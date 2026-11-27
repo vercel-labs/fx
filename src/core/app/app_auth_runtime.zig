@@ -200,7 +200,7 @@ pub fn Runtime(comptime App: type) type {
                         .codex => credentials.missing_chatgpt_interactive_credential_message,
                         .grok => credentials.missing_grok_interactive_credential_message,
                         .google => "Google authentication is unavailable.",
-                        .configured => "Configured provider authentication is unavailable. Check settings.json and its environment variable.",
+                        .configured => "Configured provider authentication is unavailable. Check the connection's auth in ~/.fx/settings.json.",
                     },
                 }, true),
                 .failed => |failure| {
@@ -230,7 +230,7 @@ pub fn Runtime(comptime App: type) type {
                     .topic = "auth",
                     .tone = .warning,
                     .body = if (provider == .configured)
-                        "Configured provider authentication is unavailable. Check settings.json and its environment variable."
+                        "Configured provider authentication is unavailable. Check the connection's auth in ~/.fx/settings.json."
                     else if (provider == .google)
                         "Google authentication is unavailable."
                     else if (provider == .grok)
