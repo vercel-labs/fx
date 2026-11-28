@@ -35,7 +35,18 @@
 (* whose first request compacts with none of its own steps after the      *)
 (* checkpoint decides again. One whose steps the block keeps keeps its     *)
 (* bytes, and its decision can be old (stale). One effort in Efforts means *)
-(* no update ever.                                                         *)
+(* no update ever. A finished turn's saved update never changes            *)
+(* (FinishedUpdatesStay), so a kept turn keeps its bytes.                  *)
+(*                                                                         *)
+(* An update message binds no reasoning: GPT-6 kept an earlier turn's      *)
+(* reasoning usable with the update before it removed, and read it at the  *)
+(* request's own effort (measured live, round 12, seq 294-299). So what a  *)
+(* step's reasoning is bound to (Canon) leaves the updates out. When the   *)
+(* model's own provider fails, the AI Gateway's fallback may refuse a      *)
+(* request with updates (refused); fx sends that compaction request once   *)
+(* more without them and with the same effort, so the block it writes      *)
+(* stands for the same turns (src/core/agent/runtime/text_completion.zig   *)
+(* compactWithProvider).                                                   *)
 (*                                                                         *)
 (* A model in Unbound, such as Gemini, keeps no reasoning bound to what    *)
 (* came before it and writes no block: its compactions are fx's summary,   *)
@@ -98,7 +109,7 @@ Read(w, m) ==
     [] w.k = "block" -> << [a |-> "unreadable", n |-> w.n] >>
     [] OTHER -> << [a |-> w.k, n |-> w.n] >>
 
-None == [state |-> "none", mode |-> "none", older |-> <<>>, kept |-> <<>>]
+None == [state |-> "none", mode |-> "none", older |-> <<>>, kept |-> <<>>, resent |-> FALSE]
 
 VARIABLES
   effortOf,     \* effortOf[t]: the effort turn t asked for
@@ -149,18 +160,18 @@ Decide(s, e) ==
   LET runs == RunsAt(s, 0, Bug = "ignores_block") IN
   IF runs = 0 \/ runs = e THEN 0 ELSE e
 
-\* What model m's provider reads for s: each saved update right before its
-\* user message, as the request writer sends it.
+\* What model m's provider reads for s, as far as reasoning is bound to it:
+\* every item as the request writer sends it, without the update messages
+\* before user messages, which bind no reasoning (round 12).
 RECURSIVE Body(_, _)
 Body(s, m) ==
-  IF s = <<>> THEN <<>> ELSE
-    LET h == Head(s)
-        update == IF h.k = "user" /\ updateOf[h.n] # 0
-                  THEN << [a |-> "update", n |-> updateOf[h.n]] >> ELSE <<>>
-    IN update \o Read(Wire(h, m), m) \o Body(Tail(s), m)
+  IF s = <<>> THEN <<>> ELSE Read(Wire(Head(s), m), m) \o Body(Tail(s), m)
 
-\* The request's own effort comes first.
+\* What a step's reasoning is bound to: the request's own effort first.
 Canon(s, m) == << [a |-> "effort", n |-> AnchorAt(s, 0)] >> \o Body(s, m)
+
+\* s holds a turn whose request carries its update.
+CarriesUpdates(s) == \E i \in 1..Len(s) : s[i].k = "user" /\ updateOf[s[i].n] # 0
 
 Init ==
   /\ effortOf = [t \in 1..MaxTurns |-> 1]
@@ -237,7 +248,7 @@ KeepCompaction ==
        /\ IF i = Len(ctx) + 1 THEN open = 0 ELSE ctx[i].k = "user"
        /\ Cardinality({j \in i..Len(ctx) : ctx[j].k = "user"}) <= Keep
        /\ pending' = [state |-> "asked", mode |-> "keep",
-                      older |-> SubSeq(ctx, 1, i - 1), kept |-> SubSeq(ctx, i, Len(ctx))]
+                      older |-> SubSeq(ctx, 1, i - 1), kept |-> SubSeq(ctx, i, Len(ctx)), resent |-> FALSE]
   /\ last' = "KeepCompaction"
   /\ UNCHANGED <<effortOf, updateOf, stale, ctx, model, bound, nextTurn, nextStep, open, steps, compactions>>
 
@@ -245,18 +256,30 @@ KeepCompaction ==
 \* about to send, and the turn's first message follows the block.
 WholeCompaction ==
   /\ Idle /\ compactions < MaxCompactions /\ open # 0 /\ steps > 0
-  /\ pending' = [state |-> "asked", mode |-> "whole", older |-> ctx, kept |-> << User(open) >>]
+  /\ pending' = [state |-> "asked", mode |-> "whole", older |-> ctx, kept |-> << User(open) >>, resent |-> FALSE]
   /\ last' = "WholeCompaction"
   /\ UNCHANGED <<effortOf, updateOf, stale, ctx, model, bound, nextTurn, nextStep, open, steps, compactions>>
 
 \* The provider answers with its block, or fails: down, refused, an empty or
 \* wrong-kind reply, an oversized block, a cut-off stream. Without the
-\* provider path every compaction is fx's.
+\* provider path every compaction is fx's. A request with updates that was
+\* not sent again yet may also meet a fallback that refuses them (refused).
 Reply ==
   /\ pending.state = "asked"
-  /\ \E s \in (IF Provider /\ model \notin Unbound THEN {"block", "failed"} ELSE {"failed"}) :
+  /\ \E s \in (IF Provider /\ model \notin Unbound
+               THEN {"block", "failed"} \cup (IF CarriesUpdates(pending.older) /\ ~pending.resent THEN {"refused"} ELSE {})
+               ELSE {"failed"}) :
        pending' = [pending EXCEPT !.state = s]
   /\ last' = "Reply"
+  /\ UNCHANGED <<effortOf, updateOf, stale, ctx, model, bound, nextTurn, nextStep, open, steps, compactions>>
+
+\* fx sends the refused request once more, without the updates and with the
+\* same effort (text_completion.zig compactWithProvider). It is the same
+\* request for every step's reasoning, since the updates bind none.
+Resend ==
+  /\ pending.state = "refused"
+  /\ pending' = [pending EXCEPT !.state = "asked", !.resent = TRUE]
+  /\ last' = "Resend"
   /\ UNCHANGED <<effortOf, updateOf, stale, ctx, model, bound, nextTurn, nextStep, open, steps, compactions>>
 
 \* Where the running turn starts in the saved session.
@@ -285,9 +308,18 @@ FxKeeps ==
   /\ pending.mode = "keep" /\ model \in Unbound
   /\ (Bug = "summary_keeps_bound" \/ ~HoldsBound(pending.kept))
 
+\* What the provider read for the block: the older items, without the
+\* updates when it was sent again. Planted defect resend_drops_more: the
+\* resend also leaves out the first item, a message the reasoning after it
+\* is bound to.
+BlockCovers ==
+  IF Bug = "resend_drops_more" /\ pending.resent
+  THEN Body(Tail(pending.older), model)
+  ELSE Body(pending.older, model)
+
 Committed ==
   IF pending.state = "block" THEN
-    << Block(compactions + 1, model, Body(pending.older, model), RunsAt(pending.older, 0, TRUE), AnchorAt(ctx, 0)) >> \o
+    << Block(compactions + 1, model, BlockCovers, RunsAt(pending.older, 0, TRUE), AnchorAt(ctx, 0)) >> \o
     (IF pending.mode = "whole" /\ Bug = "whole_forgets_task" THEN <<>> ELSE KeptAfterBlock(pending.kept, model))
   ELSE
     << FxSummary(compactions + 1) >> \o
@@ -333,9 +365,9 @@ Crash ==
 
 Next ==
   \/ NewTurn \/ AddStep \/ EndTurn \/ Abort \/ SwitchModel
-  \/ KeepCompaction \/ WholeCompaction \/ Reply \/ Commit \/ Crash
+  \/ KeepCompaction \/ WholeCompaction \/ Reply \/ Resend \/ Commit \/ Crash
 
-Spec == Init /\ [][Next]_vars /\ WF_vars(Reply) /\ WF_vars(Commit)
+Spec == Init /\ [][Next]_vars /\ WF_vars(Reply) /\ WF_vars(Resend) /\ WF_vars(Commit)
 
 \* The behaviors tests/tla/drivers/compaction/provider.test.ts forces on a
 \* built fx. A compaction that keeps turns starts at a turn's first request
@@ -365,12 +397,17 @@ TypeOK ==
   /\ nextStep \in 1..(MaxTurns * MaxSteps + 1)
   /\ open \in 0..MaxTurns
   /\ compactions \in 0..MaxCompactions
-  /\ pending.state \in {"none", "asked", "block", "failed"}
+  /\ pending.state \in {"none", "asked", "refused", "block", "failed"}
 
 NoDroppedReasoning ==
   \A i \in 1..Len(ctx) :
     (ctx[i].k = "step" /\ ctx[i].m = model /\ model \notin Unbound) =>
       Canon(SubSeq(ctx, 1, i - 1), model) = bound[ctx[i].n]
+
+\* A finished turn's saved update never changes, so every later request
+\* sends that turn with the bytes it went out with (D105).
+FinishedUpdatesStay ==
+  [][\A t \in 1..MaxTurns : (t < nextTurn /\ t # open) => updateOf'[t] = updateOf[t]]_vars
 
 \* No request sends a block to a model that did not write it.
 Readable ==

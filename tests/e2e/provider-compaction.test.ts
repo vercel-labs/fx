@@ -357,6 +357,88 @@ describe("provider compaction", () => {
     }, (turn) => ["--effort", turn === 1 ? "high" : "low"]);
   }, 240_000);
 
+  test("a GPT-6 compaction whose effort update the Gateway's fallback refuses goes again once without it and still writes the block (D105)", async () => {
+    // As above, but the provider is down and the Gateway's fallback refuses
+    // a request with an effort update. The compaction request goes again
+    // with the same reasoning and no update, so the block saves the effort
+    // that request named and the kept turns follow it unchanged.
+    const model = FAMILIES.openai.model;
+    const carriesUpdate = (body: Body) => JSON.stringify(body.prompt).includes("reasoningEffortUpdate");
+    await withSession(model, {
+      models: effortModels(() => 400_000),
+      compaction: (request) => (carriesUpdate(request.body) ? { kind: "refuses_updates" } : { kind: "block" }),
+    }, async (session, { observed, counts, edits }) => {
+      const { root, cwd, env, sessionId, sixthTurns, before } = session;
+      const seventh = await ask({ ...env, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId, "--effort", "low"], "TURN 7 What did the first turns cover?");
+      expect(seventh.code).toBe(0);
+      expect({ provider: counts.provider, blocks: counts.blocks, fx: counts.fx }).toEqual({ provider: 2, blocks: 1, fx: 0 });
+
+      const [refused, resent] = observed.slice(before).filter((request) => request.kind === "compaction").map((request) => request.body as Body & { reasoning?: string });
+      expect(refused!.reasoning).toBe("high");
+      expect(effortUpdates(refused!)).toEqual(["low before TURN 2"]);
+      // The request sent again is the refused one without the update.
+      expect(resent!.reasoning).toBe("high");
+      expect(effortUpdates(resent!)).toEqual([]);
+      expect(resent!.prompt).toEqual(refused!.prompt.filter((message) => (message.providerOptions as any)?.openai?.reasoningEffortUpdate === undefined));
+      expect(trace(root)).toContain("effort updates dropped count=1 efforts=low");
+
+      // After the block: the anchor the block saved, which the request that
+      // wrote it named, the kept turns exactly as sent, and the new turn's
+      // own update right before its message.
+      const after = agentRequestFor(observed, before, 7)! as Body & { reasoning?: string };
+      expect(after.reasoning).toBe("high");
+      const conversation = conversationOf(after);
+      expect(blockKeyOf(conversation[0]!)).not.toBeNull();
+      expect(conversation.slice(1, 1 + sixthTurns.length).map(withoutCacheMarkers)).toEqual(sixthTurns.map(withoutCacheMarkers));
+      expect(effortUpdates(after)).toEqual(["low before TURN 7"]);
+      expect(runsAt(after)).toBe("low");
+
+      const eighth = await ask(env, cwd, root, "t8", ["--resume", sessionId, "--effort", "low"], "TURN 8 Thanks.");
+      expect(eighth.code).toBe(0);
+      const next = agentRequestFor(observed, before, 8)! as Body & { reasoning?: string };
+      expect(next.prompt.slice(0, after.prompt.length)).toEqual(after.prompt);
+      expect(edits).toEqual([]);
+    }, (turn) => ["--effort", turn === 1 ? "high" : "low"]);
+  }, 240_000);
+
+  test("a GPT-6 agent request whose effort update the Gateway's fallback refuses goes again once without it, and its earlier turns' reasoning still counts (D105)", async () => {
+    // Turn 1 asks for high and the rest for low. While the provider is down,
+    // the fallback refuses turn 7's request for its update before turn 2.
+    // fx sends it again without the update and with the step's own effort;
+    // turn 2's signed reasoning, written after that update, still holds,
+    // since an update binds no reasoning (measured live, round 12).
+    const model = FAMILIES.openai.model;
+    const carriesUpdate = (body: Body) => JSON.stringify(body.prompt).includes("reasoningEffortUpdate");
+    let outage = false;
+    await withSession(model, {
+      models: effortModels(() => 400_000),
+      step: (request) => (outage && carriesUpdate(request.body) ? { kind: "refuses_updates" } : step(request)),
+    }, async (session, { observed, counts, edits }) => {
+      const { root, cwd, env, sessionId, before } = session;
+      outage = true;
+      const seventh = await ask(env, cwd, root, "t7", ["--resume", sessionId, "--effort", "low"], "TURN 7 What did the first turns cover?");
+      outage = false;
+      expect(seventh.code).toBe(0);
+      expect(seventh.stderr).toContain("Retrying without the effort change");
+      expect(counts.provider).toBe(0);
+
+      const [refused, resent] = observed.slice(before).filter((request) => request.kind === "agent").map((request) => request.body as Body & { reasoning?: string });
+      expect(refused!.reasoning).toBe("high");
+      expect(effortUpdates(refused!)).toEqual(["low before TURN 2"]);
+      expect(resent!.reasoning).toBe("low");
+      expect(effortUpdates(resent!)).toEqual([]);
+      expect(resent!.prompt).toEqual(refused!.prompt.filter((message) => (message.providerOptions as any)?.openai?.reasoningEffortUpdate === undefined));
+
+      // The next turn sends the anchor and the saved update again.
+      const eighth = await ask(env, cwd, root, "t8", ["--resume", sessionId, "--effort", "low"], "TURN 8 Thanks.");
+      expect(eighth.code).toBe(0);
+      const next = agentRequestFor(observed, before, 8)! as Body & { reasoning?: string };
+      expect(next.reasoning).toBe("high");
+      expect(effortUpdates(next)).toEqual(["low before TURN 2"]);
+      expect(edits).toEqual([]);
+    }, (turn) => ["--effort", turn === 1 ? "high" : "low"]);
+  }, 240_000);
+
   test("a second GPT-6 block keeps turns with and without their own update unchanged (D105)", async () => {
     // Block 1 replaces turns 1 and 2 and keeps 3 to 5, which went out with no
     // update; turn 6 is new after it and sends `low`. A smaller context window

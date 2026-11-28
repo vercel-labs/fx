@@ -394,6 +394,39 @@ pub fn listsEffort(listed: []const types.ReasoningEffort, effort: types.Reasonin
     return false;
 }
 
+/// How many effort update messages a request with `options` writes for
+/// `messages`, as the request writer picks them (`EffortUpdates.sends`).
+/// Their efforts go to `labels`, comma-separated, as far as it has room.
+pub fn sentEffortUpdates(options: ResolvedProviderOptions, messages: []const types.ChatMessage, labels: *std.Io.Writer) usize {
+    const updates = options.effort_updates orelse return 0;
+    var count: usize = 0;
+    for (messages) |message| {
+        const update = message.effort_update orelse continue;
+        if (!updates.sends(update)) continue;
+        labels.print("{s}{s}", .{ if (count > 0) "," else "", update.label() }) catch {};
+        count += 1;
+    }
+    return count;
+}
+
+test "a request counts the effort updates its writer prints, and names them" {
+    const effort = types.ReasoningEffort.literal;
+    const listed = [_]types.ReasoningEffort{ effort("low"), effort("high") };
+    const messages = [_]types.ChatMessage{
+        .{ .role = .user, .content = "one", .effort_update = effort("low") },
+        .{ .role = .user, .content = "two", .effort_update = effort("max") },
+        .{ .role = .user, .content = "three", .effort_update = effort("high") },
+        .{ .role = .user, .content = "four" },
+    };
+    var buffer: [32]u8 = undefined;
+    var labels: std.Io.Writer = .fixed(&buffer);
+    const options: ResolvedProviderOptions = .{ .effort_updates = .{ .listed = .fromSlice(&listed) } };
+    try std.testing.expectEqual(@as(usize, 2), sentEffortUpdates(options, &messages, &labels));
+    try std.testing.expectEqualStrings("low,high", labels.buffered());
+    var none: std.Io.Writer = .fixed(&buffer);
+    try std.testing.expectEqual(@as(usize, 0), sentEffortUpdates(.{}, &messages, &none));
+}
+
 /// The effort the model runs at for a request whose own effort is `named`:
 /// the provider's default when it is `auto` or one the model does not list,
 /// which the request leaves out.

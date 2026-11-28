@@ -15,15 +15,19 @@
 #   mutation-keeps-foreign-reasoning  another model's steps keep their reasoning
 #                                  after a block                                 NoDroppedReasoning
 #   mutation-kept-redecide         a commit decides the kept turns' updates
-#                                  again                                         NoDroppedReasoning
+#                                  again                                         FinishedUpdatesStay
 #   mutation-ignores-block         a turn decides as if a block kept the effort
 #                                  its turns set                                 RunsAsAsked
 #   mutation-summary-keeps-bound   fx's summary on a model with no bound reasoning
 #                                  keeps another model's bound turns raw          NoDroppedReasoning
+#   mutation-resend-drops-more     a compaction request sent again without its
+#                                  updates also drops an earlier message           NoDroppedReasoning
 #
 # provider-compaction-effort.cfg is the design with effort changes between
 # turns (D105): each turn saves the update it decided, and a turn whose first
-# request compacts with none of its steps kept decides again.
+# request compacts with none of its steps kept decides again. Update messages
+# bind no reasoning (measured live, round 12), so a compaction request that a
+# fallback refuses for its updates goes once more without them.
 # provider-compaction-effort-switch.cfg checks it across model switches.
 #
 # provider-compaction-unbound.cfg adds such a model, u1, to the design: its
@@ -45,8 +49,9 @@ ProviderCompaction provider-compaction-mutation-whole-forgets-task TaskKept -dea
 ProviderCompaction provider-compaction-mutation-keeps-foreign-reasoning NoDroppedReasoning -deadlock
 ProviderCompaction provider-compaction-effort - -deadlock
 ProviderCompaction provider-compaction-effort-switch - -deadlock
-ProviderCompaction provider-compaction-mutation-kept-redecide NoDroppedReasoning -deadlock
+ProviderCompaction provider-compaction-mutation-kept-redecide FinishedUpdatesStay -deadlock
 ProviderCompaction provider-compaction-mutation-ignores-block RunsAsAsked -deadlock
 ProviderCompaction provider-compaction-unbound - -deadlock
 ProviderCompaction provider-compaction-mutation-summary-keeps-bound NoDroppedReasoning -deadlock
+ProviderCompaction provider-compaction-mutation-resend-drops-more NoDroppedReasoning -deadlock
 VERDICTS

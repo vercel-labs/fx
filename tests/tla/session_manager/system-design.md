@@ -2379,6 +2379,17 @@ not drop the cached prompt):
     provider check.
   - **Recovery:** a recovered turn keeps the effort and update its first
     attempt saved.
+  - **Refused updates:** when the model's own provider fails, the AI
+    Gateway's fallback can refuse a request with update messages (HTTP 400
+    `AI_UnsupportedFunctionalityError`). An agent request goes once more
+    without them, naming the step's own effort (`src/core/recovery/`
+    `tests/tla/recovery/Recovery.tla` DropsUpdatesOnce); a provider
+    compaction request goes once more without them and with the same
+    `reasoning`, so its block still saves the effort its request named
+    (`text_completion.zig` compactWithProvider). An update message binds no
+    reasoning: measured live on 2026-11-28 (round 12), GPT-6 kept an earlier
+    turn's reasoning usable with the update before it removed. The turns
+    keep their saved updates, and the next request sends them again.
   - **Not covered:** the one resend at a lower effort after a reply cut
     while it reasoned names its own effort with no updates, as before; the
     next step names the anchor again. fx's own summary request keeps its
