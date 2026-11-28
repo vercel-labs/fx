@@ -1438,7 +1438,8 @@ fn buildBrowserAuthorizationUrl(
     errdefer out.deinit();
     const sep: []const u8 = if (std.mem.findScalar(u8, auth_base_url, '?') != null) "&" else "?";
     try out.writer.print("{s}{s}", .{ auth_base_url, sep });
-    try appendFormFields(&out.writer, &.{
+    var form: FormBody = .{};
+    const base_fields = [_][2][]const u8{
         .{ "client_id", client_id_arg },
         .{ "redirect_uri", redirect_uri },
         .{ "response_type", "code" },
@@ -1447,11 +1448,14 @@ fn buildBrowserAuthorizationUrl(
         .{ "code_challenge_method", "S256" },
         .{ "state", state },
         .{ "nonce", nonce },
-    });
+    };
+    for (base_fields) |field| {
+        try form.append(&out.writer, field[0], field[1]);
+    }
     if (options.force_consent) {
-        try appendFormFields(&out.writer, &.{.{ "prompt", "consent" }});
+        try form.append(&out.writer, "prompt", "consent");
         if (options.login_hint) |hint| {
-            try appendFormFields(&out.writer, &.{.{ "login_hint", hint }});
+            try form.append(&out.writer, "login_hint", hint);
         }
     }
     return out.toOwnedSlice();
@@ -1977,7 +1981,40 @@ test "Google authorize URL includes required PKCE, state, and nonce fields and o
         .{ .force_consent = true },
     );
     defer alloc.free(retry_url);
-    try testing.expect(std.mem.find(u8, retry_url, "prompt=consent") != null);
+    const retry_q_idx = std.mem.findScalar(u8, retry_url, '?') orelse return error.MissingQuery;
+    const retry_prompt = try oauth.queryValueAlloc(alloc, retry_url[retry_q_idx + 1 ..], "prompt");
+    defer alloc.free(retry_prompt);
+    try testing.expectEqualStrings("consent", retry_prompt);
+}
+
+test "Google consent retry authorization URL separates prompt=consent, nonce, and login_hint query params" {
+    const alloc = testing.allocator;
+    const retry_url = try buildBrowserAuthorizationUrl(
+        alloc,
+        authorize_url,
+        "client-123",
+        "http://127.0.0.1:53682/oauth2callback",
+        "challenge-abc",
+        "state-xyz",
+        "nonce-999",
+        .{ .force_consent = true, .login_hint = "user@example.com" },
+    );
+    defer alloc.free(retry_url);
+
+    const q_idx = std.mem.findScalar(u8, retry_url, '?') orelse return error.MissingQuery;
+    const query = retry_url[q_idx + 1 ..];
+
+    const nonce = try oauth.queryValueAlloc(alloc, query, "nonce");
+    defer alloc.free(nonce);
+    try testing.expectEqualStrings("nonce-999", nonce);
+
+    const prompt = try oauth.queryValueAlloc(alloc, query, "prompt");
+    defer alloc.free(prompt);
+    try testing.expectEqualStrings("consent", prompt);
+
+    const login_hint = try oauth.queryValueAlloc(alloc, query, "login_hint");
+    defer alloc.free(login_hint);
+    try testing.expectEqualStrings("user@example.com", login_hint);
 }
 
 test "Google callback rejects state mismatch and cancels neutrally on access_denied while keeping saved accounts" {
