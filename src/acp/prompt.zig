@@ -3702,6 +3702,18 @@ fn handBackUnplacedSteersLocked(alloc: Allocator, backing: Allocator, session: *
 /// started this way is the child's, never the user's, so its root context
 /// stays the user's own request. Returns the prompt's outcome when a turn
 /// ends it early. Each turn's usage is added to `usage_total` when it ends.
+const AcpUnansweredApprovalCheck = struct {
+    ctx: *AcpContext,
+    root_user_intent_context: []const u8,
+
+    fn check(raw: *anyopaque, arena: Allocator, agent: []const u8, call: ToolCall) anyerror!?[]const u8 {
+        const self: *AcpUnansweredApprovalCheck = @ptrCast(@alignCast(raw));
+        var tool_ctx = try self.ctx.toolContext(arena);
+        tool_ctx.root_user_intent_context = self.root_user_intent_context;
+        return tool_runtime.checkSubagentApprovalCall(tool_ctx, arena, agent, call);
+    }
+};
+
 fn runReportTurns(
     state: *server.ServerState,
     session: *server.ActiveSessionState,
@@ -3714,12 +3726,27 @@ fn runReportTurns(
 ) !?TerminalOutcome {
     const tree = state.subagent_host orelse return null;
     while (true) {
-        switch (tree.awaitMailOrQuiet(&state.worker, &session.cancel_flag, false)) {
+        switch (tree.awaitMailOrQuiet(&state.worker, &session.cancel_flag, true)) {
             .quiet, .stopped => return null,
             .mail => {},
-            // ACP never asks for the fallback: a person can still answer the
-            // approval there, so it keeps waiting.
-            .approvals_unanswered => {},
+            // Main's turn left subagent approvals unanswered: ask the ACP
+            // client directly (`tests/tla/subagent/ParentApproval.tla` `AskClient`).
+            .approvals_unanswered => {
+                var check = AcpUnansweredApprovalCheck{
+                    .ctx = ctx,
+                    .root_user_intent_context = base.root_user_intent_context,
+                };
+                const resolved = tree.askUnansweredApprovals(&session.cancel_flag, .{
+                    .context = &check,
+                    .check_fn = AcpUnansweredApprovalCheck.check,
+                });
+                if (resolved == 0) {
+                    debug_trace.eventf("mailbox", "approvals_prompt_empty", .{}, "reason=nothing_answered", .{});
+                    if (session.cancel_flag.load(.seq_cst)) return null;
+                    _ = state.worker.waitForPostOrNudgeTimeout(@TypeOf(tree.*).cancel_poll);
+                }
+                continue;
+            },
         }
         const next = state.worker.takeQueuedPrompt(std.heap.c_allocator) orelse continue;
         defer worker_runtime.freeQueuedPrompt(std.heap.c_allocator, next);

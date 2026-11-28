@@ -1266,9 +1266,9 @@ test "a failed command's reason leaves out escapes with intermediate bytes and O
     }
 }
 
-/// A string or whole-number field of a JSON object; `.other` for any other
-/// value.
-const JsonField = union(enum) { string: []const u8, integer: i64, other };
+/// A string or whole-number field of a JSON object; `.null_value` for JSON null,
+/// `.array` for a raw JSON array slice, and `.other` for any other value.
+const JsonField = union(enum) { string: []const u8, integer: i64, null_value, array: []const u8, other };
 
 /// The value of `key` among the top-level fields of the JSON object `json`,
 /// or, when it has a "request" field, among that object's fields only: a
@@ -1352,7 +1352,8 @@ fn fieldValue(scratch: std.mem.Allocator, json: []const u8, start: usize) !JsonF
         else
             try std.json.parseFromSliceLeaky([]const u8, scratch, raw, .{}) },
         '-', '0'...'9' => .{ .integer = std.fmt.parseInt(i64, raw, 10) catch return .other },
-        else => .other,
+        '[' => .{ .array = raw },
+        else => if (std.mem.eql(u8, raw, "null")) .null_value else .other,
     };
 }
 
@@ -1419,6 +1420,42 @@ fn jsonArgString(scratch: std.mem.Allocator, arguments_json: ?[]const u8, key: [
         .string => |text| if (text.len > 0) text else null,
         else => null,
     };
+}
+
+const SubagentTarget = union(enum) {
+    none,
+    named: []const u8,
+    many: []const []const u8,
+    unknown,
+};
+
+/// The subagents a `subagent` call acts on (`agent` or `agents`), matching
+/// `src/core/agent/runtime/parallel_execution.zig`: `agent` and `agents`
+/// together count as unknown.
+fn subagentTarget(scratch: std.mem.Allocator, record: *const ToolDetailRecord) SubagentTarget {
+    const json = record.arguments_json orelse return .unknown;
+    const agent_field = jsonObjectField(scratch, json, "agent") catch return .unknown;
+    const agents_field = jsonObjectField(scratch, json, "agents") catch return .unknown;
+    const has_agent = agent_field != null and agent_field.? != .null_value;
+    const has_agents = agents_field != null and agents_field.? != .null_value;
+    if (has_agent and has_agents) return .unknown;
+    if (agents_field) |field| switch (field) {
+        .null_value => {},
+        .array => |raw| {
+            if (json_depth.exceeds(raw)) return .unknown;
+            const parsed = std.json.parseFromSliceLeaky([]const []const u8, scratch, raw, .{}) catch return .unknown;
+            if (parsed.len == 0) return .unknown;
+            for (parsed) |name| if (name.len == 0) return .unknown;
+            return .{ .many = parsed };
+        },
+        else => return .unknown,
+    };
+    if (agent_field) |field| switch (field) {
+        .null_value => return .none,
+        .string => |agent| return if (agent.len == 0) .none else .{ .named = agent },
+        else => return .unknown,
+    };
+    return .none;
 }
 
 /// Whether a call saved its arguments as an object; old records keep none.
@@ -1642,7 +1679,11 @@ const StoryTally = struct {
                 }
                 // Old records keep no arguments, so they say nothing more.
                 if (!storyHasArgs(record)) return;
-                if (storyArgString(scratch, record, "agent")) |agent| try addDistinct(&self.subagent_names, scratch, agent);
+                switch (subagentTarget(scratch, record)) {
+                    .named => |agent| try addDistinct(&self.subagent_names, scratch, agent),
+                    .many => |agents| for (agents) |agent_name| try addDistinct(&self.subagent_names, scratch, agent_name),
+                    .none, .unknown => {},
+                }
             },
             .mcp => self.mcp_calls += 1,
             .open => self.opens += 1,
@@ -3095,8 +3136,6 @@ fn subagentOpenBefore(scratch: std.mem.Allocator, details: []const ToolDetailRec
         // Most calls name another agent; a quick look skips them unparsed.
         const json = earlier.arguments_json orelse continue;
         if (std.mem.find(u8, json, agent) == null) continue;
-        const named = storyArgString(scratch, earlier, "agent") orelse continue;
-        if (!std.mem.eql(u8, named, agent)) continue;
         const action = storyArgString(scratch, earlier, "action") orelse continue;
         const leaves_open = if (std.mem.eql(u8, action, "message"))
             true
@@ -3104,6 +3143,15 @@ fn subagentOpenBefore(scratch: std.mem.Allocator, details: []const ToolDetailRec
             false
         else
             continue;
+        const matches = switch (subagentTarget(scratch, earlier)) {
+            .named => |named| std.mem.eql(u8, named, agent),
+            .many => |agents| !leaves_open and blk: {
+                for (agents) |name| if (std.mem.eql(u8, name, agent)) break :blk true;
+                break :blk false;
+            },
+            .none, .unknown => false,
+        };
+        if (!matches) continue;
         if (latest_entry_id) |latest| if (earlier.entry_id < latest) continue;
         latest_entry_id = earlier.entry_id;
         open = leaves_open;
@@ -4940,7 +4988,10 @@ fn streamingSubagentIdentity(scratch: std.mem.Allocator, entry: TranscriptEntry,
     if (identity.kind != .single) return identity;
     const record = detail orelse return identity;
     if (record.outcome != null or !std.mem.eql(u8, record.tool_name, "subagent")) return identity;
-    if (storyArgString(scratch, record, "agent") != null) return identity;
+    switch (subagentTarget(scratch, record)) {
+        .named, .many => return identity,
+        .none, .unknown => {},
+    }
     const name = streamingStatusAgent(try entryStatus(scratch, entry) orelse return identity) orelse return identity;
     return .{ .kind = .subagent, .key = name };
 }
@@ -4998,7 +5049,11 @@ fn storyIdentity(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord) !
             return .{ .kind = .mcp, .key = storyArgString(scratch, record, "run") orelse record.tool_name };
         },
         .subagent => {
-            if (storyArgString(scratch, record, "agent")) |agent| return .{ .kind = .subagent, .key = agent };
+            switch (subagentTarget(scratch, record)) {
+                .named => |agent| return .{ .kind = .subagent, .key = agent },
+                .many => |agents| if (agents.len == 1) return .{ .kind = .subagent, .key = agents[0] },
+                .none, .unknown => {},
+            }
             // A report row carries no call; only a bare wait or status
             // joins other subagent rows.
             const action = storyArgString(scratch, record, "action") orelse return .{};
@@ -5080,6 +5135,21 @@ fn collectStoryRetries(
 /// stays.
 fn retryKey(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?[]const u8 {
     if (isShellCommandCall(scratch, record)) return null;
+    if (std.mem.eql(u8, record.tool_name, "subagent")) {
+        switch (subagentTarget(scratch, record)) {
+            .named => |agent| return try std.mem.concat(scratch, u8, &.{ record.tool_name, "\x00", agent }),
+            .many => |agents| {
+                var out: std.Io.Writer.Allocating = .init(scratch);
+                try out.writer.writeAll(record.tool_name);
+                for (agents) |name| {
+                    try out.writer.writeByte('\x00');
+                    try out.writer.writeAll(name);
+                }
+                return out.written();
+            },
+            .none, .unknown => {},
+        }
+    }
     const fields = [_][]const u8{ "path", "open", "run", "search", "agent", "pattern", "url", "query" };
     for (fields) |field| if (storyArgString(scratch, record, field)) |value| {
         const by_name = std.mem.eql(u8, field, "open") or std.mem.eql(u8, field, "run");
@@ -14918,4 +14988,128 @@ test "a failed command's reason is its message alone, whole when the row has roo
     errdefer std.debug.print("group:\n{s}\n", .{text});
     try std.testing.expect(std.mem.find(u8, text, "· not a git repository (or any of the parent directories): .git") != null);
     try std.testing.expect(std.mem.find(u8, text, "fatal:") == null);
+}
+
+test "starting a subagent after a batch close shows Starting instead of Messaging" {
+    const alloc = std.testing.allocator;
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Read notes.md\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Managing a\n", .class = .tool_status } },
+    };
+    const earlier_start = subagentDetailForTest(0, "{\"action\":\"message\",\"agent\":\"a\",\"message\":\"First\"}", .completed);
+    const batch_close = subagentDetailForTest(1, "{\"action\":\"close\",\"agents\":[\"a\",\"b\"]}", .completed);
+    const read = storyReadDetailForTest(1, "notes.md");
+    const streaming = subagentDetailForTest(2, "{\"action\":\"message\",\"agent\":\"a\",\"mess", null);
+    const details = [_]ToolDetailRecord{ earlier_start, batch_close, read, streaming };
+    // `batch_close` has entry_id 1; give the read and streaming call later ids.
+    var ordered_entries = entries;
+    ordered_entries[0].raw_bytes.id = 2;
+    ordered_entries[1].raw_bytes.id = 3;
+    var ordered_details = details;
+    ordered_details[2].entry_id = 2;
+    ordered_details[3].entry_id = 3;
+
+    const text = try groupTextForTest(alloc, &ordered_entries, &ordered_details);
+    defer alloc.free(text);
+    errdefer std.debug.print("after batch close:\n{s}\n", .{text});
+    try std.testing.expectEqualStrings(
+        "● Starting a subagent, read a file\n├ Read notes.md\n└ Starting a",
+        std.mem.trim(u8, text, "\n"),
+    );
+
+    // Conflicting agent + agents must count as unknown, never closing `a`.
+    var conflict_details = ordered_details;
+    conflict_details[1].arguments_json = @constCast("{\"action\":\"close\",\"agent\":\"a\",\"agents\":[\"a\",\"b\"]}");
+    const conflict_text = try groupTextForTest(alloc, &ordered_entries, &conflict_details);
+    defer alloc.free(conflict_text);
+    errdefer std.debug.print("conflict:\n{s}\n", .{conflict_text});
+    try std.testing.expectEqualStrings(
+        "● Messaging a subagent, read a file\n├ Read notes.md\n└ Messaging a",
+        std.mem.trim(u8, conflict_text, "\n"),
+    );
+}
+
+test "a turn with only a batch close tallies every agent name like single closes" {
+    const alloc = std.testing.allocator;
+    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    defer mem_utils.deinit_arena(scratch_state);
+    const scratch = scratch_state.allocator();
+
+    const batch_entry: TranscriptEntry = .{ .raw_bytes = .{ .id = 1, .bytes = "● closed a, b\n", .class = .tool_status } };
+    const batch_detail = subagentDetailForTest(1, "{\"action\":\"close\",\"agents\":[\"a\",\"b\"]}", .completed);
+    var batch_tally: StoryTally = .{};
+    try batch_tally.observe(scratch, batch_entry, &batch_detail);
+
+    const single_a_entry: TranscriptEntry = .{ .raw_bytes = .{ .id = 1, .bytes = "● closed a\n", .class = .tool_status } };
+    const single_b_entry: TranscriptEntry = .{ .raw_bytes = .{ .id = 2, .bytes = "● closed b\n", .class = .tool_status } };
+    const single_a_detail = subagentDetailForTest(1, "{\"action\":\"close\",\"agent\":\"a\"}", .completed);
+    const single_b_detail = subagentDetailForTest(2, "{\"action\":\"close\",\"agent\":\"b\"}", .completed);
+    var single_tally: StoryTally = .{};
+    try single_tally.observe(scratch, single_a_entry, &single_a_detail);
+    try single_tally.observe(scratch, single_b_entry, &single_b_detail);
+
+    try std.testing.expectEqual(single_tally.subagent_names.items.len, batch_tally.subagent_names.items.len);
+    for (single_tally.subagent_names.items, batch_tally.subagent_names.items) |want_name, got_name| {
+        try std.testing.expectEqualStrings(want_name, got_name);
+    }
+    const header = (try formatStoryHeader(scratch, batch_tally, .{}, .{}, true)).?;
+    try std.testing.expectEqualStrings("● Used subagents", header.lead);
+
+    // Together with another tool in a group, the multi-row header says Used subagents.
+    const group_entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Read notes.md\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● closed a, b\n", .class = .tool_status } },
+    };
+    const group_details = [_]ToolDetailRecord{
+        storyReadDetailForTest(1, "notes.md"),
+        subagentDetailForTest(2, "{\"action\":\"close\",\"agents\":[\"a\",\"b\"]}", .completed),
+    };
+    const group_text = try groupTextForTest(alloc, &group_entries, &group_details);
+    defer alloc.free(group_text);
+    errdefer std.debug.print("batch close group:\n{s}\n", .{group_text});
+    try std.testing.expectEqualStrings(
+        "● Used subagents, read a file\n├ Read notes.md\n└ Closed a, b",
+        std.mem.trim(u8, group_text, "\n"),
+    );
+}
+
+test "single-agent and multi-agent batch close rows fold consistently and collapse retries" {
+    const alloc = std.testing.allocator;
+    // A 1-agent `agents: ["a"]` close joins `a`'s row both while running and once completed.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● sent to a · Ping\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● closing a\n", .class = .tool_status } },
+        };
+        var details = [_]ToolDetailRecord{
+            subagentDetailForTest(1, "{\"action\":\"message\",\"agent\":\"a\",\"message\":\"Ping\"}", .completed),
+            subagentDetailForTest(2, "{\"action\":\"close\",\"agents\":[\"a\"]}", null),
+        };
+        details[0].subagent_started = true;
+        const running_text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(running_text);
+        try std.testing.expectEqualStrings("● Closing a", std.mem.trim(u8, running_text, "\n"));
+
+        details[1].outcome = .completed;
+        var done_entries = entries;
+        done_entries[1].raw_bytes.bytes = "● closed a\n";
+        const done_text = try groupTextForTest(alloc, &done_entries, &details);
+        defer alloc.free(done_text);
+        try std.testing.expectEqualStrings("● Closed a", std.mem.trim(u8, done_text, "\n"));
+    }
+
+    // A failed batch close retried with the same `agents` collapses to the 2nd try.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● couldn't close a, b · busy\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● closed a, b\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            subagentDetailForTest(1, "{\"action\":\"close\",\"agents\":[\"a\",\"b\"]}", .failed),
+            subagentDetailForTest(2, "{\"action\":\"close\",\"agents\":[\"a\",\"b\"]}", .completed),
+        };
+        const retry_text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(retry_text);
+        try std.testing.expectEqualStrings("● Closed a, b · 2nd try", std.mem.trim(u8, retry_text, "\n"));
+    }
 }
