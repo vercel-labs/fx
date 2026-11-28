@@ -248,6 +248,8 @@ pub const Notify = struct {
     notice: *const fn (context: *anyopaque, notice: Notice) void,
 };
 
+// libfx has no mods. Every `struct {}` is its own type, so the stub is named
+// once and every signature that passes a mod pin set or the mods root uses it.
 const LibfxNone = struct {};
 pub const ModPinsArg = if (build_options.libfx) LibfxNone else ?*mods.ModPins;
 pub const ModsRootArg = if (build_options.libfx) LibfxNone else ?[]const u8;
