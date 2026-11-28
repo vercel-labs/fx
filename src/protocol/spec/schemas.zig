@@ -657,7 +657,7 @@ test "a names table rejects a client method as the new name of a client to fx ro
 }
 
 test "a names table rejects a blank old name" {
-    try expectNamesTableError(error.BlankOldName, "| `  ` | client to fx, request | `_sh.fx/session/steer` | Adds text |");
+    try expectNamesTableError(error.MalformedTableRow, "| `  ` | client to fx, request | `_sh.fx/session/steer` | Adds text |");
 }
 
 test "a names table rejects a standard ACP method renamed to itself" {
@@ -839,6 +839,40 @@ test "a keys table rejects a repeated row" {
         \\| `_meta.fx.steer` | `session/prompt` params | `sh.fx/steer2` | `_meta` key | Makes a prompt a steer |
         \\
     );
+}
+
+test "a keys table rejects a removed key that names a new key" {
+    try expectKeysTableError(error.RemovedKeyNamesNewName, "| `_meta.fx.systemPrompt` | `session/new` params | `sh.fx/systemPrompt` | removed | A copy of systemPrompt |");
+}
+
+test "a keys table rejects two distinct rows of one kind with the same new name" {
+    try expectKeysTableError(error.RepeatedKeyRow,
+        \\| `_meta.fx.a` | `session/new` params | `sh.fx/shared` | `_meta` key | One thing |
+        \\| `_meta.fx.b` | `session/new` params | `sh.fx/shared` | `_meta` key | Another thing |
+        \\
+    );
+}
+
+test "a keys table accepts one name as a capability and as a _meta key" {
+    var failure: TableFailure = .{};
+    const rows = try checkKeysTable(
+        \\| `_meta.fx.hooksVersion` | `session/new` response | `sh.fx/hooks` | capability | That fx supports hooks |
+        \\| `_meta.fx.hooks` | `session/new` params | `sh.fx/hooks` | `_meta` key | The client's hook settings |
+        \\
+    , &failure);
+    try std.testing.expectEqual(@as(usize, 2), rows);
+}
+
+test "a keys table rejects a Today cell that is already an sh.fx key" {
+    try expectKeysTableError(error.TodayIsShFxKey, "| `sh.fx/hooks` | `session/new` params | `sh.fx/hooks` | `_meta` key | The client's hook settings |");
+}
+
+test "a keys table rejects a Today cell of only spaces" {
+    try expectKeysTableError(error.MalformedTableRow, "| `  ` | `session/new` params | `sh.fx/steer` | `_meta` key | Makes a prompt a steer |");
+}
+
+test "a keys table rejects a new cell of only spaces" {
+    try expectKeysTableError(error.NotAnShFxKey, "| `_meta.fx.steer` | `session/prompt` params | `  ` | `_meta` key | Makes a prompt a steer |");
 }
 
 test "a keys table rejects a line with no bar right after a row" {
