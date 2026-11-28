@@ -1668,34 +1668,42 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                         try handlers.error_text(handlers.ctx, notice);
                     },
-                    .restore_failed_prompt => |prompt| {
-                        // An open `/effort` menu holds only its query in the
-                        // composer; it closes first and gives back the draft
-                        // it set aside, so the rule below sees the real draft.
-                        if (comptime @hasDecl(@TypeOf(app.input_runtime), "cancelEffortMenu")) {
-                            if (app.input_runtime.cancelEffortMenu(app.alloc, "failed_prompt_restored")) {
-                                app.shell.render_requests.request(.footer);
-                            }
-                        }
-                        // Never clobber a draft the user typed while the doomed
-                        // turn was still retrying; only an empty composer gets
-                        // the failed prompt back.
-                        if (app.input_runtime.edit_state.input.items.len == 0) {
-                            try app.input_runtime.textReplacementState().replace(app.alloc, prompt);
-                            app.shell.render_requests.request(.footer);
-                        } else {
-                            debug_trace.logf(
-                                "worker",
-                                "event=restore_failed_prompt_skipped reason=composer_occupied",
-                                .{},
-                            );
-                        }
-                    },
+                    .restore_failed_prompt => |prompt| try restoreFailedPrompt(app, prompt),
                 }
             }
 
             lifecycle_cleanup_attempted = true;
             try handlers.tool_lifecycle.finish_batch(app.alloc);
+        }
+
+        /// Puts a failed prompt back into an empty composer. A draft typed
+        /// while the turn retried stays, and the prompt is not restored.
+        fn restoreFailedPrompt(app: *App, prompt: []const u8) !void {
+            if (giveBackBorrowedComposer(app)) app.shell.render_requests.request(.footer);
+            if (app.input_runtime.edit_state.input.items.len > 0) {
+                debug_trace.logf("worker", "event=restore_failed_prompt_skipped reason=composer_occupied", .{});
+                return;
+            }
+            try app.input_runtime.textReplacementState().replace(app.alloc, prompt);
+            app.shell.render_requests.request(.footer);
+        }
+
+        /// Closes the `/effort` menu or the model picker that holds the
+        /// composer as its query, and gives back the draft it set aside, so a
+        /// failed prompt meets the person's real draft. True when one closed.
+        fn giveBackBorrowedComposer(app: *App) bool {
+            if (comptime !@hasDecl(@TypeOf(app.input_runtime), "cancelEffortMenu")) return false;
+            var closed = app.input_runtime.cancelEffortMenu(app.alloc, "failed_prompt_restored");
+            if (comptime @hasField(App, "model_cache")) {
+                if (app.model_cache.menu.active) {
+                    debug_trace.logf("worker", "model menu closed and its query cleared reason=failed_prompt_restored query_bytes={d}", .{app.input_runtime.edit_state.input.items.len});
+                    app.model_cache.closeMenu();
+                    app.input_runtime.inputResetState().clearCurrent(app.alloc);
+                    closed = true;
+                }
+            }
+            if (app.input_runtime.restoreShortcutModelPickerDraft(app.alloc)) closed = true;
+            return closed;
         }
 
         /// Replaces what the TUI showed of an answer attempt that restarts:
@@ -3102,6 +3110,24 @@ test "core.app_worker_runtime assistant chunk trace is metadata only" {
     ) != null);
     try std.testing.expect(std.mem.find(u8, trace, "chunk_bytes=25") != null);
     try std.testing.expect(std.mem.find(u8, trace, secret) == null);
+}
+
+test "core.app_worker_runtime a failed prompt that closes the /effort menu over a draft redraws the footer and keeps the draft" {
+    const alloc = std.testing.allocator;
+    var app = FakeApp.init(alloc);
+    defer app.deinit();
+    try app.input_runtime.textReplacementState().replace(alloc, "my draft");
+    const levels = [_]types.ReasoningEffort{types.ReasoningEffort.literal("low")};
+    try app.input_runtime.openEffortMenu(alloc, "test/model", .{ .reasoning_efforts = .fromSlice(&levels) }, .auto);
+    try app.input_runtime.textReplacementState().replace(alloc, "l");
+    app.shell.render_requests = .{};
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("failed prompt") });
+
+    try tickNoop(&app);
+
+    try std.testing.expect(!app.input_runtime.effort_menu.active);
+    try std.testing.expectEqualStrings("my draft", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 }
 
 test "core.app_worker_runtime applies turn token input as absolute set" {

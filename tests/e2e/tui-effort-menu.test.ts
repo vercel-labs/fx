@@ -977,3 +977,94 @@ test.skipIf(!tmuxAvailable())("on a custom connection, an effort the model does 
     f.close();
   }
 }, TIMEOUT);
+
+// Other menus hold the composer as their query too: Help, Settings, the
+// session list, the MCP list, the command skills menu, and the model picker.
+// Under each, the composer text is only that query.
+
+test.skipIf(!tmuxAvailable())("in the /help menu, a pasted image path stays query text and the next prompt carries no image", async () => {
+  const current = await launch();
+  const { session, gateway } = current;
+  const image = join(current.root, "workspace", "secret.png");
+  writeFileSync(image, Buffer.from(ONE_PIXEL_PNG, "base64"));
+  await session.sendText("/help");
+  await session.waitForText("Commands", 5_000);
+  await bracketPaste(session, image);
+  await session.waitForPane((pane) => pane.includes("secret.png") && !pane.includes("[Image 1]"), 5_000);
+  await session.sendKeys("Escape");
+  await session.waitForPane((pane) => !pane.includes("Commands ") && /^┃ *$/m.test(pane), 5_000);
+  await session.sendText("hello");
+  await session.waitForText("ANSWER", 10_000);
+  await session.waitForComposer(10_000);
+  const chats = gateway.requests.filter((request) => request.body.includes("\"prompt\""));
+  expect(chats.some((request) => request.body.includes("hello"))).toBe(true);
+  expect(chats.every((request) => userImages(request.body) === 0)).toBe(true);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("in the /help menu, Space after a model name switches no model", async () => {
+  const current = await launch();
+  const { session } = current;
+  await session.sendText("/help");
+  await session.waitForText("Commands", 5_000);
+  await session.sendLiteral(`/model ${PLAIN_MODEL}`);
+  await session.waitForPane((pane) => pane.includes(`┃ /model ${PLAIN_MODEL}`), 5_000);
+  await session.sendLiteral(" x");
+  await session.waitForPane((pane) => pane.includes(`┃ /model ${PLAIN_MODEL} x`) && pane.includes("Commands "), 5_000);
+  await session.sendKeys("Escape");
+  await session.waitForPane((pane) => !pane.includes("Commands "), 5_000);
+  const pane = await session.capturePane();
+  expect(pane).not.toContain("Switched to");
+  expect(pane).toMatch(/^auto · thinker/m);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("in the /help menu, a pasted $skill opens no skill list, so one Esc closes the menu", async () => {
+  const current = await launch({
+    prepare: (workspace) => {
+      const dir = join(workspace, ".agents", "skills", "demo");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "SKILL.md"), "---\nname: demo\ndescription: A skill for the menu test\n---\n\nbody\n");
+    },
+  });
+  const { session } = current;
+  await session.sendText("/help");
+  await session.waitForText("Commands", 5_000);
+  await bracketPaste(session, "$demo");
+  await session.waitForPane((pane) => pane.includes("Commands ") && /^┃ \$demo$/m.test(pane), 5_000);
+  await session.sendKeys("Escape");
+  // No skill list waits under the menu to show once it closes.
+  await session.waitForPane((pane) => !pane.includes("Commands ") && !pane.includes("Skills ") && /^┃ *$/m.test(pane), 5_000);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the open model list and stays in the composer", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let attempts = 0;
+  const current = await launch({
+    respond: (body) => {
+      if (!body.includes("first question")) return fakeGatewayFinalText("ANSWER");
+      attempts += 1;
+      // A dropped stream, which fx resends, then a reply no retry can fix.
+      if (attempts === 1) return held.then(() => new Response("", { headers: { "content-type": "text/event-stream" } }));
+      return new Response(`data: ${"[".repeat(300)}${"]".repeat(300)}\n\n`, { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  const { session } = current;
+  await session.sendText("first question");
+  await session.waitForText("Thinking", 10_000);
+  await session.sendKeys("C-p");
+  await session.waitForText("Models", 5_000);
+  await session.sendLiteral("pla");
+  await session.waitForPane((pane) => pane.includes("Models 1") && /^┃ pla$/m.test(pane), 5_000);
+  release();
+  await session.waitForPane((pane) => /^┃ first question$/m.test(pane) && !pane.includes("Models "), 20_000);
+  expect(attempts).toBe(2);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await session.sendKeys("C-u");
+  await quit(current);
+}, TIMEOUT);
