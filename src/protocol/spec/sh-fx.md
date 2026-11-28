@@ -121,8 +121,8 @@ fx's ACP server puts its extra data under `_meta.fx.<key>` today, and it reads t
 | `_meta.fx.steering` | the `session/prompt` response to a steer | `sh.fx/steeringDelivery` | `_meta` key | How the steer fared in the turn that received it: `absorbed` or `dropped` |
 | `_meta.fx.steering` | a `user_message_chunk` update that shows a steer | `sh.fx/steerInput` | `_meta` key | The steer's request id and input id |
 | `_meta.fx.steer` | `session/prompt` params | `sh.fx/steer` | `_meta` key | Makes a prompt sent during a running turn a steer. A section that says what it will define is not written yet |
-| `_meta.fx.hooksVersion` | the `session/new`, `session/load`, and `session/resume` responses | `sh.fx/hooks` | capability | That fx supports hooks, now listed in `agentCapabilities` |
-| `_meta.fx.hooks` | `session/new`, `session/load`, and `session/resume` params | `sh.fx/hooks` | `_meta` key | The client's hook settings, such as `captureContent` |
+| `_meta.fx.hooksVersion` | the `session/new`, `session/load`, `session/resume`, and `libfx/new` responses | `sh.fx/hooks` | capability | That fx supports hooks, now listed in `agentCapabilities` |
+| `_meta.fx.hooks` | `session/new`, `session/load`, `session/resume`, and `libfx/new` params | `sh.fx/hooks` | `_meta` key | The client's hook settings, such as `captureContent` |
 | `_meta.fx.permissionMode` | each value of the `mode` config option | `sh.fx/permissionMode` | `_meta` key | The permission mode that the session mode applies, with fx's original names, such as `yolo` for full access |
 | `_meta.fx.modelResponseRecovery` | `session_info_update` during a running turn | `sh.fx/modelResponseRecovery` | `_meta` key | The live retry status of a model request in a running turn: its state and attempt, plus its cause, need, and message when the status has them. Null clears it |
 | `_meta.fx.toolCall` | `tool_call` updates | `sh.fx/toolCall` | `_meta` key | Whether the call is fx's own bookkeeping step, and the server and tool name of an MCP call |
