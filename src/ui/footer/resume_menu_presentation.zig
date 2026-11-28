@@ -262,7 +262,7 @@ const OpeningMark = struct {
 
     const label = "Opening…";
     /// `row_text.appendLoadingMarker`'s two columns.
-    const marker_width: usize = 2;
+    const marker_width = row_text.loading_marker_width;
 
     fn width() usize {
         return marker_width + display_width.visibleWidth(label);
