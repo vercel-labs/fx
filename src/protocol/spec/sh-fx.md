@@ -70,7 +70,7 @@ After `initialize`, these rules apply to the connection:
 - A client calls an extension's methods only when fx's list names the extension. fx answers a method it doesn't support with the JSON-RPC error `-32601`, "Method not found".
 - Each side ignores the names it doesn't know in the other side's list.
 
-Each extension's section defines its capabilities, which `AgentCapabilitiesMeta` and `ClientCapabilitiesMeta` in `sh-fx.schema.json` also list. The steering section defines `sh.fx/promptDelivery` and `sh.fx/hostSteering`, the following section defines `sh.fx/logPosition` and `sh.fx/sessionClients`, and the status section defines `sh.fx/sessionState` and `sh.fx/listChanges`. The table in "Keys in use today" names two more that replace fields fx uses today, `sh.fx/hooks` and `sh.fx/hostTools`, which later sections define.
+Each extension's section defines its capabilities, which `AgentCapabilitiesMeta` and `ClientCapabilitiesMeta` in `sh-fx.schema.json` also list. The steering section defines `sh.fx/promptDelivery` and `sh.fx/hostSteering`, the following section defines `sh.fx/follow`, `sh.fx/logPosition`, and `sh.fx/sessionClients`, and the status section defines `sh.fx/sessionState` and `sh.fx/listChanges`. The table in "Keys in use today" names two more that replace fields fx uses today, `sh.fx/hooks` and `sh.fx/hostTools`, which later sections define.
 
 ## Extensions
 
@@ -180,9 +180,9 @@ A session can be open on several connections at once, which ACP v2's [session se
 - `session/load` replays the whole session, then the updates that the running turn has sent so far, then live updates.
 - `session/resume` sends live updates from that point on. It serves only a client that has every saved turn. Any other client uses `session/load` with its position, as under "Catching up".
 
-Joining needs no capability, so a client that knows only ACP can follow a session.
+Joining needs no capability, so a client that knows only ACP can follow a session. fx lists the `sh.fx/follow` capability, and a client lists it to receive `sh.fx/cwd`, which the answer to the join carries.
 
-While the session is open on another connection, fx keeps the session's `cwd`, `additionalDirectories`, and `mcpServers`, and doesn't use the ones in the joining client's request. The response's `_meta` gives the session's folder as `sh.fx/cwd`. A `systemPrompt` in a `session/load` or `session/resume` request that differs from the session's prompt replaces it from the next turn, for every client. Today fx reads `systemPrompt` only on `session/new`.
+While the session is open on another connection, fx keeps the session's `cwd`, `additionalDirectories`, and `mcpServers`, and doesn't use the ones in the joining client's request. A client that lists `sh.fx/follow` gets the session's folder in the `_meta` of the response, as `sh.fx/cwd`, and fx sends it to no other client. A `systemPrompt` in a `session/load` or `session/resume` request that differs from the session's prompt replaces it from the next turn, for every client. Today fx reads `systemPrompt` only on `session/new`.
 
 Every client of a session may send prompts. A prompt that arrives while a turn runs follows "Steering and queued prompts", and fx keeps one order for the input of all clients.
 
@@ -206,7 +206,23 @@ To catch up, the client sends the position in the `_meta` of `session/load` as `
 | `"after_position"` | fx replayed the turns saved after the position |
 | `"full"` | fx didn't know the position and replayed the whole session |
 
-The client keeps the messages it holds when the answer's `sh.fx/replay` is `"after_position"`, and drops them when it is `"full"`. So the value must match what fx sent: after a `"full"` replay, a kept copy gives the client every turn twice, and after an `"after_position"` replay, a dropped copy misses the turns before the position. A `sh.fx/replayFrom` that is not an object with a `position` string fails with `-32602`.
+The client keeps the messages it holds when the answer's `sh.fx/replay` is `"after_position"`, and drops them when it is `"full"`. So the value must match what fx sent: after a `"full"` replay, a kept copy gives the client every turn twice, and after an `"after_position"` replay, a dropped copy misses the turns before the position. A `sh.fx/replayFrom` that is not an object with a non-empty `position` string fails with `-32602`.
+
+A client that follows sessions lists `sh.fx/follow` and `sh.fx/logPosition` in `initialize`:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "initialize",
+  "params": {
+    "protocolVersion": 1,
+    "clientCapabilities": {
+      "_meta": { "sh.fx/follow": {}, "sh.fx/logPosition": {} }
+    }
+  }
+}
+```
 
 For example, a client that comes back after a lost connection sends:
 
@@ -242,7 +258,7 @@ After the replay, fx answers:
 
 `tests/tla/acp/AcpFollow.tla` models the joins, the folder, the position and replay rules, the close rule, a client's copy and its loss, compactions while connections have the session open, and stable message ids (a replayed message keeps the id it had when it was live). TLC checks that every connection that has the session open holds exactly its saved turns, with no gap and no repeat. Its `Today` configs show where fx breaks them now.
 
-The model leaves out these parts of this section: the `systemPrompt` rule; `additionalDirectories` and `mcpServers`, since the model has only the folder; one input order for all clients; the running turn's partial updates; `updatedAt` in `session_info_update`; and capability gating for `sh.fx/logPosition`, since every client in the model catches up.
+The model leaves out these parts of this section: the `systemPrompt` rule; `additionalDirectories` and `mcpServers`, since the model has only the folder; one input order for all clients; the running turn's partial updates; `updatedAt` in `session_info_update`; and capability gating for `sh.fx/logPosition` and `sh.fx/follow`, since every client in the model catches up and follows.
 
 #### Prompts from other clients
 
@@ -446,6 +462,7 @@ The keys and capabilities move with the method names, under the same rules: for 
 | `ClientId` | The id that fx gives a connection: `sh.fx/clientId`, `sh.fx/client`, and the `clientId` of a session client |
 | `SessionClient` | One entry of the list of clients that have a session open |
 | `ClientsUpdateParams` | The params of `_sh.fx/session/clients_update` |
+| `Cwd` | The value of `sh.fx/cwd` in the `_meta` of a `session/load` or `session/resume` response to a client that lists `sh.fx/follow`: the session's folder |
 | `SessionState` | The value of `sh.fx/state`: `running`, `requires_action`, or `idle` |
 | `SessionStateUpdate` | The `update` of `_sh.fx/session/state_update`, a part of ACP's `StateUpdate` |
 | `SessionStateUpdateParams` | The params of `_sh.fx/session/state_update` |

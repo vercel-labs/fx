@@ -77,6 +77,13 @@ const MUTANTS: Mutant[] = [
     expect: "CloseOnlyDetaches",
   },
   {
+    id: "last-close-drops-turn",
+    note: "the last connection to close drops a running turn instead of saving it, which the sh.fx rules forbid",
+    from: `       THEN /\\ running' = FALSE\n            /\\ saved' = Append(saved, turnsRun)`,
+    to: `       THEN /\\ running' = FALSE\n            /\\ saved' = saved`,
+    expect: "LastCloseSaves",
+  },
+  {
     id: "replay-unsaid",
     note: "a load doesn't say how it replayed",
     from: `replay |-> label,`,
@@ -100,7 +107,7 @@ const MUTANTS: Mutant[] = [
 ];
 
 const SPEC_FILES = ["AcpFollow.tla", "MCAcpFollow.tla", "MCAcpFollow.cfg"];
-const ACTION_PROPERTIES = new Set(["JoinWorks", "KeepsFolder", "CloseOnlyDetaches"]);
+const ACTION_PROPERTIES = new Set(["JoinWorks", "KeepsFolder", "CloseOnlyDetaches", "LastCloseSaves"]);
 
 /// Checks a mutant against its target property alone, so a kill shows that
 /// property catches the mistake whichever one TLC would check first.

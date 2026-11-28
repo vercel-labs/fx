@@ -1146,7 +1146,7 @@ test "the Schema section lists each type of sh-fx.schema.json once" {
     };
     const parsed = try parseSpecFile(fx_schema);
     defer parsed.deinit();
-    const defs = field(parsed.value, "$defs") orelse return error.TestUnexpectedResult;
+    const defs = try requireField(parsed.value, fx_schema.path, "$defs");
 
     var listed: [64][]const u8 = undefined;
     var count: usize = 0;
@@ -1204,7 +1204,7 @@ fn tableValues(doc: []const u8, comptime header: []const u8, out: [][]const u8) 
 test "the value tables in sh-fx.md give the values of the schema's enums" {
     const parsed = try parseSpecFile(fx_schema);
     defer parsed.deinit();
-    const defs = field(parsed.value, "$defs") orelse return error.TestUnexpectedResult;
+    const defs = try requireField(parsed.value, fx_schema.path, "$defs");
     const tables = .{
         .{ "| `sh.fx/delivery` |", "PromptDelivery" },
         .{ "| `sh.fx/steeringDelivery` |", "SteeringDelivery" },
@@ -1224,6 +1224,58 @@ test "the value tables in sh-fx.md give the values of the schema's enums" {
         for (want.array.items, values) |value, got| {
             try std.testing.expect(value == .string);
             try std.testing.expectEqualStrings(value.string, got);
+        }
+    }
+}
+
+test "sh-fx.md says a replayFrom position is a non-empty string, as LogPosition requires" {
+    const parsed = try parseSpecFile(fx_schema);
+    defer parsed.deinit();
+    const defs = try requireField(parsed.value, fx_schema.path, "$defs");
+    const log_position = try requireField(defs, fx_schema.path, "LogPosition");
+    const min_length = try requireField(log_position, fx_schema.path, "minLength");
+    try std.testing.expect(min_length == .integer and min_length.integer == 1);
+    if (std.mem.find(u8, fx_spec.bytes, "a non-empty `position` string") == null) {
+        std.debug.print("sh-fx.md does not say a replayFrom position is a non-empty string\n", .{});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "sh.fx/cwd has a schema type: the session folder, a non-empty string" {
+    const parsed = try parseSpecFile(fx_schema);
+    defer parsed.deinit();
+    const defs = try requireField(parsed.value, fx_schema.path, "$defs");
+    const cwd = try requireField(defs, fx_schema.path, "Cwd");
+    try std.testing.expectEqualStrings("string", try requireStringField(cwd, fx_schema.path, "type"));
+    const min_length = try requireField(cwd, fx_schema.path, "minLength");
+    try std.testing.expect(min_length == .integer and min_length.integer == 1);
+}
+
+test "both capability maps list sh.fx/follow as a capability object" {
+    const parsed = try parseSpecFile(fx_schema);
+    defer parsed.deinit();
+    const defs = try requireField(parsed.value, fx_schema.path, "$defs");
+
+    for ([_][]const u8{ "AgentCapabilitiesMeta", "ClientCapabilitiesMeta" }) |type_name| {
+        const def = try requireField(defs, fx_schema.path, type_name);
+        const properties = try requireField(def, fx_schema.path, "properties");
+        const follow = field(properties, "sh.fx/follow") orelse {
+            std.debug.print("{s} does not list sh.fx/follow\n", .{type_name});
+            return error.TestUnexpectedResult;
+        };
+        try std.testing.expectEqualStrings("#/$defs/Capability", try requireStringField(follow, fx_schema.path, "$ref"));
+    }
+}
+
+test "sh-fx.md defines sh.fx/follow in the following section and says which client gets sh.fx/cwd" {
+    const phrases = [_][]const u8{
+        "the following section defines `sh.fx/follow`",
+        "A client that lists `sh.fx/follow` gets the session's folder",
+    };
+    for (phrases) |phrase| {
+        if (std.mem.find(u8, fx_spec.bytes, phrase) == null) {
+            std.debug.print("sh-fx.md does not say: {s}\n", .{phrase});
+            return error.TestUnexpectedResult;
         }
     }
 }

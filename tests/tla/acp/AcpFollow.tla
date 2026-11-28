@@ -57,8 +57,6 @@ NoObs == [op |-> "none", conn |-> "none", ok |-> TRUE, replay |-> "none", cwd |-
 \* has lost its messages.
 Client == [open |-> FALSE, has |-> <<>>, pos |-> NoPos, lost |-> FALSE]
 
-Range(s) == {s[k] : k \in DOMAIN s}
-
 VARIABLES
     saved,      \* the turns in the session's log, in order
     running,    \* whether a turn runs
@@ -227,4 +225,9 @@ KeepsFolder ==
 \* connection has the session open.
 CloseOnlyDetaches ==
     [][(last'.op = "close" /\ OpenElsewhere(last'.conn)) => running' = running]_vars
+
+\* The last connection to close a running turn saves it, so the turn is in the
+\* log, and every connection that has the session open holds it.
+LastCloseSaves ==
+    [][(last'.op = "close" /\ running /\ ~OpenElsewhere(last'.conn)) => (~running' /\ saved' = Append(saved, turnsRun))]_vars
 =============================================================================
