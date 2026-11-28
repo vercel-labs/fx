@@ -519,7 +519,7 @@ const TableFailure = struct {
 /// Splits the rows of a table in sh-fx.md into cells and returns how many rows it has. A line with a bar
 /// is checked as a row, except the header and the separator line. A line with no bar is text and is
 /// skipped, unless it directly follows a table line: GitHub Markdown reads it as a row, so it fails.
-/// An empty line ends the table.
+/// A line of only spaces or tabs ends the table.
 fn splitTable(
     comptime cells_per_row: usize,
     table: []const u8,
@@ -530,7 +530,7 @@ fn splitTable(
     var in_table = false;
     var lines = std.mem.splitScalar(u8, table, '\n');
     while (lines.next()) |line| {
-        if (std.mem.trim(u8, line, " ").len == 0) {
+        if (std.mem.trim(u8, line, " \t").len == 0) {
             in_table = false;
             continue;
         }
@@ -540,7 +540,8 @@ fn splitTable(
             return error.MalformedTableRow;
         }
         in_table = true;
-        if (std.mem.startsWith(u8, line, "| Today |") or std.mem.startsWith(u8, line, "| --- |")) continue;
+        const row = std.mem.trimStart(u8, line, " \t");
+        if (std.mem.startsWith(u8, row, "| Today |") or std.mem.startsWith(u8, row, "| --- |")) continue;
         if (count == rows.len) return error.TableTooLong;
         const cells = tableRowCells(cells_per_row, line) orelse {
             failure.line = line;
@@ -995,14 +996,57 @@ test "a keys table with no rows fails" {
 /// What a backticked span of sh-fx.md is, before its name is checked.
 const SpecSpanKind = enum { skip, method, key, other };
 
-/// Sorts a backticked span of sh-fx.md. The bare prefixes and the `<placeholder>` forms are skipped.
-/// Any other span that starts with `_sh.fx/` or `sh.fx/` is a name to check, even when it ends in `/`.
+/// Sorts the shown text of a backticked span of sh-fx.md. The bare prefixes and the `<placeholder>`
+/// forms are skipped. Any other span whose text starts with `_sh.fx/` or `sh.fx/`, after any
+/// whitespace, is a name to check, even when it ends in `/`. Whitespace that Markdown shows then fails
+/// the check, since no name may hold it.
 fn specSpanKind(span: []const u8) SpecSpanKind {
     if (std.mem.eql(u8, span, "sh.fx/") or std.mem.eql(u8, span, "_sh.fx/")) return .skip;
-    if (std.mem.findScalar(u8, span, '<') != null) return .skip;
-    if (std.mem.startsWith(u8, span, "_sh.fx/")) return .method;
-    if (std.mem.startsWith(u8, span, "sh.fx/")) return .key;
+    const text = std.mem.trim(u8, span, " \t\r\n");
+    if (std.mem.findScalar(u8, text, '<') != null) return .skip;
+    if (std.mem.startsWith(u8, text, "_sh.fx/")) return .method;
+    if (std.mem.startsWith(u8, text, "sh.fx/")) return .key;
     return .other;
+}
+
+/// The text of a code span as Markdown shows it (CommonMark 6.1): line endings count as spaces, and
+/// one space is stripped from each end only when both ends are spaces and the text is not all spaces.
+/// A line ending stays in the result, since a name with any whitespace breaks the naming rules.
+fn codeSpanShown(text: []const u8) []const u8 {
+    if (text.len < 2) return text;
+    if (!isCodeSpanSpace(text[0]) or !isCodeSpanSpace(text[text.len - 1])) return text;
+    for (text) |byte| {
+        if (!isCodeSpanSpace(byte)) return text[1 .. text.len - 1];
+    }
+    return text;
+}
+
+fn isCodeSpanSpace(byte: u8) bool {
+    return byte == ' ' or byte == '\n' or byte == '\r';
+}
+
+/// A code span of sh-fx.md's prose: its text between the backticks, and where the prose goes on after it.
+const CodeSpan = struct { text: []const u8, end: usize };
+
+/// Finds the next code span in `prose` at or after `start`, as CommonMark reads one: a run of
+/// backticks opens it, and the next run of the same length closes it. Returns null when no backtick
+/// is left. A run that is never closed is an error, since the scan would skip names after it.
+fn nextCodeSpan(prose: []const u8, start: usize) error{UnmatchedBacktick}!?CodeSpan {
+    const open = std.mem.findScalarPos(u8, prose, start, '`') orelse return null;
+    const open_end = backtickRunEnd(prose, open);
+    var at = open_end;
+    while (std.mem.findScalarPos(u8, prose, at, '`')) |close| {
+        const close_end = backtickRunEnd(prose, close);
+        if (close_end - close == open_end - open) return .{ .text = prose[open_end..close], .end = close_end };
+        at = close_end;
+    }
+    return error.UnmatchedBacktick;
+}
+
+fn backtickRunEnd(prose: []const u8, start: usize) usize {
+    var end = start;
+    while (end < prose.len and prose[end] == '`') end += 1;
+    return end;
 }
 
 /// Returns the lines of `doc` outside its fenced code blocks, each followed by a newline. A line that
@@ -1036,19 +1080,17 @@ fn checkBacktickedNames(allocator: std.mem.Allocator, doc: []const u8) !usize {
         else => return err,
     };
     defer allocator.free(prose);
-    // An unmatched backtick would flip which spans count as code for the rest of the file and skip
-    // names without a word, so it fails the scan instead.
-    if (std.mem.count(u8, prose, "`") % 2 != 0) {
-        std.debug.print("sh-fx.md has an unmatched backtick outside its fenced blocks\n", .{});
-        return error.TestUnexpectedResult;
-    }
     var names: usize = 0;
-    var spans = std.mem.splitScalar(u8, prose, '`');
-    var inside = false;
-    while (spans.next()) |raw_span| : (inside = !inside) {
-        if (!inside) continue;
-        // Markdown drops the space at each end of a code span, so the name is checked as it shows.
-        const span = std.mem.trim(u8, raw_span, " \t");
+    var at: usize = 0;
+    while (true) {
+        const next = nextCodeSpan(prose, at) catch {
+            std.debug.print("sh-fx.md has an unmatched backtick outside its fenced blocks\n", .{});
+            return error.TestUnexpectedResult;
+        };
+        const code = next orelse break;
+        at = code.end;
+        // The name is checked as Markdown shows it.
+        const span = codeSpanShown(code.text);
         const ok = switch (specSpanKind(span)) {
             .skip, .other => continue,
             .method => isMethodName(span),
