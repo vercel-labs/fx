@@ -228,4 +228,9 @@ ClosedQuiet == \A c \in Conns : ~open[c] => chan[c] = <<>>
 
 \* A session/cancel that comes from a client with the session open stops the turn.
 StopEffect == [][ (\E c \in Conns : open[c] /\ turn # None /\ Cancel(c)) => turn' = None ]_vars
+
+\* A session/cancel from a client that has closed the session does not change
+\* the turn: the client doesn't have the session open, so fx ignores its stop.
+\* (An action property: it is checked on every step.)
+ClosedNoStop == [][ (\E c \in Conns : ~open[c] /\ Cancel(c)) => UNCHANGED turn ]_vars
 =============================================================================
