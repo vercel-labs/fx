@@ -6,6 +6,9 @@ const skill_runtime = @import("../../skills/skill_runtime.zig");
 const skill_contract = @import("../../skills/skill_contract.zig");
 const skill_invocation = @import("../../skills/skill_invocation.zig");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
+// libfx's kernel loads no skills; its hosts send skills as instructions and host tools.
+const skills_built = !build_options.libfx_kernel;
 const agent_steps = @import("../../config/agent_steps.zig");
 const context_limits = @import("../../config/context_limits.zig");
 const model_capabilities = @import("../../config/model_capabilities.zig");
@@ -7184,11 +7187,11 @@ fn processQueuedPromptInner(
             return;
         }
     }
-    var skill_section = try prepareSkillCatalog(arena, deps, config, request_capabilities.context_window);
-    defer if (skill_section) |*section| section.deinit(arena);
+    var skill_section: ?skill_runtime.BoundedPromptSection = if (skills_built) try prepareSkillCatalog(arena, deps, config, request_capabilities.context_window) else null;
+    defer if (skills_built) if (skill_section) |*section| section.deinit(arena);
     var explicit_section: ?skill_invocation.ExplicitPromptSection = null;
-    defer if (explicit_section) |*section| section.deinit(arena);
-    if (skill_section != null or config.skill_bindings.len > 0) {
+    defer if (skills_built) if (explicit_section) |*section| section.deinit(arena);
+    if (skills_built and (skill_section != null or config.skill_bindings.len > 0)) {
         explicit_section = load_explicit: while (true) {
             const prepared = skill_invocation.buildExplicitPromptSection(arena, config.skill_catalog, job.prompt, config.skill_bindings, config.context_limits, config.cancel_flag) catch |err| {
                 if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;

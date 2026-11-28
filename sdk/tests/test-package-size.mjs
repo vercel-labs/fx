@@ -21,6 +21,10 @@
 // get MCP through sdk/mcp.js, and the TLS client that engine needs; the
 // addon's model requests go through the host's fetch.
 //
+// It also checks that they leave out fx's own native features: terminals,
+// the subagent runtime, the skill loader, workspace capture, and command
+// planning and execution. libfx hosts bring their own tools.
+//
 //   node sdk/tests/test-package-size.mjs <libfx.tgz> --native-dir <dir> [--print]
 //
 // --print prints the measured sizes as budgets JSON instead of checking them.
@@ -60,6 +64,20 @@ for (const { text, source } of leftOutOfLibfx) {
   assert.ok(code.includes(text), `${source} no longer contains "${text}"; use other text from that area`);
 }
 const withLeftOut = [];
+const nativeFeatureTexts = [
+  { text: "the login shell could not start", source: "src/core/terminal/shell_snapshot.zig" },
+  { text: "UnsupportedTerminalSchema", source: "src/core/terminal/store.zig" },
+  { text: "Runtime context: your subagents. Each keeps its own conversation until you close it.", source: "src/core/subagent/tool_host.zig" },
+  { text: "Skills provide task instructions. Use named skills and clearly matching skills before substantive work.", source: "src/core/skills/skill_runtime.zig" },
+  { text: "UnsupportedIndex", source: "src/core/workspace/capture_store.zig" },
+  { text: "fx did not run this command: the shell startup files changed after it was approved. Request it again to ask for approval.", source: "src/core/execution/command_runner.zig" },
+  { text: "--decorate=short", source: "src/core/shell_command/command_effect.zig" },
+];
+for (const { text, source } of nativeFeatureTexts) {
+  const code = await readFile(new URL(`../../${source}`, import.meta.url), "utf8");
+  assert.ok(code.includes(text), `${source} no longer contains "${text}"; use other text from that area`);
+}
+const withNativeFeatures = [];
 
 async function unpackedBytes(dir) {
   let total = 0;
@@ -90,6 +108,7 @@ try {
   const coreWasm = await readFile(join(libfx.dir, "fx-core.wasm"));
   for (const { text } of fullKernelOnly) if (coreWasm.includes(text)) withFullKernel.push(`fx-core.wasm: "${text}"`);
   for (const { text } of leftOutOfLibfx) if (coreWasm.includes(text)) withLeftOut.push(`fx-core.wasm: "${text}"`);
+  for (const { text } of nativeFeatureTexts) if (coreWasm.includes(text)) withNativeFeatures.push(`fx-core.wasm: "${text}"`);
 } finally {
   await rm(libfx.dir, { recursive: true, force: true });
 }
@@ -132,6 +151,7 @@ for (const [name, path] of Object.entries(nativeTarballs(nativeDir))) {
   for (const text of toolDescriptions) if (addon.includes(text)) withTools.push(`${name}: "${text}"`);
   for (const { text } of fullKernelOnly) if (addon.includes(text)) withFullKernel.push(`${name}: "${text}"`);
   for (const { text } of leftOutOfLibfx) if (addon.includes(text)) withLeftOut.push(`${name}: "${text}"`);
+  for (const { text } of nativeFeatureTexts) if (addon.includes(text)) withNativeFeatures.push(`${name}: "${text}"`);
   if (addon.includes("FX_TRACE_SCOPES")) withTrace.push(name);
   await rm(platform.dir, { recursive: true, force: true });
 }
@@ -140,6 +160,7 @@ assert.deepEqual(withTrace, [], `a native addon contains the trace log's environ
 assert.deepEqual(withTools, [], `a native addon contains fx's built-in tools; build it with builtin_tools false:\n${withTools.join("\n")}`);
 assert.deepEqual(withFullKernel, [], `libfx holds code that only the full ACP kernel runs; build it with libfx_kernel true:\n${withFullKernel.join("\n")}`);
 assert.deepEqual(withLeftOut, [], `libfx holds fx's own MCP engine or TLS client, which it never runs; gate them on the libfx kernel:\n${withLeftOut.join("\n")}`);
+assert.deepEqual(withNativeFeatures, [], `libfx holds fx's own native features, which it never runs; gate them on the libfx kernel:\n${withNativeFeatures.join("\n")}`);
 
 if (process.argv.includes("--print")) {
   console.log(JSON.stringify(measured, null, 2));

@@ -430,7 +430,7 @@ fn addWasmArtifact(
     // `FX_TRACE*`; only the term surface runs the full app, and the SDK tests
     // turn tracing on there through `env:`.
     wasm_options.addOption(bool, "trace_log", surface == .term);
-    wasm_options.addOption(bool, "builtin_tools", true);
+    wasm_options.addOption(bool, "builtin_tools", surface == .term);
     wasm_options.addOption(bool, "libfx_kernel", surface == .core);
 
     const wasm_root = switch (surface) {
