@@ -332,16 +332,18 @@ class DevReleaseStepTests(unittest.TestCase):
         (self.root / "answers.json").write_text(json.dumps(answers), encoding="utf-8")
 
     def channel(self, dev_json: list[str], **env: str) -> subprocess.CompletedProcess[str]:
-        return self.run_step("publish", CHANNEL_STEP, dev_json, REPO="vercel-labs/fx", RUN_ID=THIS_RUN, **env)
+        return self.run_step("publish", CHANNEL_STEP, dev_json, REPO="vercel-labs/fx", **env)
 
     def test_channel_is_the_newest_publish_that_pointed_it(self) -> None:
-        # Run 803 started later but pointed the channel earlier than run 802.
+        # GitHub lists the newest run first. Run 803 started later but pointed
+        # the channel earlier than run 802, and run 799 pointed it before both.
         self.runs_answer({
             THIS_RUN: (BUILD_SHA, None, "skipped"),
             "803": ("3" * 40, "2026-11-28T12:00:00Z", "success"),
             "802": (OLD_SHA, "2026-11-28T12:05:00Z", "success"),
             "801": ("4" * 40, "2026-11-28T13:00:00Z", "skipped"),
             "800": ("5" * 40, None, "skipped"),
+            "799": ("6" * 40, "2026-11-28T11:00:00Z", "success"),
         })
         result = self.channel([BUILD_SHA])
         self.assertEqual(result.returncode, 0, result.stderr)

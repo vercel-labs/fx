@@ -252,14 +252,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
         run: |
           set -uo pipefail
           channel_sha=""
           latest=""
           runs=$(gh api "repos/${REPO}/actions/workflows/dev-release.yml/runs?event=schedule&per_page=30" --jq '.workflow_runs[] | "\(.id) \(.head_sha)"') || runs=""
           while read -r id sha; do
-            if [ -z "$id" ] || [ "$id" = "$RUN_ID" ]; then
+            if [ -z "$id" ]; then
               continue
             fi
             pointed_at=$(gh api "repos/${REPO}/actions/runs/${id}/jobs?per_page=100" --jq '.jobs[] | select(.name == "publish") | .steps[] | select(.name == "Point dev channel at this commit" and .conclusion == "success") | .completed_at') || continue
