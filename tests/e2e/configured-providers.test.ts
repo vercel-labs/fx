@@ -2161,7 +2161,97 @@ describe("custom connection command auth", () => {
       f.close();
     }
   }, 25000);
+
+  test("14. SIGHUP while waiting for helper ends fx by SIGHUP and ends what the helper started", async () => {
+    const f = fixture();
+    const pids = helperPidFiles(f.home);
+    try {
+      connection(f).auth = { type: "command", command: [installChildStartingHelper(f.home, pids)] };
+      f.save();
+      const env = Object.fromEntries(Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0" })).filter((entry): entry is [string, string] => entry[1] !== undefined));
+      const child = Bun.spawn([FX_BIN, "ask", "--no-save", "hello"], { cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+
+      expect(await waitForHelperPids(pids, 5000)).toBe(true);
+      // Nothing in `fx ask` handles SIGHUP, so it reaches fx at its default,
+      // which a run in flight passes on to the helper's group.
+      child.kill("SIGHUP");
+      const exitedInTime = await Promise.race([child.exited.then(() => true), Bun.sleep(10000).then(() => false)]);
+      if (!exitedInTime) {
+        child.kill("SIGKILL");
+        throw new Error("SIGHUP did not end fx ask while waiting for command auth helper");
+      }
+      expect(child.signalCode).toBe("SIGHUP");
+      expect(await waitForCondition(() => !processRuns(pids.helper!) && !processRuns(pids.child!), 3000)).toBe(true);
+    } finally {
+      killHelperPids(pids);
+      f.close();
+    }
+  }, 25000);
+
+  for (const ending of ["SIGTERM", "SIGHUP", "terminal close"] as const) {
+    test.skipIf(!tmuxAvailable())(`15. TUI ${ending} while a helper runs ends what the helper started`, async () => {
+      const f = fixture();
+      const pids = helperPidFiles(f.home);
+      let session: TmuxSession | null = null;
+      try {
+        // `fetch_models` runs the helper after the first frame, with no prompt.
+        Object.assign(connection(f), { fetch_models: true, auth: { type: "command", command: [installChildStartingHelper(f.home, pids)] } });
+        f.save();
+        session = await TmuxSession.create({ cwd: f.workspace, env: { ...f.env, FX_SOUND: "0" }, isolated: true });
+        await session.waitForComposer(15000);
+        expect(await waitForHelperPids(pids, 10000)).toBe(true);
+
+        if (ending === "terminal close") {
+          session.killPane();
+        } else {
+          process.kill(session.processPid(), ending);
+          expect(await session.waitForSessionEnd(10000)).toBe(true);
+          expect(session.recordedExitStatus()).toBe(ending === "SIGTERM" ? 143 : 129);
+        }
+        expect(await waitForCondition(() => !processRuns(pids.helper!) && !processRuns(pids.child!), 5000)).toBe(true);
+      } finally {
+        if (session) await session.kill();
+        killHelperPids(pids);
+        f.close();
+      }
+    }, 40000);
+  }
 });
+
+type HelperPids = { helperFile: string; childFile: string; helper: number | null; child: number | null };
+
+function helperPidFiles(home: string): HelperPids {
+  return { helperFile: join(home, "helper.pid"), childFile: join(home, "helper-child.pid"), helper: null, child: null };
+}
+
+/** A helper that starts a child in the background, which stays in the helper's process group, writes both pids, then waits. */
+function installChildStartingHelper(home: string, pids: HelperPids): string {
+  return installCommandHelper(home, "starts-child.sh", [
+    "sleep 61 &",
+    `echo $! > "${pids.childFile}.part" && mv "${pids.childFile}.part" "${pids.childFile}"`,
+    `echo $$ > "${pids.helperFile}.part" && mv "${pids.helperFile}.part" "${pids.helperFile}"`,
+    "exec sleep 60",
+  ].join("\n"));
+}
+
+async function waitForHelperPids(pids: HelperPids, timeoutMs: number): Promise<boolean> {
+  return waitForCondition(() => {
+    if (!existsSync(pids.helperFile) || !existsSync(pids.childFile)) return false;
+    pids.helper = Number(readFileSync(pids.helperFile, "utf8").trim());
+    pids.child = Number(readFileSync(pids.childFile, "utf8").trim());
+    return Number.isInteger(pids.helper) && pids.helper > 0 && Number.isInteger(pids.child) && pids.child > 0;
+  }, timeoutMs);
+}
+
+/** Stops only the helper and the child that this test started, by pid. */
+function killHelperPids(pids: HelperPids) {
+  for (const pid of [pids.helper, pids.child]) {
+    if (pid !== null) {
+      // A process that is already gone is the expected case.
+      try { process.kill(pid, "SIGKILL"); } catch {}
+    }
+  }
+}
 
 /** Whether `pid` runs; a process that was killed but not yet reaped counts as gone. */
 function processRuns(pid: number): boolean {
