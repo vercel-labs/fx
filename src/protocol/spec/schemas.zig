@@ -599,16 +599,61 @@ test "a names table with no rows fails" {
     try expectNamesTableError(error.TableHasNoRows, "");
 }
 
-test "a names table rejects a repeated name" {
-    try expectNamesTableError(error.TestUnexpectedResult,
+test "a names table rejects a repeated old name" {
+    try expectNamesTableError(error.RepeatedOldName,
         \\| `libfx/steer` | client to fx, request | `_sh.fx/session/steer` | Adds text |
         \\| `libfx/steer` | client to fx, request | `_sh.fx/session/other` | Adds text |
         \\
     );
 }
 
+test "a names table rejects a repeated new name" {
+    try expectNamesTableError(error.RepeatedNewName,
+        \\| `libfx/steer` | client to fx, request | `_sh.fx/session/steer` | Adds text |
+        \\| `libfx/other` | client to fx, request | `_sh.fx/session/steer` | Adds text |
+        \\
+    );
+}
+
 test "a names table rejects an unknown direction" {
-    try expectNamesTableError(error.TestUnexpectedResult, "| `libfx/steer` | client to server, request | `_sh.fx/session/steer` | Adds text |");
+    try expectNamesTableError(error.UnknownDirection, "| `libfx/steer` | client to server, request | `_sh.fx/session/steer` | Adds text |");
+}
+
+test "a names table rejects an old name that is already an sh.fx name" {
+    try expectNamesTableError(error.OldNameIsShFxName, "| `_sh.fx/session/old` | client to fx, request | `_sh.fx/session/new` | Adds text |");
+}
+
+test "a names table rejects an invalid new name" {
+    try expectNamesTableError(error.NewNameNotValid, "| `libfx/steer` | client to fx, request | `_sh.fx/session/Steer` | Adds text |");
+}
+
+test "a names table rejects an agent method as the new name of a fx to client row" {
+    try expectNamesTableError(error.NewNameNotValid, "| `libfx/journal_flush` | fx to client, request | `session/delete` | Waits for the host |");
+}
+
+test "a names table rejects a client method as the new name of a client to fx row" {
+    try expectNamesTableError(error.NewNameNotValid, "| `libfx/steer` | client to fx, request | `session/update` | Adds text |");
+}
+
+test "a names table rejects a blank old name" {
+    try expectNamesTableError(error.BlankOldName, "| `  ` | client to fx, request | `_sh.fx/session/steer` | Adds text |");
+}
+
+test "a names table rejects a standard ACP method renamed to itself" {
+    try expectNamesTableError(error.SameStandardName, "| `session/delete` | client to fx, request | `session/delete` | Deletes a session |");
+}
+
+test "a names table rejects a code cell that is empty, unquoted, or has text outside its backticks" {
+    for ([_][]const u8{
+        "| `` | client to fx, request | `_sh.fx/session/steer` | Adds text |",
+        "| libfx/steer | client to fx, request | `_sh.fx/session/steer` | Adds text |",
+        "| x`libfx/steer` | client to fx, request | `_sh.fx/session/steer` | Adds text |",
+        "| `libfx/steer` x | client to fx, request | `_sh.fx/session/steer` | Adds text |",
+    }) |line| try expectNamesTableError(error.MalformedTableRow, line);
+}
+
+test "a names table rejects an empty What it does cell" {
+    try expectNamesTableError(error.MalformedTableRow, "| `libfx/steer` | client to fx, request | `_sh.fx/session/steer` |   |");
 }
 
 test "a names table of exactly the row cap passes and one more row fails" {
