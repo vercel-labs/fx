@@ -696,6 +696,7 @@ const App = struct {
     /// A setting change waiting for its ConfigChange hooks (app_hook_gate_runtime.zig).
     hook_gate: app_hook_gate_runtime.State = .{},
     mods: if (build_options.libfx) struct {} else app_mods_runtime.State = .{},
+    theme_source: @import("core/shared/theme.zig").PinnedSource = .{},
     /// The profiles `/launch` completes.
     launch_completion: app_profile_runtime.LaunchCompletion = .{},
     skills: skill_runtime.Runtime = .{},
@@ -1181,7 +1182,10 @@ const App = struct {
         self.auth.deinit(self.alloc);
         shutdown_trace.mark("credentials_saved");
         self.mcp.deinitForProcessExit();
-        if (comptime !build_options.libfx) self.mods.deinit();
+        if (comptime !build_options.libfx) {
+            self.mods.deinit();
+            self.theme_source.deinit(self.alloc);
+        }
         shutdown_trace.mark("mcp_children_terminated");
         self.hook_gate.deinit();
         self.hook_job.deinit();
@@ -1284,7 +1288,10 @@ const App = struct {
         self.hook_job.deinit();
         shutdown_trace.mark("hook_job_joined");
         self.mcp.deinit();
-        if (comptime !build_options.libfx) self.mods.deinit();
+        if (comptime !build_options.libfx) {
+            self.mods.deinit();
+            self.theme_source.deinit(self.alloc);
+        }
         shutdown_trace.mark("mcp_deinit");
         self.launch_completion.deinit();
         self.skills.deinit(std.heap.c_allocator);
