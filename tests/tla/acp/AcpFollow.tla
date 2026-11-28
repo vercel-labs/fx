@@ -57,8 +57,6 @@ NoObs == [op |-> "none", conn |-> "none", ok |-> TRUE, replay |-> "none", cwd |-
 \* has lost its messages.
 Client == [open |-> FALSE, has |-> <<>>, pos |-> NoPos, lost |-> FALSE]
 
-Range(s) == {s[k] : k \in DOMAIN s}
-
 VARIABLES
     saved,      \* the turns in the session's log, in order
     running,    \* whether a turn runs
