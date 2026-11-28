@@ -257,13 +257,16 @@ pub fn ApprovalRuntime(comptime App: type) type {
             // A subagent's approval main's screen shows is answered here, on
             // main's screen, and its answer goes to that subagent's worker.
             const lent = if (comptime @hasDecl(App, "lentApproval")) app.lentApproval() else null;
-            const worker = if (lent) |subagent| subagent.worker else &agent.worker;
+            const worker = if (comptime @hasDecl(App, "approvalWorker"))
+                app.approvalWorker(agent)
+            else
+                &agent.worker;
             const result = worker.submitPermissionResponse(request_id, response);
             response_submitted = true;
             switch (result) {
                 .accepted => {
                     if (comptime @hasDecl(App, "screenAgentId")) {
-                        const asker = if (lent) |subagent| subagent.id else subagentIdOf(app, agent);
+                        const asker = if (lent) |id| id else subagentIdOf(app, agent);
                         if (asker) |id| debug_trace.eventf("host", "approval_answered", .{}, "agent={s} screen={s}", .{ id, app.screenAgentId() });
                     }
                     clearApprovalPromptAfterSubmission(app, agent);

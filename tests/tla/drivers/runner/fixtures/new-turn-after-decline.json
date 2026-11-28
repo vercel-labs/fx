@@ -1,0 +1,50 @@
+{
+  "covers": [
+    "U4"
+  ],
+  "title": "A decline holds only for its turn: the next user turn prompts again.",
+  "setup": {
+    "calls": {
+      "c1": {
+        "req": "remote",
+        "rule": "none",
+        "floor": "none",
+        "sub": false,
+        "repo": "A"
+      }
+    },
+    "surface": "interactive",
+    "login": "valid",
+    "configured": false,
+    "configValid": true,
+    "destOk": true,
+    "sandbox": true,
+    "records": {
+      "A": "none"
+    },
+    "answers": [
+      "decline",
+      "accept"
+    ],
+    "cancels": {},
+    "retries": {},
+    "newTurns": 1,
+    "loginChange": null,
+    "outcomes": {
+      "c1": [
+        "refused",
+        "remote"
+      ]
+    },
+    "prompts": 2,
+    "writes": 1,
+    "sandboxAfter": true,
+    "recordsAfter": {
+      "A": "dest"
+    }
+  },
+  "tamper": {
+    "setup": "extra-prompt"
+  },
+  "drive": {}
+}

@@ -4908,6 +4908,51 @@ test "processQueuedPrompt keeps an effort drop quiet when the Gateway catalog fa
     try std.testing.expectEqual(@as(usize, 0), hooks.session_notices.items.len);
 }
 
+test "processQueuedPrompt emits the effort notice for Google and keeps Codex and Grok quiet" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "Done" }};
+    var fixture = PromptFixture{};
+
+    {
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var config = fixture.config();
+        config.effort = types.ReasoningEffort.literal("minimal");
+        config.provider_capabilities = .{ .sends_output_limit = false, .declares_effort_levels = true };
+        var job = fixture.job();
+        job.provider = .google;
+        job.model = @constCast("gemini-4-hydrogen");
+
+        try runFakePrompt(&gateway, &hooks, config, job);
+
+        try expectBodyNotContains(&gateway, 0, "\"reasoning\"");
+        try std.testing.expectEqual(@as(usize, 1), hooks.session_notices.items.len);
+        try std.testing.expectEqualStrings(
+            "Effort minimal is not available for gemini-4-hydrogen, so it is not sent.",
+            hooks.session_notices.items[0],
+        );
+    }
+
+    for ([_]model_provider.ProviderId{ .codex, .grok }) |provider| {
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var config = fixture.config();
+        config.effort = types.ReasoningEffort.literal("minimal");
+        config.provider_capabilities = .{};
+        var job = fixture.job();
+        job.provider = provider;
+        job.model = @constCast("test-model");
+
+        try runFakePrompt(&gateway, &hooks, config, job);
+
+        try std.testing.expectEqual(@as(usize, 0), hooks.session_notices.items.len);
+    }
+}
+
 test "processQueuedPrompt notifies once when fast mode drops on a failed catalog" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{.{ .content = "Done" }};
@@ -6697,6 +6742,7 @@ test "processQueuedPrompt stops for review when a malformed reply answers a rese
     try std.testing.expectEqual(types.TurnPresentationOutcome.paused, hooks.finalized_outcome.?);
     const status = hooks.route_recovery_statuses.items[hooks.route_recovery_statuses.items.len - 1];
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.unsafe_tool_start, status.kind);
+    try std.testing.expectEqual(@as(usize, 2), status.attempt);
     try std.testing.expectEqualStrings("MalformedToolCallDuringReconciliation", status.diagnostic.?.view());
 }
 
@@ -6756,6 +6802,7 @@ test "processQueuedPrompt stops for review when uncertain tool reconciliation re
     try std.testing.expectEqual(types.TurnPresentationOutcome.paused, hooks.finalized_outcome.?);
     const status = hooks.route_recovery_statuses.items[hooks.route_recovery_statuses.items.len - 1];
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.unsafe_tool_start, status.kind);
+    try std.testing.expectEqual(@as(usize, 2), status.attempt);
     try std.testing.expectEqualStrings("UnexpectedToolCallDuringReconciliation", status.diagnostic.?.view());
     const checkpoint = hooks.recovery_checkpoints.items[hooks.recovery_checkpoints.items.len - 1];
     try std.testing.expectEqual(session_codec.RecoveryToolState.uncertain, checkpoint.tool_state);
@@ -8703,6 +8750,82 @@ test "processQueuedPrompt names a reset and a read failure the same dropped conn
     try expectRecovered(&hooks, 4);
 }
 
+test "processQueuedPrompt resends after OS errors Zig has no name for while DNS keeps failing" {
+    const alloc = std.testing.allocator;
+    // A Mac that wakes for a moment without a network: lookups fail, and a
+    // send fails with an errno Zig reports only as Unexpected.
+    const completions = [_]FakeCompletion{
+        .{ .pre_send_error = error.UnknownHostName },
+        .{ .pre_send_error = error.UnknownHostName },
+        .{ .pre_send_error = error.UnknownHostName },
+        .{ .stream_error = error.Unexpected },
+        .{ .pre_send_error = error.UnknownHostName },
+        .{ .stream_error = error.Unexpected },
+        .{ .pre_send_error = error.UnknownHostName },
+        .{ .content = "Recovered" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 8), gateway.request_models.items.len);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+    try expectRecovered(&hooks, 8);
+}
+
+test "processQueuedPrompt ends the turn after three OS errors Zig has no name for" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .stream_error = error.Unexpected },
+        .{ .stream_error = error.Unexpected },
+        .{ .stream_error = error.Unexpected },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    try std.testing.expectError(
+        error.Unexpected,
+        runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job()),
+    );
+
+    // An error that comes back every time is not taken as the network.
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_models.items.len);
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · next try in 1s · attempt 1");
+    try expectRouteStatus(
+        &hooks,
+        hooks.route_recovery_statuses.items.len - 1,
+        .terminal_provider_error,
+        "⚠ Network interrupted · OS error, see /trace · stopped after 3 attempts",
+    );
+}
+
+test "processQueuedPrompt keeps resending a connection that closed under the request" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .stream_error = error.SocketUnconnected },
+        .{ .stream_error = error.SocketUnconnected },
+        .{ .stream_error = error.SocketUnconnected },
+        .{ .content = "Recovered" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 4), gateway.request_models.items.len);
+    try expectRecovered(&hooks, 4);
+}
+
 test "processQueuedPrompt clears retry status when a replay is cancelled" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
@@ -9287,6 +9410,7 @@ test "processQueuedPrompt resends a content-filtered request three times when th
     try expectModuleStatus(&hooks, 1, .retrying, "Blocked by the content filter · retrying (2/3)");
     try expectModuleStatus(&hooks, 2, .retrying, "Blocked by the content filter · retrying (3/3)");
     try expectRouteStatus(&hooks, 3, .content_filter, "⚠ blocked · content_filter: filtered · content filter");
+    try std.testing.expectEqual(@as(usize, 4), hooks.route_recovery_statuses.items[3].attempt);
     try std.testing.expect(needUserText(&hooks) == null);
 }
 
@@ -9568,7 +9692,7 @@ test "processQueuedPrompt sends a refused request again with the team a reload r
     try std.testing.expectEqual(@as(usize, 2), hooks.system_notices.items.len);
     try std.testing.expect(std.mem.find(u8, hooks.system_notices.items[0], "not allowed for this team") != null);
     try std.testing.expectEqualStrings(
-        "fx sent this request for the Vercel team team-a. If that is the wrong team, press Esc twice, run /login, choose another team, and send it again.",
+        "fx sent this request for the Vercel team team-a.\n└ Wrong team? Press Esc twice, run /login, choose another team, and send it again.",
         hooks.system_notices.items[1],
     );
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
@@ -9621,7 +9745,7 @@ test "processQueuedPrompt names a refused login's team by its id when the login 
     try runFakePrompt(&gateway, &hooks, config, job);
 
     try std.testing.expectEqual(@as(usize, 2), hooks.system_notices.items.len);
-    try std.testing.expect(std.mem.find(u8, hooks.system_notices.items[1], "for the Vercel team team_a. If that is the wrong team") != null);
+    try std.testing.expect(std.mem.find(u8, hooks.system_notices.items[1], "for the Vercel team team_a.\n└ Wrong team?") != null);
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
 }
 
@@ -9654,7 +9778,7 @@ test "processQueuedPrompt names a refused login's team by its id when its slug i
 
     try std.testing.expectEqual(@as(usize, 2), hooks.system_notices.items.len);
     try std.testing.expectEqualStrings(
-        "fx sent this request for the Vercel team team_a. If that is the wrong team, press Esc twice, run /login, choose another team, and send it again.",
+        "fx sent this request for the Vercel team team_a.\n└ Wrong team? Press Esc twice, run /login, choose another team, and send it again.",
         hooks.system_notices.items[1],
     );
 }
@@ -9687,7 +9811,7 @@ test "processQueuedPrompt names no team for a refused login whose slug and id ar
 
     try std.testing.expectEqual(@as(usize, 2), hooks.system_notices.items.len);
     try std.testing.expectEqualStrings(
-        "fx sent this request for this login's Vercel team. If that is the wrong team, press Esc twice, run /login, choose another team, and send it again.",
+        "fx sent this request for this login's Vercel team.\n└ Wrong team? Press Esc twice, run /login, choose another team, and send it again.",
         hooks.system_notices.items[1],
     );
 }
@@ -10053,6 +10177,76 @@ test "processQueuedPrompt hands the prompt back and opens the model picker when 
     try std.testing.expect(restore_index < picker_index);
     // Shown while the picker was up, and not again when the turn ended.
     try expectWaitingReason(&hooks, "quota used up");
+}
+
+test "processQueuedPrompt handles Google daily limit on plan and api-key routes without retry" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{
+            .status = .too_many_requests,
+            .daily_limit = true,
+            .err_body = "Daily limit reached for gemini-4-hydrogen; resets in 5 h 18 min. Switch models or try again after reset.",
+            .retry_after_seconds = 19_104,
+        },
+        .{ .content = "MUST_NOT_RUN" },
+    };
+
+    // Plan route offers Use a Gemini API key, restores prompt, and opens /provider google api-key.
+    {
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        const choices = [_]runtime_deps.DailyLimitChoice{.use_api_key};
+        hooks.daily_limit_choices = &choices;
+        hooks.record_restored_prompt = true;
+        var fixture = PromptFixture{};
+        var continue_flag: std.atomic.Value(bool) = .init(false);
+        var config = fixture.config();
+        config.recovery_continue_flag = &continue_flag;
+        var job = fixture.job();
+        job.provider = .google;
+        job.credential_source = .google_subscription;
+        job.model = @constCast("gemini-4-hydrogen");
+
+        try runFakePrompt(&gateway, &hooks, config, job);
+
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+        try std.testing.expectEqual(@as(usize, 1), hooks.daily_limit_count);
+        try std.testing.expectEqual(@as(?bool, true), hooks.daily_limit_last_offer_api_key);
+        try std.testing.expectEqualStrings("Daily limit reached · resets in 5 h 18 min", needUserText(&hooks).?);
+        var restored_buf: [256]u8 = undefined;
+        const restored = try std.mem.print(&restored_buf, "restore_failed_prompt:{s}", .{std.mem.trim(u8, job.prompt, " \t\r\n")});
+        const restore_index = logIndex(&hooks, restored).?;
+        const picker_index = logIndex(&hooks, "event:open_google_api_key_picker").?;
+        try std.testing.expect(restore_index < picker_index);
+    }
+
+    // API key route does not offer Use a Gemini API key.
+    {
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        const choices = [_]runtime_deps.DailyLimitChoice{.switch_model};
+        hooks.daily_limit_choices = &choices;
+        hooks.record_restored_prompt = true;
+        var fixture = PromptFixture{};
+        var continue_flag: std.atomic.Value(bool) = .init(false);
+        var config = fixture.config();
+        config.recovery_continue_flag = &continue_flag;
+        var job = fixture.job();
+        job.provider = .google;
+        job.credential_source = .gemini_api_key;
+        job.model = @constCast("gemini-4-hydrogen");
+
+        try runFakePrompt(&gateway, &hooks, config, job);
+
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+        try std.testing.expectEqual(@as(usize, 1), hooks.daily_limit_count);
+        try std.testing.expectEqual(@as(?bool, false), hooks.daily_limit_last_offer_api_key);
+        try std.testing.expect(logIndex(&hooks, "event:open_model_picker") != null);
+    }
 }
 
 test "processQueuedPrompt waits for the user when a request is still too long after compacting" {
@@ -12070,6 +12264,171 @@ test "400 and 422 still end after one request" {
 
         try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
         try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+        try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+    }
+}
+
+test "processQueuedPrompt lets cancel win when cancel arrives between stream_error check and exhausted budget" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .stream_error = error.ReadFailed },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    hooks.enable_recovery_checkpoint = true;
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    hooks.cancel_on_settled_checkpoint = &fixture.cancel_flag;
+    var config = fixture.config();
+    config.recovery_retry_budget_ms = 100;
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
+    try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+}
+
+test "processQueuedPrompt sets recovery_retry_budget_exhausted only when the budget ran out" {
+    const alloc = std.testing.allocator;
+    // Retry once (503) then fail with 400: route_recovery_statuses publishes
+    // `failed`, yet recovery_retry_budget_exhausted stays false.
+    {
+        const completions = [_]FakeCompletion{
+            .{ .status = .service_unavailable, .retry_after_seconds = 0, .err_body = "{\"error\":{\"message\":\"unavailable\"}}" },
+            .{ .status = .bad_request, .err_body = "{\"error\":{\"message\":\"bad input\"}}" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var budget_exhausted = true;
+        var config = fixture.config();
+        config.recovery_retry_budget_ms = 300_000;
+        config.recovery_retry_budget_exhausted = &budget_exhausted;
+
+        try runFakePrompt(&gateway, &hooks, config, fixture.job());
+        try std.testing.expect(!budget_exhausted);
+        const last = hooks.route_recovery_statuses.items[hooks.route_recovery_statuses.items.len - 1];
+        try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.failed, last.kind);
+    }
+    // Fail 503 with budget exhausted: recovery_retry_budget_exhausted becomes true.
+    {
+        const completions = [_]FakeCompletion{
+            .{ .status = .service_unavailable, .retry_after_seconds = 1, .err_body = "{\"error\":{\"message\":\"unavailable\"}}" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var budget_exhausted = false;
+        var config = fixture.config();
+        config.recovery_retry_budget_ms = 100;
+        config.recovery_retry_budget_exhausted = &budget_exhausted;
+
+        try runFakePrompt(&gateway, &hooks, config, fixture.job());
+        try std.testing.expect(budget_exhausted);
+        const last = hooks.route_recovery_statuses.items[hooks.route_recovery_statuses.items.len - 1];
+        try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.failed, last.kind);
+    }
+}
+
+test "google_subscription 401 refreshes once with account id and replays; a second 401 is terminal" {
+    const alloc = std.testing.allocator;
+
+    // 1. First 401 refreshes once with expected_account_id and replays to completion.
+    {
+        const completions = [_]FakeCompletion{
+            .{ .status = .unauthorized, .err_body = "{\"error\":{\"message\":\"Invalid token\"}}" },
+            .{ .content = "replayed google answer" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.credential_refresh_tokens = &.{ "ya29.initial", "ya29.initial", "ya29.refreshed" };
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.provider = .google;
+        job.model = @constCast("gemini-4-hydrogen");
+        job.api_key = @constCast("ya29.initial");
+        job.credential_source = .google_subscription;
+        job.account_id = @constCast("sub-google-1");
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
+        try std.testing.expectEqualStrings("ya29.initial", gateway.request_api_keys.items[0]);
+        try std.testing.expectEqualStrings("ya29.refreshed", gateway.request_api_keys.items[1]);
+        try std.testing.expectEqualSlices(
+            runtime_deps.CredentialRefreshMode,
+            &.{ .if_needed, .reload, .force },
+            hooks.credential_refresh_modes.items,
+        );
+        try std.testing.expectEqualStrings("sub-google-1", hooks.last_credential_refresh_expected_account.?);
+        try std.testing.expectEqualStrings("replayed google answer", hooks.finish_assistant_text.?);
+        try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+    }
+
+    // 2. Second 401 after replay is terminal with no second forced refresh.
+    {
+        const completions = [_]FakeCompletion{
+            .{ .status = .unauthorized, .err_body = "{\"error\":{\"message\":\"Invalid token\"}}" },
+            .{ .status = .unauthorized, .err_body = "{\"error\":{\"message\":\"Still invalid\"}}" },
+            .{ .content = "MUST_NOT_RUN" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.credential_refresh_tokens = &.{ "ya29.initial", "ya29.initial", "ya29.refreshed", "ya29.must-not-use" };
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.provider = .google;
+        job.model = @constCast("gemini-4-hydrogen");
+        job.api_key = @constCast("ya29.initial");
+        job.credential_source = .google_subscription;
+        job.account_id = @constCast("sub-google-1");
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(
+            runtime_deps.CredentialRefreshMode,
+            hooks.credential_refresh_modes.items,
+            &.{.force},
+        ));
+        try std.testing.expectEqual(std.http.Status.unauthorized, hooks.http_status.?);
+        try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+    }
+
+    // 3. GoogleSignInRequired during 401 refresh stops without replay and surfaces sign-in failure.
+    {
+        const completions = [_]FakeCompletion{
+            .{ .status = .unauthorized, .err_body = "{\"error\":{\"message\":\"Invalid token\"}}" },
+            .{ .content = "MUST_NOT_RUN" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.credential_refresh_error = error.GoogleSignInRequired;
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.provider = .google;
+        job.model = @constCast("gemini-4-hydrogen");
+        job.api_key = @constCast("ya29.initial");
+        job.credential_source = .google_subscription;
+        job.account_id = @constCast("sub-google-1");
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+        try std.testing.expectEqual(std.http.Status.unauthorized, hooks.http_status.?);
+        try std.testing.expectEqualStrings("Sign in with Google again: run fx login google.", hooks.http_detail.?);
         try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
     }
 }

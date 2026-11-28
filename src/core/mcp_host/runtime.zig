@@ -9,6 +9,7 @@
 //! `tests/tla/mcp_host/ElicitationRouting.tla`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const observation = @import("../agent/runtime/observation.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
@@ -22,10 +23,13 @@ const config = @import("config.zig");
 const credentials = @import("credentials.zig");
 const kept_sign_outs = @import("kept_sign_outs.zig");
 const login_words = @import("login_words.zig");
+const sign_in_events = @import("sign_in_events.zig");
 const loopback = @import("login.zig");
 const elicitation = @import("../mcp/elicitation.zig");
+const core_mrtr = @import("../mcp/mrtr.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const json_decode = @import("../shared/json_decode.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const shared_servers = @import("shared_servers.zig");
 const dropped_tools = @import("dropped_tools.zig");
@@ -117,6 +121,9 @@ pub const Status = struct {
     /// The HTTP status behind `tools_error` when its words say the server is temporarily unavailable (429, 503), else
     /// 0: `fx mcp show` and the `/mcp` screen say "unavailable (HTTP n)" for it. A number, so every copy carries it.
     tools_unavailable: u16 = 0,
+    /// A `ready` server's first tool list is on its way: `tools` says 0 only because none came yet. The `/mcp` menu
+    /// shows its row as loading.
+    tools_pending: bool = false,
     /// How many tools of the list fx left out of what the model gets, by reason, for a server that is `ready`: the ones
     /// the engine skipped (`mcp.tools.Store.addPage`) and the ones the host's reading refuses (`dropped_tools`). Plain
     /// counts, so every copy of a `Status` carries them as it is.
@@ -186,8 +193,11 @@ pub const CallResult = union(enum) {
 pub const Question = struct {
     server: []const u8,
     /// MCP's `inputRequests` object: each key with its `elicitation/create`
-    /// request.
+    /// request. Empty for a 2026 round, which gives `requests`.
     input_requests_json: []const u8,
+    /// A 2026 round's requests as the engine read them, in order: slices of the
+    /// server's own bytes, valid while the question is asked.
+    requests: []const core_mrtr.RawRequest = &.{},
     /// The version the server speaks, which decides how a form's schema reads.
     version: ?[]const u8,
     /// Set while the user waits for a 2025 server to complete the URLs they
@@ -391,8 +401,9 @@ const Pending = struct {
     json: []u8,
     version: ?[]u8,
     reply: union(enum) {
-        /// 2026: the call's input requests, answered in this key order.
-        input: struct { call: engine.Handle, keys: [][]u8 },
+        /// 2026: the call's input requests, answered in this order. The slices
+        /// point into `bytes`, a copy of what the engine read.
+        input: struct { call: engine.Handle, requests: []core_mrtr.RawRequest, bytes: []u8 },
         /// 2025: the server's elicitation, by slot and number, so an answer
         /// to one it withdrew never reaches the next in that slot.
         elicit: mcp.core.elicitation.Id,
@@ -407,8 +418,8 @@ const Pending = struct {
         if (p.version) |v| gpa.free(v);
         switch (p.reply) {
             .input => |input| {
-                for (input.keys) |k| gpa.free(k);
-                gpa.free(input.keys);
+                gpa.free(input.requests);
+                gpa.free(input.bytes);
             },
             .elicit, .url_consent, .url_wait => {},
         }
@@ -555,9 +566,9 @@ pub const Runtime = struct {
         /// next is the one it had before, not a sign-in. Only the moments after the refusal count:
         /// see `refusalRecent`.
         refused_new_ms: ?i64 = null,
-        /// What `dropped_tools` counted in the list whose `fingerprint` is `dropped_key`, so a list is read once and
+        /// What `dropped_tools` made of the list whose `fingerprint` is `dropped_key`, so a list is read once and
         /// not at every status snapshot.
-        dropped_here: mcp.tools.Dropped = .{},
+        read_here: dropped_tools.Reading = .{},
         dropped_key: ?u64 = null,
     };
 
@@ -584,6 +595,20 @@ pub const Runtime = struct {
         configs: []const mcp_contract.McpServerConfig,
         inherited: *const std.process.Environ.Map,
         options: Options,
+    ) !void {
+        return r.startOwner(gpa, io, configs, inherited, options, true);
+    }
+
+    /// `start`, and with `owner_thread` false the owner thread is left unstarted, so a test can run the
+    /// owner's steps itself, one at a time, and `deinit` ends it.
+    fn startOwner(
+        r: *Runtime,
+        gpa: Allocator,
+        io: std.Io,
+        configs: []const mcp_contract.McpServerConfig,
+        inherited: *const std.process.Environ.Map,
+        options: Options,
+        comptime owner_thread: bool,
     ) !void {
         r.* = .{
             .gpa = gpa,
@@ -674,10 +699,11 @@ pub const Runtime = struct {
         try r.engine.init(io, gpa, .{ .context = r, .allow = allow, .log = log }, .{
             .client = .{ .info = .{ .name = "fx", .version = options.client_version }, .capabilities = declaredCapabilities(options.questions) },
             .gate = mcp.core.engine.limitsFor(options.idle_ms),
+            .judge = dropped_tools.judge(&r.gpa),
         }, local_engine.items);
         errdefer r.engine.deinit();
         try r.publish();
-        r.thread = try std.Thread.spawn(.{}, run, .{r});
+        if (owner_thread) r.thread = try std.Thread.spawn(.{}, run, .{r});
     }
 
     /// Replaced: from now until `deinit`, no other runtime starts a server.
@@ -698,7 +724,9 @@ pub const Runtime = struct {
         r.stopping = true;
         r.mutex.unlock(r.io);
         r.engine.wake();
-        if (r.thread) |t| t.join();
+        // The no-thread path is for tests only: one started with `startOwner(…, false)` ends its owner's steps here.
+        // It is compiled only into tests, so other builds, such as the terminal wasm, never reach the owner's loop.
+        if (r.thread) |t| t.join() else if (builtin.is_test) r.shutdown();
         // The owner ended every request; let their callers leave first.
         while (r.active.load(.acquire) != 0) std.Io.sleep(r.io, .fromMilliseconds(1), .awake) catch {};
         r.queue.deinit(r.gpa);
@@ -961,6 +989,10 @@ pub const Runtime = struct {
         const answer = asker.ask(asker.context, scratch.allocator(), .{
             .server = pending.name,
             .input_requests_json = pending.json,
+            .requests = switch (pending.reply) {
+                .input => |input| input.requests,
+                else => &.{},
+            },
             .version = pending.version,
             .url_wait = if (pending.reply == .url_wait) &req.url_signal else null,
         }) catch |err| answer: {
@@ -1188,7 +1220,7 @@ pub const Runtime = struct {
                 defer scratch.deinit();
                 switch (a.pending.reply) {
                     .input => |input| {
-                        const values = if (a.json) |json| inputValues(scratch.allocator(), json, input.keys) else null;
+                        const values = if (a.json) |json| inputValuesOf(scratch.allocator(), json, input.requests) else null;
                         if (values) |v| r.respondCall(input.call, v) catch |err| {
                             debug_trace.logf("mcp", "MCP answer not sent server={s} err={s}", .{ name, @errorName(err) });
                         } else {
@@ -1298,7 +1330,7 @@ pub const Runtime = struct {
                 if (r.confirmingLogin(i)) {
                     debug_trace.logf("mcp", "MCP login dropped server={s} reason=signed out while it waited for the server", .{s.name});
                     r.endLogin(i);
-                    r.notify(.{ .sign_in_failed = .{ .server = s.name, .reason = "signed out before the server answered" } });
+                    r.signInEnded(.{ .sign_in_failed = .{ .server = s.name, .reason = "signed out before the server answered" } }, .{ .host = .signed_out });
                 }
                 r.flags[i] = .{};
                 // A program that exits next would lose a revocation still on
@@ -1417,7 +1449,7 @@ pub const Runtime = struct {
                 try r.saveCredential(i);
                 r.flags[i] = .{ .signed_in = true };
                 r.endLogin(i);
-                r.notify(if (how == .accepted) .{ .signed_in = name } else .{ .signed_in_unchecked = name });
+                r.signInEnded(if (how == .accepted) .{ .signed_in = name } else .{ .signed_in_unchecked = name }, .none);
             },
             .refused => |reason| {
                 debug_trace.logf("mcp", "MCP new login dropped server={s} reason=server refused the new login status=401 error={s}", .{ name, logCode(reason.code) });
@@ -1431,7 +1463,7 @@ pub const Runtime = struct {
                 // Nothing was saved, so there is nothing to say beyond the sign-in's failure.
                 r.flags[i] = .{ .needs_login = true, .refused_new_ms = r.nowMs() };
                 r.endLogin(i);
-                r.notify(.{ .sign_in_failed = .{ .server = name, .reason = text } });
+                r.signInEnded(.{ .sign_in_failed = .{ .server = name, .reason = text } }, .{ .login = reason.kind });
                 r.endToolWaiters(i, .needs_login);
             },
         }
@@ -1526,7 +1558,7 @@ pub const Runtime = struct {
                 continue;
             }
             r.engine.cancelSignIn(name) catch {};
-            r.notify(.{ .sign_in_failed = .{ .server = name, .reason = "the browser didn't come back within 5 minutes" } });
+            r.signInEnded(.{ .sign_in_failed = .{ .server = name, .reason = "the browser didn't come back within 5 minutes" } }, .{ .host = .browser_timeout });
             r.endLogin(l.server);
         }
     }
@@ -1725,6 +1757,7 @@ pub const Runtime = struct {
                         // Why the server refused is kept for when the store reads: the status
                         // says the store can't be read until then.
                         r.flags[i].login.set(reasonOf(required));
+                        sign_in_events.record(name, .needs_login, .{ .host = .store_unreadable });
                         debug_trace.logf("mcp", "MCP login not asked for server={s} reason=saved logins not read err={s}", .{ name, @errorName(err) });
                         return r.endToolWaiters(i, .failed);
                     }
@@ -1742,7 +1775,7 @@ pub const Runtime = struct {
                 } else {
                     debug_trace.logf("mcp", "MCP login needed server={s} reason={s}", .{ name, if (required.step_up) "more scopes" else "sign-in required" });
                 }
-                r.notify(.{ .needs_login = name });
+                r.signInEnded(.{ .needs_login = name }, .{ .login = reason.kind });
                 // Nothing comes until someone logs in.
                 r.endToolWaiters(i, .needs_login);
             },
@@ -1765,7 +1798,7 @@ pub const Runtime = struct {
                 const l = r.loginFor(i) orelse {
                     try r.saveCredential(i);
                     r.flags[i] = .{ .signed_in = true };
-                    return r.notify(.{ .signed_in = name });
+                    return r.signInEnded(.{ .signed_in = name }, .none);
                 };
                 l.confirming = true;
                 l.deadline_ms = r.nowMs() + confirm_wait_ms;
@@ -1776,12 +1809,15 @@ pub const Runtime = struct {
                 };
             },
             .sign_in_failed => |f| {
+                // The host's own end of a login (the browser's deadline, a logout, a config change) cancels the
+                // engine's flow, which then reports it as cancelled: a login has one end, the host's first.
+                if (r.loginFor(i) == null) return debug_trace.logf("mcp", "MCP late sign-in end dropped server={s} why={s}", .{ name, @tagName(f.why) });
                 // The message can point into the callback address the login
                 // holds, so it is put in words before the login goes.
                 var buffer: [512]u8 = undefined;
                 const reason = signInFailure(&buffer, f.why, f.message);
                 r.endLogin(i);
-                r.notify(.{ .sign_in_failed = .{ .server = name, .reason = reason } });
+                r.signInEnded(.{ .sign_in_failed = .{ .server = name, .reason = reason } }, .{ .failure = f.why });
             },
             .tools_stale => _ = r.tools_epochs[i].fetchAdd(1, .release),
             // A new login's tokens are saved once the server has taken them
@@ -2068,7 +2104,7 @@ pub const Runtime = struct {
                 if (r.flags[i].not_saved) return;
                 r.flags[i].not_saved = true;
                 var buf: [320]u8 = undefined;
-                r.notify(.{ .not_saved = .{ .server = s.name, .reason = r.ensureCredentialStore().writeFailure(&buf, err) } });
+                r.signInEnded(.{ .not_saved = .{ .server = s.name, .reason = r.ensureCredentialStore().writeFailure(&buf, err) } }, .{ .host = .store_write_failed });
             }
         } else {
             // The tokens are gone, so this process is signed out whatever
@@ -2266,7 +2302,7 @@ pub const Runtime = struct {
                 std.mem.print(&buf, "the MCP config changed before the browser came back; run /mcp login {s} again", .{name}) catch "the MCP config changed before the browser came back"
             else
                 "the MCP config changed before the browser came back";
-            r.notify(.{ .sign_in_failed = .{ .server = name, .reason = reason } });
+            r.signInEnded(.{ .sign_in_failed = .{ .server = name, .reason = reason } }, .{ .host = .config_changed });
             r.endLogin(i);
         }
         var k: usize = 0;
@@ -2372,7 +2408,7 @@ pub const Runtime = struct {
             var buf: [320]u8 = undefined;
             const reason = std.mem.print(&buf, "the MCP config changed before the browser came back; run /mcp login {s} again", .{name}) catch
                 "the MCP config changed before the browser came back; sign in again";
-            r.notify(.{ .sign_in_failed = .{ .server = name, .reason = reason } });
+            r.signInEnded(.{ .sign_in_failed = .{ .server = name, .reason = reason } }, .{ .host = .config_changed });
             r.endLogin(server);
         }
         // A shared call still waiting ends as cancelled: the owner is told,
@@ -2457,8 +2493,13 @@ pub const Runtime = struct {
                 o.tools_unavailable = if (o.tools_error != null) st.list_unavailable else 0;
             }
             if (o.state == .ready) {
+                o.tools_pending = st.tools_pending;
                 o.dropped = st.dropped;
-                o.dropped.merge(r.hostDropped(i, s.name));
+                // The tools it counts are the ones it lists and the model gets: the host's reading keeps them.
+                if (r.hostReading(i, s.name)) |read| {
+                    o.dropped.merge(read.dropped);
+                    o.tools = read.kept;
+                }
             }
             if (r.instructionsOf(s.name)) |t| o.instructions = try a.dupe(u8, t);
         }
@@ -2529,26 +2570,12 @@ pub const Runtime = struct {
         return null;
     }
 
+    /// Keeps the round's requests for the question UI and the answer, as copies of the slices the engine read.
     fn inputQuestion(r: *Runtime, i: usize, call_handle: engine.Handle, requests: []const mcp.mrtr.Request) Allocator.Error!Pending {
-        const keys = try r.gpa.alloc([]u8, requests.len);
-        var made: usize = 0;
-        errdefer {
-            for (keys[0..made]) |k| r.gpa.free(k);
-            r.gpa.free(keys);
-        }
-        var out: std.Io.Writer.Allocating = .init(r.gpa);
-        defer out.deinit();
-        // An allocating writer fails only when allocation does.
-        out.writer.writeByte('{') catch return error.OutOfMemory;
-        for (requests, keys, 0..) |request, *key, n| {
-            key.* = try r.gpa.dupe(u8, request.key);
-            made += 1;
-            if (n > 0) out.writer.writeByte(',') catch return error.OutOfMemory;
-            out.writer.print("{s}:{s}", .{ request.key, request.raw }) catch return error.OutOfMemory;
-        }
-        out.writer.writeByte('}') catch return error.OutOfMemory;
-        const json = try out.toOwnedSlice();
-        return .{ .name = r.resolved.servers[i].name, .server = r.ids[i], .json = json, .version = r.versionCopy(i), .reply = .{ .input = .{ .call = call_handle, .keys = keys } } };
+        const kept = try keepRequests(r.gpa, requests);
+        errdefer kept.free(r.gpa);
+        const json = try r.gpa.alloc(u8, 0);
+        return .{ .name = r.resolved.servers[i].name, .server = r.ids[i], .json = json, .version = r.versionCopy(i), .reply = .{ .input = .{ .call = call_handle, .requests = kept.requests, .bytes = kept.bytes } } };
     }
 
     fn versionCopy(r: *Runtime, i: usize) ?[]u8 {
@@ -2558,6 +2585,13 @@ pub const Runtime = struct {
 
     fn notify(r: *Runtime, notice: Notice) void {
         if (r.options.notify) |n| n.notice(n.context, notice);
+    }
+
+    /// A sign-in's end: kept for `/trace` first (`sign_in_events`), so what the shell then
+    /// says is already in the report.
+    fn signInEnded(r: *Runtime, notice: Notice, reason: sign_in_events.Reason) void {
+        if (signInEvent(notice)) |event| sign_in_events.record(event.server, event.kind, reason);
+        r.notify(notice);
     }
 
     fn serverIndex(r: *const Runtime, name: []const u8) ?usize {
@@ -2589,20 +2623,21 @@ pub const Runtime = struct {
         return r.engine.needTools(name);
     }
 
-    /// What the host's reading refuses in server `name`'s list now, counted again only when the list changed. A count
-    /// that ran out of memory is left for the next snapshot to try again.
-    fn hostDropped(r: *Runtime, i: usize, name: []const u8) mcp.tools.Dropped {
-        const list = r.toolListOf(name) catch return .{};
+    /// What the host's reading makes of server `name`'s list now, read again only when the list changed: the tools it
+    /// keeps and the ones it leaves out. Null when the list can't be read now, or the count ran out of memory, which
+    /// the next snapshot tries again.
+    fn hostReading(r: *Runtime, i: usize, name: []const u8) ?dropped_tools.Reading {
+        const list = r.toolListOf(name) catch return null;
         const key = list.fingerprint();
         const flags = &r.flags[i];
-        if (flags.dropped_key == key) return flags.dropped_here;
-        flags.dropped_here = dropped_tools.count(r.gpa, list) catch |err| {
+        if (flags.dropped_key == key) return flags.read_here;
+        flags.read_here = dropped_tools.reading(r.gpa, list) catch |err| {
             debug_trace.logf("mcp", "MCP left-out tools not counted server={s} err={s}", .{ name, @errorName(err) });
             flags.dropped_key = null;
-            return .{};
+            return null;
         };
         flags.dropped_key = key;
-        return flags.dropped_here;
+        return flags.read_here;
     }
 
     fn toolListOf(r: *Runtime, name: []const u8) engine.Error!*const mcp.tools.List {
@@ -2785,14 +2820,26 @@ pub const Runtime = struct {
         };
     }
 
+    /// The tools of server `name`'s list that the host keeps (`dropped_tools.read`), each copied into `alloc`. One it
+    /// leaves out is traced here and is in no list.
     fn copyTools(r: *Runtime, alloc: Allocator, name: []const u8) Allocator.Error![]Tool {
         const list = r.toolListOf(name) catch return &.{};
-        const out = try alloc.alloc(Tool, list.len());
-        for (out, 0..) |*t, k| {
+        var out: std.ArrayList(Tool) = .empty;
+        var scratch: std.heap.ArenaAllocator = .init(r.gpa);
+        defer scratch.deinit();
+        for (0..list.len()) |k| {
             const tool = list.get(k);
-            t.* = .{ .name = try alloc.dupe(u8, tool.name), .raw = try alloc.dupe(u8, tool.raw) };
+            _ = scratch.reset(.retain_capacity);
+            switch (try dropped_tools.read(scratch.allocator(), tool.raw)) {
+                .tool => {},
+                .left_out => |left_out| {
+                    debug_trace.logf("mcp", "MCP tool left out server={s} tool={s} err={s}", .{ name, tool.name, @errorName(left_out.err) });
+                    continue;
+                },
+            }
+            try out.append(alloc, .{ .name = try alloc.dupe(u8, tool.name), .raw = try alloc.dupe(u8, tool.raw) });
         }
-        return out;
+        return out.items;
     }
 
     /// A login saved since by another fx, taken in place of asking for one;
@@ -2818,7 +2865,7 @@ pub const Runtime = struct {
             return true;
         }
         debug_trace.logf("mcp", "MCP login saved by another fx taken server={s}", .{s.name});
-        r.notify(.{ .signed_in = s.name });
+        r.signInEnded(.{ .signed_in = s.name }, .none);
         return true;
     }
 
@@ -3044,6 +3091,18 @@ fn declaredCapabilities(questions: elicitation.Capabilities) []const u8 {
     return "{}";
 }
 
+/// The event a notice leaves for `/trace`. The address a login opens at is no end.
+fn signInEvent(notice: Notice) ?struct { server: []const u8, kind: sign_in_events.Kind } {
+    return switch (notice) {
+        .authorize => null,
+        .signed_in => |server| .{ .server = server, .kind = .signed_in },
+        .signed_in_unchecked => |server| .{ .server = server, .kind = .signed_in_unchecked },
+        .sign_in_failed => |failed| .{ .server = failed.server, .kind = .sign_in_failed },
+        .needs_login => |server| .{ .server = server, .kind = .needs_login },
+        .not_saved => |saved| .{ .server = saved.server, .kind = .not_saved },
+    };
+}
+
 /// Why a sign-in failed, in words, with the authorization server's own when
 /// it gave some.
 fn signInFailure(buffer: []u8, why: mcp.auth.client.Failure, message: ?[]const u8) []const u8 {
@@ -3077,6 +3136,88 @@ test "a saved login taken back counts as the one from before a refusal only for 
     try std.testing.expect(!refusalRecent(5_000, 5_000 + refusal_pickup_ms + 1));
     // Hours later, a login another fx saved is a new login.
     try std.testing.expect(!refusalRecent(5_000, 5_000 + 3 * 60 * 60 * 1000));
+}
+
+test "every notice but the address to sign in at leaves an event of its own kind for the server it names" {
+    const pairs = [_]struct { Notice, sign_in_events.Kind }{
+        .{ .{ .signed_in = "a" }, .signed_in },
+        .{ .{ .signed_in_unchecked = "a" }, .signed_in_unchecked },
+        .{ .{ .sign_in_failed = .{ .server = "a", .reason = "it said no" } }, .sign_in_failed },
+        .{ .{ .needs_login = "a" }, .needs_login },
+        .{ .{ .not_saved = .{ .server = "a", .reason = "disk full" } }, .not_saved },
+    };
+    for (pairs) |pair| {
+        const event = signInEvent(pair[0]).?;
+        try std.testing.expectEqualStrings("a", event.server);
+        try std.testing.expectEqual(pair[1], event.kind);
+    }
+    try std.testing.expect(signInEvent(.{ .authorize = .{ .server = "a", .url = "https://as.example/authorize" } }) == null);
+}
+
+test "a notice's words never reach the event it leaves" {
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    var runtime: Runtime = undefined;
+    runtime.options = .{ .client_version = "test", .credentials = .{ .detect = "" } };
+    const hostile = "token=sk-live-0123456789abcdef \x1b[31m";
+    runtime.signInEnded(.{ .sign_in_failed = .{ .server = "fixture", .reason = hostile } }, .{ .failure = .redemption });
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const snap = try sign_in_events.snapshot(arena.allocator());
+    try std.testing.expectEqual(@as(usize, 1), snap.events.len);
+    try std.testing.expectEqualStrings("fixture", snap.events[0].server());
+    try std.testing.expectEqualStrings("redemption", snap.events[0].reason.name());
+    try std.testing.expect(std.mem.find(u8, std.mem.asBytes(&snap.events[0]), "sk-live") == null);
+}
+
+/// Counts what the host tells the shell about sign-ins.
+const SignInNotices = struct {
+    failed: usize = 0,
+
+    fn notice(context: *anyopaque, n: Notice) void {
+        const counts: *SignInNotices = @ptrCast(@alignCast(context));
+        if (n == .sign_in_failed) counts.failed += 1;
+    }
+};
+
+/// A login of server 0 that the browser never came back to, past its deadline. The test is the owner thread.
+fn startExpiredLogin(r: *Runtime, f: *Fixture, counts: *SignInNotices, configs: []const mcp_contract.McpServerConfig) !void {
+    var options = f.options();
+    options.notify = .{ .context = counts, .notice = SignInNotices.notice };
+    try r.startOwner(testing.allocator, testing.io, configs, &f.inherited, options, false);
+    errdefer r.deinit();
+    var listener = try loopback.Listener.open(r.io, null);
+    errdefer listener.close(r.io);
+    const l = try r.gpa.create(Login);
+    errdefer r.gpa.destroy(l);
+    l.* = .{ .runtime = r, .server = 0, .name = r.resolved.servers[0].name, .listener = listener, .deadline_ms = r.nowMs() - 1, .open_browser = false };
+    try r.logins.append(r.gpa, l);
+}
+
+test "a login the host ended at its browser deadline has that one end, whatever the engine says after" {
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var counts: SignInNotices = .{};
+    var r: Runtime = undefined;
+    try startExpiredLogin(&r, &f, &counts, &configs);
+    defer r.deinit();
+
+    r.expireLogins();
+    try testing.expect(r.loginFor(0) == null);
+    // The engine's flow, cancelled by that end, reports it as cancelled a moment later.
+    try r.onServer(0, "fake", .{ .sign_in_failed = .{ .why = .cancelled, .message = null } });
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const snap = try sign_in_events.snapshot(arena.allocator());
+    try testing.expectEqual(@as(usize, 1), snap.events.len);
+    try testing.expectEqual(sign_in_events.Kind.sign_in_failed, snap.events[0].kind);
+    try testing.expectEqualStrings("browser_timeout", snap.latestWhy("fake").?.reason.name());
+    try testing.expectEqual(@as(usize, 1), counts.failed);
 }
 
 test "a failed sign-in says why in words, with the server's own" {
@@ -3150,18 +3291,76 @@ fn describeFailure(why: []const u8) []const u8 {
     return why;
 }
 
-/// The answers to a call's input requests, in the order of `keys` (JSON
-/// string tokens); null when one is missing or the answers aren't an object.
+/// The answers to a call's input requests, in the order of `requests`.
+fn inputValuesOf(a: Allocator, json: []const u8, requests: []const core_mrtr.RawRequest) ?[]const []const u8 {
+    const keys = a.alloc([]const u8, requests.len) catch return null;
+    for (requests, keys) |request, *key| key.* = request.key;
+    return inputValues(a, json, keys);
+}
+
+/// The answers to a call's input requests, in the order of `keys` (JSON string tokens as the server wrote them), as
+/// the slices of `json` that hold them: each is given back as it was written, and the engine writes it under its own
+/// key. A key matches whichever way its name is spelled. Null when one is missing or the answers aren't an object.
 fn inputValues(a: Allocator, json: []const u8, keys: []const []const u8) ?[]const []const u8 {
-    const answers = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{ .parse_numbers = false }) catch return null;
-    if (answers != .object) return null;
     const values = a.alloc([]const u8, keys.len) catch return null;
-    for (keys, values) |token, *value| {
-        const key = json_decode.parseFromSliceLeaky([]const u8, a, token, .{}) catch return null;
-        const answer = answers.object.get(key) orelse return null;
-        value.* = std.json.Stringify.valueAlloc(a, answer, .{}) catch return null;
+    const found = a.alloc(bool, keys.len) catch return null;
+    @memset(found, false);
+    var fields: mcp.wire.Fields = undefined;
+    fields.init(json) catch return null;
+    while (fields.next() catch return null) |field| {
+        for (keys, values, found) |token, *value, *seen| {
+            if (seen.* or !mcp.wire.sameString(token, field.key)) continue;
+            value.* = field.value;
+            seen.* = true;
+            break;
+        }
     }
+    for (found) |seen| if (!seen) return null;
     return values;
+}
+
+/// A round's requests copied out of the call's memory, which the engine frees with the call: the engine's bytes, kept
+/// as they are. The slices of `requests` point into `bytes`.
+const KeptRequests = struct {
+    requests: []core_mrtr.RawRequest,
+    bytes: []u8,
+
+    fn free(kept: KeptRequests, gpa: Allocator) void {
+        gpa.free(kept.requests);
+        gpa.free(kept.bytes);
+    }
+};
+
+fn keepRequests(gpa: Allocator, requests: []const mcp.mrtr.Request) Allocator.Error!KeptRequests {
+    var total: usize = 0;
+    for (requests) |request| {
+        const params: []const u8 = request.params orelse "";
+        total += request.key.len + request.raw.len + params.len;
+    }
+    const bytes = try gpa.alloc(u8, total);
+    errdefer gpa.free(bytes);
+    const kept = try gpa.alloc(core_mrtr.RawRequest, requests.len);
+    var at: usize = 0;
+    for (requests, kept) |request, *out| {
+        out.* = .{
+            .key = copyInto(bytes, &at, request.key),
+            .kind = switch (request.kind) {
+                .elicitation => .elicitation,
+                .sampling => .sampling,
+                .roots => .roots,
+            },
+            .raw = copyInto(bytes, &at, request.raw),
+            .params = if (request.params) |params| copyInto(bytes, &at, params) else null,
+        };
+    }
+    return .{ .requests = kept, .bytes = bytes };
+}
+
+fn copyInto(bytes: []u8, at: *usize, from: []const u8) []const u8 {
+    const out = bytes[at.*..][0..from.len];
+    @memcpy(out, from);
+    at.* += from.len;
+    return out;
 }
 
 /// A held call that ended with its -32042 answer because fx failed at `step`.
@@ -3519,11 +3718,12 @@ test "tools fx leaves out of a list show in the status by reason, and a later li
     defer arena.deinit();
     const a = arena.allocator();
 
-    // The engine skipped the second `echo`, and the host's reading refuses `odd`: two tools are left out, for two reasons.
-    try testing.expectEqual(@as(usize, 2), (try r.tools(a, "fake", null)).tools.len);
+    // The engine skipped the second `echo`, and the host's reading refuses `odd`: two tools are left out, for two reasons,
+    // and the list and the count have the one tool that is kept.
+    try testing.expectEqual(@as(usize, 1), (try r.tools(a, "fake", null)).tools.len);
     var status = (try r.statuses(a))[0];
     try testing.expectEqual(State.ready, status.state);
-    try testing.expectEqual(@as(usize, 2), status.tools);
+    try testing.expectEqual(@as(usize, 1), status.tools);
     try testing.expectEqual(@as(u32, 2), status.dropped.total());
     try testing.expectEqual(@as(u32, 1), status.dropped.counts[@backingInt(mcp.tools.Drop.repeated_name)]);
     try testing.expectEqual(@as(u32, 1), status.dropped.counts[@backingInt(mcp.tools.Drop.unusable)]);
@@ -3538,6 +3738,30 @@ test "tools fx leaves out of a list show in the status by reason, and a later li
     }
     try testing.expectEqual(@as(u32, 0), status.dropped.total());
     try testing.expectEqual(@as(usize, 1), status.tools);
+}
+
+test "a tool the host's reading refuses takes no name: a later good tool of the name is listed, counted, and kept" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "server", .data = @import("fake_server.zig").meaningless_first_script, .flags = .{ .permissions = .executable_file } });
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const listed = (try r.tools(a, "fake", null)).tools;
+    try testing.expectEqual(@as(usize, 1), listed.len);
+    try testing.expectEqualStrings("echo", listed[0].name);
+    try testing.expect(std.mem.find(u8, listed[0].raw, "Echoes") != null);
+    const status = (try r.statuses(a))[0];
+    try testing.expectEqual(State.ready, status.state);
+    try testing.expectEqual(@as(usize, 1), status.tools);
+    try testing.expectEqual(@as(u32, 1), status.dropped.total());
+    try testing.expectEqual(@as(u32, 1), status.dropped.counts[@backingInt(mcp.tools.Drop.unusable)]);
 }
 
 test "a refused tool list shows in the status beside the older list still served, and a good list clears it" {
@@ -4376,6 +4600,127 @@ test "answers go back under the server's keys, and an answer that can't be read 
     try testing.expectEqualStrings("{}", declaredCapabilities(.{}));
     try testing.expectEqualStrings("{\"elicitation\":{\"form\":{}}}", declaredCapabilities(.{ .form = true }));
     try testing.expectEqualStrings("{\"elicitation\":{\"form\":{},\"url\":{}}}", declaredCapabilities(.{ .form = true, .url = true }));
+}
+
+test "a round's answers are found by each key however its name is spelled, and given back as written" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The round's keys as the server wrote them: an escape, a non-ASCII character with an astral pair, a quote, a
+    // backslash and a slash.
+    const keys = [_][]const u8{ "\"\\u0061b\"", "\"caf\\u00e9 \\ud83d\\ude00 é\"", "\"q\\\"u\\\\o\\/te\"" };
+    // The answer spells each name another way, in another order. Its values keep their own bytes, spaces included.
+    const json =
+        \\{ "q\"u\\o/te" : {"action":"cancel"} , "café 😀 é":{ "action":"accept","content":{"n": 1.50}},"ab":{"action":"decline"}}
+    ;
+    const values = inputValues(a, json, &keys).?;
+    try testing.expectEqualStrings("{\"action\":\"decline\"}", values[0]);
+    try testing.expectEqualStrings("{ \"action\":\"accept\",\"content\":{\"n\": 1.50}}", values[1]);
+    try testing.expectEqualStrings("{\"action\":\"cancel\"}", values[2]);
+
+    // A name that only starts like a key, a key left out, a repeat standing for another key, and text after the
+    // answers are each an answer that can't be read.
+    try testing.expect(inputValues(a, "{\"abc\":{},\"x\":{}}", &.{ "\"ab\"", "\"x\"" }) == null);
+    try testing.expect(inputValues(a, "{\"ab\":{}}", &.{ "\"ab\"", "\"x\"" }) == null);
+    try testing.expect(inputValues(a, "{\"ab\":{},\"a\\u0062\":{}}", &.{ "\"ab\"", "\"x\"" }) == null);
+    try testing.expect(inputValues(a, "{\"ab\":{}} {}", &.{"\"ab\""}) == null);
+    try testing.expect(inputValues(a, "{\"ab\":", &.{"\"ab\""}) == null);
+}
+
+/// What `inputValues` did before it read the answers' slices: every key decoded through std.json and the answers
+/// parsed into a tree and written out again. It is the oracle of the test below.
+fn inputValuesByDecoding(a: Allocator, json: []const u8, keys: []const []const u8) ?[]const []const u8 {
+    const answers = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{ .parse_numbers = false }) catch return null;
+    if (answers != .object) return null;
+    const values = a.alloc([]const u8, keys.len) catch return null;
+    for (keys, values) |token, *value| {
+        const key = json_decode.parseFromSliceLeaky([]const u8, a, token, .{}) catch return null;
+        const answer = answers.object.get(key) orelse return null;
+        value.* = std.json.Stringify.valueAlloc(a, answer, .{}) catch return null;
+    }
+    return values;
+}
+
+test "a round's answers are the ones std.json finds by each decoded key, on hostile keys and answers" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const key_sets = [_][]const []const u8{
+        &.{"\"k\""},
+        &.{ "\"\\u0061b\"", "\"ab2\"" },
+        &.{ "\"caf\\u00e9 \\ud83d\\ude00\"", "\"\\u00e9\"", "\"e\"" },
+        &.{ "\"q\\\"u\\\\o\\/te\"", "\"a\\u0000b\"" },
+        &.{ "\"\\u0131\"", "\"i\"" },
+        &.{"\"\\ud800\""},
+        &.{"\"\""},
+    };
+    const answer_texts = [_][]const u8{
+        "{\"k\":{\"action\":\"accept\"}}",
+        "{ \"k\" : { \"action\" : \"decline\" } }",
+        "{\"ab\":{\"action\":\"accept\",\"content\":{\"n\":1.50}},\"ab2\":{\"action\":\"cancel\"}}",
+        "{\"a\\u0062\":{\"action\":\"accept\"},\"ab2\":{}}",
+        "{\"café 😀\":{\"action\":\"accept\"},\"é\":{\"action\":\"decline\"},\"e\":{\"action\":\"cancel\"}}",
+        "{\"caf\\u00e9 \\ud83d\\ude00\":{},\"\\u00e9\":{},\"e\":{}}",
+        "{\"q\\\"u\\\\o/te\":{\"action\":\"accept\"},\"a\\u0000b\":{\"action\":\"accept\"}}",
+        "{\"\\u0131\":{\"action\":\"accept\"},\"i\":{\"action\":\"decline\"}}",
+        "{\"\":{\"action\":\"accept\"}}",
+        "{\"k\":{\"action\":\"accept\"},\"extra\":[1,2,{\"x\":null}]}",
+        "{\"k\":1e400}",
+        "{\"k\":",
+        "{\"k\":{}} tail",
+        "[]",
+        "\"k\"",
+        "",
+    };
+    for (key_sets) |keys| for (answer_texts) |text| {
+        const raw = inputValues(a, text, keys);
+        const decoded = inputValuesByDecoding(a, text, keys);
+        try testing.expectEqual(decoded == null, raw == null);
+        const found = raw orelse continue;
+        for (found, decoded.?) |slice, canonical| {
+            // The slice is the answer as written; read as JSON it is the value the decoding path wrote out.
+            const tree = try std.json.parseFromSliceLeaky(std.json.Value, a, slice, .{ .parse_numbers = false });
+            try testing.expectEqualStrings(canonical, try std.json.Stringify.valueAlloc(a, tree, .{}));
+        }
+    };
+}
+
+test "a round's requests are kept as the engine read them, and freed with the question" {
+    const engine_requests = [_]mcp.mrtr.Request{
+        .{ .key = "\"\\u0061b\"", .kind = .elicitation, .raw = "{\"method\":\"elicitation/create\",\"params\":{ \"message\":\"m\" }}", .params = "{ \"message\":\"m\" }" },
+        .{ .key = "\"caf\\u00e9 😀\"", .kind = .roots, .raw = "{\"method\":\"roots/list\"}", .params = null },
+        .{ .key = "\"s\"", .kind = .sampling, .raw = "{\"method\":\"sampling/createMessage\",\"params\":{}}", .params = "{}" },
+    };
+    const kept = try keepRequests(testing.allocator, &engine_requests);
+    defer kept.free(testing.allocator);
+    try testing.expectEqual(engine_requests.len, kept.requests.len);
+    for (engine_requests, kept.requests) |engine_request, request| {
+        try testing.expectEqualStrings(engine_request.key, request.key);
+        try testing.expectEqualStrings(engine_request.raw, request.raw);
+        try testing.expect(request.key.ptr != engine_request.key.ptr);
+        try testing.expectEqual(engine_request.params == null, request.params == null);
+        if (engine_request.params) |params| try testing.expectEqualStrings(params, request.params.?);
+    }
+    try testing.expectEqual(core_mrtr.RawRequest.Kind.elicitation, kept.requests[0].kind);
+    try testing.expectEqual(core_mrtr.RawRequest.Kind.roots, kept.requests[1].kind);
+    try testing.expectEqual(core_mrtr.RawRequest.Kind.sampling, kept.requests[2].kind);
+    const none = try keepRequests(testing.allocator, &.{});
+    none.free(testing.allocator);
+}
+
+test "keeping a round's requests releases memory when an allocation fails" {
+    try testing.checkAllAllocationFailures(testing_allocator.no_resize, keepAllocationFailures, .{});
+}
+
+fn keepAllocationFailures(gpa: Allocator) !void {
+    const requests = [_]mcp.mrtr.Request{
+        .{ .key = "\"k\"", .kind = .elicitation, .raw = "{\"method\":\"elicitation/create\",\"params\":{}}", .params = "{}" },
+        .{ .key = "\"r\"", .kind = .roots, .raw = "{\"method\":\"roots/list\"}", .params = null },
+    };
+    const kept = try keepRequests(gpa, &requests);
+    kept.free(gpa);
 }
 
 /// What the engine gives the host when a call ends with a protocol error.

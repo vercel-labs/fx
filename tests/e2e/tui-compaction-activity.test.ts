@@ -98,7 +98,7 @@ async function fixture(trigger: Trigger, outcome: Outcome = "success", longResum
   mkdirSync(workspace);
   writeFileSync(join(workspace, "seed-notes.txt"), "seed notes\n");
   writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({
-    model: FAKE_GATEWAY_MODEL, auto_upgrade: false, startup_scrollback: false,
+    model: FAKE_GATEWAY_MODEL, auto_upgrade: false,
   }));
   // Failure attempts need an older exchange outside the retained suffix, but
   // must leave the next ordinary request below the automatic pressure threshold.
@@ -330,7 +330,7 @@ async function foldedReadAfterReopen(trigger: "auto" | "overflow") {
   writeFileSync(join(workspace, "b.txt"), "bravo\n");
   writeFileSync(join(workspace, "c.txt"), "charlie\n");
   writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({
-    model: FAKE_GATEWAY_MODEL, auto_upgrade: false, startup_scrollback: false,
+    model: FAKE_GATEWAY_MODEL, auto_upgrade: false,
     ...(trigger === "auto" ? { auto_compact_percent: 10 } : {}),
   }));
   const PROMPT = "Read the three files.";
@@ -841,6 +841,10 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
         await reopened.sendKeys("C-o");
         await reopened.waitForComposer(5000);
         expect(await reopened.captureFullScrollbackEscapes()).not.toMatch(COMPACTION_OUTPUT);
+        // Typing /quit while the resumed history is still being written grows
+        // the footer, so fx writes the rest at once, and the quit waits until
+        // the terminal takes it. That can outlast close's wait on a slow runner.
+        await f.waitForResumeHandoff();
         await f.close();
         expect(f.counts()).toEqual(cancelledCounts);
         expect(f.savedEvents().startsWith(cancelledEvents)).toBe(true);
@@ -972,7 +976,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
     mkdirSync(join(home, ".fx"), { recursive: true });
     mkdirSync(workspace);
     writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({
-      model: FAKE_GATEWAY_MODEL, auto_upgrade: false, startup_scrollback: false,
+      model: FAKE_GATEWAY_MODEL, auto_upgrade: false,
     }));
     for (let n = 1; n <= 30; n++) {
       writeFileSync(join(workspace, `probe-${n}.txt`), `STEER_PROBE_${n}_8d4 context pressure line\n`.repeat(250));
@@ -1079,7 +1083,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
     mkdirSync(join(home, ".fx"), { recursive: true });
     mkdirSync(workspace);
     writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({
-      model: FAKE_GATEWAY_MODEL, auto_upgrade: false, startup_scrollback: false,
+      model: FAKE_GATEWAY_MODEL, auto_upgrade: false,
     }));
     const answers = [
       "CTRLO_OLDER_FIRST_5c1",
@@ -1164,7 +1168,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
     mkdirSync(workspace);
     writeFileSync(join(workspace, "seed-notes.txt"), "seed notes\n");
     writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({
-      model: FAKE_GATEWAY_MODEL, auto_upgrade: false, startup_scrollback: false,
+      model: FAKE_GATEWAY_MODEL, auto_upgrade: false,
     }));
     const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
     writeFxLogin(home, issuer.issuerUrl, "launch-token");
@@ -1293,7 +1297,7 @@ async function readAroundNotice(middle: NoticeMiddle) {
   writeFileSync(join(workspace, "b.txt"), "bravo\n");
   writeFileSync(join(workspace, "c.txt"), "charlie\n");
   writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({
-    model: FAKE_GATEWAY_MODEL, auto_upgrade: false, startup_scrollback: false,
+    model: FAKE_GATEWAY_MODEL, auto_upgrade: false,
     ...(middle === "auto" ? { auto_compact_percent: 10 } : {}),
   }));
   // The earlier turn gives compaction something to fold. It reports no
@@ -1389,7 +1393,8 @@ async function readAroundNotice(middle: NoticeMiddle) {
       await live.waitForText("Next turn will use reasoning effort high", 10_000);
       releaseSecondRead();
     }
-    const liveRows = noticeTurnRows((await live.waitForPane(noticeTurnDone, 20_000)).split("\n"));
+    const livePane = await live.waitForPane(noticeTurnDone, 20_000);
+    const liveRows = noticeTurnRows(livePane.split("\n"));
     await live.sendKeys("C-o");
     await live.waitForText("esc close · pgup/pgdn scroll", 5000);
     await live.sendKeys("End");
@@ -1406,7 +1411,7 @@ async function readAroundNotice(middle: NoticeMiddle) {
     expect(await resumed.waitForSessionEnd(10_000)).toBe(true);
     for (const path of stderrPaths) expect(readFileSync(path, "utf8")).toBe("");
     passed = true;
-    return { liveRows, fullRows, resumedRows };
+    return { liveRows, livePane, fullRows, resumedRows };
   } finally {
     if (!passed) {
       if (terminal) writeFileSync(join(root, "failure.scrollback.txt"), await terminal.captureFullScrollback());
@@ -1450,14 +1455,17 @@ describe.skipIf(!tmuxAvailable())("tui: tool rows around a notice in the middle 
   }, 120_000);
 
   test("provider error: the calls after the reason fx showed while it waited draw below it, and share one row after resume", async () => {
-    const { liveRows, fullRows, resumedRows } = await readAroundNotice("provider-error");
+    const { liveRows, livePane, fullRows, resumedRows } = await readAroundNotice("provider-error");
     expect(liveRows).toEqual([
       `┃ ${NOTICE_PROMPT}`,
       "● Read a.txt",
-      `! system: API access denied · HTTP 403 · invalid_request_error: ${NOTICE_REJECTION}`,
+      `⚠ ${NOTICE_REJECTION}`,
       "● Read b.txt, c.txt",
       `  ${NOTICE_DONE}`,
     ]);
+    expect(livePane).not.toContain("system:");
+    expect(livePane).not.toContain("HTTP 403");
+    expect(fullRows.join("\n")).toContain("HTTP 403 · invalid_request_error");
     expectFullTranscriptOrder(fullRows, ["● Read a.txt", NOTICE_REJECTION, "● Read b.txt", "● Read c.txt", NOTICE_DONE]);
     expect(resumedRows).toEqual([`┃ ${NOTICE_PROMPT}`, "● Read a.txt, b.txt, c.txt", `  ${NOTICE_DONE}`]);
   }, 120_000);
@@ -1515,7 +1523,7 @@ describe.skipIf(!tmuxAvailable() || !LIVE)("tui: compaction activity with a live
       writeFileSync(join(workspace, `part${part}.txt`), `${body(`part${part}`, 300)}\n`);
     }
     writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({
-      model: LIVE_MODEL, auto_compact_percent: 10, auto_upgrade: false, startup_scrollback: false,
+      model: LIVE_MODEL, auto_compact_percent: 10, auto_upgrade: false,
     }));
     // A local gateway plays the earlier turn, so only this turn and its
     // compaction reach the live model.
