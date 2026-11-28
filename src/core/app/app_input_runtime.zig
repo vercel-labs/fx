@@ -1270,35 +1270,6 @@ pub fn Runtime(comptime App: type) type {
                 .mouse_wheel,
                 .mouse_pointer,
                 => {},
-                .clear_line => {
-                    const screen_agent = agents.screenAgentOf(app);
-                    if (forkMenuAsking(screen_agent)) {
-                        debug_trace.logf("input", "fork question ignored action=clear_line reason=not_an_answer", .{});
-                        return .done;
-                    }
-                    // The open `/effort` menu holds only its query in the
-                    // composer; the draft it set aside, and that draft's
-                    // pending images, stay for the menu to give back.
-                    if (app.input_runtime.effort_menu.active) {
-                        app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                        paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-                        syncEffortMenu(app);
-                        app.shell.render_requests.request(.footer);
-                        return .done;
-                    }
-                    if (usageMenuActive(app)) {
-                        app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                        paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-                        syncUsageMenu(app);
-                        app.shell.render_requests.request(.footer);
-                        return .done;
-                    }
-                    dismissActiveMenusThenRedraw(app, screen_agent);
-                    if (draftHasState(app, screen_agent)) {
-                        clearDraftState(app, screen_agent, "clear_line");
-                        app.shell.render_requests.request(.footer);
-                    }
-                },
                 .toggle_permission_mode => {
                     const screen_agent = agents.screenAgentOf(app);
                     if (cycleHelpMenuCategory(app, -1) or cycleSettingsMenuCategory(app, -1)) {
@@ -1901,7 +1872,6 @@ pub fn Runtime(comptime App: type) type {
                 app.input_runtime.inputResetState().clearCurrent(app.alloc);
                 paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
                 app.input_runtime.usage_menu.preserveSelectionAfterQueryClear(prev_name);
-                syncUsageMenu(app);
                 app.shell.render_requests.request(.footer);
                 return;
             }
@@ -8796,6 +8766,82 @@ test "app_input_runtime usage dashboard accepts search typing, refreshes on ctrl
     try std.testing.expect(!app.input_runtime.usage_menu.active);
 }
 
+fn makeUsageTestSnapshot(alloc: std.mem.Allocator, names: []const []const u8) !usage.Snapshot {
+    var views: [usage.Period.all.len]usage.View = undefined;
+    for (usage.Period.all, 0..) |period, p| {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        const model_rows = try arena.allocator().alloc(usage.report.ModelRow, names.len);
+        for (model_rows, names, 0..) |*row, name, i| {
+            row.* = .{ .model = try arena.allocator().dupe(u8, name), .totals = .{ .total_cost = @floatFromInt(10 - i) } };
+        }
+        views[p] = .{
+            .arena = arena,
+            .period = period,
+            .models = model_rows,
+            .totals = .{},
+            .today_current = true,
+            .finished_current = true,
+            .fetched_at_ms = 0,
+            .budget = null,
+        };
+    }
+    return .{
+        .arena = std.heap.ArenaAllocator.init(alloc),
+        .views = views,
+        .status = .ready,
+        .label = "",
+        .now_ms = 0,
+    };
+}
+
+test "B1828 U1: Ctrl+C clears /usage search and keeps selected model" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+
+    app.input_runtime.usage_menu.open(
+        try makeUsageTestSnapshot(alloc, &.{ "anthropic/claude-opus-4-6", "openai/gpt-5" }),
+        1,
+    );
+    try feedRoutingBytes(&app, "gpt");
+    try std.testing.expectEqualStrings(
+        "openai/gpt-5",
+        app.input_runtime.usage_menu.selectedModelName(app.input_runtime.edit_state.input.items).?,
+    );
+
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.input_runtime.usage_menu.active);
+    try std.testing.expect(!app.input_runtime.usage_menu.detail);
+    try std.testing.expectEqualStrings(
+        "openai/gpt-5",
+        app.input_runtime.usage_menu.selectedModelName("").?,
+    );
+}
+
+test "B1828 U2: Ctrl+C clears /usage search and keeps detail view on selected model" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+
+    app.input_runtime.usage_menu.open(
+        try makeUsageTestSnapshot(alloc, &.{ "anthropic/claude-opus-4-6", "openai/gpt-5" }),
+        1,
+    );
+    try feedRoutingBytes(&app, "gpt");
+    try std.testing.expect(app.input_runtime.usage_menu.openDetail(app.input_runtime.edit_state.input.items));
+    try std.testing.expect(app.input_runtime.usage_menu.detail);
+
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.input_runtime.usage_menu.active);
+    try std.testing.expect(app.input_runtime.usage_menu.detail);
+    try std.testing.expectEqualStrings(
+        "openai/gpt-5",
+        app.input_runtime.usage_menu.selectedModelName("").?,
+    );
+}
+
 test "app_input_runtime usage dashboard preserves a stashed draft across search and clears search on Ctrl+C" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
@@ -8868,7 +8914,7 @@ test "U1: Ctrl+C under /usage clears search first, arms exit hint second, then c
     try std.testing.expect(app.input_runtime.usage_draft == null);
 }
 
-test "U2: clear_line under /usage clears only the query and preserves stashed draft images" {
+test "U2: Ctrl+U under /usage clears only the query and preserves stashed draft images" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -8884,16 +8930,7 @@ test "U2: clear_line under /usage clears only the query and preserves stashed dr
     app.input_runtime.usage_menu.active = true;
     try feedRoutingBytes(&app, "gp");
 
-    const outcome = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(
-        &app,
-        .clear_line,
-        null,
-        null,
-        null,
-        false,
-        4096,
-    );
-    try std.testing.expect(outcome == .done);
+    try feedRoutingBytes(&app, "\x15");
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.input_runtime.usage_menu.active);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
@@ -9797,8 +9834,8 @@ test "app_input_runtime ctrl+p catalog enter offers the effort and fast stages b
 
 test "app_input_runtime ctrl+p inline stages back out to the draft without changing the model" {
     const alloc = std.testing.allocator;
-    const Exit = enum { escape, ctrl_p, clear_line, paste_before_query };
-    for ([_]Exit{ .escape, .ctrl_p, .clear_line, .paste_before_query }) |exit| {
+    const Exit = enum { escape, ctrl_p, ctrl_u, paste_before_query };
+    for ([_]Exit{ .escape, .ctrl_p, .ctrl_u, .paste_before_query }) |exit| {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         try enterRoutingShortcutEffortStage(&app, "keep me", 2);
@@ -9810,7 +9847,7 @@ test "app_input_runtime ctrl+p inline stages back out to the draft without chang
                 try Runtime(RoutingFakeApp).flushPendingEscape(&app, (&app).agent(), 0);
             },
             .ctrl_p => try feedRoutingBytes(&app, "\x10"),
-            .clear_line => try feedRoutingBytes(&app, "\x15"),
+            .ctrl_u => try feedRoutingBytes(&app, "\x15"),
             // The paste completes at the delivery epoch, after ingress.
             .paste_before_query => {
                 try feedRoutingBytes(&app, "\x01");
@@ -10190,9 +10227,7 @@ test "app_input_runtime blocks shift+tab, ctrl+r, and stray edits while fork men
     };
     app.agent().session_persistence.fork_menu.question = children;
 
-    // Ctrl+U (.clear_line and .delete_to_line_start)
-    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .clear_line, null, null, null, false, 4096);
-    try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
+    // Ctrl+U (.delete_to_line_start)
     try feedRoutingBytes(&app, "\x15");
     try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
 
@@ -17995,6 +18030,42 @@ test "app_input_runtime decoded paste zeroes auth code paste buffer on invalid i
     for (app.input_runtime.paste.buffer.allocatedSlice()) |byte| {
         try std.testing.expectEqual(@as(u8, 0), byte);
     }
+}
+
+test "app_input_runtime bracketed control-only paste into auth code entry traces the drop and keeps the secret zeroed" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "auth-code-control-paste.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try enterPendingDecodedTestSignIn(&app, alloc);
+    try std.testing.expect(app.auth.toggleSignInCodeEntry());
+
+    // The rejected code leaves retained, zeroed capacity for the control-only paste to reuse.
+    try feedRoutingBytes(&app, "\x1b[200~bad code\x1b[201~");
+    try feedRoutingBytes(&app, "\x1b[200~\x01\x02\x1b[201~");
+
+    try std.testing.expectEqual(@as(usize, 0), app.auth.sign_in_code_input.items.len);
+    try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
+    try std.testing.expectEqualStrings("The authorization code is invalid.", app.notice_body.items);
+    try std.testing.expect(app.input_runtime.paste.buffer.capacity > 0);
+    for (app.input_runtime.paste.buffer.allocatedSlice()) |byte| {
+        try std.testing.expectEqual(@as(u8, 0), byte);
+    }
+    debug_trace.shutdown();
+
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "authorization code paste dropped bytes=2 reason=unsupported_bytes") != null);
 }
 
 test "app_input_runtime mouse and paste ingress update the idle upgrade quiet timestamp" {
