@@ -147,6 +147,13 @@ pub const AutoUpgrade = struct {
     /// Main loop only. Ctrl+G accepted the upgrade while turns ran
     /// (`app_upgrade_runtime` `collectUpgradeFacts`).
     restart: RestartWait = .none,
+    /// Main loop only. Timestamp of the last key press routed to the app.
+    last_user_input_ms: ?i64 = null,
+    /// Main loop only. Timestamp when `state` was first observed as `.ready`.
+    ready_since_ms: ?i64 = null,
+    /// Main loop only. Set if an automatic idle restart failed to prepare a
+    /// relaunch, so `collectUpgradeFacts` does not repeat the error notice.
+    auto_restart_failed: bool = false,
 
     pub fn configure_channel(self: *AutoUpgrade, selected: update_target.Channel) void {
         self.selected_channel = selected;
@@ -260,10 +267,10 @@ pub const AutoUpgrade = struct {
             .downloading => {
                 var ver_buf: [32]u8 = undefined;
                 const ver = self.getLatestVersion(&ver_buf);
-                return std.mem.print(buf, "upgrading to {s}...", .{ver}) catch "";
+                return std.mem.print(buf, "updating to {s}...", .{ver}) catch "";
             },
             .ready => return "update ready: ctrl+g to reload",
-            .failed => return "upgrade failed",
+            .failed => return "update failed",
             else => return "",
         }
     }
@@ -672,7 +679,7 @@ test "statusLabel downloading shows ellipsis" {
     au.setState(.downloading);
     var buf: [64]u8 = undefined;
     const label = au.statusLabel(&buf);
-    try std.testing.expectEqualStrings("upgrading to 0.3.0...", label);
+    try std.testing.expectEqualStrings("updating to 0.3.0...", label);
 }
 
 test "statusLabel ready explains ctrl+g reload" {
@@ -756,12 +763,23 @@ test "statusLabel checking returns empty" {
     try std.testing.expectEqual(@as(usize, 0), label.len);
 }
 
-test "statusLabel failed shows upgrade failed" {
+test "statusLabel failed shows update failed" {
     var au = AutoUpgrade{};
     au.setState(.failed);
     var buf: [64]u8 = undefined;
     const label = au.statusLabel(&buf);
-    try std.testing.expectEqualStrings("upgrade failed", label);
+    try std.testing.expectEqualStrings("update failed", label);
+}
+
+test "footer statuses for downloading, ready and failed all say update" {
+    var au = AutoUpgrade{};
+    au.setLatestVersion("v0.3.0");
+    var buf: [64]u8 = undefined;
+    for ([_]State{ .downloading, .ready, .failed }) |state| {
+        au.setState(state);
+        const label = au.statusLabel(&buf);
+        try std.testing.expect(std.mem.find(u8, label, "updat") != null);
+    }
 }
 
 test "getState returns the current atomic state" {
