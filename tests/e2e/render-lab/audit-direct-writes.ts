@@ -78,6 +78,8 @@ const allowlist: AllowRule[] = [
   rule("src/core/shared/terminal_env.zig", "(?:stdoutIsTerminal|stdoutColumns|stderrColumns|terminalColumns)", /fixed_descriptor/, "terminal_probe", "stdout and stderr terminal probes for top-level help, session lists, and doctor progress"),
   rule("src/core/shell_command/command_effect.zig", "(?:expectDirect|expectNativePrintfEquivalent)", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/app/app_render_runtime.zig", "checkRewritePublicationRetry", /debug_print/, "tests", "test diagnostics"),
+  rule("src/core/flight_recorder/lab.zig", ".+", /^stdio_acquisition_write$/, "noninteractive_output", "flight-recorder-lab test program output"),
+  rule("src/core/flight_recorder/lab_script.zig", ".+", /^(?:stdio_acquisition|stdio_acquisition_write|debug_print)$/, "noninteractive_output", "flight-recorder-lab test program output"),
   rule("src/core/indexer/scan.zig", "expectEntries", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/indexer/wildmatch.zig", "expectCases", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/shell_command/safe_git.zig", "(?:plainOutput|ready|expectOk|expectFacts)", /debug_print/, "tests", "test diagnostics"),
@@ -89,7 +91,7 @@ const allowlist: AllowRule[] = [
   rule("src/core/runner/vercel/stream.zig", "(?:checkConnect|expectOpenJobsDone|setupStep)", /debug_print/, "tests", "test diagnostics: a V11 line prints only when a check or setup step fails"),
   rule("src/tools/shell/shell.zig", "traceLineWith", /debug_print/, "tests", "test diagnostics: a test helper that finds a trace line, called only from test blocks"),
   rule("src/core/subagent/tool_host.zig", "(?:waitForRuns|startBlocked|finish|waitInSettleGap|expectEndedWithoutReport)", /debug_print/, "tests", "test diagnostics"),
-  rule("src/protocol/spec/schemas.zig", "(?:parseSpecFile|expectMetaObjectKeys)", /debug_print/, "tests", "test diagnostics"),
+  rule("src/protocol/spec/schemas.zig", "(?:parseSpecFile|expectMetaObjectKeys|printTableFailure|requireField|requireStringField|checkBacktickedNames)", /debug_print/, "tests", "test diagnostics"),
 ];
 
 function rule(

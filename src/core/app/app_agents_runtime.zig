@@ -2305,7 +2305,6 @@ pub fn Runtime(comptime App: type) type {
                     if (comptime @hasField(@TypeOf(child.*), "screen")) {
                         if (child.screen.draft.hasDraft()) return true;
                     }
-                    if (child.agent.pending_images.items.len > 0) return true;
                     if (child.agent.submission.pending != null) return true;
                 }
             }
