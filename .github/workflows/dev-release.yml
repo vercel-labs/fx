@@ -155,10 +155,13 @@ jobs:
     if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     # Gates for different commits can end in any order, so publishes go one at
-    # a time and each reads the channel the one before it wrote.
+    # a time and each reads the channel the one before it wrote. queue: max
+    # keeps every waiting publish, so an older commit's publish cannot replace
+    # a newer one's.
     concurrency:
       group: dev-release-publish
       cancel-in-progress: false
+      queue: max
     env:
       RELEASE_SHA: ${{ github.sha }}
       BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
@@ -273,18 +276,29 @@ jobs:
             exit 1
           fi
           echo "updated=true" >> "$GITHUB_OUTPUT"
+          echo "written_at=$(date +%s)" >> "$GITHUB_OUTPUT"
 
       # The next publish reads dev.json through the CDN to decide whether the
       # channel moves, so hold the publish slot until the CDN serves this write.
+      # Each CDN location keeps its own copy for up to 60 seconds, and the one
+      # this runner reads can refresh before the one the next runner reads, so
+      # also hold until every copy older than the write has expired.
       - name: Wait until releases.fx.sh serves this commit
         if: steps.point-dev.outputs.updated == 'true'
+        env:
+          WRITTEN_AT: ${{ steps.point-dev.outputs.written_at }}
         run: |
           set -uo pipefail
           attempts=30
+          hold_seconds=65
           for attempt in $(seq 1 "$attempts"); do
             SERVED_SHA=$(curl -fsS --max-time 30 https://releases.fx.sh/dev.json | jq -r '.commit // empty') || SERVED_SHA=""
             if [ "$SERVED_SHA" = "$RELEASE_SHA" ]; then
               echo "releases.fx.sh serves ${RELEASE_SHA} after ${attempt} reads"
+              held=$(( $(date +%s) - WRITTEN_AT ))
+              if [ "$held" -lt "$hold_seconds" ]; then
+                sleep "$(( hold_seconds - held ))"
+              fi
               exit 0
             fi
             [ "$attempt" -lt "$attempts" ] && sleep 10
@@ -292,8 +306,9 @@ jobs:
           echo "::error::after ${attempts} reads, releases.fx.sh still names ${SERVED_SHA:-no readable commit}, not ${RELEASE_SHA}"
           exit 1
 
+      # The channel already moved, so deploy even when the wait above failed.
       - name: Deploy fx-web
-        if: steps.point-dev.outputs.updated == 'true' && env.FX_WEB_DEPLOY_HOOK_URL != ''
+        if: ${{ !cancelled() && steps.point-dev.outputs.updated == 'true' && env.FX_WEB_DEPLOY_HOOK_URL != '' }}
         run: |
           curl --fail --silent --show-error \
             --retry 3 --retry-all-errors --max-time 30 \
