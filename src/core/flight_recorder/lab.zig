@@ -265,22 +265,24 @@ fn runEmit(gpa: std.mem.Allocator, io: std.Io, cfg: EmitConfig) !void {
     defer gpa.free(threads);
 
     var spawned: usize = 0;
-    errdefer for (threads[0..spawned]) |t| t.join();
-
-    while (spawned < cfg.thread_count) : (spawned += 1) {
-        const tid: u32 = @intCast(spawned);
-        threads[spawned] = try std.Thread.spawn(.{}, workerMain, .{WorkerCtx{
-            .gpa = gpa,
-            .io = io,
-            .rec = rec,
-            .tid = tid,
-            .events_per_thread = cfg.events_per_thread,
-            .payload_bytes = cfg.payload_bytes,
-            .delay_us = cfg.delay_us,
-            .progress_slot = if (progress) |*pm| pm.slotFor(tid) else null,
-        }});
+    // Every worker joins once when this block ends, so a failing step below
+    // cannot join one twice.
+    {
+        defer for (threads[0..spawned]) |t| t.join();
+        while (spawned < cfg.thread_count) : (spawned += 1) {
+            const tid: u32 = @intCast(spawned);
+            threads[spawned] = try std.Thread.spawn(.{}, workerMain, .{WorkerCtx{
+                .gpa = gpa,
+                .io = io,
+                .rec = rec,
+                .tid = tid,
+                .events_per_thread = cfg.events_per_thread,
+                .payload_bytes = cfg.payload_bytes,
+                .delay_us = cfg.delay_us,
+                .progress_slot = if (progress) |*pm| pm.slotFor(tid) else null,
+            }});
+        }
     }
-    for (threads) |t| t.join();
 
     const had_segment_before_stop = rec.inner.current.load(.acquire) != null;
     const pre_stop_startup_buffered: u64 = if (had_segment_before_stop) 0 else rec.inner.startup_count;

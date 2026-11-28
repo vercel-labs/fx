@@ -516,15 +516,22 @@ test "connects on worker threads all succeed while another thread sends SIGIO" {
     var acceptor: Acceptor = .{ .server = &server };
     try acceptor.start();
     var threads: [workers]std.Thread = undefined;
-    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Shared.work, .{&shared});
-
     var signals: usize = 0;
-    while (shared.connected.load(.monotonic) + shared.failed.load(.monotonic) < workers * connects_per_worker) {
-        for (threads) |t| _ = std.c.pthread_kill(t.getHandle(), .IO);
-        signals += 1;
-        try io.sleep(.fromMicroseconds(50), .awake);
+    // Every worker joins once when this block ends, so a failed sleep below
+    // cannot leave one running.
+    {
+        var started: usize = 0;
+        defer for (threads[0..started]) |t| t.join();
+        for (&threads) |*t| {
+            t.* = try std.Thread.spawn(.{}, Shared.work, .{&shared});
+            started += 1;
+        }
+        while (shared.connected.load(.monotonic) + shared.failed.load(.monotonic) < workers * connects_per_worker) {
+            for (threads) |t| _ = std.c.pthread_kill(t.getHandle(), .IO);
+            signals += 1;
+            try io.sleep(.fromMicroseconds(50), .awake);
+        }
     }
-    for (threads) |t| t.join();
     acceptor.stop();
 
     try testing.expect(signals > 0);

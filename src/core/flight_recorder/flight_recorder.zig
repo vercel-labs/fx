@@ -220,10 +220,14 @@ test "two threads emit 10000 events each across small segments without loss" {
         }
     };
 
-    const t1 = try std.Thread.spawn(.{}, Worker.run, .{ rec, 1 });
-    const t2 = try std.Thread.spawn(.{}, Worker.run, .{ rec, 2 });
-    t1.join();
-    t2.join();
+    // Both workers join once when this block ends, so a failing step below
+    // cannot join one twice.
+    {
+        const t1 = try std.Thread.spawn(.{}, Worker.run, .{ rec, 1 });
+        defer t1.join();
+        const t2 = try std.Thread.spawn(.{}, Worker.run, .{ rec, 2 });
+        defer t2.join();
+    }
     rec.stop();
 
     var seen_1 = try testing.allocator.alloc(bool, events_per_thread);
@@ -455,10 +459,16 @@ test "four producers stress tiny segments and fast sealing" {
     };
 
     var threads: [thread_count]std.Thread = undefined;
-    for (&threads, 0..) |*t, idx| {
-        t.* = try std.Thread.spawn(.{}, Worker.run, .{ rec, @as(u32, @intCast(idx)) });
+    // Every worker joins once when this block ends, so a failing step below
+    // cannot join one twice.
+    {
+        var started: usize = 0;
+        defer for (threads[0..started]) |t| t.join();
+        for (&threads, 0..) |*t, idx| {
+            t.* = try std.Thread.spawn(.{}, Worker.run, .{ rec, @as(u32, @intCast(idx)) });
+            started += 1;
+        }
     }
-    for (&threads) |*t| t.join();
     rec.stop();
 
     var seen: [thread_count][]bool = undefined;
