@@ -225,4 +225,9 @@ KeepsFolder ==
 \* connection has the session open.
 CloseOnlyDetaches ==
     [][(last'.op = "close" /\ OpenElsewhere(last'.conn)) => running' = running]_vars
+
+\* The last connection to close a running turn saves it, so the turn is in the
+\* log, and every connection that has the session open holds it.
+LastCloseSaves ==
+    [][(last'.op = "close" /\ running /\ ~OpenElsewhere(last'.conn)) => (~running' /\ saved' = Append(saved, turnsRun))]_vars
 =============================================================================
