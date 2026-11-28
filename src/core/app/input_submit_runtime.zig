@@ -72,7 +72,7 @@ fn buildPendingPromptDraft(
     };
 }
 
-const restart_held_submit_notice = "fx restarts for the upgrade once the running turns stop and the prompt is empty; send this after the restart";
+const restart_held_submit_notice = "fx restarts for the update once the running turns stop and the prompt is empty; send this after the restart";
 
 /// What a prompt sent while fx waits to restart for an upgrade gets. Ctrl+G
 /// cancels a restart only while it waits for its turns, not once the held
@@ -662,7 +662,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                 if (app.upgrader.restart != .none and !submitsQuit(app)) {
                     debug_trace.logf("input", "submit held reason=upgrade_restart_waits input_bytes={d}", .{app.input_runtime.edit_state.input.items.len});
                     try app.writeDomainNotice(.{
-                        .topic = "upgrade",
+                        .topic = "update",
                         .tone = .neutral,
                         .body = restartHeldSubmitNotice(app.upgrader.restart == .waiting),
                     }, true);
@@ -688,10 +688,11 @@ pub fn SubmitRuntime(comptime App: type) type {
                     {
                         if (comptime @hasDecl(App, "retryPendingPromptCredential")) {
                             switch (try App.retryPendingPromptCredential(app, agents.screenAgentOf(app))) {
+                                // The prompt waits for a new refresh again, and
+                                // its `/trace` record says it went on.
                                 .pending => {
-                                    agents.screenAgentOf(app).submission.retry_after_auth = false;
-                                    agents.screenAgentOf(app).submission.pending.?.phase = .adopted;
-                                    app.shell.render_requests.request(.footer);
+                                    const resumed = resumePendingPromptAfterAuth(app, agents.screenAgentOf(app), "retry");
+                                    std.debug.assert(resumed);
                                 },
                                 .current => {
                                     const resumed = resumePendingPromptAfterAuth(app, agents.screenAgentOf(app), "submit");
@@ -1039,6 +1040,28 @@ pub fn SubmitRuntime(comptime App: type) type {
             var command_end: usize = 1;
             while (command_end < text.len and !std.ascii.isWhitespace(text[command_end])) : (command_end += 1) {}
             return app.slashRegistry().lookup(text[0..command_end]);
+        }
+
+        /// Sends `text` as the user's next prompt, the way Enter sends plain
+        /// composer text: a turn that is already running queues it. The
+        /// composer has already cleared its draft, so a refused prompt gets a
+        /// notice rather than vanishing. Only `/sandbox setup` calls this.
+        pub fn submitUserPrompt(app: *App, text: []const u8) !void {
+            if (app.subagentOnScreen()) {
+                try app.writeDomainNotice(.{
+                    .topic = "subagent",
+                    .tone = .neutral,
+                    .body = "This command works on main's screen. Go back to main to run it.",
+                }, true);
+                return;
+            }
+            const admission = try enqueuePromptForSubmit(app, agents.screenAgentOf(app), text, &.{});
+            if (admission != .rejected) return;
+            try app.writeDomainNotice(.{
+                .topic = "",
+                .tone = .@"error",
+                .body = "Your message wasn't sent. Run the command again to retry.",
+            }, true);
         }
 
         /// Whether the composer holds exactly `/quit` (or an alias of it),

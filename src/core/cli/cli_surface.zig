@@ -259,6 +259,9 @@ const version_usage = "usage: fx --version\n";
 pub const Config = struct {
     version: []const u8 = "",
     revision: []const u8 = "",
+    /// The build's number on main, or 0 when unknown
+    /// (`update_target.CurrentBuild.build`).
+    build_number: u32 = 0,
     build_channel: update_target.Channel = .stable,
     auth_mode: credentials.AuthMode = .local,
     command_catalog: CommandCatalog,
@@ -2526,6 +2529,7 @@ fn runNonInteractiveWithDeps(
                 .channel = cfg.build_channel,
                 .version = cfg.version,
                 .revision = cfg.revision,
+                .build = cfg.build_number,
             }, channel, switch (opts.format) {
                 .text => .text,
                 .json => .json,
@@ -3124,6 +3128,8 @@ fn runMcpVerbs(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, deps: 
         .hosts = .{ .context = &hosts, .get = CliMcpHosts.get, .release = CliMcpHosts.release, .changed = CliMcpHosts.changed },
         .kept_sign_outs = .{ .transport = cfg.gateway_provider.oauth_transport, .notice = wait_line.notice() },
     }, args);
+    // A stream that hung up ends the command as a hang-up, whatever the verb reported.
+    if (out.hungUp() or err.hungUp()) return error.TerminalHungUp;
     return switch (code) {
         0 => .handled_success,
         1 => .handled_failure,
@@ -3157,6 +3163,15 @@ const DepsWriter = struct {
     deps: RunDeps,
     stream: enum { stdout, stderr },
     interface: std.Io.Writer,
+    /// The error the stream failed with, which `std.Io.Writer` cannot carry.
+    failure: ?anyerror = null,
+
+    /// Whether the stream failed because its terminal hung up, which the caller
+    /// ends quietly, as `commandFailure` does.
+    fn hungUp(self: *const DepsWriter) bool {
+        const failure = self.failure orelse return false;
+        return failure == error.TerminalHungUp;
+    }
 
     fn init(deps: RunDeps, stream: @FieldType(DepsWriter, "stream"), buffer: []u8) DepsWriter {
         return .{ .deps = deps, .stream = stream, .interface = .{ .vtable = &.{ .drain = drain }, .buffer = buffer } };
@@ -3168,7 +3183,10 @@ const DepsWriter = struct {
             .stdout => writeStdout(self.deps, bytes),
             .stderr => writeStderr(self.deps, bytes),
         };
-        written catch return error.WriteFailed;
+        written catch |err| {
+            self.failure = err;
+            return error.WriteFailed;
+        };
     }
 
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
@@ -3185,6 +3203,28 @@ const DepsWriter = struct {
         return n + last.len * splat;
     }
 };
+
+fn writeStdoutHungUp(_: ?*anyopaque, _: []const u8) anyerror!void {
+    return error.TerminalHungUp;
+}
+
+fn writeStdoutBrokenPipe(_: ?*anyopaque, _: []const u8) anyerror!void {
+    return error.BrokenPipe;
+}
+
+test "a deps writer whose terminal hung up keeps the hang-up for its caller" {
+    var buffer: [64]u8 = undefined;
+    var writer: DepsWriter = .init(.{ .write_stdout = writeStdoutHungUp }, .stdout, &buffer);
+    try std.testing.expectError(error.WriteFailed, writer.emit("hello"));
+    try std.testing.expect(writer.hungUp());
+}
+
+test "a deps writer whose pipe broke is not a hang-up" {
+    var buffer: [64]u8 = undefined;
+    var writer: DepsWriter = .init(.{ .write_stdout = writeStdoutBrokenPipe }, .stdout, &buffer);
+    try std.testing.expectError(error.WriteFailed, writer.emit("hello"));
+    try std.testing.expect(!writer.hungUp());
+}
 
 const McpCliAuthorization = struct {
     opener: host.UrlOpener,
