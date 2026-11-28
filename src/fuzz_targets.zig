@@ -18,12 +18,15 @@ test {
     _ = @import("core/agent/runtime/parallel_execution.zig");
     _ = @import("core/agent/runtime/vision_contracts.zig");
     _ = @import("core/agent/worker_runtime.zig");
+    _ = @import("core/auth/grok_oauth.zig");
     _ = @import("core/cli/cli_flags.zig");
     _ = @import("core/config/configured_provider.zig");
+    _ = @import("core/execution/process_tree.zig");
     _ = @import("core/shortcuts/shortcut_map.zig");
     _ = @import("core/app/app_agents_runtime.zig");
     _ = @import("core/app/app_session_runtime.zig");
     _ = @import("core/cli/doctor_child_status.zig");
+    _ = @import("core/upgrade/update_target.zig");
     _ = @import("core/app/trace_report.zig");
     _ = @import("core/compactor/compactor.zig");
     _ = @import("core/app/host_record.zig");
@@ -46,6 +49,7 @@ test {
     _ = @import("core/mcp_host/owner_wire.zig");
     _ = @import("core/mcp_host/runtime.zig");
     _ = @import("core/mcp_host/wire_tests.zig");
+    _ = @import("core/permissions/auto_classifier.zig");
     _ = @import("core/session/session_adapter.zig");
     _ = @import("core/permissions/auto_classifier.zig");
     _ = @import("core/profiles/profiles.zig");
@@ -91,6 +95,7 @@ test {
     _ = @import("ui/resize_tests.zig");
     _ = @import("ui/transcript/frozen_prefix_tests.zig");
     _ = @import("ui/transcript/tool_group_projection.zig");
+    _ = @import("core/flight_recorder/reader_fuzz.zig");
     _ = @import("ui/transcript/transcript_window_fuzz.zig");
     _ = @import("core/runner/vercel/vercel.zig");
     _ = @import("core/runner/config.zig");
