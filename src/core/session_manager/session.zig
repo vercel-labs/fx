@@ -229,6 +229,9 @@ pub const Session = struct {
     /// `ts` of the newest activity line (`isActivity`), never before
     /// `created_ms`; 0 until the first write (D20, D104). Under `mutex`.
     updated_ms: u64 = 0,
+    /// This handle wrote an activity line, or created the session with
+    /// one: the host using it worked in it (D104). Under `mutex`.
+    worked: bool = false,
 
     // Scratch and held lines, under `mutex`.
     held: std.ArrayList(u8) = .empty,
@@ -324,6 +327,15 @@ pub const Session = struct {
     /// Activity lines stamped `ts` reached the log.
     fn wrote(session: *Session, ts: u64) void {
         session.updated_ms = @max(ts, session.created_ms orelse 0);
+        session.worked = true;
+    }
+
+    /// Whether the host using this handle worked in the session (`worked`).
+    pub fn workedIn(session: *Session) bool {
+        const io = session.env.s.io;
+        session.mutex.lockUncancelable(io);
+        defer session.mutex.unlock(io);
+        return session.worked;
     }
 
     /// `wrote`, when `bodies` hold an activity line.
@@ -494,6 +506,9 @@ pub const Session = struct {
         session.setSyncFile(live.log.file, session.state.last_seq);
         // At the newest batch's time, so the log's times never go back.
         try session.maybeSnapshot(&session.phase.live, &.{}, session.timestamp());
+        // With no turn, the session's time is its created time, as a read
+        // of the log gives it (D104).
+        if (session.updated_ms == 0) session.updated_ms = session.created_ms orelse 0;
     }
 
     /// Import only: whether the batches still wait for `publishImport`.
@@ -1113,8 +1128,15 @@ fn copyBlob(env: *const Env, source: storage.Dir, target: storage.Dir, name: []c
 /// neither its time in the list nor its place there (D104).
 fn isActivity(body: schema.Body) bool {
     return switch (body) {
-        .turn_started, .item, .turn_committed => true,
         .turn_interrupted => |interrupted| interrupted.reason != .crash,
+        else => isActivityKind(body),
+    };
+}
+
+/// `isActivity` for every kind but `turn_interrupted`, which needs its reason.
+fn isActivityKind(kind: schema.Kind) bool {
+    return switch (kind) {
+        .turn_started, .item, .turn_committed => true,
         else => false,
     };
 }
@@ -1370,6 +1392,9 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
     errdefer identity.deinit(gpa);
     const line1_end = line1.offset + line1.bytes.len;
 
+    // Lines parsed one at a time, in the scan and the tail.
+    var line_arena = std.heap.ArenaAllocator.init(gpa);
+    defer line_arena.deinit();
     // The newest snapshot and the newest activity line, scanning back from
     // the end. When only lines such as `closed` follow the snapshot, the
     // scan goes on past it to the session's last turn (D104).
@@ -1384,9 +1409,12 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
         }) |line| {
             if (line.offset < line1_end) break;
             const kind = line.header.kind orelse continue;
-            if (activity_ms == null and kind != .snapshot) {
-                const body = schema.parseBody(arena, kind, line.body()) catch return error.Corrupt;
-                if (isActivity(body)) activity_ms = line.header.ts_ms;
+            if (activity_ms == null) {
+                const activity = if (kind != .turn_interrupted) isActivityKind(kind) else blk: {
+                    _ = line_arena.reset(.retain_capacity);
+                    break :blk isActivity(schema.parseBody(line_arena.allocator(), kind, line.body()) catch return error.Corrupt);
+                };
+                if (activity) activity_ms = line.header.ts_ms;
             }
             if (snapshot == null and kind == .snapshot) {
                 const body = schema.parseBody(arena, .snapshot, line.body()) catch return error.Corrupt;
@@ -1416,8 +1444,6 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
     const created_ms = line1.header.ts_ms;
     var tail = log_mod.ForwardReader.init(gpa, env.s, file, from, end, expected);
     defer tail.deinit();
-    var line_arena = std.heap.ArenaAllocator.init(gpa);
-    defer line_arena.deinit();
     while (tail.next() catch |err| {
         damaged_at.* = tail.damaged_at orelse 0;
         return mapRead(err);
