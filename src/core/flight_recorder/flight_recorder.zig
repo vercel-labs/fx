@@ -9,6 +9,7 @@ pub const reader = @import("reader.zig");
 pub const gaps = @import("gaps.zig");
 /// File names, parsing, and bounded reads of segment files, shared by the writer and every reader.
 pub const segment = @import("segment.zig");
+const test_support = @import("test_support.zig");
 const writer = @import("writer.zig");
 
 pub const Result = reader.Result;
@@ -694,10 +695,11 @@ test "failed seals do not grow the folder past max_session_bytes" {
 
 /// The events a folder accounts for, counted as a reader counts them: each live file the summary has not counted,
 /// plus the summary's own totals. A segment the summary counts is never counted again, even while its file remains.
+/// A torn frame is an event too: it was reserved and then broken, and the reader reports it apart from the holes.
 fn accountedEvents(dir: std.Io.Dir) !u64 {
     var summary = try gaps.Summary.loadOrFresh(testing.allocator, dir, testing.io);
     defer summary.deinit(testing.allocator);
-    var total = summary.totals.frames + summary.totals.dropped + summary.totals.missing;
+    var total = summary.totals.frames + summary.totals.dropped + summary.totals.missing + summary.totals.torn;
     var it = dir.iterate();
     while (try it.next(testing.io)) |entry| {
         const parsed = segment.parseSegmentName(entry.name) orelse continue;
@@ -706,7 +708,7 @@ fn accountedEvents(dir: std.Io.Dir) !u64 {
         defer testing.allocator.free(bytes);
         var res = try read(testing.allocator, bytes);
         defer res.deinit(testing.allocator);
-        total += res.frames.items.len + res.dropped + res.missing;
+        total += res.frames.items.len + res.dropped + res.missing + res.torn.items.len;
     }
     return total;
 }
@@ -1394,6 +1396,135 @@ test "a summary that cannot be read fails the pass closed, and a later pass clea
     try testing.expect(failures >= 1);
     try testing.expect(cleared);
     try testing.expectEqual(@as(u64, 30), try accountedEvents(tmp.dir));
+}
+
+var fifo_start_state: std.atomic.Value(u8) = .init(0);
+var fifo_started: ?*Recorder = null;
+
+fn startIntoState(folder: std.Io.Dir, io: std.Io) void {
+    const rec = Recorder.start(testing.allocator, .{
+        .folder = folder,
+        .io = io,
+        .instance = 0x5b01,
+        .segment_bytes = cap_test_segment_bytes,
+        .max_session_bytes = cap_test_max_segments * cap_test_segment_bytes,
+        .sync_interval_ms = 5000,
+    }) catch {
+        fifo_start_state.store(2, .release);
+        return;
+    };
+    fifo_started = rec;
+    fifo_start_state.store(1, .release);
+}
+
+test "a FIFO named gaps.json does not stop the recorder from starting, and the first tick replaces it" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try test_support.makeFifo(tmp.dir, gaps.file_name);
+
+    // Start runs on a worker so that a start which waits for a writer fails the test instead of hanging it.
+    const worker = try std.Thread.spawn(.{}, startIntoState, .{ tmp.dir, testing.io });
+    worker.detach();
+    try testing.expectEqual(@as(u8, 1), try test_support.awaitState(&fifo_start_state, 5000));
+
+    const rec = fifo_started.?;
+    try waitForTicks(rec, 1);
+    rec.stop();
+
+    var summary = try gaps.Summary.load(testing.allocator, tmp.dir, testing.io);
+    defer summary.deinit(testing.allocator);
+    try testing.expectEqual(@as(u64, 1), summary.unreadable_summaries);
+    try testing.expectEqual(std.Io.File.Kind.file, (try tmp.dir.statFile(testing.io, gaps.file_name, .{})).kind);
+}
+
+var fifo_evict_state: std.atomic.Value(u8) = .init(0);
+var fifo_evict_over_cap: bool = false;
+var fifo_evict_failures: u64 = 0;
+
+fn evictIntoState(folder: std.Io.Dir, io: std.Io) void {
+    const rec = Recorder.start(testing.allocator, .{
+        .folder = folder,
+        .io = io,
+        .instance = 0x5d03,
+        .segment_bytes = cap_test_segment_bytes,
+        .max_session_bytes = cap_test_max_segments * cap_test_segment_bytes,
+        .sync_interval_ms = 5000,
+    }) catch {
+        fifo_evict_state.store(2, .release);
+        return;
+    };
+    waitForTicks(rec, 1) catch unreachable;
+    tickAndWait(rec) catch unreachable;
+    fifo_evict_over_cap = rec.inner.over_cap.load(.acquire);
+    fifo_evict_failures = rec.stats().evict_failures;
+    rec.stop();
+    fifo_evict_state.store(1, .release);
+}
+
+test "a FIFO named like a sealed or an open segment is skipped by eviction, and never blocks the recorder" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    // A watermark for instance 0x5d01 through segment 0 makes eviction name the FIFO that holds that segment's name,
+    // and the open-file name of instance 0x5d02 is a dead run's leftover. A regular file of another instance is over
+    // the cap, so the pass runs and lists every entry of the folder, FIFOs included.
+    var summary: gaps.Summary = .{};
+    defer summary.deinit(testing.allocator);
+    try summary.addEvicted(testing.allocator, 0x5d01, 0, .{ .events = 1, .frames = 1 });
+    try summary.write(testing.allocator, tmp.dir, testing.io);
+    try test_support.makeFifo(tmp.dir, "0000000000005d01-00000000.seg");
+    try test_support.makeFifo(tmp.dir, "0000000000005d02-00000000.open");
+    var big = try tmp.dir.createFile(testing.io, "0000000000005d09-00000000.seg", .{
+        .read = true,
+        .truncate = true,
+        .exclusive = false,
+        .permissions = .fromMode(0o600),
+    });
+    try big.setLength(testing.io, cap_test_max_segments * cap_test_segment_bytes + 1);
+    big.close(testing.io);
+
+    const worker = try std.Thread.spawn(.{}, evictIntoState, .{ tmp.dir, testing.io });
+    worker.detach();
+    try testing.expectEqual(@as(u8, 1), try test_support.awaitState(&fifo_evict_state, 5000));
+    try testing.expect(!fifo_evict_over_cap);
+    try testing.expectEqual(@as(u64, 0), fifo_evict_failures);
+    try testing.expectEqual(std.Io.File.Kind.named_pipe, (try tmp.dir.statFile(testing.io, "0000000000005d01-00000000.seg", .{ .follow_symlinks = false })).kind);
+    try testing.expectEqual(std.Io.File.Kind.named_pipe, (try tmp.dir.statFile(testing.io, "0000000000005d02-00000000.open", .{ .follow_symlinks = false })).kind);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "0000000000005d09-00000000.seg", .{}));
+}
+
+test "a directory or symlink named like a watermarked segment is never removed, and does not hold the cap" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    // A watermark for instance 0x5c01 through segment 1. A directory holds the name of segment 0, and a symlink the
+    // name of segment 1, so each one is a watermarked name that is not a regular file.
+    var summary: gaps.Summary = .{};
+    defer summary.deinit(testing.allocator);
+    try summary.addEvicted(testing.allocator, 0x5c01, 0, .{ .events = 1, .frames = 1 });
+    try summary.addEvicted(testing.allocator, 0x5c01, 1, .{ .events = 1, .frames = 1 });
+    try summary.write(testing.allocator, tmp.dir, testing.io);
+    try tmp.dir.createDir(testing.io, "0000000000005c01-00000000.seg", .default_dir);
+    try tmp.dir.symLink(testing.io, gaps.file_name, "0000000000005c01-00000001.seg", .{});
+
+    const rec = try Recorder.start(testing.allocator, .{
+        .folder = tmp.dir,
+        .io = testing.io,
+        .instance = 0x5c02,
+        .segment_bytes = cap_test_segment_bytes,
+        .max_session_bytes = cap_test_max_segments * cap_test_segment_bytes,
+        .sync_interval_ms = 5000,
+    });
+    try waitForTicks(rec, 1);
+    try tickAndWait(rec);
+    const over_cap = rec.inner.over_cap.load(.acquire);
+    const failures = rec.stats().evict_failures;
+    rec.stop();
+
+    try testing.expect(!over_cap);
+    try testing.expectEqual(@as(u64, 0), failures);
+    try testing.expectEqual(std.Io.File.Kind.directory, (try tmp.dir.statFile(testing.io, "0000000000005c01-00000000.seg", .{})).kind);
+    try testing.expectEqual(std.Io.File.Kind.sym_link, (try tmp.dir.statFile(testing.io, "0000000000005c01-00000001.seg", .{ .follow_symlinks = false })).kind);
 }
 
 test "a summary from a newer format is refused at start, and its bytes stay as they were" {
