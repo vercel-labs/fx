@@ -1401,7 +1401,7 @@ test "app_upgrade_runtime waits for a sent prompt to go out before the restart, 
     try std.testing.expect(app.should_exit);
 }
 
-test "app_upgrade_runtime refuses while a prompt sent on a subagent's screen waits to go out" {
+test "app_upgrade_runtime waits for idle while a prompt sent on a subagent's screen waits to go out" {
     var app = TestApp{ .alloc = std.testing.allocator };
     defer app.deinit();
     var subagent = TestChild{ .agent = .{ .role = .subagent } };
@@ -1411,15 +1411,18 @@ test "app_upgrade_runtime refuses while a prompt sent on a subagent's screen wai
     var deps_state = TestDepsState{};
 
     // The prompt lives only in memory until the subagent's worker takes it,
-    // so a restart now would lose it.
+    // so a restart now would lose it: Ctrl+G waits for idle instead.
     const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
-    try std.testing.expectEqual(ApplyOutcome.unavailable, outcome);
-    try std.testing.expect(std.mem.find(u8, app.notices.items, "while a sent prompt waits to go out") != null);
+    try std.testing.expectEqual(ApplyOutcome.waiting, outcome);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.when_idle, app.upgrader.restart);
+    try std.testing.expectEqualStrings(restart_when_idle_notice, app.notices.items);
+    Runtime(TestApp).collectUpgradeFacts(&app);
     try std.testing.expect(!app.should_exit);
 
+    // The worker takes it: fx restarts.
     subagent.agent.submission.pending = null;
-    const again = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
-    try std.testing.expectEqual(ApplyOutcome.relaunch_requested, again);
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expect(app.should_exit);
 }
 
 test "app_upgrade_runtime says the restart notice while a turn runs" {
