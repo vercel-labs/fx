@@ -308,7 +308,7 @@ pub const CompactorCaller = struct {
     pub fn caller(self: *CompactorCaller) compactor.ModelCaller {
         return .{
             .context = self,
-            .vtable = &.{ .capabilities = capabilities, .send = send, .compact_with_provider = compactWithProvider },
+            .vtable = &.{ .capabilities = capabilities, .send = send, .compact_with_provider = compactWithProvider, .binds_reasoning = bindsReasoning },
             .model = self.model,
             .provider = self.provider,
             .credential_source = self.credential_source,
@@ -317,8 +317,12 @@ pub const CompactorCaller = struct {
             // summary on Token Pass.
             .fallback_model = if (self.provider == .gateway) token_pass_team.compactionFallback(self.model) else null,
             .provider_compaction = if (self.provider == .gateway) self.stream_provider.providerCompaction(self.model) else null,
-            .binds_reasoning_of = if (self.provider == .gateway) self.stream_provider.binds_reasoning_fn else null,
         };
+    }
+
+    fn bindsReasoning(context: *anyopaque, model: []const u8) bool {
+        const self: *CompactorCaller = @ptrCast(@alignCast(context));
+        return self.provider == .gateway and self.stream_provider.bindsReasoning(model);
     }
 
     /// Sends the start of the request the agent was about to send, or all of
@@ -960,4 +964,33 @@ test "the summary caller asks its Gateway stream which replies bind their reason
     // Another provider's route does not take the Gateway's policy.
     summary_model.provider = .codex;
     try testing.expect(!summary_model.caller().modelBindsReasoning("anthropic/claude-opus-5.1"));
+}
+
+test "a stream provider that sets only its compaction policy counts the replies of the models it compacts as bound" {
+    const testing = std.testing;
+    const Policy = struct {
+        fn stream(_: ?*anyopaque, _: Allocator, _: agent_stream_provider.ModelRequest) anyerror!agent_stream_provider.Result {
+            return error.UnexpectedRequest;
+        }
+        fn compaction(model: []const u8) ?model_capabilities.ProviderCompaction {
+            return if (std.mem.startsWith(u8, model, "anthropic/")) .anthropic else null;
+        }
+        fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+    };
+    var unused: u8 = 0;
+    var summary_model: CompactorCaller = .{
+        .stream_provider = .{ .stream_fn = Policy.stream, .provider_compaction_fn = Policy.compaction },
+        .provider = .gateway,
+        .model = "google/gemini-3-pro",
+        .api_key = "key",
+        .retry_count = 0,
+        .capabilities_context = &unused,
+        .capabilities_fn = Policy.capabilities,
+    };
+    defer summary_model.deinit();
+    const caller = summary_model.caller();
+    try testing.expect(caller.modelBindsReasoning("anthropic/claude-opus-5.1"));
+    try testing.expect(!caller.modelBindsReasoning("google/gemini-3-pro"));
 }
