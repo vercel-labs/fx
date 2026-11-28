@@ -6,12 +6,15 @@ import inspect
 import json
 import os
 import pathlib
+import select
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import warnings
 
 
 DEFAULT_MODULE_PATH = pathlib.Path(__file__).with_name("mcp_tools_ready.py")
@@ -42,33 +45,47 @@ def spawn_fake_owner(
     *,
     ignore_term: bool = False,
     term_marker: pathlib.Path | None = None,
-    ready_file: pathlib.Path | None = None,
     padding: str = "",
-) -> subprocess.Popen:
+) -> tuple[subprocess.Popen, int | None]:
+    r_fd: int | None = None
+    pass_fds: tuple[int, ...] = ()
     if ignore_term:
+        r_fd, w_fd = os.pipe()
+        pass_fds = (w_fd,)
         code = (
-            "import pathlib, signal, sys, time; "
-            "marker, ready = sys.argv[1], sys.argv[2]; "
+            "import os, pathlib, signal, sys, time; "
+            "marker, ready_fd = sys.argv[1], int(sys.argv[2]); "
             "signal.signal(signal.SIGTERM, lambda *_: pathlib.Path(marker).write_text('TERM')); "
-            "pathlib.Path(ready).write_text('READY'); "
+            "os.write(ready_fd, b'1'); os.close(ready_fd); "
             "time.sleep(30)"
         )
-        args = [sys.executable, "-c", code, str(term_marker), str(ready_file)]
+        args = [sys.executable, "-c", code, str(term_marker), str(w_fd)]
     else:
         args = [sys.executable, "-c", "import time; time.sleep(30)"]
     if padding:
         args.append(padding)
     args.extend(["--fx-internal-mcp-owner", str(fx_home)])
-    return subprocess.Popen(
-        args,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    try:
+        proc = subprocess.Popen(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            pass_fds=pass_fds,
+            start_new_session=True,
+        )
+    except BaseException:
+        if r_fd is not None:
+            os.close(r_fd)
+        raise
+    finally:
+        for fd in pass_fds:
+            os.close(fd)
+    return proc, r_fd
 
 
 def poll_process_gone(pid: int, deadline_s: float = CHILD_DEATH_DEADLINE_S) -> bool:
+    # A process cannot wait for the death of a process that is not its own child, so a bounded poll is the only way.
     deadline = time.monotonic() + deadline_s
     while time.monotonic() < deadline:
         try:
@@ -124,8 +141,8 @@ class McpToolsReadyTests(unittest.TestCase):
             fx_home_a.mkdir(parents=True)
             fx_home_b.mkdir(parents=True)
 
-            proc_a = spawn_fake_owner(fx_home_a, padding="--pad-" + ("x" * 120))
-            proc_b = spawn_fake_owner(fx_home_b, padding="--pad-" + ("y" * 120))
+            proc_a, _ = spawn_fake_owner(fx_home_a, padding="--pad-" + ("x" * 120))
+            proc_b, _ = spawn_fake_owner(fx_home_b, padding="--pad-" + ("y" * 120))
             prev_columns = os.environ.get("COLUMNS")
             try:
                 os.environ["COLUMNS"] = "80"
@@ -150,15 +167,14 @@ class McpToolsReadyTests(unittest.TestCase):
             fx_home_a.mkdir(parents=True)
             fx_home_b.mkdir(parents=True)
             marker = root / "term-seen"
-            ready_file = root / "owner-ready"
 
-            proc_a = spawn_fake_owner(fx_home_a, ignore_term=True, term_marker=marker, ready_file=ready_file)
-            proc_b = spawn_fake_owner(fx_home_b)
+            proc_a, ready_r_fd = spawn_fake_owner(fx_home_a, ignore_term=True, term_marker=marker)
+            proc_b, _ = spawn_fake_owner(fx_home_b)
             try:
-                deadline = time.monotonic() + OWNER_READY_DEADLINE_S
-                while time.monotonic() < deadline and not ready_file.exists():
-                    time.sleep(CHILD_DEATH_POLL_INTERVAL_S)
-                self.assertTrue(ready_file.exists(), "fake owner did not register SIGTERM handler before deadline")
+                assert ready_r_fd is not None
+                readable, _, _ = select.select([ready_r_fd], [], [], OWNER_READY_DEADLINE_S)
+                if not readable or not os.read(ready_r_fd, 1):
+                    self.fail("fake owner did not signal SIGTERM handler readiness before deadline")
 
                 mcp_tools_ready.wait_or_stop_owner(fx_home_a, grace_s=0.1)
                 rc_a = proc_a.wait(timeout=2.0)
@@ -166,6 +182,8 @@ class McpToolsReadyTests(unittest.TestCase):
                 self.assertEqual(marker.read_text(), "TERM")
                 self.assertIsNone(proc_b.poll())
             finally:
+                if ready_r_fd is not None:
+                    os.close(ready_r_fd)
                 for proc in (proc_a, proc_b):
                     if proc.poll() is None:
                         proc.kill()
@@ -214,15 +232,18 @@ class McpToolsReadyTests(unittest.TestCase):
                         pass
 
     def test_finally_kills_process_group_on_keyboard_interrupt(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             root = pathlib.Path(tmp)
             fake_bin = root / "interrupt_with_grandchild.sh"
             grandchild_pid_file = root / "grandchild.pid"
+            ready_sock_path = root / "ready.sock"
             fake_bin.write_text(
                 f"#!/bin/sh\n"
-                f"{sys.executable} -c 'import os, pathlib, sys, time; "
-                f"pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(10)' "
-                f"'{grandchild_pid_file}' &\n"
+                f"{sys.executable} -c 'import os, pathlib, socket, sys, time; "
+                f"pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); "
+                f"s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect(sys.argv[2]); s.sendall(b\"1\"); s.close(); "
+                f"time.sleep(10)' "
+                f"'{grandchild_pid_file}' '{ready_sock_path}' &\n"
                 f"sleep 10\n"
             )
             fake_bin.chmod(0o755)
@@ -230,15 +251,21 @@ class McpToolsReadyTests(unittest.TestCase):
             fixture.write_text("")
             before_dirs = set(pathlib.Path("/tmp").glob("fx-mcp-ready-*"))
 
+            ready_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            ready_srv.bind(str(ready_sock_path))
+            ready_srv.listen(1)
+            ready_srv.settimeout(OWNER_READY_DEADLINE_S)
+
             orig_communicate = subprocess.Popen.communicate
 
             def interrupting_communicate(proc_self, input=None, timeout=None):
                 subprocess.Popen.communicate = orig_communicate
-                deadline = time.monotonic() + OWNER_READY_DEADLINE_S
-                while time.monotonic() < deadline and not grandchild_pid_file.exists():
-                    time.sleep(CHILD_DEATH_POLL_INTERVAL_S)
-                if not grandchild_pid_file.exists():
-                    raise AssertionError("grandchild pid file was not written before KeyboardInterrupt")
+                conn, _ = ready_srv.accept()
+                try:
+                    if not conn.recv(1):
+                        raise AssertionError("grandchild closed signal socket without sending")
+                finally:
+                    conn.close()
                 raise KeyboardInterrupt()
 
             subprocess.Popen.communicate = interrupting_communicate
@@ -255,6 +282,7 @@ class McpToolsReadyTests(unittest.TestCase):
                 self.assertEqual(after_dirs - before_dirs, set())
             finally:
                 subprocess.Popen.communicate = orig_communicate
+                ready_srv.close()
                 if grandchild_pid_file.exists():
                     try:
                         os.kill(int(grandchild_pid_file.read_text().strip()), signal.SIGKILL)
@@ -281,16 +309,24 @@ class McpToolsReadyTests(unittest.TestCase):
             timeout_s = 0.3
             started = time.monotonic()
             try:
-                with self.assertRaises(subprocess.TimeoutExpired):
-                    mcp_tools_ready.run_one(str(fake_bin), 1, fixture, sys.executable, timeout_s=timeout_s)
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always", ResourceWarning)
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        mcp_tools_ready.run_one(str(fake_bin), 1, fixture, sys.executable, timeout_s=timeout_s)
+                    gc.collect()
                 elapsed = time.monotonic() - started
+                resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+                self.assertEqual(
+                    resource_warnings,
+                    [],
+                    f"unexpected ResourceWarning(s): {[str(w.message) for w in resource_warnings]}",
+                )
                 self.assertLess(
                     elapsed,
                     timeout_s + mcp_tools_ready.PROC_DRAIN_WAIT_S + SETSID_DRAIN_SLACK_S,
                 )
                 after_dirs = set(pathlib.Path("/tmp").glob("fx-mcp-ready-*"))
                 self.assertEqual(after_dirs - before_dirs, set())
-                gc.collect()
             finally:
                 if grandchild_pid_file.exists():
                     try:
