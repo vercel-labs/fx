@@ -6529,9 +6529,7 @@ test.skipIf(!tmuxAvailable())(
         cmd: shellQuote(installedFx),
         cwd: realpathSync(workspace),
         env: {
-          ...gatewayEnv(home, gateway),
-          FX_AUTO_UPGRADE: "1",
-          FX_TEST_UPGRADE_BASE_URL: release.baseUrl,
+          ...manualUpgradeEnv(home, gateway, release),
           FX_TEST_UPGRADE_CHECK_INTERVAL_MS: "200",
         },
         stderrPath,
@@ -12387,13 +12385,15 @@ test.skipIf(!tmuxAvailable())("remembered continuation restores the selected con
     await active.sendKeys("Enter");
     await active.waitForStableComposer(TIMEOUT);
     await close(active); active = null;
-    // The picker's choice is what -c opens next.
-    active = await open(["-c"], "continue-b");
-    await active.waitForText("LATEST_B_ACTIVITY", TIMEOUT);
+    // Picking B with no turn is not work, so -c still opens A, the session
+    // the app last worked in (D104).
+    active = await open(["-c"], "continue-after-pick");
+    await active.waitForText("LATER_A_ACTIVITY", TIMEOUT);
     await active.waitForStableComposer(TIMEOUT);
+    expect(await active.capturePane()).not.toContain("LATEST_B_ACTIVITY");
     await close(active); active = null;
     expect(gateway.requests).toHaveLength(4);
-    for (const label of ["select-a", "select-b", "reselect-a", "empty-window", "continue-a", "continue-b"]) {
+    for (const label of ["select-a", "select-b", "reselect-a", "empty-window", "continue-a", "continue-after-pick"]) {
       expect(readFileSync(join(root, label + ".stderr"), "utf8")).toBe("");
     }
     // A v1 bookmark fx cannot read, in a profile the new store remembers

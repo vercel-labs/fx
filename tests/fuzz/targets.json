@@ -1,6 +1,11 @@
 {
   "targets": [
     {"name": "kept_sign_outs", "module": "fx", "test": "a kept sign-out record parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 400000},
+    {"name": "gemini_interactions_stream", "module": "fx", "test": "gemini interactions consume_stream parses or refuses fuzzed SSE bytes cleanly", "iterations": 400000},
+    {"name": "gemini_errors_classify", "module": "fx", "test": "gemini errors classify returns for fuzzed status, body, and header bytes", "iterations": 400000},
+    {"name": "google_session_parse", "module": "fx", "test": "a Google session record parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 400000},
+    {"name": "google_http_date", "module": "fx", "test": "HTTP-date parser handles fuzzed bytes and round-trips formatted dates", "iterations": 1000000},
+    {"name": "google_oauth_callback", "module": "fx", "test": "Google OAuth callback parsers handle fuzzed URLs and targets cleanly", "iterations": 1000000},
     {"name": "acp_mcp_servers", "module": "fx", "test": "ACP MCP parser handles fuzzed request bytes", "iterations": 1500000},
     {"name": "vision_json", "module": "fx", "test": "Vision JSON parsers tolerate arbitrary bounded bytes", "iterations": 1200000},
     {"name": "doctor_child_status", "module": "fx", "test": "doctor child status parser tolerates arbitrary bytes", "iterations": 1500000},
@@ -112,6 +117,7 @@
     {"name": "secret_pieces", "module": "fx", "test": "maskSecretPieces masks every piece of a wrapped value and keeps other bytes on fuzzed rows", "iterations": 400000},
     {"name": "flight_recorder_segment", "module": "fx", "test": "a flight recorder segment reads or is refused on fuzzed bytes, and a written segment reads back the same", "iterations": 75000},
     {"name": "vercel_auth_json", "module": "fx", "test": "auth.json parses to one of three results, and a token equals its JSON string, on fuzzed bytes", "iterations": 300000},
+    {"name": "vercel_cli_config", "module": "fx", "test": "config.json gives a team id or none, and a team id is non-empty, bounded, and free of control bytes, on fuzzed bytes", "iterations": 300000},
     {"name": "vercel_setup_reply", "module": "fx", "test": "a setup API reply parses or is refused, and a parsed id is non-empty and bounded, on fuzzed bytes", "iterations": 300000},
     {"name": "vercel_sandbox_answer", "module": "fx", "test": "a sandbox answer parses or is refused, and a parsed size and session id are bounded, on fuzzed bytes", "iterations": 200000},
     {"name": "vercel_state_files", "module": "fx", "test": "sandbox.json, manifest.json, the journal and a pending record parse or are refused, and a parsed one writes back to the same records, on fuzzed bytes", "iterations": 200000},
@@ -120,6 +126,7 @@
     {"name": "vercel_back_archive", "module": "fx", "test": "the bring-back archive decodes and writes only files whose names pass the path rules, on fuzzed bytes", "iterations": 100000},
     {"name": "vercel_back_text", "module": "fx", "test": "a stderr note and a deferred path parse or are ignored, a deferred path survives its escaping, and an accepted name is clean, on fuzzed bytes", "iterations": 200000},
     {"name": "vercel_config_remote", "module": "fx", "test": "a remote section parses or is refused on fuzzed bytes, and a parsed remote keeps the strings its JSON gave", "iterations": 200000},
+    {"name": "vercel_consent_record", "module": "fx", "test": "a consent record parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 300000},
     {"name": "vercel_wait_answer", "module": "fx", "test": "a wait answer parses or is refused, and a parsed exit code holds when it is written back, on fuzzed bytes", "iterations": 200000},
     {"name": "gateway_json_decode", "module": "fx", "test": "gateway JSON body decode stays bounded and round-trips gzip on fuzzed bytes", "iterations": 20000},
     {"name": "file_index_snapshot", "module": "fx", "test": "a saved file-index snapshot loads or is refused on fuzzed bytes", "iterations": 3000},
