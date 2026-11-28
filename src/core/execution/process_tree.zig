@@ -204,8 +204,8 @@ pub const Tracker = struct {
     darwin_process_witness_fd: ?std.posix.fd_t = null,
     macos_root_started_at_us: ?u64 = null,
     /// A scan skipped a process it could not read. The tracker never tracks
-    /// it, so no signal reaches it, and `signalOutsideProcessGroupChecked`
-    /// reports incomplete. Natural-completion cleanup does not carry it.
+    /// it, so no signal reaches it. The mark is for the trace: it does not
+    /// change what a signal pass returns.
     scan_incomplete: bool = false,
 
     pub fn init(alloc: Allocator) !Tracker {
@@ -417,7 +417,7 @@ pub const Tracker = struct {
         preserved_group: ?std.posix.pid_t,
         comptime Effects: type,
     ) DeliverySummary {
-        var summary: DeliverySummary = .{ .incomplete = self.scan_incomplete };
+        var summary: DeliverySummary = .{};
         var index = self.processes.items.len;
         while (index > 0) {
             index -= 1;
@@ -1544,7 +1544,7 @@ test "a scan does not say incomplete for a child that ended" {
     try std.testing.expect(!tracker.scan_incomplete);
 }
 
-test "a signal pass reports incomplete for a child the scan could not read and never signals it" {
+test "a signal pass reaches the readable child, never the unreadable one, and reports complete" {
     const effects = UnreadableProcessEffects;
     effects.reset();
     var tracker = Tracker{ .alloc = std.testing.allocator };
@@ -1555,7 +1555,8 @@ test "a signal pass reports incomplete for a child the scan could not read and n
     const summary = tracker.signalProcessesWith(std.posix.SIG.TERM, null, effects);
 
     try std.testing.expectEqual(@as(usize, 1), summary.delivered);
-    try std.testing.expect(summary.incomplete);
+    try std.testing.expect(!summary.incomplete);
+    try std.testing.expect(tracker.scan_incomplete);
     try std.testing.expectEqualSlices(std.posix.pid_t, &.{42}, effects.sent[0..effects.sent_count]);
 }
 
