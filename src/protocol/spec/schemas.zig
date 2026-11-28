@@ -969,6 +969,24 @@ test "a keys table ends at its first empty line" {
     try std.testing.expectEqual(@as(usize, 1), rows);
 }
 
+test "a keys table ends at a line of only a tab" {
+    var failure: TableFailure = .{};
+    const rows = try checkKeysTable(
+        "| `_meta.fx.hooks` | `session/new` params | `sh.fx/hooks` | `_meta` key | The client's hook settings |\n\t\nText after the table.\n",
+        &failure,
+    );
+    try std.testing.expectEqual(@as(usize, 1), rows);
+}
+
+test "a keys table skips its header and separator lines when they are indented" {
+    var failure: TableFailure = .{};
+    const rows = try checkKeysTable(
+        "  | Today | Where | New | Kind | What it carries |\n | --- | --- | --- | --- | --- |\n| `_meta.fx.hooks` | `session/new` params | `sh.fx/hooks` | `_meta` key | The client's hook settings |\n",
+        &failure,
+    );
+    try std.testing.expectEqual(@as(usize, 1), rows);
+}
+
 test "a keys table with no rows fails" {
     try expectKeysTableError(error.TableHasNoRows, "");
     try expectKeysTableError(error.TableHasNoRows, "| Today | Where | New | Kind | What it carries |\n| --- | --- | --- | --- | --- |\n");
@@ -1123,6 +1141,41 @@ test "the backticked name scan checks a padded span as Markdown shows it, withou
     try std.testing.expectEqual(
         @as(usize, 2),
         try checkBacktickedNames(std.testing.allocator, "Use ` sh.fx/steering ` and ` _sh.fx/session/steer ` here.\n"),
+    );
+}
+
+test "the backticked name scan checks whitespace that Markdown keeps in a code span" {
+    // Markdown strips one space from each end only when both ends are spaces, so each of these spans
+    // shows its whitespace, and a name with whitespace breaks the naming rules.
+    for ([_][]const u8{
+        "Then `sh.fx/steering ` here.\n",
+        "Then `sh.fx/steering\t` here.\n",
+        "Then `_sh.fx/session/steer ` here.\n",
+        "Then `sh.fx/ ` here.\n",
+        "Then ` sh.fx/steering` here.\n",
+        "Then `  sh.fx/steering  ` here.\n",
+        "Then `\tsh.fx/steering\t` here.\n",
+    }) |doc| try std.testing.expectError(error.TestUnexpectedResult, checkBacktickedNames(std.testing.allocator, doc));
+}
+
+test "the backticked name scan reads line endings at the ends of a code span as spaces" {
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        checkBacktickedNames(std.testing.allocator, "Then `\nsh.fx/BadName\n` breaks the rules.\n"),
+    );
+    try std.testing.expectEqual(@as(usize, 1), try checkBacktickedNames(std.testing.allocator, "Use `\nsh.fx/steering\n` here.\n"));
+    try std.testing.expectEqual(@as(usize, 0), try checkBacktickedNames(std.testing.allocator, "The prefix ` sh.fx/ ` is skipped.\n"));
+}
+
+test "the backticked name scan reads a double-backtick code span as one span" {
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        checkBacktickedNames(std.testing.allocator, "Then ``sh.fx/BadName`` breaks the rules.\n"),
+    );
+    try std.testing.expectEqual(@as(usize, 1), try checkBacktickedNames(std.testing.allocator, "Use ``a`b`` and `sh.fx/steering` here.\n"));
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        checkBacktickedNames(std.testing.allocator, "A stray `` run is never closed.\n"),
     );
 }
 
