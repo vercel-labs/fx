@@ -183,26 +183,16 @@ pub fn QuestionRuntime(comptime App: type) type {
                         try rerenderQuestionBlock(app);
                         return;
                     },
-                    .history_up => {
-                        agent.question_prompt.moveChoice(-1);
-                        try rerenderQuestionBlock(app);
-                        return;
-                    },
-                    .history_down => {
-                        agent.question_prompt.moveChoice(1);
-                        try rerenderQuestionBlock(app);
-                        return;
-                    },
                     else => {},
                 }
             }
 
             switch (action) {
-                .history_up, .cursor_up => {
+                .cursor_up => {
                     agent.question_prompt.moveChoice(-1);
                     try rerenderQuestionBlock(app);
                 },
-                .history_down, .cursor_down => {
+                .cursor_down => {
                     agent.question_prompt.moveChoice(1);
                     try rerenderQuestionBlock(app);
                 },
