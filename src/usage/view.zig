@@ -66,7 +66,16 @@ pub const View = struct {
     }
 };
 
+pub const Availability = struct {
+    days_7: bool = true,
+    month: bool = true,
+};
+
 pub fn build(gpa: Allocator, entry: ?cache.Entry, period: Period, now_ms: i64) Allocator.Error!View {
+    return buildParts(gpa, entry, period, now_ms, .{});
+}
+
+pub fn buildParts(gpa: Allocator, entry: ?cache.Entry, period: Period, now_ms: i64, available: Availability) Allocator.Error!View {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
     const alloc = arena.allocator();
@@ -74,15 +83,21 @@ pub fn build(gpa: Allocator, entry: ?cache.Entry, period: Period, now_ms: i64) A
     const e = entry orelse cache.Entry{};
 
     const today: ?cache.Today = if (e.today) |t| (if (t.day == day) t else null) else null;
-    const finished: []const report.ModelRow = switch (period) {
+    const period_available = switch (period) {
+        .today => true,
+        .days_7 => available.days_7 and e.finished != null,
+        .month => available.month and e.finished != null,
+    };
+    const finished: []const report.ModelRow = if (!period_available) &.{} else switch (period) {
         .today => &.{},
         .days_7 => if (e.finished) |f| f.days_7 else &.{},
         .month => if (e.finished) |f| f.month else &.{},
     };
+    const today_rows: []const report.ModelRow = if (period_available and today != null) today.?.models else &.{};
 
     var merged: std.ArrayList(report.ModelRow) = .empty;
     var totals: report.Totals = .{};
-    for ([_][]const report.ModelRow{ finished, if (today) |t| t.models else &.{} }) |part| {
+    for ([_][]const report.ModelRow{ finished, today_rows }) |part| {
         for (part) |row| {
             totals.add(row.totals);
             if (find(merged.items, row.model)) |existing| {
@@ -99,8 +114,8 @@ pub fn build(gpa: Allocator, entry: ?cache.Entry, period: Period, now_ms: i64) A
         .period = period,
         .models = merged.items,
         .totals = totals,
-        .today_current = today != null,
-        .finished_current = if (e.finished) |f| f.day == day else false,
+        .today_current = today != null and period_available,
+        .finished_current = if (period_available) (if (e.finished) |f| f.day == day else false) else false,
         .fetched_at_ms = if (today) |t| t.at_ms else null,
         .budget = if (e.budget) |b| b.value else null,
     };

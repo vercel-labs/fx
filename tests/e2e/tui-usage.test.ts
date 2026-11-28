@@ -239,11 +239,24 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
         await session.waitForComposer(TIMEOUT);
         await session.sendText("/usage");
         await weekStarted;
-        const partial = await session.waitForText("provider/today", 5_000);
+        const partial = await session.waitForText("fetching month usage…", 5_000);
         expect(partial).toContain("updating…");
         expect(partial).toMatch(/today\s+\$0\.5000\s+2\s/);
+        expect(partial).toMatch(/7d\s+-\s+-\s+-/);
+        expect(partial).toMatch(/month\s+-\s+-\s+-/);
         expect(partial).not.toContain("fetching usage from AI Gateway");
         expect(partial).not.toContain("provider/month");
+
+        await session.sendKeys("Tab");
+        const todayTab = await session.waitForText("provider/today", 5_000);
+        expect(todayTab).toContain("model (today)");
+
+        await session.sendKeys("Tab");
+        const weekTab = await session.waitForText("fetching 7d usage…", 5_000);
+        expect(weekTab).toContain("model (7d)");
+
+        await session.sendKeys("Tab");
+        await session.waitForText("model (month)", 5_000);
 
         release7d();
         const ready = await session.waitForText("provider/month", TIMEOUT);
@@ -251,6 +264,55 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
         expect(ready).toMatch(/month\s+\$2\.50\s+6\s/);
       } finally {
         release7d();
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "/usage shows today and 7d when month fails, and month never shows today's spend",
+    async () => {
+      let markMonthStarted!: () => void;
+      const monthStarted = new Promise<void>((resolve) => {
+        markMonthStarted = resolve;
+      });
+      let releaseMonth!: () => void;
+      const monthGate = new Promise<void>((resolve) => {
+        releaseMonth = resolve;
+      });
+      const { env } = start("fx-tui-usage-month-fail-", {
+        report: async (from) => {
+          if (from === "2026-10-01") {
+            markMonthStarted();
+            await monthGate;
+            return new Response("gateway error", { status: 500 });
+          }
+          return rows(from);
+        },
+      });
+      try {
+        session = await TmuxSession.create({
+          env: { ...env, AI_GATEWAY_API_KEY: "e2e-usage-key" },
+        });
+        await session.waitForComposer(TIMEOUT);
+        await session.sendText("/usage");
+        await monthStarted;
+        const loading = await session.waitForText("fetching month usage…", 5_000);
+        expect(loading).toContain("updating…");
+        expect(loading).toMatch(/today\s+\$0\.5000\s+2\s/);
+        expect(loading).toMatch(/7d\s+\$0\.7500\s+3\s/);
+        expect(loading).toMatch(/month\s+-\s+-\s+-/);
+        expect(loading).not.toContain("provider/today");
+
+        releaseMonth();
+        const failed = await session.waitForText("month usage unavailable", TIMEOUT);
+        expect(failed).toContain("AI Gateway error, last updated just now");
+        expect(failed).toMatch(/today\s+\$0\.5000\s+2\s/);
+        expect(failed).toMatch(/7d\s+\$0\.7500\s+3\s/);
+        expect(failed).toMatch(/month\s+-\s+-\s+-/);
+        expect(failed).not.toMatch(/month\s+\$0\.5000/);
+      } finally {
+        releaseMonth();
       }
     },
     TIMEOUT * 2,
