@@ -2494,9 +2494,10 @@ describe("TUI bash ask", () => {
     async () => {
       const fixture = createFixture("fx-tui-bash-ask-kill-", { experimental: { bash_tool: true } });
       const pidFile = join(fixture.root, "ask.pid");
+      const ansFile = join(fixture.root, "ask.ans");
       const gateway = startFakeGateway([
         fakeGatewayToolCall("tui_ask_kill", "bash", {
-          command: `${askCommand("Pick a path for kill?", ["ALPHA_PATH", "BETA_PATH"])} & echo $! > "${pidFile}"; wait $!; echo "exit=$?"`,
+          command: `${askCommand("Pick a path for kill?", ["ALPHA_PATH", "BETA_PATH"])} > "${ansFile}" & echo $! > "${pidFile}"; wait $!; echo "exit=$?"; printf 'ans=[%s]\\n' "$(cat "${ansFile}")"`,
         }),
         fakeGatewayFinalText("ASK_KILL_DONE"),
       ]);
@@ -2516,8 +2517,9 @@ describe("TUI bash ask", () => {
 
       expect(gateway.requests).toHaveLength(2);
       const output = toolResultText(gateway.requests[1]!.body, "tui_ask_kill");
-      expect(output).toContain("exit=");
-      expect(output).not.toContain("ALPHA_PATH");
+      expect(output).toContain("exit=143");
+      expect(output).toContain("ans=[]");
+      expect(readFileSync(ansFile, "utf8")).toBe("");
       expect(readFileSync(fixture.tracePath, "utf8")).toContain(ASK_WITHDRAW_LINE);
     },
     60_000,
