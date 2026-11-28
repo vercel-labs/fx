@@ -70,7 +70,6 @@ pub const Shell = struct {
     pub fn reset(self: *Shell, alloc: Allocator) void {
         var ignored: std.ArrayList(u32) = .empty;
         defer ignored.deinit(alloc);
-        ignored.ensureTotalCapacity(alloc, self.finished.items.len) catch {};
         self.apply(.session_cleared, &ignored);
         var finished = self.finished;
         finished.clearRetainingCapacity();

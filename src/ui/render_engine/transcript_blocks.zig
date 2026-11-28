@@ -389,6 +389,7 @@ pub const TranscriptEntry = union(enum) {
         bytes: []const u8,
         class: RawEntryClass = .unknown_raw,
         lifecycle_pinned: bool = false,
+        tail_trimmed: bool = false,
         turn_recap: TurnRecap = .uncomputed,
     };
 

@@ -1502,6 +1502,7 @@ test "freed command output lines beyond compact head keep resize reprint byte-id
         .available => |value| value,
         .unavailable => return error.TestExpectedAvailableReplay,
     };
+    // Best-effort artifact cleanup; `tmp.cleanup()` removes the directory.
     defer capability.delete(.command_artifacts, descriptor.handle) catch {};
 
     var runtime = testRuntime(alloc);
@@ -1628,6 +1629,7 @@ test "freed tool_details.result with result_handle keeps resize reprint and rare
         "\nFULL_RESULT_TAIL\n";
     const handle = try result_store.storeLargeResultManaged(alloc, &capability, "read-stored", "read_file", full_body);
     defer alloc.free(handle);
+    // Best-effort result cleanup; `tmp.cleanup()` removes the directory.
     defer result_store.deleteManaged(&capability, handle) catch {};
 
     var saved_rt = testRuntime(alloc);
@@ -1919,6 +1921,7 @@ test "full transcript page stays bounded over many trimmed command blocks" {
         .available => |value| value,
         .unavailable => return error.TestExpectedAvailableReplay,
     };
+    // Best-effort artifact cleanup; `tmp.cleanup()` removes the directory.
     defer capability.delete(.command_artifacts, descriptor.handle) catch {};
 
     for (0..40) |step| {
@@ -2027,6 +2030,7 @@ test "trimmed command block preserves tail_trimmed across atomic flush and Ctrl+
         .available => |value| value,
         .unavailable => return error.TestExpectedAvailableReplay,
     };
+    // Best-effort artifact cleanup; `tmp.cleanup()` removes the directory.
     defer capability.delete(.command_artifacts, descriptor.handle) catch {};
 
     var runtime = testRuntime(alloc);
@@ -2132,4 +2136,113 @@ test "full transcript page keeps prompt and long single-entry transcript on one 
     try std.testing.expectEqual(runtime.notebook.entries.items.len, source.range.end);
     try std.testing.expectEqual(runtime.notebook.entries.items.len, source.entries.items.len);
     try std.testing.expectEqual(@as(?full_transcript_page.Anchor, null), runtime.olderPageAnchor(.tail, source.range));
+}
+
+test "unsaved runtime retains hidden command output entries and full Ctrl+O output across split pages" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime(alloc);
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    try runtime.enableTranscriptWindow(alloc, false);
+
+    const styles: runtime_mod.Styles = .{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(alloc);
+    for (0..200) |i| {
+        const line = try alloc.print("NOSAVE_L{d:0>3}\n", .{i});
+        defer alloc.free(line);
+        try output.appendSlice(alloc, line);
+    }
+
+    const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "cmd-nosave" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"seq 0 199\"}",
+    } });
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, styles, id, .stdout, output.items, true);
+    try runtime.flushCommandOutputSummaryForLifecycle(alloc, &metrics, styles, id, true);
+
+    const preview = "exit_code=0\n<stdout>\nNOSAVE_L000\nNOSAVE_L001\nNOSAVE_L002\nNOSAVE_L199\n</stdout>\n";
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = id,
+        .outcome = .{ .kind = .completed, .summary = "Ran seq 0 199" },
+        .result = preview,
+        .result_memory = .{ .command_output_replay = .unavailable },
+    } });
+
+    const block = runtime.notebook.command_output_blocks.items[0];
+    try std.testing.expect(!block.tail_trimmed);
+    try std.testing.expectEqual(@as(usize, 200), block.lines.items.len);
+
+    // Full page: all entries stay in source.entries and Ctrl+O shows all 200 lines.
+    var full_source = try runtime.snapshotFullTranscriptPage(.{
+        .content_revision = runtime.notebook.full_transcript_content_revision,
+        .cols = 100,
+        .anchor = .tail,
+    }, null, null);
+    defer full_source.deinit(std.heap.c_allocator);
+    try std.testing.expectEqual(runtime.notebook.entries.items.len, full_source.entries.items.len);
+
+    var full_proj = try full_transcript_screen.buildProjection(
+        std.heap.c_allocator,
+        full_source.entries.items,
+        full_source.details.items,
+        full_source.command_blocks.items,
+        full_source.styles,
+        100,
+        null,
+    );
+    defer full_proj.deinit(std.heap.c_allocator);
+    const full_measure = try full_transcript_screen.measureProjectionInterruptible(std.heap.c_allocator, &full_proj, null, 100, null);
+    const full_rendered = try full_transcript_screen.renderProjectionViewportSourceInterruptible(
+        std.heap.c_allocator,
+        &full_proj,
+        null,
+        100,
+        @intCast(full_measure.total_rows),
+        0,
+        null,
+    );
+    defer std.heap.c_allocator.free(full_rendered);
+    try std.testing.expect(std.mem.find(u8, full_rendered, "NOSAVE_L000") != null);
+    try std.testing.expect(std.mem.find(u8, full_rendered, "NOSAVE_L050") != null);
+    try std.testing.expect(std.mem.find(u8, full_rendered, "NOSAVE_L199") != null);
+    try std.testing.expect(std.mem.find(u8, full_rendered, "full output unavailable") == null);
+
+    // Split page: detail is on the page while the deferred command anchor entry is past range.end.
+    var split_entries = [_]transcript_blocks.TranscriptEntry{full_source.entries.items[0]};
+    var split_proj = try full_transcript_screen.buildProjection(
+        std.heap.c_allocator,
+        &split_entries,
+        full_source.details.items,
+        full_source.command_blocks.items,
+        full_source.styles,
+        100,
+        null,
+    );
+    defer split_proj.deinit(std.heap.c_allocator);
+    const split_measure = try full_transcript_screen.measureProjectionInterruptible(std.heap.c_allocator, &split_proj, null, 100, null);
+    const split_rendered = try full_transcript_screen.renderProjectionViewportSourceInterruptible(
+        std.heap.c_allocator,
+        &split_proj,
+        null,
+        100,
+        @intCast(split_measure.total_rows),
+        0,
+        null,
+    );
+    defer std.heap.c_allocator.free(split_rendered);
+    try std.testing.expect(std.mem.find(u8, split_rendered, "NOSAVE_L000") != null);
+    try std.testing.expect(std.mem.find(u8, split_rendered, "NOSAVE_L050") != null);
+    try std.testing.expect(std.mem.find(u8, split_rendered, "NOSAVE_L199") != null);
+    try std.testing.expect(std.mem.find(u8, split_rendered, "full output unavailable") == null);
 }

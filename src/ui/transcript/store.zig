@@ -1879,6 +1879,7 @@ pub fn cloneEntryForSnapshot(alloc: Allocator, entry: TranscriptEntry) !Transcri
                 .bytes = bytes,
                 .class = raw.class,
                 .lifecycle_pinned = raw.lifecycle_pinned,
+                .tail_trimmed = raw.tail_trimmed,
                 .turn_recap = turn_recap,
             } };
         },

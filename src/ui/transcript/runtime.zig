@@ -172,7 +172,7 @@ const JoinedPageStore = struct {
     fn isEmptyTrimmedCommandOutput(entry: TranscriptEntry) bool {
         return entry == .raw_bytes and
             entry.raw_bytes.class == .command_output and
-            entry.raw_bytes.bytes.len == 0;
+            entry.raw_bytes.tail_trimmed;
     }
 
     fn countsTowardPage(self: JoinedPageStore, index: usize) bool {

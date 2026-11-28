@@ -44,6 +44,12 @@ function compactions(log: string): number {
   return existsSync(log) ? (readFileSync(log, "utf8").match(/"kind":"compacted"/g) ?? []).length : 0;
 }
 
+function countOccurrences(text: string, needle: string): number {
+  let count = 0;
+  for (let at = 0; (at = text.indexOf(needle, at)) !== -1; at += needle.length) count += 1;
+  return count;
+}
+
 /// The cycle markers on a page, leaving out the resume notice, which names the
 /// session after its first prompt.
 function pageMarkers(page: string): string[] {
@@ -324,14 +330,19 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
 
         await session.resizeWindow(90, 30);
         await session.resizeWindow(120, 36);
-        await session.waitForComposer(TIMEOUT);
-        await Bun.sleep(500);
-        const scrollback1 = await session.captureFullScrollback();
-        expect(scrollback1).toContain("PROMPT_THREE_COMPACTIONS");
+        const scrollback1 = await session.waitForStableScrollback(
+          (scrollback) =>
+            scrollback.includes("PROMPT_THREE_COMPACTIONS") &&
+            scrollback.includes("TURN1_FINAL_KEEP") &&
+            hasEmptyComposer(scrollback),
+          TIMEOUT,
+          500,
+        );
+        expect(countOccurrences(scrollback1, "PROMPT_THREE_COMPACTIONS")).toBe(1);
         for (let i = 1; i <= 10; i += 1) {
-          expect(scrollback1).toContain(`STEP_M_${String(i).padStart(2, "0")}`);
+          expect(countOccurrences(scrollback1, `STEP_M_${String(i).padStart(2, "0")}`)).toBe(1);
         }
-        expect(scrollback1).toContain("TURN1_FINAL_KEEP");
+        expect(countOccurrences(scrollback1, "TURN1_FINAL_KEEP")).toBe(1);
 
         await session.sendText("EXTRA_TURN_BEFORE_COMPACT");
         await session.waitForPane(
@@ -352,22 +363,148 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
 
         await session.resizeWindow(84, 28);
         await session.resizeWindow(120, 36);
-        await session.waitForComposer(TIMEOUT);
-        await Bun.sleep(500);
-        const scrollback2 = await session.captureFullScrollback();
+        const scrollback2 = await session.waitForStableScrollback(
+          (scrollback) =>
+            scrollback.includes("PROMPT_THREE_COMPACTIONS") &&
+            scrollback.includes("TURN2_AFTER_COMPACT_REPLY") &&
+            hasEmptyComposer(scrollback),
+          TIMEOUT,
+          500,
+        );
         expect(betweenTurnCompacted).toBe(true);
-        expect(scrollback2).toContain("PROMPT_THREE_COMPACTIONS");
+        expect(countOccurrences(scrollback2, "PROMPT_THREE_COMPACTIONS")).toBe(1);
         for (let i = 1; i <= 10; i += 1) {
-          expect(scrollback2).toContain(`STEP_M_${String(i).padStart(2, "0")}`);
+          expect(countOccurrences(scrollback2, `STEP_M_${String(i).padStart(2, "0")}`)).toBe(1);
         }
-        expect(scrollback2).toContain("TURN1_FINAL_KEEP");
-        expect(scrollback2).toContain("TURN2_AFTER_COMPACT_PROMPT");
-        expect(scrollback2).toContain("TURN2_AFTER_COMPACT_REPLY");
+        expect(countOccurrences(scrollback2, "TURN1_FINAL_KEEP")).toBe(1);
+        expect(countOccurrences(scrollback2, "TURN2_AFTER_COMPACT_PROMPT")).toBe(1);
+        expect(countOccurrences(scrollback2, "TURN2_AFTER_COMPACT_REPLY")).toBe(1);
       } finally {
         await session.kill();
         gateway.stop();
       }
     },
     300_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "failed session store keeps full command output in Ctrl+O and reprints across resizes",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-store-blocked-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      // Block session store creation with a regular file at ~/.fx/sessions (also effective under CAP_DAC_OVERRIDE).
+      writeFileSync(join(home, ".fx", "sessions"), "store-blocked\n");
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none" }));
+
+      let turnStep = 0;
+      const gateway = startDynamicFakeGateway(
+        (raw) => {
+          const req = JSON.parse(raw);
+          const whole = JSON.stringify(req.prompt ?? []);
+          if (whole.includes("STORE_BLOCKED_PROMPT")) {
+            turnStep += 1;
+            if (turnStep === 1) {
+              return fakeGatewaySse([
+                { type: "text-delta", id: "t1", delta: "STORE_BLOCKED_STEP1\n" },
+                {
+                  type: "tool-call",
+                  toolCallId: "call_blocked_1",
+                  toolName: "shell",
+                  input: {
+                    request: {
+                      action: "run",
+                      command:
+                        "python3 -c 'import sys; [sys.stdout.write(\"BLOCKED_L%03d \" % i + \"x\" * 180 + \"\\n\") for i in range(40)]'",
+                    },
+                  },
+                },
+                { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+              ]);
+            }
+            return fakeGatewayFinalText("STORE_BLOCKED_DONE");
+          }
+          return fakeGatewayFinalText("UNEXPECTED");
+        },
+        { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000, max_tokens: 4096 }] },
+      );
+
+      const session = await TmuxSession.create({
+        cmd: binary,
+        cwd: workspace,
+        env: {
+          HOME: home,
+          TERM: "xterm-256color",
+          NO_COLOR: "1",
+          AI_GATEWAY_API_KEY: "fake-store-blocked-key",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_PERMISSION_MODE: "full-access",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TEST_SKIP_ONBOARDING: "1",
+        },
+        width: 200,
+        height: 55,
+        isolated: true,
+        minimumHistoryLines: 10_000,
+      });
+      try {
+        await session.waitForComposer(TIMEOUT);
+        await session.sendText("STORE_BLOCKED_PROMPT");
+        await session.waitForPane(
+          (pane) => pane.includes("STORE_BLOCKED_DONE") && hasEmptyComposer(pane) && turnSettled(pane),
+          60_000,
+        );
+        expect(readFileSync(join(home, ".fx", "sessions"), "utf8")).toBe("store-blocked\n");
+
+        // Open Ctrl+O and confirm all 40 command output lines appear without "full output unavailable".
+        await session.sendHexBytes(["0f"]);
+        await session.waitForText(NAVIGATION, TIMEOUT);
+        const pages: string[] = [await session.capturePane()];
+        for (let stuck = 0, presses = 0; stuck < 3 && presses < 200; presses += 1) {
+          const before = pages[pages.length - 1]!;
+          await session.sendKeys("PageUp");
+          const moved = await session
+            .waitForPane((pane) => pane !== before, 2_000)
+            .then((pane) => {
+              pages.push(pane);
+              return true;
+            })
+            .catch(() => false);
+          stuck = moved ? 0 : stuck + 1;
+        }
+        await session.sendHexBytes(["0f"]);
+        await session.waitForComposer(TIMEOUT);
+
+        const combined = pages.join("\n");
+        expect(combined).not.toContain("full output unavailable");
+        for (let i = 0; i < 40; i += 1) {
+          expect(combined).toContain(`BLOCKED_L${String(i).padStart(3, "0")}`);
+        }
+
+        await session.resizeWindow(100, 32);
+        await session.resizeWindow(200, 55);
+        const scrollback = await session.waitForStableScrollback(
+          (value) =>
+            value.includes("STORE_BLOCKED_PROMPT") &&
+            value.includes("STORE_BLOCKED_DONE") &&
+            hasEmptyComposer(value),
+          TIMEOUT,
+          500,
+        );
+        expect(countOccurrences(scrollback, "STORE_BLOCKED_PROMPT")).toBe(1);
+        expect(countOccurrences(scrollback, "STORE_BLOCKED_STEP1")).toBe(1);
+        expect(countOccurrences(scrollback, "STORE_BLOCKED_DONE")).toBe(1);
+      } finally {
+        await session.kill();
+        gateway.stop();
+      }
+    },
+    180_000,
   );
 });
