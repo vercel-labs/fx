@@ -433,6 +433,51 @@ fn fuzzDevManifest(_: void, smith: *std.testing.Smith) anyerror!void {
     try std.testing.expectEqualStrings(dev.revision, dev.artifact_ref["dev/".len..]);
 }
 
+fn fuzzStableTarget(_: void, smith: *std.testing.Smith) anyerror!void {
+    const alloc = std.testing.allocator;
+    // `latest.txt` is read with a 128-byte bound (`upgrade_helpers.zig`).
+    var buffer: [128]u8 = undefined;
+    const bytes = buffer[0..@intCast(smith.slice(&buffer))];
+    var target = Target.initStable(alloc, bytes) catch |err| switch (err) {
+        error.InvalidVersion => return,
+        else => return err,
+    };
+    defer target.deinit(alloc);
+    // What parses is a stable target whose artifact path is the trimmed text,
+    // made only of digits and dots after an optional leading `v`.
+    const stable = target.stable;
+    // Checked apart from isValidVersion, so a broken range check still fails
+    // here: three parts, each a whole number that fits a u32.
+    var parts = std.mem.splitScalar(u8, stable.version, '.');
+    var count: usize = 0;
+    while (parts.next()) |part| : (count += 1) {
+        try std.testing.expect(part.len > 0);
+        _ = try std.fmt.parseUnsigned(u32, part, 10);
+    }
+    try std.testing.expectEqual(@as(usize, 3), count);
+    try std.testing.expectEqualStrings(std.mem.trim(u8, bytes, " \t\r\n"), stable.artifact_ref);
+    try std.testing.expectEqualStrings(normalizeVersion(stable.artifact_ref), stable.version);
+    for (stable.artifact_ref, 0..) |byte, i| {
+        try std.testing.expect(std.ascii.isDigit(byte) or byte == '.' or (i == 0 and byte == 'v'));
+    }
+}
+
+test "a stable latest.txt parses into a safe target or is refused on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzStableTarget, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "v0.0.18\n",
+            "0.3.62",
+            " \tv1.2.3\r\n",
+            "v4294967295.0.0",
+            "v4294967296.0.0",
+            "vv1.2.3",
+            "v1.2",
+            "../v1.2.3",
+            "\xff\x00",
+        }) ++ @import("fuzz_corpus").stable_target.*),
+    });
+}
+
 test "a dev manifest parses into a safe target or is refused on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzDevManifest, .{
         .corpus = &(@import("fuzz_seed").slices(.{
