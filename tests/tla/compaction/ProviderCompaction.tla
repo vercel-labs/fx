@@ -37,6 +37,13 @@
 (* bytes, and its decision can be old (stale). One effort in Efforts means *)
 (* no update ever.                                                         *)
 (*                                                                         *)
+(* A model in Unbound, such as Gemini, keeps no reasoning bound to what    *)
+(* came before it and writes no block: its compactions are fx's summary,   *)
+(* which keeps the newest turns raw after it, unless one of them holds a   *)
+(* reply of a model outside Unbound. Then it keeps no turn, as a binding   *)
+(* model's fallback does (`src/core/compactor/compactor.zig`               *)
+(* boundReasoningModel).                                                   *)
+(*                                                                         *)
 (* NoDroppedReasoning: every step the current model reads with its         *)
 (* reasoning sits after exactly what that model read before it when it     *)
 (* wrote the reasoning, the request's effort included, so no provider     *)
@@ -51,6 +58,7 @@ CONSTANTS
   Keep,            \* newest turns a compaction keeps after the provider's block
   MaxCompactions,
   Models,          \* models the session can switch between
+  Unbound,         \* models whose reasoning is not bound and that write no block
   Provider,        \* TRUE: fx asks the provider for its block; FALSE: today
   Efforts,         \* the reasoning efforts a turn can ask for, as numbers from 1
   Bug              \* "none" or a planted defect, see check.sh
@@ -64,6 +72,11 @@ Step(s, m) == Item("step", s, m, <<>>)
 FxSummary(c) == Item("fx", c, "none", <<>>)
 Block(c, m, cov, eff, anchor) == [k |-> "block", n |-> c, m |-> m, covers |-> cov, eff |-> eff, anchor |-> anchor]
 Note == Item("note", 0, "none", <<>>)
+
+\* A saved reply of a model outside Unbound, with its reasoning or as the
+\* text a block left: the saved turn still holds that reasoning.
+Bound(item) == item.k \in {"step", "text"} /\ item.m \notin Unbound /\ item.m # "none"
+HoldsBound(s) == \E i \in 1..Len(s) : Bound(s[i])
 
 \* The kept items after model m's block: another model's steps lose their
 \* reasoning and stay as their text.
@@ -241,7 +254,7 @@ WholeCompaction ==
 \* provider path every compaction is fx's.
 Reply ==
   /\ pending.state = "asked"
-  /\ \E s \in (IF Provider THEN {"block", "failed"} ELSE {"failed"}) :
+  /\ \E s \in (IF Provider /\ model \notin Unbound THEN {"block", "failed"} ELSE {"failed"}) :
        pending' = [pending EXCEPT !.state = s]
   /\ last' = "Reply"
   /\ UNCHANGED <<effortOf, updateOf, stale, ctx, model, bound, nextTurn, nextStep, open, steps, compactions>>
@@ -266,6 +279,12 @@ KeptRedecided(kept, anchor) ==
 
 \* One commit replaces the older items: with the provider's block and the kept
 \* items unchanged, or with fx's summary and only the running turn's message.
+\* fx's summary written by a model in Unbound keeps the kept items when none
+\* of them is bound.
+FxKeeps ==
+  /\ pending.mode = "keep" /\ model \in Unbound
+  /\ (Bug = "summary_keeps_bound" \/ ~HoldsBound(pending.kept))
+
 Committed ==
   IF pending.state = "block" THEN
     << Block(compactions + 1, model, Body(pending.older, model), RunsAt(pending.older, 0, TRUE), AnchorAt(ctx, 0)) >> \o
@@ -274,6 +293,7 @@ Committed ==
     << FxSummary(compactions + 1) >> \o
     (IF Bug = "fallback_keeps" THEN
        (IF pending.mode = "whole" THEN SubSeq(ctx, OpenFrom, Len(ctx)) ELSE pending.kept)
+     ELSE IF FxKeeps THEN pending.kept
      ELSE OpenMessage)
 
 \* Where the running turn's message sits in s, 0 when it is not there.
@@ -340,6 +360,7 @@ DriveSpec == Init /\ [][DriveNext]_vars
 
 TypeOK ==
   /\ model \in Models
+  /\ Unbound \subseteq Models
   /\ nextTurn \in 1..(MaxTurns + 1)
   /\ nextStep \in 1..(MaxTurns * MaxSteps + 1)
   /\ open \in 0..MaxTurns
@@ -348,7 +369,7 @@ TypeOK ==
 
 NoDroppedReasoning ==
   \A i \in 1..Len(ctx) :
-    (ctx[i].k = "step" /\ ctx[i].m = model) =>
+    (ctx[i].k = "step" /\ ctx[i].m = model /\ model \notin Unbound) =>
       Canon(SubSeq(ctx, 1, i - 1), model) = bound[ctx[i].n]
 
 \* No request sends a block to a model that did not write it.

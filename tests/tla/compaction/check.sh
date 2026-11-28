@@ -18,11 +18,17 @@
 #                                  again                                         NoDroppedReasoning
 #   mutation-ignores-block         a turn decides as if a block kept the effort
 #                                  its turns set                                 RunsAsAsked
+#   mutation-summary-keeps-bound   fx's summary on a model with no bound reasoning
+#                                  keeps another model's bound turns raw          NoDroppedReasoning
 #
 # provider-compaction-effort.cfg is the design with effort changes between
 # turns (D105): each turn saves the update it decided, and a turn whose first
 # request compacts with none of its steps kept decides again.
 # provider-compaction-effort-switch.cfg checks it across model switches.
+#
+# provider-compaction-unbound.cfg adds such a model, u1, to the design: its
+# summaries keep the newest turns only when none holds m1's reasoning. It
+# must pass.
 #
 # Usage: ./check.sh [config ...]
 set -eu
@@ -41,4 +47,6 @@ ProviderCompaction provider-compaction-effort - -deadlock
 ProviderCompaction provider-compaction-effort-switch - -deadlock
 ProviderCompaction provider-compaction-mutation-kept-redecide NoDroppedReasoning -deadlock
 ProviderCompaction provider-compaction-mutation-ignores-block RunsAsAsked -deadlock
+ProviderCompaction provider-compaction-unbound - -deadlock
+ProviderCompaction provider-compaction-mutation-summary-keeps-bound NoDroppedReasoning -deadlock
 VERDICTS
