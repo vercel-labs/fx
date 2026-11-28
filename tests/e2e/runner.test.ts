@@ -1536,6 +1536,38 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
       );
     });
   }, TIMEOUT * 3);
+
+  test("fx ask --config refuses sandbox_team and sandbox_project with exit 2 and no gateway request", async () => {
+    await withSetup({}, async (setup) => {
+      await withSandboxFixture(
+        [],
+        async (fixture) => {
+          for (const override of ["sandbox_team=acme", "sandbox_project=web"]) {
+            const res = await runFx(
+              ["ask", "--config", override, "hi"],
+              {
+                cwd: fixture.workspace,
+                timeoutMs: TIMEOUT,
+                env: {
+                  HOME: fixture.home,
+                  AI_GATEWAY_API_KEY: "fake-gateway-key",
+                  FX_GATEWAY_BASE_URL: fixture.gateway.baseUrl,
+                  FX_GATEWAY_CHAT_URL: fixture.gateway.chatUrl,
+                  FX_MODEL: "openai/gpt-5",
+                },
+              },
+            );
+            expect(res.code).toBe(2);
+            expect(res.stderr).toContain("the sandbox destination is saved with fx config set, never for one run");
+          }
+          expect(fixture.gateway.requests).toHaveLength(0);
+        },
+        NO_REMOTE,
+        true,
+        setup,
+      );
+    });
+  }, TIMEOUT * 3);
 });
 
 describe("remote setup without a channel, and the login refusals (AC-7, AC-18, AC-30, E10)", () => {

@@ -435,6 +435,20 @@ pub const OverrideProblem = union(enum) {
     write: struct { key: []const u8, value: []const u8, problem: WriteProblem },
 };
 
+const one_run_sandbox_keys = [_][]const u8{
+    settings_keys.sandbox_team_key,
+    settings_keys.sandbox_project_key,
+};
+const one_run_sandbox_reason = "the sandbox destination is saved with fx config set, never for one run";
+
+fn oneRunOverrideRefusal(key: []const u8) ?[]const u8 {
+    if (shortcutKeyOf(key) != null) return "shortcuts are saved with fx config set, never for one run";
+    for (one_run_sandbox_keys) |name| {
+        if (std.mem.eql(u8, key, name)) return one_run_sandbox_reason;
+    }
+    return null;
+}
+
 /// Parses one `--config key=value` for `fx ask`, with the keys, values, and
 /// checks of `fx config set`. On failure, `problem` says why. Slices borrow
 /// from `text`.
@@ -444,11 +458,11 @@ pub fn parseOverride(text: []const u8, problem: *OverrideProblem) error{InvalidC
     const value = text[at + 1 ..];
     if (key.len == 0) return overrideProblem(problem, .malformed);
     if (settings_keys.unknownPart(key)) |part| return overrideProblem(problem, .{ .unknown = part });
-    if (shortcutKeyOf(key) != null) {
+    if (oneRunOverrideRefusal(key)) |reason| {
         return overrideProblem(problem, .{ .write = .{
             .key = key,
             .value = value,
-            .problem = .{ .refused = "shortcuts are saved with fx config set, never for one run" },
+            .problem = .{ .refused = reason },
         } });
     }
     var write_problem: WriteProblem = .none;
@@ -1427,6 +1441,25 @@ test "a run's --config never saves a shortcut" {
     var problem: OverrideProblem = .none;
     try std.testing.expectError(error.InvalidConfigOverride, parseOverride("shortcuts.ctrl+2=/model", &problem));
     try std.testing.expect(problem == .write);
+}
+
+test "a run's --config refuses sandbox_team and sandbox_project while keeping experimental.sandbox_execution" {
+    const alloc = std.testing.allocator;
+    var problem: OverrideProblem = .none;
+    const enabled = try parseOverride("experimental.sandbox_execution=true", &problem);
+    try std.testing.expectEqualStrings("experimental.sandbox_execution", enabled.key);
+    try std.testing.expect(enabled.value.bool);
+
+    for ([_][]const u8{
+        settings_keys.sandbox_team_key ++ "=acme",
+        settings_keys.sandbox_project_key ++ "=web",
+    }) |arg| {
+        problem = .none;
+        try std.testing.expectError(error.InvalidConfigOverride, parseOverride(arg, &problem));
+        const message = try formatOverrideProblem(alloc, problem);
+        defer alloc.free(message);
+        try std.testing.expect(std.mem.find(u8, message, "the sandbox destination is saved with fx config set, never for one run") != null);
+    }
 }
 
 test "the shortcuts check accepts an object fx loads and refuses one it would drop" {
