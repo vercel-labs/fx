@@ -9491,7 +9491,7 @@ test.skipIf(!tmuxAvailable())(
         250,
       );
       expect(relaunched()).toBe(false);
-      expect(await active.capturePane()).not.toContain("fx restarts for the update");
+      expect(await active.capturePane()).not.toContain("update ready · restarts when the turn stops");
 
       const version = (await runFx(["--version"])).stdout.trim();
       releaseTurn();
