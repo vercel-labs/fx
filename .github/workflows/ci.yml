@@ -427,6 +427,7 @@ jobs:
           node --experimental-wasm-jspi sdk/tests/test-durable.mjs memory wasm
           env LIBFX_TEST_HOOKS=1 node --experimental-wasm-jspi sdk/tests/test-durable.mjs memory wasm
           node --experimental-wasm-jspi sdk/tests/test-durable.mjs local wasm
+          node --experimental-wasm-jspi sdk/tests/test-agent-steering-tool.mjs wasm
           node --experimental-wasm-jspi sdk/tests/test-durable-provider-crash.mjs wasm
 
       - name: Type-check the TypeScript declarations
@@ -477,6 +478,7 @@ jobs:
           node sdk/tests/test-durable.mjs memory native
           env LIBFX_TEST_HOOKS=1 node sdk/tests/test-durable.mjs memory native
           node sdk/tests/test-durable.mjs local native
+          node sdk/tests/test-agent-steering-tool.mjs native
           node sdk/tests/test-durable.mjs world native
           node sdk/tests/test-durable-provider-crash.mjs native
           node sdk/tests/test-durable-core.mjs memory
