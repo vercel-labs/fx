@@ -353,6 +353,10 @@ NothingLost ==
 \* A steer's delivery is where it ran; no steer is dropped.
 DeliveryValues == \A m \in Msgs : answers[m].delivery \in {"", NoDelivery, "absorbed", "next_turn"}
 
+\* Today's fx has no next_turn delivery: a steer that runs as the next turn gets
+\* no delivery result, so no answer carries next_turn while Rules is FALSE.
+TodayNoNextTurn == \A m \in Msgs : answers[m].delivery # "next_turn"
+
 \* A steer is answered absorbed only after a model request held it.
 AbsorbedAfterRequest == \A m \in Msgs : answers[m].delivery = "absorbed" => placed[m] >= 1
 

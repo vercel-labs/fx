@@ -78,6 +78,15 @@ function answerOf(response: any, next: boolean): Answer {
   return { kind: "ok", stop: String(response?.result?.stopReason ?? ""), delivery: String(delivery), code: 0 };
 }
 
+/// fx sends sh.fx/steeringDelivery only to a client that lists
+/// sh.fx/promptDelivery in its clientCapabilities._meta, so `initialize` must
+/// list it exactly when --next runs. Reads the request from the harness log.
+function assertInitializeListsDelivery(entries: object[], next: boolean) {
+  const sent = entries.find((entry: any) => entry.dir === "out" && entry.method === "initialize") as any;
+  const listed = sent?.params?.clientCapabilities?._meta?.["sh.fx/promptDelivery"] !== undefined;
+  if (listed !== next) throw new Error(`initialize listed sh.fx/promptDelivery: ${listed}, but --next is ${next}`);
+}
+
 // ------------------------------------------------------------------ runs --
 
 async function runPlan(plan: Plan, dir: string, next: boolean) {
@@ -117,6 +126,7 @@ async function runPlan(plan: Plan, dir: string, next: boolean) {
   try {
     await fixture.init();
     const acp = await fixture.start();
+    assertInitializeListsDelivery(fixture.acpLog, next);
     const created = await acp.request("session/new", { cwd: fixture.workspace, mcpServers: [] });
     const sessionId = created.result?.sessionId;
     if (typeof sessionId !== "string") throw new Error(`session/new failed: ${JSON.stringify(created.error)}`);

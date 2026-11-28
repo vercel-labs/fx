@@ -9,7 +9,9 @@
 # session on several connections and catching up by log position, likewise
 # not landed. AcpSessionState: session state, session/status, and list
 # change hints, likewise not landed. Their Today configs show fx now, and each
-# must fail on the rule it names. The other configs must pass.
+# must fail on the rule it names. The other configs must pass, and so must
+# AcpPromptDeliveryAnswers, which checks that fx's answers carry no next_turn
+# today.
 #
 # The planted bugs and the runs of the real `fx acp` binary are in
 # ../drivers/acp/:
@@ -52,6 +54,7 @@ MCAcpPromptDelivery AcpPromptDeliveryToday-lost NothingLost
 MCAcpPromptDelivery AcpPromptDeliveryToday-dropped DeliveryValues
 MCAcpPromptDelivery AcpPromptDeliveryToday-late LateRunTogether
 MCAcpPromptDelivery AcpPromptDeliveryToday-withdraw PendingRefused
+MCAcpPromptDelivery AcpPromptDeliveryAnswers -
 MCAcpFollow MCAcpFollow -
 MCAcpFollow AcpFollowToday-busy JoinWorks
 MCAcpFollow AcpFollowToday-ids StableIds
