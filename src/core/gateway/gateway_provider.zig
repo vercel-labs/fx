@@ -382,9 +382,12 @@ pub const CapabilityResolver = struct {
     /// looping without a wait.
     fn waitLoadPoll(load: *CatalogLoad) void {
         const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromNanoseconds(@intCast(loadPollNs())), .clock = .awake } };
-        load.done.waitTimeout(io_mod.getIo(), timeout) catch |err| switch (err) {
-            error.Timeout => {},
-            error.Canceled => io_mod.sleep(loadPollNs()),
+        load.done.waitTimeout(io_mod.getIo(), timeout) catch |err| {
+            if (builtin.is_test and err == error.Canceled) test_load_wait_cancelled.set(io_mod.getIo());
+            switch (err) {
+                error.Timeout => {},
+                error.Canceled => io_mod.sleep(loadPollNs()),
+            }
         };
     }
 
@@ -504,6 +507,24 @@ const load_poll_ns = 2 * std.time.ns_per_ms;
 var test_load_poll_ns: ?u64 = null;
 /// Waits `CapabilityResolver.loadWithin` began while its load still ran.
 var test_load_waits_while_running: std.atomic.Value(u32) = .init(0);
+/// Set when a wait in `CapabilityResolver.waitLoadPoll` returned `Canceled`.
+var test_load_wait_cancelled: std.Io.Event = .unset;
+/// How long a test waits for `CapabilityResolver.loadWithin` to wait, or for
+/// its wait to be cancelled, before it fails.
+const test_load_wait_limit_ms: i64 = 3_000;
+
+/// Yields until `CapabilityResolver.loadWithin` began a wait, for at most
+/// `test_load_wait_limit_ms`. Returns whether it began one.
+fn loadWaitBeganForTest() bool {
+    const zio = io_mod.getIo();
+    const started = std.Io.Clock.Timestamp.now(zio, .awake);
+    while (test_load_waits_while_running.load(.monotonic) == 0) {
+        if (started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds() >= test_load_wait_limit_ms) return false;
+        // A failed yield only checks the count once more.
+        std.Thread.yield() catch {};
+    }
+    return true;
+}
 
 fn loadPollNs() u64 {
     if (builtin.is_test) {
@@ -1204,6 +1225,7 @@ test "loadWithin in a cancelled task sleeps one poll, then adopts the load" {
     test_load_poll_ns = poll_ms * std.time.ns_per_ms;
     defer test_load_poll_ns = null;
     test_load_waits_while_running.store(0, .monotonic);
+    test_load_wait_cancelled.reset();
     var gated: GatedCatalog = .{ .connects = true };
     var resolver: CapabilityResolver = .{};
     defer resolver.deinit(alloc);
@@ -1213,17 +1235,31 @@ test "loadWithin in a cancelled task sleeps one poll, then adopts the load" {
             return task_resolver.resolveWithin(task_alloc, catalog.provider(), .{ .endpoint = "/v1/models" }, "provider/model", .{}, 60_000);
         }
     };
+    const Releaser = struct {
+        fn run(catalog: *GatedCatalog) void {
+            const missed_cancel: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(test_load_wait_limit_ms), .clock = .awake } };
+            // Released only once the cancelled wait returned, so the load
+            // finishes during the branch's sleep. A plain thread is never
+            // cancelled, and a missed cancel times out and still releases, so
+            // the isSet check fails instead of hanging.
+            test_load_wait_cancelled.waitTimeout(io_mod.getIo(), missed_cancel) catch {};
+            catalog.released.store(true, .seq_cst);
+        }
+    };
     var task = try zio.concurrent(Task.run, .{ &resolver, alloc, &gated });
-    while (gated.calls.load(.seq_cst) == 0) try std.Thread.yield();
-    const releaser = try gated.releaseAfter(50);
+    const wait_began = loadWaitBeganForTest();
+    const releaser = try std.Thread.spawn(.{}, Releaser.run, .{&gated});
     defer releaser.join();
     const started = std.Io.Clock.Timestamp.now(zio, .awake);
     // std.Io answers only the task's first wait with `Canceled`, at once; the
     // branch then sleeps the whole poll, and the load finishes inside it.
+    // Awaited before any check, so a failed check leaves no task running.
     const capabilities = try task.cancel(zio);
     const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds();
+    try std.testing.expect(wait_began);
+    try std.testing.expect(test_load_wait_cancelled.isSet());
     // Fails a branch that loops again without sleeping: it waits a second
-    // round, which the finished load wakes after about 50 ms.
+    // round, which the load released at the cancel wakes.
     try std.testing.expectEqual(@as(u32, 1), test_load_waits_while_running.load(.monotonic));
     // Half a poll: the sleep runs on another clock than this measure.
     try std.testing.expect(elapsed_ms >= poll_ms / 2);
