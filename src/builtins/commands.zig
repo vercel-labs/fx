@@ -188,7 +188,7 @@ const tool_subcommands: []const command_specs.SubcommandDoc = if (tool_bridge.su
     .{ .usage = "agent <message|wait|status|stop|close>", .description = "Message, wait for, check, stop, or close subagents", .subcommands = &tool_agent_subcommands },
     .{ .usage = "view PATH", .description = "Attach an image file for the model to see" },
     .{ .usage = "tty start CMD", .description = "Start a program in a terminal session, and print its ID and screen" },
-    .{ .usage = "tty send ID KEYS", .description = "Send keys to a terminal session, and print its screen" },
+    .{ .usage = "tty send ID KEYS", .description = "Send keys to a terminal session, and print its screen; $'ls\\n' types ls and presses Enter" },
     .{ .usage = "tty stop ID", .description = "Stop a terminal session" },
     .{ .usage = "ask QUESTION --option LABEL...", .description = "Ask the person a question and print the answer", .options = &tool_ask_options },
     .{ .usage = "web URL", .description = "Fetch a web page as text" },
