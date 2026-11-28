@@ -137,6 +137,7 @@
     {"name": "verify-tui-render-replay", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-render-replay.test.ts"], "test_file": "tui-render-replay.test.ts"},
     {"name": "verify-tui-resume", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-resume.test.ts"], "test_file": "tui-resume.test.ts"},
     {"name": "verify-tui-program-resume", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-program-resume.test.ts"], "test_file": "tui-program-resume.test.ts"},
+    {"name": "verify-tui-rex-session-rename", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-rex-session-rename.test.ts"], "test_file": "tui-rex-session-rename.test.ts"},
     {"name": "verify-tui-slash-commands", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-slash-commands.test.ts"], "test_file": "tui-slash-commands.test.ts"},
     {"name": "verify-tui-slash-extra", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-slash-extra.test.ts"], "test_file": "tui-slash-extra.test.ts"},
     {"name": "verify-tui-slash-menu", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-slash-menu.test.ts"], "test_file": "tui-slash-menu.test.ts"},
@@ -150,6 +151,8 @@
     {"name": "verify-tui-custom-connection-errors", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-custom-connection-errors.test.ts"], "test_file": "tui-custom-connection-errors.test.ts"},
     {"name": "verify-sandbox-provider", "argv": ["bun", "test", "--max-concurrency", "1", "./sandbox-provider.test.ts"], "test_file": "sandbox-provider.test.ts", "requires_tmux": false},
     {"name": "verify-runner", "argv": ["bun", "test", "--max-concurrency", "1", "./runner.test.ts"], "test_file": "runner.test.ts", "requires_tmux": true},
-    {"name": "verify-mcp-shared", "argv": ["bun", "test", "--max-concurrency", "1", "./mcp-shared.test.ts"], "test_file": "mcp-shared.test.ts", "requires_tmux": false}
+    {"name": "verify-mcp-shared", "argv": ["bun", "test", "--max-concurrency", "1", "./mcp-shared.test.ts"], "test_file": "mcp-shared.test.ts", "requires_tmux": false},
+    {"name": "verify-google-provider", "argv": ["bun", "test", "--max-concurrency", "1", "./google-provider.test.ts"], "test_file": "google-provider.test.ts", "requires_tmux": false},
+    {"name": "verify-google-sign-in", "argv": ["bun", "test", "--max-concurrency", "1", "./google-sign-in.test.ts"], "test_file": "google-sign-in.test.ts"}
   ]
 }

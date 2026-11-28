@@ -431,14 +431,14 @@ fn turnInFlight(agent: *agents.Agent) bool {
 fn parentMayResend(need: @FieldType(types.RouteRecoveryStatus, "need")) bool {
     return switch (need orelse return false) {
         .rejected, .stale => true,
-        .sign_in, .quota, .content_filter, .too_long, .crash_loop => false,
+        .sign_in, .quota, .daily_limit, .content_filter, .too_long, .crash_loop => false,
     };
 }
 
 test "a subagent's parent may send again only a refused or a day-old request" {
     try std.testing.expect(parentMayResend(.rejected));
     try std.testing.expect(parentMayResend(.stale));
-    for ([_]@FieldType(types.RouteRecoveryStatus, "need"){ null, .sign_in, .quota, .content_filter, .too_long, .crash_loop }) |need| {
+    for ([_]@FieldType(types.RouteRecoveryStatus, "need"){ null, .sign_in, .quota, .daily_limit, .content_filter, .too_long, .crash_loop }) |need| {
         try std.testing.expect(!parentMayResend(need));
     }
 }
@@ -2286,9 +2286,29 @@ pub fn Runtime(comptime App: type) type {
                 std.mem.print(buf, "{s} finished", .{name}) catch "";
         }
 
-        pub fn menuActive(app: *App) bool {
+        pub fn menuActive(app: *const App) bool {
             if (comptime !@hasField(App, "instances")) return false;
             return app.instances.agents_menu.open;
+        }
+
+        pub fn anyStashedDraft(app: *const App) bool {
+            if (comptime @hasField(App, "instances")) {
+                if (app.instances.agents_menu.draft) |*draft| {
+                    if (draft.hasDraft()) return true;
+                }
+            }
+            if (comptime @hasField(App, "main_screen")) {
+                if (app.main_screen.draft.hasDraft()) return true;
+            }
+            if (comptime @hasField(App, "child_agents")) {
+                for (app.child_agents.items) |child| {
+                    if (comptime @hasField(@TypeOf(child.*), "screen")) {
+                        if (child.screen.draft.hasDraft()) return true;
+                    }
+                    if (child.agent.submission.pending != null) return true;
+                }
+            }
+            return false;
         }
 
         /// Opens the agent list on the agent on screen, which Esc and Ctrl+X
@@ -2960,13 +2980,12 @@ pub fn Runtime(comptime App: type) type {
             if (from == target) return;
             attach(app, target);
             if (target) |child| {
-                if (!child.view_built) buildSavedView(app, agents.screenAgentOf(app), child);
-                // Its own session, so what changes on its screen, such as its
-                // model, is saved to it, as in a second fx. Its worker
-                // still starts with its first message.
+                // Attach the child's own saved session before rebuilding its
+                // view so `rebuildChildView` sees `v2 != null`, as `startInContext` does.
                 if (!child.session_attached) attachSession(app, agents.screenAgentOf(app), child) catch |err| {
                     debug_trace.logf("host", "session not opened on show agent={s} err={s}", .{ child.id, @errorName(err) });
                 };
+                if (!child.view_built) buildSavedView(app, agents.screenAgentOf(app), child);
             }
             debug_trace.eventf("host", "agent_switched", .{}, "agent={s} from={s}", .{ nameOf(target), nameOf(from) });
             // The tab names the agent on screen, as a second fx's would.
