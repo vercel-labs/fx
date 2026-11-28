@@ -14660,6 +14660,141 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   });
 
+  test("fx ask --json with context false and stdio MCP hints the shell tool when a model calls bash", async () => {
+    const root = createFixtureRoot("bash-tool-hint-context-off-mcp");
+    const tracePath = join(root.root, "trace.log");
+    writeFileSync(join(root.workspace, ".fx.json"), JSON.stringify({ context: false }));
+    writeFileSync(
+      join(root.home, ".fx", "mcp.json"),
+      JSON.stringify({
+        mcp: {
+          fixture: {
+            type: "local",
+            command: [process.execPath, join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs")],
+            enabled: true,
+          },
+        },
+      }),
+    );
+    const responses = [
+      fakeGatewayToolCall("bash_ctx_off_1", "bash", { command: "printf ok" }),
+      fakeGatewayFinalText("Recovered after bash hint with context off."),
+    ];
+    const gateway = startGateway(() =>
+      responses.shift() ?? new Response("unexpected request", { status: 500 })
+    );
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Run a command."],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 20_000,
+        },
+      );
+      const json = parseAskJson(result.stdout);
+
+      expect(result.code).toBe(0);
+      expect(json.exit_code).toBe(0);
+      expect(json.final_output).toBe("Recovered after bash hint with context off.");
+      expect(gateway.requestCount()).toBe(2);
+      expect(gateway.requests[1]!.body).toContain("Unsupported tool: bash. Use shell instead.");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test.skipIf(!tmuxAvailable())("TUI with context false and no MCP hints the shell tool when a model calls bash", async () => {
+    const root = createFixtureRoot("tui-bash-tool-hint-context-off");
+    const stderrPath = join(root.root, "stderr.log");
+    writeFileSync(join(root.workspace, ".fx.json"), JSON.stringify({ context: false }));
+    const responses = [
+      fakeGatewayToolCall("bash_tui_ctx_off_1", "bash", { command: "printf ok" }),
+      fakeGatewayFinalText("TUI_BASH_HINT_CONTEXT_OFF_DONE"),
+    ];
+    const gateway = startGateway(() =>
+      responses.shift() ?? new Response("unexpected request", { status: 500 })
+    );
+    let tui: TmuxSession | null = null;
+    try {
+      tui = await TmuxSession.create({
+        cwd: root.workspace,
+        env: {
+          ...fixtureEnv(root, gateway, join(root.root, "trace.log")),
+          FX_PERMISSION_MODE: "auto",
+        },
+        stderrPath,
+      });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("Run a command.");
+      await tui.waitForPane(
+        (pane) => pane.includes("TUI_BASH_HINT_CONTEXT_OFF_DONE") && hasEmptyComposer(pane) && turnSettled(pane),
+        15_000,
+      );
+      expect(gateway.requestCount()).toBe(2);
+      expect(gateway.requests[1]!.body).toContain("Unsupported tool: bash. Use shell instead.");
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd(10_000)).toBe(true);
+      tui = null;
+    } finally {
+      if (tui) await tui.kill();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test.skipIf(!tmuxAvailable())("TUI with context false and stdio MCP hints the shell tool when a model calls bash", async () => {
+    const root = createFixtureRoot("tui-bash-tool-hint-context-off-mcp");
+    const stderrPath = join(root.root, "stderr.log");
+    writeFileSync(join(root.workspace, ".fx.json"), JSON.stringify({ context: false }));
+    writeFileSync(
+      join(root.home, ".fx", "mcp.json"),
+      JSON.stringify({
+        mcp: {
+          fixture: {
+            type: "local",
+            command: [process.execPath, join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs")],
+            enabled: true,
+          },
+        },
+      }),
+    );
+    const responses = [
+      fakeGatewayToolCall("bash_tui_ctx_off_mcp_1", "bash", { command: "printf ok" }),
+      fakeGatewayFinalText("TUI_BASH_HINT_CONTEXT_OFF_MCP_DONE"),
+    ];
+    const gateway = startGateway(() =>
+      responses.shift() ?? new Response("unexpected request", { status: 500 })
+    );
+    let tui: TmuxSession | null = null;
+    try {
+      tui = await TmuxSession.create({
+        cwd: root.workspace,
+        env: {
+          ...fixtureEnv(root, gateway, join(root.root, "trace.log")),
+          FX_PERMISSION_MODE: "auto",
+        },
+        stderrPath,
+      });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("Run a command.");
+      await tui.waitForPane(
+        (pane) => pane.includes("TUI_BASH_HINT_CONTEXT_OFF_MCP_DONE") && hasEmptyComposer(pane) && turnSettled(pane),
+        15_000,
+      );
+      expect(gateway.requestCount()).toBe(2);
+      expect(gateway.requests[1]!.body).toContain("Unsupported tool: bash. Use shell instead.");
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd(10_000)).toBe(true);
+      tui = null;
+    } finally {
+      if (tui) await tui.kill();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   test("model response recovery keeps retrying status failures past ten real requests", async () => {
     const root = createFixtureRoot("provider-attempt-budget");
     const tracePath = join(root.root, "trace.log");
@@ -18140,3 +18275,65 @@ test("subagent close with agents closes two subagents in one call and a later me
     rmSync(root.root, { recursive: true, force: true });
   }
 }, 45_000);
+
+test("symlink retarget mid-step explains why read_file did not run and lets the model reissue", async () => {
+  const root = createFixtureRoot("symlink-retarget-explain");
+  const tracePath = join(root.root, "trace.log");
+  mkdirSync(join(root.workspace, "old"), { recursive: true });
+  mkdirSync(join(root.workspace, "new"), { recursive: true });
+  writeFileSync(join(root.workspace, "old", "target.txt"), "OLD_SYMLINK_TARGET_PAYLOAD\n");
+  writeFileSync(join(root.workspace, "new", "target.txt"), "NEW_SYMLINK_TARGET_PAYLOAD\n");
+  symlinkSync("old", join(root.workspace, "link"), "dir");
+  const expectedReason =
+    "Not executed: the target of this call changed after this step was prepared. " +
+    "Reissue the call to run it on the current target.";
+  const responses = [
+    fakeGatewaySse([
+      {
+        type: "tool-call",
+        toolCallId: "retarget_shell",
+        toolName: "shell",
+        input: { request: { action: "run", command: "ln -sfn new link", profile: "clean" } },
+      },
+      {
+        type: "tool-call",
+        toolCallId: "retarget_read",
+        toolName: "read_file",
+        input: { path: "link/target.txt" },
+      },
+      {
+        type: "finish",
+        finishReason: { unified: "tool-calls", raw: "tool-calls" },
+      },
+    ]),
+    fakeGatewayToolCall("retarget_read_reissue", "read_file", { path: "link/target.txt" }),
+    fakeGatewayFinalText("retargeted read complete"),
+  ];
+  const gateway = startGateway(() =>
+    responses.shift() ?? new Response("unexpected request", { status: 500 })
+  );
+
+  try {
+    const result = await runFx(
+      ["ask", "--json", "--auto", "--no-save", "Switch the link and read the target."],
+      {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway, tracePath),
+        timeoutMs: 15_000,
+      },
+    );
+
+    expect(result.code).toBe(0);
+    expect(gateway.requests).toHaveLength(3);
+    expect(toolResultOutput(gateway.requests[1]!.body, "retarget_read")).toBe(expectedReason);
+    expect(gateway.requests[1]!.body).not.toContain("OLD_SYMLINK_TARGET_PAYLOAD");
+    expect(gateway.requests[1]!.body).not.toContain("NEW_SYMLINK_TARGET_PAYLOAD");
+    expect(toolResultOutput(gateway.requests[2]!.body, "retarget_read_reissue")).toContain(
+      "NEW_SYMLINK_TARGET_PAYLOAD",
+    );
+    expect(parseAskJson(result.stdout).output).toContain("retargeted read complete");
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 20_000);

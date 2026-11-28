@@ -40,6 +40,10 @@ const TTL = 20;
 const Cap = 20;
 const MaxSend = 1;
 const MaxSleep = 3;
+// The deadline equals the slowest answer, so the walk reaches both a late
+// answer and the deadline that cuts a ping off.
+const MaxPing = 2;
+const SlowPing = 2;
 const Interval = TTL - Math.floor(TTL / 10);
 const MaxPings = Math.floor(Cap / Interval);
 
@@ -94,7 +98,7 @@ function buildLab(moduleSource: string, out: string, name: string): string {
 async function loadGraph(out: string): Promise<Graph> {
   const dir = join(out, "graph");
   const cfg = ["INIT Init", "NEXT Next", "CONSTANTS", `    TTL = ${TTL}`, `    Cap = ${Cap}`,
-    `    MaxSend = ${MaxSend}`, `    MaxSleep = ${MaxSleep}`, `    Bug = "none"`, ""].join("\n");
+    `    MaxSend = ${MaxSend}`, `    MaxSleep = ${MaxSleep}`, `    MaxPing = ${MaxPing}`, `    SlowPing = ${SlowPing}`, `    Bug = "none"`, ""].join("\n");
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "Driver.cfg"), cfg);
   const run = await runTlc(dir, "CacheWarming", "Driver.cfg", ["CacheWarming.tla"], join(TLA_ROOT, "cache_warming"),
@@ -165,6 +169,7 @@ function opsFor(label: string, s: Model, t: Model, now: number): Op[] {
     case "Complete": return [{ op: "armed", now, started: now - s.sendAge }];
     case "Wake": return [{ op: "woke", now }];
     case "Answer": return [{ op: "answered", now, outcome: outcomeOf(s, t) }];
+    case "PingTimeout": return [{ op: "answered", now, outcome: "failed" }];
     case "Fail": case "Tick": case "Sleep": case "Evict": case "Closed": return [];
     default: throw new Error(`no mapping for model action ${label}`);
   }

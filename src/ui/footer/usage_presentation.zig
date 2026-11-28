@@ -331,7 +331,7 @@ pub fn composeRow(alloc: Allocator, p: Projection, row_index: u16, visible_rows:
         .more_row => |first| composeMoreRow(alloc, p, first, limit),
         .no_models => row_text.composeTextRow(
             alloc,
-            if (rawModels(p).len > 0) no_matching_models_text else noModelsText(p.period),
+            if (rawModels(p).len > 0) no_matching_models_text else noModelsRowText(p),
             width,
             ui_render.dim_style,
             2,
@@ -708,6 +708,28 @@ fn composeMessage(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(
     return row_text.composeTextRow(alloc, text, @intCast(@min(limit, std.math.maxInt(u16))), ui_render.dim_style, 2);
 }
 
+fn periodHasData(p: Projection, period: Period) bool {
+    const s = p.snapshot orelse return false;
+    return !s.of(period).empty();
+}
+
+fn noModelsRowText(p: Projection) []const u8 {
+    if (!periodHasData(p, p.period)) {
+        const s = p.snapshot.?;
+        if (s.status == .fetching) return switch (p.period) {
+            .today => "fetching today's usage…",
+            .days_7 => "fetching 7d usage…",
+            .month => "fetching month usage…",
+        };
+        return switch (p.period) {
+            .today => "today's usage unavailable",
+            .days_7 => "7d usage unavailable",
+            .month => "month usage unavailable",
+        };
+    }
+    return noModelsText(p.period);
+}
+
 fn noModelsText(period: Period) []const u8 {
     return switch (period) {
         .today => "no usage today (UTC)",
@@ -789,15 +811,16 @@ const period_header = [_]Cell{
 };
 
 fn composePeriodRow(alloc: Allocator, p: Projection, period: Period, limit: usize) !std.ArrayList(u8) {
+    const ready = periodHasData(p, period);
     const t = p.snapshot.?.of(period).totals;
     var spent: [32]u8 = undefined;
     var requests: [32]u8 = undefined;
     var tokens: [16]u8 = undefined;
     const cells = [_]Cell{
         .{ .text = period.label(), .width = 8, .left = true },
-        .{ .text = money(&spent, t.total_cost), .width = 11 },
-        .{ .text = grouped(&requests, t.request_count), .width = 10 },
-        .{ .text = compact(&tokens, t.totalTokens()), .width = 8 },
+        .{ .text = if (ready) money(&spent, t.total_cost) else "-", .width = 11 },
+        .{ .text = if (ready) grouped(&requests, t.request_count) else "-", .width = 10 },
+        .{ .text = if (ready) compact(&tokens, t.totalTokens()) else "-", .width = 8 },
     };
     return composeCells(alloc, &cells, .data, "", limit);
 }
@@ -2230,6 +2253,44 @@ test "states without numbers say so in one line" {
     defer today.deinit();
     try testing.expect(today.find("no usage today (UTC)") != null);
     try testing.expect(std.mem.startsWith(u8, today.row(3), "today       $0.0000"));
+}
+
+test "unarrived 7d and month tabs show loading while fetching and unavailable after failure, with no numbers" {
+    var pending = try testSnapshot(.fetching, false, &month_models);
+    defer pending.deinit();
+    for ([_]usize{ 1, 2 }) |idx| {
+        pending.views[idx].deinit();
+        pending.views[idx] = .{
+            .arena = std.heap.ArenaAllocator.init(testing.allocator),
+            .period = usage.Period.all[idx],
+            .models = &.{},
+            .totals = .{},
+            .today_current = false,
+            .finished_current = false,
+            .fetched_at_ms = null,
+            .budget = null,
+        };
+    }
+
+    var month_loading = try draw(.{ .active = true, .snapshot = &pending, .period = .month }, 80, 40);
+    defer month_loading.deinit();
+    try testing.expect(month_loading.find("fetching month usage…") != null);
+    try testing.expect(month_loading.find("no usage this month") == null);
+    try testing.expect(std.mem.startsWith(u8, month_loading.row(3), "today     $6,576.24"));
+    try testing.expectEqualStrings("7d                -         -       -", month_loading.row(4));
+    try testing.expectEqualStrings("month             -         -       -", month_loading.row(5));
+
+    var week_loading = try draw(.{ .active = true, .snapshot = &pending, .period = .days_7 }, 80, 40);
+    defer week_loading.deinit();
+    try testing.expect(week_loading.find("fetching 7d usage…") != null);
+    try testing.expect(week_loading.find("no usage in the last 7 days") == null);
+
+    pending.status = .{ .failed = .server };
+    var month_failed = try draw(.{ .active = true, .snapshot = &pending, .period = .month }, 80, 40);
+    defer month_failed.deinit();
+    try testing.expect(month_failed.find("month usage unavailable") != null);
+    try testing.expect(month_failed.find("no usage this month") == null);
+    try testing.expectEqualStrings("month             -         -       -", month_failed.row(5));
 }
 
 test "the current model uses selected_completion_style with 2-space indent and no cursor glyph" {

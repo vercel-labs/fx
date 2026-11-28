@@ -10356,10 +10356,14 @@ type WarmRequest = { body: string; headers: Headers; at: number };
 
 // Answers the agent's requests and its pings, and stamps each arrival; the
 // stamps pair by index with the gateway's own record of bodies and headers.
-function startWarmingGateway(arrivals: number[]) {
-  return startDynamicFakeGateway((body) => {
+// `firstPingHoldMs` holds the answer to the first ping, as a provider does
+// on a large context.
+function startWarmingGateway(arrivals: number[], firstPingHoldMs = 0) {
+  let pingsSeen = 0;
+  return startDynamicFakeGateway(async (body) => {
     arrivals.push(Date.now());
     const ping = JSON.parse(body).maxOutputTokens === 1;
+    if (ping && pingsSeen++ === 0 && firstPingHoldMs > 0) await Bun.sleep(firstPingHoldMs);
     return fakeGatewaySse([
       ...(ping ? [] : [{ type: "text-delta", id: "answer_1", delta: "WARM_REPLY_DONE" }]),
       {
@@ -10384,14 +10388,18 @@ function startWarmingGateway(arrivals: number[]) {
   });
 }
 
-async function startWarmingSession(name: string, settings: object = {}) {
+async function startWarmingSession(
+  name: string,
+  settings: object = {},
+  { ttlMs = WARM_TTL_MS, firstPingHoldMs = 0 }: { ttlMs?: number; firstPingHoldMs?: number } = {},
+) {
   root = realpathSync(mkdtempSync(join(tmpdir(), `fx-cache-warming-${name}-`)));
   const home = join(root, "home"), workspace = join(root, "workspace");
   const trace = join(root, "trace.log"), stderr = join(root, "stderr.log");
   mkdirSync(join(home, ".fx"), { recursive: true }); mkdirSync(workspace);
   writeFileSync(join(home, ".fx/settings.json"), JSON.stringify(settings));
   const arrivals: number[] = [];
-  const host = startWarmingGateway(arrivals);
+  const host = startWarmingGateway(arrivals, firstPingHoldMs);
   gateway = host;
   const requests = (): WarmRequest[] => host.requests.map((request, i) => ({ ...request, at: arrivals[i]! }));
   session = await TmuxSession.create({
@@ -10400,7 +10408,7 @@ async function startWarmingSession(name: string, settings: object = {}) {
       HOME: home, AI_GATEWAY_API_KEY: "fake-cache-warming", FX_DISABLE_KEYCHAIN: "1",
       FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: WARM_MODEL, FX_PERMISSION_MODE: "full-access",
       FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl, FX_E2E_GATEWAY_CHAT_URL: host.chatUrl,
-      FX_TEST_CACHE_WARMING_TTL_MS: String(WARM_TTL_MS),
+      FX_TEST_CACHE_WARMING_TTL_MS: String(ttlMs),
       FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "cache_warming,agent,session",
     },
   });
@@ -10496,3 +10504,37 @@ test.skipIf(!tmuxAvailable())("cache_warming: false sends no pings", async () =>
   expect(requests().filter(isPing)).toHaveLength(0);
   expect(readFileSync(trace, "utf8")).not.toContain("event=armed");
 }, 60_000);
+
+// On a conversation of several hundred thousand tokens a ping takes the
+// provider well over ten seconds to answer, even though it reads the cached
+// entry. Such a ping must keep warming going rather than time out and stop
+// it. A 20-second lifetime leaves room for a 16-second ping before the next
+// one is due.
+const SLOW_PING_TTL_MS = 20_000;
+const SLOW_PING_HOLD_MS = 16_000;
+
+test.skipIf(!tmuxAvailable())("a ping slower than 15 seconds that reads the entry keeps warming", async () => {
+  const { trace, stderr, requests } = await startWarmingSession("slow-ping", {}, {
+    ttlMs: SLOW_PING_TTL_MS,
+    firstPingHoldMs: SLOW_PING_HOLD_MS,
+  });
+  await session!.sendText("warm this up");
+  await session!.waitForText("WARM_REPLY_DONE", TIMEOUT);
+  await waitForCondition(
+    () => requests().filter(isPing).length >= 2 || readFileSync(trace, "utf8").includes("event=stopped"),
+    "a second ping or a stop",
+    SLOW_PING_TTL_MS * 3,
+  );
+  const traced = readFileSync(trace, "utf8");
+  expect(traced).not.toMatch(/event=stopped reason=failed/);
+  expect(traced).toMatch(/event=ping_answered outcome=read read=4242 write=0 output=1 ms=1[6-9]\d{3} /);
+  const pings = requests().filter(isPing);
+  expect(pings.length).toBeGreaterThanOrEqual(2);
+  expect(pings[1]!.at - pings[0]!.at).toBeGreaterThanOrEqual(SLOW_PING_TTL_MS * 0.9 - 100);
+
+  await session!.sendText("/quit");
+  await waitForCondition(() => session!.paneStatus().dead, "fx exit");
+  expect(session!.paneStatus().status).toBe(0);
+  session = null;
+  expect(readFileSync(stderr, "utf8")).toBe("");
+}, 120_000);
