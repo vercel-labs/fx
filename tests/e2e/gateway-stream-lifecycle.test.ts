@@ -7345,6 +7345,40 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     );
   }, 60_000);
 
+  test("a silent shell loop running short CPU-bound children reports still active in quiet_notice", async () => {
+    let sessionId = "";
+    const command = [
+      "python3 -c 'import time; end = time.monotonic() + 0.9\nwhile time.monotonic() < end: sum(range(50000))'",
+      "while :; do python3 -c 'sum(range(2000000))'; done",
+    ].join("; ");
+    await runQuietFixture(
+      "shell-quiet-child-cpu-still-active",
+      ["ask", "--json", "--yolo", "--no-save", "Run the silent child CPU loop fixture."],
+      [
+        () =>
+          fakeShellRun(
+            "shell_child_cpu_run",
+            command,
+            { profile: "clean", yield_time_ms: 2_000 },
+          ),
+        (body) => {
+          const result = shellResult(body, "shell_child_cpu_run");
+          sessionId = result.session_id ?? "";
+          expect(result.state).toBe("running");
+          expect(result.quiet_ms!).toBeGreaterThanOrEqual(QUIET_LIMIT_MS);
+          expect(result.quiet_notice).toContain("still active");
+          expect(result.quiet_notice).toContain("using CPU");
+          return shellStop("shell_child_cpu_stop", sessionId);
+        },
+        (body) => {
+          expect(shellResult(body, "shell_child_cpu_stop").state).toBe("stopped");
+          return fakeGatewayFinalText("Child CPU quiet command checked.");
+        },
+      ],
+      "Child CPU quiet command checked.",
+    );
+  }, 60_000);
+
   test("a silent CPU-busy direct read-only command reports still active in quiet_notice", async () => {
     const directLimitMs = 400;
     let sessionId = "";
