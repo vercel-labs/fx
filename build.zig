@@ -878,10 +878,13 @@ fn addFuzzStep(
     };
     for (binaries) |binary| {
         if (binary.filters.len == 0) continue;
+        // Zig 0.17.1's self-hosted x86_64 backend records no fuzz coverage
+        // (`pcs_len` 0), causing `--fuzz` to fail or panic in the build runner.
         const tests = b.addTest(.{
             .name = binary.name,
             .root_module = binary.root,
             .filters = binary.filters,
+            .use_llvm = true,
         });
         step.dependOn(&b.addRunArtifact(tests).step);
     }
