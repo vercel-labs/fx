@@ -11,6 +11,7 @@ const ui_render = @import("../render.zig");
 const code_highlight = @import("../../core/agent/presentation/code_highlight.zig");
 const code_highlight_languages = @import("../../core/agent/presentation/code_highlight_languages.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const json_decode = @import("../../core/shared/json_decode.zig");
 const json_depth = @import("../../core/shared/json_depth.zig");
 const command_lex = @import("../../core/shell_command/command_lex.zig");
 const tooling_presentation = @import("../../core/tooling/tool_presentation.zig");
@@ -1445,7 +1446,7 @@ fn subagentTarget(scratch: std.mem.Allocator, record: *const ToolDetailRecord) S
         .null_value => {},
         .array => |raw| {
             if (json_depth.exceeds(raw)) return .unknown;
-            const parsed = std.json.parseFromSliceLeaky([]const []const u8, scratch, raw, .{}) catch return .unknown;
+            const parsed = json_decode.parseFromSliceLeaky([]const []const u8, scratch, raw, .{}) catch return .unknown;
             if (parsed.len == 0) return .unknown;
             for (parsed) |name| if (name.len == 0) return .unknown;
             return .{ .many = parsed };
@@ -5200,7 +5201,7 @@ fn retryKey(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?[]con
                 }
                 return out.written();
             },
-            .none, .unknown => {},
+            .none, .unknown => return null,
         }
     }
     const fields = [_][]const u8{ "path", "open", "run", "search", "agent", "pattern", "url", "query" };
@@ -14212,7 +14213,8 @@ fn checkStoryRows(input: []const u8) !void {
             .bytes = statuses[fuzz.byte() % statuses.len],
             .class = .tool_status,
         } };
-        const arguments_json: ?[]u8 = switch (fuzz.byte() % 5) {
+        const arg_kind = fuzz.byte() % 6;
+        const arguments_json: ?[]u8 = switch (arg_kind) {
             0 => null,
             4 => blk: {
                 // A read of a fuzzed path at fuzzed lines, any whole numbers
@@ -14232,13 +14234,34 @@ fn checkStoryRows(input: []const u8) !void {
                 try out.writer.writeByte('}');
                 break :blk out.written();
             },
+            3 => blk: {
+                var out: std.Io.Writer.Allocating = .init(arena);
+                const wrap_request = fuzz.byte() % 4 == 0;
+                if (wrap_request) try out.writer.writeAll("{\"request\":");
+                try out.writer.writeAll("{\"action\":\"close\",");
+                if (fuzz.byte() % 5 == 0) try out.writer.writeAll("\"agent\":\"alpha\",");
+                try out.writer.writeAll("\"agents\":[");
+                const agent_count = fuzz.byte() % 5;
+                for (0..agent_count) |agent_idx| {
+                    if (agent_idx > 0) try out.writer.writeByte(',');
+                    switch (fuzz.byte() % 4) {
+                        0 => std.json.Stringify.value(fuzz.chunk(16), .{}, &out.writer) catch try out.writer.writeAll("\"\""),
+                        1 => try out.writer.writeAll("null"),
+                        2 => try out.writer.print("{d}", .{fuzz.byte()}),
+                        else => try out.writer.writeAll("\"alpha\""),
+                    }
+                }
+                try out.writer.writeAll("]}");
+                if (wrap_request) try out.writer.writeByte('}');
+                break :blk out.written();
+            },
             else => try arena.dupe(u8, "{}"),
         };
         const result = fuzz.chunk(160);
         details[index] = .{
             .entry_id = entry_id,
-            .tool_name = @constCast(tool.name),
-            .activity_kind = tool.kind,
+            .tool_name = @constCast(if (arg_kind == 3) "subagent" else tool.name),
+            .activity_kind = if (arg_kind == 3) .subagent else tool.kind,
             .arguments_json = arguments_json,
             .result = if (result.len == 0) null else try arena.dupe(u8, result),
             .outcome = outcomes[fuzz.byte() % outcomes.len],
@@ -15201,4 +15224,124 @@ test "single-agent and multi-agent batch close rows fold consistently and collap
         defer alloc.free(retry_text);
         try std.testing.expectEqualStrings("● Closed a, b · 2nd try", std.mem.trim(u8, retry_text, "\n"));
     }
+}
+
+test "B1879 U1: failed conflicting close with agent and agents does not mark later message as 2nd try" {
+    const alloc = std.testing.allocator;
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● couldn't close alpha · busy\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● sent to alpha · Ping\n", .class = .tool_status } },
+    };
+    var details = [_]ToolDetailRecord{
+        subagentDetailForTest(1, "{\"action\":\"close\",\"agent\":\"alpha\",\"agents\":[\"alpha\",\"beta\"]}", .failed),
+        subagentDetailForTest(2, "{\"action\":\"message\",\"agent\":\"alpha\",\"message\":\"Ping\"}", .completed),
+    };
+    details[1].subagent_started = true;
+    const text = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(text);
+    errdefer std.debug.print("conflict close + message:\n{s}\n", .{text});
+
+    try std.testing.expect(std.mem.find(u8, text, "2nd try") == null);
+    try std.testing.expect(std.mem.find(u8, text, "Started alpha") != null);
+}
+
+test "B1879 U2: subagentTarget and story rows handle empty, invalid, null, duplicate, request-wrapped, and deep agents" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer mem_utils.deinit_arena(arena_state);
+    const scratch = arena_state.allocator();
+
+    // Empty, empty element, non-string, non-array, null-only, and deeply nested inputs stay unknown/none.
+    const deep_open: [140]u8 = @splat('[');
+    const deep_close: [140]u8 = @splat(']');
+    const deep_json = try std.mem.concat(scratch, u8, &.{ "{\"action\":\"close\",\"agents\":", &deep_open, "1", &deep_close, "}" });
+    const unknown_cases = [_][]const u8{
+        "{\"action\":\"close\",\"agents\":[]}",
+        "{\"action\":\"close\",\"agents\":[\"\"]}",
+        "{\"action\":\"close\",\"agents\":[1]}",
+        "{\"action\":\"close\",\"agents\":[\"alpha\",123,null]}",
+        "{\"action\":\"close\",\"agents\":\"alpha\"}",
+        deep_json,
+    };
+    for (unknown_cases) |args| {
+        const rec = subagentDetailForTest(1, args, .completed);
+        try std.testing.expect(subagentTarget(scratch, &rec) == .unknown);
+
+        // None of these falsely close `alpha` before a streaming message to `alpha`.
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Read notes.md\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 3, .bytes = "● Managing alpha\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            subagentDetailForTest(0, "{\"action\":\"message\",\"agent\":\"alpha\",\"message\":\"First\"}", .completed),
+            rec,
+            storyReadDetailForTest(2, "notes.md"),
+            subagentDetailForTest(3, "{\"action\":\"message\",\"agent\":\"alpha\",\"mess", null),
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        try std.testing.expect(std.mem.find(u8, text, "Messaging alpha") != null);
+    }
+
+    // `agents: null` without `agent` is `.none`; with `agent: "alpha"` it matches single-agent `alpha`.
+    const null_only = subagentDetailForTest(1, "{\"action\":\"close\",\"agents\":null}", .completed);
+    try std.testing.expect(subagentTarget(scratch, &null_only) == .none);
+    const null_with_agent = subagentDetailForTest(1, "{\"action\":\"close\",\"agents\":null,\"agent\":\"alpha\"}", .completed);
+    switch (subagentTarget(scratch, &null_with_agent)) {
+        .named => |name| try std.testing.expectEqualStrings("alpha", name),
+        else => return error.TestExpectedEqual,
+    }
+
+    // Duplicate `["alpha", "alpha"]` tallies singular "Used a subagent" like single-agent `"alpha"`.
+    const dup_entry: TranscriptEntry = .{ .raw_bytes = .{ .id = 1, .bytes = "● closed alpha\n", .class = .tool_status } };
+    const dup_detail = subagentDetailForTest(1, "{\"action\":\"close\",\"agents\":[\"alpha\",\"alpha\"]}", .completed);
+    var dup_tally: StoryTally = .{};
+    try dup_tally.observe(scratch, dup_entry, &dup_detail);
+    const dup_header = (try formatStoryHeader(scratch, dup_tally, .{}, .{}, true)).?;
+    try std.testing.expectEqualStrings("● Used a subagent", dup_header.lead);
+
+    // Request-wrapped object and JSON-string batch closes give the same rows as unwrapped `agents`.
+    const unwrapped_entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Read notes.md\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "● Managing alpha\n", .class = .tool_status } },
+    };
+    const wrapped_cases = [_][]const u8{
+        "{\"request\":{\"action\":\"close\",\"agents\":[\"alpha\",\"beta\"]}}",
+        "{\"request\":\"{\\\"action\\\":\\\"close\\\",\\\"agents\\\":[\\\"alpha\\\",\\\"beta\\\"]}\"}",
+    };
+    const base_details = [_]ToolDetailRecord{
+        subagentDetailForTest(0, "{\"action\":\"message\",\"agent\":\"alpha\",\"message\":\"First\"}", .completed),
+        subagentDetailForTest(1, "{\"action\":\"close\",\"agents\":[\"alpha\",\"beta\"]}", .completed),
+        storyReadDetailForTest(2, "notes.md"),
+        subagentDetailForTest(3, "{\"action\":\"message\",\"agent\":\"alpha\",\"mess", null),
+    };
+    const base_text = try groupTextForTest(alloc, &unwrapped_entries, &base_details);
+    defer alloc.free(base_text);
+    for (wrapped_cases) |wrapped_args| {
+        var wrapped_details = base_details;
+        wrapped_details[1].arguments_json = @constCast(wrapped_args);
+        const wrapped_text = try groupTextForTest(alloc, &unwrapped_entries, &wrapped_details);
+        defer alloc.free(wrapped_text);
+        try std.testing.expectEqualStrings(base_text, wrapped_text);
+    }
+}
+
+test "B1879 U3: checkStoryRows structured batch close agents arm produces bounded plain rows" {
+    const input = [_]u8{
+        0, // count = 1 + 0 = 1
+        6, // tool = subagent
+        5, // status = sent to reviewer
+        3, // arguments_json arm 3 (structured close + agents)
+        1, // wrap_request != 0
+        1, // conflicting agent != 0
+        3, // agent_count = 3
+        0, 5, 'a', 'l', 'p', 'h', 'a', // string chunk
+        1, // null element
+        2, 7, // integer element
+        0, // result len
+        1, // outcome = completed
+        0, // command_process_presentation
+        120, // cols
+    };
+    try checkStoryRows(&input);
 }
