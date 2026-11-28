@@ -1310,7 +1310,6 @@ test("ACP shell output after a yielded call keeps the run card completed", async
     return configuredCompletion(body.model, "done");
   });
   const gate = join(fixture.workspace, "release.fifo");
-  execFileSync("mkfifo", [gate]);
   let released = false;
   const release = () => {
     if (released) return;
@@ -1319,6 +1318,7 @@ test("ACP shell output after a yielded call keeps the run card completed", async
   };
   let client: AcpClient | undefined;
   try {
+    execFileSync("mkfifo", [gate]);
     client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
     await client.request("initialize", { protocolVersion: 1 }, 1);
     const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }, 2) as any;
@@ -2930,8 +2930,6 @@ describe("acp: model-independent", () => {
     async () => {
       const root = createIsolatedRoot("fx-acp-read-file-fifo-");
       const fifoPath = join(root.workspace, "search-pipe");
-      const fifo = Bun.spawnSync(["mkfifo", fifoPath]);
-      expect(fifo.exitCode).toBe(0);
       const gateway = startFakeGateway([
         fakeGatewayToolCall("fifo_read_1", "read_file", {
           path: "search-pipe",
@@ -2939,6 +2937,8 @@ describe("acp: model-independent", () => {
         finalText("FIFO rejection handled."),
       ]);
       try {
+        const fifo = Bun.spawnSync(["mkfifo", fifoPath]);
+        expect(fifo.exitCode).toBe(0);
         client = await AcpClient.create({
           cwd: root.workspace,
           env: fakeGatewayEnv(root, gateway),
