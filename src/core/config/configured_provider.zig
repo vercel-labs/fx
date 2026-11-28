@@ -330,6 +330,7 @@ pub fn failure_advice(err: anyerror) ?[]const u8 {
 pub fn mod_failure_advice(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.InvalidAuth => "auth is {\"type\": \"none\"}, {\"type\": \"bearer\", \"env\": \"VARIABLE\"}, or {\"type\": \"command\", \"command\": [\"program\", \"argument\"]}; a mod's program must stay inside the mod",
+        error.ReservedProviderId => "gateway, codex, grok, and google are fx's own providers; give the connection another name",
         else => failure_advice(err),
     };
 }
@@ -421,13 +422,17 @@ pub const Registry = struct {
         var iterator = providers.object.iterator();
         var index: usize = 0;
         while (iterator.next()) |entry| {
-            if (late_reserved_name(entry.key_ptr.*)) |reserved| {
-                const warning = try owned.print(
-                    "providers.{s}: {s} is now fx's own provider; rename this connection to keep using it",
-                    .{ entry.key_ptr.*, reserved },
-                );
-                try warnings_list.append(owned, warning);
-                continue;
+            // Settings keep loading with a warning. A mod's connection is
+            // refused in `parse_definition` instead.
+            if (mod_source == null) {
+                if (late_reserved_name(entry.key_ptr.*)) |reserved| {
+                    const warning = try owned.print(
+                        "providers.{s}: {s} is now fx's own provider; rename this connection to keep using it",
+                        .{ entry.key_ptr.*, reserved },
+                    );
+                    try warnings_list.append(owned, warning);
+                    continue;
+                }
             }
             enter(at, entry.key_ptr.*);
             definitions_buf[index] = try parse_definition(owned, entry.key_ptr.*, entry.value_ptr.*, at, mod_source);
@@ -482,6 +487,9 @@ pub const Registry = struct {
 /// `owned` is the registry's arena: a failure frees nothing here.
 fn parse_definition(owned: Allocator, id: []const u8, value: std.json.Value, at: ?*FailurePath, mod_source: ?ModSource) ParseError!Definition {
     try validate_id(id);
+    // A mod is new, so it has no old connection to keep: fx's later own
+    // providers are refused like the first ones, not skipped with a warning.
+    if (mod_source != null and is_late_reserved_id(id)) return error.ReservedProviderId;
     try check_fields(value, &.{ "protocol", "base_url", "auth", "tool_choice_mode", "reviewer_model", "title_model", "vision_model", "headers", "timeouts", "fetch_models", "model_defaults", "model_metadata" }, at);
     enter(at, "protocol");
     const protocol_name = try required(value, "protocol");
@@ -1095,6 +1103,29 @@ test "late reserved provider name is skipped with warning while sibling connecti
         "providers.google: google is now fx's own provider; rename this connection to keep using it",
         registry.warnings[0],
     );
+}
+
+test "a mod connection named after one of fx's own providers is refused, also a later one" {
+    const alloc = std.testing.allocator;
+    const mod_dir = "/tmp/fx-home/mods/glm";
+    for ([_][]const u8{ "google", "Google", "gateway" }) |name| {
+        const json = try alloc.print(
+            "{{\"{s}\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{{\"type\":\"none\"}}}},\"local\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://localhost:11434/v1\",\"auth\":{{\"type\":\"none\"}}}}}}",
+            .{name},
+        );
+        defer alloc.free(json);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{ .duplicate_field_behavior = .@"error" });
+        defer parsed.deinit();
+
+        var at: FailurePath = .{};
+        try std.testing.expectError(error.ReservedProviderId, Registry.parse_located_for_mod(alloc, parsed.value, &at, .{ .name = "glm", .dir = mod_dir }));
+        try std.testing.expectEqualStrings(name, at.text());
+
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        try std.testing.expectError(error.ReservedProviderId, Registry.parse_definitions_for_mod(arena_state.allocator(), parsed.value, null, .{ .name = "glm", .dir = mod_dir }));
+    }
+    try std.testing.expect(std.mem.find(u8, mod_failure_advice(error.ReservedProviderId).?, "google") != null);
 }
 
 test "configured provider auth admits only explicit none, a portable environment variable, or a bounded command" {
