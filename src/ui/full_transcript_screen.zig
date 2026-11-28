@@ -306,6 +306,7 @@ const StoredResult = struct {
     end_record: ?usize = null,
     unavailable: bool = false,
     required_replay_unavailable: bool = false,
+    retained_command_complete: bool = false,
     line_prefix: []const u8 = "  ",
 
     fn deinit(self: StoredResult, alloc: Allocator) void {
@@ -5340,6 +5341,12 @@ fn appendStoredResultFallback(
 ) !bool {
     const styled_prefix = try styledSecondaryLinePrefix(alloc, styles, stored.line_prefix);
     defer alloc.free(styled_prefix);
+    if (stored.retained_command_complete and !stored.required_replay_unavailable) {
+        if (stored.retained_command_fallback) |retained| {
+            return walker.append(retained);
+        }
+        return true;
+    }
     if (stored.required_replay_unavailable) {
         if (stored.retained_command_fallback) |retained| {
             if (!try walker.append(retained)) return false;
@@ -5463,6 +5470,9 @@ const StoredResultDegradation = enum { retry, unavailable };
 fn degradeStoredResult(stored: *StoredResult, err: anyerror) StoredResultDegradation {
     if (activateStoredResultFallback(stored, err)) return .retry;
     stored.unavailable = true;
+    if (err == error.ResultHandleUnavailable and stored.retained_command_complete) {
+        stored.required_replay_unavailable = false;
+    }
     logStoredResultUnavailable(stored.handle, err);
     return .unavailable;
 }
@@ -5855,6 +5865,7 @@ const ProjectionSourceIndex = struct {
     fn renderableCommandBlockIndexForEntry(self: *const ProjectionSourceIndex, entry_id: u32) ?usize {
         const block_index = self.commandBlockIndexForEntry(entry_id) orelse return null;
         const block = self.command_blocks[block_index];
+        if (block.tail_trimmed) return null;
         return if (block.canReconstructEntries() or block.retention_overflow) block_index else null;
     }
 
@@ -6329,10 +6340,12 @@ fn appendOpenEndedStoredCommandTail(
     context: *ProjectionComposeContext,
     stored_value: StoredResult,
     start_record: usize,
+    retained_command_complete: bool,
 ) !void {
     var stored = stored_value;
     stored.start_record = start_record;
     stored.end_record = null;
+    stored.retained_command_complete = retained_command_complete;
     stored.retained_command_fallback = try context.alloc.alloc(u8, 0);
     try context.builder.appendStoredResult(stored);
 }
@@ -6421,6 +6434,9 @@ fn appendCommandBlockAtEntry(
             (storedResultForDetail(command_detail) != null or command_detail.result != null)
     else
         false;
+    const has_full_in_memory = !block.retention_overflow and
+        !block.tail_trimmed and
+        block.lines.items.len >= block.total_lines;
     const stored_terminal_source = if (detail) |command_detail|
         if (!active_partial) terminalStoredCommandSource(command_detail) else null
     else
@@ -6497,10 +6513,13 @@ fn appendCommandBlockAtEntry(
                 }
             }
             if (stored_terminal_source) |stored| {
+                const complete_without_artifact = has_full_in_memory and
+                    command_detail.command_artifact_handle == null;
                 try appendOpenEndedStoredCommandTail(
                     context,
                     stored,
                     block.total_lines,
+                    complete_without_artifact,
                 );
                 ends_with_newline = true;
             }
@@ -6890,6 +6909,7 @@ fn appendDetailContent(
         null;
     const deferred_command_source = if (owned_command_block_index) |block_index| blk: {
         const block = command_blocks[block_index];
+        if (block.tail_trimmed) break :blk false;
         break :blk (block.canReconstructEntries() or block.retention_overflow) and
             if (commandDeferredAnchorEntryId(block)) |entry_id|
                 transcriptHasEntry(entries, entry_id)
@@ -6920,7 +6940,16 @@ fn appendDetailContent(
         isActivePartialCommand(detail, command_blocks[block_index])
     else
         false;
-    const stored_result = if (deferred_command_source)
+    const retained_complete_command_block = if (command_block_index) |block_index| blk: {
+        const block = command_blocks[block_index];
+        const no_stored_command_replay = (detail.command_output_replay == null or
+            detail.command_output_replay.? == .unavailable) and
+            detail.command_artifact_handle == null;
+        break :blk no_stored_command_replay and
+            !block.retention_overflow and
+            block.lines.items.len >= block.total_lines;
+    } else false;
+    const stored_result = if (deferred_command_source or retained_complete_command_block)
         null
     else
         authoritative_stored_result;
@@ -6941,6 +6970,14 @@ fn appendDetailContent(
         var stored = stored_value;
         stored.line_prefix = detail_indent;
         if (isCapturedCommandDetail(detail) and stored.kind == .command_replay) {
+            if (owned_command_block_index) |block_index| {
+                const block = command_blocks[block_index];
+                stored.retained_command_complete = detail.command_artifact_handle == null and
+                    !block.retention_overflow and
+                    block.canReconstructEntries() and
+                    block.lines.items.len >= block.total_lines and
+                    block.lines.items.len > 0;
+            }
             stored.retained_command_fallback = try degradedInlineCommandFallback(
                 alloc,
                 entries,
@@ -6954,7 +6991,7 @@ fn appendDetailContent(
             var fallback: std.Io.Writer.Allocating = .init(alloc);
             errdefer fallback.deinit();
             const block = command_blocks[block_index];
-            _ = if (block.canReconstructEntries())
+            _ = if (block.canReconstructEntries() or block.tail_trimmed)
                 try appendCommandBlock(&fallback.writer, alloc, block, styles, builder.projection_cols)
             else
                 try appendRetainedCommandEntries(&fallback.writer, entries, block);
@@ -6973,6 +7010,16 @@ fn appendDetailContent(
             builder.projection_cols,
         );
         ends_with_newline = true;
+    } else if (retained_complete_command_block) {
+        if (command_block_index) |block_index| {
+            ends_with_newline = try appendCommandBlock(
+                &out.writer,
+                alloc,
+                command_blocks[block_index],
+                styles,
+                builder.projection_cols,
+            );
+        }
     } else if (detail.result) |result| {
         if (isCapturedCommandDetail(detail)) {
             var rendered: std.Io.Writer.Allocating = .init(alloc);
@@ -7056,6 +7103,14 @@ fn degradedInlineCommandFallback(
     var fallback: std.Io.Writer.Allocating = .init(alloc);
     errdefer fallback.deinit();
 
+    if (owned_command_block_index) |block_index| {
+        const block = command_blocks[block_index];
+        if (!block.retention_overflow and block.canReconstructEntries() and block.lines.items.len >= block.total_lines and block.lines.items.len > 0) {
+            _ = try appendCommandBlock(&fallback.writer, alloc, block, styles, cols);
+            if (fallback.written().len > 0) return fallback.toOwnedSlice();
+        }
+    }
+
     if (detail.result) |result| {
         if (try appendInlineCommandResult(
             &fallback.writer,
@@ -7068,7 +7123,7 @@ fn degradedInlineCommandFallback(
 
     if (owned_command_block_index) |block_index| {
         const block = command_blocks[block_index];
-        _ = if (block.canReconstructEntries())
+        _ = if (block.canReconstructEntries() or block.tail_trimmed)
             try appendCommandBlock(&fallback.writer, alloc, block, styles, cols)
         else
             try appendRetainedCommandEntries(&fallback.writer, entries, block);

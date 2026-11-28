@@ -98,7 +98,7 @@ async function fixture(trigger: Trigger, outcome: Outcome = "success", longResum
   mkdirSync(workspace);
   writeFileSync(join(workspace, "seed-notes.txt"), "seed notes\n");
   writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({
-    model: FAKE_GATEWAY_MODEL, auto_upgrade: false, startup_scrollback: false,
+    model: FAKE_GATEWAY_MODEL, auto_upgrade: false,
   }));
   // Failure attempts need an older exchange outside the retained suffix, but
   // must leave the next ordinary request below the automatic pressure threshold.
@@ -330,7 +330,7 @@ async function foldedReadAfterReopen(trigger: "auto" | "overflow") {
   writeFileSync(join(workspace, "b.txt"), "bravo\n");
   writeFileSync(join(workspace, "c.txt"), "charlie\n");
   writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({
-    model: FAKE_GATEWAY_MODEL, auto_upgrade: false, startup_scrollback: false,
+    model: FAKE_GATEWAY_MODEL, auto_upgrade: false,
     ...(trigger === "auto" ? { auto_compact_percent: 10 } : {}),
   }));
   const PROMPT = "Read the three files.";
@@ -841,6 +841,10 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
         await reopened.sendKeys("C-o");
         await reopened.waitForComposer(5000);
         expect(await reopened.captureFullScrollbackEscapes()).not.toMatch(COMPACTION_OUTPUT);
+        // Typing /quit while the resumed history is still being written grows
+        // the footer, so fx writes the rest at once, and the quit waits until
+        // the terminal takes it. That can outlast close's wait on a slow runner.
+        await f.waitForResumeHandoff();
         await f.close();
         expect(f.counts()).toEqual(cancelledCounts);
         expect(f.savedEvents().startsWith(cancelledEvents)).toBe(true);
@@ -972,7 +976,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
     mkdirSync(join(home, ".fx"), { recursive: true });
     mkdirSync(workspace);
     writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({
-      model: FAKE_GATEWAY_MODEL, auto_upgrade: false, startup_scrollback: false,
+      model: FAKE_GATEWAY_MODEL, auto_upgrade: false,
     }));
     for (let n = 1; n <= 30; n++) {
       writeFileSync(join(workspace, `probe-${n}.txt`), `STEER_PROBE_${n}_8d4 context pressure line\n`.repeat(250));
@@ -1079,7 +1083,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
     mkdirSync(join(home, ".fx"), { recursive: true });
     mkdirSync(workspace);
     writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({
-      model: FAKE_GATEWAY_MODEL, auto_upgrade: false, startup_scrollback: false,
+      model: FAKE_GATEWAY_MODEL, auto_upgrade: false,
     }));
     const answers = [
       "CTRLO_OLDER_FIRST_5c1",
@@ -1105,7 +1109,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
       FX_MODEL: FAKE_GATEWAY_MODEL, FX_GATEWAY_BASE_URL: gateway.baseUrl,
       FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
       FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
-      FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "full_transcript_cache",
+      FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "full_transcript_cache,transcript_window",
     };
     const command = `/usr/bin/env -i ${Object.entries(env)
       .map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(binary)}`;
@@ -1126,12 +1130,12 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
       await terminal.sendText("/compact");
       await until(() => logLines(home, id).some((line) => line.kind === "compacted"), "the compaction");
       await terminal.waitForPane((pane) => !/Preparing compaction|Compacting/.test(pane) && hasEmptyComposer(pane), 15_000);
-      // The turn across the compaction ends, so the window lets the older
-      // cycle go and Ctrl+O's newest page joins it from the log.
+      // The turn across the compaction ends, keeping the older cycle in memory
+      // so Ctrl+O opens without reading the session log.
       await terminal.sendText("One more turn.");
       await terminal.waitForPane((pane) => pane.includes("CTRLO_AFTER_COMPACTION_5c1") && hasEmptyComposer(pane) && turnSettled(pane), 15_000);
-      // Between turns the cycle is read in the background and kept.
-      await until(() => trace().includes("archive_loaded back=1"), "the background read of the joined cycle", 15_000);
+      expect(trace()).not.toContain("archive_loaded");
+      expect(trace()).not.toContain("dropped entries=");
       const openAt = trace().length;
       await terminal.sendKeys("C-o");
       await terminal.waitForText("esc close", 15_000);
@@ -1139,7 +1143,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
       const atOpen = trace().slice(openAt);
       await terminal.sendKeys("Escape");
       await terminal.waitForComposer(15_000);
-      // The open shows the older cycle without reading the log again.
+      // The open shows the older cycle without reading the log.
       expect(atOpen).not.toContain("archive_read_started");
       expect(atOpen).not.toContain("archive_loaded");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -1164,7 +1168,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
     mkdirSync(workspace);
     writeFileSync(join(workspace, "seed-notes.txt"), "seed notes\n");
     writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({
-      model: FAKE_GATEWAY_MODEL, auto_upgrade: false, startup_scrollback: false,
+      model: FAKE_GATEWAY_MODEL, auto_upgrade: false,
     }));
     const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
     writeFxLogin(home, issuer.issuerUrl, "launch-token");
@@ -1293,7 +1297,7 @@ async function readAroundNotice(middle: NoticeMiddle) {
   writeFileSync(join(workspace, "b.txt"), "bravo\n");
   writeFileSync(join(workspace, "c.txt"), "charlie\n");
   writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({
-    model: FAKE_GATEWAY_MODEL, auto_upgrade: false, startup_scrollback: false,
+    model: FAKE_GATEWAY_MODEL, auto_upgrade: false,
     ...(middle === "auto" ? { auto_compact_percent: 10 } : {}),
   }));
   // The earlier turn gives compaction something to fold. It reports no
@@ -1519,7 +1523,7 @@ describe.skipIf(!tmuxAvailable() || !LIVE)("tui: compaction activity with a live
       writeFileSync(join(workspace, `part${part}.txt`), `${body(`part${part}`, 300)}\n`);
     }
     writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({
-      model: LIVE_MODEL, auto_compact_percent: 10, auto_upgrade: false, startup_scrollback: false,
+      model: LIVE_MODEL, auto_compact_percent: 10, auto_upgrade: false,
     }));
     // A local gateway plays the earlier turn, so only this turn and its
     // compaction reach the live model.

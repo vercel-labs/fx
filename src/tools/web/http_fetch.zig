@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
@@ -345,7 +346,45 @@ fn resolveDefault(_: *anyopaque, alloc: Allocator, host: []const u8, port: u16, 
     return collectLookup(alloc, host_name, port, options);
 }
 
+/// How often a lookup's waiter checks cancel, its hop deadline, and walk-away
+/// while the lookup runs. A finished lookup wakes the wait at once.
 const resolve_poll_ms: i64 = 2;
+var test_resolve_poll_ms: ?i64 = null;
+/// Waits `resolveWithDeadlineUsing` began while its lookup still ran.
+var test_resolve_waits_while_running: std.atomic.Value(u32) = .init(0);
+/// Taken by new lookup jobs in place of `std.heap.c_allocator`, so a test's
+/// allocator checks that a job frees itself and its result.
+var test_resolve_job_allocator: ?Allocator = null;
+/// How long a test waits for a lookup job's waiter, or for a walked-away job
+/// to free itself, before it fails.
+const test_resolve_wait_limit_ms: i64 = 3_000;
+const test_resolve_wait_limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(test_resolve_wait_limit_ms), .clock = .awake } };
+
+/// Yields until `resolveWithDeadlineUsing` began a wait, for at most
+/// `test_resolve_wait_limit_ms`. Returns whether it began one.
+fn resolveWaitBeganForTest() bool {
+    const give_up_ms = monotonicMillis() + test_resolve_wait_limit_ms;
+    while (test_resolve_waits_while_running.load(.monotonic) == 0) {
+        if (monotonicMillis() >= give_up_ms) return false;
+        // A failed yield only checks the count once more.
+        std.Thread.yield() catch {};
+    }
+    return true;
+}
+
+fn resolveJobAllocator() Allocator {
+    if (builtin.is_test) {
+        if (test_resolve_job_allocator) |alloc| return alloc;
+    }
+    return std.heap.c_allocator;
+}
+
+fn resolvePollMs() i64 {
+    if (builtin.is_test) {
+        if (test_resolve_poll_ms) |ms| return ms;
+    }
+    return resolve_poll_ms;
+}
 
 const LookupFn = *const fn (?*anyopaque, Allocator, std.Io.net.HostName, u16) anyerror![]IpAddress;
 
@@ -356,6 +395,10 @@ const ResolveJob = struct {
     lookup_fn: LookupFn,
     lookup_ctx: ?*anyopaque,
     on_destroy: ?*std.Io.Event = null,
+    /// Owns the job, its host copy, and its result.
+    alloc: Allocator,
+    /// Set by `publishOrFree` before its publish, to wake `resolveWithDeadlineUsing`.
+    finished: std.Io.Event = .unset,
     result: anyerror![]IpAddress = error.Timeout,
 
     fn start(
@@ -365,7 +408,7 @@ const ResolveJob = struct {
         lookup_ctx: ?*anyopaque,
         on_destroy: ?*std.Io.Event,
     ) !*ResolveJob {
-        const gpa = std.heap.c_allocator;
+        const gpa = resolveJobAllocator();
         const job = try gpa.create(ResolveJob);
         errdefer gpa.destroy(job);
         const host_copy = try gpa.dupe(u8, host_name.bytes);
@@ -376,6 +419,7 @@ const ResolveJob = struct {
             .lookup_fn = lookup_fn,
             .lookup_ctx = lookup_ctx,
             .on_destroy = on_destroy,
+            .alloc = gpa,
         };
         // Detached thread: std.Io cannot cancel an uninterruptible or
         // EINTR-retrying getaddrinfo, so the caller must walk away without
@@ -391,13 +435,14 @@ const ResolveJob = struct {
             self.publishOrFree();
             return;
         };
-        self.result = self.lookup_fn(self.lookup_ctx, std.heap.c_allocator, host_name, self.port);
+        self.result = self.lookup_fn(self.lookup_ctx, self.alloc, host_name, self.port);
         self.publishOrFree();
     }
 
     fn publishOrFree(self: *ResolveJob) void {
         // After `.hand_over`, the caller may free `self` at any moment, so the
-        // job must not touch `self` again.
+        // job sets `finished` first and does not touch `self` again.
+        self.finished.set(io_mod.getIo());
         switch (self.handoff.publish()) {
             .hand_over => {},
             .close_late => self.destroy(),
@@ -406,9 +451,10 @@ const ResolveJob = struct {
 
     fn destroy(self: *ResolveJob) void {
         const done_signal = self.on_destroy;
-        if (self.result) |addrs| std.heap.c_allocator.free(addrs) else |_| {}
-        std.heap.c_allocator.free(self.host_copy);
-        std.heap.c_allocator.destroy(self);
+        const alloc = self.alloc;
+        if (self.result) |addrs| alloc.free(addrs) else |_| {}
+        alloc.free(self.host_copy);
+        alloc.destroy(self);
         if (done_signal) |ev| ev.set(io_mod.getIo());
     }
 };
@@ -453,7 +499,11 @@ fn resolveWithDeadlineUsing(
                 return try alloc.dupe(IpAddress, addrs);
             },
             .wait => {
-                zio.sleep(.fromMilliseconds(resolve_poll_ms), .awake) catch |err| switch (err) {
+                if (builtin.is_test and !job.finished.isSet()) _ = test_resolve_waits_while_running.fetchAdd(1, .monotonic);
+                // Once `publishOrFree` set the event, this wait returns at once
+                // until publish lands: a short spin.
+                job.finished.waitTimeout(zio, .{ .duration = .{ .raw = .fromMilliseconds(resolvePollMs()), .clock = .awake } }) catch |err| switch (err) {
+                    error.Timeout => {},
                     error.Canceled => task_cancelled = true,
                 };
             },
@@ -3097,6 +3147,96 @@ test "web_fetch rejects mixed public private dns answers without dialing" {
     try std.testing.expectEqual(@as(usize, 0), connector.calls);
 }
 
+test "web_fetch nat64 dns64 answers for a public host are admitted and pinned" {
+    const alloc = std.testing.allocator;
+
+    // What an IPv6-only network with DNS64 answers for fx.sh.
+    var resolver = FakeResolver{ .addresses = &.{
+        try ip("64:ff9b::40ef:6d41", 443),
+        try ip("64:ff9b::40ef:7b41", 443),
+        try ip("64.239.123.65", 443),
+        try ip("64.239.109.65", 443),
+    } };
+    defer resolver.deinit(alloc);
+    var connector = FakeConnector{ .responses = &.{.{ .status = .ok, .body = "ok" }} };
+    defer connector.deinit(alloc);
+
+    var target = try url_policy.normalize(alloc, "https://fx.sh/llms.txt");
+    defer target.deinit(alloc);
+
+    var result = try fetch(alloc, target, .{}, .{
+        .resolver = resolver.resolver(),
+        .connector = connector.connector(),
+    });
+    defer result.deinit(alloc);
+
+    try std.testing.expect(result == .success);
+    try std.testing.expectEqual(@as(usize, 1), connector.calls);
+    try std.testing.expectEqual(@as(usize, 4), connector.last_admitted_len.?);
+    try std.testing.expect(connector.last_first_admitted_address.?.eql(&(try ip("64:ff9b::40ef:6d41", 443))));
+}
+
+test "web_fetch nat64 fault hostile dns answers refuse the hop before any dial" {
+    const alloc = std.testing.allocator;
+
+    var target = try url_policy.normalize(alloc, "https://fx.sh/llms.txt");
+    defer target.deinit(alloc);
+
+    // A public A record does not save an answer set that also wraps a
+    // private address in the NAT64 prefix.
+    const hostile = [_][]const u8{
+        "64:ff9b::7f00:1",
+        "64:ff9b::a9fe:a9fe",
+        "64:ff9b::a00:1",
+        "64:ff9b:1::5db8:d822",
+        "::a9fe:a9fe",
+    };
+    for (hostile) |text| {
+        var resolver = FakeResolver{ .addresses = &.{
+            try ip("64.239.123.65", 443),
+            try ip("64:ff9b::40ef:7b41", 443),
+            try ip(text, 443),
+        } };
+        defer resolver.deinit(alloc);
+        var connector = FakeConnector{};
+        defer connector.deinit(alloc);
+
+        try std.testing.expectError(error.NonPublicDnsAnswer, fetch(alloc, target, .{}, .{
+            .resolver = resolver.resolver(),
+            .connector = connector.connector(),
+        }));
+        try std.testing.expectEqual(@as(usize, 0), connector.calls);
+    }
+
+    {
+        var resolver = FakeResolver{ .addresses = &.{} };
+        defer resolver.deinit(alloc);
+        var connector = FakeConnector{};
+        defer connector.deinit(alloc);
+
+        try std.testing.expectError(error.NoAddressReturned, fetch(alloc, target, .{}, .{
+            .resolver = resolver.resolver(),
+            .connector = connector.connector(),
+        }));
+        try std.testing.expectEqual(@as(usize, 0), connector.calls);
+    }
+
+    // An admitted NAT64 answer reaches the dial, and the dial's failure comes back.
+    {
+        var resolver = FakeResolver{ .addresses = &.{try ip("64:ff9b::40ef:7b41", 443)} };
+        defer resolver.deinit(alloc);
+        var connector = FakeConnector{ .err = error.ConnectionRefused };
+        defer connector.deinit(alloc);
+
+        try std.testing.expectError(error.ConnectionRefused, fetch(alloc, target, .{}, .{
+            .resolver = resolver.resolver(),
+            .connector = connector.connector(),
+        }));
+        try std.testing.expectEqual(@as(usize, 1), connector.calls);
+        try std.testing.expectEqual(@as(usize, 1), connector.last_admitted_len.?);
+    }
+}
+
 test "web_fetch pinned connector never performs a second hostname lookup" {
     const alloc = std.testing.allocator;
 
@@ -4210,7 +4350,162 @@ test "web_fetch ResolveJob walks away on cancel and late lookup frees its own re
     caller_arena.deinit();
 
     fake.release.set(io_mod.getIo());
-    destroyed.waitUncancelable(io_mod.getIo());
+    // A timeout leaves the check below to fail.
+    destroyed.waitTimeout(io_mod.getIo(), test_resolve_wait_limit) catch {};
+    try std.testing.expect(destroyed.isSet());
+}
+
+test "web_fetch resolve returns when the lookup ends, not at the next poll" {
+    const HeldLookup = struct {
+        started: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        fn run(raw: ?*anyopaque, alloc: Allocator, _: std.Io.net.HostName, port: u16) anyerror![]IpAddress {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.started.set(io_mod.getIo());
+            self.release.waitUncancelable(io_mod.getIo());
+            const out = try alloc.alloc(IpAddress, 1);
+            out[0] = .{ .ip4 = .loopback(port) };
+            return out;
+        }
+    };
+    const Releaser = struct {
+        fn run(held: *HeldLookup) void {
+            held.started.waitUncancelable(io_mod.getIo());
+            // Holds the lookup 50 ms. A loop that sleeps the old fixed 2 ms wakes
+            // about 25 times in it; a wait the finished lookup wakes begins once.
+            io_mod.sleep(50 * std.time.ns_per_ms);
+            held.release.set(io_mod.getIo());
+        }
+    };
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+    test_resolve_poll_ms = 60_000;
+    defer test_resolve_poll_ms = null;
+    test_resolve_waits_while_running.store(0, .monotonic);
+    var held = HeldLookup{};
+    const releaser = try std.Thread.spawn(.{}, Releaser.run, .{&held});
+    defer releaser.join();
+
+    const host_name = try std.Io.net.HostName.init("example.com");
+    const started = std.Io.Clock.Timestamp.now(zio, .awake);
+    const addresses = try resolveWithDeadlineUsing(alloc, host_name, 443, .{ .deadline_ms = monotonicMillis() + 30_000 }, .{}, HeldLookup.run, &held, null);
+    defer alloc.free(addresses);
+    const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds();
+    // Fails a wait that sleeps out the whole 60 s poll.
+    try std.testing.expect(elapsed_ms < 5_000);
+    // Fails the old loop, which slept a fixed 2 ms and never read the poll hook.
+    try std.testing.expect(test_resolve_waits_while_running.load(.monotonic) <= 3);
+    try std.testing.expectEqual(@as(usize, 1), addresses.len);
+}
+
+test "web_fetch resolve in a cancelled task walks away at once, and the lookup frees its job later" {
+    const HeldLookup = struct {
+        release: std.Io.Event = .unset,
+
+        fn run(raw: ?*anyopaque, alloc: Allocator, _: std.Io.net.HostName, port: u16) anyerror![]IpAddress {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.release.waitUncancelable(io_mod.getIo());
+            const out = try alloc.alloc(IpAddress, 1);
+            out[0] = .{ .ip4 = .loopback(port) };
+            return out;
+        }
+    };
+    const Guard = struct {
+        fn run(lookup: *HeldLookup, cancel_returned: *std.Io.Event) void {
+            // Holds the lookup until the cancel returned. A plain thread is never
+            // cancelled, and a cancel that waits for the job times out here and
+            // still releases it, so the elapsed check fails instead of hanging.
+            cancel_returned.waitTimeout(io_mod.getIo(), test_resolve_wait_limit) catch {};
+            lookup.release.set(io_mod.getIo());
+        }
+    };
+    const poll_ms = 500;
+    // Ends the wait of code that ignores the cancel, with `Timeout`, so the
+    // test fails instead of hanging.
+    const deadline_ms = 2_000;
+    const Task = struct {
+        fn run(lookup: *HeldLookup, destroyed: *std.Io.Event) anyerror![]IpAddress {
+            const host_name = try std.Io.net.HostName.init("example.com");
+            return resolveWithDeadlineUsing(std.testing.allocator, host_name, 443, .{ .deadline_ms = monotonicMillis() + deadline_ms }, .{}, HeldLookup.run, lookup, destroyed);
+        }
+    };
+    const zio = io_mod.getIo();
+    test_resolve_poll_ms = poll_ms;
+    defer test_resolve_poll_ms = null;
+    test_resolve_job_allocator = std.testing.allocator;
+    defer test_resolve_job_allocator = null;
+    test_resolve_waits_while_running.store(0, .monotonic);
+    var held = HeldLookup{};
+    var destroyed: std.Io.Event = .unset;
+    var cancel_returned: std.Io.Event = .unset;
+    const guard = try std.Thread.spawn(.{}, Guard.run, .{ &held, &cancel_returned });
+    defer {
+        cancel_returned.set(zio);
+        guard.join();
+        // Keeps `held` and `destroyed` alive while the lookup thread may still
+        // use them; a missed free only times out here, and its check failed.
+        destroyed.waitTimeout(zio, test_resolve_wait_limit) catch {};
+    }
+
+    var task = try zio.concurrent(Task.run, .{ &held, &destroyed });
+    const wait_began = resolveWaitBeganForTest();
+    const started = std.Io.Clock.Timestamp.now(zio, .awake);
+    // Awaited before any check, so a failed check leaves no task running.
+    const result = task.cancel(zio);
+    defer if (result) |addresses| std.testing.allocator.free(addresses) else |_| {};
+    const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds();
+    try std.testing.expect(wait_began);
+    try std.testing.expectError(error.Canceled, result);
+    // The cancel ends the wait itself, not the next poll.
+    try std.testing.expect(elapsed_ms < poll_ms);
+    try std.testing.expect(!destroyed.isSet());
+
+    // The lookup thread owns the job after the walk-away and frees it once
+    // released; the testing allocator checks the job and its result.
+    cancel_returned.set(zio);
+    // A timeout leaves the check below to fail.
+    destroyed.waitTimeout(zio, test_resolve_wait_limit) catch {};
+    try std.testing.expect(destroyed.isSet());
+}
+
+test "web_fetch resolve wakes at once when the lookup fails" {
+    const FailingLookup = struct {
+        release: std.Io.Event = .unset,
+
+        fn run(raw: ?*anyopaque, _: Allocator, _: std.Io.net.HostName, _: u16) anyerror![]IpAddress {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.release.waitUncancelable(io_mod.getIo());
+            return error.UnknownHostName;
+        }
+    };
+    const Releaser = struct {
+        fn run(lookup: *FailingLookup) void {
+            // Releases even when no wait began, so the join below ends; the
+            // count check then fails.
+            _ = resolveWaitBeganForTest();
+            lookup.release.set(io_mod.getIo());
+        }
+    };
+    const poll_ms = 10_000;
+    const zio = io_mod.getIo();
+    test_resolve_poll_ms = poll_ms;
+    defer test_resolve_poll_ms = null;
+    test_resolve_waits_while_running.store(0, .monotonic);
+    var failing = FailingLookup{};
+    const releaser = try std.Thread.spawn(.{}, Releaser.run, .{&failing});
+    defer releaser.join();
+
+    const host_name = try std.Io.net.HostName.init("example.com");
+    const started = std.Io.Clock.Timestamp.now(zio, .awake);
+    try std.testing.expectError(error.UnknownHostName, resolveWithDeadlineUsing(std.testing.allocator, host_name, 443, .{ .deadline_ms = monotonicMillis() + 30_000 }, .{}, FailingLookup.run, &failing, null));
+    const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds();
+    // Fails a job that wakes its waiter only for a lookup that succeeded: the
+    // wait then runs out the 10 s poll.
+    try std.testing.expect(elapsed_ms < poll_ms / 2);
+    const waits = test_resolve_waits_while_running.load(.monotonic);
+    try std.testing.expect(waits >= 1);
+    try std.testing.expect(waits <= 3);
 }
 
 test "web_fetch ResolveJob frees result when lookup finishes just as cancel arrives" {
@@ -4257,7 +4552,9 @@ test "web_fetch ResolveJob enforces deadline without cancel and resolveDefault r
         &destroyed,
     ));
     slow.release.set(io_mod.getIo());
-    destroyed.waitUncancelable(io_mod.getIo());
+    // A timeout leaves the check below to fail.
+    destroyed.waitTimeout(io_mod.getIo(), test_resolve_wait_limit) catch {};
+    try std.testing.expect(destroyed.isSet());
 
     var ctx: u8 = 0;
     cancel_flag.store(true, .seq_cst);
