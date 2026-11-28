@@ -1139,6 +1139,9 @@ test "fuzzed subagent calls never run two calls to one subagent at once" {
             "\x03\x00\x07\x04\x0b\x0f",
             // Two waits that name an empty agent run together, as two that name none.
             "\x06\x06",
+            // Batch close with duplicate names: input 0x1b selects batch close,
+            // and 0x0a selects ["a2", "a2"] to hit the duplicate skip.
+            "\x1b\x0a",
         }) ++ @import("fuzz_corpus").subagent_parallel_groups.*),
     });
 }
@@ -1166,7 +1169,6 @@ fn fuzzSubagentGroups(_: void, smith: *std.testing.Smith) anyerror!void {
     const input = bytes[0..len];
     for (input, 0..) |byte, index| {
         const agent = try arena.print("a{d}", .{(byte >> 2) & 3});
-        const second_agent = try arena.print("a{d}", .{(byte >> 4) & 3});
         const id = try arena.print("call_{d}", .{index});
         const call: ToolCall, const target: Target = switch (byte & 3) {
             0 => .{ toolCall(id, "subagent", try arena.print("{{\"request\":{{\"action\":\"message\",\"agent\":\"{s}\",\"message\":\"m\"}}}}", .{agent})), .{ .named = agent } },
@@ -1178,9 +1180,15 @@ fn fuzzSubagentGroups(_: void, smith: *std.testing.Smith) anyerror!void {
                 2 => if (byte & 16 == 0)
                     .{ toolCall(id, "subagent", "{\"request\":{\"action\":\"message\",\"agent\":\"parent\",\"message\":\"m\"}}"), .{ .named = "parent" } }
                 else blk: {
-                    const pair = try arena.dupe([]const u8, &.{ agent, second_agent });
+                    // Use the next input byte (or index-mixed bits) so all a0..a3
+                    // pairs and duplicates like input &.{ 0x1b, 0x0a } -> ["a2", "a2"]
+                    // are reachable without overlapping the case-selection bits.
+                    const name_bits = if (index + 1 < input.len) input[index + 1] else byte +% @as(u8, @truncate(index *% 5));
+                    const first = try arena.print("a{d}", .{name_bits & 3});
+                    const second = try arena.print("a{d}", .{(name_bits >> 2) & 3});
+                    const pair = try arena.dupe([]const u8, &.{ first, second });
                     break :blk .{
-                        toolCall(id, "subagent", try arena.print("{{\"request\":{{\"action\":\"close\",\"agents\":[\"{s}\",\"{s}\"]}}}}", .{ agent, second_agent })),
+                        toolCall(id, "subagent", try arena.print("{{\"request\":{{\"action\":\"close\",\"agents\":[\"{s}\",\"{s}\"]}}}}", .{ first, second })),
                         .{ .many = pair },
                     };
                 },

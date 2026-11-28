@@ -200,7 +200,7 @@ pub const State = struct {
     }
 
     /// Stops retaining payload bytes while preserving end-marker detection.
-    pub fn continueDiscarding(self: *State) void {
+    fn continueDiscarding(self: *State) void {
         self.owner = .decision_prompt;
         self.decision_bytes = 0;
     }

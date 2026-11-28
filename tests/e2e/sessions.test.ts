@@ -664,10 +664,10 @@ test("fx ask finishes and leaves a FIFO alone when one sits at its start capture
   // block fx for good.
   const held = join(fixture.root, "start-capture-held");
   const release = join(fixture.root, "start-capture-release");
-  const mkfifo = Bun.spawnSync(["mkfifo", held]);
-  expect(mkfifo.exitCode).toBe(0);
   const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("FIFO_LEFT_ALONE"));
   try {
+    const mkfifo = Bun.spawnSync(["mkfifo", held]);
+    expect(mkfifo.exitCode).toBe(0);
     const result = await runFx(["ask", "--json", "--auto", "Say done."], {
       cwd: fixture.workspace,
       env: { ...env(fixture, gateway), FX_TEST_WORKSPACE_CAPTURE_START_HELD: held, FX_TEST_WORKSPACE_CAPTURE_START_RELEASE: release },
@@ -2093,6 +2093,67 @@ test.skipIf(!tmuxAvailable())("opening a session from the picker and quitting wi
     expect(gateway.requests).toHaveLength(0);
   } finally {
     if (picker) await (picker as TmuxSession).kill();
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 6);
+
+test("a converted session that never had a turn keeps its old time and place (D104)", async () => {
+  const fixture = createFixture("fx-v2-convert-empty-");
+  const gateway = replyToLatest([]);
+  try {
+    copyV1Fixture(fixture.home, "plain", 1, fixture.workspace);
+    const [empty] = copyV1Fixture(fixture.home, "empty", 1, fixture.workspace);
+    // Saved before the other one, with no turn.
+    const old = 1_790_000_000_000;
+    const metadata = join(fixture.home, ".fx", "sessions", empty!, "session.json");
+    writeFileSync(metadata, JSON.stringify({ ...JSON.parse(readFileSync(metadata, "utf8")), created_at_ms: old, updated_at_ms: old }));
+    utimesSync(join(fixture.home, ".fx", "sessions", empty!, "events.jsonl"), old / 1000, old / 1000);
+    const listed = async () => {
+      const result = await command(fixture, gateway, ["sessions", "--json"]);
+      expect(result.code).toBe(0);
+      return JSON.parse(result.stdout).sessions.map((entry: any) => ({ id: entry.id, updated: entry.updated_at_ms }));
+    };
+    const before = await listed();
+    expect(before.at(-1)).toEqual({ id: empty, updated: old });
+
+    const converted = await command(fixture, gateway, ["sessions", "convert", "--json"]);
+    expect(converted.code).toBe(0);
+    expect(JSON.parse(converted.stdout).converted).toBe(2);
+    expect((await listed()).map((entry: any) => entry.id)).toEqual(before.map((entry: any) => entry.id));
+    expect((await listed()).at(-1)).toEqual({ id: empty, updated: old });
+    expect(gateway.requests).toHaveLength(0);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
+test.skipIf(!tmuxAvailable())("-c stays on the session the app worked in after it opens a newer fx ask session without a turn (D104)", async () => {
+  const fixture = createFixture("fx-v2-continue-worked-");
+  const gateway = replyToLatest([["Work in the app.", "APP_WORKED"], ["Work in ask.", "ASK_WORKED"]]);
+  try {
+    const app = await startApp(fixture, gateway, []);
+    await app.session.sendText("Work in the app.");
+    await app.session.waitForReplyAndTurnEnd("APP_WORKED", TIMEOUT);
+    await quitApp(app);
+    const asked = await ask(fixture, gateway, ["Work in ask."]);
+    expect(asked.code).toBe(0);
+    const askId = JSON.parse(asked.stdout).session_id;
+
+    const expectContinueOpensTheAppSession = async () => {
+      const continued = await startApp(fixture, gateway, ["-c"]);
+      const scrollback = await scrollbackContains(continued.session, "APP_WORKED");
+      expect(scrollback).not.toContain("ASK_WORKED");
+      await quitApp(continued);
+    };
+    await expectContinueOpensTheAppSession();
+    // Open the newer ask session in the app, and quit with no turn.
+    const opened = await startApp(fixture, gateway, ["--resume", askId]);
+    expect(await scrollbackContains(opened.session, "ASK_WORKED")).toContain("ASK_WORKED");
+    await quitApp(opened);
+    await expectContinueOpensTheAppSession();
+  } finally {
     gateway.stop();
     rmSync(fixture.root, { recursive: true, force: true });
   }
