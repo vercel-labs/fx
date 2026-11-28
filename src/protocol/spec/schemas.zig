@@ -1146,7 +1146,7 @@ test "the Schema section lists each type of sh-fx.schema.json once" {
     };
     const parsed = try parseSpecFile(fx_schema);
     defer parsed.deinit();
-    const defs = field(parsed.value, "$defs") orelse return error.TestUnexpectedResult;
+    const defs = try requireField(parsed.value, fx_schema.path, "$defs");
 
     var listed: [64][]const u8 = undefined;
     var count: usize = 0;
@@ -1204,7 +1204,7 @@ fn tableValues(doc: []const u8, comptime header: []const u8, out: [][]const u8) 
 test "the value tables in sh-fx.md give the values of the schema's enums" {
     const parsed = try parseSpecFile(fx_schema);
     defer parsed.deinit();
-    const defs = field(parsed.value, "$defs") orelse return error.TestUnexpectedResult;
+    const defs = try requireField(parsed.value, fx_schema.path, "$defs");
     const tables = .{
         .{ "| `sh.fx/delivery` |", "PromptDelivery" },
         .{ "| `sh.fx/steeringDelivery` |", "SteeringDelivery" },
@@ -1226,6 +1226,29 @@ test "the value tables in sh-fx.md give the values of the schema's enums" {
             try std.testing.expectEqualStrings(value.string, got);
         }
     }
+}
+
+test "sh-fx.md says a replayFrom position is a non-empty string, as LogPosition requires" {
+    const parsed = try parseSpecFile(fx_schema);
+    defer parsed.deinit();
+    const defs = try requireField(parsed.value, fx_schema.path, "$defs");
+    const log_position = try requireField(defs, fx_schema.path, "LogPosition");
+    const min_length = try requireField(log_position, fx_schema.path, "minLength");
+    try std.testing.expect(min_length == .integer and min_length.integer == 1);
+    if (std.mem.find(u8, fx_spec.bytes, "a non-empty `position` string") == null) {
+        std.debug.print("sh-fx.md does not say a replayFrom position is a non-empty string\n", .{});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "sh.fx/cwd has a schema type: the session folder, a non-empty string" {
+    const parsed = try parseSpecFile(fx_schema);
+    defer parsed.deinit();
+    const defs = try requireField(parsed.value, fx_schema.path, "$defs");
+    const cwd = try requireField(defs, fx_schema.path, "Cwd");
+    try std.testing.expectEqualStrings("string", try requireStringField(cwd, fx_schema.path, "type"));
+    const min_length = try requireField(cwd, fx_schema.path, "minLength");
+    try std.testing.expect(min_length == .integer and min_length.integer == 1);
 }
 
 test "checkRefs accepts a $ref to a type that exists and counts it" {
