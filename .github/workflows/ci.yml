@@ -13,15 +13,26 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Dev Release calls CI as the gate for a dev build. With dev_gate, only the
+  # build, the unit tests, the E2E shards, the MCP conformance baseline, and
+  # the SDK WASM, N-API, Node, and Browser jobs run.
+  workflow_call:
+    inputs:
+      dev_gate:
+        description: Run only the jobs a dev build waits for
+        type: boolean
+        default: false
 
 concurrency:
   # A manual dispatch gets its own group so it cannot cancel the push run on
   # main. A push to main runs the durable-session model check, which takes
   # about 40 minutes, so a newer push waits instead of cancelling it. Without
   # this, merges land faster than a run can finish and main never reports a
-  # result. GitHub keeps only the newest waiting run.
-  group: ci-${{ github.event_name == 'workflow_dispatch' && 'dispatch-' || '' }}${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # result. GitHub keeps only the newest waiting run. A called workflow uses
+  # its caller's github context here, so the dev gate needs a group of its own
+  # or it would join the queue of the push runs on main.
+  group: ${{ inputs.dev_gate && format('ci-dev-gate-{0}', github.run_id) || format('ci-{0}{1}', github.event_name == 'workflow_dispatch' && 'dispatch-' || '', github.ref) }}
+  cancel-in-progress: ${{ !inputs.dev_gate && github.event_name == 'pull_request' }}
 
 jobs:
   zig_mode:
@@ -66,6 +77,9 @@ jobs:
       - name: Check recovery boundary
         run: ./scripts/check-recovery-boundary.sh
 
+      - name: Check workspace trust boundary
+        run: ./scripts/check-workspace-trust-boundary.sh
+
       - name: Model-check request recovery
         run: |
           set -euo pipefail
@@ -90,6 +104,16 @@ jobs:
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/acp_eof/check.sh design-a design-b
       - name: Model-check web_fetch DNS cancellation
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/web_fetch_dns/check.sh design-b design-a
+      - name: Model-check terminal hang-up
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/terminal_hangup/check.sh design-a design-b
+      - name: Model-check how the TUI ends on an outside signal
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/tui_close/check.sh design-a design-b mutant-a-early-uninstall mutant-a-minimal-handler
+
+      - name: Model-check CLI hang-up
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/cli_hangup/check.sh design-a design-b
+
+      - name: Model-check the terminal lifecycle
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/terminal/check.sh TerminalLifecycle
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -109,7 +133,10 @@ jobs:
         run: python3 -m scripts.check_cli_shape
 
       - name: Test CI and release scripts
-        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions
+        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency
+
+      - name: Test benchmark scripts
+        run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test
 
       - name: Test the zig skill's scripts and examples
         run: python3 -m unittest discover -s .fx/skills/zig/scripts
@@ -126,10 +153,26 @@ jobs:
       - name: Walk fx ask turns along the malformed tool call model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/agent_runtime/malformed.ts --self-check
 
+      - name: Walk fx ask turns along the output limit model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/agent_runtime/output_limit.ts --self-check
+
       - name: Walk fx acp along the ACP EOF model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/acp_eof/
+
       - name: Walk fx along the web_fetch DNS model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/web_fetch_dns/
+      - name: Walk fx along the terminal hang-up model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/terminal_hangup/
+      - name: Install tmux
+        run: |
+          command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
+          tmux -V
+
+      - name: Walk the TUI's close paths along their model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/tui_close/
+
+      - name: Walk fx along the CLI hang-up model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/cli_hangup/
 
       # The zsh user profile tests in src/core/execution/command_runner.zig
       # skip without /bin/zsh. They start interactive zsh with no terminal,
@@ -163,7 +206,7 @@ jobs:
   # on them instead of rerunning the package qualification before publishing.
   zig:
     name: Build & Test
-    if: ${{ always() }}
+    if: ${{ always() && !inputs.dev_gate }}
     needs: [zig_mode, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host, tla-transcript-window, tla-subagent, tla-managed-execution, tla-acp]
     runs-on: ubuntu-latest
     steps:
@@ -223,6 +266,7 @@ jobs:
   # all six, so the main run that Publish libfx waits for includes them.
   ci-need:
     name: Detect CI need
+    if: ${{ !inputs.dev_gate }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -442,6 +486,7 @@ jobs:
 
   sdk-bun:
     name: SDK (Bun + N-API/WASM)
+    if: ${{ !inputs.dev_gate }}
     needs: [ci-need, sdk-wasm, sdk-napi]
     runs-on: ubuntu-latest
     steps:
@@ -498,6 +543,7 @@ jobs:
           bun sdk/tests/test-durable.mjs local native
           bun sdk/tests/test-durable-core.mjs memory
           bun sdk/tests/test-durable-core.mjs local
+          node sdk/tests/test-durable-sigterm.mjs
 
       - name: Model-check durable sessions and drive the code along the model
         if: needs.ci-need.outputs.libfx == 'true'
@@ -514,6 +560,7 @@ jobs:
           bun tests/tla/drivers/drive.mjs lookup --walks 20 --seed 9 --durability world
           bun tests/tla/drivers/drive.mjs write --walks 20 --seed 4
           bun tests/tla/drivers/drive.mjs cutoff --walks 20 --seed 5
+          bun tests/tla/drivers/drive.mjs handoff --walks 25 --seed 7
           bun tests/tla/drivers/drive.mjs leased --walks 40 --seed 12
           bun tests/tla/drivers/drive.mjs queue --walks 40 --seed 4
           bun tests/tla/drivers/drive-intake.mjs --walks 60 --seed 1
@@ -527,6 +574,8 @@ jobs:
           bun tests/tla/drivers/drive-steer.mjs faults --walks 10 --seed 4 --hooks
           bun tests/tla/drivers/drive-steer.mjs faults --walks 10 --seed 6 --backend wasm
           bun tests/tla/drivers/drive-steer.mjs faults --walks 8 --seed 8 --stream-lag 400
+          TLA2TOOLS_JAR="$jar" bun tests/tla/drivers/sdk/ui-order.ts
+          TLA2TOOLS_JAR="$jar" bun tests/tla/drivers/sdk/ui-order.ts --fuzz 20 --seed 3
 
       - name: Test libfx on a World
         run: |
@@ -616,6 +665,7 @@ jobs:
 
   sdk-package-guards:
     name: SDK package guards
+    if: ${{ !inputs.dev_gate }}
     needs: [sdk-wasm, sdk-napi]
     runs-on: ubuntu-latest
     steps:
@@ -709,6 +759,7 @@ jobs:
   # (tests/tla/mcp/check.sh): they measure the checks, not the code.
   tla-mcp:
     name: TLA+ MCP engine models and driver
+    if: ${{ !inputs.dev_gate }}
     needs: [build, ci-need]
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -761,6 +812,7 @@ jobs:
   # (tests/tla/mcp_host/check.sh).
   tla-mcp-host:
     name: TLA+ MCP host ${{ matrix.label }}
+    if: ${{ !inputs.dev_gate }}
     needs: [build, ci-need]
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -842,6 +894,7 @@ jobs:
   # checks, not the code, and the second drives fx through tmux.
   tla-transcript-window:
     name: TLA+ transcript window model
+    if: ${{ !inputs.dev_gate }}
     needs: ci-need
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -881,6 +934,7 @@ jobs:
   # the code.
   tla-subagent:
     name: TLA+ subagent and session-write models
+    if: ${{ !inputs.dev_gate }}
     needs: [build, ci-need]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -918,12 +972,13 @@ jobs:
           curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
           echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
           export TLA2TOOLS_JAR="$jar"
-          tests/tla/subagent/check.sh steer-queue steer-queue-deep stop-message stop-message-deep main-mail main-mail-acp main-mail-handoff quiet-relay quiet-relay-deep wait-nudge
+          tests/tla/subagent/check.sh steer-queue steer-queue-deep stop-message stop-message-deep main-mail main-mail-acp main-mail-handoff quiet-relay quiet-relay-deep wait-nudge view-waits-design-a view-waits-chart
           tests/tla/session/check.sh session-write session-write-witness-added-during-write session-write-witness-waits session-write-witness-relisted live-holds live-simulate live-witness-stale live-witness-idle-parent live-witness-open-fails-on-scan accepted-design-a accepted-design-a2 accepted-design-b
           bun tests/tla/drivers/subagent/driver.ts
           bun test ./tests/tla/drivers/subagent/stop-message.test.ts
           bun test ./tests/tla/drivers/subagent/main-mail.test.ts
           bun test ./tests/tla/drivers/subagent/quiet-relay.test.ts
+          bun test ./tests/tla/drivers/subagent/view-waits.test.ts
           bun test ./tests/tla/drivers/session/write.test.ts
           bun test ./tests/tla/drivers/session/live.test.ts
           bun test ./tests/tla/drivers/session/accepted-input.test.ts
@@ -935,6 +990,7 @@ jobs:
   # minutes of intentional flood and rearm waits.
   tla-managed-execution:
     name: TLA+ shell quiet notice model
+    if: ${{ !inputs.dev_gate }}
     needs: [build, ci-need]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -986,13 +1042,16 @@ jobs:
           cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
   # The ACP models, and the drivers that run the built fx acp along them. Their
-  # planted bugs stay local (tests/tla/acp/check.sh without --ci): they
-  # measure the checks, not the code.
+  # planted bugs stay local: they measure the checks, not the code. Run each
+  # drivers/acp/<area>/check-spec.ts by hand, for example
+  # `bun tests/tla/drivers/acp/speed/check-spec.ts`. tests/tla/acp/check.sh runs
+  # the TLC configs, and with --ci the driver.ts files, but no check-spec.ts.
   tla-acp:
     name: TLA+ ACP models and drivers
+    if: ${{ !inputs.dev_gate }}
     needs: [build, ci-need]
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
@@ -1209,6 +1268,7 @@ jobs:
 
   lint-scripts:
     name: Shellcheck
+    if: ${{ !inputs.dev_gate }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -1222,8 +1282,10 @@ jobs:
             scripts/check-indexer-boundary.sh
             scripts/check-public-surface.sh
             scripts/check-recovery-boundary.sh
+            scripts/check-workspace-trust-boundary.sh
             scripts/detect-ci-need.sh
             scripts/detect-macos-need.sh
+            scripts/dev-channel-forward.sh
             scripts/smoke-binary.sh
             tests/e2e/ci-run-files.sh
             tests/tla/acp/check.sh
@@ -1237,7 +1299,7 @@ jobs:
 
   e2e_acp_live:
     name: E2E ACP (live models)
-    if: github.event_name == 'workflow_dispatch' && inputs.acp_live
+    if: ${{ !inputs.dev_gate && github.event_name == 'workflow_dispatch' && inputs.acp_live }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

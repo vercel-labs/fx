@@ -145,6 +145,11 @@ pub const NetworkFailureCause = enum {
     /// damaged on the way. Resent a few times; a server that keeps sending
     /// one ends the turn.
     unreadable_reply,
+    /// The OS returned an error code that Zig has no name for, which it
+    /// reports as `error.Unexpected`; `/trace` names the code
+    /// (`src/core/shared/os_errors.zig`). Its cause is not known, so it is
+    /// resent a few times, and a request that keeps getting one ends the turn.
+    unnamed_os_error,
 };
 
 /// Stable native transport evidence consumed by model recovery policy.
@@ -535,7 +540,9 @@ pub const Completed = struct {
 
 pub const Failure = struct {
     kind: FailureKind,
+    daily_limit: bool = false,
     detail: ?[]u8 = null,
+    interactive_detail: ?[]u8 = null,
     diagnostics: FailureDiagnostics = .{},
     retry_after_seconds: ?u64 = null,
     /// The response's own status, so messages name the code it sent.
@@ -600,9 +607,11 @@ pub const Result = union(enum) {
                 var copy = Result{ .failed = failure };
                 copy.failed.ownership = .owned;
                 copy.failed.detail = null;
+                copy.failed.interactive_detail = null;
                 copy.failed.diagnostics = .{};
                 errdefer copy.deinit(alloc);
                 if (failure.detail) |value| copy.failed.detail = try alloc.dupe(u8, value);
+                if (failure.interactive_detail) |value| copy.failed.interactive_detail = try alloc.dupe(u8, value);
                 if (failure.diagnostics.schema) |value| copy.failed.diagnostics.schema = try alloc.dupe(u8, value);
                 if (failure.diagnostics.request_shape) |value| copy.failed.diagnostics.request_shape = try alloc.dupe(u8, value);
                 return copy;
@@ -639,6 +648,7 @@ pub const Result = union(enum) {
             },
             .failed => |failure| if (failure.ownership == .owned) {
                 if (failure.detail) |detail| alloc.free(detail);
+                if (failure.interactive_detail) |detail| alloc.free(detail);
                 if (failure.diagnostics.schema) |schema| alloc.free(schema);
                 if (failure.diagnostics.request_shape) |shape| alloc.free(shape);
             },
@@ -755,6 +765,10 @@ pub const Provider = struct {
     /// Whose own on-demand compaction writes `model`'s compaction block
     /// through this provider; null when none does.
     provider_compaction_fn: ?*const fn (model: []const u8) ?model_capabilities.ProviderCompaction = null,
+    /// A reply `model` wrote through this provider keeps its reasoning only
+    /// after the exact messages it was written after. Set even where
+    /// `provider_compaction_fn` is not, so fx's own summary keeps no such reply.
+    binds_reasoning_fn: ?*const fn (model: []const u8) bool = null,
     /// A reply's provider replay parts hold one compaction block.
     holds_compaction_block_fn: ?*const fn (alloc: Allocator, parts_json: []const u8) bool = null,
 

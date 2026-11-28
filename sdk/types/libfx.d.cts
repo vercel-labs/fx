@@ -325,6 +325,7 @@ export type FxSessionEvent = FxEventBase & (
   | { type: "session.refused"; sessionId?: string; messageId?: string; reason: "unknown message" | "malformed message" }
   /** `cutoffs`: the times in a row the deadline cut off the same step, this one included. */
   | { type: "session.deadline"; sessionId: string; epoch: number; cutoffs: number }
+  | { type: "session.handoff"; sessionId: string; epoch: number; cutoffs: number }
   | { type: "ui.error"; sessionId: string; error: string }
 );
 
@@ -588,6 +589,8 @@ export interface FxEngineTurn {
   steer(input: FxSteeringInput, id?: string): FxSteer;
   /** Takes a steer back before the model sees it. */
   withdraw(id: string): Promise<"withdrawn" | "already_placed">;
+  /** Stops the turn at its next safe point, the save before a model request after its first: it ends `"yielded"`, and `resume()` continues it. Resolves once fx has the request. Needs persistence. */
+  yield(): Promise<void>;
   [Symbol.asyncIterator](): AsyncIterator<FxTurnEvent>;
 }
 
@@ -664,6 +667,15 @@ export type FxCodexProvider = FxSubscriptionProvider<"codex">;
 /** Runs on a Grok plan instead of AI Gateway. */
 export type FxGrokProvider = FxSubscriptionProvider<"grok">;
 
+/** Runs on Google's Gemini API with a Gemini API key instead of AI Gateway. */
+export interface FxGoogleProvider {
+  provider: "google";
+  /** The Gemini API key for the provider's requests, asked for in whichever process runs the turn. */
+  credentials: (request: { provider: "google"; sessionId?: string }) => FxApiKeyCredentials | Promise<FxApiKeyCredentials>;
+  onCredentials?: undefined;
+  refreshLock?: undefined;
+}
+
 /** What libfx knows about a model a custom provider serves. Unset fields are unknown. */
 export interface FxCustomProviderModel {
   contextWindow?: number;
@@ -681,7 +693,7 @@ export interface FxCustomProviderModel {
 
 /** A server that speaks OpenAI Chat Completions, such as a local model server or a router. */
 export interface FxCustomProviderDefinition {
-  /** Names the provider to `credentials()`: a letter, then letters, digits, `_` or `-`, at most 64 characters. Not `gateway`, `codex` or `grok`. */
+  /** Names the provider to `credentials()`: a letter, then letters, digits, `_` or `-`, at most 64 characters. Not `gateway`, `codex`, `grok` or `google`. */
   name: string;
   /** The API prefix: requests go to `{baseUrl}/chat/completions`. HTTPS, or HTTP on localhost. */
   baseUrl: string;
@@ -715,7 +727,7 @@ export type FxEngineOptions = FxSharedOptions<FxEngineEvent> & FxModelChoice & F
     /** The AI Gateway credential. Required. */
     apiKey: string;
   })
-  | ((FxCodexProvider | FxGrokProvider | FxCustomProvider) & {
+  | ((FxCodexProvider | FxGrokProvider | FxGoogleProvider | FxCustomProvider) & {
     /** The AI Gateway credential, unused by this provider's turns. */
     apiKey?: string | undefined;
     /** The provider's own model. Required: fx's built-in model is an AI Gateway id. */
@@ -738,7 +750,7 @@ export interface Durability {
 
 /** Options for `memory()`. */
 export interface MemoryOptions {
-  /** Each delivery runs as if its function stopped after this long. No limit by default. */
+  /** Each delivery runs as if its function stopped after this long, at most 2147483647. No limit by default. */
   maxDurationMs?: number;
   /** How long before the deadline each delivery stops. Default 30000. */
   reserveMs?: number;
@@ -751,7 +763,7 @@ export declare function memory(options?: MemoryOptions): Durability;
 // Durable agents
 
 /** Options for `createFxAgent()`. */
-export type FxAgentOptions = Omit<FxSharedOptions<FxAgentEvent>, "tools"> & FxModelChoice & (FxGatewayProvider | FxCodexProvider | FxGrokProvider | FxCustomProvider) & {
+export type FxAgentOptions = Omit<FxSharedOptions<FxAgentEvent>, "tools"> & FxModelChoice & (FxGatewayProvider | FxCodexProvider | FxGrokProvider | FxGoogleProvider | FxCustomProvider) & {
   /** Every host tool sets `idempotent`. */
   tools?: FxAgentTools;
   /** The AI Gateway credential. Without it, libfx uses `AI_GATEWAY_API_KEY`, then on Vercel the deployment's OIDC token. */
@@ -917,6 +929,8 @@ export interface FxAgent {
   checkpoint(): Promise<Uint8Array>;
   /** The request handler a deployment mounts for queue deliveries; it delivers to whichever agent in the process a message names. */
   wakeHandler(): (request: Request) => Promise<Response>;
+  /** Stops every turn this process runs at its next safe point, so another process continues it, and sends new work to other processes. A turn that reaches no safe point within `within` milliseconds, from 0 to 2147483647, is cut off as at its deadline; when several calls give a bound, the earliest cut-off holds. Resolves once this process let go of its sessions. */
+  handOff(options?: { within?: number }): Promise<void>;
   /** Waits for the turns this process is running, then lets their sessions go. */
   close(): Promise<void>;
 }

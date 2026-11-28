@@ -102,6 +102,8 @@ pub const Options = struct {
     /// Listen for tool list changes once a 2026 server is ready, so the
     /// catalog hears of them. fx turns it on.
     listen_tools: bool = false,
+    /// The host's reading of each listed tool (`tools.Store.judge`).
+    judge: ?tools.Judge = null,
     subscription: subscription.Config = .{},
     timeouts: request.Timeouts = .{},
     /// 2025: how long a new session's requests wait for its listening
@@ -330,7 +332,7 @@ pub const Server = struct {
     table_slots: [64]request.Slot = undefined,
     detector: era.Detector,
     catalog: catalog.Catalog,
-    /// Its `check_headers` is set for each page from the session's era.
+    /// Its `check_headers` is set for each page from the session's era, and its `judge` from `Options.judge`.
     store: tools.Store = .{},
     logicals: [32]Logical = undefined,
     next_handle: Handle = 1,
@@ -368,6 +370,8 @@ pub const Server = struct {
     /// something only while `catalog.refused` holds.
     list_refusal_buf: [tools.text_max]u8 = undefined,
     list_refusal_len: u8 = 0,
+    /// The HTTP status of a refusal that says the server is temporarily unavailable, 0 for any other (`refuse`).
+    list_unavailable: u16 = 0,
 
     // A 2025 session.
     legacy: ?http_legacy.Session = null,
@@ -421,6 +425,7 @@ pub const Server = struct {
             .client = undefined,
             .proc = undefined,
             .stdio = options.link == .stdio,
+            .store = .{ .judge = options.judge },
             .table = undefined,
             .detector = .init(options.era),
             .catalog = .init(options.catalog),
@@ -476,6 +481,11 @@ pub const Server = struct {
         return r.dropped;
     }
 
+    /// Whether the first tool list of the server's process is on its way: it is listing, and has no list to serve yet.
+    pub fn listingFirstTools(r: *const Server) bool {
+        return r.catalog.listing and r.catalog.cache == .none;
+    }
+
     /// Why fx refused the last list the server answered, in the words of `tools.Refusal` (with the HTTP status
     /// number fx read, for an HTTP refusal); null when it did not. A list that is accepted, and a new process,
     /// clear it. An older accepted list is still `toolList`. The words stay valid until the next page is refused:
@@ -484,12 +494,19 @@ pub const Server = struct {
         return if (r.catalog.refused and r.list_refusal_len > 0) r.list_refusal_buf[0..r.list_refusal_len] else null;
     }
 
-    /// Records why fx refuses a page, in the words of `tools.Refusal`: `status` goes into `http_status`'s words.
+    /// The HTTP status of the last refused list when it says the server is temporarily unavailable (429 or 503), 0
+    /// when the list was refused for another reason or not refused. `fx mcp show` says "unavailable" for it.
+    pub fn listUnavailable(r: *const Server) u16 {
+        return if (r.catalog.refused) r.list_unavailable else 0;
+    }
+
+    /// Records why fx refuses a page, in the words of `tools.Refusal`: `status` goes into the HTTP refusals' words.
     fn refuse(r: *Server, why: tools.Refusal, status: u16) void {
         var words_buf: [tools.text_max]u8 = undefined;
         const words = why.text(status, &words_buf);
         @memcpy(r.list_refusal_buf[0..words.len], words);
         r.list_refusal_len = @intCast(words.len);
+        r.list_unavailable = if (why == .http_unavailable) status else 0;
     }
 
     /// Starts era detection. Over HTTP the endpoint is the "process".
@@ -1406,7 +1423,7 @@ pub const Server = struct {
     fn httpListRefusal(how: http.Ending, status: u16, in_session: bool) ?tools.Refusal {
         return switch (how) {
             .rejected => null,
-            .http_failure => if (status == 0 or (status == 404 and in_session)) null else if (status / 100 == 2) .not_json else .http_status,
+            .http_failure => if (status == 0 or (status == 404 and in_session)) null else if (status / 100 == 2) .not_json else tools.Refusal.ofStatus(status),
             .unreadable => .unreadable,
             .complete, .accepted, .broken, .too_large => null,
         };
@@ -2859,8 +2876,13 @@ test "a later listing's first invalid cursor only restarts it, and leaves the wo
 
 test "an HTTP ending refuses a tool list, unless another flow reads it" {
     // A status that nothing else reads, with no message in the body, is an answer that refuses the list. The number is the status.
-    for ([_]u16{ 400, 403, 404, 405, 408, 410, 429, 500, 502, 503, 504, 301 }) |status| {
+    for ([_]u16{ 400, 403, 404, 405, 408, 410, 500, 502, 504, 301 }) |status| {
         try std.testing.expectEqual(@as(?tools.Refusal, .http_status), Server.httpListRefusal(.http_failure, status, false));
+    }
+    // 429 and 503 are refusals too, and say the server is temporarily unavailable.
+    for ([_]u16{ 429, 503 }) |status| {
+        try std.testing.expectEqual(@as(?tools.Refusal, .http_unavailable), Server.httpListRefusal(.http_failure, status, false));
+        try std.testing.expectEqual(@as(?tools.Refusal, .http_unavailable), Server.httpListRefusal(.http_failure, status, true));
     }
     // A 2xx answer that is no JSON, and a 2xx body that is no message.
     try std.testing.expectEqual(@as(?tools.Refusal, .not_json), Server.httpListRefusal(.http_failure, 200, false));
@@ -2910,6 +2932,27 @@ test "a tool list that ends with an HTTP answer is refused with the status in it
         l.list_status = 200;
         try r.listFailed(l);
         try std.testing.expectEqualStrings("the list is not valid JSON", (r.listRefusal() orelse return error.TestExpectedRefusal));
+    }
+    // A 429 or a 503 is the same refusal, with its status told apart; a later refusal of another kind and a published
+    // list take it back.
+    {
+        var r: Server = undefined;
+        try pageTestServer(&r);
+        defer r.deinit();
+        try std.testing.expectEqual(@as(u16, 0), r.listUnavailable());
+        const l = try listLogical(&r);
+        l.list_why = Server.httpListRefusal(.http_failure, 503, false);
+        l.list_status = 503;
+        try r.listFailed(l);
+        try std.testing.expect(r.catalog.refused);
+        try std.testing.expectEqualStrings("the server answered the list with HTTP 503, which is temporary", (r.listRefusal() orelse return error.TestExpectedRefusal));
+        try std.testing.expectEqual(@as(u16, 503), r.listUnavailable());
+        const next = try listLogical(&r);
+        next.list_why = Server.httpListRefusal(.http_failure, 403, false);
+        next.list_status = 403;
+        try r.listFailed(next);
+        try std.testing.expectEqualStrings("the server answered the list with HTTP 403", (r.listRefusal() orelse return error.TestExpectedRefusal));
+        try std.testing.expectEqual(@as(u16, 0), r.listUnavailable());
     }
     // A request that waits for a sign-in, and one that had no answer, refuse nothing.
     {
@@ -2966,6 +3009,21 @@ test "what a listing leaves out is counted over every page, and a listing that i
     r.publishStore();
     try std.testing.expectEqual(@as(usize, 1), r.toolList().len());
     try std.testing.expectEqual(@as(u32, 0), r.droppedTools().total());
+}
+
+test "the first tool list is on its way only while the server lists with no list to serve" {
+    var r: Server = undefined;
+    try pageTestServer(&r);
+    defer r.deinit();
+    try std.testing.expect(!r.listingFirstTools());
+    r.catalog.listing = true;
+    try std.testing.expect(r.listingFirstTools());
+    // A later listing serves the list it has meanwhile.
+    r.catalog.cache = .stale;
+    try std.testing.expect(!r.listingFirstTools());
+    r.catalog.cache = .fresh;
+    r.catalog.listing = false;
+    try std.testing.expect(!r.listingFirstTools());
 }
 
 test "a listing that fails drops what its pages left out, and the published count stays" {

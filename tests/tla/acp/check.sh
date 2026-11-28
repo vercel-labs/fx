@@ -8,7 +8,9 @@
 # defines them, which haven't landed in src/acp/ yet. AcpFollow: following a
 # session on several connections and catching up by log position, likewise
 # not landed. AcpSessionState: session state, session/status, and list
-# change hints, likewise not landed. Their Today configs show fx now, and each
+# change hints, likewise not landed. AcpSharedSession: what the clients of
+# one session see of each other's prompts, approvals, cancels, and presence,
+# likewise not landed. Their Today configs show fx now, and each
 # must fail on the rule it names. The other configs must pass, and so must
 # AcpPromptDeliveryAnswers, which checks that fx's answers carry no next_turn
 # today.
@@ -24,6 +26,7 @@
 #   bun ../drivers/acp/follow/check-spec.ts
 #   bun ../drivers/acp/session_state/check-spec.ts
 #   bun ../drivers/acp/session_state/driver.ts   # today's fx acp; --model rules fails until the rules land
+#   bun ../drivers/acp/shared_session/check-spec.ts
 #
 # With --ci it also runs every ../drivers/acp/*/driver.ts against
 # zig-out/bin/fx, as CI does; the planted bugs stay local, since they measure
@@ -67,6 +70,13 @@ MCAcpSessionState AcpSessionStateToday-order UpdatesWhileRunning
 MCAcpSessionState AcpSessionStateToday-list ListFresh
 MCAcpSessionState AcpSessionStateToday-busy ListAnswered
 MCAcpSessionState AcpSessionStateToday-status StatusTruthful
+MCAcpSharedSession MCAcpSharedSession -
+MCAcpSharedSession MCAcpSharedSessionThree -
+MCAcpSharedSession AcpSharedSessionToday-request RequestReachesAll
+MCAcpSharedSession AcpSharedSessionToday-prompts EchoComplete
+MCAcpSharedSession AcpSharedSessionToday-clients RosterCurrent
+MCAcpSharedSession AcpSharedSessionToday-cancel CancelStops
+MCAcpSharedSession AcpSharedSessionToday-stop StopEffect
 EOF
 
 if [ "$ci" = true ]; then

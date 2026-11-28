@@ -4,6 +4,7 @@ const testing_listener = @import("../shared/testing_listener.zig");
 const builtin = @import("builtin");
 const credentials = @import("credentials.zig");
 const chatgpt_session = @import("chatgpt_session.zig");
+const google_session = @import("google_session.zig");
 const grok_session = @import("grok_session.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host = @import("../hosts/host.zig");
@@ -17,6 +18,7 @@ const pending_revocation = @import("pending_revocation.zig");
 const secret = @import("secret.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
+const ui_terminal = @import("../../ui/terminal/terminal.zig");
 const test_builtin_gateway = if (builtin.is_test)
     @import("../../builtins/gateway.zig")
 else
@@ -217,12 +219,14 @@ pub const SignInCompletion = union(enum) {
     vercel: TeamSelection,
     chatgpt: chatgpt_session.Session,
     grok: grok_session.Session,
+    google: google_session.Account,
 
     pub fn deinit(self: *SignInCompletion, alloc: Allocator) void {
         switch (self.*) {
             .vercel => |*selection| selection.deinit(alloc),
             .chatgpt => |*session| session.deinit(alloc),
             .grok => |*session| session.deinit(alloc),
+            .google => |*account| account.deinit(alloc),
         }
         self.* = .{ .vercel = .{} };
     }
@@ -766,7 +770,7 @@ fn completeSignIn(
 fn saveSignIn(_: ?*anyopaque, alloc: Allocator, completion: SignInCompletion) !void {
     const session = switch (completion) {
         .vercel => |selection| selection.session orelse return LoginError.NoSession,
-        .chatgpt, .grok => return error.InvalidSignInCompletion,
+        .chatgpt, .grok, .google => return error.InvalidSignInCompletion,
     };
     try oauth_session.saveNewSession(alloc, session);
 }
@@ -783,6 +787,7 @@ fn completionAccessToken(completion: *const SignInCompletion) ?[]const u8 {
         .vercel => |*selection| if (selection.session) |*session| session.access_token else null,
         .chatgpt => |*session| session.access_token,
         .grok => |*session| session.access_token,
+        .google => |*account| account.access_token,
     };
 }
 
@@ -1156,7 +1161,7 @@ pub const LoginPollDeps = struct {
         std.Io.Clock.Timestamp,
     ) anyerror!oauth.PollResult = realPollDeviceToken,
     sleep_ms: *const fn (?*anyopaque, u64) void = realSleepMs,
-    wait_for_enter: *const fn (?*anyopaque, u64) bool = if (host_target.is_wasm)
+    wait_for_enter: *const fn (?*anyopaque, u64) error{TerminalHungUp}!bool = if (host_target.is_wasm)
         unavailableWaitForEnter
     else
         realWaitForEnter,
@@ -1284,13 +1289,13 @@ fn waitBetweenPolls(
     prompt: *BrowserOpenPrompt,
     deps: LoginPollDeps,
     interval_ms: u64,
-) error{Cancelled}!void {
+) error{ Cancelled, TerminalHungUp }!void {
     var remaining_ms = interval_ms;
     while (remaining_ms > 0) {
         if (pollCancelled(deps)) return error.Cancelled;
         const slice_ms = @min(remaining_ms, poll_wait_slice_ms);
         if (prompt.enabled and !prompt.opened) {
-            if (deps.wait_for_enter(deps.ctx, slice_ms)) {
+            if (try deps.wait_for_enter(deps.ctx, slice_ms)) {
                 prompt.opened = true;
                 _ = deps.url_opener.open(alloc, prompt.url) catch false;
             }
@@ -1367,29 +1372,59 @@ fn realSleepMs(_: ?*anyopaque, ms: u64) void {
     io_mod.sleep(ms *| std.time.ns_per_ms);
 }
 
-fn unavailableWaitForEnter(_: ?*anyopaque, _: u64) bool {
+fn unavailableWaitForEnter(_: ?*anyopaque, _: u64) error{TerminalHungUp}!bool {
     return false;
 }
 
-fn realWaitForEnter(_: ?*anyopaque, timeout_ms: u64) bool {
-    var fds = [_]std.posix.pollfd{.{
-        .fd = std.posix.STDIN_FILENO,
-        .events = std.posix.POLL.IN,
-        .revents = 0,
-    }};
-    const timeout: i32 = @intCast(@min(timeout_ms, @as(u64, @intCast(std.math.maxInt(i32)))));
-    const ready = std.posix.poll(&fds, timeout) catch return false;
-    if (ready == 0 or (fds[0].revents & std.posix.POLL.IN) == 0) return false;
-    discardStdinLine();
-    return true;
+fn realWaitForEnter(_: ?*anyopaque, timeout_ms: u64) error{TerminalHungUp}!bool {
+    return waitForEnterFrom(
+        std.posix.STDIN_FILENO,
+        timeout_ms,
+        std.posix.poll,
+        std.posix.read,
+        ui_terminal.terminalGone,
+        ui_terminal.terminalInputGone,
+        io_mod.sleep,
+    );
 }
 
-fn discardStdinLine() void {
-    var buf: [256]u8 = undefined;
+/// Waits up to `timeout_ms` for Enter on `fd`. The poll, read, hang-up checks,
+/// and sleep are parameters, so a test can script them and count the calls.
+fn waitForEnterFrom(
+    fd: std.posix.fd_t,
+    timeout_ms: u64,
+    comptime pollFn: anytype,
+    comptime readFn: anytype,
+    comptime goneFn: anytype,
+    comptime inputGoneFn: anytype,
+    comptime sleepFn: anytype,
+) error{TerminalHungUp}!bool {
+    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    const timeout: i32 = @intCast(@min(timeout_ms, @as(u64, @intCast(std.math.maxInt(i32)))));
+    const slice_ns = timeout_ms * std.time.ns_per_ms;
+    const ready = pollFn(&fds, timeout) catch {
+        sleepFn(slice_ns);
+        return false;
+    };
+    if (ready == 0) return false;
+    if ((fds[0].revents & std.posix.POLL.IN) == 0) {
+        // A hang-up with no input: a live terminal waits out its slice, so the wait cannot spin.
+        if (inputGoneFn(fd)) return error.TerminalHungUp;
+        sleepFn(slice_ns);
+        return false;
+    }
+    var chunk: [512]u8 = undefined;
     while (true) {
-        const n = std.posix.read(std.posix.STDIN_FILENO, &buf) catch return;
-        if (n == 0) return;
-        if (std.mem.findScalar(u8, buf[0..n], '\n') != null) return;
+        const n = readFn(fd, &chunk) catch |err| {
+            if (goneFn(fd, err)) return error.TerminalHungUp;
+            sleepFn(slice_ns);
+            return false;
+        };
+        if (n == 0) {
+            if (inputGoneFn(fd)) return error.TerminalHungUp;
+            return true;
+        }
+        if (std.mem.findScalar(u8, chunk[0..n], '\n') != null) return true;
     }
 }
 
@@ -1597,23 +1632,48 @@ const TeamPickerKey = union(enum) {
 };
 
 fn readTeamPickerKey() !TeamPickerKey {
+    return readTeamPickerKeyFromFd(std.posix.STDIN_FILENO);
+}
+
+fn readTeamPickerKeyFromFd(fd: std.posix.fd_t) !TeamPickerKey {
     var buf: [8]u8 = undefined;
-    const first_read = try std.posix.read(std.posix.STDIN_FILENO, buf[0..1]);
-    if (first_read == 0) return .ignored;
+    const first_read = std.posix.read(fd, buf[0..1]) catch |err| {
+        if (ui_terminal.terminalGone(fd, err)) return error.TerminalHungUp;
+        return err;
+    };
+    if (first_read == 0) {
+        if (ui_terminal.terminalInputGone(fd)) return error.TerminalHungUp;
+        return .ignored;
+    }
 
     var len = first_read;
     if (buf[0] == 0x1b) {
         while (len < buf.len) {
             if (escapeSequenceComplete(buf[0..len])) break;
             var fds = [_]std.posix.pollfd{.{
-                .fd = std.posix.STDIN_FILENO,
+                .fd = fd,
                 .events = std.posix.POLL.IN,
                 .revents = 0,
             }};
-            const ready = try std.posix.poll(&fds, 25);
-            if (ready == 0 or (fds[0].revents & std.posix.POLL.IN) == 0) break;
-            const n = try std.posix.read(std.posix.STDIN_FILENO, buf[len .. len + 1]);
-            if (n == 0) break;
+            const ready = std.posix.poll(&fds, 25) catch |err| {
+                if (ui_terminal.terminalGone(fd, err)) return error.TerminalHungUp;
+                return err;
+            };
+            if (ready == 0) break;
+            if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0 and
+                ui_terminal.terminalInputGone(fd))
+            {
+                return error.TerminalHungUp;
+            }
+            if ((fds[0].revents & std.posix.POLL.IN) == 0) break;
+            const n = std.posix.read(fd, buf[len .. len + 1]) catch |err| {
+                if (ui_terminal.terminalGone(fd, err)) return error.TerminalHungUp;
+                return err;
+            };
+            if (n == 0) {
+                if (ui_terminal.terminalInputGone(fd)) return error.TerminalHungUp;
+                break;
+            }
             len += n;
         }
     }
@@ -1660,7 +1720,10 @@ const TeamPickerRawMode = struct {
         }
 
         var self = TeamPickerRawMode{};
-        self.original = try io_mod.tcgetattr(std.posix.STDIN_FILENO);
+        self.original = io_mod.tcgetattr(std.posix.STDIN_FILENO) catch |err| {
+            if (ui_terminal.terminalInputGone(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
+            return err;
+        };
         var raw = self.original;
 
         raw.iflag.BRKINT = false;
@@ -1940,14 +2003,30 @@ test "login session transfer cleans up allocation failures" {
 }
 
 fn readLine(alloc: Allocator) ![]u8 {
+    return readLineFromFile(alloc, std.Io.File.stdin());
+}
+
+fn readLineFromFile(alloc: Allocator, file: std.Io.File) ![]u8 {
     var read_buf: [1024]u8 = undefined;
-    var reader = std.Io.File.stdin().reader(io_mod.getIo(), &read_buf);
-    const line = reader.interface.takeDelimiter('\n') catch return try alloc.dupe(u8, "");
+    var reader = file.reader(io_mod.getIo(), &read_buf);
+    const line = reader.interface.takeDelimiter('\n') catch |err| {
+        if (ui_terminal.terminalGone(file.handle, err) or
+            ui_terminal.terminalInputGone(file.handle))
+        {
+            return error.TerminalHungUp;
+        }
+        return try alloc.dupe(u8, "");
+    };
+    if (line == null and ui_terminal.terminalInputGone(file.handle)) return error.TerminalHungUp;
     return try alloc.dupe(u8, line orelse "");
 }
 
 fn writeStdout(text: []const u8) !void {
-    try std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text);
+    std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text) catch |err| {
+        if (err == error.BrokenPipe) return error.OutputReaderGone;
+        if (ui_terminal.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
+        return err;
+    };
 }
 
 fn writeStdoutFmt(comptime fmt: []const u8, args: anytype) !void {
@@ -2047,7 +2126,7 @@ const LoginPollTestState = struct {
         self.now_ms += @intCast(ms);
     }
 
-    fn testWaitForEnter(raw: ?*anyopaque, timeout_ms: u64) bool {
+    fn testWaitForEnter(raw: ?*anyopaque, timeout_ms: u64) error{TerminalHungUp}!bool {
         const self = testState(raw);
         self.wait_calls.append(self.alloc, timeout_ms) catch |err| {
             self.record_error = err;
@@ -2917,4 +2996,140 @@ test "login browser opener respects environment tty and platform gates" {
     try std.testing.expect(!browserOpenEnabled(false, false, host.nativeForOs(.macos)));
     try std.testing.expect(!browserOpenEnabled(false, true, host.nativeForOs(.linux)));
     try std.testing.expect(browserOpenEnabled(false, true, host.nativeForOs(.macos)));
+}
+
+/// Scripted stdin for `waitForEnterFrom`: each call counts, and a test sets what it answers.
+const FakeEnterInput = struct {
+    var ready: usize = 0;
+    var revents: i16 = 0;
+    var read_error = false;
+    var read_bytes: []const u8 = "";
+    var gone = false;
+    var reads: usize = 0;
+    var sleeps: usize = 0;
+
+    fn reset() void {
+        ready = 0;
+        revents = 0;
+        read_error = false;
+        read_bytes = "";
+        gone = false;
+        reads = 0;
+        sleeps = 0;
+    }
+
+    fn poll(fds: []std.posix.pollfd, _: i32) std.posix.PollError!usize {
+        fds[0].revents = revents;
+        return ready;
+    }
+
+    fn read(_: std.posix.fd_t, buffer: []u8) std.posix.ReadError!usize {
+        reads += 1;
+        if (read_error) return error.InputOutput;
+        const n = @min(read_bytes.len, buffer.len);
+        @memcpy(buffer[0..n], read_bytes[0..n]);
+        return n;
+    }
+
+    fn isGone(_: std.posix.fd_t, _: anyerror) bool {
+        return gone;
+    }
+
+    fn inputGone(_: std.posix.fd_t) bool {
+        return gone;
+    }
+
+    fn sleep(_: u64) void {
+        sleeps += 1;
+    }
+
+    fn waitForEnter(timeout_ms: u64) error{TerminalHungUp}!bool {
+        return waitForEnterFrom(std.posix.STDIN_FILENO, timeout_ms, poll, read, isGone, inputGone, sleep);
+    }
+};
+
+test "a gone terminal that reads EIO ends the wait for Enter with TerminalHungUp, without a browser" {
+    FakeEnterInput.reset();
+    FakeEnterInput.ready = 1;
+    FakeEnterInput.revents = std.posix.POLL.IN;
+    FakeEnterInput.read_error = true;
+    FakeEnterInput.gone = true;
+    try std.testing.expectError(error.TerminalHungUp, FakeEnterInput.waitForEnter(100));
+    try std.testing.expectEqual(@as(usize, 0), FakeEnterInput.sleeps);
+}
+
+test "a live terminal that reads EIO waits out its slice and reports no Enter" {
+    FakeEnterInput.reset();
+    FakeEnterInput.ready = 1;
+    FakeEnterInput.revents = std.posix.POLL.IN;
+    FakeEnterInput.read_error = true;
+    try std.testing.expectEqual(false, try FakeEnterInput.waitForEnter(100));
+    try std.testing.expectEqual(@as(usize, 1), FakeEnterInput.sleeps);
+}
+
+test "a hang-up on a gone terminal with no input ends the wait with TerminalHungUp, without reading" {
+    FakeEnterInput.reset();
+    FakeEnterInput.ready = 1;
+    FakeEnterInput.revents = std.posix.POLL.HUP;
+    FakeEnterInput.gone = true;
+    try std.testing.expectError(error.TerminalHungUp, FakeEnterInput.waitForEnter(100));
+    try std.testing.expectEqual(@as(usize, 0), FakeEnterInput.reads);
+    try std.testing.expectEqual(@as(usize, 0), FakeEnterInput.sleeps);
+}
+
+test "a hang-up on a live terminal with no input waits out its slice instead of spinning" {
+    FakeEnterInput.reset();
+    FakeEnterInput.ready = 1;
+    FakeEnterInput.revents = std.posix.POLL.HUP;
+    try std.testing.expectEqual(false, try FakeEnterInput.waitForEnter(100));
+    try std.testing.expectEqual(@as(usize, 0), FakeEnterInput.reads);
+    try std.testing.expectEqual(@as(usize, 1), FakeEnterInput.sleeps);
+}
+
+test "a typed line is Enter" {
+    FakeEnterInput.reset();
+    FakeEnterInput.ready = 1;
+    FakeEnterInput.revents = std.posix.POLL.IN;
+    FakeEnterInput.read_bytes = "ok\n";
+    try std.testing.expectEqual(true, try FakeEnterInput.waitForEnter(100));
+    try std.testing.expectEqual(@as(usize, 0), FakeEnterInput.sleeps);
+}
+
+test "a wait that times out reads nothing and sleeps nothing more" {
+    FakeEnterInput.reset();
+    FakeEnterInput.ready = 0;
+    try std.testing.expectEqual(false, try FakeEnterInput.waitForEnter(100));
+    try std.testing.expectEqual(@as(usize, 0), FakeEnterInput.reads);
+    try std.testing.expectEqual(@as(usize, 0), FakeEnterInput.sleeps);
+}
+
+test "end of input on a gone terminal ends the wait with TerminalHungUp" {
+    FakeEnterInput.reset();
+    FakeEnterInput.ready = 1;
+    FakeEnterInput.revents = std.posix.POLL.IN;
+    FakeEnterInput.gone = true;
+    try std.testing.expectError(error.TerminalHungUp, FakeEnterInput.waitForEnter(100));
+}
+
+test "end of input on a live terminal still counts as Enter, as before" {
+    FakeEnterInput.reset();
+    FakeEnterInput.ready = 1;
+    FakeEnterInput.revents = std.posix.POLL.IN;
+    try std.testing.expectEqual(true, try FakeEnterInput.waitForEnter(100));
+}
+
+test "login team picker readLineFromFile and readTeamPickerKeyFromFd return TerminalHungUp on a closed TestPty" {
+    const shell_runtime = @import("../../ui/shell_runtime.zig");
+    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try shell_runtime.TestPty.open();
+    var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
+    defer if (master) |f| f.close(io_mod.getIo());
+    const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+    defer slave.close(io_mod.getIo());
+    master.?.close(io_mod.getIo());
+    master = null;
+
+    try std.testing.expectError(error.TerminalHungUp, readLineFromFile(std.testing.allocator, slave));
+    try std.testing.expectError(error.TerminalHungUp, readTeamPickerKeyFromFd(slave.handle));
 }
