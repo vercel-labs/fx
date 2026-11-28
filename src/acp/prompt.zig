@@ -4138,6 +4138,7 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
     // and session/load replays what fx saved (`tests/tla/acp/AcpNotices.tla`
     // OperationalAsNotice, FailureReportIsMessage, ConversationStaysMessages).
     switch (emission) {
+        // Display only: a failed send (a closed client or no memory) drops this text, but must not end the turn, which still answers session/prompt with its stop reason.
         .assistant_restarted, .operational => if (ctx.state.client_notices) return ctx.sendNotice(.info, text) catch {},
         else => {},
     }
@@ -4197,6 +4198,7 @@ fn pushSystemNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     // beside the reply and the max_output_tokens stop reason, so a client
     // that ignores it loses nothing (`tests/tla/acp/AcpNotices.tla`
     // NoTurnEndingNotice).
+    // Display only: a failed send (a closed client or no memory) drops this text, but must not end the turn, which still answers session/prompt with its stop reason.
     if (ctx.state.client_notices) return ctx.sendNotice(.warning, text) catch {};
     ctx.sendAgentText(message_id, text) catch {};
 }
@@ -4227,6 +4229,7 @@ fn pushDiffBlock(raw_ctx: *anyopaque, payload: agent_runtime.DiffEntryPayload) !
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const message_id = ctx.operationalMessageId();
     if (payload.preview.len == 0) return;
+    // Display only: a failed send (a closed client or no memory) drops this text, but must not end the turn, which still answers session/prompt with its stop reason.
     ctx.sendAgentText(message_id, payload.preview) catch {};
 }
 
