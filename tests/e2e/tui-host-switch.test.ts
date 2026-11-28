@@ -4967,7 +4967,6 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
     const gates = { cut: held(), again: held(), againSteps: () => againSteps };
     const fifoDir = options.earlyReport ? mkdtempSync(join(tmpdir(), "fx-fifo-early-")) : "";
     const fifoPath = fifoDir ? join(fifoDir, "hold.fifo") : "";
-    if (fifoPath) expect(Bun.spawnSync(["mkfifo", fifoPath]).exitCode).toBe(0);
     const fineGatewayDone = held();
     // With `trace`, fx writes its trace log, which `run` reads as its last argument.
     let tracePath = "";
@@ -4982,6 +4981,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       yield_time_ms: "1000",
     });
     try {
+      if (fifoPath) expect(Bun.spawnSync(["mkfifo", fifoPath]).exitCode).toBe(0);
       await withFx(async (body) => {
         if (!isMainRequest(body)) {
           const latest = latestUserText(body);
