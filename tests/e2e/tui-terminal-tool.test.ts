@@ -2606,3 +2606,123 @@ describe("TUI bash ask", () => {
     60_000,
   );
 });
+
+describe("TUI bash tty", () => {
+  function ttyIdFrom(body: string, callId: string): string {
+    const id = /shell-[A-Za-z0-9_-]+/.exec(toolResultText(body, callId))?.[0];
+    if (!id) throw new Error(`no terminal ID in the ${callId} result`);
+    return id;
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI bash tty: the start row shows, and a send in the next bash call reaches the same terminal",
+    async () => {
+      const fixture = createFixture("fx-tui-bash-tty-", { experimental: { bash_tool: true } });
+      const gateway = startDynamicFakeGateway((body) => {
+        if (body.includes('"toolCallId":"tui_tty_send"')) return fakeGatewayFinalText("TUI_TTY_DONE");
+        if (body.includes('"toolCallId":"tui_tty_start"')) {
+          return fakeGatewayToolCall("tui_tty_send", "bash", {
+            command: `${JSON.stringify(FX_BIN)} tool tty send ${ttyIdFrom(body, "tui_tty_start")} $'hi\\n'; echo "exit=$?"`,
+          });
+        }
+        return fakeGatewayToolCall("tui_tty_start", "bash", {
+          command: `${JSON.stringify(FX_BIN)} tool tty start 'read x; echo got:$x; read y'; echo "exit=$?"`,
+        });
+      });
+      gateways.push(gateway);
+      const active = await launch(fixture, gateway);
+
+      await active.sendText("Drive a terminal in the TUI.");
+      await active.waitForPane((pane) => pane.includes("Ran read x; echo got:$x; read y"), TIMEOUT);
+      await active.waitForText("TUI_TTY_DONE", TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+
+      expect(gateway.requests).toHaveLength(3);
+      const sent = toolResultText(gateway.requests[2]!.body, "tui_tty_send");
+      expect(sent).toContain("got:hi");
+      expect(sent).toContain("exit=0");
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    },
+    60_000,
+  );
+});
+
+describe("TUI bash tty in ask mode", () => {
+  const APPROVAL = "Would you like";
+
+  function ttyIdFrom(body: string, callId: string): string {
+    const id = /shell-[A-Za-z0-9_-]+/.exec(toolResultText(body, callId))?.[0];
+    if (!id) throw new Error(`no terminal ID in the ${callId} result`);
+    return id;
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI bash tty in ask mode: each start and send is approved by its prompt, a denied send writes nothing, and the empty send reads the screen",
+    async () => {
+      const fixture = createFixture("fx-tui-bash-tty-ask-", {
+        experimental: { bash_tool: true },
+        permission_mode: "ask",
+        permission: { bash: "allow" },
+      });
+      const gateway = startDynamicFakeGateway((body) => {
+        if (body.includes('"toolCallId":"tui_tty_empty"')) return fakeGatewayFinalText("TUI_TTY_ASK_DONE");
+        if (body.includes('"toolCallId":"tui_tty_deny"')) {
+          return fakeGatewayToolCall("tui_tty_empty", "bash", {
+            command: `${JSON.stringify(FX_BIN)} tool tty send ${ttyIdFrom(body, "tui_tty_start")} ""; echo "exit=$?"`,
+          });
+        }
+        if (body.includes('"toolCallId":"tui_tty_send"')) {
+          return fakeGatewayToolCall("tui_tty_deny", "bash", {
+            command: `${JSON.stringify(FX_BIN)} tool tty send ${ttyIdFrom(body, "tui_tty_start")} $'x\\n'; echo "exit=$?"`,
+          });
+        }
+        if (body.includes('"toolCallId":"tui_tty_start"')) {
+          return fakeGatewayToolCall("tui_tty_send", "bash", {
+            command: `${JSON.stringify(FX_BIN)} tool tty send ${ttyIdFrom(body, "tui_tty_start")} $'hi\\n'; echo "exit=$?"`,
+          });
+        }
+        return fakeGatewayToolCall("tui_tty_start", "bash", {
+          command: `${JSON.stringify(FX_BIN)} tool tty start 'read x; echo got:$x; read y; echo y:$y'; echo "exit=$?"`,
+        });
+      });
+      gateways.push(gateway);
+      const active = await launch(fixture, gateway, FX_BIN, { FX_PERMISSION_MODE: "ask" });
+
+      // Each prompt is answered once, and the next one is waited for by its own text. In ask mode a
+      // bash call asks first (its program), and then the terminal asks: the command of a start, or
+      // the input of a send, which shows "shell interact" and not the keys or the session.
+      const answer = async (marker: (pane: string) => boolean, keys: string) => {
+        const pane = await active.waitForPane((value) => value.includes(APPROVAL) && marker(value), TIMEOUT);
+        await active.sendKeys(keys);
+        return pane;
+      };
+      await active.sendText("Drive an approved terminal in the TUI.");
+      await answer((pane) => pane.includes("tool tty start"), "1");
+      await answer((pane) => !pane.includes("tool tty start") && pane.includes("read x; echo"), "1");
+      await answer((pane) => pane.includes("tool tty send") && pane.includes("$'hi"), "1");
+      await answer((pane) => pane.includes("shell interact"), "1");
+      await answer((pane) => pane.includes("tool tty send") && pane.includes("$'x"), "1");
+      const denyPane = await answer((pane) => pane.includes("shell interact"), "3");
+      expect(denyPane).toContain("shell interact");
+      // The empty send is a read: in ask mode it still asks, as the shell tool's own empty interact does.
+      await answer((pane) => pane.includes("tool tty send") && pane.includes('""; echo'), "1");
+      await answer((pane) => pane.includes("shell interact"), "1");
+
+      await active.waitForText("TUI_TTY_ASK_DONE", TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+
+      expect(gateway.classifierRequests).toHaveLength(0);
+      const sent = toolResultText(gateway.requests.find((item) => item.body.includes('"toolCallId":"tui_tty_send"'))!.body, "tui_tty_send");
+      expect(sent).toContain("got:hi");
+      expect(sent).toContain("exit=0");
+      const denied = toolResultText(gateway.requests.find((item) => item.body.includes('"toolCallId":"tui_tty_deny"'))!.body, "tui_tty_deny");
+      expect(denied).toContain("exit=5");
+      const screen = toolResultText(gateway.requests.find((item) => item.body.includes('"toolCallId":"tui_tty_empty"'))!.body, "tui_tty_empty");
+      expect(screen).toContain("got:hi");
+      expect(screen).not.toContain("y:x");
+      expect(screen).toContain("exit=0");
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    },
+    120_000,
+  );
+});

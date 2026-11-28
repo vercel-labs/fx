@@ -699,18 +699,62 @@ pub fn call(
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const input = erased.as(OwnedInput).value;
     return switch (input.action) {
-        .run => callRun(ctx, runInputFor(ctx, input)),
-        .interact => callInteract(ctx, input),
+        .run => callRun(ctx, runInputFor(ctx, input), null),
+        .interact => callInteract(ctx, input, null),
         .stop => callStop(ctx, input),
+    };
+}
+
+/// The tty session a bridged start, send, or stop reports: its ID, whether it
+/// still runs, its exit code once it ended, and its screen. A start or send
+/// owns its strings in the call's allocator; a stop's `session_id` is the
+/// request's own, which lives as long as the call.
+pub const BridgeTty = struct {
+    session_id: []const u8 = "",
+    running: bool = false,
+    exit_code: ?i64 = null,
+    screen: []const u8 = "",
+};
+
+/// Whether `session_id` is a tty session of this agent that still runs. Its
+/// state is read from the terminal first, so a program that just exited reads
+/// as ended. A state that cannot be read reads as not running.
+pub fn ttySessionRunning(ctx: tool_dispatch.DispatchContext, session_id: []const u8) bool {
+    const runtime = ctx.managed_executions orelse return false;
+    if (runtime.backendFor(session_id) != .tty) return false;
+    refreshTtyExecution(ctx, runtime, session_id, "") catch |err| {
+        debug_trace.logf("shell", "tty session state unreadable session_id={s} err={s}", .{ session_id, @errorName(err) });
+        return false;
+    };
+    const state = runtime.stateFor(session_id) orelse return false;
+    return state == .running;
+}
+
+/// Runs a tty start, send, or stop that a bridged request made (`fx tool tty`),
+/// as the shell tool runs it. A start or send fills `out` with its session.
+pub fn callBridgedTty(
+    ctx: tool_dispatch.DispatchContext,
+    erased: tool_dispatch.ToolInput,
+    out: *BridgeTty,
+) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    const input = erased.as(OwnedInput).value;
+    return switch (input.action) {
+        .run => callRun(ctx, runInputFor(ctx, input), out),
+        .interact => callInteract(ctx, input, out),
+        .stop => {
+            out.session_id = input.session_id orelse "";
+            return callStop(ctx, input);
+        },
     };
 }
 
 fn callRun(
     ctx: tool_dispatch.DispatchContext,
     input: Input,
+    bridged: ?*BridgeTty,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     if (input.tty) {
-        return callTtyRun(ctx, input);
+        return callTtyRun(ctx, input, bridged);
     }
     const runtime = ctx.managed_executions orelse return unavailable(ctx);
     const execution_authority = ctx.execution_authority orelse return unavailable(ctx);
@@ -1394,6 +1438,7 @@ fn stopFailure(alloc: Allocator, result: tool_dispatch.ToolResult, code_buffer: 
 fn callInteract(
     ctx: tool_dispatch.DispatchContext,
     input: Input,
+    bridged: ?*BridgeTty,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const runtime = ctx.managed_executions orelse return unavailable(ctx);
     const session_id = input.session_id orelse return unavailable(ctx);
@@ -1415,7 +1460,7 @@ fn callInteract(
         }
     }
     if (runtime.backendFor(session_id) == .tty) {
-        return callTtyInteract(ctx, input, yield_time_ms);
+        return callTtyInteract(ctx, input, yield_time_ms, bridged);
     }
     if (chars.len != 0) return runtimeFailure(ctx, error.InvalidBackend);
     var prepared = runtime.waitOrYield(
@@ -1485,6 +1530,7 @@ const ParsedTerminalExecution = struct {
 fn callTtyRun(
     ctx: tool_dispatch.DispatchContext,
     input: Input,
+    bridged: ?*BridgeTty,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const runtime = ctx.managed_executions orelse return unavailable(ctx);
     const owner = ctx.session_child_capability orelse return unavailable(ctx);
@@ -1534,7 +1580,7 @@ fn callTtyRun(
     // With a steering yield flag, the start returns once the command runs
     // and a separate wait, which steering can end, waits for its exit.
     // Cancelling the start itself would end the command.
-    const split_wait = ctx.tool_yield_flag != null and input.yield_time_ms != 0;
+    const split_wait = bridged != null or (ctx.tool_yield_flag != null and input.yield_time_ms != 0);
     const request = terminal_contracts.ActionRequest{ .start = .{
         .cwd = cwd,
         .command = command,
@@ -1559,7 +1605,7 @@ fn callTtyRun(
     defer if (session_owned) closeTtyBestEffort(ctx, started.session.session_id);
     var initial_state = terminal_managed_observer.snapshotState(started.session, started.outcome);
     if (split_wait and initial_state == .running) {
-        switch (try waitTtyExitOrYield(ctx, started.session.session_id, input.yield_time_ms)) {
+        switch (try waitTtyReturn(ctx, started.session.session_id, bridged != null, input.yield_time_ms)) {
             .state => |state| initial_state = state,
             .failure => |failure| return failure,
         }
@@ -1571,6 +1617,8 @@ fn callTtyRun(
         null,
     ) catch |err| return runtimeFailure(ctx, err);
     defer observed.deinit(ctx.allocator);
+    if (bridged) |out| fillBridge(ctx, runtime, started.session.session_id, observed, out) catch |err|
+        return runtimeFailure(ctx, err);
     finalizeCompletedTty(ctx, started.session.session_id, observed.state) catch |err|
         return runtimeFailure(ctx, err);
     var prepared = runtime.registerTty(ctx.allocator, .{
@@ -1599,6 +1647,7 @@ fn callTtyInteract(
     ctx: tool_dispatch.DispatchContext,
     input: Input,
     yield_time_ms: u32,
+    bridged: ?*BridgeTty,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const runtime = ctx.managed_executions orelse return unavailable(ctx);
     const session_id = input.session_id orelse return unavailable(ctx);
@@ -1680,14 +1729,15 @@ fn callTtyInteract(
     const waiter_id = runtime.reserveExternalWait(session_id) catch |err|
         return runtimeFailure(ctx, err);
     defer runtime.releaseExternalWait(session_id, waiter_id);
-    if (state == .running and yield_time_ms != 0) {
-        switch (try waitTtyExitOrYield(ctx, session_id, yield_time_ms)) {
+    // The shell tool's pause: a bridged send waits 100 ms so the echo of its keys is read before the quiet wait; a slower answer shows on the next send or on a `send ID ""`.
+    if (accepted_bytes != null and (yield_time_ms == 0 or bridged != null)) {
+        io_mod.sleep(100 * std.time.ns_per_ms);
+    }
+    if (state == .running and (yield_time_ms != 0 or bridged != null)) {
+        switch (try waitTtyReturn(ctx, session_id, bridged != null, yield_time_ms)) {
             .state => |waited_state| state = waited_state,
             .failure => |failure| return failure,
         }
-    }
-    if (accepted_bytes != null and yield_time_ms == 0) {
-        io_mod.sleep(100 * std.time.ns_per_ms);
     }
     var observed = terminal_managed_observer.observe(
         ttyObserverContext(ctx, runtime) orelse return unavailable(ctx),
@@ -1700,6 +1750,8 @@ fn callTtyInteract(
     if (runtime.externalWaitPreempted(session_id, waiter_id)) {
         return runtimeFailure(ctx, error.WaitPreempted);
     }
+    if (bridged) |out| fillBridge(ctx, runtime, session_id, observed, out) catch |err|
+        return runtimeFailure(ctx, err);
     finalizeCompletedTty(ctx, session_id, observed.state) catch |err|
         return runtimeFailure(ctx, err);
     var prepared = runtime.updateTty(ctx.allocator, .{
@@ -1891,12 +1943,36 @@ const TtyWaitOutcome = union(enum) {
     failure: tool_dispatch.ToolResult,
 };
 
-/// Waits up to `ceiling_ms` for tty session `session_id` to exit. Steering
-/// (`ctx.tool_yield_flag`) ends the wait early with the session still
-/// running; only the wait is cancelled, never the session.
-fn waitTtyExitOrYield(
+/// How long a bridged tty start or send waits for the screen to go quiet,
+/// and the most it waits. Quiet is the terminal module's `.quiet` condition.
+pub const tty_settle_quiet_ms: u64 = 300;
+pub const tty_settle_ceiling_ms: u32 = 5_000;
+
+test "the tty settle waits for 300 ms of quiet, and gives up after 5 s" {
+    try std.testing.expectEqual(@as(u64, 300), tty_settle_quiet_ms);
+    try std.testing.expectEqual(@as(u32, 5_000), tty_settle_ceiling_ms);
+}
+
+/// The wait a tty start or send makes before it returns: a bridged call
+/// returns once the screen settles, and a direct call waits for the program
+/// to exit, up to its yield time.
+fn waitTtyReturn(
     ctx: tool_dispatch.DispatchContext,
     session_id: []const u8,
+    bridged: bool,
+    yield_time_ms: u32,
+) tool_dispatch.DispatchError!TtyWaitOutcome {
+    if (bridged) return waitTtyUntil(ctx, session_id, .{ .quiet = tty_settle_quiet_ms }, tty_settle_ceiling_ms);
+    return waitTtyUntil(ctx, session_id, .exit, yield_time_ms);
+}
+
+/// Waits up to `ceiling_ms` for tty session `session_id` to reach
+/// `return_when`. Steering (`ctx.tool_yield_flag`) ends the wait early with
+/// the session still running; only the wait is cancelled, never the session.
+fn waitTtyUntil(
+    ctx: tool_dispatch.DispatchContext,
+    session_id: []const u8,
+    return_when: terminal_contracts.ReturnCondition,
     ceiling_ms: u32,
 ) tool_dispatch.DispatchError!TtyWaitOutcome {
     var authority = reloadTerminalAuthority(ctx, session_id) catch |err|
@@ -1911,7 +1987,7 @@ fn waitTtyExitOrYield(
         .yield_grace_ms = managed_execution.steerYieldGraceMs(),
     }, .{ .wait = .{
         .session_id = session_id,
-        .return_when = .exit,
+        .return_when = return_when,
         .safety_ceiling_ms = ceiling_ms,
         .authority = authority.view(),
     } }) catch |err| return .{ .failure = try runtimeFailure(ctx, err) } };
@@ -2202,6 +2278,45 @@ fn ttyObserverContext(
         .transport_role = ctx.terminal_transport_role,
         .max_output_bytes = ctx.max_command_output_bytes,
         .cancel_flag = ctx.cancel_flag,
+    };
+}
+
+/// Fills the reply of a bridged start or send. A running session reports its
+/// screen. An ended one cannot be inspected any more, so it reports the output
+/// since the cursor, which is what its last words were. This runs before the
+/// session closes.
+fn fillBridge(
+    ctx: tool_dispatch.DispatchContext,
+    runtime: *managed_execution.Runtime,
+    session_id: []const u8,
+    observed: terminal_managed_observer.Observation,
+    out: *BridgeTty,
+) !void {
+    const screen = if (observed.state == .running) screen: {
+        var review = try terminal_managed_observer.inspectInput(
+            ttyObserverContext(ctx, runtime) orelse return error.TerminalAuthorityUnavailable,
+            session_id,
+        );
+        defer review.deinit(ctx.allocator);
+        break :screen try ctx.allocator.dupe(u8, review.screen);
+    } else try ctx.allocator.dupe(u8, observed.output);
+    errdefer ctx.allocator.free(screen);
+    const id_copy = try ctx.allocator.dupe(u8, session_id);
+    out.* = .{
+        .session_id = id_copy,
+        .running = observed.state == .running,
+        .exit_code = exitCodeOf(observed.state),
+        .screen = screen,
+    };
+}
+
+fn exitCodeOf(state: managed_execution.SnapshotState) ?i64 {
+    return switch (state) {
+        .completed => |status| switch (status) {
+            .exit_code => |code| code,
+            .signal, .finished, .indeterminate => null,
+        },
+        .running, .stopped, .lost => null,
     };
 }
 

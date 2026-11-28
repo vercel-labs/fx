@@ -124,6 +124,28 @@ pub fn toolCall(
             try out.writer.writeAll("]}]}");
             return .{ .id = request_id, .name = "ask_user_question", .arguments_json = out.written() };
         },
+        .tty_start => |req| {
+            try out.writer.writeAll("{\"action\":\"run\",\"command\":");
+            try std.json.Stringify.value(req.command, .{}, &out.writer);
+            try out.writer.writeAll(",\"cwd\":");
+            try std.json.Stringify.value(req.cwd, .{}, &out.writer);
+            try out.writer.writeAll(",\"tty\":true}");
+            return .{ .id = request_id, .name = "shell", .arguments_json = out.written() };
+        },
+        .tty_send => |req| {
+            try out.writer.writeAll("{\"action\":\"interact\",\"session_id\":");
+            try std.json.Stringify.value(req.session_id, .{}, &out.writer);
+            try out.writer.writeAll(",\"chars\":");
+            try std.json.Stringify.value(req.keys, .{}, &out.writer);
+            try out.writer.writeByte('}');
+            return .{ .id = request_id, .name = "shell", .arguments_json = out.written() };
+        },
+        .tty_stop => |req| {
+            try out.writer.writeAll("{\"action\":\"stop\",\"session_id\":");
+            try std.json.Stringify.value(req.session_id, .{}, &out.writer);
+            try out.writer.writeByte('}');
+            return .{ .id = request_id, .name = "shell", .arguments_json = out.written() };
+        },
         .view => |req| {
             try out.writer.writeAll("{\"path\":");
             try std.json.Stringify.value(req.path, .{}, &out.writer);
@@ -244,6 +266,21 @@ test "an ask request runs as ask_user_question with one question and its options
         "{\"questions\":[{\"question\":\"Pick?\",\"options\":[{\"label\":\"A\"},{\"label\":\"B\"}]}]}",
         asked.arguments_json,
     );
+}
+
+test "a tty start, send, and stop run the shell tool's run, interact, and stop with the fields its contract names" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const start = try toolCall(arena, "req-10", .{ .tty_start = .{ .command = "sh -c 'read x'", .cwd = "/w" } }, "");
+    try std.testing.expectEqualStrings("shell", start.name);
+    try std.testing.expectEqualStrings("{\"action\":\"run\",\"command\":\"sh -c 'read x'\",\"cwd\":\"/w\",\"tty\":true}", start.arguments_json);
+    const sent = try toolCall(arena, "req-11", .{ .tty_send = .{ .session_id = "shell-abc", .keys = "hi\n" } }, "");
+    try std.testing.expectEqualStrings("shell", sent.name);
+    try std.testing.expectEqualStrings("{\"action\":\"interact\",\"session_id\":\"shell-abc\",\"chars\":\"hi\\n\"}", sent.arguments_json);
+    const stop = try toolCall(arena, "req-12", .{ .tty_stop = .{ .session_id = "shell-abc" } }, "");
+    try std.testing.expectEqualStrings("shell", stop.name);
+    try std.testing.expectEqualStrings("{\"action\":\"stop\",\"session_id\":\"shell-abc\"}", stop.arguments_json);
 }
 
 test "a view request runs as the read_file call with its path" {

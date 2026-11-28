@@ -79,6 +79,7 @@ const mcp_tool_lookup = @import("../mcp/tool_lookup.zig");
 const tool_presentation = @import("tool_presentation.zig");
 const agent_tool_presentation = @import("../agent/runtime/tool_presentation.zig");
 const shell_impl = @import("../../tools/shell/shell.zig");
+const terminal_contracts = @import("../terminal/contracts.zig");
 const web_fetch_impl = @import("../../tools/web/fetch.zig");
 const web_search_impl = @import("../../tools/web/search.zig");
 const shell_resolver = @import("../terminal/shell_resolver.zig");
@@ -1216,17 +1217,18 @@ fn authorizeBridgeBashTool(
         refused.* = .{ .bash_tool = .{ .ctx = ctx, .operation = operation, .tool_call = call, .refusal = text } };
         return .{ .allow = .{ .prepared = refused } };
     }
-    const checked_ctx = switch (try checkNestedCall(ctx, arena, call, null)) {
-        .allow => |allowed_ctx| allowed_ctx,
+    const allowed = switch (try checkNestedCall(ctx, arena, call, null)) {
+        .allow => |value| value,
         .deny => |why| return .{ .deny = why },
     };
     const authority = try arena.create(BridgeAuthority);
     authority.* = .{ .bash_tool = .{
-        .ctx = checked_ctx,
+        .ctx = allowed.ctx,
         .operation = operation,
         .tool_call = call,
         .usage = state.usage,
         .images = state.images,
+        .execution_authority = allowed.execution_authority,
     } };
     return .{ .allow = .{ .prepared = authority } };
 }
@@ -1280,6 +1282,32 @@ fn bridgeRequestRefusal(
             if (try ask_user_question_tool.validate(dispatch_ctx, tool_input)) |reason| return reason;
             return ask_user_question_tool.invalidArgsText(arena, call.arguments_json);
         },
+        .tty_start => |req| {
+            if (req.command.len > terminal_contracts.max_command_bytes) {
+                debug_trace.logf("mcp-call", "tty start refused: command over the limit, dropped bytes={d}", .{req.command.len});
+                return try ttyLimitText(arena, "command", terminal_contracts.max_command_bytes);
+            }
+            if (ctx.session_child_capability == null or ctx.managed_executions == null) {
+                debug_trace.logf("mcp-call", "tty start refused: no saved session, dropped bytes={d}", .{req.command.len});
+                return tty_no_saved_session_text;
+            }
+            return null;
+        },
+        .tty_send => |req| {
+            if (req.keys.len > terminal_contracts.max_write_bytes) {
+                debug_trace.logf("mcp-call", "tty send refused: keys over the limit, dropped bytes={d}", .{req.keys.len});
+                return try ttyLimitText(arena, "keys", terminal_contracts.max_write_bytes);
+            }
+            if (!shell_impl.ttySessionRunning(dispatch_ctx, req.session_id)) {
+                debug_trace.logf("mcp-call", "tty send refused: no running session, dropped bytes={d}", .{req.keys.len});
+                return try ttyNotRunningText(arena, req.session_id);
+            }
+            return null;
+        },
+        .tty_stop => |req| {
+            if (!shell_impl.ttySessionRunning(dispatch_ctx, req.session_id)) return try ttyNotRunningText(arena, req.session_id);
+            return null;
+        },
         .view => {
             const decoded = try read_file_impl.decode(dispatch_ctx, call.arguments_json);
             var tool_input = switch (decoded) {
@@ -1330,6 +1358,8 @@ const BridgeAuthority = union(enum) {
         usage: ?*BridgeUsage = null,
         /// The bash call's images, which a bridged view adds to. Null for a refused call.
         images: ?*BridgeImages = null,
+        /// The admission's execution authority, which a bridged tty start needs. Null otherwise.
+        execution_authority: ?command_admission.ToolExecutionAuthority = null,
     },
 };
 
@@ -1624,6 +1654,7 @@ fn runBridgeBashToolCall(
     refusal: ?[]const u8,
     usage: ?*BridgeUsage,
     images: ?*BridgeImages,
+    execution_authority: ?command_admission.ToolExecutionAuthority,
     cancel: *std.atomic.Value(bool),
 ) anyerror!mcp_call_capability.CallOutcome {
     const info = try bashToolRowInfo(arena, ctx.nested_tool_registry orelse ctx.tool_registry, operation);
@@ -1638,7 +1669,7 @@ fn runBridgeBashToolCall(
         debug_trace.logf("mcp-call", "request={s} refused {s} before its permission check", .{ request_id, @tagName(operation) });
         return .{ .status = .tool_error, .bytes = text };
     }
-    const outcome = executeBridgeBashToolOperation(ctx, arena, operation, tool_call, usage, images, cancel) catch |err| {
+    const outcome = executeBridgeBashToolOperation(ctx, arena, operation, tool_call, usage, images, execution_authority, cancel) catch |err| {
         if (row) |value| value.finishAction(arena, if (err == error.Cancelled or cancel.load(.acquire)) .cancelled else .failed);
         if (err == error.Cancelled) {
             debug_trace.logf("mcp-call", "request={s} dropped {s} while it ran: canceled", .{ request_id, @tagName(operation) });
@@ -1751,6 +1782,18 @@ fn bashToolRowInfo(arena: Allocator, specs: tool_dispatch.Registry, operation: m
             .tool = "read_file",
             .action = try toolSpecRowAction(arena, specs, "read_file", try rowPath(arena, req.path)),
         },
+        .tty_start => |req| .{
+            .tool = "shell",
+            .action = try toolSpecRowAction(arena, specs, "shell", try rowPath(arena, req.command)),
+        },
+        .tty_send => |req| .{
+            .tool = "shell",
+            .action = try toolSpecRowAction(arena, specs, "shell", try rowPath(arena, req.session_id)),
+        },
+        .tty_stop => |req| .{
+            .tool = "shell",
+            .action = try toolSpecRowAction(arena, specs, "shell", try rowPath(arena, req.session_id)),
+        },
         .web_fetch => |req| blk: {
             // Redact credentials and signed query values before building any row or saved summary (RULES.md R1.8, R4.8).
             const display_url = try text_utils.redactUrlForDisplay(arena, req.url);
@@ -1773,9 +1816,22 @@ fn executeBridgeBashToolOperation(
     tool_call: ToolCall,
     usage: ?*BridgeUsage,
     images: ?*BridgeImages,
+    execution_authority: ?command_admission.ToolExecutionAuthority,
     cancel: *std.atomic.Value(bool),
 ) anyerror!mcp_call_capability.CallOutcome {
     return switch (operation) {
+        .tty_start => if (comptime tool_bridge.supported)
+            runBridgeTty(ctx, arena, tool_call, .start, execution_authority, cancel)
+        else
+            .{ .status = .failed, .bytes = mcp_call_capability.file_tool_unavailable_text },
+        .tty_send => if (comptime tool_bridge.supported)
+            runBridgeTty(ctx, arena, tool_call, .send, execution_authority, cancel)
+        else
+            .{ .status = .failed, .bytes = mcp_call_capability.file_tool_unavailable_text },
+        .tty_stop => if (comptime tool_bridge.supported)
+            runBridgeTty(ctx, arena, tool_call, .stop, execution_authority, cancel)
+        else
+            .{ .status = .failed, .bytes = mcp_call_capability.file_tool_unavailable_text },
         .skill_list => runBridgeSkillList(ctx, arena),
         .skill_open => |req| runBridgeSkillOpen(ctx, arena, req, cancel),
         .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close => runBridgeAgentCall(ctx, arena, tool_call, cancel),
@@ -1892,6 +1948,91 @@ fn runBridgeView(
         .status = .ok,
         .bytes = try arena.print("viewed {f} ({s}, {d} bytes)", .{ text_utils.terminalSafe(path), image.mime_type, size }),
     };
+}
+
+const tty_no_saved_session_text = "this run has no saved session, so a terminal cannot outlive one bash call. Run the program in one bash call without tty, or use fx ask in a saved session.";
+
+fn ttyLimitText(arena: Allocator, what: []const u8, limit_bytes: usize) Allocator.Error![]const u8 {
+    return arena.print("a tty {s} is at most {d} KiB. Send less, or give the program the rest from a file.", .{ what, limit_bytes / 1024 });
+}
+
+fn ttyNotRunningText(arena: Allocator, session_id: []const u8) Allocator.Error![]const u8 {
+    return arena.print("no running terminal session has the ID {f}. Start one with fx tool tty start CMD, and use the ID it prints.", .{text_utils.terminalSafe(session_id)});
+}
+
+const TtyOp = enum { start, send, stop };
+
+/// Runs a bridged `fx tool tty` request as the shell tool runs its run,
+/// interact, or stop, with the same decode and validation. The admission's
+/// execution authority is the one a tty start needs.
+fn runBridgeTty(
+    ctx: Context,
+    arena: Allocator,
+    tool_call: ToolCall,
+    op: TtyOp,
+    execution_authority: ?command_admission.ToolExecutionAuthority,
+    cancel: *std.atomic.Value(bool),
+) anyerror!mcp_call_capability.CallOutcome {
+    var dispatch_ctx = typedDispatchContextForCall(ctx, arena, tool_call);
+    dispatch_ctx.cancel_flag = cancel;
+    dispatch_ctx.execution_authority = execution_authority;
+    const decoded = try shell_impl.decode(dispatch_ctx, tool_call.arguments_json);
+    var tool_input = switch (decoded) {
+        .failure => |reason| return .{ .status = .tool_error, .bytes = reason },
+        .input => |value| value,
+    };
+    defer tool_input.deinit(arena);
+    if (try shell_impl.validate(dispatch_ctx, tool_input)) |reason| return .{ .status = .tool_error, .bytes = reason };
+    var session: shell_impl.BridgeTty = .{};
+    var result = try shell_impl.callBridgedTty(dispatch_ctx, tool_input, &session);
+    defer result.deinit(dispatch_ctx.allocator);
+    // A start or send whose program exited non-zero is a failure to the shell tool, but the
+    // terminal still answered: its ID, last output, and exit code are the reply. A stop never
+    // reports a session on failure, since its ID is the request's own.
+    const answered = op != .stop and session.session_id.len != 0;
+    switch (result) {
+        .success => {},
+        .failure => |text| if (!answered) return .{ .status = .tool_error, .bytes = try arena.dupe(u8, text) },
+        .rich => return .{ .status = .failed, .bytes = "the shell tool gave a result fx cannot show." },
+    }
+    if (op != .stop and !answered) return .{ .status = .failed, .bytes = "the terminal did not report its screen." };
+    return ttyOutcome(arena, op, session);
+}
+
+/// The reply a tty start, send, or stop gives. A start prints its ID and the
+/// screen; a send prints the screen; a stop prints one line. The notice,
+/// on stderr, says whether the session runs, exited, or was stopped.
+fn ttyOutcome(arena: Allocator, op: TtyOp, session: shell_impl.BridgeTty) !mcp_call_capability.CallOutcome {
+    const id = text_utils.terminalSafe(session.session_id);
+    if (op == .stop) return .{
+        .status = .ok,
+        .bytes = try arena.print("stopped {f}", .{id}),
+        .notice = try arena.print("{f} stopped", .{id}),
+    };
+    const screen = try terminalSafeScreen(arena, session.screen);
+    const notice = if (session.running)
+        try arena.print("{f} is running", .{id})
+    else if (session.exit_code) |code|
+        try arena.print("{f} exited with code {d}", .{ id, code })
+    else
+        try arena.print("{f} exited", .{id});
+    return .{
+        .status = .ok,
+        .bytes = if (op == .start) try arena.print("{f}\n{s}", .{ id, screen }) else screen,
+        .notice = notice,
+    };
+}
+
+/// The screen with its line breaks kept, and each line made terminal-safe (R4.6).
+fn terminalSafeScreen(arena: Allocator, screen: []const u8) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, screen, " \r\n"), '\n');
+    var first = true;
+    while (lines.next()) |line| : (first = false) {
+        if (!first) try out.writer.writeByte('\n');
+        try out.writer.print("{f}", .{text_utils.terminalSafe(line)});
+    }
+    return out.written();
 }
 
 /// The longest magic number the image module checks ends within this many bytes.
@@ -2185,10 +2326,16 @@ fn nestedReviewTurn(ctx: Context, arena: Allocator, call: ToolCall) !permission_
 }
 
 const NestedCheck = union(enum) {
-    /// The context the call runs in.
-    allow: Context,
+    /// The context the call runs in, and the admission's execution authority for it.
+    allow: NestedAllow,
     /// Why not, for the model.
     deny: []const u8,
+};
+
+const NestedAllow = struct {
+    ctx: Context,
+    /// Null when the admission gives the call no execution authority.
+    execution_authority: ?command_admission.ToolExecutionAuthority,
 };
 
 /// The permission check of a call the agent makes through another tool, a
@@ -2229,7 +2376,7 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mc
     const outcome = try tool_admission.requestPermissionOutcome(check.admissionInput(), arena, call, ctx.permission_mode, ctx.session_grants);
     if (!outcome.decision.isDenied() and outcome.tool_failure == null) {
         check.tool_registry = ctx.tool_registry;
-        return .{ .allow = check };
+        return .{ .allow = .{ .ctx = check, .execution_authority = outcome.execution_authority } };
     }
     if (outcome.tool_failure orelse outcome.feedback) |message| return .{ .deny = message };
     // Say why, as a direct call would: a held review's reason and advice tell
@@ -2368,7 +2515,7 @@ fn runBridgeCall(
             const authority: *BridgeAuthority = @ptrCast(@alignCast(prepared));
             return switch (authority.*) {
                 .file => |*file_auth| runBridgeFileCall(state.runtime, arena, request_id, file_auth, cancel),
-                .bash_tool => |*tool_auth| runBridgeBashToolCall(tool_auth.ctx, arena, request_id, tool_auth.operation, tool_auth.tool_call, tool_auth.refusal, tool_auth.usage, tool_auth.images, cancel),
+                .bash_tool => |*tool_auth| runBridgeBashToolCall(tool_auth.ctx, arena, request_id, tool_auth.operation, tool_auth.tool_call, tool_auth.refusal, tool_auth.usage, tool_auth.images, tool_auth.execution_authority, cancel),
             };
         }
     }
@@ -3282,6 +3429,129 @@ test "a bridged view's over-limit error names the path terminal-safely, with no 
     try std.testing.expect(std.mem.find(u8, outcome.bytes, "read_file") == null);
     try std.testing.expect(std.mem.find(u8, outcome.bytes, "<path>") == null);
     try std.testing.expect(std.mem.find(u8, outcome.bytes, "<content>") == null);
+}
+
+/// Runs one bridged bash request of any kind as the bash tool's call does, and returns its
+/// outcome. The outcome lives in `arena`.
+fn runBridgeBashRequest(
+    alloc: Allocator,
+    arena: Allocator,
+    workspace: []const u8,
+    operation: mcp_call_capability.BashToolRequest,
+) !mcp_call_capability.CallOutcome {
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var rt = TestRuntime{ .workspace_root = workspace, .permission_mode = .yolo, .nested_tool_registry = test_builtin_tools.registry };
+    defer rt.deinit(alloc);
+    var images = BridgeImages{ .images = .{ .alloc = alloc } };
+    defer images.deinit();
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true, .images = &images };
+    const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-81", operation)) {
+        .allow => |value| value,
+        .deny => return error.TestExpectedAllow,
+    };
+    return runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-81", "shell", "", allowed, &cancel);
+}
+
+test "a bridged tty start with no saved session is refused with the next step, before its permission check" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    const outcome = try runBridgeBashRequest(alloc, arena, workspace, .{ .tty_start = .{ .command = "sh -c 'read x'", .cwd = workspace } });
+
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, outcome.status);
+    try std.testing.expect(std.mem.find(u8, outcome.bytes, "no saved session") != null);
+    try std.testing.expect(std.mem.find(u8, outcome.bytes, "one bash call") != null);
+}
+
+test "a bridged tty start over the 64 KiB command limit is refused, and so is keys over the 64 KiB write limit" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const long = try alloc.alloc(u8, 64 * 1024 + 1);
+    defer alloc.free(long);
+    @memset(long, 'x');
+
+    const started = try runBridgeBashRequest(alloc, arena, workspace, .{ .tty_start = .{ .command = long, .cwd = workspace } });
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, started.status);
+    try std.testing.expect(std.mem.find(u8, started.bytes, "64 KiB") != null);
+
+    const sent = try runBridgeBashRequest(alloc, arena, workspace, .{ .tty_send = .{ .session_id = "shell-missing", .keys = long } });
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, sent.status);
+    try std.testing.expect(std.mem.find(u8, sent.bytes, "64 KiB") != null);
+}
+
+test "a bridged tty send to an ID with no running session is refused, with the next step" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    const outcome = try runBridgeBashRequest(alloc, arena, workspace, .{ .tty_send = .{ .session_id = "shell-missing", .keys = "x" } });
+
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, outcome.status);
+    try std.testing.expect(std.mem.find(u8, outcome.bytes, "no running terminal session") != null);
+    try std.testing.expect(std.mem.find(u8, outcome.bytes, "fx tool tty start") != null);
+}
+
+test "a nested tty start that the admission allows carries the admission's execution authority" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var rt = TestRuntime{ .workspace_root = workspace, .permission_mode = .yolo, .nested_tool_registry = test_builtin_tools.registry };
+    defer rt.deinit(alloc);
+    const call = try bash_tool_requests.toolCall(arena, "fx-mcp-call-82", .{ .tty_start = .{ .command = "sh -c 'read x'", .cwd = workspace } }, "");
+
+    const checked = try checkNestedCall(rt.context(), arena, call, null);
+
+    switch (checked) {
+        .allow => |allowed| try std.testing.expect(allowed.execution_authority != null),
+        .deny => return error.TestExpectedAllow,
+    }
+}
+
+test "a tty reply's stdout leads with its ID and then the terminal-safe screen, and its notice names the state" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const running = try ttyOutcome(arena, .start, .{ .session_id = "shell-abc", .running = true, .exit_code = null, .screen = "ready \x1b[31mred\x1b[0m\nline two" });
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, running.status);
+    try std.testing.expect(std.mem.startsWith(u8, running.bytes, "shell-abc\n"));
+    try std.testing.expect(std.mem.find(u8, running.bytes, "\x1b") == null);
+    try std.testing.expect(std.mem.find(u8, running.bytes, "line two") != null);
+    try std.testing.expectEqualStrings("shell-abc is running", running.notice.?);
+
+    const ended = try ttyOutcome(arena, .send, .{ .session_id = "shell-abc", .running = false, .exit_code = 3, .screen = "" });
+    try std.testing.expectEqualStrings("", ended.bytes);
+    try std.testing.expectEqualStrings("shell-abc exited with code 3", ended.notice.?);
+
+    const stopped = try ttyOutcome(arena, .stop, .{ .session_id = "shell-abc", .running = false, .exit_code = null, .screen = "" });
+    try std.testing.expectEqualStrings("stopped shell-abc", stopped.bytes);
 }
 
 test "images taken from a bridged view stay valid after its BridgeImages is deinitialized" {

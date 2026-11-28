@@ -720,11 +720,13 @@ fn sessionEnvScript(alloc: std.mem.Allocator, dir: []const u8, fx_variables: []c
     return out.toOwnedSlice(alloc);
 }
 
-/// Appends the eight functions a program calls: `edit PATH` and `write PATH`
+/// Appends the functions a program calls: `edit PATH` and `write PATH`
 /// change files, `view PATH` attaches an image file, `ask QUESTION` asks the person, `skill` and `agent` run `fx tool skill` and `fx tool agent`, and
-/// `web URL` and `search QUERY` run `fx tool web` and `fx tool search`.
-/// Each runs as `'<fx>' tool <verb> "$@"`, and all eight are exported to child
-/// bash processes (`export -f edit write view ask skill agent web search`). They come after the saved
+/// `web URL` and `search QUERY` run `fx tool web` and `fx tool search`. `tty`
+/// runs `fx tool tty` for start, send, and stop, and the real `tty` utility for
+/// any other use.
+/// Each runs as `'<fx>' tool <verb> "$@"`, and all of them are exported to child
+/// bash processes (`export -f edit write view ask skill agent web search tty`). They come after the saved
 /// state loads, so they win over a saved definition with the same name, and the
 /// save skips them (`body_after_skip`), so they never reach the state.
 fn appendFxFunctions(alloc: std.mem.Allocator, out: *std.ArrayList(u8), fx_binary: []const u8) !void {
@@ -736,7 +738,12 @@ fn appendFxFunctions(alloc: std.mem.Allocator, out: *std.ArrayList(u8), fx_binar
         try out.appendSlice(alloc, verb);
         try out.appendSlice(alloc, " \"$@\"; }\n");
     }
-    try out.appendSlice(alloc, "builtin export -f edit write view ask skill agent web search\n");
+    // `tty` passes start, send, and stop to fx and runs the real utility for
+    // every other use, such as `tty -s`.
+    try out.appendSlice(alloc, "tty() { case \"$1\" in start|send|stop) ");
+    try appendQuotedWord(alloc, out, &.{fx_binary});
+    try out.appendSlice(alloc, " tool tty \"$@\" ;; *) command tty \"$@\" ;; esac; }\n");
+    try out.appendSlice(alloc, "builtin export -f edit write view ask skill agent web search tty\n");
 }
 
 /// The kind of the entry `name` in `folder`, without following a link, or null
@@ -960,7 +967,7 @@ const body_after_skip =
     \\      {
     \\        for __fx_name in $(\builtin compgen -A function); do
     \\          case $__fx_name in
-    \\            __fx_*|alias|builtin|cd|command|declare|eval|exec|exit|printf|set|shopt|source|trap|unalias|unset|edit|write|view|ask|skill|agent|web|search|.) builtin continue ;;
+    \\            __fx_*|alias|builtin|cd|command|declare|eval|exec|exit|printf|set|shopt|source|trap|unalias|unset|edit|write|view|ask|skill|agent|web|search|tty|.) builtin continue ;;
     \\          esac
     \\          builtin declare -f "$__fx_name"
     \\        done
@@ -1089,13 +1096,22 @@ test "the no-save folder is out/ in the session folder, made on first use, and r
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().openDir(io, out, .{}));
 }
 
+test "the bash script defines tty to pass start, send, and stop to fx, and keeps the tty utility for the rest" {
+    const script = try sessionEnvScript(std.testing.allocator, "/tmp/fx-tty", &test_fx_variables, test_fx_binary);
+    defer std.testing.allocator.free(script);
+    try std.testing.expect(std.mem.find(u8, script, "tty() { case \"$1\" in start|send|stop) ") != null);
+    try std.testing.expect(std.mem.find(u8, script, "tool tty \"$@\" ;; *) command tty \"$@\" ;; esac; }") != null);
+    try std.testing.expect(std.mem.find(u8, script, "builtin export -f edit write view ask skill agent web search tty\n") != null);
+    try std.testing.expect(std.mem.find(u8, script, "unset|edit|write|view|ask|skill|agent|web|search|tty|.) builtin continue") != null);
+}
+
 test "the bash script defines view as the other fx tool functions are defined, and exports it" {
     const script = try sessionEnvScript(std.testing.allocator, "/tmp/fx-view", &test_fx_variables, test_fx_binary);
     defer std.testing.allocator.free(script);
     try std.testing.expect(std.mem.find(u8, script, "view() { ") != null);
     try std.testing.expect(std.mem.find(u8, script, "tool view \"$@\"; }") != null);
-    try std.testing.expect(std.mem.find(u8, script, "builtin export -f edit write view ask skill agent web search\n") != null);
-    try std.testing.expect(std.mem.find(u8, script, "unset|edit|write|view|ask|skill|agent|web|search|.) builtin continue") != null);
+    try std.testing.expect(std.mem.find(u8, script, "builtin export -f edit write view ask skill agent web search tty\n") != null);
+    try std.testing.expect(std.mem.find(u8, script, "unset|edit|write|view|ask|skill|agent|web|search|tty|.) builtin continue") != null);
 }
 
 test "the bash script keeps the reviewed bytes" {
@@ -1104,7 +1120,7 @@ test "the bash script keeps the reviewed bytes" {
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(script, &digest, .{});
     const hex = std.fmt.bytesToHex(digest, .lower);
-    try std.testing.expectEqualStrings("5c5c4f93c76ad06ab15efe386c3675fa0c70c78a64ed363b8bafa68c52e4d5a4", &hex);
+    try std.testing.expectEqualStrings("99ae3d5d32b78ecbae74c8749b242f09cd9fe8ed6ad8ddf19aecf14dd68c8281", &hex);
 }
 
 /// Writes an executable shell script at `path` that prints its arguments, standing

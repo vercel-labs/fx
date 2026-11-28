@@ -563,7 +563,7 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
     // are denied as the core's deny, and the client is told why.
     const file_refused = switch (request.operation) {
         .edit, .write => registration.capability.authorize_file_fn == null,
-        .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search, .view, .ask => registration.capability.authorize_bash_tool_fn == null,
+        .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search, .view, .ask, .tty_start, .tty_send, .tty_stop => registration.capability.authorize_bash_tool_fn == null,
         .call, .list, .search, .help => false,
     };
     // A question holds the prompt lock from its admission until its request ends, so the
@@ -574,7 +574,7 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
     if (holds_prompt) bridge.prompt.lockUncancelable(io);
     defer if (holds_prompt) bridge.prompt.unlock(io);
     const authorization: capability_mod.Authorization = if (file_refused) .{ .deny = refusalMessage(.file_tool_unavailable) } else switch (request.operation) {
-        .call, .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search, .view, .ask => authorizeGated(io, registration, work.id, arena, request_id, request.operation, holds_prompt),
+        .call, .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search, .view, .ask, .tty_start, .tty_send, .tty_stop => authorizeGated(io, registration, work.id, arena, request_id, request.operation, holds_prompt),
         .list, .search, .help => .{ .allow = .{} },
     };
     bridge.mutex.lockUncancelable(io);
@@ -655,6 +655,9 @@ fn authorizeGated(
         .web_search => |value| registration.capability.authorizeBashTool(arena, request_id, .{ .web_search = value }),
         .view => |value| registration.capability.authorizeBashTool(arena, request_id, .{ .view = value }),
         .ask => |value| registration.capability.authorizeBashTool(arena, request_id, .{ .ask = value }),
+        .tty_start => |value| registration.capability.authorizeBashTool(arena, request_id, .{ .tty_start = value }),
+        .tty_send => |value| registration.capability.authorizeBashTool(arena, request_id, .{ .tty_send = value }),
+        .tty_stop => |value| registration.capability.authorizeBashTool(arena, request_id, .{ .tty_stop = value }),
         .list, .search, .help => unreachable, // lookups have no permission check
     };
     return checked catch |err| .{ .deny = arena.print("The permission check for {f} failed: {s}", .{ text_utils.terminalSafe(operation.subject()), @errorName(err) }) catch "The permission check failed." };
@@ -673,7 +676,7 @@ fn runOperation(
     return switch (operation) {
         .call => |value| capability.call(arena, request_id, value.tool, value.arguments_json, allowed, cancel),
         // A gated bash-tool operation's authority holds its call, so tool and arguments are empty.
-        .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search, .view, .ask => capability.call(arena, request_id, operation.subject(), "", allowed, cancel),
+        .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search, .view, .ask, .tty_start, .tty_send, .tty_stop => capability.call(arena, request_id, operation.subject(), "", allowed, cancel),
         .list, .search, .help => unreachable, // answered by the lookup above
     };
 }

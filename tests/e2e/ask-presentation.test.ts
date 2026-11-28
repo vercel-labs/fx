@@ -4456,3 +4456,244 @@ describe("slice 6 break-it", () => {
 });
 
 
+
+describe("slice 9: fx tool tty", () => {
+  const BASH_SETTING = ["--config", "experimental.bash_tool=true"];
+  const FX = JSON.stringify(FX_BIN);
+  const TTY_TIMEOUT = 60_000;
+
+  // The terminal ID a start printed on its first line, read from its tool result.
+  function ttyIdFrom(body: string, callId: string): string {
+    const id = /shell-[A-Za-z0-9_-]+/.exec(toolResultText(body, callId))?.[0];
+    if (!id) throw new Error(`no terminal ID in the ${callId} result`);
+    return id;
+  }
+
+  function bodyWith(gateway: { requests: Array<{ body: string }> }, marker: string): string {
+    const request = gateway.requests.find((item) => item.body.includes(marker));
+    if (!request) throw new Error(`no request carries ${marker}`);
+    return request.body;
+  }
+
+  test("start, send, and stop drive one program across three bash calls", async () => {
+    const root = createRoot();
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes('"name":"permission_decision"')) return fakeGatewayPermissionDecision("clear");
+      if (body.includes('"toolCallId":"b_stop"')) return fakeGatewayFinalText("Stopped.\n");
+      if (body.includes('"toolCallId":"b_send"')) {
+        return fakeGatewayToolCall("b_stop", "bash", { command: `${FX} tool tty stop ${ttyIdFrom(body, "b_start")}; echo "exit=$?"` });
+      }
+      if (body.includes('"toolCallId":"b_start"')) {
+        return fakeGatewayToolCall("b_send", "bash", { command: `${FX} tool tty send ${ttyIdFrom(body, "b_start")} $'hi\\n'; echo "exit=$?"` });
+      }
+      return fakeGatewayToolCall("b_start", "bash", { command: `${FX} tool tty start 'read x; echo got:$x; read y'; echo "exit=$?"` });
+    });
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--auto", ...BASH_SETTING, "Drive the program."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TTY_TIMEOUT,
+    });
+
+    expect(result.code).toBe(0);
+    const started = toolResultText(bodyWith(gateway, '"toolCallId":"b_send"'), "b_start");
+    expect(started).toContain("shell-");
+    expect(started).toContain("exit=0");
+    const sent = toolResultText(bodyWith(gateway, '"toolCallId":"b_stop"'), "b_send");
+    expect(sent).toContain("got:hi");
+    expect(sent).toContain("exit=0");
+    const stopped = toolResultText(bodyWith(gateway, '"toolCallId":"b_stop"'), "b_stop");
+    expect(stopped).toContain("stopped shell-");
+    expect(stopped).toContain("exit=0");
+  }, TTY_TIMEOUT);
+
+  test("the auto-mode review of a send carries the session's launch command, ID, and screen", async () => {
+    const root = createRoot();
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes('"name":"permission_decision"')) return fakeGatewayPermissionDecision("clear");
+      if (body.includes('"toolCallId":"b_send"')) return fakeGatewayFinalText("Sent.\n");
+      if (body.includes('"toolCallId":"b_start"')) {
+        return fakeGatewayToolCall("b_send", "bash", { command: `${FX} tool tty send ${ttyIdFrom(body, "b_start")} $'hi\\n'; echo "exit=$?"` });
+      }
+      return fakeGatewayToolCall("b_start", "bash", { command: `${FX} tool tty start 'printf PROMPT-ZQ-; read x; echo got:$x; read y'; echo "exit=$?"` });
+    });
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--auto", ...BASH_SETTING, "Send a line."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TTY_TIMEOUT,
+    });
+
+    expect(result.code).toBe(0);
+    const id = ttyIdFrom(bodyWith(gateway, '"toolCallId":"b_send"'), "b_start");
+    const sendReview = gateway.classifierRequests.find(
+      (item) => item.body.includes('"name":"permission_decision"') && item.body.includes("action: shell_input"),
+    );
+    expect(sendReview).toBeDefined();
+    expect(sendReview!.body).toContain(`receiver_session_id: ${id}`);
+    expect(sendReview!.body).toContain("receiver_launch_command: printf PROMPT-ZQ-; read x; echo got:$x; read y");
+    expect(sendReview!.body).toContain("receiver_screen_untrusted: ");
+    expect(sendReview!.body).toContain("PROMPT-ZQ-");
+  }, TTY_TIMEOUT);
+
+  test("a send to a terminal whose program ended exits 6 with the next step", async () => {
+    const root = createRoot();
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes('"toolCallId":"b_again"')) return fakeGatewayFinalText("Refused.\n");
+      if (body.includes('"toolCallId":"b_send"')) {
+        return fakeGatewayToolCall("b_again", "bash", { command: `${FX} tool tty send ${ttyIdFrom(body, "b_start")} $'x\\n'; echo "exit=$?"` });
+      }
+      if (body.includes('"toolCallId":"b_start"')) {
+        return fakeGatewayToolCall("b_send", "bash", { command: `${FX} tool tty send ${ttyIdFrom(body, "b_start")} $'hi\\n'; echo "exit=$?"` });
+      }
+      return fakeGatewayToolCall("b_start", "bash", { command: `${FX} tool tty start 'read x'; echo "exit=$?"` });
+    });
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--auto", ...BASH_SETTING, "Send twice."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TTY_TIMEOUT,
+    });
+
+    expect(result.code).toBe(0);
+    const again = toolResultText(bodyWith(gateway, '"toolCallId":"b_again"'), "b_again");
+    expect(again).toContain("exit=6");
+    expect(again).toContain("no running terminal session");
+    expect(again).toContain("fx tool tty start");
+  }, TTY_TIMEOUT);
+
+  test("fx ask --no-save refuses tty start with exit 6 and the next step", async () => {
+    const root = createRoot();
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes('"name":"permission_decision"')) return fakeGatewayPermissionDecision("clear");
+      if (body.includes('"toolCallId":"b_start"')) return fakeGatewayFinalText("Refused.\n");
+      return fakeGatewayToolCall("b_start", "bash", { command: `${FX} tool tty start 'read x'; echo "exit=$?"` });
+    });
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--no-save", "--auto", ...BASH_SETTING, "Start a terminal."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TTY_TIMEOUT,
+    });
+
+    expect(result.code).toBe(0);
+    const out = toolResultText(bodyWith(gateway, '"toolCallId":"b_start"'), "b_start");
+    expect(out).toContain("exit=6");
+    expect(out).toContain("no saved session");
+    expect(out).toContain("one bash call");
+  }, TTY_TIMEOUT);
+
+  test("tty -s and a bare tty still run the real tty utility", async () => {
+    const root = createRoot();
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes('"name":"permission_decision"')) return fakeGatewayPermissionDecision("clear");
+      if (body.includes('"toolCallId":"b_tty"')) return fakeGatewayFinalText("Checked.\n");
+      return fakeGatewayToolCall("b_tty", "bash", { command: `tty -s </dev/null; echo "s=$?"; tty </dev/null; echo "bare=$?"` });
+    });
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--yolo", ...BASH_SETTING, "Check tty."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TTY_TIMEOUT,
+    });
+
+    expect(result.code).toBe(0);
+    const out = toolResultText(bodyWith(gateway, '"toolCallId":"b_tty"'), "b_tty");
+    expect(out).toContain("s=1");
+    expect(out).toContain("not a tty");
+    expect(out).toContain("bare=1");
+  }, TTY_TIMEOUT);
+
+  test("a subagent child starts a terminal and sends to it in its own bash calls", async () => {
+    const root = createRoot();
+    mkdirSync(join(root.home, ".fx", "agents", "helper"), { recursive: true });
+    writeFileSync(join(root.home, ".fx", "agents", "helper", "profile.json"), JSON.stringify({ description: "Helper agent" }));
+    mkdirSync(join(root.home, ".fx"), { recursive: true });
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { bash: "allow" } }));
+    let step = 0;
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes('"name":"permission_decision"')) return fakeGatewayPermissionDecision("clear");
+      if (!body.includes('"name":"subagent"')) {
+        if (body.includes('"toolCallId":"child_send"')) return fakeGatewayFinalText("CHILD_DONE");
+        if (body.includes('"toolCallId":"child_start"')) {
+          return fakeGatewayToolCall("child_send", "bash", { command: `${FX} tool tty send ${ttyIdFrom(body, "child_start")} $'hi\\n'; echo "exit=$?"` });
+        }
+        return fakeGatewayToolCall("child_start", "bash", { command: `${FX} tool tty start 'read x; echo got:$x; read y'; echo "exit=$?"` });
+      }
+      step += 1;
+      if (step === 1) return fakeGatewayToolCall("spawn", "subagent", { action: "message", agent: "helper", message: "run bash" });
+      if (step === 2) return fakeGatewayToolCall("wait_sub", "subagent", { action: "wait" });
+      return fakeGatewayFinalText("Subagent done.\n");
+    });
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--auto", ...BASH_SETTING, "Have the helper drive a terminal."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TTY_TIMEOUT,
+    });
+
+    expect(result.code).toBe(0);
+    const sent = toolResultText(bodyWith(gateway, '"toolCallId":"child_send"'), "child_send");
+    expect(sent).toContain("got:hi");
+    expect(sent).toContain("exit=0");
+  }, TTY_TIMEOUT);
+  test("a start whose program exits at once prints its ID and last output, and the notice names code 3", async () => {
+    const root = createRoot();
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes('"toolCallId":"b_exit"')) return fakeGatewayFinalText("Exited.\n");
+      return fakeGatewayToolCall("b_exit", "bash", { command: `${FX} tool tty start 'echo hi; exit 3'; echo "exit=$?"` });
+    });
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--auto", ...BASH_SETTING, "Start a short program."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TTY_TIMEOUT,
+    });
+
+    expect(result.code).toBe(0);
+    const out = toolResultText(bodyWith(gateway, '"toolCallId":"b_exit"'), "b_exit");
+    expect(out).toContain("shell-");
+    expect(out).toContain("hi");
+    expect(out).toContain("exited with code 3");
+    expect(out).toContain("exit=0");
+  }, TTY_TIMEOUT);
+
+  test("tty send with empty keys returns the screen with no review, and writes no input", async () => {
+    const root = createRoot();
+    let reviewsBeforeRead = -1;
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes('"toolCallId":"b_read"')) return fakeGatewayFinalText("Read.\n");
+      if (body.includes('"toolCallId":"b_start"')) {
+        reviewsBeforeRead = gateway.classifierRequests.length;
+        return fakeGatewayToolCall("b_read", "bash", { command: `${FX} tool tty send ${ttyIdFrom(body, "b_start")} ""; echo "exit=$?"` });
+      }
+      return fakeGatewayToolCall("b_start", "bash", { command: `${FX} tool tty start 'printf PROMPT-ZQ-; read x; echo got:$x; read y'; echo "exit=$?"` });
+    });
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--auto", ...BASH_SETTING, "Read the screen."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TTY_TIMEOUT,
+    });
+
+    expect(result.code).toBe(0);
+    const screen = toolResultText(bodyWith(gateway, '"toolCallId":"b_read"'), "b_read");
+    expect(screen).toContain("PROMPT-ZQ-");
+    expect(screen).not.toContain("got:");
+    expect(screen).toContain("exit=0");
+    // Auto mode reviews the bash program itself, so one review falls in this window. The send's
+    // own input review must not: an empty send writes nothing and asks nothing.
+    const during = gateway.classifierRequests.slice(reviewsBeforeRead);
+    expect(during).toHaveLength(1);
+    expect(during[0]!.body).toContain("tool tty send");
+    expect(during.some((item) => item.body.includes("action: shell_input"))).toBe(false);
+  }, TTY_TIMEOUT);
+});
