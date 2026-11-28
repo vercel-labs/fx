@@ -282,7 +282,7 @@ pub const UsageSnapshot = struct {
             .ready, .fetching => try out.writer.writeAll("null"),
         }
         try out.writer.writeAll(",\"fetched_at_ms\":");
-        if (s.fetchedAtMs()) |ms| try out.writer.print("{d}", .{ms}) else try out.writer.writeAll("null");
+        if (s.fetchedAtMsFor(self.period)) |ms| try out.writer.print("{d}", .{ms}) else try out.writer.writeAll("null");
         try out.writer.writeAll(",\"budget\":");
         if (v.budget) |b| {
             try out.writer.print("{{\"limit\":{d},\"spent\":{d},\"period\":", .{ b.limit, b.spent });
@@ -4979,4 +4979,51 @@ test "status omits Vercel AI Gateway when only Google plan or key is connected" 
     const configured_text = try configured_and_google.renderText(alloc);
     defer alloc.free(configured_text);
     try std.testing.expect(std.mem.find(u8, configured_text, "connected_providers=custom, Google\n") != null);
+}
+
+test "1874_U4: failed unarrived month with no cache renders no updated timestamp in text or JSON" {
+    const alloc = std.testing.allocator;
+    const now: i64 = 20737 * std.time.ms_per_day + 15 * std.time.ms_per_hour + 30 * std.time.ms_per_min;
+    const entry: usage.cache.Entry = .{
+        .today = .{
+            .day = 20737,
+            .at_ms = now,
+            .models = &.{.{ .model = "provider/today", .totals = .{ .request_count = 2, .total_cost = 0.5 } }},
+        },
+    };
+    const available: usage.view.Availability = .{ .days_7 = false, .month = false };
+    var views: [usage.Period.all.len]usage.View = undefined;
+    var built: usize = 0;
+    var views_owned = true;
+    errdefer if (views_owned) for (views[0..built]) |*v| v.deinit();
+    for (usage.Period.all, 0..) |period, i| {
+        views[i] = try usage.view.buildParts(alloc, entry, period, now, available);
+        built += 1;
+    }
+    var snapshot: usage.Snapshot = .{
+        .arena = std.heap.ArenaAllocator.init(alloc),
+        .views = views,
+        .status = .{ .failed = .server },
+        .label = "",
+        .now_ms = now,
+    };
+    views_owned = false;
+    defer snapshot.deinit();
+
+    const contract: UsageSnapshot = .{ .snapshot = &snapshot, .period = .month };
+    const text = try contract.render(alloc, .text);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.startsWith(u8, text, "Usage (month, UTC) from AI Gateway\nRefresh failed:"));
+    try std.testing.expect(std.mem.find(u8, text, ", updated ") == null);
+    try std.testing.expect(std.mem.find(u8, text, "Spend         $0.0000\n") != null);
+
+    const json = try contract.render(alloc, .json);
+    defer alloc.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings("month", root.get("period").?.string);
+    try std.testing.expectEqualStrings("failed", root.get("status").?.string);
+    try std.testing.expect(root.get("fetched_at_ms").? == .null);
+    try std.testing.expectEqual(@as(usize, 0), root.get("models").?.array.items.len);
 }

@@ -697,4 +697,75 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
     },
     TIMEOUT,
   );
+
+  test(
+    "1874_E1: /usage keeps cached 7d and month from an earlier UTC day when today arrives and 7d/month fail",
+    async () => {
+      const DAY_MS = 24 * 60 * 60 * 1000;
+      const YESTERDAY_MS = USAGE_NOW_MS - DAY_MS;
+      const YESTERDAY = utcDate(YESTERDAY_MS);
+      const root = mkdtempSync(join(tmpdir(), "fx-tui-usage-keep-cached-"));
+      const home = join(root, "home");
+      mkdirSync(home);
+      const clock = join(root, "clock");
+      writeUsageClock(clock, YESTERDAY_MS);
+
+      let failDay2 = false;
+      const fake = usageFake({
+        report: (from) => {
+          if (!failDay2) {
+            if (from === YESTERDAY) {
+              return [{ model: "provider/yday", request_count: 1, input_tokens: 10, output_tokens: 5, total_cost: 1.0 }];
+            }
+            if (from === "2026-10-05") {
+              return [{ model: "provider/week-cached", request_count: 5, input_tokens: 50, output_tokens: 20, total_cost: 10.0 }];
+            }
+            if (from === "2026-10-01") {
+              return [{ model: "provider/month-cached", request_count: 15, input_tokens: 150, output_tokens: 60, total_cost: 30.0 }];
+            }
+          } else {
+            if (from === TODAY) {
+              return [{ model: "provider/today", request_count: 2, input_tokens: 10, output_tokens: 5, total_cost: 0.5 }];
+            }
+            return new Response("gateway error", { status: 500 });
+          }
+          return [];
+        },
+      });
+      const gateway = startFakeGateway([], { usage: fake.handler });
+      stop = () => {
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      };
+      const env = {
+        ...usageEnv(gateway.baseUrl, clock),
+        HOME: realpathSync(home),
+        AI_GATEWAY_API_KEY: "e2e-usage-key",
+        VERCEL_OIDC_TOKEN: undefined,
+      };
+
+      const seedProc = Bun.spawn([FX_BIN, "usage", "--period", "month"], {
+        env,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [seedOut, seedCode] = await Promise.all([new Response(seedProc.stdout).text(), seedProc.exited]);
+      expect(seedCode).toBe(0);
+      expect(seedOut).toContain("provider/month-cached");
+
+      writeUsageClock(clock, USAGE_NOW_MS);
+      failDay2 = true;
+
+      session = await TmuxSession.create({ env });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/usage");
+      const pane = await session.waitForText("AI Gateway error", TIMEOUT);
+      expect(pane).toMatch(/today\s+\$0\.5000\s+2\s/);
+      expect(pane).toMatch(/7d\s+\$10\.00\s+5\s/);
+      expect(pane).toMatch(/month\s+\$30\.00\s+15\s/);
+      expect(pane).toContain("provider/month-cached");
+      expect(pane).not.toContain("month usage unavailable");
+    },
+    TIMEOUT * 2,
+  );
 });
