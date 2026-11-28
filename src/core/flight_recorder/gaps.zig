@@ -95,7 +95,11 @@ pub const Summary = struct {
             else => return err,
         };
         defer gpa.free(bytes);
+        return parse(gpa, bytes);
+    }
 
+    /// Parses the bytes of a summary file. It refuses them as `load` does, and never reads past them.
+    pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) !Summary {
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         // The version is read first, so a newer layout is refused even when its other fields do not parse as ours.
@@ -176,6 +180,7 @@ pub const Summary = struct {
             .permissions = .fromMode(0o600),
         });
         var renamed = false;
+        // A temporary file left behind is never read as the summary, and the next write replaces it, so a failed delete is harmless.
         defer if (!renamed) dir.deleteFile(io, tmp_file_name) catch {};
         defer file.close(io);
 

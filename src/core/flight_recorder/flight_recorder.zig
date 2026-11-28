@@ -333,6 +333,7 @@ test "cap writes the summary before unlinking oldest sealed segment and never re
         checked: bool = false,
         saw_seg_while_gap_present: bool = false,
         saw_open_present: bool = false,
+        names_segment_zero: bool = false,
 
         fn onGap(ctx: ?*anyopaque, gap_name: []const u8, seg_name: []const u8) void {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
@@ -340,6 +341,10 @@ test "cap writes the summary before unlinking oldest sealed segment and never re
             _ = self.dir.statFile(self.io, gap_name, .{}) catch return;
             _ = self.dir.statFile(self.io, seg_name, .{}) catch return;
             self.saw_seg_while_gap_present = true;
+            // The summary already counts segment 0 when the hook runs, before its file is unlinked.
+            var summary = gaps.Summary.load(testing.allocator, self.dir, self.io) catch return;
+            defer summary.deinit(testing.allocator);
+            self.names_segment_zero = summary.skips(0xDEF0, 0);
 
             var it = self.dir.iterate();
             while (it.next(self.io) catch null) |entry| {
@@ -379,6 +384,7 @@ test "cap writes the summary before unlinking oldest sealed segment and never re
     rec.stop();
 
     try testing.expect(probe.checked);
+    try testing.expect(probe.names_segment_zero);
     try testing.expect(probe.saw_seg_while_gap_present);
     try testing.expect(probe.saw_open_present);
 
@@ -740,7 +746,8 @@ test "eviction after drops keeps the dropped count in the summary" {
     var summary = try gaps.Summary.load(testing.allocator, tmp.dir, testing.io);
     defer summary.deinit(testing.allocator);
     try testing.expect(summary.segments >= 1);
-    try testing.expectEqual(@as(u64, 110), try accountedEvents(tmp.dir));
+    const accounted = try accountedEvents(tmp.dir);
+    try testing.expectEqual(@as(u64, 110), accounted);
 }
 
 test "a crash between the eviction summary and the unlink does not count a segment twice" {
@@ -1093,7 +1100,9 @@ test "events emitted before segment 0 exists are counted in stats once the start
     rec.inner.stop();
 
     // Segment 0 never existed, so no event reached a segment: the buffered ones are counted as dropped at stop.
-    try testing.expectEqual(emitted, rec.stats().startup_dropped);
+    const stats = rec.stats();
+    try testing.expect(stats.startup_dropped > 0);
+    try testing.expectEqual(emitted, stats.startup_dropped);
 }
 
 test "a full segment keeps its offset within one frame of capacity and its committed frames intact" {
