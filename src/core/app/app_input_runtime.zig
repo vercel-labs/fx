@@ -17883,6 +17883,42 @@ test "app_input_runtime decoded paste zeroes auth code paste buffer on invalid i
     }
 }
 
+test "app_input_runtime bracketed control-only paste into auth code entry traces the drop and keeps the secret zeroed" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "auth-code-control-paste.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try enterPendingDecodedTestSignIn(&app, alloc);
+    try std.testing.expect(app.auth.toggleSignInCodeEntry());
+
+    // The rejected code leaves retained, zeroed capacity for the control-only paste to reuse.
+    try feedRoutingBytes(&app, "\x1b[200~bad code\x1b[201~");
+    try feedRoutingBytes(&app, "\x1b[200~\x01\x02\x1b[201~");
+
+    try std.testing.expectEqual(@as(usize, 0), app.auth.sign_in_code_input.items.len);
+    try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
+    try std.testing.expectEqualStrings("The authorization code is invalid.", app.notice_body.items);
+    try std.testing.expect(app.input_runtime.paste.buffer.capacity > 0);
+    for (app.input_runtime.paste.buffer.allocatedSlice()) |byte| {
+        try std.testing.expectEqual(@as(u8, 0), byte);
+    }
+    debug_trace.shutdown();
+
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "authorization code paste dropped bytes=2 reason=unsupported_bytes") != null);
+}
+
 test "app_input_runtime mouse and paste ingress update the idle upgrade quiet timestamp" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);

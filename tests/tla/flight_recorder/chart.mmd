@@ -1,5 +1,5 @@
 %% Always-on mmap flight recorder lifecycle (FlightRecorder.tla, design-mmap).
-%% design-mmap passes all invariants (R1-R8, EvictOnlySealed, OneSwitchPerSegment) across 16,666,683 distinct states.
+%% design-mmap passes all invariants (R1-R8, EvictOnlySealed, OneSwitchPerSegment, CapNeverWedged, NoDoubleCount) across 18,232,973 distinct states.
 stateDiagram-v2
     state "Session open, producers idle" as Open
     state "Switching full segment (current CAS pending)" as Switching
@@ -17,12 +17,12 @@ stateDiagram-v2
     Switching --> ClearingNext : CAS wins on current (next equals current)
     Switching --> Open : CAS loses on current (retry in new segment)
     ClearingNext --> Open : CAS clears next to null (or leaves newer prealloc)
-    Open --> OffsetReserved : producer reserves offset by atomic add
+    Open --> OffsetReserved : producer checks cursor < cap and reserves offset
     OffsetReserved --> HeaderWritten : producer writes magic, length, and header CRC
     HeaderWritten --> Copied : producer copies event bytes
     Copied --> Open : producer writes commit word
-    Open --> Open : drop into current segment header without next ready, prealloc (next null or current), msync, or chat turn
-    Open --> Evicting : segments above cap (write durable gap record with frames, cuts, and segment drops first)
+    Open --> Open : drop into current segment header without advancing full cursor, prealloc (next null or current), msync, or chat turn
+    Open --> Evicting : segments plus summary above cap (atomically rewrite single summary with frames, cuts, drops, and evicted watermark first)
     Evicting --> Open : delete oldest sealed segment (no reserved frame inside)
     Open --> Exited : fx exits cleanly (seals non-empty next, discards empty next)
     ClearingNext --> Exited : fx exits cleanly (seals if another thread wrote frames)
@@ -32,9 +32,9 @@ stateDiagram-v2
     OffsetReserved --> Down : kill -9 or power loss (leaves zero hole)
     HeaderWritten --> Down : kill -9 or power loss mid-write
     Copied --> Down : kill -9 or power loss mid-write
-    Evicting --> Down : kill -9 or power loss (durable gap already written)
+    Evicting --> Down : kill -9 or power loss (summary already updated with evicted index)
     Exited --> Down : power loss before msync
-    Down --> Open : fx reopens (rescans past holes, cuts torn frames, records gaps and missing exits)
+    Down --> Open : fx reopens (skips segments <= instance evicted watermark, rescans past holes, cuts torn frames, records gaps and missing exits)
     Exited --> Open : fx reopens new instance
     Open --> Deleted : user deletes session
     Evicting --> Deleted : user deletes session
@@ -55,6 +55,9 @@ stateDiagram-v2
 %% - mutant-evict-without-gap breaks NoSilentLoss (R1): fill segments past cap -> Evict deletes segment 1 without gap -> kill -9 -> reopen.
 %% - mutant-delete-before-gap breaks NoSilentLoss (R1): fill segments past cap -> Evict deletes segment 1 before writing gap -> kill -9 -> reopen.
 %% - mutant-gap-without-drops breaks NoSilentLoss (R1): commit frame + drop in seg 1 -> Prealloc -> SwitchCurrent -> Evict writes gap omitting seg 1 drops -> EvictDeleteSeg -> CleanExit -> reopen (14 states).
+%% - mutant-gap-per-segment breaks CapNeverWedged (R3.7): two evictions leave 2 gap files + 1 unsealed segment over cap with nothing evictable (20 states).
+%% - mutant-reader-reads-evicted breaks NoDoubleCount (R1, R3.7): EvictWriteGap updates summary -> CleanExit before delete -> reopen reads seg 1 again (12 states).
+%% - mutant-cursor-wraps breaks NoSilentLoss (R1): full cursor drops and wraps to 0 -> next ReserveOffset overwrites slot 1 -> kill -9 -> reopen (6 states).
 %% - mutant-evict-open breaks EvictOnlySealed (R3.7): open 3rd segment (after crash/reopen) -> Evict picks unsealed or reserved-in-flight segment -> deletes it.
 %%
 %% Events this chart leaves out:
