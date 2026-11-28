@@ -44,7 +44,7 @@ pub fn loadFrom(
     try addFile(gpa, io, now, &probe, path);
     if (probe.bytes.items.len == 0) return error.SslCertFileUnusable;
     scan(bundle, gpa, io, now) catch |err| switch (err) {
-        error.Canceled => return err,
+        error.Canceled, error.OutOfMemory => return err,
         else => {
             bundle.deinit(gpa);
             bundle.* = .empty;
@@ -117,7 +117,12 @@ const test_ca_pem =
 
 fn emptyScan(_: *Bundle, _: std.mem.Allocator, _: std.Io, _: std.Io.Timestamp) Bundle.RescanError!void {}
 
+/// A blocked keychain or unreadable store: the system store cannot load.
 fn failingScan(_: *Bundle, _: std.mem.Allocator, _: std.Io, _: std.Io.Timestamp) Bundle.RescanError!void {
+    return error.AccessDenied;
+}
+
+fn outOfMemoryScan(_: *Bundle, _: std.mem.Allocator, _: std.Io, _: std.Io.Timestamp) Bundle.RescanError!void {
     return error.OutOfMemory;
 }
 
@@ -180,16 +185,34 @@ test "an SSL_CERT_FILE with no certificate is a named error" {
     );
 }
 
+test "a system scan that runs out of memory fails the load even with a good SSL_CERT_FILE" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try writeTestFile(&tmp, "ca.pem", test_ca_pem);
+    defer std.testing.allocator.free(path);
+
+    var bundle: Bundle = .empty;
+    defer bundle.deinit(std.testing.allocator);
+    try std.testing.expectError(
+        error.OutOfMemory,
+        loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, path, outOfMemoryScan),
+    );
+}
+
 test "no SSL_CERT_FILE, or an empty one, keeps the system store's result" {
     var bundle: Bundle = .empty;
     defer bundle.deinit(std.testing.allocator);
     try std.testing.expectError(
         error.OutOfMemory,
-        loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, null, failingScan),
+        loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, null, outOfMemoryScan),
     );
     try std.testing.expectError(
         error.OutOfMemory,
-        loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, "", failingScan),
+        loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, "", outOfMemoryScan),
+    );
+    try std.testing.expectError(
+        error.AccessDenied,
+        loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, null, failingScan),
     );
     try loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, null, emptyScan);
     try std.testing.expectEqual(@as(usize, 0), bundle.map.count());
