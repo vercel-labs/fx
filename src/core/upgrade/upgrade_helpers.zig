@@ -527,7 +527,7 @@ test "a fetched .sha256 file yields part of its text or nothing on fuzzed bytes"
         .corpus = &(@import("fuzz_seed").slices(.{
             text_utils.repeat("a", 64) ++ "  fx-linux-x86_64.tar.gz\n",
             text_utils.repeat("0", 64) ++ "\n",
-            "  \t" ++ text_utils.repeat("b", 64) ++ "  fx-linux-x86_64.tar.gz\n",
+            "  \t" ++ text_utils.repeat("b", 64) ++ "\n",
             "abc123def456  fx-macos-aarch64.tar.gz\n",
             " \t\r\n",
             "abcd\n",
