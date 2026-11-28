@@ -172,21 +172,32 @@ test("fx ask exits soon after its answer while the title request never answers",
   const root = createFixtureRoot("title-hang");
   const tracePath = join(root.root, "trace.log");
   let titleArrived = false;
-  const gateway = startDynamicFakeGateway(_raw => fakeGatewayFinalText("MAIN_ANSWER_OK"), {
+  let markTitleArrived!: () => void;
+  const titleArrivedPromise = new Promise<void>((resolve) => {
+    markTitleArrived = () => {
+      titleArrived = true;
+      resolve();
+    };
+  });
+  let answerReleasedAt = 0;
+  const gateway = startDynamicFakeGateway(async () => {
+    await titleArrivedPromise;
+    answerReleasedAt = Date.now();
+    return fakeGatewayFinalText("MAIN_ANSWER_OK");
+  }, {
     models: [{ id: MAIN_MODEL, type: "language", tags: ["tool-use"] }],
     titleResponses: [() => {
-      titleArrived = true;
+      markTitleArrived();
       return new Promise<Response>(() => {});
     }],
   });
   try {
-    const started = Date.now();
     const result = await runFx(["ask", "refactor the renderer loop to fix the crash"], {
       cwd: root.workspace,
       env: { ...baseEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "session" },
       timeoutMs: 30_000,
     });
-    const elapsedMs = Date.now() - started;
+    const elapsedMs = Date.now() - answerReleasedAt;
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("MAIN_ANSWER_OK");
     expect(titleArrived).toBe(true);
@@ -216,24 +227,35 @@ test("fx ask exits right after its answer when a title takes 3 s and fx sessions
   const root = createFixtureRoot("title-slow-3s");
   const tracePath = join(root.root, "trace.log");
   let titleArrived = false;
+  let markTitleArrived!: () => void;
+  const titleArrivedPromise = new Promise<void>((resolve) => {
+    markTitleArrived = () => {
+      titleArrived = true;
+      resolve();
+    };
+  });
   let slowTimer: ReturnType<typeof setTimeout> | undefined;
-  const gateway = startDynamicFakeGateway(_raw => fakeGatewayFinalText("MAIN_ANSWER_OK"), {
+  let answerReleasedAt = 0;
+  const gateway = startDynamicFakeGateway(async () => {
+    await titleArrivedPromise;
+    answerReleasedAt = Date.now();
+    return fakeGatewayFinalText("MAIN_ANSWER_OK");
+  }, {
     models: [{ id: MAIN_MODEL, type: "language", tags: ["tool-use"] }],
     titleResponses: [() => {
-      titleArrived = true;
+      markTitleArrived();
       return new Promise<Response>((resolve) => {
         slowTimer = setTimeout(() => resolve(fakeGatewayFinalText(GENERATED_TITLE)), 3_000);
       });
     }],
   });
   try {
-    const started = Date.now();
     const result = await runFx(["ask", "refactor the renderer loop to fix the crash"], {
       cwd: root.workspace,
       env: { ...baseEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "session" },
       timeoutMs: 30_000,
     });
-    const elapsedMs = Date.now() - started;
+    const elapsedMs = Date.now() - answerReleasedAt;
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("MAIN_ANSWER_OK");
     expect(titleArrived).toBe(true);
