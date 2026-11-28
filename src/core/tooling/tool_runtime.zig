@@ -3080,6 +3080,22 @@ const SubagentApprovalCheck = struct {
     }
 };
 
+/// Checks a subagent's waiting call under `ctx` as if the parent called it.
+/// Used by `askUnansweredApprovals` in ACP when main's turn ends without
+/// answering (`tests/tla/subagent/ParentApproval.tla` `AskClient`).
+pub fn checkSubagentApprovalCall(
+    ctx: Context,
+    arena: Allocator,
+    agent: []const u8,
+    call: ToolCall,
+) anyerror!?[]const u8 {
+    var approval_check = SubagentApprovalCheck{
+        .runtime = ctx,
+        .agent = agent,
+    };
+    return SubagentApprovalCheck.check(&approval_check, arena, call);
+}
+
 fn executeSubagentProvider(
     raw_context: ?*anyopaque,
     arena: Allocator,

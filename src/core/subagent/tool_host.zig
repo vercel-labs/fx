@@ -448,6 +448,18 @@ pub const ApprovalCheck = struct {
     check_fn: *const fn (*anyopaque, Allocator, types.ToolCall) anyerror!?[]const u8,
 };
 
+/// Checks an unanswered subagent approval request against the host's
+/// permission path (`agent` is the child's name or id for the card).
+/// Null means allowed; otherwise the denial reason, owned by `arena`.
+pub const UnansweredApprovalCheck = struct {
+    context: *anyopaque,
+    check_fn: *const fn (*anyopaque, Allocator, []const u8, types.ToolCall) anyerror!?[]const u8,
+};
+
+/// What a child reads when an ACP prompt is cancelled while asking the
+/// person about an approval main's turn left unanswered.
+const unanswered_cancelled_approval_feedback = "The prompt was cancelled before this request was answered.";
+
 /// What a child reads when main's own check could not be made (R4.2).
 const unchecked_approval_feedback = "fx could not check this request against your parent's permissions, so it was refused.";
 
@@ -1375,16 +1387,16 @@ pub const Runtime = struct {
     /// behind.
     /// A set `cancel` stops it too. It is rechecked every `cancel_poll`, so
     /// a signal handler may set it without waking anything.
-    /// `refuse_unanswered` is fx ask's: when the only work left is approval
-    /// requests main had in its turn and left unanswered, it returns
-    /// `.approvals_unanswered` so the caller can refuse them
-    /// (`tests/tla/subagent/ParentApproval.tla` `Fallback`). ACP passes false,
-    /// since a person can still answer there.
+    /// `ask_unanswered` is true for callers that settle unanswered approvals
+    /// when main's turn ends (`fx ask` refuses them as `Fallback`, and ACP
+    /// asks the client as `AskClient` in
+    /// `tests/tla/subagent/ParentApproval.tla`): when the only work left is
+    /// noted approval requests, returns `.approvals_unanswered`.
     pub fn awaitMailOrQuiet(
         self: *Runtime,
         worker: *worker_runtime.WorkerRuntime,
         cancel: ?*const std.atomic.Value(bool),
-        refuse_unanswered: bool,
+        ask_unanswered: bool,
     ) TreeWake {
         self.setWaiter(worker);
         defer self.setWaiter(null);
@@ -1394,11 +1406,11 @@ pub const Runtime = struct {
             if (!self.anyWorking()) return .quiet;
             // The registry check is cheap and the phase read loads the state
             // store, so the cheap one decides first.
-            if (refuse_unanswered and self.approvals.allPendingNoted(self.root_id) and self.onlyApprovalWaits()) return .approvals_unanswered;
-            // With the fallback on, the timed wait is the wake: the mark after
-            // `PostNote` wakes nobody, and each re-check finds it
+            if (ask_unanswered and self.approvals.allPendingNoted(self.root_id) and self.onlyApprovalWaits()) return .approvals_unanswered;
+            // With unanswered checks on, the timed wait is the wake: the mark
+            // after `PostNote` wakes nobody, and each re-check finds it
             // (`ParentApproval.tla` `Wake`).
-            const wake = if (cancel != null or refuse_unanswered)
+            const wake = if (cancel != null or ask_unanswered)
                 worker.waitForPostOrNudgeTimeout(cancel_poll) orelse continue
             else
                 worker.waitForPostOrNudge();
@@ -1439,6 +1451,110 @@ pub const Runtime = struct {
         const counts = self.approvals.refuseNoted(self.root_id, unanswered_approval_feedback);
         debug_trace.eventf("mailbox", "approvals_refused_unanswered", .{}, "owner={s} refused={d} gone={d}", .{ self.ownerName(), counts.accepted, counts.gone });
         return counts.accepted + counts.gone;
+    }
+
+    fn agentNameForChild(self: *Runtime, alloc: Allocator, child_id: []const u8) ![]const u8 {
+        var lock = self.managed.state_store.acquireLock();
+        defer lock.release();
+        var registry = try self.managed.state_store.load(alloc);
+        const child = registry.findById(child_id) orelse return try alloc.dupe(u8, child_id);
+        return try alloc.dupe(u8, child.agentName() orelse child_id);
+    }
+
+    /// ACP's unanswered handler: asks the host's permission path for each noted
+    /// approval request main's turn left unanswered (the same set `refuseNoted`
+    /// acts on), without holding `admission_mutex` or the state-store lock
+    /// while waiting for the person, and resolves each request with the answer
+    /// (`tests/tla/subagent/ParentApproval.tla` `AskClient`). Logged so none is
+    /// dropped silently (RULES.md R3.8).
+    pub fn askUnansweredApprovals(
+        self: *Runtime,
+        cancel: ?*const std.atomic.Value(bool),
+        check: UnansweredApprovalCheck,
+    ) usize {
+        var answered: usize = 0;
+        var gone: usize = 0;
+        var cancelled = if (cancel) |flag| flag.load(.seq_cst) else false;
+        while (true) {
+            var arena = std.heap.ArenaAllocator.init(self.alloc);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var pending = (self.approvals.firstNotedRequest(a, self.root_id) catch |err| {
+                debug_trace.logf("subagent", "unanswered approval fetch failed owner={s} err={s}", .{ self.ownerName(), @errorName(err) });
+                break;
+            }) orelse break;
+            defer pending.deinit(a);
+
+            const agent = self.agentNameForChild(a, pending.child_id) catch |err| blk: {
+                debug_trace.logf("subagent", "unanswered approval agent lookup failed child={s} err={s}", .{ pending.child_id, @errorName(err) });
+                break :blk pending.child_id;
+            };
+
+            if (cancel) |flag| if (flag.load(.seq_cst)) {
+                cancelled = true;
+            };
+
+            var decision: types.ToolPermissionDecision = .once;
+            var feedback: ?[]const u8 = null;
+            var reason_tag: []const u8 = "allow";
+            if (cancelled) {
+                decision = .deny;
+                feedback = unanswered_cancelled_approval_feedback;
+                reason_tag = "cancelled";
+            } else {
+                const denial = check.check_fn(check.context, a, agent, pending.call) catch |err| blk: {
+                    if (err == error.Cancelled or (if (cancel) |flag| flag.load(.seq_cst) else false)) {
+                        cancelled = true;
+                        reason_tag = "cancelled";
+                        break :blk unanswered_cancelled_approval_feedback;
+                    }
+                    debug_trace.logf("subagent", "unanswered approval check failed agent={s} err={s}", .{ agent, @errorName(err) });
+                    reason_tag = "check_error";
+                    break :blk unchecked_approval_feedback;
+                };
+                if (cancel) |flag| if (flag.load(.seq_cst)) {
+                    cancelled = true;
+                };
+                if (denial) |why| {
+                    decision = .deny;
+                    feedback = if (cancelled) unanswered_cancelled_approval_feedback else why;
+                    if (cancelled) reason_tag = "cancelled" else if (std.mem.eql(u8, reason_tag, "allow")) reason_tag = "deny";
+                } else if (cancelled) {
+                    decision = .deny;
+                    feedback = unanswered_cancelled_approval_feedback;
+                    reason_tag = "cancelled";
+                }
+            }
+
+            const resolution = self.approvals.resolve(
+                pending.request_id,
+                pending.child_id,
+                decision,
+                feedback,
+                io_mod.milliTimestamp(),
+            ) catch |err| switch (err) {
+                error.RequestNotFound => {
+                    gone += 1;
+                    debug_trace.eventf("subagent", "approval_answer_dropped", .{}, "agent={s} reason=request_ended", .{agent});
+                    continue;
+                },
+                else => |other| {
+                    debug_trace.logf("subagent", "unanswered approval resolve failed agent={s} err={s}", .{ agent, @errorName(other) });
+                    continue;
+                },
+            };
+            switch (resolution) {
+                .accepted => {
+                    answered += 1;
+                    debug_trace.eventf("mailbox", "approvals_asked_unanswered", .{}, "owner={s} agent={s} decision={s} reason={s}", .{ self.ownerName(), agent, @tagName(decision), reason_tag });
+                },
+                .rejected => {
+                    gone += 1;
+                    debug_trace.eventf("subagent", "approval_answer_dropped", .{}, "agent={s} reason=worker_gone", .{agent});
+                },
+            }
+        }
+        return answered + gone;
     }
 
     /// How trace lines name this host's owner: `main` for a root host, as the
@@ -13512,6 +13628,115 @@ test "a stop or close with nothing waiting refuses nothing" {
     // The close's own result is not what this test reads.
     _ = try t.runtime.closeChild("child-1", .parent);
     try std.testing.expect(t.worker.decision == null);
+}
+
+test "askUnansweredApprovals resolves each noted approval through the check and logs it" {
+    var t: ApprovalFixture = undefined;
+    try t.init();
+    defer t.deinit();
+
+    // Add a second open child ("planner") and an unnoted request on a third ("ghost")
+    // so we verify only noted requests are asked, and in order.
+    var registry = try t.runtime.managed.state_store.load(t.arena());
+    try registry.appendPersistent(t.arena(), "child-2", "planner", "", .{ .id = @constCast("work-2"), .message = @constCast("plan"), .created_at_ms = 2 });
+    try registry.finish(t.arena(), "child-2", "work-2", .completed, null);
+    try registry.appendPersistent(t.arena(), "child-3", "ghost", "", .{ .id = @constCast("work-3"), .message = @constCast("hide"), .created_at_ms = 3 });
+    try registry.finish(t.arena(), "child-3", "work-3", .completed, null);
+    try t.parent.stateStore().save(t.arena(), registry);
+
+    try t.register("run touch one");
+    t.runtime.approvals.markNoted("approval-1");
+
+    var worker2 = ApprovalWorker{};
+    try t.runtime.approvals.registerTool(
+        "approval-2",
+        "child-2",
+        t.runtime.root_id,
+        "work-2",
+        .{ .id = 8, .label = "write two" },
+        .{ .id = "call-2", .name = "write_file", .arguments_json = "{\"path\":\"two.txt\"}" },
+        &.{},
+        worker2.route(),
+        2,
+    );
+    t.runtime.approvals.markNoted("approval-2");
+
+    var worker3 = ApprovalWorker{};
+    try t.runtime.approvals.registerTool(
+        "approval-3",
+        "child-3",
+        t.runtime.root_id,
+        "work-3",
+        .{ .id = 9, .label = "write unnoted" },
+        .{ .id = "call-3", .name = "write_file", .arguments_json = "{\"path\":\"three.txt\"}" },
+        &.{},
+        worker3.route(),
+        3,
+    );
+
+    const Check = struct {
+        calls: usize = 0,
+        saw_reviewer: bool = false,
+        saw_planner: bool = false,
+
+        fn ask(raw: *anyopaque, arena: Allocator, agent: []const u8, call: types.ToolCall) anyerror!?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (std.mem.eql(u8, agent, "reviewer") and std.mem.eql(u8, call.id, "call-1")) {
+                self.saw_reviewer = true;
+                return null;
+            }
+            if (std.mem.eql(u8, agent, "planner") and std.mem.eql(u8, call.id, "call-2")) {
+                self.saw_planner = true;
+                return try arena.dupe(u8, "Permission denied by user");
+            }
+            return error.TestUnexpectedResult;
+        }
+    };
+    var check = Check{};
+    var cancel = std.atomic.Value(bool).init(false);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_root = try io_mod.dirRealpathAlloc(t.arena(), tmp.dir, ".");
+    const trace_path = try std.Io.Dir.path.join(t.arena(), &.{ tmp_root, "trace.log" });
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(std.testing.allocator, trace_path, "mailbox");
+    defer debug_trace.resetForTest();
+
+    const resolved = t.runtime.askUnansweredApprovals(&cancel, .{
+        .context = &check,
+        .check_fn = Check.ask,
+    });
+    try std.testing.expectEqual(@as(usize, 2), resolved);
+    try std.testing.expectEqual(@as(usize, 2), check.calls);
+    try std.testing.expect(check.saw_reviewer);
+    try std.testing.expect(check.saw_planner);
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .once), t.worker.decision);
+    try std.testing.expectEqualStrings("", t.worker.feedbackText());
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), worker2.decision);
+    try std.testing.expectEqualStrings("Permission denied by user", worker2.feedbackText());
+    // The unnoted request stays pending and untouched.
+    try std.testing.expect(worker3.decision == null);
+    try std.testing.expect((try t.runtime.approvals.firstPendingForChild(t.arena(), "child-3")) != null);
+
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(t.arena(), &trace_file, 16 * 1024);
+    try std.testing.expect(std.mem.find(u8, trace, "event=approvals_asked_unanswered owner=main agent=reviewer decision=once reason=allow") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "event=approvals_asked_unanswered owner=main agent=planner decision=deny reason=deny") != null);
+
+    // Cancel refuses remaining noted requests without calling the check.
+    t.runtime.approvals.markNoted("approval-3");
+    cancel.store(true, .seq_cst);
+    const cancelled_count = t.runtime.askUnansweredApprovals(&cancel, .{
+        .context = &check,
+        .check_fn = Check.ask,
+    });
+    try std.testing.expectEqual(@as(usize, 1), cancelled_count);
+    try std.testing.expectEqual(@as(usize, 2), check.calls);
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), worker3.decision);
+    try expectAnswerHas(worker3.feedbackText(), "The prompt was cancelled before this request was answered.");
 }
 
 /// Posts a note to the owner as child `child_id`'s own message, and traces one
