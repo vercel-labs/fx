@@ -323,6 +323,10 @@ test "the capability maps in sh-fx.schema.json check sh.fx keys and leave other 
     }
     const capability = field(defs, "Capability") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("object", stringField(capability, "type") orelse "");
+    if (closesOtherKeys(capability)) {
+        std.debug.print("Capability sets additionalProperties to false, which rejects the optional fields a capability may grow\n", .{});
+        return error.TestUnexpectedResult;
+    }
 }
 
 test "closesOtherKeys is true only when additionalProperties is false" {
@@ -803,7 +807,8 @@ fn specSpanKind(span: []const u8) SpecSpanKind {
 }
 
 /// Returns the lines of `doc` outside its fenced code blocks, each followed by a newline. A line that
-/// starts with ``` opens or closes a block. The caller frees the result.
+/// starts with ``` opens or closes a block, and a block still open at the end is an error, since the
+/// lines after its opening would go unchecked. The caller frees the result.
 fn proseOutsideFences(allocator: std.mem.Allocator, doc: []const u8) ![]u8 {
     var prose: std.ArrayList(u8) = .empty;
     errdefer prose.deinit(allocator);
@@ -818,12 +823,19 @@ fn proseOutsideFences(allocator: std.mem.Allocator, doc: []const u8) ![]u8 {
         try prose.appendSlice(allocator, line);
         try prose.append(allocator, '\n');
     }
+    if (in_fence) return error.UnclosedFence;
     return prose.toOwnedSlice(allocator);
 }
 
 /// Checks each sh.fx name in backticks outside the fenced code blocks of `doc`. Returns how many it checked.
 fn checkBacktickedNames(allocator: std.mem.Allocator, doc: []const u8) !usize {
-    const prose = try proseOutsideFences(allocator, doc);
+    const prose = proseOutsideFences(allocator, doc) catch |err| switch (err) {
+        error.UnclosedFence => {
+            std.debug.print("sh-fx.md has a fenced block that is never closed\n", .{});
+            return error.TestUnexpectedResult;
+        },
+        else => return err,
+    };
     defer allocator.free(prose);
     // An unmatched backtick would flip which spans count as code for the rest of the file and skip
     // names without a word, so it fails the scan instead.
@@ -903,5 +915,27 @@ test "the backticked name scan fails on an unmatched backtick instead of skippin
     try std.testing.expectError(
         error.TestUnexpectedResult,
         checkBacktickedNames(std.testing.allocator, indented_fence),
+    );
+}
+
+test "the backticked name scan checks names after a fenced block that holds one backtick" {
+    const one_backtick_in_fence =
+        "```json\n" ++
+        "{ \"a\": \"`\" }\n" ++
+        "```\n" ++
+        "Use `sh.fx/steering` and `_sh.fx/session/steer` here.\n";
+    try std.testing.expectEqual(@as(usize, 2), try checkBacktickedNames(std.testing.allocator, one_backtick_in_fence));
+}
+
+test "a fenced block that is never closed fails the backticked name scan" {
+    const unclosed_fence =
+        "Use `sh.fx/steering` here.\n" ++
+        "```text\n" ++
+        "never closed\n" ++
+        "Then `_sh.fx/Bad` and a stray ` here.\n";
+    try std.testing.expectError(error.UnclosedFence, proseOutsideFences(std.testing.allocator, unclosed_fence));
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        checkBacktickedNames(std.testing.allocator, unclosed_fence),
     );
 }
