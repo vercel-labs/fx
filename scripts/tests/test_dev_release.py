@@ -1,0 +1,405 @@
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import re
+import subprocess
+import tempfile
+import textwrap
+import unittest
+
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+DEV_RELEASE_PATH = REPO_ROOT / ".github" / "workflows" / "dev-release.yml"
+CI_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+PLAN_STEP = "Decide whether this commit needs a dev build"
+CHANNEL_STEP = "Find the commit the dev channel names"
+RUNS_PATH = "repos/vercel-labs/fx/actions/workflows/dev-release.yml/runs?event=schedule&per_page=30"
+THIS_RUN = "900"
+BUILD_SHA = "1111111111111111111111111111111111111111"
+OLD_SHA = "2222222222222222222222222222222222222222"
+
+# The jobs a dev build waits for. The rest of CI (the durable-session model
+# check, the TLA+ models, the package guards, Shellcheck, and the aggregate
+# checks) still runs on every push to main, but a dev build does not wait.
+DEV_GATE_JOBS = {
+    "zig_mode",
+    "build",
+    "sdk-wasm",
+    "sdk-napi",
+    "sdk-node-wasm",
+    "sdk-node-napi",
+    "sdk-browser-wasm",
+    "e2e_mode",
+    "e2e_conformance",
+    "e2e",
+}
+
+# A fake curl for the steps that read dev.json. It answers each call with the
+# next line of $FAKE_DEV_JSON_ANSWERS and repeats the last line after that.
+# "fail" makes the call fail like a network error.
+FAKE_CURL = r'''#!/usr/bin/env python3
+import json
+import os
+import pathlib
+import sys
+
+if not any(arg.endswith("/dev.json") for arg in sys.argv[1:]):
+    raise SystemExit(f"unexpected curl arguments: {sys.argv[1:]}")
+answers = pathlib.Path(os.environ["FAKE_DEV_JSON_ANSWERS"]).read_text().split()
+calls_path = pathlib.Path(os.environ["FAKE_CURL_CALLS"])
+calls = int(calls_path.read_text()) if calls_path.exists() else 0
+calls_path.write_text(str(calls + 1))
+answer = answers[min(calls, len(answers) - 1)]
+if answer == "fail":
+    print("curl: (28) Operation timed out", file=sys.stderr)
+    raise SystemExit(28)
+print(json.dumps({"version": "0.0.0", "commit": answer}))
+'''
+
+# A fake gh for `gh api <path> --jq <filter>`: it answers each path with the
+# JSON file $FAKE_GH_DIR names for it, through the real jq, or fails when
+# $FAKE_GH_FAIL is set.
+FAKE_GH = r'''#!/usr/bin/env python3
+import json
+import os
+import pathlib
+import subprocess
+import sys
+
+args = sys.argv[1:]
+if os.environ.get("FAKE_GH_FAIL"):
+    print("gh: HTTP 502", file=sys.stderr)
+    raise SystemExit(1)
+if args[0] != "api" or "--jq" not in args:
+    raise SystemExit(f"unexpected gh arguments: {args}")
+path = [arg for arg in args[1:] if not arg.startswith("--")][0]
+answers = json.loads(pathlib.Path(os.environ["FAKE_GH_DIR"], "answers.json").read_text())
+if path not in answers:
+    raise SystemExit(f"unexpected gh api path: {path}")
+if answers[path] == "fail":
+    print("gh: HTTP 502", file=sys.stderr)
+    raise SystemExit(1)
+jq_filter = args[args.index("--jq") + 1]
+result = subprocess.run(["jq", "-r", jq_filter], input=json.dumps(answers[path]), text=True, capture_output=True)
+sys.stdout.write(result.stdout)
+raise SystemExit(result.returncode)
+'''
+
+FAKE_SLEEP = r'''#!/usr/bin/env python3
+import os
+import pathlib
+
+path = pathlib.Path(os.environ["FAKE_SLEEP_CALLS"])
+count = int(path.read_text()) if path.exists() else 0
+path.write_text(str(count + 1))
+'''
+
+
+def top_level_block(workflow: str, key: str) -> str:
+    match = re.search(rf"^{re.escape(key)}:\n((?:[ \n].*\n?)*)", workflow, re.MULTILINE)
+    if match is None:
+        raise AssertionError(f"the workflow has no top-level '{key}'")
+    return match.group(1)
+
+
+def jobs(workflow: str) -> dict[str, str]:
+    body = top_level_block(workflow, "jobs")
+    parts = re.split(r"^  ([A-Za-z0-9_-]+):\n", body, flags=re.MULTILINE)
+    return dict(zip(parts[1::2], parts[2::2]))
+
+
+def job_key(job: str, key: str) -> str:
+    match = re.search(rf"^    {re.escape(key)}:(.*(?:\n      .*)*)", job, re.MULTILINE)
+    return "" if match is None else match.group(1).strip()
+
+
+def needs(job: str) -> set[str]:
+    value = job_key(job, "needs")
+    return set(re.findall(r"[A-Za-z0-9_-]+", value))
+
+
+def step_script(job: str, step: str) -> str:
+    match = re.search(
+        rf"\n      - name: {re.escape(step)}\n(?:        .*\n)*?        run: \|\n((?:          .*\n|\n)+)",
+        job,
+    )
+    if match is None:
+        raise AssertionError(f"the job has no '{step}' step")
+    return textwrap.dedent(match.group(1))
+
+
+def artifact_names(workflow: str, action: str) -> list[str]:
+    return re.findall(
+        rf"uses: {re.escape(action)}\n\s+with:\n\s+name: (\S+)",
+        workflow,
+    )
+
+
+class DevReleaseScheduleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.workflow = DEV_RELEASE_PATH.read_text(encoding="utf-8")
+        self.jobs = jobs(self.workflow)
+
+    def test_runs_twice_an_hour_instead_of_after_ci(self) -> None:
+        triggers = top_level_block(self.workflow, "on")
+        self.assertNotIn("workflow_run", triggers)
+        self.assertNotIn("github.event.workflow_run", self.workflow)
+        cron = re.search(r'- cron: "([^"]+)"', triggers)
+        self.assertIsNotNone(cron, "Dev Release must run on a schedule")
+        minute, *rest = cron.group(1).split()
+        self.assertEqual(rest, ["*", "*", "*", "*"])
+        minutes = [int(value) for value in minute.split(",")]
+        self.assertEqual(len(minutes), 2)
+        self.assertEqual(minutes[1] - minutes[0], 30)
+        self.assertIn("workflow_dispatch:", triggers)
+
+    def test_runs_for_different_commits_overlap(self) -> None:
+        concurrency = top_level_block(self.workflow, "concurrency")
+        self.assertIn("github.sha", concurrency)
+        self.assertIn("cancel-in-progress: false", concurrency)
+
+    def test_the_gate_is_ci_in_dev_gate_mode(self) -> None:
+        gate = self.jobs["gate"]
+        self.assertEqual(job_key(gate, "uses"), "./.github/workflows/ci.yml")
+        self.assertRegex(job_key(gate, "with"), r"dev_gate: true")
+        self.assertEqual(needs(gate), {"plan"})
+
+    def test_publish_waits_for_the_gate_and_runs_only_from_the_schedule_on_main(self) -> None:
+        publish = self.jobs["publish"]
+        self.assertEqual(needs(publish), {"gate", "build", "web"})
+        condition = job_key(publish, "if")
+        self.assertIn("github.event_name == 'schedule'", condition)
+        self.assertIn("github.ref == 'refs/heads/main'", condition)
+        self.assertNotIn("||", condition)
+
+    def test_publishes_go_one_at_a_time(self) -> None:
+        publish = self.jobs["publish"]
+        concurrency = job_key(publish, "concurrency")
+        self.assertIn("group: dev-release-publish", concurrency)
+        self.assertIn("cancel-in-progress: false", concurrency)
+        # Gates can end out of order, so a newer commit's waiting publish must
+        # not be replaced by an older one's.
+        self.assertIn("queue: max", concurrency)
+        self.assertNotIn("github.sha", concurrency)
+
+    def test_publish_builds_and_names_the_commit_the_gate_tested(self) -> None:
+        publish = self.jobs["publish"]
+        self.assertIn("RELEASE_SHA: ${{ github.sha }}", publish)
+        for name in ("build", "web", "publish"):
+            self.assertNotRegex(self.jobs[name], r"ref: \$\{\{ (?!github\.sha)", name)
+
+    def test_publish_reads_the_channel_from_this_workflows_history(self) -> None:
+        # releases.fx.sh served dev.json 335 s past its 60 s cache age, so the
+        # forward-only rule must not take the channel's commit from the CDN.
+        publish = self.jobs["publish"]
+        permissions = job_key(publish, "permissions")
+        self.assertIn("actions: read", permissions)
+        self.assertIn("contents: read", permissions)
+        decide = step_script(publish, "Decide whether the dev channel moves")
+        self.assertIn('"$CHANNEL_SHA"', decide)
+        self.assertNotIn("releases.fx.sh", decide)
+        self.assertIn("CHANNEL_SHA: ${{ steps.channel.outputs.sha }}", publish)
+        self.assertLess(publish.index(CHANNEL_STEP), publish.index("Decide whether the dev channel moves"))
+
+    def test_publish_downloads_only_its_own_artifacts(self) -> None:
+        own = artifact_names(self.workflow, "actions/upload-artifact@v4")
+        self.assertTrue(own)
+        for name in own:
+            self.assertTrue(name.startswith("dev-"), name)
+        for name in artifact_names(CI_PATH.read_text(encoding="utf-8"), "actions/upload-artifact@v4"):
+            self.assertFalse(name.startswith("dev-"), f"ci.yml artifact {name} would reach the dev publish")
+        download = re.search(r"uses: actions/download-artifact@v4\n\s+with:\n((?:\s{10}.*\n)+)", self.jobs["publish"])
+        self.assertIsNotNone(download)
+        self.assertIn("pattern: dev-*", download.group(1))
+
+    def test_build_and_web_skip_when_the_plan_says_no(self) -> None:
+        for name in ("gate", "build", "web"):
+            self.assertIn("plan", needs(self.jobs[name]), name)
+            self.assertIn("needs.plan.outputs.needed == 'true'", job_key(self.jobs[name], "if"), name)
+
+
+class CiDevGateTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.workflow = CI_PATH.read_text(encoding="utf-8")
+        self.jobs = jobs(self.workflow)
+
+    def test_ci_can_be_called_with_a_dev_gate_input(self) -> None:
+        triggers = top_level_block(self.workflow, "on")
+        call = re.search(r"  workflow_call:\n((?:    .*\n)+)", triggers)
+        self.assertIsNotNone(call)
+        self.assertRegex(call.group(1), r"dev_gate:\n\s+.*\n?(?:\s+.*\n)*?\s+type: boolean")
+
+    def test_dev_gate_runs_exactly_the_approved_jobs(self) -> None:
+        ran = {name for name, job in self.jobs.items() if "!inputs.dev_gate" not in job_key(job, "if")}
+        self.assertEqual(ran, DEV_GATE_JOBS)
+
+    def test_no_dev_gate_job_waits_for_a_skipped_job(self) -> None:
+        for name in DEV_GATE_JOBS:
+            self.assertLessEqual(needs(self.jobs[name]), DEV_GATE_JOBS, name)
+
+    def test_required_checks_keep_their_names(self) -> None:
+        names = {job_key(job, "name") for job in self.jobs.values()}
+        for required in ("Build & Test", "E2E (deterministic)", "Shellcheck"):
+            self.assertIn(required, names)
+
+    def test_dev_gate_gets_its_own_concurrency_group(self) -> None:
+        # A called workflow's concurrency uses the caller's github context, so
+        # without its own group a scheduled gate would join the queue of the
+        # push runs on main and replace the one that waits.
+        concurrency = top_level_block(self.workflow, "concurrency")
+        group = re.search(r"group: (.*)", concurrency).group(1)
+        self.assertRegex(group, r"inputs\.dev_gate && format\('ci-dev-gate-\{0\}', github\.run_id\)")
+        cancel = re.search(r"cancel-in-progress: (.*)", concurrency).group(1)
+        self.assertIn("github.event_name == 'pull_request'", cancel)
+        self.assertIn("!inputs.dev_gate", cancel)
+
+    def test_unit_job_runs_this_test(self) -> None:
+        self.assertTrue("scripts.tests.test_dev_release" in self.workflow, "ci.yml must run this test")
+
+
+class DevReleaseStepTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.jobs = jobs(DEV_RELEASE_PATH.read_text(encoding="utf-8"))
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = pathlib.Path(temp.name)
+        tools = self.root / "tools"
+        tools.mkdir()
+        for name, body in (("curl", FAKE_CURL), ("sleep", FAKE_SLEEP), ("gh", FAKE_GH)):
+            (tools / name).write_text(body, encoding="utf-8")
+            (tools / name).chmod(0o755)
+        self.output = self.root / "github_output"
+        self.env = {
+            **os.environ,
+            "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
+            "GITHUB_OUTPUT": str(self.output),
+            "FAKE_DEV_JSON_ANSWERS": str(self.root / "answers"),
+            "FAKE_CURL_CALLS": str(self.root / "curl_calls"),
+            "FAKE_SLEEP_CALLS": str(self.root / "sleep_calls"),
+            "FAKE_GH_DIR": str(self.root),
+        }
+
+    def run_step(self, job: str, step: str, answers: list[str], **env: str) -> subprocess.CompletedProcess[str]:
+        (self.root / "answers").write_text("\n".join(answers), encoding="utf-8")
+        return subprocess.run(
+            ["bash", "-c", step_script(self.jobs[job], step)],
+            env={**self.env, **env},
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def outputs(self) -> str:
+        return self.output.read_text() if self.output.exists() else ""
+
+    def calls(self, name: str) -> int:
+        path = self.root / f"{name}_calls"
+        return int(path.read_text()) if path.exists() else 0
+
+    def plan(self, answers: list[str], event: str = "schedule") -> subprocess.CompletedProcess[str]:
+        return self.run_step("plan", PLAN_STEP, answers, EVENT_NAME=event, BUILD_SHA=BUILD_SHA)
+
+    def test_plan_skips_a_commit_the_channel_already_names(self) -> None:
+        result = self.plan([BUILD_SHA])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("needed=false", self.outputs())
+
+    def test_plan_builds_a_newer_commit(self) -> None:
+        result = self.plan([OLD_SHA])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("needed=true", self.outputs())
+
+    def test_plan_builds_when_dev_json_cannot_be_read(self) -> None:
+        result = self.plan(["fail"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("needed=true", self.outputs())
+
+    def test_plan_always_runs_the_gate_for_a_manual_dispatch(self) -> None:
+        result = self.plan([BUILD_SHA], event="workflow_dispatch")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("needed=true", self.outputs())
+        self.assertEqual(self.calls("curl"), 0)
+
+    def runs_answer(self, runs: dict[str, tuple[str, list[tuple[str, str]] | str]]) -> None:
+        """runs: id -> (head sha, the channel step of each attempt's publish
+        as (completed_at, conclusion), or "fail" for a jobs call that fails)."""
+        answers: dict[str, object] = {
+            RUNS_PATH: {"workflow_runs": [{"id": int(run_id), "head_sha": sha} for run_id, (sha, _) in runs.items()]},
+        }
+        for run_id, (_, attempts) in runs.items():
+            path = f"repos/vercel-labs/fx/actions/runs/{run_id}/jobs?filter=all&per_page=100"
+            if attempts == "fail":
+                answers[path] = "fail"
+                continue
+            jobs = [{"name": "Plan", "steps": []}]
+            for completed_at, conclusion in attempts:
+                jobs.append({"name": "publish", "steps": [
+                    {"name": "Download artifacts", "conclusion": "success", "completed_at": "2026-11-28T10:00:00Z"},
+                    {"name": "Point dev channel at this commit", "conclusion": conclusion, "completed_at": completed_at},
+                ]})
+            answers[path] = {"jobs": jobs}
+        (self.root / "answers.json").write_text(json.dumps(answers), encoding="utf-8")
+
+    def channel(self, dev_json: list[str], **env: str) -> subprocess.CompletedProcess[str]:
+        return self.run_step("publish", CHANNEL_STEP, dev_json, REPO="vercel-labs/fx", **env)
+
+    def test_channel_is_the_newest_publish_that_pointed_it(self) -> None:
+        # GitHub lists the newest run first. Run 803 started later but pointed
+        # the channel earlier than run 802, and run 799 pointed it before both.
+        self.runs_answer({
+            THIS_RUN: (BUILD_SHA, []),
+            "803": ("3" * 40, [("2026-11-28T12:00:00Z", "success")]),
+            "802": (OLD_SHA, [("2026-11-28T12:05:00Z", "success")]),
+            "801": ("4" * 40, [("2026-11-28T13:00:00Z", "skipped")]),
+            "800": ("5" * 40, []),
+            "799": ("6" * 40, [("2026-11-28T11:00:00Z", "success")]),
+        })
+        result = self.channel([BUILD_SHA])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"sha={OLD_SHA}", self.outputs())
+        self.assertEqual(self.calls("curl"), 0)
+
+    def test_channel_counts_an_earlier_attempt_of_a_rerun(self) -> None:
+        # Attempt 1 of run 802 pointed the channel; its rerun failed before that step.
+        self.runs_answer({
+            "803": ("3" * 40, [("2026-11-28T12:00:00Z", "success")]),
+            "802": (OLD_SHA, [("2026-11-28T12:05:00Z", "success"), ("2026-11-28T12:30:00Z", "skipped")]),
+        })
+        result = self.channel([BUILD_SHA])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"sha={OLD_SHA}", self.outputs())
+
+    def test_channel_is_empty_when_one_runs_jobs_cannot_be_read(self) -> None:
+        # The run whose jobs fail may be the newest publish, so any older one
+        # could move the channel backward; an empty channel lets only main's
+        # newest commit replace it.
+        self.runs_answer({
+            "803": ("3" * 40, "fail"),
+            "802": (OLD_SHA, [("2026-11-28T12:05:00Z", "success")]),
+        })
+        result = self.channel([BUILD_SHA])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("sha=\n", self.outputs())
+        self.assertIn("::warning::", result.stdout)
+        self.assertEqual(self.calls("curl"), 0)
+
+    def test_channel_falls_back_to_dev_json_without_a_publish_in_history(self) -> None:
+        self.runs_answer({THIS_RUN: (BUILD_SHA, []), "800": ("5" * 40, [])})
+        result = self.channel([OLD_SHA])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"sha={OLD_SHA}", self.outputs())
+        self.assertIn("::warning::", result.stdout)
+
+    def test_channel_is_empty_when_the_runs_cannot_be_listed(self) -> None:
+        # dev.json can be minutes stale, so it is not read when GitHub fails.
+        result = self.channel([OLD_SHA], FAKE_GH_FAIL="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("sha=\n", self.outputs())
+        self.assertIn("::warning::", result.stdout)
+        self.assertEqual(self.calls("curl"), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

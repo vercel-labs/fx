@@ -16,7 +16,6 @@ import {
   DEFAULT_UNSET_ENV_KEYS,
   FX_BIN,
   REPO_ROOT,
-  providerVersionTestEnv,
 } from "../evals/eval-helpers";
 
 // A pane inherits the tmux server's environment, which a developer's shell
@@ -481,7 +480,7 @@ export type FakeGatewayOptions = {
   // Answers usage GETs (`/v1/report`, `/ai-gateway/usage-report`, ChatGPT's
   // `/backend-api/wham/...`, Grok's `/billing` and `/settings`); see
   // usage-fakes.ts. Null falls through to the routes below.
-  usage?: (url: URL, request: Request) => Response | null;
+  usage?: (url: URL, request: Request) => Response | Promise<Response> | null;
   // Response for the /v4/ai/evaluation-model endpoint (TypeSafe Jev through
   // the gateway). Defaults to a clear Jev decision.
   evaluationResponse?: FakeGatewayResponse;
@@ -548,7 +547,7 @@ function serveFakeGateway(
       }
       if (req.method === "GET" && options.usage) {
         const answer = options.usage(new URL(req.url), req);
-        if (answer) return answer;
+        if (answer) return await answer;
       }
       if (
         req.method === "POST" &&
@@ -677,26 +676,39 @@ export function startDynamicFakeGateway(
 // logs its argv to argvLogPath and execs the real FX_BIN, so upgrade relaunch
 // tests can drive the handoff without shipping a second binary. The relaunched
 // fx, which the fake upgrade installs, runs with `relaunchEnv`'s variables,
-// such as its own FX_RECORD tape.
+// such as its own FX_RECORD tape. Each dev revision's wrapper names its
+// revision in a comment, and `setRevision` publishes a newer dev build.
 export function startUpgradeServer(
   root: string,
   argvLogPath: string,
   options: {
     revision?: string;
+    /** The dev release's build number in dev.json; left out when unset. */
+    build?: number;
     relaunchEnv?: Record<string, string>;
   } = {},
-): { baseUrl: string; stop: () => void } {
-  const artifactDir = join(root, "release-artifact");
-  const wrapperPath = join(artifactDir, "fx");
-  const archivePath = join(root, "fx.tar.gz");
+): {
+  baseUrl: string;
+  setRevision: (revision: string, build?: number) => void;
+  /** How many times fx has read dev.json. */
+  devChecks: () => number;
+  stop: () => void;
+} {
   const relaunchExports = Object.entries(options.relaunchEnv ?? {})
     .map(([name, value]) => {
       if (!/^[A-Z_][A-Z0-9_]*$/.test(name)) throw new Error(`relaunchEnv name ${name} is not a shell variable name`);
       return `export ${name}=${shellQuote(value)}\n`;
     })
     .join("");
-  mkdirSync(artifactDir);
-  const script = `#!/bin/sh
+  const archives = new Map<string, { archive: Buffer; checksum: string }>();
+  const archiveFor = (revision: string) => {
+    const built = archives.get(revision);
+    if (built) return built;
+    const artifactDir = join(root, `release-artifact-${revision}`);
+    const archivePath = join(root, `fx-${revision}.tar.gz`);
+    mkdirSync(artifactDir);
+    const script = `#!/bin/sh
+# fake fx release ${revision}
 {
   printf '%s' "$0"
   for arg in "$@"; do
@@ -706,40 +718,56 @@ export function startUpgradeServer(
 } >> ${shellQuote(argvLogPath)}
 ${relaunchExports}exec ${shellQuote(FX_BIN)} "$@"
 `;
-  writeFileSync(wrapperPath, script);
-  chmodSync(wrapperPath, 0o755);
-  const tar = Bun.spawnSync(["tar", "-czf", archivePath, "-C", artifactDir, "fx"]);
-  if (tar.exitCode !== 0) throw new Error(tar.stderr.toString());
+    writeFileSync(join(artifactDir, "fx"), script);
+    chmodSync(join(artifactDir, "fx"), 0o755);
+    const tar = Bun.spawnSync(["tar", "-czf", archivePath, "-C", artifactDir, "fx"]);
+    if (tar.exitCode !== 0) throw new Error(tar.stderr.toString());
+    const archive = readFileSync(archivePath);
+    const entry = { archive, checksum: createHash("sha256").update(archive).digest("hex") };
+    archives.set(revision, entry);
+    return entry;
+  };
 
-  const archive = readFileSync(archivePath);
-  const checksum = createHash("sha256").update(archive).digest("hex");
   const platform = `${process.platform === "darwin" ? "macos" : "linux"}-${process.arch === "arm64" ? "aarch64" : "x86_64"}`;
-  const revision = options.revision ?? "abcdef0123456789abcdef0123456789abcdef01";
+  let revision = options.revision ?? "abcdef0123456789abcdef0123456789abcdef01";
+  let build = options.build;
+  let devChecks = 0;
+  const stableRevision = revision;
+  archiveFor(revision);
   const stableArchiveRoute = `/v9.9.9/fx-${platform}.tar.gz`;
-  const devArchiveRoute = `/dev/${revision}/fx-${platform}.tar.gz`;
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     fetch(request) {
       const path = new URL(request.url).pathname;
+      const devArchiveRoute = `/dev/${revision}/fx-${platform}.tar.gz`;
       if (path === "/latest.txt") return new Response("v9.9.9\n");
       if (path === "/dev.json") {
-        return Response.json({ version: "9.9.9", commit: revision });
+        devChecks += 1;
+        return Response.json(build === undefined ? { version: "9.9.9", commit: revision } : { version: "9.9.9", commit: revision, build });
       }
-      if (path === stableArchiveRoute || path === devArchiveRoute) {
-        return new Response(archive);
-      }
-      if (path === `${stableArchiveRoute}.sha256` || path === `${devArchiveRoute}.sha256`) {
-        return new Response(`${checksum}\n`);
-      }
+      if (path === stableArchiveRoute) return new Response(archiveFor(stableRevision).archive);
+      if (path === devArchiveRoute) return new Response(archiveFor(revision).archive);
+      if (path === `${stableArchiveRoute}.sha256`) return new Response(`${archiveFor(stableRevision).checksum}\n`);
+      if (path === `${devArchiveRoute}.sha256`) return new Response(`${archiveFor(revision).checksum}\n`);
       return new Response("not found", { status: 404 });
     },
   });
   return {
     baseUrl: `http://127.0.0.1:${server.port}`,
+    setRevision: (next: string, nextBuild?: number) => {
+      archiveFor(next);
+      revision = next;
+      build = nextBuild;
+    },
+    devChecks: () => devChecks,
     stop: () => server.stop(true),
   };
 }
+
+// Sessions that have not been killed. killLiveTmuxSessions ends them when the
+// test run ends, even when a timed-out test's body is still waiting.
+const liveSessions = new Set<TmuxSession>();
 
 export class TmuxSession {
   readonly name: string;
@@ -779,7 +807,7 @@ export class TmuxSession {
       isolated = false,
       socketName,
     } = opts ?? {};
-    const env = localCreditsEnv(providerVersionTestEnv(requestedEnv));
+    const env = localCreditsEnv(requestedEnv);
 
     if (
       minimumHistoryLines !== undefined &&
@@ -826,6 +854,7 @@ export class TmuxSession {
     const defaultArgs = [
       ["FX_DISABLE_KEYCHAIN", "1"],
       ["FX_TEST_SKIP_ONBOARDING", "1"],
+      ["FX_TEST_SKIP_WORKSPACE_TRUST", "1"],
       ["FX_SOUND", "0"],
       // fx panics if it makes a network request on the input loop.
       ["FX_TEST_INPUT_LOOP_NETWORK_GUARD", "1"],
@@ -851,7 +880,6 @@ export class TmuxSession {
     const processEnv = {
       ...process.env,
       FX_DISABLE_KEYCHAIN: "1",
-      FX_TEST_SKIP_ONBOARDING: "1",
       FX_SOUND: process.env.FX_SOUND ?? "0",
     };
     for (const key of DEFAULT_UNSET_ENV_KEYS) delete processEnv[key];
@@ -988,6 +1016,7 @@ export class TmuxSession {
       throw err;
     }
     const session = new TmuxSession(name, exitStatusPath, resolvedSocketName);
+    liveSessions.add(session);
     try {
       for (const key of CREDENTIAL_ENV_KEYS) {
         try {
@@ -1518,6 +1547,14 @@ export class TmuxSession {
     );
   }
 
+  /** Waits for a reply's text and its turn's end together. The text can show before the turn ends, so a test that reads saved state or sends the next prompt waits here, not on the text alone. */
+  async waitForReplyAndTurnEnd(text: string, timeoutMs = 15_000): Promise<string> {
+    return this.waitForPane(
+      (pane) => pane.includes(text) && turnSettled(pane),
+      timeoutMs,
+    );
+  }
+
   async waitForComposer(timeoutMs = 15_000): Promise<string> {
     return this.waitForPane(hasEmptyComposer, timeoutMs);
   }
@@ -1603,6 +1640,7 @@ export class TmuxSession {
   }
 
   async kill(): Promise<void> {
+    liveSessions.delete(this);
     if (this.killed) return;
     this.killed = true;
     try {
@@ -1628,6 +1666,12 @@ export class TmuxSession {
     rmSync(this.exitStatusPath, { force: true });
   }
 
+  /// Closes the session's pane, as a closed terminal window does: tmux hangs
+  /// up the pane's program.
+  killPane(): void {
+    execFileSync("tmux", this.tmuxArgs(["kill-pane", "-t", this.name]), { stdio: "pipe" });
+  }
+
   /// The fx process's exit status once the pane has ended, or null.
   recordedExitStatus(): number | null {
     try {
@@ -1647,6 +1691,12 @@ export class TmuxSession {
       ? `tmux -L ${shellQuote(this.socketName)}`
       : "tmux";
   }
+}
+
+/// Ends every session that is still running. The test preload calls this once
+/// per run, so a test whose body outlives its timeout cannot leave fx behind.
+export async function killLiveTmuxSessions(): Promise<void> {
+  for (const session of [...liveSessions]) await session.kill();
 }
 
 function shellQuote(value: string): string {

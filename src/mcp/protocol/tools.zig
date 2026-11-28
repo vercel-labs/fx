@@ -121,13 +121,16 @@ pub const List = struct {
 
 pub const Added = struct {
     added: u32 = 0,
-    /// Tools without a plain, non-empty `name`, or whose `inputSchema` isn't an object.
+    /// Tools without a plain, non-empty `name`, or whose `inputSchema` isn't an object. Such a tool takes no name, so
+    /// a later tool of the same name is kept.
     invalid: u32 = 0,
+    /// Tools the host's reading (`Store.judge`) left out, by the reason it gave. Such a tool takes no name either.
+    refused: Dropped = .{},
     /// Tools with a field written twice, `name` included: no copy of it is trusted over the other.
     repeated_field: u32 = 0,
     /// Tools that are no JSON object, or that fx could not read for another reason.
     unreadable: u32 = 0,
-    /// Tools named like one listed earlier (the first wins).
+    /// Tools named like one kept earlier: the first tool that passes the structure check and the host's reading wins.
     duplicate: u32 = 0,
     /// Over HTTP, tools with an invalid `x-mcp-header`; the first
     /// one is named, for the warning the spec asks for.
@@ -146,6 +149,7 @@ pub const Added = struct {
         d.add(.unusable, a.unreadable);
         d.add(.repeated_name, a.duplicate);
         d.add(.bad_header, a.bad_headers -| a.header_limit);
+        d.merge(a.refused);
         return d;
     }
 };
@@ -159,7 +163,8 @@ pub const Drop = enum {
     unnamed,
     /// A field of the tool written twice, `name` included (`Store.addPage`).
     repeated_field,
-    /// A name already listed by an earlier tool: the first one wins (`Store.addPage`).
+    /// A name an earlier tool already has: the first one that the engine's structure check and the host's reading both
+    /// keep wins (`Store.addPage`).
     repeated_name,
     /// An `x-mcp-header` annotation that is not valid (`Store.addPage`).
     bad_header,
@@ -228,6 +233,9 @@ pub const Refusal = enum {
     /// An HTTP status that no other flow reads (not a sign-in, nor a session's end) and a body with no
     /// JSON-RPC message. `text` puts the status number in the words.
     http_status,
+    /// The same, for a status that says the server can't answer now: `temporaryStatus`. The list is refused
+    /// like any other, and the words say it is temporary.
+    http_unavailable,
     /// A 2xx answer sent with a content type that is not JSON.
     not_json,
 
@@ -238,18 +246,36 @@ pub const Refusal = enum {
             .repeated_field => "a field is written twice",
             .tools_not_a_list => "\"tools\" is not a list",
             .unreadable => "the answer is not a readable tool list",
-            .http_status => "the server answered the list with an HTTP error",
+            .http_status, .http_unavailable => "the server answered the list with an HTTP error",
             .not_json => "the list is not valid JSON",
         };
     }
 
-    /// The words of a refusal, with the status number for `http_status` (a number fx read, never server text).
+    /// The words of a refusal, with the status number for the HTTP ones (a number fx read, never server text).
     /// They fit `text_max` bytes.
     pub fn text(refusal: Refusal, status: u16, buf: *[text_max]u8) []const u8 {
-        if (refusal != .http_status or status == 0) return refusal.words();
-        return std.mem.print(buf, "the server answered the list with HTTP {d}", .{status}) catch refusal.words();
+        if (status == 0) return refusal.words();
+        const temporary: []const u8 = switch (refusal) {
+            .http_status => "",
+            .http_unavailable => ", which is temporary",
+            else => return refusal.words(),
+        };
+        return std.mem.print(buf, "the server answered the list with HTTP {d}{s}", .{ status, temporary }) catch refusal.words();
+    }
+
+    /// The refusal for an HTTP answer to `tools/list` that no other flow reads, by its status.
+    pub fn ofStatus(status: u16) Refusal {
+        return if (temporaryStatus(status)) .http_unavailable else .http_status;
     }
 };
+
+/// The HTTP statuses that say the server can't answer now but may later: 429 (too many requests) and 503
+/// (unavailable). `fx mcp show` names each in the words it has for them (`verbs.zig`).
+pub const temporary_statuses = [_]u16{ 429, 503 };
+
+fn temporaryStatus(status: u16) bool {
+    return std.mem.findScalar(u16, &temporary_statuses, status) != null;
+}
 
 /// The most bytes `Refusal.text` writes.
 pub const text_max = 64;
@@ -263,6 +289,14 @@ pub fn refusalOf(err: wire.DecodeError) Refusal {
     };
 }
 
+/// The host's reading of a tool that passed the structure check, so that a name is taken only by a tool the host keeps.
+/// `refuses` gives the reason to leave the tool object `raw` out, or null to keep it; the host decides, and the
+/// engine only asks. It is called from the thread that steps the server.
+pub const Judge = struct {
+    context: *const anyopaque,
+    refuses: *const fn (context: *const anyopaque, raw: []const u8) std.mem.Allocator.Error!?Drop,
+};
+
 /// The tool list of one server: the current list, the one being gathered by
 /// a running listing, and the cursor for its next page. The effects of
 /// `core/catalog.zig` say which method to call.
@@ -274,6 +308,8 @@ pub const Store = struct {
     /// Streamable HTTP: drop tools whose `x-mcp-header` annotations are
     /// invalid. Other transports may ignore them.
     check_headers: bool = false,
+    /// The host's reading of each tool the structure check keeps. With none, every such tool is kept.
+    judge: ?Judge = null,
 
     pub fn deinit(store: *Store, gpa: std.mem.Allocator) void {
         store.current.deinit(gpa);
@@ -283,7 +319,8 @@ pub const Store = struct {
 
     /// Adds a page's tools to the list being gathered and keeps its cursor.
     /// Each malformed tool is skipped and counted, so one bad definition
-    /// doesn't hide the others. On error, the caller fails the listing,
+    /// doesn't hide the others. A tool takes its name only after the structure check and the host's reading keep it, so
+    /// a later tool of that name is kept when an earlier one was left out. On error, the caller fails the listing,
     /// which discards the partial list.
     pub fn addPage(store: *Store, gpa: std.mem.Allocator, page: Page) AddError!Added {
         var added: Added = .{};
@@ -304,6 +341,10 @@ pub const Store = struct {
                 added.invalid += 1;
                 continue;
             }
+            if (store.judge) |judge| if (try judge.refuses(judge.context, raw)) |why| {
+                added.refused.add(why, 1);
+                continue;
+            };
             if (store.gathering.find(name) != null) {
                 added.duplicate += 1;
                 continue;
@@ -463,11 +504,23 @@ test "an HTTP status goes into the words as a number, and nothing else does" {
     // No status, no number; every other reason keeps its fixed words whatever the status.
     try testing.expectEqualStrings(Refusal.http_status.words(), Refusal.http_status.text(0, &buf));
     for (std.enums.values(Refusal)) |refusal| {
-        if (refusal == .http_status) continue;
+        if (refusal == .http_status or refusal == .http_unavailable) continue;
         try testing.expectEqualStrings(refusal.words(), refusal.text(500, &buf));
     }
     // The longest words fit the buffer, and are plain ASCII.
     const longest = Refusal.http_status.text(65535, &buf);
+    try testing.expect(longest.len <= text_max);
+    for (longest) |byte| try testing.expect(byte >= ' ' and byte < 0x7f);
+}
+
+test "429 and 503 are refused as temporary, with their number and no other words from the server" {
+    var buf: [text_max]u8 = undefined;
+    try testing.expectEqual(Refusal.http_unavailable, Refusal.ofStatus(429));
+    try testing.expectEqual(Refusal.http_unavailable, Refusal.ofStatus(503));
+    for ([_]u16{ 400, 401, 403, 404, 500, 502, 504, 301 }) |status| try testing.expectEqual(Refusal.http_status, Refusal.ofStatus(status));
+    try testing.expectEqualStrings("the server answered the list with HTTP 503, which is temporary", Refusal.http_unavailable.text(503, &buf));
+    try testing.expectEqualStrings(Refusal.http_unavailable.words(), Refusal.http_unavailable.text(0, &buf));
+    const longest = Refusal.http_unavailable.text(65535, &buf);
     try testing.expect(longest.len <= text_max);
     for (longest) |byte| try testing.expect(byte >= ' ' and byte < 0x7f);
 }
@@ -535,6 +588,25 @@ test "gathers valid tools, skipping malformed ones and later duplicates" {
     try testing.expectEqual(@as(?[]const u8, null), store.nextCursor());
     try testing.expectEqual(@as(usize, 2), store.current.len());
     try testing.expectError(error.NotAnArray, store.addPage(testing.allocator, .{ .tools = "{}", .next_cursor = null, .ttl_ms = 0 }));
+}
+
+test "a tool whose inputSchema is missing or no object is skipped and takes no name: a later tool of the name is kept" {
+    const skipped = [_][]const u8{
+        "{\"name\":\"a\"}",
+        "{\"name\":\"a\",\"inputSchema\":null}",
+        "{\"name\":\"a\",\"inputSchema\":[]}",
+        "{\"name\":\"a\",\"inputSchema\":\"x\"}",
+    };
+    for (skipped) |bad| {
+        var store: Store = .{};
+        defer store.deinit(testing.allocator);
+        var page: [192]u8 = undefined;
+        const text = try std.mem.print(&page, "{{\"tools\":[{s},{{\"name\":\"a\",\"description\":\"the good one\",\"inputSchema\":{{\"type\":\"object\"}}}}]}}", .{bad});
+        const added = try store.addPage(testing.allocator, try parsePage(text));
+        try testing.expectEqual(Added{ .added = 1, .invalid = 1 }, added);
+        store.publish();
+        try testing.expect(std.mem.find(u8, store.current.find("a").?.raw, "the good one") != null);
+    }
 }
 
 test "a large list over pages: each tool is found as first listed, and a later one of the same name is skipped" {
@@ -687,4 +759,104 @@ test "a tool nested past what the header check handles is over a limit, not wron
     try testing.expectEqual(@as(u32, 1), added.header_limit);
     try testing.expectEqual(@as(u32, 1), added.dropped().counts[@backingInt(Drop.over_limit)]);
     try testing.expectEqual(@as(u32, 0), added.dropped().counts[@backingInt(Drop.bad_header)]);
+}
+
+/// A host that leaves out a tool whose object holds "nope" (unusable) or "huge" (over a limit), and runs out of memory on
+/// one that holds "oom".
+const test_judge: Judge = .{ .context = &test_judge_context, .refuses = refusesNope };
+const test_judge_context: u8 = 0;
+
+fn refusesNope(_: *const anyopaque, raw: []const u8) std.mem.Allocator.Error!?Drop {
+    if (std.mem.find(u8, raw, "oom") != null) return error.OutOfMemory;
+    if (std.mem.find(u8, raw, "nope") != null) return .unusable;
+    if (std.mem.find(u8, raw, "huge") != null) return .over_limit;
+    return null;
+}
+
+const nope_a = "{\"name\":\"a\",\"description\":\"nope\",\"inputSchema\":{}}";
+const good_a = "{\"name\":\"a\",\"description\":\"first\",\"inputSchema\":{\"type\":\"object\"}}";
+const other_a = "{\"name\":\"a\",\"description\":\"second\",\"inputSchema\":{\"type\":\"object\"}}";
+
+fn gatherJudged(store: *Store, tools_text: []const u8) !Added {
+    const gpa = testing.allocator;
+    const wrapped = try gpa.print("{{\"tools\":[{s}]}}", .{tools_text});
+    defer gpa.free(wrapped);
+    return store.addPage(gpa, try parsePage(wrapped));
+}
+
+fn expectKept(store: *const Store, description: []const u8, count: usize) !void {
+    try testing.expectEqual(count, store.gathering.len());
+    try testing.expect(std.mem.find(u8, store.gathering.find("a").?.raw, description) != null);
+}
+
+test "a tool the host's reading leaves out takes no name: the first tool that both checks keep is kept, whatever the order" {
+    const orders = [_]struct { tools: []const u8, refused: u32, duplicate: u32 }{
+        .{ .tools = nope_a ++ "," ++ good_a, .refused = 1, .duplicate = 0 },
+        .{ .tools = good_a ++ "," ++ nope_a, .refused = 1, .duplicate = 0 },
+        .{ .tools = nope_a ++ "," ++ good_a ++ "," ++ other_a, .refused = 1, .duplicate = 1 },
+        .{ .tools = good_a ++ "," ++ nope_a ++ "," ++ other_a, .refused = 1, .duplicate = 1 },
+        .{ .tools = good_a ++ "," ++ other_a ++ "," ++ nope_a, .refused = 1, .duplicate = 1 },
+        .{ .tools = nope_a ++ "," ++ nope_a ++ "," ++ good_a, .refused = 2, .duplicate = 0 },
+    };
+    for (orders) |order| {
+        var store: Store = .{ .judge = test_judge };
+        defer store.deinit(testing.allocator);
+        const added = try gatherJudged(&store, order.tools);
+        try testing.expectEqual(@as(u32, 1), added.added);
+        try testing.expectEqual(@as(u32, order.duplicate), added.duplicate);
+        try testing.expectEqual(@as(u32, order.refused), added.refused.counts[@backingInt(Drop.unusable)]);
+        try expectKept(&store, "first", 1);
+        // What the page left out is counted by each tool's own reason: a tool the reading leaves out is never a repeated name.
+        const left = added.dropped();
+        try testing.expectEqual(@as(u32, order.refused), left.counts[@backingInt(Drop.unusable)]);
+        try testing.expectEqual(@as(u32, order.duplicate), left.counts[@backingInt(Drop.repeated_name)]);
+        try testing.expectEqual(@as(u32, order.refused + order.duplicate), left.total());
+    }
+}
+
+test "tools the host's reading leaves out on one page leave the name to a good tool of a later page" {
+    var store: Store = .{ .judge = test_judge };
+    defer store.deinit(testing.allocator);
+    const first = try gatherJudged(&store, nope_a);
+    try testing.expectEqual(@as(u32, 0), first.added);
+    try testing.expectEqual(@as(usize, 0), store.gathering.len());
+    const second = try gatherJudged(&store, good_a ++ "," ++ other_a);
+    try testing.expectEqual(@as(u32, 1), second.added);
+    try testing.expectEqual(@as(u32, 1), second.duplicate);
+    try expectKept(&store, "first", 1);
+}
+
+test "a store with no judge keeps the first tool of a name that passes the structure check, as before" {
+    var store: Store = .{};
+    defer store.deinit(testing.allocator);
+    const added = try gatherJudged(&store, nope_a ++ "," ++ good_a);
+    try testing.expectEqual(@as(u32, 1), added.added);
+    try testing.expectEqual(@as(u32, 1), added.duplicate);
+    try testing.expectEqual(@as(u32, 0), added.refused.total());
+    try expectKept(&store, "nope", 1);
+}
+
+test "a tool that fails the structure check keeps its structure reason: the reading is not asked" {
+    var store: Store = .{ .judge = test_judge };
+    defer store.deinit(testing.allocator);
+    const added = try gatherJudged(&store, "{\"name\":\"a\",\"description\":\"nope\"}," ++ "{\"name\":\"a\",\"description\":\"huge\",\"inputSchema\":[]}");
+    try testing.expectEqual(@as(u32, 2), added.invalid);
+    try testing.expectEqual(@as(u32, 0), added.refused.total());
+    try testing.expectEqual(@as(u32, 2), added.dropped().counts[@backingInt(Drop.unnamed)]);
+}
+
+test "a reason the host gives is the reason a tool is counted by, over any limit too" {
+    var store: Store = .{ .judge = test_judge };
+    defer store.deinit(testing.allocator);
+    const huge = "{\"name\":\"b\",\"description\":\"huge\",\"inputSchema\":{}}";
+    const added = try gatherJudged(&store, huge ++ "," ++ nope_a);
+    try testing.expectEqual(@as(u32, 0), added.added);
+    try testing.expectEqual(@as(u32, 1), added.dropped().counts[@backingInt(Drop.over_limit)]);
+    try testing.expectEqual(@as(u32, 1), added.dropped().counts[@backingInt(Drop.unusable)]);
+}
+
+test "a reading that runs out of memory fails the page, as any allocation of the store does" {
+    var store: Store = .{ .judge = test_judge };
+    defer store.deinit(testing.allocator);
+    try testing.expectError(error.OutOfMemory, gatherJudged(&store, good_a ++ ",{\"name\":\"b\",\"description\":\"oom\",\"inputSchema\":{}}"));
 }

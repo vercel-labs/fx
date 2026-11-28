@@ -1,24 +1,66 @@
 name: Dev Release
 
+# Every 30 minutes, take main's newest commit, run the jobs of CI a dev build
+# waits for (the dev gate), and publish the commit to the dev channel when
+# they pass. The rest of CI, such as the durable-session model check and the
+# TLA+ models, still runs on every push to main, but a dev build does not wait
+# for it. A manual dispatch runs the gate and the builds on its own branch and
+# never publishes.
 on:
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
-    branches: [main]
+  schedule:
+    # GitHub can start a scheduled run some minutes late, and late more often
+    # at the top of the hour.
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# Runs for different commits overlap, so a slow gate does not hold back the
+# next commit. A second run for the same commit waits for the first.
 concurrency:
-  group: dev-release
-  cancel-in-progress: true
+  group: dev-release-${{ github.event_name }}-${{ github.sha }}
+  cancel-in-progress: false
 
 jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    outputs:
+      needed: ${{ steps.plan.outputs.needed }}
+    steps:
+      - name: Decide whether this commit needs a dev build
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BUILD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != schedule ]; then
+            echo "A manual dispatch always runs the gate."
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CURRENT_SHA=$(curl -fsS --max-time 30 https://releases.fx.sh/dev.json | jq -r '.commit // empty') || CURRENT_SHA=""
+          if [ "$CURRENT_SHA" = "$BUILD_SHA" ]; then
+            echo "The dev channel already names ${BUILD_SHA}."
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "The dev channel names ${CURRENT_SHA:-no readable commit}; build ${BUILD_SHA}."
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  gate:
+    name: Dev gate
+    needs: plan
+    if: needs.plan.outputs.needed == 'true'
+    uses: ./.github/workflows/ci.yml
+    with:
+      dev_gate: true
+
   build:
-    if: >-
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_repository.full_name == github.repository
+    needs: plan
+    if: needs.plan.outputs.needed == 'true'
     name: Build ${{ matrix.name }}
     runs-on: ubuntu-latest
     strategy:
@@ -36,7 +78,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          # The build number counts main's history (build.zig readBuildNumber).
+          fetch-depth: 0
 
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
@@ -44,6 +87,8 @@ jobs:
           version: "0.17.1"
 
       - name: Build dev binary
+        env:
+          FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}
         run: zig build -Doptimize=ReleaseSafe -Dtarget=${{ matrix.target }} -Dupdate-channel=dev
 
       - name: Package
@@ -57,22 +102,18 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: fx-${{ matrix.name }}
+          name: dev-fx-${{ matrix.name }}
           path: |
             fx-${{ matrix.name }}.tar.gz
             fx-${{ matrix.name }}.tar.gz.sha256
 
   web:
-    if: >-
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_repository.full_name == github.repository
+    needs: plan
+    if: needs.plan.outputs.needed == 'true'
     name: Build web artifacts
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.workflow_run.head_sha }}
 
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
@@ -98,7 +139,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: fx-web
+          name: dev-fx-web
           path: |
             fx-sdk.js
             fx-sdk.js.sha256
@@ -112,20 +153,37 @@ jobs:
             fx-term.wasm.sha256
 
   publish:
-    needs: [build, web]
+    needs: [gate, build, web]
+    if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    # Gates for different commits can end in any order, so publishes go one at
+    # a time and each reads the channel the one before it wrote. queue: max
+    # keeps every waiting publish, so an older commit's publish cannot replace
+    # a newer one's.
+    concurrency:
+      group: dev-release-publish
+      cancel-in-progress: false
+      queue: max
+    # The channel step reads this workflow's runs.
+    permissions:
+      actions: read
+      contents: read
     env:
-      RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+      RELEASE_SHA: ${{ github.sha }}
       BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
       FX_WEB_DEPLOY_HOOK_URL: ${{ secrets.FX_WEB_DEPLOY_HOOK_URL }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          # The dev channel step compares this commit with the one in dev.json.
+          fetch-depth: 0
 
+      # The gate's CI jobs upload artifacts to this run too, such as a
+      # differently built fx-term.wasm, so take only this workflow's own.
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: dev-*
           merge-multiple: true
 
       - name: Publish immutable dev artifacts
@@ -184,21 +242,70 @@ jobs:
             fi
           done
 
-      - name: Point dev channel at this commit
-        id: point-dev
+      # releases.fx.sh has served dev.json more than 5 minutes past its
+      # 60-second cache age, so the commit the channel names comes from this
+      # workflow's own runs: the newest publish, in any attempt, that pointed
+      # the channel at its commit. A scheduled run builds its own github.sha.
+      # When GitHub cannot answer, the channel is left empty, so only main's
+      # newest commit may replace it. dev.json is read only when the runs show
+      # no such publish.
+      - name: Find the commit the dev channel names
+        id: channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          unknown() {
+            echo "::warning::$1; only main's newest commit may replace the dev channel"
+            echo "sha=" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          channel_sha=""
+          latest=""
+          runs=$(timeout 60 gh api "repos/${REPO}/actions/workflows/dev-release.yml/runs?event=schedule&per_page=30" --jq '.workflow_runs[] | "\(.id) \(.head_sha)"') ||
+            unknown "could not list this workflow's runs"
+          while read -r id sha; do
+            if [ -z "$id" ]; then
+              continue
+            fi
+            pointed_at=$(timeout 60 gh api --paginate "repos/${REPO}/actions/runs/${id}/jobs?filter=all&per_page=100" --jq '.jobs[] | select(.name == "publish") | .steps[] | select(.name == "Point dev channel at this commit" and .conclusion == "success") | .completed_at' | sort | tail -n 1) ||
+              unknown "could not read the jobs of run ${id}"
+            if [ -n "$pointed_at" ] && [[ "$pointed_at" > "$latest" ]]; then
+              latest=$pointed_at
+              channel_sha=$sha
+            fi
+          done <<< "$runs"
+          if [ -z "$channel_sha" ]; then
+            echo "::warning::no recent run pointed the dev channel; reading dev.json"
+            channel_sha=$(curl -fsS --max-time 30 https://releases.fx.sh/dev.json | jq -r '.commit // empty') || channel_sha=""
+          fi
+          echo "The dev channel names ${channel_sha:-no readable commit}."
+          echo "sha=${channel_sha}" >> "$GITHUB_OUTPUT"
+
+      - name: Decide whether the dev channel moves
+        id: forward
+        env:
+          CHANNEL_SHA: ${{ steps.channel.outputs.sha }}
         run: |
           set -euo pipefail
-          echo "updated=false" >> "$GITHUB_OUTPUT"
-
-          MAIN_SHA=$(git ls-remote origin refs/heads/main | cut -f1)
-          if [ "$MAIN_SHA" != "$RELEASE_SHA" ]; then
-            echo "main advanced to ${MAIN_SHA}; leaving dev.json unchanged"
-            exit 0
+          if [ -z "$CHANNEL_SHA" ]; then
+            echo "::warning::could not find the commit the dev channel names; only main's newest commit may replace it"
           fi
+          MAIN_SHA=$(timeout 60 git ls-remote origin refs/heads/main | cut -f1) || MAIN_SHA=""
+          bash scripts/dev-channel-forward.sh "$CHANNEL_SHA" "$RELEASE_SHA" "$MAIN_SHA"
 
+      - name: Point dev channel at this commit
+        id: point-dev
+        if: steps.forward.outputs.move == 'true'
+        run: |
+          set -euo pipefail
           VERSION=$(grep 'pub const version' src/main.zig | head -1 | sed 's/.*"\(.*\)".*/\1/')
-          jq -n --arg version "$VERSION" --arg commit "$RELEASE_SHA" \
-            '{version: $version, commit: $commit}' > /tmp/dev.json
+          # The same number the binary carries (build.zig readBuildNumber).
+          # fx installs a dev build only when this number is higher.
+          BUILD=$(git rev-list --count --first-parent "$RELEASE_SHA")
+          jq -n --arg version "$VERSION" --arg commit "$RELEASE_SHA" --argjson build "$BUILD" \
+            '{version: $version, commit: $commit, build: $build}' > /tmp/dev.json
 
           HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
             -X PUT "https://blob.vercel-storage.com/cli/dev.json" \

@@ -47,18 +47,22 @@ pub fn build(b: *std.Build) void {
     ) orelse false;
 
     const git_commit = readGitCommit(b);
+    const build_number = readBuildNumber(b);
     const app_version = readAppVersion(b);
     const update_channel = b.option(UpdateChannel, "update-channel", "Build update channel (stable or dev)") orelse .stable;
 
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "git_commit", git_commit);
+    build_options.addOption(u32, "build_number", build_number);
     build_options.addOption([]const u8, "app_version", app_version);
     build_options.addOption([]const u8, "update_channel", @tagName(update_channel));
     build_options.addOption(WasmSurface, "wasm_surface", .none);
     // Whether this is a libfx artifact, which leaves out what only the fx
     // binary uses, such as its E2E test controls.
     build_options.addOption(bool, "libfx", false);
+    build_options.addOption(bool, "trace_log", true);
     build_options.addOption(bool, "builtin_tools", true);
+    build_options.addOption([]const u8, "google_oauth_client_secret", readGoogleOAuthClientSecret(b));
 
     const fuzz_corpora = readFuzzCorpora(b);
     const fuzz_corpus = addFuzzCorpusModule(b, fuzz_corpora);
@@ -202,6 +206,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    benchmark_exports_mod.addImport("build_options", build_options.createModule());
     const file_index_bench = b.addExecutable(.{
         .name = "file-index-bench",
         .root_module = b.createModule(.{
@@ -216,11 +221,49 @@ pub fn build(b: *std.Build) void {
     const bench_step = b.step("bench-file-index", "Build file_index search benchmark");
     bench_step.dependOn(&install_bench.step);
 
+    // --- flight recorder lab (test-only executable) ---
+    const flight_recorder_lab = b.addExecutable(.{
+        .name = "flight-recorder-lab",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/core/flight_recorder/lab.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    const install_flight_recorder_lab = b.addInstallArtifact(flight_recorder_lab, .{});
+    const flight_recorder_lab_step = b.step(
+        "flight-recorder-lab",
+        "Build the flight recorder test lab executable",
+    );
+    flight_recorder_lab_step.dependOn(&install_flight_recorder_lab.step);
+
     const run_bench = b.addRunArtifact(file_index_bench);
     run_bench.step.dependOn(&install_bench.step);
     run_bench.addPassthruArgs();
     const run_bench_step = b.step("run-bench-file-index", "Build and run file_index search benchmark");
     run_bench_step.dependOn(&run_bench.step);
+
+    // --- grep_files scan benchmark ---
+    const grep_bench = b.addExecutable(.{
+        .name = "grep-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("benchmarks/grep_bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    grep_bench.root_module.addImport("benchmark_exports", benchmark_exports_mod);
+    const install_grep_bench = b.addInstallArtifact(grep_bench, .{});
+    const bench_grep_step = b.step("bench-grep", "Build the grep_files scan benchmark");
+    bench_grep_step.dependOn(&install_grep_bench.step);
+
+    const run_grep_bench = b.addRunArtifact(grep_bench);
+    run_grep_bench.step.dependOn(&install_grep_bench.step);
+    run_grep_bench.addPassthruArgs();
+    const run_bench_grep_step = b.step("run-bench-grep", "Build and run the grep_files scan benchmark");
+    run_bench_grep_step.dependOn(&run_grep_bench.step);
 
     // --- UI activity progress benchmark ---
     const ui_activity_bench = b.addExecutable(.{
@@ -391,7 +434,13 @@ fn addWasmArtifact(
     wasm_options.addOption([]const u8, "update_channel", @tagName(update_channel));
     wasm_options.addOption(WasmSurface, "wasm_surface", surface);
     wasm_options.addOption(bool, "libfx", true);
+    // The core surface starts with `minimal_kernel`, which never reads
+    // `FX_TRACE*`; only the term surface runs the full app, and the SDK tests
+    // turn tracing on there through `env:`.
+    wasm_options.addOption(bool, "trace_log", surface == .term);
     wasm_options.addOption(bool, "builtin_tools", true);
+    // libfx has no Google plan sign-in, so it never carries the secret.
+    wasm_options.addOption([]const u8, "google_oauth_client_secret", "");
 
     const wasm_root = switch (surface) {
         .core => "src/wasm_core_main.zig",
@@ -438,8 +487,14 @@ fn addNapiArtifact(
     napi_options.addOption([]const u8, "update_channel", @tagName(update_channel));
     napi_options.addOption(NapiSurface, "napi_surface", surface);
     napi_options.addOption(bool, "libfx", true);
+    // The addon starts with `minimal_kernel`, so startup never calls
+    // `configureFromEnv` and nothing sets a log file
+    // (`sdk/tests/test-native-core-misuse.mjs` holds that). The trace log
+    // would only add its formatting at every call site.
+    napi_options.addOption(bool, "trace_log", false);
     // libfx agents run only the host's tools, so the addon leaves fx's out.
     napi_options.addOption(bool, "builtin_tools", false);
+    napi_options.addOption([]const u8, "google_oauth_client_secret", "");
 
     const root = switch (surface) {
         .core => "src/napi_core_main.zig",
@@ -516,6 +571,29 @@ fn readGitCommit(b: *std.Build) []const u8 {
     return b.allocator.dupe(u8, trimmed) catch "unknown";
 }
 
+/// The build's number: how many commits main's first-parent history holds up
+/// to HEAD, so a later commit on main always has a higher number. The dev
+/// channel installs only a higher one (`update_target.Target.shouldInstall`).
+/// 0 when unknown, such as in a shallow checkout, where the count is wrong.
+fn readBuildNumber(b: *std.Build) u32 {
+    const shallow = switch (b.runFallible(
+        &.{ "git", "rev-parse", "--is-shallow-repository" },
+        .{ .stderr_behavior = .ignore },
+    )) {
+        .success => |stdout| stdout,
+        .spawn_failed, .bad_exit_code, .crashed => return 0,
+    };
+    if (!std.mem.eql(u8, std.mem.trim(u8, shallow, " \t\r\n"), "false")) return 0;
+    const out = switch (b.runFallible(
+        &.{ "git", "rev-list", "--count", "--first-parent", "HEAD" },
+        .{ .stderr_behavior = .ignore },
+    )) {
+        .success => |stdout| stdout,
+        .spawn_failed, .bad_exit_code, .crashed => return 0,
+    };
+    return std.fmt.parseInt(u32, std.mem.trim(u8, out, " \t\r\n"), 10) catch 0;
+}
+
 /// The session manager as its own module, rooted at its API. It imports
 /// nothing but its own options, and a file cannot belong to two modules, so
 /// fx reaches it only through `@import("session_manager")`. Its fuzz targets'
@@ -563,6 +641,28 @@ fn sessionManagerModule(
     });
     module.addImport("build_options", options.createModule());
     return module;
+}
+
+/// fx's Google Desktop OAuth client secret, which stays out of the source:
+/// the `google-oauth-client-secret` option, else FX_GOOGLE_OAUTH_CLIENT_SECRET
+/// (release workflows set it), else the git-ignored
+/// `.google-oauth-client-secret` file for hand builds. Empty when none is
+/// set; plan sign-in then says the build has no Google client secret.
+fn readGoogleOAuthClientSecret(b: *std.Build) []const u8 {
+    const value = b.option(
+        []const u8,
+        "google-oauth-client-secret",
+        "fx's Google Desktop OAuth client secret, for Google AI Pro or Ultra plan sign-in",
+    ) orelse b.graph.environ_map.get("FX_GOOGLE_OAUTH_CLIENT_SECRET") orelse readGoogleOAuthClientSecretFile(b);
+    return std.mem.trim(u8, value, " \t\r\n");
+}
+
+fn readGoogleOAuthClientSecretFile(b: *std.Build) []const u8 {
+    const path = b.pathJoin(&.{ b.root.sub_path, ".google-oauth-client-secret" });
+    return b.root.root_dir.handle.readFileAlloc(b.graph.io, path, b.allocator, .limited(4096)) catch |err| switch (err) {
+        error.FileNotFound => "",
+        else => std.debug.panic("could not read .google-oauth-client-secret: {t}", .{err}),
+    };
 }
 
 fn readAppVersion(b: *std.Build) []const u8 {

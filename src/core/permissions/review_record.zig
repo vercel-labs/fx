@@ -14,7 +14,7 @@ pub const Send = struct {
     /// The tool call whose action this review judged.
     target_call_id: []const u8,
     /// Which send this is for the review, starting at 1.
-    attempt: u8,
+    attempt: usize,
     /// "first" for the review itself, "confirm" for the fresh second review that checks a caution.
     review: []const u8,
     /// The reviewer model the request was sent to.
@@ -34,7 +34,7 @@ const Line = struct {
     v: u8,
     at_ms: i64,
     target_call_id: []const u8,
-    attempt: u8,
+    attempt: usize,
     review: []const u8,
     model: []const u8,
     result: []const u8,
