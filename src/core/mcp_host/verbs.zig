@@ -1951,15 +1951,26 @@ test "tools fx left out are said once, in the same words, by show's line and the
     var two = kept;
     two.dropped.add(.over_limit, 2);
     try testing.expectEqualStrings("2 tools: a limit on size or nesting is passed", (try droppedText(a, two)).?);
+    var escaped = kept;
+    escaped.dropped.add(.escaped_name, 1);
+    try testing.expectEqualStrings("1 tool: a name is written with an escape", (try droppedText(a, escaped)).?);
+    var no_name = kept;
+    no_name.dropped.add(.unnamed, 2);
+    try testing.expectEqualStrings("2 tools: a name or schema is missing", (try droppedText(a, no_name)).?);
     var mixed = kept;
     mixed.dropped.add(.unnamed, 1);
     mixed.dropped.add(.unusable, 2);
     try testing.expectEqualStrings("3 tools: more than one reason", (try droppedText(a, mixed)).?);
+    var escaped_and_missing = kept;
+    escaped_and_missing.dropped.add(.unnamed, 1);
+    escaped_and_missing.dropped.add(.escaped_name, 1);
+    try testing.expectEqualStrings("2 tools: more than one reason", (try droppedText(a, escaped_and_missing)).?);
 
     // The JSON names the same count and reason, and is null for a list that kept every tool.
     one.name = "one";
     mixed.name = "mixed";
-    const statuses = [_]Status{ kept, one, mixed };
+    escaped.name = "escaped";
+    const statuses = [_]Status{ kept, one, mixed, escaped };
     var json: Writer.Allocating = .init(a);
     try writeListJson(&json.writer, &statuses, .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json" });
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, json.written(), .{});
@@ -1971,4 +1982,7 @@ test "tools fx left out are said once, in the same words, by show's line and the
     const left_mixed = servers[2].object.get("tools_left_out").?.object;
     try testing.expectEqual(@as(i64, 3), left_mixed.get("count").?.integer);
     try testing.expectEqualStrings("more than one reason", left_mixed.get("reason").?.string);
+    const left_escaped = servers[3].object.get("tools_left_out").?.object;
+    try testing.expectEqual(@as(i64, 1), left_escaped.get("count").?.integer);
+    try testing.expectEqualStrings("a name is written with an escape", left_escaped.get("reason").?.string);
 }
