@@ -2163,7 +2163,7 @@ const App = struct {
         self.mcp.signInAfterAdd();
     }
 
-    fn refreshMcpHostFromFiles(self: *App, agent: *agents.Agent) bool {
+    pub fn refreshMcpHostFromFiles(self: *App, agent: *agents.Agent) bool {
         return self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.toolRegistry(agent), .files);
     }
 

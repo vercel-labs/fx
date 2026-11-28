@@ -1694,6 +1694,10 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
   function writeTrustRepo(repo: string, pidPath: string, wireLogPath: string): void {
     mkdirSync(repo);
     execFileSync("git", ["init"], { cwd: repo, stdio: "pipe" });
+    writeTrustMcpJson(repo, pidPath, wireLogPath);
+  }
+
+  function writeTrustMcpJson(repo: string, pidPath: string, wireLogPath: string): void {
     writeFileSync(
       join(repo, ".mcp.json"),
       `${JSON.stringify({
@@ -1824,6 +1828,85 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
           const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
           expect(settings.workspaces?.[repoKey]?.enableAllProjectMcpServers).toBeUndefined();
         }
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/trust reads a .mcp.json added after fx started",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-trust-added-")));
+      const home = realpathSync(createIsolatedTestHome());
+      const repo = join(root, "repo");
+      const stderrPath = join(root, "stderr.log");
+      const pidPath = join(repo, "project-mcp.pid");
+      const wireLogPath = join(repo, "project-mcp-wire.jsonl");
+      const settingsPath = join(home, ".fx", "settings.json");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(repo);
+      execFileSync("git", ["init"], { cwd: repo, stdio: "pipe" });
+      const repoKey = realpathSync(repo);
+      writeFileSync(stderrPath, "");
+
+      try {
+        session = await startTrustSession(repo, home, stderrPath);
+        await session.waitForComposer(15_000);
+        expect((await session.capturePaneGrid()).join("\n")).not.toContain(TRUST_LINE);
+
+        writeTrustMcpJson(repo, pidPath, wireLogPath);
+        await session.sendText("/trust");
+        await session.waitForPane(
+          () => trustSaved(settingsPath, repoKey) && projectServerStarted(pidPath, wireLogPath),
+          15_000,
+        );
+        expect((await session.capturePaneGrid()).join("\n")).not.toContain("has no servers to trust");
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/trust refuses when .mcp.json was deleted after fx started",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-trust-deleted-")));
+      const home = realpathSync(createIsolatedTestHome());
+      const repo = join(root, "repo");
+      const stderrPath = join(root, "stderr.log");
+      const pidPath = join(repo, "project-mcp.pid");
+      const wireLogPath = join(repo, "project-mcp-wire.jsonl");
+      const settingsPath = join(home, ".fx", "settings.json");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      writeTrustRepo(repo, pidPath, wireLogPath);
+      const repoKey = realpathSync(repo);
+      writeFileSync(stderrPath, "");
+
+      try {
+        session = await startTrustSession(repo, home, stderrPath);
+        await session.waitForComposer(15_000);
+        await session.waitForText(TRUST_LINE, 15_000);
+
+        rmSync(join(repo, ".mcp.json"));
+        await session.sendText("/trust");
+        await session.waitForText("This folder's .mcp.json has no servers to trust.", 15_000);
+        expect(trustSaved(settingsPath, repoKey)).toBe(false);
+        expect(existsSync(pidPath)).toBe(false);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
       } finally {
         if (session) {

@@ -1272,6 +1272,8 @@ pub fn needsTrustLine(servers: []const mcp_config.Server) bool {
 }
 
 pub fn trustFolder(app: anytype) !void {
+    // Decide from the .mcp.json on disk now, as /mcp does, not the one read at startup.
+    _ = app.refreshMcpHostFromFiles(app.screenAgent());
     const refusal = blk: {
         const lease = app.mcp.leaseHost();
         defer if (lease) |l| l.deinit();
