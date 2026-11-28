@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const glob_pattern = @import("../../core/workspace/glob_pattern.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const mem_utils = @import("../../core/shared/mem_utils.zig");
+const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
 const pathing = @import("../../core/workspace/pathing.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
@@ -93,7 +94,7 @@ fn callWithWorkspaceOptions(ctx: tool_dispatch.DispatchContext, erased: tool_dis
         if (tool_result_errors.isFilesystemAccessDenied(err)) {
             return .{ .failure = try tool_result_errors.filesystemAccessDeniedJson(ctx.allocator, "glob_files", input.path, err) };
         }
-        return .{ .failure = try ctx.allocator.print("Unable to resolve glob search root: {s} ({s})", .{ input.path, @errorName(err) }) };
+        return .{ .failure = try ctx.allocator.print("Unable to resolve glob search root: {f} ({s})", .{ model_context_encoding.scalar(input.path), @errorName(err) }) };
     };
     const static_base = if (requested_root.is_directory)
         extractStaticGlobBase(input.pattern)
@@ -105,7 +106,7 @@ fn callWithWorkspaceOptions(ctx: tool_dispatch.DispatchContext, erased: tool_dis
             if (tool_result_errors.isFilesystemAccessDenied(err)) {
                 return .{ .failure = try tool_result_errors.filesystemAccessDeniedJson(ctx.allocator, "glob_files", requested_root.absolute, err) };
             }
-            return .{ .failure = try ctx.allocator.print("Unable to resolve glob search root: {s} ({s})", .{ input.path, @errorName(err) }) };
+            return .{ .failure = try ctx.allocator.print("Unable to resolve glob search root: {f} ({s})", .{ model_context_encoding.scalar(input.path), @errorName(err) }) };
         }
     else
         requested_root;
@@ -634,6 +635,56 @@ test "glob_files resolver error for missing path returns failure result" {
 
     try std.testing.expectEqual(.failure, result.status);
     try std.testing.expectEqualStrings("Unable to resolve glob search root: missing (FileNotFound)", result.body);
+}
+
+test "glob_files encodes control bytes in search root resolution failures" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+
+    var missing_result = try dispatchGlobFiles(alloc, workspace, "*.zig", "bad\x1b[31m\x07\nmissing");
+    defer missing_result.deinit(alloc);
+    try std.testing.expectEqual(.failure, missing_result.status);
+    try std.testing.expect(std.mem.findScalar(u8, missing_result.body, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, missing_result.body, 0x07) == null);
+    try std.testing.expect(std.mem.findScalar(u8, missing_result.body, '\n') == null);
+    try std.testing.expectEqualStrings(
+        "Unable to resolve glob search root: bad&#x1b;[31m&#x07;&#x0a;missing (FileNotFound)",
+        missing_result.body,
+    );
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "escape");
+    try tmp.dir.createDirPath(io_mod.getIo(), "bad\x1b[31m\x07\ndir");
+    var outside_result = try dispatchGlobFiles(alloc, workspace, "../escape/*.zig", "bad\x1b[31m\x07\ndir");
+    defer outside_result.deinit(alloc);
+    try std.testing.expectEqual(.failure, outside_result.status);
+    try std.testing.expect(std.mem.findScalar(u8, outside_result.body, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, outside_result.body, 0x07) == null);
+    try std.testing.expect(std.mem.findScalar(u8, outside_result.body, '\n') == null);
+    try std.testing.expectEqualStrings(
+        "Unable to resolve glob search root: bad&#x1b;[31m&#x07;&#x0a;dir (PathOutsideWorkspace)",
+        outside_result.body,
+    );
+}
+
+test "glob_files keeps plain paths unchanged in search root resolution failures" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "escape");
+    try tmp.dir.createDirPath(io_mod.getIo(), "plain_dir");
+    var outside_result = try dispatchGlobFiles(alloc, workspace, "../escape/*.zig", "plain_dir");
+    defer outside_result.deinit(alloc);
+    try std.testing.expectEqual(.failure, outside_result.status);
+    try std.testing.expectEqualStrings(
+        "Unable to resolve glob search root: plain_dir (PathOutsideWorkspace)",
+        outside_result.body,
+    );
 }
 
 test "glob_files permission denied directory returns structured recovery" {
