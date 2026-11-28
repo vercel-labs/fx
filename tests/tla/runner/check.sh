@@ -22,6 +22,7 @@
 #   runner-setup-mutation-create-before-yes       NoVercelWriteBeforeYes
 #   runner-setup-mutation-consent-on-decline      ConsentOnlyByPerson
 #   runner-setup-mutation-headless-prompt         NoPromptWithoutChannel
+#   runner-setup-mutation-headless-waits          NoWaitWithoutChannel
 #   runner-setup-mutation-sub-agent-prompt        NoPromptWithoutChannel
 #   runner-setup-mutation-double-prompt           SinglePrompt
 #   runner-setup-mutation-reprompt-after-decline  NoPromptAfterDecline
@@ -77,6 +78,7 @@ RunnerSetup runner-setup-mutation-launch-without-consent NoCopyWithoutConsent
 RunnerSetup runner-setup-mutation-create-before-yes NoVercelWriteBeforeYes
 RunnerSetup runner-setup-mutation-consent-on-decline ConsentOnlyByPerson
 RunnerSetup runner-setup-mutation-headless-prompt NoPromptWithoutChannel
+RunnerSetup runner-setup-mutation-headless-waits NoWaitWithoutChannel
 RunnerSetup runner-setup-mutation-sub-agent-prompt NoPromptWithoutChannel
 RunnerSetup runner-setup-mutation-double-prompt SinglePrompt
 RunnerSetup runner-setup-mutation-reprompt-after-decline NoPromptAfterDecline

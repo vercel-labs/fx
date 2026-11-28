@@ -545,6 +545,11 @@ ConsentOnlyByPerson == "consent_without_yes" \notin bad
 \* A call without a prompt channel never opens a question.
 NoPromptWithoutChannel == "prompt_without_channel" \notin bad
 
+\* A call without a prompt channel never starts a setup or waits on another
+\* call's: fx refuses it before the busy test (AC-7: E7 at once, with no wait).
+NoWaitWithoutChannel ==
+    \A c \in Calls : ~Channel(c) => st[c] \notin SetupPhases \cup {"waiting"}
+
 \* One question at a time.
 SinglePrompt == Cardinality(prompts) <= 1
 
