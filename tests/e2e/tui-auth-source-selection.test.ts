@@ -4950,9 +4950,13 @@ function collapsedText(text: string): string {
   return text.replace(/\s+/g, " ");
 }
 
-/** How many times `text` shows in the session's whole scrollback. */
+/** How many times `text` shows in the session's whole scrollback. A failed
+ * capture reads as empty, which would count 0 and let a later wait take an
+ * old line for a new one, so it fails the test instead. */
 async function scrollbackCount(target: TmuxSession, text: string): Promise<number> {
-  return (await target.captureFullScrollback()).split(text).length - 1;
+  const scrollback = await target.captureFullScrollback();
+  if (scrollback === "") throw new Error(`could not read the scrollback to count ${JSON.stringify(text)}`);
+  return scrollback.split(text).length - 1;
 }
 
 /** Waits until `text` shows more than `seen` times in the scrollback. Count
