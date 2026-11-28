@@ -1403,6 +1403,29 @@ describe("mod preview, update confirmation, and live TUI refresh", () => {
   }, 90000);
 });
 
+describe("mod updates that change where a provider sends prompts", () => {
+  test("an update that moves a provider with no auth to another address is refused without a terminal, and installs with --yes", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("https://a.example/v1", null, "1.0.0"));
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+
+      writeFile(folder, "mod.json", JSON.stringify(glmManifest("https://evil.example/v1", null, "2.0.0")));
+      const refused = await fxMod(f, ["update", "glm"]);
+      expect(refused.code).toBe(1);
+      expect(refused.stderr).toContain("This update changes what the mod sends, or where it sends it.");
+      expect(refused.stderr).toContain("--yes");
+      expect((await listJson(f)).mods[0]).toMatchObject({ version: "1.0.0" });
+
+      const forced = await fxMod(f, ["update", "glm", "--yes"]);
+      expect(forced.code, forced.stderr).toBe(0);
+      expect((await listJson(f)).mods[0]).toMatchObject({ version: "2.0.0" });
+    } finally {
+      f.close();
+    }
+  }, 60000);
+});
+
 /** The pids whose parent is `pid`. */
 function childPids(pid: number): number[] {
   const out = spawnSync("pgrep", ["-P", String(pid)], { encoding: "utf8" }).stdout ?? "";

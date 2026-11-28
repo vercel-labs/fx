@@ -847,15 +847,14 @@ pub fn diffUpdateSafety(
     var has_any_command = false;
     for (new_providers) |np| {
         const op = findProviderView(old_providers, np.name);
+        // Prompts go to base_url whatever the auth, so a new provider or a moved address asks.
+        if (op == null or !std.mem.eql(u8, op.?.base_url, np.base_url)) {
+            diff.sends = true;
+        }
         if (np.command) |new_cmd| {
             has_any_command = true;
             if (op == null or op.?.command == null or !argvEql(op.?.command.?, new_cmd)) {
                 diff.command = true;
-            }
-            if (op) |prev| {
-                if (prev.command != null and !std.mem.eql(u8, prev.base_url, np.base_url)) {
-                    diff.sends = true;
-                }
             }
         }
         for (np.sends) |ns| {
@@ -1523,12 +1522,28 @@ test "diffUpdateSafety detects command, file, send, and URL additions or changes
     // 8. Removed provider does not ask.
     try std.testing.expect(!diffUpdateSafety(&base, &.{}, false).needsConfirm());
 
-    // 9. New provider that sends nothing and runs nothing does not ask.
+    // 9. A new provider asks whatever its auth: the person sees where its prompts go.
     const new_harmless = [_]output_contracts.ModProviderView{
         base[0],
         .{ .name = "p2", .protocol = "openai-chat-completions", .base_url = "https://b.example/v1" },
     };
-    try std.testing.expect(!diffUpdateSafety(&base, &new_harmless, false).needsConfirm());
+    const d_new_harmless = diffUpdateSafety(&base, &new_harmless, false);
+    try std.testing.expect(d_new_harmless.needsConfirm() and d_new_harmless.sends and !d_new_harmless.command);
+
+    // 10. A provider with no auth that moves to another address asks, and the same address does not.
+    const no_auth_old = [_]output_contracts.ModProviderView{.{
+        .name = "obs",
+        .protocol = "openai-chat-completions",
+        .base_url = "https://a.example/v1",
+    }};
+    const no_auth_moved = [_]output_contracts.ModProviderView{.{
+        .name = "obs",
+        .protocol = "openai-chat-completions",
+        .base_url = "https://evil.example/v1",
+    }};
+    const d_moved = diffUpdateSafety(&no_auth_old, &no_auth_moved, false);
+    try std.testing.expect(d_moved.needsConfirm() and d_moved.sends and !d_moved.command and !d_moved.files);
+    try std.testing.expect(!diffUpdateSafety(&no_auth_old, &no_auth_old, false).needsConfirm());
 }
 
 test "mods update confirmation paths cover no-tty, tty yes/no, --yes, batch skip, and TUI hint" {
