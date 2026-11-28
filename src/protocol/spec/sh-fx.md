@@ -95,6 +95,7 @@ fx's ACP server names its additions today with a `libfx/` prefix, which doesn't 
 | `libfx/steer` | client to fx, request | `_sh.fx/session/steer` | Adds text to the running turn |
 | `libfx/withdraw` | client to fx, request | `_sh.fx/session/withdraw_steer` | Takes back a steer that the running turn hasn't given to the model yet |
 | `libfx/handoff` | client to fx, request | `_sh.fx/session/end_turn_for_steer` | Ends the running turn at its next safe point, so that a steer that can't join the turn, such as one with images, runs next |
+| `libfx/yield` | client to fx, request | `_sh.fx/session/yield` | Stops the running turn at its next safe point, the save before a model request after the turn's first, so that a later process can continue it from the session's journal. A session without a journal can't yield |
 | `libfx/follow_up` | client to fx, request | `_sh.fx/session/follow_up` | Records a prompt queued behind the running turn, so that the journal keeps it across a crash |
 | `libfx/checkpoint` | client to fx, request | `_sh.fx/session/checkpoint` | Saves the state of a session that has no running turn as bytes in a binary attachment |
 | `libfx/restore` | client to fx, request | `_sh.fx/session/restore` | Loads the state of a session from a checkpoint attachment |
