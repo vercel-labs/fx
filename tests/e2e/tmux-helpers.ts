@@ -880,7 +880,6 @@ export class TmuxSession {
     const processEnv = {
       ...process.env,
       FX_DISABLE_KEYCHAIN: "1",
-      FX_TEST_SKIP_ONBOARDING: "1",
       FX_SOUND: process.env.FX_SOUND ?? "0",
     };
     for (const key of DEFAULT_UNSET_ENV_KEYS) delete processEnv[key];

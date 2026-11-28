@@ -1,5 +1,6 @@
 const std = @import("std");
 const domain = @import("domain.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const types = @import("../shared/types.zig");
 const profiles = @import("../profiles/profiles.zig");
 const reports = @import("reports.zig");
@@ -609,7 +610,7 @@ test "minimal request validation owns each action's intent" {
 }
 
 test "validateRequest frees duplicated batch close names when list append fails" {
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 1 });
     try std.testing.expectError(
         error.OutOfMemory,
         validateRequest(failing.allocator(), .{ .close = .{ .agents = &.{"alpha"} } }),
