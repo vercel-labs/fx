@@ -431,6 +431,9 @@ pub fn PasteEditRuntime(comptime App: type) type {
                             return err;
                         };
                         if (!accepted) {
+                            if (onlyDroppedBytes(app)) {
+                                paste_framing.traceUnsupportedBytes(.auth_code, app.input_runtime.paste.carried_bytes);
+                            }
                             app.input_runtime.paste.resetSecretWithTrace(.session_reset);
                             try app.writeDomainNotice(.{
                                 .topic = "auth",

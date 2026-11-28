@@ -272,12 +272,16 @@ def run_one(binary, server_count, fixture_path, runtime_bin, keep_trace=False, t
         succeeded = True
         return res
     finally:
-        if proc is not None and proc.poll() is None:
-            kill_process_group(proc)
-            try:
-                proc.wait(timeout=PROC_DRAIN_WAIT_S)
-            except subprocess.TimeoutExpired:
-                pass
+        if proc is not None:
+            if proc.poll() is None:
+                kill_process_group(proc)
+                try:
+                    proc.wait(timeout=PROC_DRAIN_WAIT_S)
+                except subprocess.TimeoutExpired:
+                    pass
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None and not pipe.closed:
+                    pipe.close()
         if server is not None:
             server.shutdown()
             server.server_close()

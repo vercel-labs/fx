@@ -2305,7 +2305,6 @@ pub fn Runtime(comptime App: type) type {
                     if (comptime @hasField(@TypeOf(child.*), "screen")) {
                         if (child.screen.draft.hasDraft()) return true;
                     }
-                    if (child.agent.submission.pending != null) return true;
                 }
             }
             return false;
@@ -2980,13 +2979,12 @@ pub fn Runtime(comptime App: type) type {
             if (from == target) return;
             attach(app, target);
             if (target) |child| {
-                if (!child.view_built) buildSavedView(app, agents.screenAgentOf(app), child);
-                // Its own session, so what changes on its screen, such as its
-                // model, is saved to it, as in a second fx. Its worker
-                // still starts with its first message.
+                // Attach the child's own saved session before rebuilding its
+                // view so `rebuildChildView` sees `v2 != null`, as `startInContext` does.
                 if (!child.session_attached) attachSession(app, agents.screenAgentOf(app), child) catch |err| {
                     debug_trace.logf("host", "session not opened on show agent={s} err={s}", .{ child.id, @errorName(err) });
                 };
+                if (!child.view_built) buildSavedView(app, agents.screenAgentOf(app), child);
             }
             debug_trace.eventf("host", "agent_switched", .{}, "agent={s} from={s}", .{ nameOf(target), nameOf(from) });
             // The tab names the agent on screen, as a second fx's would.

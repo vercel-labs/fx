@@ -367,6 +367,13 @@ pub const FileMutationPreparation = union(enum) {
     not_file_mutation,
 };
 
+pub const FileMutationExecutionPreparation = union(enum) {
+    prepared: PreparedFileMutationCall,
+    target_resolution_failure: []const u8,
+    tool_failure: []const u8,
+    not_file_mutation,
+};
+
 const FileMutationDecodeResult = union(enum) {
     input: file_mutation_contract.FileMutationInput,
     failure: []const u8,
@@ -439,6 +446,19 @@ pub fn prepareFileMutationCall(
     call: ToolCall,
     request: FileMutationPreparationRequest,
 ) !FileMutationPreparation {
+    return switch (try prepareFileMutationCallForExecution(alloc, call, request)) {
+        .prepared => |value| .{ .prepared = value },
+        .target_resolution_failure => |reason| .{ .tool_failure = reason },
+        .tool_failure => |reason| .{ .tool_failure = reason },
+        .not_file_mutation => .not_file_mutation,
+    };
+}
+
+pub fn prepareFileMutationCallForExecution(
+    alloc: Allocator,
+    call: ToolCall,
+    request: FileMutationPreparationRequest,
+) !FileMutationExecutionPreparation {
     var input = switch (try decodeFileMutationInput(
         alloc,
         request.tool_registry,
@@ -457,7 +477,7 @@ pub fn prepareFileMutationCall(
         request.workspace_root,
         input,
     )) {
-        .target_resolution_failure => |failure| return .{ .tool_failure = try alloc.print(
+        .target_resolution_failure => |failure| return .{ .target_resolution_failure = try alloc.print(
             "file mutation target resolution failed: {s}",
             .{@tagName(failure)},
         ) },
@@ -3186,10 +3206,11 @@ fn shellPathForFailureMessage(arena: Allocator, call: ToolCall) !?[]const u8 {
 /// resolve their `path` argument, command tools resolve `cwd`; each prefers
 /// its own key so a stray extra key cannot misname the argument that failed.
 fn targetPathForFailureMessage(arena: Allocator, call: ToolCall) !?[]const u8 {
-    const args = tool_args.parseToolArgsObject(arena, call.arguments_json) catch |err| switch (err) {
+    const raw = tool_args.parseToolArgsObject(arena, call.arguments_json) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
+    const args = (try tool_args.unwrapRequest(arena, raw)) orelse raw;
     const is_file_tool = permissions.allowsExternalPath(call.name);
     const primary_key: []const u8 = if (is_file_tool) "path" else "cwd";
     const secondary_key: []const u8 = if (is_file_tool) "cwd" else "path";
@@ -3472,6 +3493,30 @@ test "permission target resolution failures encode ampersand in model paths" {
 
     const sym_loop = (try permissionTargetResolutionFailureMessage(arena, file_call, error.SymLinkLoop)).?;
     try std.testing.expectEqualStrings("Cannot resolve path \"/nonexistent_dir/R&amp;D/x\": SymLinkLoop", sym_loop);
+}
+
+test "permission target resolution failure unwraps nested request paths and encodes control bytes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const nested_cmd_call: ToolCall = .{
+        .id = "nested_shell_esc",
+        .name = "shell",
+        .arguments_json = "{\"request\":{\"action\":\"run\",\"command\":\"ls\",\"cwd\":\"/nonexistent_eb47_dir/x\\u001b]0;rd\\u0007\\n\"}}",
+    };
+
+    const not_found = (try permissionTargetResolutionFailureMessage(arena, nested_cmd_call, error.FileNotFound)).?;
+    try std.testing.expect(std.mem.findScalar(u8, not_found, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, not_found, 0x07) == null);
+    try std.testing.expect(std.mem.findScalar(u8, not_found, '\n') == null);
+    try std.testing.expectEqualStrings("Path not found: /nonexistent_eb47_dir/x&#x1b;]0;rd&#x07;&#x0a;", not_found);
+
+    const sym_loop = (try permissionTargetResolutionFailureMessage(arena, nested_cmd_call, error.SymLinkLoop)).?;
+    try std.testing.expectEqualStrings(
+        "Cannot resolve path \"/nonexistent_eb47_dir/x&#x1b;]0;rd&#x07;&#x0a;\": SymLinkLoop",
+        sym_loop,
+    );
 }
 
 test "permission target resolution and outcome report unsupported tty shell to the model" {
@@ -4279,6 +4324,32 @@ test "file mutation preparation returns semantic failures before permission eval
     );
     try std.testing.expectEqual(@as(usize, 1), file_mutation_decode_count);
     try std.testing.expectEqual(@as(usize, 1), file_mutation_resolution_count);
+
+    const exec_malformed = try prepareFileMutationCallForExecution(arena, .{
+        .id = "exec-malformed",
+        .name = "write_file",
+        .arguments_json = "{",
+    }, .{
+        .tool_registry = test_admission_registry,
+        .workspace_root = workspace,
+    });
+    try std.testing.expectEqual(
+        @as(std.meta.Tag(FileMutationExecutionPreparation), .tool_failure),
+        std.meta.activeTag(exec_malformed),
+    );
+
+    const exec_missing_edit = try prepareFileMutationCallForExecution(arena, .{
+        .id = "exec-missing-edit",
+        .name = "edit_file",
+        .arguments_json = "{\"path\":\"missing.txt\",\"old_string\":\"before\",\"new_string\":\"after\"}",
+    }, .{
+        .tool_registry = test_admission_registry,
+        .workspace_root = workspace,
+    });
+    try std.testing.expectEqual(
+        @as(std.meta.Tag(FileMutationExecutionPreparation), .target_resolution_failure),
+        std.meta.activeTag(exec_missing_edit),
+    );
 }
 
 fn checkFileMutationPreparationAllocationFailures(alloc: Allocator, workspace: []const u8) !void {
@@ -4657,6 +4728,13 @@ test "file mutation decode steps aside for a host tool reusing a reserved name" 
         .arguments_json = "{\"path\":\"note.txt\",\"content\":\"hi\"}",
     }, .{ .tool_registry = .{ .tools = tools[0..] }, .workspace_root = "/tmp" });
     try std.testing.expect(prepared == .not_file_mutation);
+
+    const exec_host = try prepareFileMutationCallForExecution(arena, .{
+        .id = "host-write",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\"note.txt\",\"content\":\"hi\"}",
+    }, .{ .tool_registry = .{ .tools = tools[0..] }, .workspace_root = "/tmp" });
+    try std.testing.expect(exec_host == .not_file_mutation);
 }
 
 test "file mutation decode rejects a registered tool that is not a mutation" {

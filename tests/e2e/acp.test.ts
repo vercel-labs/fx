@@ -680,6 +680,7 @@ class AcpClient {
   private pendingNewSessions = new Set<number | string>();
   readonly rawLines: string[] = [];
   private permissionOptionId: "allow_once" | "allow_always" | "reject_once" = "reject_once";
+  private holdPermissionRequests = false;
   private elicitationHandler?: (
     params: Record<string, unknown>,
     id: number | string,
@@ -747,6 +748,10 @@ class AcpClient {
 
   setPermissionOption(optionId: "allow_once" | "allow_always" | "reject_once"): void {
     this.permissionOptionId = optionId;
+  }
+
+  setHoldPermissionRequests(hold: boolean): void {
+    this.holdPermissionRequests = hold;
   }
 
   setElicitationHandler(handler: (
@@ -819,11 +824,13 @@ class AcpClient {
       }
     }
     if (message.method === "session/request_permission" && message.id !== undefined) {
-      this.send({
-        jsonrpc: "2.0",
-        id: message.id,
-        result: { outcome: { outcome: "selected", optionId: this.permissionOptionId } },
-      });
+      if (!this.holdPermissionRequests) {
+        this.send({
+          jsonrpc: "2.0",
+          id: message.id,
+          result: { outcome: { outcome: "selected", optionId: this.permissionOptionId } },
+        });
+      }
     }
     if (message.method === "mcp/message" && message.id !== undefined) {
       this.mcpMessages.push(message);
@@ -1303,7 +1310,6 @@ test("ACP shell output after a yielded call keeps the run card completed", async
     return configuredCompletion(body.model, "done");
   });
   const gate = join(fixture.workspace, "release.fifo");
-  execFileSync("mkfifo", [gate]);
   let released = false;
   const release = () => {
     if (released) return;
@@ -1312,6 +1318,7 @@ test("ACP shell output after a yielded call keeps the run card completed", async
   };
   let client: AcpClient | undefined;
   try {
+    execFileSync("mkfifo", [gate]);
     client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
     await client.request("initialize", { protocolVersion: 1 }, 1);
     const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }, 2) as any;
@@ -2923,8 +2930,6 @@ describe("acp: model-independent", () => {
     async () => {
       const root = createIsolatedRoot("fx-acp-read-file-fifo-");
       const fifoPath = join(root.workspace, "search-pipe");
-      const fifo = Bun.spawnSync(["mkfifo", fifoPath]);
-      expect(fifo.exitCode).toBe(0);
       const gateway = startFakeGateway([
         fakeGatewayToolCall("fifo_read_1", "read_file", {
           path: "search-pipe",
@@ -2932,6 +2937,8 @@ describe("acp: model-independent", () => {
         finalText("FIFO rejection handled."),
       ]);
       try {
+        const fifo = Bun.spawnSync(["mkfifo", fifoPath]);
+        expect(fifo.exitCode).toBe(0);
         client = await AcpClient.create({
           cwd: root.workspace,
           env: fakeGatewayEnv(root, gateway),
@@ -12954,6 +12961,187 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP asks the client when the parent ends its turn without answering a subagent's approval",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-unanswered-allow-");
+      const target = join(root.workspace, "unanswered-allowed.txt");
+      writeAcpProfile(root.workspace, "writer", {
+        description: "Writes one file",
+        tools: ["write_file"],
+        permission_mode: "ask",
+      });
+      const childBodies: string[] = [];
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes('"name":"subagent"')) {
+          childBodies.push(body);
+          if (childBodies.length === 1) {
+            return fakeGatewayToolCall("child_write", "write_file", { path: target, content: "ACP_UNANSWERED_ALLOWED\n" });
+          }
+          return finalText("CHILD_WROTE");
+        }
+        if (acpLatestUserIsReport(body)) return finalText("PARENT_DONE");
+        if (body.includes("I wait for your approval to run")) return finalText("MAIN_LEFT_UNANSWERED");
+        if (body.includes("main_delegate")) return finalText("MAIN_SENT");
+        return fakeGatewayToolCall("main_delegate", "subagent", {
+          request: { action: "message", agent: "writer", message: "Write the file." },
+        });
+      });
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        client.setPermissionOption("allow_once");
+
+        const run = await runPrompt(client, "Delegate the write.", 5_000);
+
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const permissions = run.messages.filter(
+          (message: any) => message.method === "session/request_permission",
+        );
+        expect(permissions).toHaveLength(1);
+        expect(permissions[0]!.params.toolCall.toolCallId).toBe("subagent:writer:child_write");
+        expect(permissions[0]!.params.toolCall.name).toBe("write_file");
+        expect(permissions[0]!.params.toolCall.rawInput).toEqual({
+          path: target,
+          content: "ACP_UNANSWERED_ALLOWED\n",
+        });
+        expect(readFileSync(target, "utf8")).toBe("ACP_UNANSWERED_ALLOWED\n");
+        expect(childBodies).toHaveLength(2);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP denies an unanswered subagent approval when the client rejects the request",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-unanswered-reject-");
+      const target = join(root.workspace, "unanswered-rejected.txt");
+      writeAcpProfile(root.workspace, "writer", {
+        description: "Writes one file",
+        tools: ["write_file"],
+        permission_mode: "ask",
+      });
+      const childBodies: string[] = [];
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes('"name":"subagent"')) {
+          childBodies.push(body);
+          if (childBodies.length === 1) {
+            return fakeGatewayToolCall("child_write", "write_file", { path: target, content: "ACP_UNANSWERED_REJECTED\n" });
+          }
+          return finalText(body.includes("Permission denied by user") ? "CHILD_SAW_DENY" : "CHILD_NO_DENY");
+        }
+        if (acpLatestUserIsReport(body)) return finalText("PARENT_DONE");
+        if (body.includes("I wait for your approval to run")) return finalText("MAIN_LEFT_UNANSWERED");
+        if (body.includes("main_delegate")) return finalText("MAIN_SENT");
+        return fakeGatewayToolCall("main_delegate", "subagent", {
+          request: { action: "message", agent: "writer", message: "Write the file." },
+        });
+      });
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        client.setPermissionOption("reject_once");
+
+        const run = await runPrompt(client, "Delegate the write.", 5_000);
+
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const permissions = run.messages.filter(
+          (message: any) => message.method === "session/request_permission",
+        );
+        expect(permissions).toHaveLength(1);
+        expect(permissions[0]!.params.toolCall.toolCallId).toBe("subagent:writer:child_write");
+        expect(existsSync(target)).toBe(false);
+        expect(childBodies).toHaveLength(2);
+        expect(childBodies[1]!).toContain("Permission denied by user");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP ends a prompt as cancelled when session/cancel arrives while an unanswered subagent approval waits",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-unanswered-cancel-");
+      const target = join(root.workspace, "unanswered-cancelled.txt");
+      writeAcpProfile(root.workspace, "writer", {
+        description: "Writes one file",
+        tools: ["write_file"],
+        permission_mode: "ask",
+      });
+      const childBodies: string[] = [];
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes('"name":"subagent"')) {
+          childBodies.push(body);
+          if (childBodies.length === 1) {
+            return fakeGatewayToolCall("child_write", "write_file", { path: target, content: "ACP_UNANSWERED_CANCELLED\n" });
+          }
+          return finalText("CHILD_AFTER_CANCEL");
+        }
+        if (acpLatestUserIsReport(body)) return finalText("PARENT_DONE");
+        if (body.includes("I wait for your approval to run")) return finalText("MAIN_LEFT_UNANSWERED");
+        if (body.includes("main_delegate")) return finalText("MAIN_SENT");
+        return fakeGatewayToolCall("main_delegate", "subagent", {
+          request: { action: "message", agent: "writer", message: "Write the file." },
+        });
+      });
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        client.setHoldPermissionRequests(true);
+
+        sendPrompt(client, 9001, "Delegate the write.");
+        let permissionReq: any = null;
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline) {
+          const remaining = Math.max(100, deadline - Date.now());
+          const msg = await client.readLine(remaining).catch((err) => {
+            if (err instanceof AcpReadTimeoutError) {
+              throw new Error("Timed out waiting for session/request_permission on unanswered subagent approval");
+            }
+            throw err;
+          }) as any;
+          if (msg.method === "session/request_permission") {
+            permissionReq = msg;
+            break;
+          }
+        }
+        expect(permissionReq).not.toBeNull();
+        expect(permissionReq.params.toolCall.toolCallId).toBe("subagent:writer:child_write");
+
+        client.send({ jsonrpc: "2.0", id: 9002, method: "session/cancel", params: {} });
+        const ended = await readUntilResponses(client, [9001, 9002], 5_000);
+        expect(ended.responses.get(9001).result.stopReason).toBe("cancelled");
+        expect(ended.responses.get(9002).error).toBeUndefined();
+        expect(existsSync(target)).toBe(false);
+        client.endStdin();
+        expect(await client.waitForExit(5_000)).toBe(0);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "ACP gives a resumed subagent the prompt of its session's workspace, though fx acp started elsewhere",
     async () => {
       const root = createIsolatedRoot("fx-acp-session-profile-resume-");
@@ -13293,11 +13481,10 @@ describe("acp: model-independent", () => {
   // side calls too: a turn is a request that is not a title call.
   const isTitleCall = (body: string) => body.includes(TITLE_GENERATION_MARKER);
 
-  // In ACP a subagent's approval request goes to main, so main gets a note
-  // turn and the fake answers it; its question still never goes to the client,
-  // and a cancel does not end the wait. A reload stops such a subagent, as it
-  // always did, so the session is not left with a turn that waits for ever
-  // (until #1722 closes a subagent's requests when its prompt ends).
+  // When `session/cancel` interrupts main's note turn, the subagent's
+  // unanswered approval stays waiting until the next prompt answers or
+  // cancels it; `session/load` stops that waiting subagent at once so the
+  // session is not left with an orphaned waiter across reload.
   test(
     "ACP session/load stops a subagent that waits for an approval, which session/cancel leaves waiting",
     async () => {
@@ -13310,11 +13497,12 @@ describe("acp: model-independent", () => {
           join(root.home, ".fx", "settings.json"),
           JSON.stringify({ permission: { edit: { [`${root.external}/**`]: "ask" } } }),
         );
+        const noteGate = deferred<Response>();
         const gateway = startDynamicFakeGateway((body) => {
           // The writer's one request: its write waits for an approval.
           if (!body.includes('"name":"subagent"')) return fileToolCall("child_write", target, "blocked\n");
           if (acpLatestUserIsReport(body)) return finalText("ACP_RELOAD_APPROVAL_REPORT_SEEN");
-          if (acpLatestPromptText(body).includes("I wait for your approval to run")) return finalText("ACP_RELOAD_APPROVAL_NOTE");
+          if (acpLatestPromptText(body).includes("I wait for your approval to run")) return noteGate.promise;
           if (acpLatestPromptText(body).includes("Report the writer's state")) return finalText("ACP_RELOAD_APPROVAL_NOTED");
           if (body.includes("reload_approval_call")) return finalText("ACP_RELOAD_APPROVAL_PARENT_DONE");
           return fakeGatewayToolCall("reload_approval_call", "subagent", {
@@ -13340,6 +13528,7 @@ describe("acp: model-independent", () => {
           acp.send(via === "session/cancel"
             ? { jsonrpc: "2.0", id: 7502, method: "session/cancel", params: {} }
             : { jsonrpc: "2.0", id: 7502, method: "session/load", params: { sessionId, mcpServers: [] } });
+          noteGate.resolve(finalText("ACP_RELOAD_APPROVAL_NOTE"));
           const stopped = await readUntilResponses(acp, [7501, 7502], TIMEOUT);
           expect(stopped.responses.get(7501).result.stopReason).toBe("cancelled");
           expect(stopped.responses.get(7502).error).toBeUndefined();
@@ -13347,12 +13536,23 @@ describe("acp: model-independent", () => {
           const outcomesBefore = reloadChildOutcomes(root.home, sessionId);
 
           const base = turns().length;
+          if (via === "session/cancel") acp.setHoldPermissionRequests(true);
           sendPrompt(acp, 7503, "Report the writer's state.");
           await waitForCondition("the next prompt's first request", () => turns().length > base, TIMEOUT);
           // Wherever the request puts the turn's list of subagents, it holds the writer's line.
           const note = JSON.stringify(acpGatewayRequest(turns()[base]!.body)).match(/- writer: [^\\"]*/)?.[0] ?? "";
           if (via === "session/cancel") {
-            // The wait goes on, so the prompt does too, until the user cancels it.
+            // The unanswered approval is now sent to the client and waits until the user cancels it.
+            let sawPermission = false;
+            const deadline = Date.now() + TIMEOUT;
+            while (Date.now() < deadline) {
+              const msg = await acp.readLine(Math.max(100, deadline - Date.now())) as any;
+              if (msg.method === "session/request_permission") {
+                sawPermission = true;
+                break;
+              }
+            }
+            expect(sawPermission).toBe(true);
             acp.send({ jsonrpc: "2.0", id: 7504, method: "session/cancel", params: {} });
           }
           const ended = await readUntilResponses(acp, via === "session/cancel" ? [7503, 7504] : [7503], TIMEOUT);
@@ -13369,6 +13569,7 @@ describe("acp: model-independent", () => {
           }
           expect(acp.stderr).toBe("");
         } finally {
+          noteGate.resolve(finalText("ACP_RELOAD_APPROVAL_NOTE"));
           await acp?.close();
           gateway.stop();
           rmSync(root.root, { recursive: true, force: true });

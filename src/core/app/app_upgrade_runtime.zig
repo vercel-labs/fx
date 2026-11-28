@@ -154,6 +154,14 @@ pub fn Runtime(comptime App: type) type {
                     return "submit or clear pending images before updating";
                 }
             }
+            if (comptime @hasField(App, "input_runtime") and
+                @hasDecl(@FieldType(App, "input_runtime"), "hasStashedDraft"))
+            {
+                if (app.input_runtime.hasStashedDraft()) return "submit or clear the prompt on another screen before updating";
+            }
+            if (app_agents_runtime.Runtime(App).anyStashedDraft(app)) {
+                return "submit or clear the prompt on another screen before updating";
+            }
             // The worker holds its queue while it yields, so a sent prompt
             // that has not started would wait there until fx exits.
             if (submissionPending(app)) return "update is unavailable while a sent prompt waits to go out";
@@ -449,7 +457,7 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        pub fn anyDraftNonEmpty(app: *const App, agent: *const AppAgent) bool {
+        fn anyDraftNonEmpty(app: *const App, agent: *const AppAgent) bool {
             if (comptime @hasField(App, "input_runtime")) {
                 if (app.input_runtime.paste.active()) return true;
                 if (app.input_runtime.edit_state.input.items.len > 0) return true;
@@ -2177,16 +2185,48 @@ test "app_upgrade_runtime ctrl+g refuses while main_agent has pending images and
     try std.testing.expectEqual(@as(usize, 0), deps_state.path_count);
 }
 
-test "app_upgrade_runtime auto-restart holds while the on-screen agent has pending images" {
+test "app_upgrade_runtime ctrl+g refuses while another instance keeps an off-screen draft" {
     const alloc = std.testing.allocator;
     var app = TestApp{ .alloc = alloc };
     defer app.deinit();
     app.upgrader.state = .ready;
-    try app.main_agent.pending_images.append(alloc, 1);
+    var child = TestChild{};
+    child.screen.draft = try captureStashText(alloc, "off-screen draft");
+    try app.child_agents.append(alloc, &child);
 
-    try expectAutoRestartHeldUntilCleared(&app, struct {
-        fn clear(a: *TestApp) void {
-            a.main_agent.pending_images.clearRetainingCapacity();
-        }
-    }.clear);
+    var deps_state = TestDepsState{};
+    const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, agents.screenAgentOf(&app), deps_state.deps());
+    try std.testing.expectEqual(ApplyOutcome.unavailable, outcome);
+    try std.testing.expectEqualStrings("submit or clear the prompt on another screen before updating", app.notices.items);
+    try std.testing.expectEqual(@as(usize, 0), deps_state.path_count);
+}
+
+test "app_upgrade_runtime ctrl+g refuses while input_runtime keeps a stashed draft" {
+    const alloc = std.testing.allocator;
+    var app = TestApp{ .alloc = alloc };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    app.input_runtime.usage_draft = try captureStashText(alloc, "usage stashed draft");
+
+    var deps_state = TestDepsState{};
+    const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, agents.screenAgentOf(&app), deps_state.deps());
+    try std.testing.expectEqual(ApplyOutcome.unavailable, outcome);
+    try std.testing.expectEqualStrings("submit or clear the prompt on another screen before updating", app.notices.items);
+    try std.testing.expectEqual(@as(usize, 0), deps_state.path_count);
+}
+
+test "app_upgrade_runtime ctrl+g refuses while a child agent has pending images" {
+    const alloc = std.testing.allocator;
+    var app = TestApp{ .alloc = alloc };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    var child = TestChild{};
+    try child.agent.pending_images.append(alloc, 1);
+    try app.child_agents.append(alloc, &child);
+
+    var deps_state = TestDepsState{};
+    const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, agents.screenAgentOf(&app), deps_state.deps());
+    try std.testing.expectEqual(ApplyOutcome.unavailable, outcome);
+    try std.testing.expectEqualStrings("submit or clear pending images before updating", app.notices.items);
+    try std.testing.expectEqual(@as(usize, 0), deps_state.path_count);
 }
