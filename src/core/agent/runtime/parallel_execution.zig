@@ -1159,13 +1159,14 @@ fn fuzzSubagentGroups(_: void, smith: *std.testing.Smith) anyerror!void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var calls: std.ArrayList(ToolCall) = .empty;
-    const Target = union(enum) { none, named: []const u8, unknown, other };
+    const Target = union(enum) { none, named: []const u8, many: []const []const u8, unknown, other };
     var targets: std.ArrayList(Target) = .empty;
     var bytes: [64]u8 = undefined;
     const len: usize = @intCast(smith.slice(&bytes));
     const input = bytes[0..len];
     for (input, 0..) |byte, index| {
         const agent = try arena.print("a{d}", .{(byte >> 2) & 3});
+        const second_agent = try arena.print("a{d}", .{(byte >> 4) & 3});
         const id = try arena.print("call_{d}", .{index});
         const call: ToolCall, const target: Target = switch (byte & 3) {
             0 => .{ toolCall(id, "subagent", try arena.print("{{\"request\":{{\"action\":\"message\",\"agent\":\"{s}\",\"message\":\"m\"}}}}", .{agent})), .{ .named = agent } },
@@ -1174,7 +1175,15 @@ fn fuzzSubagentGroups(_: void, smith: *std.testing.Smith) anyerror!void {
             else => switch ((byte >> 2) & 3) {
                 0 => .{ toolCall(id, "subagent", "{\"request\":"), .unknown },
                 1 => .{ toolCall(id, "subagent", "{\"request\":{\"action\":\"message\",\"agent\":\"a\\u0031\",\"message\":\"m\"}}"), .{ .named = "a1" } },
-                2 => .{ toolCall(id, "subagent", "{\"request\":{\"action\":\"message\",\"agent\":\"parent\",\"message\":\"m\"}}"), .{ .named = "parent" } },
+                2 => if (byte & 16 == 0)
+                    .{ toolCall(id, "subagent", "{\"request\":{\"action\":\"message\",\"agent\":\"parent\",\"message\":\"m\"}}"), .{ .named = "parent" } }
+                else blk: {
+                    const pair = try arena.dupe([]const u8, &.{ agent, second_agent });
+                    break :blk .{
+                        toolCall(id, "subagent", try arena.print("{{\"request\":{{\"action\":\"close\",\"agents\":[\"{s}\",\"{s}\"]}}}}", .{ agent, second_agent })),
+                        .{ .many = pair },
+                    };
+                },
                 else => .{ toolCall(id, "read_file", "{\"path\":\"README.md\"}"), .other },
             },
         };
@@ -1195,6 +1204,21 @@ fn fuzzSubagentGroups(_: void, smith: *std.testing.Smith) anyerror!void {
             .named => |name| {
                 for (named.items) |seen| if (std.mem.eql(u8, seen, name)) break :group;
                 try named.append(arena, name);
+            },
+            .many => |names| {
+                for (names) |name| {
+                    for (named.items) |seen| if (std.mem.eql(u8, seen, name)) break :group;
+                }
+                for (names) |name| {
+                    var dup = false;
+                    for (named.items) |seen| {
+                        if (std.mem.eql(u8, seen, name)) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) try named.append(arena, name);
+                }
             },
         }
         expected = index + 1;

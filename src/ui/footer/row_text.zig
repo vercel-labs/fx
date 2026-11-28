@@ -162,7 +162,7 @@ pub fn composeTextRow(alloc: Allocator, text: []const u8, width: u16, style: []c
 }
 
 /// The marker and the space after it.
-const loading_marker_width: usize = 2;
+pub const loading_marker_width: usize = 2;
 
 /// Puts fx's working marker in a row that shows something loading, such as a
 /// server that connects: the `•` of `• Thinking`, blinking with it at

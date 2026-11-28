@@ -1159,6 +1159,9 @@ const api_tests = struct {
         const a_id = try gpa.dupe(u8, a.id());
         defer gpa.free(a_id);
         a.release();
+        // b's turn comes a millisecond later at least, so b is the newer one
+        // however fast this runs; opening a session moves no time (D104).
+        try nextMillisecond();
         const b = try m.openNew(.{ .workspace = "/w", .host = .ask });
         _ = try b.append(&.{ .turn_started, .turn_committed });
         const b_id = try gpa.dupe(u8, b.id());
@@ -1168,15 +1171,13 @@ const api_tests = struct {
         _ = try other.append(&.{ .turn_started, .turn_committed });
         other.release();
 
-        // The app opens a; then ask and acp open b, a millisecond later at
-        // least, so b is the newer one however fast this runs.
+        // The app opens a; then ask and acp open b.
         (try m.openResume(.{ .target = .{ .id = a_id }, .workspace = "/w", .host = .app })).release();
-        try nextMillisecond();
         (try m.openResume(.{ .target = .{ .id = b_id }, .workspace = "/w", .host = .ask })).release();
         (try m.openResume(.{ .target = .{ .id = b_id }, .workspace = "/w", .host = .acp })).release();
 
-        // b was updated last (closed by acp); the app last opened a. Resuming
-        // is itself an open, so this check runs as `fx ask --resume last`.
+        // b has the newest turn; of the two, the app had only a open. This
+        // check runs as `fx ask --resume last`.
         const last = try m.openResume(.{ .target = .last, .workspace = "/w", .host = .ask });
         try testing.expectEqualStrings(b_id, last.id());
         last.release();
