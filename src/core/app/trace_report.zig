@@ -199,17 +199,20 @@
 //!   `rotated` or `saved_login_used` with `saved_expired` and `ms`,
 //!   `failed` with the `step` and `err` where it stopped and `ms`, or
 //!   `no_saved_login` with only the `step`, `lock` or `load`, that found no
-//!   login); `issuer`, its request to the issuer (`outcome`, `step`, `err`,
-//!   `ms`, `login_deleted`, whether fx deleted the saved login after the
-//!   request failed); or `prompt`, a prompt that stopped for its credential
-//!   or went on after a sign-in (`outcome`, `screen` `main` or `subagent`,
-//!   `turn_id`; for a failure `source`, `reason`, `retryable`, `err`, and
-//!   `notice` `shown` or `not_shown`; for `resumed`, `trigger`:
-//!   `auth_completion` after a sign-in, `submit` when Enter found the
-//!   credential current, or `retry` when Enter started a new refresh). A
-//!   `detail` holds only these names, counts, and durations, never a token
-//!   or an account. Sign-in events are recorded
-//!   even when `FX_TRACE` is off.
+//!   login); `issuer`, its request to the issuer (`outcome` `rotated` with
+//!   `ms`, or `failed` with the `step` and `err` where it stopped, `ms`, and
+//!   `login_deleted`, whether fx deleted the saved login after the request
+//!   failed); or `prompt`, a prompt that stopped for its credential or went
+//!   on after a sign-in (`outcome`, then `screen` `main` or `subagent`:
+//!   `credential_failed` with `source`, `reason`, `retryable`, `err`, and
+//!   `notice` `shown` or `not_shown`, but no `turn_id`; `waits_for_sign_in`
+//!   with `turn_id`, when fx holds the prompt for a sign-in after a failed
+//!   credential or a failed or cancelled provider or team preparation; or
+//!   `resumed` with `turn_id` and `trigger`: `auth_completion` after a
+//!   sign-in, `submit` when Enter found the credential current, or `retry`
+//!   when Enter started a new refresh). A `detail` holds only these names,
+//!   counts, and durations, never a token or an account. Sign-in events are
+//!   recorded even when `FX_TRACE` is off.
 //! - `tool_calls`: `retained`, `outcomes` {`succeeded`, `rejected`,
 //!   `command_failed`, `tool_failed`, `runtime_failed`}, `total_ms`, `session`
 //!   {`calls`, `outcomes`, `total_ms`}, `complete`, `web_search_retained`,
