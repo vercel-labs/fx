@@ -3435,7 +3435,7 @@ const DepsWriter = struct {
             .stderr => writeStderr(self.deps, bytes),
         };
         written catch |err| {
-            self.failure = err;
+            if (!self.hungUp()) self.failure = err;
             return error.WriteFailed;
         };
     }
