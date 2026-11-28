@@ -5523,9 +5523,23 @@ describe("cli: credits", () => {
       const home = createIsolatedTestHome();
       const workspace = join(home, "workspace");
       mkdirSync(workspace);
-      const gateway = startFakeGateway([fakeGatewayFinalText("CATALOG_PASS_ASK")], {
+      const tracePath = join(home, "title-trace.log");
+      let titleSent = false;
+      const gateway = startFakeGateway([
+        async () => {
+          const deadline = Date.now() + 10_000;
+          while (Date.now() < deadline) {
+            if (titleSent && existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=title_generation_done")) break;
+            await Bun.sleep(10);
+          }
+          return fakeGatewayFinalText("CATALOG_PASS_ASK");
+        },
+      ], {
         models: tokenPassCatalog(true),
-        titleResponses: [fakeGatewayFinalText("Catalog Pass Title")],
+        titleResponses: [() => {
+          titleSent = true;
+          return fakeGatewayFinalText("Catalog Pass Title");
+        }],
         usage: (url) => url.pathname === "/coding-agent/v1/credits" ? new Response("unavailable", { status: 503 }) : null,
       });
       try {
@@ -5541,6 +5555,8 @@ describe("cli: credits", () => {
             FX_GATEWAY_CHAT_URL: gateway.chatUrl,
             FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
             FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "session",
           },
           timeoutMs: TIMEOUT,
         });
@@ -5550,6 +5566,10 @@ describe("cli: credits", () => {
         // default, titles itself with a Token Pass model, and saves the answer.
         expect(gateway.requests.map((request) => request.headers.get("ai-language-model-id"))).toEqual(["deepseek/deepseek-v4.1-flash"]);
         expect(gateway.titleRequests.map((request) => request.headers.get("ai-language-model-id"))).toEqual(["zai/glm-5.3-flash"]);
+        expect(existsSync(tracePath)).toBe(true);
+        const trace = readFileSync(tracePath, "utf8");
+        expect(trace).toContain("event=title_generation_done status=generated");
+        expect(trace).not.toContain("reason=exit_no_wait");
         expect(Object.values(JSON.parse(readFileSync(join(home, ".fx", "token-pass.json"), "utf8")).teams)).toEqual(["has_pass"]);
       } finally {
         gateway.stop();

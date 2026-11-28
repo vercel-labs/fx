@@ -654,7 +654,17 @@ async function stress(count: number, out: string): Promise<number> {
   fakes.writeFxLogin(home, issuer.issuerUrl, "tok-v1");
   // Each process's title requests, keyed by the prompt that names it.
   const sends = new Map<string, Array<{ token: string; ok: boolean }>>();
-  const gateway = helpers.startDynamicFakeGateway(() => helpers.fakeGatewayFinalText("MAIN_ANSWER_OK"), {
+  const tracePaths = Array.from({ length: count }, (_, i) => join(root, `trace-${i}.log`));
+  const gateway = helpers.startDynamicFakeGateway(async (body) => {
+    const key = /stress prompt (\d+)/.exec(body)?.[1];
+    const tracePath = key !== undefined ? tracePaths[Number(key)] : undefined;
+    if (tracePath) {
+      // Wait for each process's own title task to finish before releasing the
+      // main reply so zero-wait exit does not drop in-flight stress titles.
+      await waitUntil(() => readTrace(tracePath).includes("event=title_generation_done"), 30_000);
+    }
+    return helpers.fakeGatewayFinalText("MAIN_ANSWER_OK");
+  }, {
     models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
     titleResponses: Array.from({ length: count * 4 }, () => (body: string, headers: Headers) => {
       const key = /stress prompt (\d+)/.exec(body)?.[1] ?? "?";
@@ -692,7 +702,12 @@ async function stress(count: number, out: string): Promise<number> {
   const timeTool = existsSync("/usr/bin/time") ? ["/usr/bin/time", process.platform === "darwin" ? "-l" : "-v"] : [];
   const started = performance.now();
   const results = await Promise.all(Array.from({ length: count }, async (_, i) => {
-    const proc = Bun.spawn([...timeTool, binary, "ask", `stress prompt ${i}: ${PROMPTS[0]}`], { cwd: workspace, env, stdout: "pipe", stderr: "pipe" });
+    const proc = Bun.spawn([...timeTool, binary, "ask", `stress prompt ${i}: ${PROMPTS[0]}`], {
+      cwd: workspace,
+      env: { ...env, FX_TRACE_LOG: tracePaths[i]!, FX_TRACE_SCOPES: "session" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
     const exit = await Promise.race([proc.exited, Bun.sleep(90_000).then(() => null)]);
     if (exit === null) proc.kill("SIGKILL");
     const stderr = await new Response(proc.stderr).text();
@@ -707,10 +722,18 @@ async function stress(count: number, out: string): Promise<number> {
   issuer.stop();
   const problems: string[] = [];
   if (refreshes > 0) problems.push(`title requests refreshed the shared login ${refreshes} times`);
+  const arrivals = new Map<string, number>();
+  for (const req of gateway.titleRequests) {
+    const key = /stress prompt (\d+)/.exec(req.body)?.[1] ?? "?";
+    arrivals.set(key, (arrivals.get(key) ?? 0) + 1);
+  }
   for (const { i, exit } of results) {
     if (exit !== 0) problems.push(`process ${i} exited ${exit}`);
+    if (readTrace(tracePaths[i]!).includes("reason=exit_no_wait")) problems.push(`process ${i} dropped its title on exit`);
+    const arrived = arrivals.get(String(i)) ?? 0;
     const mine = sends.get(String(i)) ?? [];
-    if (mine.length === 0) problems.push(`process ${i} sent no title request`);
+    if (arrived === 0 && mine.length === 0) problems.push(`process ${i} sent no title request`);
+    else if (mine.length < arrived) problems.push(`process ${i} sent ${arrived} title request(s) that were never answered`);
     if (mine.length > 2) problems.push(`process ${i} sent ${mine.length} title requests`);
     if (mine.length === 2 && mine[0]!.ok) problems.push(`process ${i} sent again after an accepted title`);
   }
@@ -723,7 +746,7 @@ async function stress(count: number, out: string): Promise<number> {
     wallSeconds,
     rotations: version - 1 - refreshes,
     issuerRefreshes: refreshes,
-    titleRequests: [...sends.values()].reduce((sum, list) => sum + list.length, 0),
+    titleRequests: Math.max(gateway.titleRequests.length, [...sends.values()].reduce((sum, list) => sum + list.length, 0)),
     replays: [...sends.values()].filter((list) => list.length === 2).length,
     titled,
     peakRssBytes: rss.length ? Math.max(...rss) : null,
