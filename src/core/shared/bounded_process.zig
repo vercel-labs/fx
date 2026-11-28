@@ -209,6 +209,7 @@ const LateOutput = struct {
 
     fn run(alloc: std.mem.Allocator, io: std.Io, options: *const Options) std.process.RunError!std.process.RunResult {
         const flag = options.cancel.?;
+        // The cancel flag is the only signal the runner gives this stand-in; a sleep cut short only polls sooner.
         while (!flag.load(.acquire)) io.sleep(.fromMilliseconds(1), .awake) catch {};
         // A cancel ends this wait early; the output still arrives, which is the case under test.
         io.sleep(.fromMilliseconds(delay_after_cancel_ms), .awake) catch {};
@@ -221,6 +222,7 @@ const LateOutput = struct {
 };
 
 fn setFlagAfter(flag: *std.atomic.Value(bool), delay_ms: i64) void {
+    // Nothing cancels this thread, so the sleep does not end early.
     std.testing.io.sleep(.fromMilliseconds(delay_ms), .awake) catch {};
     flag.store(true, .release);
 }

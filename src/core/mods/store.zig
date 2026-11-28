@@ -506,6 +506,7 @@ fn runChange(
     var keep_copy = false;
     var store_rel: []const u8 = "";
     defer if (!keep_copy and store_rel.len > 0) {
+        // The copy is not linked, so `collectForMod` deletes it at the next change of this mod.
         root_dir.deleteTree(io, store_rel) catch {};
     };
 
@@ -545,6 +546,8 @@ fn runChange(
                 error.PathAlreadyExists => return error.TempLinkCollision,
                 else => return err,
             };
+            // A temp link left here has its own token, so it blocks no later
+            // change, and `collectForMod` deletes it.
             errdefer root_dir.deleteFile(io, temp_name) catch {};
 
             const live_link = if (seen == .on) name else off_name;
@@ -604,6 +607,7 @@ fn createVersionFolder(
             error.PathAlreadyExists => continue,
             else => return err,
         };
+        // An unlinked version folder left here is deleted by `collectForMod`.
         errdefer store_dir.deleteTree(io, folder_name) catch {};
         return try store_dir.openDir(io, folder_name, .{ .iterate = true, .follow_symlinks = false });
     }
@@ -1032,6 +1036,7 @@ fn testFillToken(ctx: ?*anyopaque, _: std.Io, out_hex: *[token_hex_bytes]u8) voi
 
 fn testRecordStep(ctx: ?*anyopaque, step: Step) void {
     const state: *TestLockState = @ptrCast(@alignCast(ctx.?));
+    // A lost step fails the test's check of the step list.
     state.steps.append(std.testing.allocator, step) catch {};
 }
 

@@ -63,6 +63,7 @@ fn acquireLabLock(
             file.close(io);
             return .busy;
         }
+        // Polls like the store's own lock wait; a sleep cut short only polls sooner.
         io.sleep(.fromMilliseconds(lock_poll_interval_ms), .awake) catch {};
     }
 }

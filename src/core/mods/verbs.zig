@@ -251,10 +251,13 @@ pub fn run(c: Context, args: []const []const u8) u8 {
     const arena = arena_state.allocator();
     const code = runParsed(c, arena, args) catch |err| code: {
         debug_trace.logf("mods", "mod verb failed err={s}", .{@errorName(err)});
+        // With stderr closed there is nowhere left to say it; the exit code still does.
         c.err.print("{s}: {s}\n", .{ c.surface.prog(), describeError(err) }) catch {};
         break :code 1;
     };
+    // A closed stdout loses only text; the exit code still says how the verb ended.
     c.out.flush() catch {};
+    // The same holds for a closed stderr.
     c.err.flush() catch {};
     return code;
 }

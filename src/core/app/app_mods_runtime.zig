@@ -86,6 +86,8 @@ pub const State = struct {
         self.closing.store(true, .release);
         var wait_loops: usize = 0;
         while (self.active_jobs.load(.acquire) > 0 and wait_loops < max_wait_loops) : (wait_loops += 1) {
+            // A job only lowers the count when it ends, so exit polls it, at most
+            // `max_wait_loops` times; a sleep cut short only checks again sooner.
             io_mod.getIo().sleep(.fromMilliseconds(10), .awake) catch {};
         }
         const remaining = self.takeNotices();
