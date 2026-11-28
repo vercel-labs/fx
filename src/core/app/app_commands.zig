@@ -21,6 +21,8 @@ const change_tracker_mod = @import("../workspace/change_tracker.zig");
 const command_router = @import("../slash_commands/command_router.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const config_runtime = @import("../config/config_runtime.zig");
+const runner = @import("../runner/runner.zig");
+const host_target = @import("../hosts/target.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const editor_state = @import("../input/editor_state.zig");
 const settings_catalog = @import("../config/settings_catalog.zig");
@@ -171,6 +173,62 @@ fn handleShellCommand(app: anytype, rest: []const u8) !void {
         .tone = .neutral,
         .body = "The next command reloads your shell startup files. Remembered command approvals were reset.",
     }, true);
+}
+
+fn handleSandboxCommand(app: anytype, rest: []const u8) !void {
+    if (!std.mem.eql(u8, std.mem.trim(u8, rest, " \t"), "setup")) {
+        try app.writeDomainNotice(.{ .topic = "", .tone = .@"error", .body = "usage: /sandbox setup" }, true);
+        return;
+    }
+    // fx in WebAssembly has no remote runner, so it carries none of the setup code.
+    if (comptime host_target.is_wasm) {
+        try app.writeDomainNotice(.{ .topic = "sandbox", .tone = .neutral, .body = "Remote commands are not available in this build of fx." }, true);
+        return;
+    }
+    const App = @TypeOf(app.*);
+    // The profile is read now, not at startup, so `fx config set` takes effect without a restart.
+    var settings = (if (comptime @hasField(App, "home_dir"))
+        config_runtime.loadMergedSettingsFromHome(app.alloc, app.home_dir, app.workspace_root)
+    else
+        config_runtime.loadMergedSettings(app.alloc, app.workspace_root)) catch {
+        try app.writeDomainNotice(.{
+            .topic = "sandbox",
+            .tone = .@"error",
+            .body = "fx could not read its settings, so /sandbox setup did not run.",
+        }, true);
+        return;
+    };
+    defer settings.deinit(app.alloc);
+    if (!(settings.experimental_sandbox_execution orelse false)) {
+        try app.writeDomainNotice(.{
+            .topic = "sandbox",
+            .tone = .neutral,
+            .body = "Remote commands are off. Turn them on with `fx config set experimental.sandbox_execution true`.",
+        }, true);
+        return;
+    }
+    var arena = std.heap.ArenaAllocator.init(app.alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = if (comptime @hasField(App, "home_dir")) app.home_dir else (io_mod.homeDir() orelse "");
+    const fx_home: ?[]const u8 = if (comptime @hasField(App, "sandbox_policy"))
+        (if (app.sandbox_policy) |p| p.fx_home else try profile_paths.activeRoot(a, if (home.len > 0) home else null))
+    else if (comptime @hasField(App, "home_dir"))
+        try std.Io.Dir.path.join(a, &.{ app.home_dir, profile_paths.root_dir_name })
+    else
+        try profile_paths.activeRoot(a, io_mod.homeDir());
+    const last_destination = if (fx_home) |dir|
+        try runner.readLastRemote(a, dir, home)
+    else
+        null;
+    const fx_bin = if (comptime @hasField(App, "fx_bin")) app.fx_bin else runner.runningBinaryPath(a);
+    const prompt = try runner.setupPrompt(a, .{
+        .fx_bin = fx_bin,
+        .sandbox_team = settings.sandbox_team,
+        .sandbox_project = settings.sandbox_project,
+        .last_destination = last_destination,
+    });
+    try app.submitUserPrompt(prompt);
 }
 
 fn handleWorkspaceCommand(app: anytype, rest: []const u8) !void {
@@ -330,6 +388,7 @@ pub fn Handlers(comptime App: type) type {
                 .handle_notifications = commandHandleNotifications,
                 .handle_workspace = commandHandleWorkspace,
                 .handle_shell = commandHandleShell,
+                .handle_sandbox = commandHandleSandbox,
                 .show_version = commandShowVersion,
                 .unknown = commandUnknown,
             };
@@ -844,7 +903,7 @@ pub fn Handlers(comptime App: type) type {
             }, true);
         }
 
-        fn commandShowUsage(ctx: *anyopaque) !void {
+        pub fn commandShowUsage(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime !@hasField(App, "usage_dashboard")) {
                 try app.writeDomainNotice(.{
@@ -854,21 +913,21 @@ pub fn Handlers(comptime App: type) type {
                 }, true);
                 return;
             }
+            const had_active_usage = app.input_runtime.usage_menu.active;
+            if (had_active_usage) {
+                app.shell.render_requests.request(.footer);
+                return;
+            }
             if (comptime @hasField(App, "skills")) app.skills.closeMenu();
             if (comptime @hasField(App, "model_cache")) app.model_cache.closeMenu();
             closeHelpMenuIfPresent(app);
             app.input_runtime.settings_menu.close();
             closeInlineCommandMenusIfPresent(app);
-            const had_active_usage = app.input_runtime.usage_menu.active;
-            if (!had_active_usage) {
-                if (comptime @hasDecl(@TypeOf(app.input_runtime), "stashUsageDraft")) {
-                    app.input_runtime.stashUsageDraft();
-                }
+            if (comptime @hasDecl(@TypeOf(app.input_runtime), "stashUsageDraft")) {
+                app.input_runtime.stashUsageDraft();
             }
-            errdefer if (!had_active_usage) {
-                if (comptime @hasDecl(@TypeOf(app.input_runtime), "restoreUsageDraft")) {
-                    _ = app.input_runtime.restoreUsageDraft(app.alloc);
-                }
+            errdefer if (comptime @hasDecl(@TypeOf(app.input_runtime), "restoreUsageDraft")) {
+                _ = app.input_runtime.restoreUsageDraft(app.alloc);
             };
             var label_buf: usage_host.LabelBuffer = undefined;
             if (usage_host.credential(&app.auth, &label_buf)) |credential| {
@@ -909,14 +968,17 @@ pub fn Handlers(comptime App: type) type {
             return true;
         }
 
-        pub fn closeUsageMenu(app: *App) void {
-            app.input_runtime.usage_menu.close();
+        pub fn closeUsageMenu(app: *App, reason: []const u8) void {
+            const closed = if (comptime @hasDecl(@TypeOf(app.input_runtime), "closeUsageMenuClearingQuery"))
+                app.input_runtime.closeUsageMenuClearingQuery(app.alloc, reason)
+            else blk: {
+                const was_active = app.input_runtime.usage_menu.active;
+                app.input_runtime.usage_menu.close();
+                break :blk was_active;
+            };
+            if (!closed) return;
             if (comptime @hasField(App, "usage_dashboard")) app.usage_dashboard.close();
-            if (comptime @hasDecl(@TypeOf(app.input_runtime), "restoreUsageDraft")) {
-                if (app.input_runtime.restoreUsageDraft(app.alloc)) {
-                    app.shell.render_requests.request(.footer);
-                }
-            }
+            app.shell.render_requests.request(.footer);
         }
 
         fn installUsageSnapshot(app: *App) !void {
@@ -1252,7 +1314,7 @@ pub fn Handlers(comptime App: type) type {
             const InputRuntime = @TypeOf(app.input_runtime);
             if (comptime @hasField(InputRuntime, "statusline_menu")) app.input_runtime.statusline_menu.close();
             if (comptime @hasField(InputRuntime, "info_panel")) app.input_runtime.info_panel.close();
-            if (comptime @hasField(InputRuntime, "usage_menu")) closeUsageMenu(app);
+            if (comptime @hasField(InputRuntime, "usage_menu")) closeUsageMenu(app, "command_menu_opened");
             if (comptime @hasField(InputRuntime, "workspace_menu")) app.input_runtime.workspace_menu.close();
             if (comptime @hasDecl(InputRuntime, "cancelEffortMenu")) _ = app.input_runtime.cancelEffortMenu(app.alloc, "command_menu_opened");
         }
@@ -1494,6 +1556,11 @@ pub fn Handlers(comptime App: type) type {
         fn commandHandleShell(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             try handleShellCommand(app, rest);
+        }
+
+        fn commandHandleSandbox(ctx: *anyopaque, rest: []const u8) !void {
+            const app: *App = @ptrCast(@alignCast(ctx));
+            try handleSandboxCommand(app, rest);
         }
 
         fn commandHandleWorkspace(ctx: *anyopaque, rest: []const u8) !void {
@@ -2901,4 +2968,57 @@ test "/version command writes dev build label and omits unresolved revision" {
     try expectVersionCommandBody(.dev, "f1862c5061f5", "0.0.17-f1862c5 (dev)");
     try expectVersionCommandBody(.dev, "unknown", "0.0.17 (dev)");
     try expectVersionCommandBody(.dev, "", "0.0.17 (dev)");
+}
+
+test "sandbox setup command builds prompt with live settings, last remote destination, and fx binary path" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/sandbox");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "home/.fx/settings.json",
+        .data = "{\"experimental\":{\"sandbox_execution\":true},\"sandbox_team\":\"acme\",\"sandbox_project\":\"web\"}",
+    });
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "home/.fx/sandbox/config.json",
+        .data = "{\"remote\":{\"backend\":\"vercel\",\"team_id\":\"team_1\",\"team_slug\":\"old-team\",\"project_id\":\"prj_1\",\"project_name\":\"fx-sandbox\",\"user_id\":\"usr_1\",\"confirmed_at\":\"2026-11-28T10:00:00Z\"}}",
+    });
+    const home_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_dir);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+
+    const SandboxSetupFakeApp = struct {
+        alloc: std.mem.Allocator,
+        home_dir: []const u8,
+        workspace_root: []const u8,
+        fx_bin: []const u8 = "/custom/fx",
+        submitted: ?[]u8 = null,
+
+        fn deinit(self: *@This()) void {
+            if (self.submitted) |text| self.alloc.free(text);
+        }
+
+        fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
+
+        fn submitUserPrompt(self: *@This(), text: []const u8) !void {
+            if (self.submitted) |old| self.alloc.free(old);
+            self.submitted = try self.alloc.dupe(u8, text);
+        }
+    };
+
+    var app = SandboxSetupFakeApp{
+        .alloc = alloc,
+        .home_dir = home_dir,
+        .workspace_root = workspace_root,
+    };
+    defer app.deinit();
+
+    try handleSandboxCommand(&app, "setup");
+    const submitted = app.submitted orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.find(u8, submitted, "sandbox_team: acme") != null);
+    try std.testing.expect(std.mem.find(u8, submitted, "sandbox_project: web") != null);
+    try std.testing.expect(std.mem.find(u8, submitted, "Last destination used: old-team / fx-sandbox") != null);
+    try std.testing.expect(std.mem.find(u8, submitted, "/custom/fx config set sandbox_team <slug>") != null);
 }
