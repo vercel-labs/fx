@@ -61,10 +61,22 @@ fn field(value: std.json.Value, name: []const u8) ?std.json.Value {
     return value.object.get(name);
 }
 
+/// Returns the field `field_name` of `value`, or `error.MissingField` when it has no such field.
+fn findField(value: std.json.Value, field_name: []const u8) error{MissingField}!std.json.Value {
+    return field(value, field_name) orelse error.MissingField;
+}
+
+/// Like `findField`, and also fails with `error.FieldNotString` when the field is not a string.
+fn findStringField(value: std.json.Value, field_name: []const u8) error{ MissingField, FieldNotString }![]const u8 {
+    const found = try findField(value, field_name);
+    if (found != .string) return error.FieldNotString;
+    return found.string;
+}
+
 /// Returns the field `field_name` of `value`, which is parsed from `file_name`. A missing field
 /// prints both names before the test fails, so the failure says what to fix.
 fn requireField(value: std.json.Value, file_name: []const u8, field_name: []const u8) !std.json.Value {
-    return field(value, field_name) orelse {
+    return findField(value, field_name) catch {
         std.debug.print("{s} is missing field {s}\n", .{ file_name, field_name });
         return error.TestUnexpectedResult;
     };
@@ -72,12 +84,13 @@ fn requireField(value: std.json.Value, file_name: []const u8, field_name: []cons
 
 /// Like `requireField`, and also fails when the field is not a string.
 fn requireStringField(value: std.json.Value, file_name: []const u8, field_name: []const u8) ![]const u8 {
-    const found = try requireField(value, file_name, field_name);
-    if (found != .string) {
-        std.debug.print("{s} field {s} is not a string\n", .{ file_name, field_name });
+    return findStringField(value, field_name) catch |err| {
+        switch (err) {
+            error.MissingField => std.debug.print("{s} is missing field {s}\n", .{ file_name, field_name }),
+            error.FieldNotString => std.debug.print("{s} field {s} is not a string\n", .{ file_name, field_name }),
+        }
         return error.TestUnexpectedResult;
-    }
-    return found.string;
+    };
 }
 
 test "findField and findStringField fail on a missing field, a non-object, and a non-string" {
@@ -612,6 +625,7 @@ fn lastRow(table: []const u8) []const u8 {
 fn printTableFailure(name: []const u8, max_rows_name: []const u8, max_rows: usize, err: anyerror, failure: TableFailure) void {
     switch (err) {
         error.MalformedTableRow => std.debug.print("sh-fx.md has a malformed row in its {s}: {s}\n", .{ name, failure.line }),
+        error.BlankOldName => std.debug.print("sh-fx.md {s} row has a blank old name: {s}\n", .{ name, failure.line }),
         error.UnknownDirection => std.debug.print("sh-fx.md {s} row has an unknown direction, which must be client to fx or fx to client, then request or notification: {s}\n", .{ name, failure.line }),
         error.OldNameIsShFxName => std.debug.print("sh-fx.md {s} row renames a name that is already an sh.fx name: {s}\n", .{ name, failure.line }),
         error.TodayIsShFxKey => std.debug.print("sh-fx.md {s} row renames a key that is already an sh.fx key: {s}\n", .{ name, failure.line }),
@@ -764,9 +778,9 @@ test "a names table of exactly the row cap passes and one more row fails" {
     try expectNamesTableError(error.TableTooLong, comptime namesTableWithRows(max_names_table_rows + 1));
 }
 
-/// Checks one row of the names table: a known direction, an old name that is not already an sh.fx name,
-/// a new name that is an sh.fx method or a standard ACP method sent the same way, a standard method that
-/// is not renamed to itself, and names that no earlier row used. It returns the
+/// Checks one row of the names table: a known direction, an old name that is not blank and not already
+/// an sh.fx name, a new name that is an sh.fx method or a standard ACP method sent the same way, a standard
+/// method that is not renamed to itself, and names that no earlier row used. It returns the
 /// error for the first cause it finds and prints nothing: `printTableFailure` says why.
 fn checkNameRow(
     old: []const u8,
@@ -778,6 +792,7 @@ fn checkNameRow(
     seen_news: []const []const u8,
 ) error{
     UnknownDirection,
+    BlankOldName,
     OldNameIsShFxName,
     NewNameNotValid,
     SameStandardName,
@@ -787,6 +802,7 @@ fn checkNameRow(
     const to_fx = std.mem.cutPrefix(u8, direction, "client to fx, ");
     const kind = to_fx orelse std.mem.cutPrefix(u8, direction, "fx to client, ") orelse "";
     if (!std.mem.eql(u8, kind, "request") and !std.mem.eql(u8, kind, "notification")) return error.UnknownDirection;
+    if (std.mem.trim(u8, old, " \t\r\n").len == 0) return error.BlankOldName;
     if (isMethodName(old)) return error.OldNameIsShFxName;
     const standard = hasStringValue(if (to_fx != null) agent_methods else client_methods, new);
     if (!isMethodName(new) and !standard) return error.NewNameNotValid;
@@ -1087,24 +1103,28 @@ fn proseOutsideFences(allocator: std.mem.Allocator, doc: []const u8) ![]u8 {
     return prose.toOwnedSlice(allocator);
 }
 
-/// Checks each sh.fx name in backticks outside the fenced code blocks of `doc`. Returns how many it checked.
-fn checkBacktickedNames(allocator: std.mem.Allocator, doc: []const u8) !usize {
-    const prose = proseOutsideFences(allocator, doc) catch |err| switch (err) {
-        error.UnclosedFence => {
-            std.debug.print("sh-fx.md has a fenced block that is never closed\n", .{});
-            return error.TestUnexpectedResult;
-        },
-        else => return err,
-    };
+/// What the backticked name scan got wrong. For `BadName`, `span` is a copy of the name that breaks the
+/// naming rules, which the caller frees with `deinit`.
+const NameScanFailure = struct {
+    span: []const u8 = "",
+
+    fn deinit(failure: NameScanFailure, allocator: std.mem.Allocator) void {
+        if (failure.span.len > 0) allocator.free(failure.span);
+    }
+};
+
+/// Checks each sh.fx name in backticks outside the fenced code blocks of `doc`. Returns how many it
+/// checked, and prints nothing: `checkBacktickedNames` says why a check failed.
+fn scanBacktickedNames(
+    allocator: std.mem.Allocator,
+    doc: []const u8,
+    failure: *NameScanFailure,
+) error{ UnclosedFence, UnmatchedBacktick, BadName, OutOfMemory }!usize {
+    const prose = try proseOutsideFences(allocator, doc);
     defer allocator.free(prose);
     var names: usize = 0;
     var at: usize = 0;
-    while (true) {
-        const next = nextCodeSpan(prose, at) catch {
-            std.debug.print("sh-fx.md has an unmatched backtick outside its fenced blocks\n", .{});
-            return error.TestUnexpectedResult;
-        };
-        const code = next orelse break;
+    while (try nextCodeSpan(prose, at)) |code| {
         at = code.end;
         // The name is checked as Markdown shows it.
         const span = codeSpanShown(code.text);
@@ -1115,11 +1135,26 @@ fn checkBacktickedNames(allocator: std.mem.Allocator, doc: []const u8) !usize {
         };
         names += 1;
         if (!ok) {
-            std.debug.print("sh-fx.md names {s}, which breaks the naming rules\n", .{span});
-            return error.TestUnexpectedResult;
+            failure.span = try allocator.dupe(u8, span);
+            return error.BadName;
         }
     }
     return names;
+}
+
+/// Checks each sh.fx name in backticks outside the fenced code blocks of `doc`. Returns how many it checked.
+fn checkBacktickedNames(allocator: std.mem.Allocator, doc: []const u8) !usize {
+    var failure: NameScanFailure = .{};
+    defer failure.deinit(allocator);
+    return scanBacktickedNames(allocator, doc, &failure) catch |err| {
+        switch (err) {
+            error.OutOfMemory => return err,
+            error.UnclosedFence => std.debug.print("sh-fx.md has a fenced block that is never closed\n", .{}),
+            error.UnmatchedBacktick => std.debug.print("sh-fx.md has an unmatched backtick outside its fenced blocks\n", .{}),
+            error.BadName => std.debug.print("sh-fx.md names {s}, which breaks the naming rules\n", .{failure.span}),
+        }
+        return error.TestUnexpectedResult;
+    };
 }
 
 test "every sh.fx name in sh-fx.md follows the naming rules" {
@@ -1140,6 +1175,7 @@ test "specSpanKind sorts the backticked spans of sh-fx.md" {
 
 fn expectNameScanError(expected: anyerror, doc: []const u8) !void {
     var failure: NameScanFailure = .{};
+    defer failure.deinit(std.testing.allocator);
     try std.testing.expectError(expected, scanBacktickedNames(std.testing.allocator, doc, &failure));
 }
 
@@ -1186,6 +1222,7 @@ test "the backticked name scan checks names after a fenced block that holds one 
 test "the backticked name scan checks a padded span as Markdown shows it, without its spaces" {
     // Markdown drops the space at each end of a code span, so ` sh.fx/BadName ` shows sh.fx/BadName.
     var failure: NameScanFailure = .{};
+    defer failure.deinit(std.testing.allocator);
     try std.testing.expectError(
         error.BadName,
         scanBacktickedNames(std.testing.allocator, "Then ` sh.fx/BadName ` breaks the rules.\n", &failure),
