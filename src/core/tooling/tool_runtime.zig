@@ -1285,7 +1285,7 @@ fn bridgeRequestRefusal(
         .tty_start => |req| {
             if (req.command.len > terminal_contracts.max_command_bytes) {
                 debug_trace.logf("mcp-call", "tty start refused: command over the limit, dropped bytes={d}", .{req.command.len});
-                return try ttyLimitText(arena, "command", terminal_contracts.max_command_bytes);
+                return try ttyLimitText(arena, "a tty command is", terminal_contracts.max_command_bytes);
             }
             if (ctx.session_child_capability == null or ctx.managed_executions == null) {
                 debug_trace.logf("mcp-call", "tty start refused: no saved session, dropped bytes={d}", .{req.command.len});
@@ -1296,7 +1296,7 @@ fn bridgeRequestRefusal(
         .tty_send => |req| {
             if (req.keys.len > terminal_contracts.max_write_bytes) {
                 debug_trace.logf("mcp-call", "tty send refused: keys over the limit, dropped bytes={d}", .{req.keys.len});
-                return try ttyLimitText(arena, "keys", terminal_contracts.max_write_bytes);
+                return try ttyLimitText(arena, "tty keys are", terminal_contracts.max_write_bytes);
             }
             if (!shell_impl.ttySessionRunning(dispatch_ctx, req.session_id)) {
                 debug_trace.logf("mcp-call", "tty send refused: no running session, dropped bytes={d}", .{req.keys.len});
@@ -1677,10 +1677,18 @@ fn runBridgeBashToolCall(
         }
         return err;
     };
-    if (row) |value| value.finishAction(arena, if (cancel.load(.acquire)) .cancelled else switch (outcome.status) {
-        .ok => .completed,
-        .tool_error, .failed => .failed,
-    });
+    if (row) |value| {
+        if (cancel.load(.acquire)) {
+            value.finishAction(arena, .cancelled);
+        } else if (outcome.status == .busy) {
+            value.finishActionBusy(arena);
+        } else {
+            value.finishAction(arena, switch (outcome.status) {
+                .ok => .completed,
+                .tool_error, .failed, .busy => .failed,
+            });
+        }
+    }
     return outcome;
 }
 
@@ -1952,8 +1960,8 @@ fn runBridgeView(
 
 const tty_no_saved_session_text = "this run has no saved session, so a terminal cannot outlive one bash call. Run the program in one bash call without tty, or use fx ask in a saved session.";
 
-fn ttyLimitText(arena: Allocator, what: []const u8, limit_bytes: usize) Allocator.Error![]const u8 {
-    return arena.print("a tty {s} is at most {d} KiB. Send less, or give the program the rest from a file.", .{ what, limit_bytes / 1024 });
+fn ttyLimitText(arena: Allocator, subject: []const u8, limit_bytes: usize) Allocator.Error![]const u8 {
+    return arena.print("{s} at most {d} KiB. Send less, or give the program the rest from a file.", .{ subject, limit_bytes / 1024 });
 }
 
 fn ttyNotRunningText(arena: Allocator, session_id: []const u8) Allocator.Error![]const u8 {
@@ -1986,6 +1994,11 @@ fn runBridgeTty(
     var session: shell_impl.BridgeTty = .{};
     var result = try shell_impl.callBridgedTty(dispatch_ctx, tool_input, &session);
     defer result.deinit(dispatch_ctx.allocator);
+    // Refused before anything was typed: another call is waiting on this session.
+    if (session.busy) return .{
+        .status = .busy,
+        .bytes = try arena.print("another call is waiting on {f}; nothing was typed. Send again after it returns.", .{text_utils.terminalSafe(session.session_id)}),
+    };
     // A start or send whose program exited non-zero is a failure to the shell tool, but the
     // terminal still answered: its ID, last output, and exit code are the reply. A stop never
     // reports a session on failure, since its ID is the request's own.
@@ -2526,7 +2539,7 @@ fn runBridgeCall(
     };
     if (row) |value| value.finish(arena, if (cancel.load(.acquire)) .cancelled else switch (outcome.status) {
         .ok => .completed,
-        .tool_error, .failed => .failed,
+        .tool_error, .failed, .busy => .failed,
     });
     return outcome;
 }
@@ -2681,6 +2694,17 @@ const BridgeCallRow = struct {
     /// Ends a file change's row with its texts (`FileRowTexts`).
     fn finishFile(self: BridgeCallRow, outcome: types.BridgeCallOutcome, texts: FileRowTexts) void {
         self.end(outcome, texts.live, texts.saved);
+    }
+
+    /// A tty call another call's hold refused: the failed label on the live row, and a saved summary that says busy.
+    fn finishActionBusy(self: BridgeCallRow, arena: Allocator) void {
+        const action = self.action orelse return self.finish(arena, .failed);
+        const live = tool_presentation.formatToolActionValue(arena, action.failed_label, action.target) catch action.failed_label;
+        const saved = if (action.target.len > 0)
+            arena.print("{s} {s} (busy)", .{ action.failed_label, action.target }) catch action.failed_label
+        else
+            arena.print("{s} (busy)", .{action.failed_label}) catch action.failed_label;
+        self.end(.failed, live, saved);
     }
 
     fn finishAction(self: BridgeCallRow, arena: Allocator, outcome: types.BridgeCallOutcome) void {
@@ -3486,11 +3510,11 @@ test "a bridged tty start over the 64 KiB command limit is refused, and so is ke
 
     const started = try runBridgeBashRequest(alloc, arena, workspace, .{ .tty_start = .{ .command = long, .cwd = workspace } });
     try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, started.status);
-    try std.testing.expect(std.mem.find(u8, started.bytes, "64 KiB") != null);
+    try std.testing.expect(std.mem.startsWith(u8, started.bytes, "a tty command is at most 64 KiB."));
 
     const sent = try runBridgeBashRequest(alloc, arena, workspace, .{ .tty_send = .{ .session_id = "shell-missing", .keys = long } });
     try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, sent.status);
-    try std.testing.expect(std.mem.find(u8, sent.bytes, "64 KiB") != null);
+    try std.testing.expect(std.mem.startsWith(u8, sent.bytes, "tty keys are at most 64 KiB."));
 }
 
 test "a bridged tty send to an ID with no running session is refused, with the next step" {

@@ -762,6 +762,7 @@ fn printReply(arena: Allocator, out: *Writer, err: *Writer, command: Command, re
         .tool_error => return refusal(arena, err, command, reply.bytes, client.exit.tool_error),
         .failed => return refusal(arena, err, command, reply.bytes, client.exit.failed),
         .denied => return refusal(arena, err, command, reply.bytes, client.exit.denied),
+        .busy => return refusal(arena, err, command, reply.bytes, client.exit.busy),
         .refused => {
             // The reason decides fx tool's text: a call that has returned, or a token
             // the bridge does not hold, cannot be reviewed; a command that is not a bash
@@ -1112,6 +1113,7 @@ test "a multi-block edit is one request, and each reply status gives its exit co
         .{ .status = .ok, .text = "edited app.py +2 -2", .code = client.exit.ok, .stdout = "edited app.py +2 -2\n", .stderr = "" },
         .{ .status = .tool_error, .text = "No match", .code = client.exit.tool_error, .stdout = "", .stderr = "fx tool edit: No match\n" },
         .{ .status = .denied, .text = "Denied by a rule", .code = client.exit.denied, .stdout = "", .stderr = "fx tool edit: Denied by a rule\n" },
+        .{ .status = .busy, .text = "another call is waiting on shell-1; nothing was typed. Send again after it returns.", .code = client.exit.busy, .stdout = "", .stderr = "fx tool edit: another call is waiting on shell-1; nothing was typed. Send again after it returns.\n" },
         .{ .status = .failed, .text = "boom", .code = client.exit.failed, .stdout = "", .stderr = "fx tool edit: boom\n" },
         .{ .status = .refused, .reason = .busy, .text = "busy", .code = client.exit.busy, .stdout = "", .stderr = "fx tool edit: too many fx tool calls are running in this session. Nothing changed; try again when one finishes.\n" },
         .{ .status = .refused, .reason = .malformed, .text = "bad", .code = client.exit.usage, .stdout = "", .stderr = "fx tool edit: bad\n" },

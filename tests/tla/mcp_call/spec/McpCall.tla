@@ -37,7 +37,10 @@ Presented == Tokens \cup {"forged"}
 Versions == {1, 2}
 Ids == 0..(MaxIds - 1)
 Stages == {"authorizing", "calling", "replying", "abandoned_auth", "abandoned_call"}
-Outcomes == {"ok", "tool_error", "failed"}
+Outcomes == {"ok", "tool_error", "failed", "busy"}
+\* The outcomes with no result to drop: a call that failed, and a call whose
+\* handler found its target busy, so nothing ran.
+NoResult == {"failed", "busy"}
 ReplyOutcomes == Outcomes \cup {"denied"}
 Reasons == {"closed", "unauthorized", "unsupported_version", "busy"}
 Drops == {"stale", "result_dropped", "reply_lost"}
@@ -182,7 +185,8 @@ Authorized(i, allow) ==
               /\ out' = {Log(i, "stale")}
     /\ UNCHANGED <<open, registered, next>>
 
-\* The MCP call ended. A call cancelled before it finished ends "failed".
+\* The MCP call ended. A call cancelled before it finished ends "failed"; a call
+\* whose handler found its target busy ends "busy".
 CallFinished(i, o) ==
     /\ act' = [name |-> "CallFinished", id |-> i, outcome |-> o]
     /\ CASE Holds(i, {"calling"}) ->
@@ -190,7 +194,7 @@ CallFinished(i, o) ==
               /\ out' = {[kind |-> "reply", id |-> i, outcome |-> o]}
          [] Holds(i, {"abandoned_call"}) ->
               /\ entries' = Remove(i)
-              /\ out' = IF o = "failed" THEN {} ELSE {Log(i, "result_dropped")}
+              /\ out' = IF o \in NoResult THEN {} ELSE {Log(i, "result_dropped")}
          [] OTHER ->
               /\ entries' = entries
               /\ out' = {Log(i, "stale")}
@@ -375,7 +379,7 @@ StaleIsQuiet ==
 \* L12: user data the core drops is logged with its request id: a result for
 \* a client that is gone, and a reply that could not be written.
 DroppedStateIsLogged ==
-    [][/\ (act'.name = "CallFinished" /\ act'.outcome # "failed" /\ \E x \in entries : x.id = act'.id /\ x.stage = "abandoned_call")
+    [][/\ (act'.name = "CallFinished" /\ act'.outcome \notin NoResult /\ \E x \in entries : x.id = act'.id /\ x.stage = "abandoned_call")
              => [kind |-> "log", id |-> act'.id, what |-> "result_dropped"] \in out'
        /\ (act'.name = "ReplyDone" /\ ~act'.delivered /\ \E x \in entries : x.id = act'.id /\ x.stage = "replying")
              => [kind |-> "log", id |-> act'.id, what |-> "reply_lost"] \in out']_vars

@@ -387,6 +387,7 @@ fn classifyReply(status: tool_bridge.wire.Status, bytes: []const u8) Told {
         .tool_error => if (std.mem.find(u8, bytes, "no question UI") != null) .no_ui else .other,
         .denied => if (std.mem.find(u8, bytes, "left before its permission check") != null) .gave_up else .other,
         .failed => if (std.mem.find(u8, bytes, "Cancelled.") != null) .esc else .other,
+        .busy => .other,
         .refused => .unavailable,
     };
 }

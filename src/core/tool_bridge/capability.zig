@@ -161,7 +161,8 @@ pub const TtyStopRequest = struct {
     session_id: []const u8,
 };
 
-pub const CallStatus = enum { ok, tool_error, failed };
+/// `busy`: the handler decided nothing ran, because its target is held by another call.
+pub const CallStatus = enum { ok, tool_error, failed, busy };
 
 pub const CallOutcome = struct {
     status: CallStatus,

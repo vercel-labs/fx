@@ -4696,4 +4696,43 @@ describe("slice 9: fx tool tty", () => {
     expect(during[0]!.body).toContain("tool tty send");
     expect(during.some((item) => item.body.includes("action: shell_input"))).toBe(false);
   }, TTY_TIMEOUT);
+  test("two sends at once: one exits 0, the other exits 4 with nothing typed, and the next send reaches the program's next read", async () => {
+    const root = createRoot();
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes('"toolCallId":"b_third"')) return fakeGatewayFinalText("Raced.\n");
+      if (body.includes('"toolCallId":"b_race"')) {
+        return fakeGatewayToolCall("b_third", "bash", { command: `${FX} tool tty send ${ttyIdFrom(body, "b_start")} $'c\\n'; echo "exit=$?"` });
+      }
+      if (body.includes('"toolCallId":"b_start"')) {
+        return fakeGatewayToolCall("b_race", "bash", {
+          command: `(${FX} tool tty send ${ttyIdFrom(body, "b_start")} $'a\\n' > race-a.txt 2>&1; echo $? > race-a.code) & (${FX} tool tty send ${ttyIdFrom(body, "b_start")} $'b\\n' > race-b.txt 2>&1; echo $? > race-b.code) & wait; echo "a=$(cat race-a.code) b=$(cat race-b.code)"; cat race-a.txt race-b.txt`,
+        });
+      }
+      return fakeGatewayToolCall("b_start", "bash", { command: `${FX} tool tty start 'read x; echo got:$x; read y; echo y:$y'; echo "exit=$?"` });
+    });
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--auto", ...BASH_SETTING, "Race two sends."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TTY_TIMEOUT,
+    });
+
+    expect(result.code).toBe(0);
+    const race = toolResultText(bodyWith(gateway, '"toolCallId":"b_third"'), "b_race");
+    const codes = /a=(\d+) b=(\d+)/.exec(race)!;
+    expect([codes[1], codes[2]].sort()).toEqual(["0", "4"]);
+    const busy = codes[1] === "4" ? "a" : "b";
+    expect(race).toContain("another call is waiting on");
+    expect(race).toContain("nothing was typed");
+    const third = toolResultText(bodyWith(gateway, '"toolCallId":"b_third"'), "b_third");
+    expect(third).toContain("exit=0");
+    const winner = busy === "a" ? "b" : "a";
+    // The winner's echo is in the race's own reply; the third send shows only what came after it.
+    expect(race).toContain(`got:${winner}`);
+    expect(race).not.toContain(`got:${busy}`);
+    expect(third).toContain("y:c");
+    expect(third).not.toContain(`got:${busy}`);
+    expect(third).not.toContain(`y:${busy}`);
+  }, TTY_TIMEOUT);
 });

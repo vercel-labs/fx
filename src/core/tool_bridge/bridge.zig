@@ -591,6 +591,7 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
                 .ok => .ok,
                 .tool_error => .tool_error,
                 .failed => .failed,
+                .busy => .busy,
             } } });
             bridge.mutex.unlock(io);
             for (finished.effects()) |done| switch (done) {
@@ -599,6 +600,7 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
                     .tool_error => .tool_error,
                     .failed => .failed,
                     .denied => .denied,
+                    .busy => .busy,
                 }, .bytes = outcome.bytes, .notice = outcome.notice },
                 else => {},
             };

@@ -714,6 +714,8 @@ pub const BridgeTty = struct {
     running: bool = false,
     exit_code: ?i64 = null,
     screen: []const u8 = "",
+    /// Set only when a send was refused before anything was typed, because another call holds the session; `session_id` then names it.
+    busy: bool = false,
 };
 
 /// Whether `session_id` is a tty session of this agent that still runs. Its
@@ -1654,6 +1656,15 @@ fn callTtyInteract(
     if (runtime.isTombstone(session_id)) {
         return runtimeFailure(ctx, error.ExecutionTerminal);
     }
+    // Claimed before anything is typed, so a send another call holds fails with nothing written.
+    const waiter_id = runtime.reserveExternalWait(session_id) catch |err| {
+        if (bridged) |out| if (err == error.ExecutionBusy) {
+            out.busy = true;
+            out.session_id = session_id;
+        };
+        return runtimeFailure(ctx, err);
+    };
+    defer runtime.releaseExternalWait(session_id, waiter_id);
     var state: managed_execution.SnapshotState = .running;
     var accepted_bytes: ?u32 = null;
     const chars = input.chars orelse "";
@@ -1726,9 +1737,6 @@ fn callTtyInteract(
         release_needed = false;
         state = terminal_managed_observer.snapshotState(facts, null);
     }
-    const waiter_id = runtime.reserveExternalWait(session_id) catch |err|
-        return runtimeFailure(ctx, err);
-    defer runtime.releaseExternalWait(session_id, waiter_id);
     // The shell tool's pause: a bridged send waits 100 ms so the echo of its keys is read before the quiet wait; a slower answer shows on the next send or on a `send ID ""`.
     if (accepted_bytes != null and (yield_time_ms == 0 or bridged != null)) {
         io_mod.sleep(100 * std.time.ns_per_ms);
@@ -5159,4 +5167,50 @@ test "process exit during a busy-client retry of the unpublished tty close ends 
     defer t.alloc.free(trace);
     _ = try traceLineWith(trace, "unpublished TTY cleanup refused session_id=", " reason=terminal_busy");
     _ = try traceLineWith(trace, "unpublished TTY cleanup gave up session_id=", " reason=runtime_stopping dropped=unpublished_tty_close");
+}
+
+/// Sends `chars`, given as a JSON string body, to tty session `session_id`
+/// through the shell tool's interact action, and returns the reply body.
+fn interactForTest(t: *TtySteeringCancelTest, session_id: []const u8, chars: []const u8) ![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(t.alloc);
+    defer arena_state.deinit();
+    const arguments = try arena_state.allocator().print(
+        "{{\"action\":\"interact\",\"session_id\":\"{s}\",\"chars\":\"{s}\",\"yield_time_ms\":300}}",
+        .{ session_id, chars },
+    );
+    var ctx = t.context();
+    ctx.tool_call_id = "interact-for-test";
+    const result = try tool_dispatch.dispatchAuthorizedToolCall(
+        ctx,
+        SteeringCancelTest.registry,
+        .{ .id = "interact-for-test", .name = "shell", .arguments_json = arguments },
+    );
+    defer result.deinit(t.alloc);
+    return t.alloc.dupe(u8, result.body);
+}
+
+test "a tty send to a session another call holds is refused busy, and types nothing" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    var t: TtySteeringCancelTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const session_id = try t.run("cat", 8);
+    defer t.alloc.free(session_id);
+
+    {
+        const waiter = try t.runtime.reserveExternalWait(session_id);
+        defer t.runtime.releaseExternalWait(session_id, waiter);
+        const refused = try interactForTest(&t, session_id, "Zq9Kw\\n");
+        defer t.alloc.free(refused);
+        try std.testing.expect(std.mem.find(u8, refused, "ExecutionBusy") != null);
+    }
+
+    const screen = try interactForTest(&t, session_id, "");
+    defer t.alloc.free(screen);
+    try std.testing.expect(std.mem.find(u8, screen, "Zq9Kw") == null);
+
+    // The same key, sent once the waiter is released, shows on the screen: the check above can see a write.
+    const sent = try interactForTest(&t, session_id, "Zq9Kw\\n");
+    defer t.alloc.free(sent);
+    try std.testing.expect(std.mem.find(u8, sent, "Zq9Kw") != null);
 }

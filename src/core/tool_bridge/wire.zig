@@ -16,7 +16,8 @@
 //!   {"v":1,"status":"ok","bytes":1234}\n<1234 bytes>
 //!
 //! `status` is `ok` (the bytes are the tool's data), `tool_error` (the
-//! tool's error), `failed` or `denied` (what went wrong), or `refused`, with
+//! tool's error), `failed` or `denied` (what went wrong), `busy` (nothing ran,
+//! because another call holds the target; the bytes say so), or `refused`, with
 //! `reason` naming the refusal. Pure: no I/O, so it is tested on bytes.
 const std = @import("std");
 const capability_mod = @import("capability.zig");
@@ -370,7 +371,7 @@ fn writeStringList(writer: *std.Io.Writer, comptime key: []const u8, domains: []
     try writer.writeByte(']');
 }
 
-pub const Status = enum { ok, tool_error, failed, denied, refused };
+pub const Status = enum { ok, tool_error, failed, denied, refused, busy };
 
 /// Why the bridge refused a request: the core's refusals, and the two the
 /// shell decides before the core sees a request.
@@ -511,6 +512,19 @@ test "garbage request lines are malformed" {
         "{\"v\":1,\"token\":\"\",\"op\":\"search\",\"query\":\"\"}",
         "{\"v\":1,\"token\":\"\",\"op\":\"help\",\"tool\":7}",
     }) |line| try std.testing.expectError(error.MalformedRequest, parseRequest(arena, line));
+}
+
+test "a busy reply header round-trips, and carries no reason" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try writeHeader(&out.writer, .{ .status = .busy, .bytes = 9 });
+    const line = out.written();
+    const header = try parseHeader(arena, line[0 .. line.len - 1]);
+    try std.testing.expectEqual(Status.busy, header.status);
+    try std.testing.expectEqual(@as(?Reason, null), header.reason);
+    try std.testing.expectEqual(@as(u64, 9), header.bytes);
 }
 
 test "a reply header round-trips and rejects another version" {
