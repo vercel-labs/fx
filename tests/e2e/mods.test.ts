@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { spawnSync } from "node:child_process";
+import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { completion, createConfiguredProviderFixture as fixture } from "./fixtures/chat-completions";
 import { collectFiles, runGit } from "./fixtures/shared-helpers";
 import { TmuxSession, tmuxAvailable } from "./tmux-helpers";
@@ -174,6 +175,51 @@ describe("fx mod add", () => {
       }
     } finally { f.close(); }
   }, 60000);
+
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+    test(`${signal} during a stalled clone ends fx by ${signal} and ends git's whole process group`, async () => {
+      const f = fixture(() => completion("glm-model", "unused"));
+      const pidFile = join(f.home, "ssh.pid");
+      const childPidFile = join(f.home, "ssh-child.pid");
+      const pids: number[] = [];
+      try {
+        // A fake ssh that never answers and starts a child of its own, so git,
+        // the ssh, and the child all wait in git's process group.
+        writeFile(f.home, "fake-ssh.sh", [
+          "#!/bin/sh",
+          "sleep 61 >/dev/null 2>&1 &",
+          `echo $! > "${childPidFile}.part" && mv "${childPidFile}.part" "${childPidFile}"`,
+          `echo $$ > "${pidFile}.part" && mv "${pidFile}.part" "${pidFile}"`,
+          "exec sleep 62",
+          "",
+        ].join("\n"), true);
+        const env = Object.fromEntries(
+          Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0", GIT_SSH_COMMAND: join(f.home, "fake-ssh.sh") }))
+            .filter((entry): entry is [string, string] => entry[1] !== undefined),
+        );
+        const child = Bun.spawn([FX_BIN, "mod", "add", "--yes", "ssh://example.invalid/repo.git"], {
+          cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+        });
+        const started = await waitForCondition(() => existsSync(pidFile) && existsSync(childPidFile), 10000);
+        if (!started) child.kill("SIGKILL");
+        expect(started).toBe(true);
+        pids.push(...childPids(child.pid), Number(readFileSync(pidFile, "utf8").trim()), Number(readFileSync(childPidFile, "utf8").trim()));
+
+        child.kill(signal);
+        const exited = await Promise.race([child.exited.then(() => true), Bun.sleep(10000).then(() => false)]);
+        if (!exited) child.kill("SIGKILL");
+        expect(exited).toBe(true);
+        expect(child.signalCode).toBe(signal);
+        expect(await waitForCondition(() => pids.every(pid => !processRuns(pid)), 3000)).toBe(true);
+      } finally {
+        for (const pid of pids) {
+          // A process that is already gone is the expected case.
+          try { process.kill(pid, "SIGKILL"); } catch {}
+        }
+        f.close();
+      }
+    }, 30000);
+  }
 
   test("without a terminal and without --yes, add prints the screen, refuses, and installs nothing", async () => {
     const f = fixture(() => completion("glm-model", "unused"));
@@ -656,3 +702,25 @@ describe("mod threats", () => {
     } finally { f.close(); }
   }, 60000);
 });
+
+/** The pids whose parent is `pid`. */
+function childPids(pid: number): number[] {
+  const out = spawnSync("pgrep", ["-P", String(pid)], { encoding: "utf8" }).stdout ?? "";
+  return out.split("\n").map(line => Number(line.trim())).filter(value => Number.isInteger(value) && value > 0);
+}
+
+/** Whether `pid` runs; a process that was killed but not yet reaped counts as gone. */
+function processRuns(pid: number): boolean {
+  const ps = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
+  const stat = (ps.stdout ?? "").trim();
+  return stat.length > 0 && !stat.startsWith("Z");
+}
+
+async function waitForCondition(check: () => boolean, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) return true;
+    await Bun.sleep(25);
+  }
+  return check();
+}

@@ -10,7 +10,9 @@
 // The spec's "int" stands for SIGINT and SIGTERM, which `fx ask` and the
 // terminal UI handle themselves, and its "hup" for SIGHUP, which `fx ask`
 // leaves at its default and the terminal UI handles. A closed terminal
-// window sends the terminal UI SIGHUP.
+// window sends the terminal UI SIGHUP. `fx mod add` handles none of them,
+// and its git runs in a group of its own too: a fake ssh stalls the clone
+// and starts a child of its own.
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -23,7 +25,7 @@ import { fxBin, outDir, runTlc, TLA_ROOT } from "../lib/tlc";
 type Handler = "dfl" | "ign" | "fx";
 type SpecSignal = "int" | "hup";
 type Ending = SpecSignal | "exit";
-type Mode = "ask" | "ask-nohup" | "tui";
+type Mode = "ask" | "ask-nohup" | "tui" | "mod-add";
 type Case = {
   name: string;
   mode: Mode;
@@ -46,7 +48,16 @@ const cases: Case[] = [
   { name: "tui-term", mode: "tui", send: "SIGTERM", start: { int: "fx", hup: "fx" }, sent: "int", ending: "int" },
   { name: "tui-hup", mode: "tui", send: "SIGHUP", start: { int: "fx", hup: "fx" }, sent: "hup", ending: "hup" },
   { name: "tui-close", mode: "tui", send: "close", start: { int: "fx", hup: "fx" }, sent: "hup", ending: "hup" },
+  { name: "mod-add-int", mode: "mod-add", send: "SIGINT", start: { int: "dfl", hup: "dfl" }, sent: "int", ending: "int" },
+  { name: "mod-add-term", mode: "mod-add", send: "SIGTERM", start: { int: "dfl", hup: "dfl" }, sent: "int", ending: "int" },
+  { name: "mod-add-hup", mode: "mod-add", send: "SIGHUP", start: { int: "dfl", hup: "dfl" }, sent: "hup", ending: "hup" },
 ];
+
+/** The pids whose parent is `pid`. */
+function childPids(pid: number): number[] {
+  const out = spawnSync("pgrep", ["-P", String(pid)], { encoding: "utf8" }).stdout ?? "";
+  return out.split("\n").map(line => Number(line.trim())).filter(value => Number.isInteger(value) && value > 0);
+}
 
 /** Whether `pid` runs; a process that was killed but not yet reaped counts as gone. */
 function processRuns(pid: number): boolean {
@@ -130,13 +141,19 @@ async function drive(c: Case): Promise<Observation> {
     } else {
       const argv = c.mode === "ask-nohup"
         ? ["/bin/sh", "-c", 'trap "" HUP; exec "$0" ask --no-save hello', FX]
-        : [FX, "ask", "--no-save", "hello"];
+        : c.mode === "mod-add"
+          ? [FX, "mod", "add", "--yes", "ssh://example.invalid/repo.git"]
+          : [FX, "ask", "--no-save", "hello"];
+      // The fake ssh is the helper script: it never answers git.
+      if (c.mode === "mod-add") env.GIT_SSH_COMMAND = helper.path;
       const child = Bun.spawn(argv, { cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
       if (!(await waitFor(started, 10000))) {
         child.kill("SIGKILL");
         throw new Error(`${c.name}: the helper never started`);
       }
       readPids();
+      // git, the leader of the fake ssh's group, is fx's child.
+      if (c.mode === "mod-add") pids.push(...childPids(child.pid));
       child.kill(c.send as NodeJS.Signals);
       const exited = await Promise.race([child.exited.then(() => true), Bun.sleep(20000).then(() => false)]);
       if (!exited) child.kill("SIGKILL");
