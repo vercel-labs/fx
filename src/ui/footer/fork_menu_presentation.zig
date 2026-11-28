@@ -340,18 +340,25 @@ fn composeQuestionRow(
     return .empty;
 }
 
-fn listWindowStart(projection: ForkMenuProjection, list: ListLayout) usize {
+/// The first line shown before the gap rule below: `projection.window_start`,
+/// moved only as far as it takes to show the whole selected prompt.
+fn scrolledStart(projection: ForkMenuProjection, list: ListLayout) usize {
     if (list.lines.total == 0 or list.body_budget == 0) return 0;
     const height: usize = @min(list.body_budget, list.lines.total);
     var start = @min(projection.window_start, list.lines.total - height);
     if (list.lines.selected_start < start) start = list.lines.selected_start;
     if (list.lines.selected_end > start + height) start = @min(list.lines.selected_start, list.lines.selected_end - height);
-    // A window that starts on a gap row would show two blank rows under the
-    // header, so it starts on the prompt below. The selected prompt starts on
-    // that line or later, so it stays in view; at the end of the list the
-    // spare row is blank at the bottom, and the menu keeps its height.
-    if (Lines.isGap(projection, list.columns.text_width, start)) start += 1;
     return start;
+}
+
+/// A window that starts on a gap row would show two blank rows under the
+/// header, so it starts on the prompt below. The selected prompt starts on
+/// that line or later, so it stays in view; at the end of the list the spare
+/// row is blank at the bottom, and the menu keeps its height.
+/// `composeForkMenuRow` applies the same rule while it walks the prompts.
+fn listWindowStart(projection: ForkMenuProjection, list: ListLayout) usize {
+    const start = scrolledStart(projection, list);
+    return if (Lines.isGap(projection, list.columns.text_width, start)) start + 1 else start;
 }
 
 /// The first prompt line shown: `projection.window_start`, moved only as far as
@@ -390,17 +397,28 @@ pub fn composeForkMenuRow(
     if (list.show_header and row_index == 0) return composeHeaderRow(alloc, projection.points.len, width);
     if (row_index < list.first_item_row) return .empty;
 
-    const line = listWindowStart(projection, list) + (row_index - list.first_item_row);
+    // One walk over the prompts both applies `listWindowStart`'s gap rule and
+    // finds the row's line, so a repaint lays out each prompt at most twice
+    // per row, as before the gaps.
+    const start = scrolledStart(projection, list);
+    const offset: usize = row_index - list.first_item_row;
+    var line: ?usize = null;
     var first: usize = 0;
     for (projection.points, 0..) |point, index| {
         if (index > 0) {
-            if (line < first + prompt_gap_rows) return .empty;
+            if (line == null and start < first + prompt_gap_rows) line = start + 1 + offset;
+            if (line) |row_line| {
+                if (row_line < first + prompt_gap_rows) return .empty;
+            }
             first += prompt_gap_rows;
         }
         const layout = promptLayout(point.prompt, list.columns.text_width, max_prompt_lines);
-        if (line < first + layout.row_count) {
-            const style = if (index == projection.selected) ui_render.selected_completion_style else ui_render.dim_style;
-            return composeStyledLayoutRow(alloc, list.columns.indent, style, list.columns, index, line == first, layout, line - first);
+        if (line == null and start < first + layout.row_count) line = start + offset;
+        if (line) |row_line| {
+            if (row_line < first + layout.row_count) {
+                const style = if (index == projection.selected) ui_render.selected_completion_style else ui_render.dim_style;
+                return composeStyledLayoutRow(alloc, list.columns.indent, style, list.columns, index, row_line == first, layout, row_line - first);
+            }
         }
         first += layout.row_count;
     }

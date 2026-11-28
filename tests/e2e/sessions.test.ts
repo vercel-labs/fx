@@ -2273,7 +2273,8 @@ test.skipIf(!tmuxAvailable())(forkLayoutTest, async () => {
     // Shift+Tab with the menu open must not switch the permission mode behind it.
     await app.session.sendKeys("BTab");
     await app.session.sendKeys("Escape");
-    const closed = await app.session.waitForPane((pane) => !pane.includes("enter fork"), TIMEOUT);
+    // Wait for the footer row too: a repaint can show an empty pane for a moment.
+    const closed = await app.session.waitForPane((pane) => !pane.includes("enter fork") && /^\S[^\n]* · /m.test(pane), TIMEOUT);
     expect(closed).toMatch(/^auto · /m);
     expect(closed).not.toContain("Full access enabled");
 
