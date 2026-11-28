@@ -412,11 +412,14 @@ fn section(doc: []const u8, comptime title: []const u8) ?[]const u8 {
     return doc[start..end];
 }
 
-/// Returns the text inside one pair of backticks that wraps all of `cell`, or null. A span of only spaces is null.
+/// Returns the text inside one pair of backticks that wraps all of `cell`, or null. A span that is
+/// blank, or that starts or ends with a space or a tab, is null: Markdown would show it trimmed, so
+/// the name it shows would not be the name the table checks.
 fn codeCell(cell: []const u8) ?[]const u8 {
     if (cell.len < 3 or cell[0] != '`' or cell[cell.len - 1] != '`') return null;
     const inner = cell[1 .. cell.len - 1];
-    if (std.mem.trim(u8, inner, " ").len == 0) return null;
+    const blank = " \t";
+    if (std.mem.trim(u8, inner, blank).len != inner.len) return null;
     return if (std.mem.findScalar(u8, inner, '`') == null) inner else null;
 }
 
@@ -872,6 +875,13 @@ test "a keys table rejects a Today cell that is already an sh.fx key" {
 
 test "a keys table rejects a Today cell of only spaces" {
     try expectKeysTableError(error.MalformedTableRow, "| `  ` | `session/new` params | `sh.fx/steer` | `_meta` key | Makes a prompt a steer |");
+}
+
+test "codeCell rejects a blank or padded span" {
+    try std.testing.expectEqualStrings("sh.fx/steering", codeCell("`sh.fx/steering`").?);
+    for ([_][]const u8{ "` `", "`\t`", "` sh.fx/steering `", "` sh.fx/steering`", "`sh.fx/steering\t`", "``" }) |cell| {
+        try std.testing.expect(codeCell(cell) == null);
+    }
 }
 
 test "a keys table rejects a new cell of only spaces" {
