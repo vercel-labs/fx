@@ -184,80 +184,47 @@ const JoinedPageStore = struct {
         return !isEmptyTrimmedCommandOutput(entry);
     }
 
-    pub const max_page_source_bytes: usize = 36 * 1024;
+    fn entryAt(self: JoinedPageStore, index: usize) ?TranscriptEntry {
+        if (index < self.trimmed) return null;
+        if (index < self.heldStart()) return self.archived[index - self.trimmed];
+        return self.held[index - self.heldStart()];
+    }
 
-    fn entryBytes(self: JoinedPageStore, index: usize) usize {
-        if (index < self.trimmed) return 0;
-        const entry = if (index < self.heldStart())
-            self.archived[index - self.trimmed]
-        else
-            self.held[index - self.heldStart()];
-        if (isEmptyTrimmedCommandOutput(entry)) return 0;
-        return transcript_store.entrySnapshotRetainedBytes(entry) -| @sizeOf(TranscriptEntry);
+    fn isEmptyTrimmedAt(self: JoinedPageStore, index: usize) bool {
+        const entry = self.entryAt(index) orelse return false;
+        return isEmptyTrimmedCommandOutput(entry);
+    }
+
+    fn isCommandOutputAt(self: JoinedPageStore, index: usize) bool {
+        const entry = self.entryAt(index) orelse return false;
+        return entry == .raw_bytes and entry.raw_bytes.class == .command_output;
+    }
+
+    fn isToolStatusAt(self: JoinedPageStore, index: usize) bool {
+        const entry = self.entryAt(index) orelse return false;
+        return entry == .raw_bytes and entry.raw_bytes.class == .tool_status;
     }
 
     fn sourceRange(self: JoinedPageStore, request: full_transcript_page.Request) full_transcript_page.SourceRange {
         const total = self.len();
-        if (total == 0) return .{ .start = 0, .end = 0 };
-        const limit = full_transcript_page.max_source_entries;
-        switch (request.anchor) {
-            .tail => {
-                var start = total;
-                var kept: usize = 0;
-                var bytes: usize = 0;
-                while (start > 0 and kept < limit) {
-                    const next_bytes = self.entryBytes(start - 1);
-                    if (kept > 0 and next_bytes > 0 and bytes +| next_bytes > max_page_source_bytes) break;
-                    start -= 1;
-                    if (self.countsTowardPage(start)) {
-                        kept += 1;
-                        bytes +|= next_bytes;
-                    }
-                }
-                return .{ .start = start, .end = total };
-            },
-            .entry_index, .archive => {
-                const requested_index = switch (request.anchor) {
-                    .entry_index => |index| index,
-                    .archive => |archive| archive.entry_index,
-                    .tail => unreachable,
-                };
-                const anchor = @min(requested_index, total - 1);
-                var start = anchor;
-                var end = anchor + 1;
-                var total_kept: usize = @intFromBool(self.countsTowardPage(anchor));
-                var bytes: usize = self.entryBytes(anchor);
-
-                while (start > 0 and total_kept < limit / 2 + 1) {
-                    const next_bytes = self.entryBytes(start - 1);
-                    if (total_kept > 0 and next_bytes > 0 and bytes +| next_bytes > max_page_source_bytes / 2) break;
-                    start -= 1;
-                    if (self.countsTowardPage(start)) {
-                        total_kept += 1;
-                        bytes +|= next_bytes;
-                    }
-                }
-                while (end < total and total_kept < limit) {
-                    const next_bytes = self.entryBytes(end);
-                    if (total_kept > 0 and next_bytes > 0 and bytes +| next_bytes > max_page_source_bytes) break;
-                    if (self.countsTowardPage(end)) {
-                        total_kept += 1;
-                        bytes +|= next_bytes;
-                    }
-                    end += 1;
-                }
-                while (start > 0 and total_kept < limit) {
-                    const next_bytes = self.entryBytes(start - 1);
-                    if (total_kept > 0 and next_bytes > 0 and bytes +| next_bytes > max_page_source_bytes) break;
-                    start -= 1;
-                    if (self.countsTowardPage(start)) {
-                        total_kept += 1;
-                        bytes +|= next_bytes;
-                    }
-                }
-                return .{ .start = start, .end = end };
-            },
+        var range = full_transcript_page.sourceRange(request, total);
+        if (range.start > self.trimmed and range.start < total and self.isEmptyTrimmedAt(range.start)) {
+            while (range.start > self.trimmed and self.isEmptyTrimmedAt(range.start - 1)) {
+                range.start -= 1;
+            }
+            var head_left: usize = command_output_runtime.compact_output_row_limit;
+            while (range.start > self.trimmed and head_left > 0 and self.isCommandOutputAt(range.start - 1)) {
+                range.start -= 1;
+                head_left -= 1;
+            }
+            if (range.start > self.trimmed and self.isToolStatusAt(range.start - 1)) {
+                range.start -= 1;
+            }
         }
+        while (range.end < total and self.isEmptyTrimmedAt(range.end)) {
+            range.end += 1;
+        }
+        return range;
     }
 };
 
@@ -6723,28 +6690,31 @@ pub const TranscriptRuntime = struct {
                 owned_resolved_path = null;
             }
             tool_group_projection.extractProjectionFlagsFromResult(alloc, detail);
-            const has_stored_replay = if (detail.command_output_replay) |replay| replay == .available else false;
-            const has_stored_copy = detail.result_handle != null or
-                detail.command_artifact_handle != null or
-                has_stored_replay;
-            if (has_stored_copy) {
-                if (detail.result) |old| {
-                    alloc.free(old);
-                    detail.result = null;
+            const can_read_stored = if (self.transcript_window) |window| window.state.config.saved else true;
+            if (can_read_stored) {
+                const has_stored_replay = if (detail.command_output_replay) |replay| replay == .available else false;
+                const has_stored_copy = detail.result_handle != null or
+                    detail.command_artifact_handle != null or
+                    has_stored_replay;
+                if (has_stored_copy) {
+                    if (detail.result) |old| {
+                        alloc.free(old);
+                        detail.result = null;
+                    }
                 }
-            }
-            if (record.activity_kind == .command and
-                (detail.command_artifact_handle != null or has_stored_replay))
-            {
-                for (self.notebook.command_output_blocks.items, 0..) |block, block_index| {
-                    const same_entry = detail.command_output_entry_id != null and
-                        block.entry_id == detail.command_output_entry_id;
-                    const same_lifecycle = command_output_runtime.sameLifecycleId(block.lifecycle_id, id);
-                    if (same_entry or same_lifecycle) {
-                        _ = command_output_runtime.trimFinishedCommandOutputBlock(self, alloc, block_index) catch |err| {
-                            debug_trace.logf("command_output", "trim skipped err={s}", .{@errorName(err)});
-                        };
-                        break;
+                if (record.activity_kind == .command and
+                    (detail.command_artifact_handle != null or has_stored_replay))
+                {
+                    for (self.notebook.command_output_blocks.items, 0..) |block, block_index| {
+                        const same_entry = detail.command_output_entry_id != null and
+                            block.entry_id == detail.command_output_entry_id;
+                        const same_lifecycle = command_output_runtime.sameLifecycleId(block.lifecycle_id, id);
+                        if (same_entry or same_lifecycle) {
+                            _ = command_output_runtime.trimFinishedCommandOutputBlock(self, alloc, block_index) catch |err| {
+                                debug_trace.logf("command_output", "trim skipped err={s}", .{@errorName(err)});
+                            };
+                            break;
+                        }
                     }
                 }
             }

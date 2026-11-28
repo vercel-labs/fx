@@ -1983,3 +1983,153 @@ test "full transcript page stays bounded over many trimmed command blocks" {
     };
     try std.testing.expect(segment_bytes <= 581_000);
 }
+
+test "trimmed command block preserves tail_trimmed across atomic flush and Ctrl+O shows all 7 lines" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(
+        io_mod.getIo(),
+        "session",
+        std.Io.File.Permissions.fromMode(0o700),
+    );
+    var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
+        .iterate = true,
+        .follow_symlinks = false,
+    });
+    defer session_dir.close(io_mod.getIo());
+    const session_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
+    defer alloc.free(session_path);
+    var capability = try session_child_store.SessionChildCapability.initForTesting(
+        alloc,
+        session_dir,
+        session_path,
+        .writable,
+        .{},
+    );
+    defer capability.deinit();
+
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(alloc);
+    for (1..8) |i| {
+        const line = try alloc.print("SEVEN_LINE_{d:02}\n", .{i});
+        defer alloc.free(line);
+        try output.appendSlice(alloc, line);
+    }
+
+    var capture_arena = std.heap.ArenaAllocator.init(alloc);
+    defer capture_arena.deinit();
+    const cap_alloc = capture_arena.allocator();
+    var capture = try command_replay_store.Capture.create(cap_alloc, 8, &capability);
+    capture.appendAccepted(cap_alloc, .stdout, output.items);
+    const replay = capture.retain(cap_alloc) orelse return error.TestExpectedReplay;
+    const descriptor = switch (replay) {
+        .available => |value| value,
+        .unavailable => return error.TestExpectedAvailableReplay,
+    };
+    defer capability.delete(.command_artifacts, descriptor.handle) catch {};
+
+    var runtime = testRuntime(alloc);
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    const styles: runtime_mod.Styles = .{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+
+    const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "cmd-7" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf\"}",
+    } });
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, styles, id, .stdout, output.items, true);
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = id,
+        .outcome = .{ .kind = .completed, .summary = "Ran printf" },
+        .result_memory = .{ .command_output_replay = replay },
+    } });
+    try runtime.flushCommandOutputSummaryForLifecycle(alloc, &metrics, styles, id, true);
+
+    try std.testing.expect(runtime.notebook.command_output_blocks.items[0].tail_trimmed);
+
+    var source = try runtime.snapshotFullTranscriptPage(.{
+        .content_revision = runtime.notebook.full_transcript_content_revision,
+        .cols = 90,
+        .anchor = .tail,
+    }, &capability, null);
+    defer source.deinit(std.heap.c_allocator);
+
+    var projection = try full_transcript_screen.buildProjection(
+        std.heap.c_allocator,
+        source.entries.items,
+        source.details.items,
+        source.command_blocks.items,
+        source.styles,
+        90,
+        null,
+    );
+    defer projection.deinit(std.heap.c_allocator);
+    const measurement = try full_transcript_screen.measureProjectionInterruptible(
+        std.heap.c_allocator,
+        &projection,
+        &capability,
+        90,
+        null,
+    );
+    const rendered = try full_transcript_screen.renderProjectionViewportSourceInterruptible(
+        std.heap.c_allocator,
+        &projection,
+        &capability,
+        90,
+        @intCast(measurement.total_rows),
+        0,
+        null,
+    );
+    defer std.heap.c_allocator.free(rendered);
+    try std.testing.expect(std.mem.find(u8, rendered, "SEVEN_LINE_01") != null);
+    try std.testing.expect(std.mem.find(u8, rendered, "SEVEN_LINE_06") != null);
+    try std.testing.expect(std.mem.find(u8, rendered, "SEVEN_LINE_07") != null);
+}
+
+test "full transcript page keeps prompt and long single-entry transcript on one page when total entries fit" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime(alloc);
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    try runtime.enableTranscriptWindow(alloc, true);
+
+    const prompt = try alloc.dupe(u8, "Build the performance transcript.");
+    defer alloc.free(prompt);
+    _ = try runtime.writeUserPromptCard(alloc, &metrics, .{ .text = prompt }, false, &.{});
+    _ = try runtime.appendAssistantTurnEntry(alloc);
+
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    try body.appendSlice(alloc, "PERF_HEAD\n");
+    for (0..2_000) |i| {
+        const row = try alloc.print("transcript row {d:04}\n", .{i});
+        defer alloc.free(row);
+        try body.appendSlice(alloc, row);
+    }
+    try body.appendSlice(alloc, "PERF_TAIL\n");
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, body.items);
+    _ = try runtime.appendTurnSummaryEntry(alloc, .{ .turn_duration_ms = 500 });
+
+    var source = try runtime.snapshotFullTranscriptPage(.{
+        .content_revision = runtime.notebook.full_transcript_content_revision,
+        .cols = 104,
+        .anchor = .tail,
+    }, null, null);
+    defer source.deinit(std.heap.c_allocator);
+
+    try std.testing.expectEqual(@as(usize, 0), source.range.start);
+    try std.testing.expectEqual(runtime.notebook.entries.items.len, source.range.end);
+    try std.testing.expectEqual(runtime.notebook.entries.items.len, source.entries.items.len);
+    try std.testing.expectEqual(@as(?full_transcript_page.Anchor, null), runtime.olderPageAnchor(.tail, source.range));
+}

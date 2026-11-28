@@ -88,6 +88,10 @@ pub const Shell = struct {
         self.reset(alloc);
         var ignored: std.ArrayList(u32) = .empty;
         defer ignored.deinit(alloc);
+        if (!self.saved()) {
+            try self.sync(alloc, entries, &ignored);
+            return;
+        }
         // A failed reserve leaves the window empty, so the next sync reports the resumed entries again.
         try self.finished.ensureTotalCapacity(alloc, entries.len);
         try ignored.ensureTotalCapacity(alloc, entries.len);
@@ -560,4 +564,22 @@ test "the transcript window shell never drops an unsaved or live entry on seeded
         }
         try testing.expectEqual(@as(usize, 0), drops.items.len);
     }
+}
+
+test "an unsaved shell resuming a pre-built view keeps next_seq aligned with finished entries" {
+    const alloc = testing.allocator;
+    var shell = Shell.init(false);
+    defer shell.deinit(alloc);
+    var drops: std.ArrayList(u32) = .empty;
+    defer drops.deinit(alloc);
+
+    const replayed = [_]TranscriptEntry{ user(1), rawEntry(2, .turn_summary, false) };
+    try shell.resumed(alloc, &replayed);
+    try testing.expectEqual(@as(core.Seq, 2), shell.state.next_seq);
+    try testing.expectEqual(@as(usize, 2), shell.finished.items.len);
+
+    const next = [_]TranscriptEntry{ user(1), rawEntry(2, .turn_summary, false), user(3) };
+    try shell.sync(alloc, &next, &drops);
+    try testing.expectEqual(@as(core.Seq, 3), shell.state.next_seq);
+    try testing.expectEqual(@as(usize, 3), shell.finished.items.len);
 }

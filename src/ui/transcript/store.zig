@@ -2224,6 +2224,7 @@ fn cloneCommandOutputBlocks(
             .overflow_open_records = block.overflow_open_records,
             .overflow_record_visible = block.overflow_record_visible,
             .retention_overflow = block.retention_overflow,
+            .tail_trimmed = block.tail_trimmed,
             .overflow_line_index = block.overflow_line_index,
             .pruned_ranges = pruned_ranges,
             .live_entry_ids = live_entry_ids,
