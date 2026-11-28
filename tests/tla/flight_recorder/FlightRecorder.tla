@@ -21,17 +21,19 @@
 (*              nothing was reserved in it, otherwise seals it. Reopen     *)
 (*              scans forward past holes and torn frames via the length    *)
 (*              header, cuts them, reports gaps, and marks missing exits.  *)
-(*              When segments exceed MaxSegs, Evict writes a durable gap   *)
-(*              record first, then deletes the oldest sealed segment that  *)
-(*              has no reserved frame in it.                               *)
+(*              When segments and gap metadata exceed the cap, Evict       *)
+(*              rewrites one bounded summary record (running gap counts    *)
+(*              plus per-instance highest evicted index) first, then       *)
+(*              deletes the oldest sealed segment with no reserved frame.  *)
+(*              Reopen skips segments at or below their instance watermark.*)
 (*                                                                         *)
-(* Requirements: docs/flight-recorder/requirements.md (R1-R8) and plan.md. *)
+(* Requirements: src/core/flight_recorder/ and tests/tla/flight_recorder/. *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 CONSTANTS
     Design,       \* "current" | "queue" | "mmap"
-    Mutant,       \* "none" | "no_length_header" | "no_resync" | "switch_without_cas" | "stop_discards_next" | "gap_without_drops" | "counter_in_memory" | "wait_for_prealloc" | "no_exit_mark" | "evict_without_gap" | "delete_before_gap" | "evict_open"
+    Mutant,       \* "none" | "no_length_header" | "no_resync" | "switch_without_cas" | "stop_discards_next" | "gap_without_drops" | "gap_per_segment" | "reader_reads_evicted" | "cursor_wraps" | "counter_in_memory" | "wait_for_prealloc" | "no_exit_mark" | "evict_without_gap" | "delete_before_gap" | "evict_open"
     AllowFaults,  \* BOOLEAN: FALSE for ideal simulation, TRUE otherwise
     AllowReset,   \* BOOLEAN: TRUE to enable SessionReset in "current"
     MaxEvents,    \* max events emitted per thread across the run
@@ -44,7 +46,8 @@ CONSTANTS
 ASSUME Design \in {"current", "queue", "mmap"}
 ASSUME Mutant \in {
     "none", "no_length_header", "no_resync", "switch_without_cas",
-    "stop_discards_next", "gap_without_drops", "counter_in_memory",
+    "stop_discards_next", "gap_without_drops", "gap_per_segment",
+    "reader_reads_evicted", "cursor_wraps", "counter_in_memory",
     "wait_for_prealloc", "no_exit_mark", "evict_without_gap",
     "delete_before_gap", "evict_open"
 }
@@ -76,12 +79,16 @@ VARIABLES
     switchViolation,     \* TRUE if a segment had more than one successor opened
     ring,                \* "current": bounded in-memory ring of events
     queue,               \* "queue": unbounded in-memory queue of events
-    segs,                \* page cache segments: Seq([id: Nat, sealed: BOOLEAN, frames: Seq(Frame), dropped: Nat, droppedSet: Set(Event)])
+    segs,                \* page cache segments: Seq([id: Nat, inst: 1..MaxInstances, sealed: BOOLEAN, frames: Seq(Frame), cursor: 0..SegCap, dropped: Nat, droppedSet: Set(Event)])
     durableSegs,         \* stable storage segments (synced on Tick / Reopen)
     nextSeg,             \* segment ID in Writer.next (0 when null, may equal CurSegId in gap)
     memDropped,          \* mutant_counter_in_memory: volatile dropped counter
     persistedGap,        \* cumulative gap count recorded on disk
     durableGap,          \* stable storage copy of persistedGap
+    evictedMaxId,        \* [1..MaxInstances -> Nat]: highest evicted segment ID per instance in summary
+    durableEvictedMaxId, \* stable storage copy of evictedMaxId
+    gapFileCount,        \* count of gap files on disk (+1 per evict in gap_per_segment)
+    durableGapFileCount, \* stable storage copy of gapFileCount
     evictState,          \* "idle" | "gap_written" | "deleted_awaiting_gap"
     pendingEvictSegId,   \* segment ID awaiting delete in EvictStep2
     pendingEvictEvents,  \* events of deleted segment awaiting gap in delete_before_gap
@@ -110,7 +117,8 @@ VARIABLES
 vars == <<
     status, deleted, instance, nextSeq, nextSegId, lastCrash, justReopened,
     tPhase, tSeq, tFrame, tSwitchSeg, tClearSeg, switchViolation, ring, queue, segs, durableSegs,
-    nextSeg, memDropped, persistedGap, durableGap, evictState, pendingEvictSegId,
+    nextSeg, memDropped, persistedGap, durableGap, evictedMaxId, durableEvictedMaxId,
+    gapFileCount, durableGapFileCount, evictState, pendingEvictSegId,
     pendingEvictEvents, evictedOpenSeg, exitRecords, durableExitRecords,
     recoveredEvents, recoveredSeq, recoveredGap, tornFound, diskFull,
     convLog, convExpected, emitted, emittedBeforeTick, completedEvents,
@@ -128,8 +136,31 @@ MakeFrame(instVal, tidVal, seqVal, hasLenVal) ==
     [inst |-> instVal, tid |-> tidVal, seq |-> seqVal,
      hasLen |-> hasLenVal, copied |-> FALSE, committed |-> FALSE]
 
-EmptySeg(idVal) ==
-    [id |-> idVal, sealed |-> FALSE, frames |-> <<>>, dropped |-> 0, droppedSet |-> {}]
+EmptySeg(idVal, instVal) ==
+    [id |-> idVal, inst |-> instVal, sealed |-> FALSE, frames |-> <<>>,
+     cursor |-> 0, dropped |-> 0, droppedSet |-> {}]
+
+SegWeight == 2
+MaxCapUnits == MaxSegs * SegWeight + 1
+
+HasSummary ==
+    \/ persistedGap > 0
+    \/ \E i \in 1..MaxInstances : evictedMaxId[i] > 0
+
+GapUnits ==
+    IF Mutant = "gap_per_segment" THEN gapFileCount
+    ELSE IF HasSummary THEN 1
+    ELSE 0
+
+FolderUnits == Len(segs) * SegWeight + GapUnits
+OverCap == FolderUnits > MaxCapUnits
+
+SegVisibleAtReopen(s) ==
+    IF Mutant = "reader_reads_evicted" THEN TRUE
+    ELSE s.id > evictedMaxId[s.inst]
+
+VisibleSegs(segList) ==
+    SelectSeq(segList, LAMBDA s : SegVisibleAtReopen(s))
 
 SegIdxById(segList, sid) ==
     IF \E i \in 1..Len(segList) : segList[i].id = sid
@@ -234,18 +265,18 @@ RepairSeg(s) ==
     IF Mutant = "no_length_header" THEN
         LET k == FirstUncommitted(s.frames)
             kept == IF k = 0 THEN s.frames ELSE SubSeq(s.frames, 1, k - 1)
-        IN [id |-> s.id, sealed |-> Len(s.frames) > 0 \/ s.dropped > 0,
-            frames |-> kept, dropped |-> 0, droppedSet |-> {}]
+        IN [id |-> s.id, inst |-> s.inst, sealed |-> Len(s.frames) > 0 \/ s.dropped > 0,
+            frames |-> kept, cursor |-> Len(kept), dropped |-> 0, droppedSet |-> {}]
     ELSE IF Mutant = "no_resync" THEN
         LET k == FirstNoHeader(s.frames)
             prefix == IF k = 0 THEN s.frames ELSE SubSeq(s.frames, 1, k - 1)
             kept == SelectSeq(prefix, LAMBDA f : f.committed)
-        IN [id |-> s.id, sealed |-> Len(s.frames) > 0 \/ s.dropped > 0,
-            frames |-> kept, dropped |-> 0, droppedSet |-> {}]
+        IN [id |-> s.id, inst |-> s.inst, sealed |-> Len(s.frames) > 0 \/ s.dropped > 0,
+            frames |-> kept, cursor |-> Len(kept), dropped |-> 0, droppedSet |-> {}]
     ELSE
         LET kept == SelectSeq(s.frames, LAMBDA f : f.committed)
-        IN [id |-> s.id, sealed |-> Len(s.frames) > 0 \/ s.dropped > 0,
-            frames |-> kept, dropped |-> 0, droppedSet |-> {}]
+        IN [id |-> s.id, inst |-> s.inst, sealed |-> Len(s.frames) > 0 \/ s.dropped > 0,
+            frames |-> kept, cursor |-> Len(kept), dropped |-> 0, droppedSet |-> {}]
 
 RECURSIVE AllCommittedSeq(_)
 AllCommittedSeq(segList) ==
@@ -303,12 +334,16 @@ Init ==
     /\ switchViolation = FALSE
     /\ ring = <<>>
     /\ queue = <<>>
-    /\ segs = IF Design = "current" THEN <<>> ELSE <<EmptySeg(1)>>
-    /\ durableSegs = IF Design = "current" THEN <<>> ELSE <<EmptySeg(1)>>
+    /\ segs = IF Design = "current" THEN <<>> ELSE <<EmptySeg(1, 1)>>
+    /\ durableSegs = IF Design = "current" THEN <<>> ELSE <<EmptySeg(1, 1)>>
     /\ nextSeg = 0
     /\ memDropped = 0
     /\ persistedGap = 0
     /\ durableGap = 0
+    /\ evictedMaxId = [i \in 1..MaxInstances |-> 0]
+    /\ durableEvictedMaxId = [i \in 1..MaxInstances |-> 0]
+    /\ gapFileCount = 0
+    /\ durableGapFileCount = 0
     /\ evictState = "idle"
     /\ pendingEvictSegId = 0
     /\ pendingEvictEvents = {}
@@ -347,7 +382,8 @@ ConvAccept ==
     /\ UNCHANGED <<
         status, deleted, instance, nextSeq, nextSegId, lastCrash,
         tPhase, tSeq, tFrame, tSwitchSeg, tClearSeg, switchViolation, ring, queue, segs, durableSegs,
-        nextSeg, memDropped, persistedGap, durableGap, evictState, pendingEvictSegId,
+        nextSeg, memDropped, persistedGap, durableGap, evictedMaxId, durableEvictedMaxId,
+        gapFileCount, durableGapFileCount, evictState, pendingEvictSegId,
         pendingEvictEvents, evictedOpenSeg, exitRecords, durableExitRecords,
         recoveredEvents, recoveredSeq, recoveredGap, tornFound, diskFull,
         emitted, emittedBeforeTick, completedEvents, committedBeforeTick,
@@ -376,7 +412,8 @@ EmitCurrent(t) ==
         status, deleted, instance, nextSegId, lastCrash, tPhase, tFrame,
         tSwitchSeg, tClearSeg, switchViolation, queue, segs, durableSegs, nextSeg,
         memDropped,
-        persistedGap, durableGap, evictState, pendingEvictSegId,
+        persistedGap, durableGap, evictedMaxId, durableEvictedMaxId,
+        gapFileCount, durableGapFileCount, evictState, pendingEvictSegId,
         pendingEvictEvents, evictedOpenSeg, exitRecords, durableExitRecords,
         recoveredEvents, recoveredSeq, recoveredGap, tornFound, diskFull,
         convLog, convExpected, emittedBeforeTick, committedBeforeTick,
@@ -398,7 +435,8 @@ SessionReset ==
         status, deleted, instance, nextSeq, nextSegId, lastCrash,
         tPhase, tSeq, tFrame, tSwitchSeg, tClearSeg, switchViolation, queue, segs, durableSegs,
         nextSeg,
-        memDropped, persistedGap, durableGap, evictState, pendingEvictSegId,
+        memDropped, persistedGap, durableGap, evictedMaxId, durableEvictedMaxId,
+        gapFileCount, durableGapFileCount, evictState, pendingEvictSegId,
         pendingEvictEvents, evictedOpenSeg, exitRecords, durableExitRecords,
         recoveredEvents, recoveredSeq, recoveredGap, tornFound, diskFull,
         convLog, convExpected, emitted, emittedBeforeTick, completedEvents,
@@ -424,7 +462,8 @@ EmitQueue(t) ==
         status, deleted, instance, nextSegId, lastCrash, tPhase, tFrame,
         tSwitchSeg, tClearSeg, switchViolation, ring, segs, durableSegs, nextSeg,
         memDropped,
-        persistedGap, durableGap, evictState, pendingEvictSegId,
+        persistedGap, durableGap, evictedMaxId, durableEvictedMaxId,
+        gapFileCount, durableGapFileCount, evictState, pendingEvictSegId,
         pendingEvictEvents, evictedOpenSeg, exitRecords, durableExitRecords,
         recoveredEvents, recoveredSeq, recoveredGap, tornFound, diskFull,
         convLog, convExpected, emittedBeforeTick, committedBeforeTick,
@@ -447,23 +486,25 @@ RecorderStep ==
            hasOpen == curIdx > 0 /\ ~segs[curIdx].sealed /\ Len(segs[curIdx].frames) < SegCap
        IN /\ queue' = Tail(queue)
           /\ IF hasOpen THEN
-                /\ segs' = [segs EXCEPT ![curIdx].frames = Append(@, frame)]
+                /\ segs' = [segs EXCEPT ![curIdx].frames = Append(@, frame),
+                                        ![curIdx].cursor = @ + 1]
                 /\ UNCHANGED nextSegId
              ELSE IF curIdx > 0 THEN
                 /\ segs' = Append([segs EXCEPT ![curIdx].sealed = TRUE],
-                                  [id |-> nextSegId, sealed |-> FALSE, frames |-> <<frame>>,
-                                   dropped |-> 0, droppedSet |-> {}])
+                                  [id |-> nextSegId, inst |-> instance, sealed |-> FALSE,
+                                   frames |-> <<frame>>, cursor |-> 1, dropped |-> 0, droppedSet |-> {}])
                 /\ nextSegId' = nextSegId + 1
              ELSE
-                /\ segs' = <<[id |-> nextSegId, sealed |-> FALSE, frames |-> <<frame>>,
-                              dropped |-> 0, droppedSet |-> {}]>>
+                /\ segs' = <<[id |-> nextSegId, inst |-> instance, sealed |-> FALSE,
+                              frames |-> <<frame>>, cursor |-> 1, dropped |-> 0, droppedSet |-> {}]>>
                 /\ nextSegId' = nextSegId + 1
     /\ justReopened' = "none"
     /\ UNCHANGED <<
         status, deleted, instance, nextSeq, lastCrash,
         tPhase, tSeq, tFrame, tSwitchSeg, tClearSeg, switchViolation, ring, durableSegs,
         nextSeg,
-        memDropped, persistedGap, durableGap, evictState, pendingEvictSegId,
+        memDropped, persistedGap, durableGap, evictedMaxId, durableEvictedMaxId,
+        gapFileCount, durableGapFileCount, evictState, pendingEvictSegId,
         pendingEvictEvents, evictedOpenSeg, exitRecords, durableExitRecords,
         recoveredEvents, recoveredSeq, recoveredGap, tornFound, diskFull,
         convLog, convExpected, emitted, emittedBeforeTick, completedEvents,
@@ -472,8 +513,8 @@ RecorderStep ==
         powerLostPrev, syncedInFlight, expectedInFlight
        >>
 
-(* "mmap" producer step 1a: atomic add reserves a slot (zero bytes; no header yet), *)
-(* or enters segment switch if the current segment is full and nextSegReady, or drops. *)
+(* "mmap" producer step 1a: checks cursor < SegCap before advancing offset; *)
+(* if full, goes to switch-or-drop without advancing cursor (unless cursor_wraps). *)
 ReserveOffset(t) ==
     /\ Design = "mmap"
     /\ status = "open"
@@ -481,26 +522,38 @@ ReserveOffset(t) ==
     /\ tPhase[t] \in {"idle", "waiting_prealloc"}
     /\ tSeq[t] < MaxEvents
     /\ LET curIdx == Len(segs)
-           hasRoom == curIdx > 0 /\ ~segs[curIdx].sealed /\ Len(segs[curIdx].frames) < SegCap
+           hasRoom == curIdx > 0 /\ ~segs[curIdx].sealed /\ segs[curIdx].cursor < SegCap
            ev == EventOf(instance, t, nextSeq)
            zeroFrame == MakeFrame(instance, t, nextSeq, FALSE)
+           nextCursor == IF curIdx = 0 THEN 0
+                         ELSE IF Mutant = "cursor_wraps" THEN (segs[curIdx].cursor + 1) % (SegCap + 1)
+                         ELSE IF segs[curIdx].cursor < SegCap THEN segs[curIdx].cursor + 1
+                         ELSE segs[curIdx].cursor
        IN IF hasRoom THEN
-             /\ segs' = [segs EXCEPT ![curIdx].frames = Append(@, zeroFrame)]
-             /\ tPhase' = [tPhase EXCEPT ![t] = "offset_reserved"]
-             /\ tFrame' = [tFrame EXCEPT ![t] = [seg |-> segs[curIdx].id,
-                                                 slot |-> Len(segs[curIdx].frames) + 1,
-                                                 inst |-> instance, tid |-> t, seq |-> nextSeq]]
-             /\ tSeq' = [tSeq EXCEPT ![t] = @ + 1]
-             /\ nextSeq' = nextSeq + 1
-             /\ emitted' = emitted \cup {ev}
-             /\ justReopened' = "none"
-             /\ UNCHANGED <<tSwitchSeg, tClearSeg, memDropped>>
+             LET slotIdx == segs[curIdx].cursor + 1
+                 updatedFrames == IF slotIdx <= Len(segs[curIdx].frames)
+                                  THEN [segs[curIdx].frames EXCEPT ![slotIdx] = zeroFrame]
+                                  ELSE Append(segs[curIdx].frames, zeroFrame)
+             IN /\ segs' = [segs EXCEPT ![curIdx].frames = updatedFrames,
+                                        ![curIdx].cursor = nextCursor]
+                /\ tPhase' = [tPhase EXCEPT ![t] = "offset_reserved"]
+                /\ tFrame' = [tFrame EXCEPT ![t] = [seg |-> segs[curIdx].id,
+                                                    slot |-> slotIdx,
+                                                    inst |-> instance, tid |-> t, seq |-> nextSeq]]
+                /\ tSeq' = [tSeq EXCEPT ![t] = @ + 1]
+                /\ nextSeq' = nextSeq + 1
+                /\ emitted' = emitted \cup {ev}
+                /\ justReopened' = "none"
+                /\ UNCHANGED <<tSwitchSeg, tClearSeg, memDropped>>
           ELSE IF nextSegReady THEN
+             /\ IF Mutant = "cursor_wraps" /\ curIdx > 0 /\ ~segs[curIdx].sealed
+                THEN segs' = [segs EXCEPT ![curIdx].cursor = nextCursor]
+                ELSE UNCHANGED segs
              /\ tPhase' = [tPhase EXCEPT ![t] = "switching"]
              /\ tSwitchSeg' = [tSwitchSeg EXCEPT ![t] = IF curIdx > 0 THEN segs[curIdx].id ELSE 0]
              /\ tClearSeg' = [tClearSeg EXCEPT ![t] = nextSeg]
              /\ justReopened' = "none"
-             /\ UNCHANGED <<segs, tFrame, tSeq, nextSeq, emitted, memDropped>>
+             /\ UNCHANGED <<tFrame, tSeq, nextSeq, emitted, memDropped>>
           ELSE IF Mutant = "wait_for_prealloc" THEN
              /\ tPhase[t] = "idle"
              /\ tPhase' = [tPhase EXCEPT ![t] = "waiting_prealloc"]
@@ -515,14 +568,16 @@ ReserveOffset(t) ==
              /\ IF Mutant = "counter_in_memory" \/ curIdx = 0
                 THEN /\ memDropped' = memDropped + 1
                      /\ UNCHANGED segs
-                ELSE /\ segs' = [segs EXCEPT ![curIdx].dropped = @ + 1,
+                ELSE /\ segs' = [segs EXCEPT ![curIdx].cursor = nextCursor,
+                                            ![curIdx].dropped = @ + 1,
                                             ![curIdx].droppedSet = @ \cup {ev}]
                      /\ UNCHANGED memDropped
              /\ UNCHANGED <<tPhase, tFrame, tSwitchSeg, tClearSeg>>
     /\ UNCHANGED <<
         status, deleted, instance, nextSegId, lastCrash, switchViolation,
         ring, queue, durableSegs, nextSeg,
-        persistedGap, durableGap, evictState,
+        persistedGap, durableGap, evictedMaxId, durableEvictedMaxId,
+        gapFileCount, durableGapFileCount, evictState,
         pendingEvictSegId, pendingEvictEvents, evictedOpenSeg, exitRecords,
         durableExitRecords, recoveredEvents, recoveredSeq, recoveredGap,
         tornFound, diskFull, convLog, convExpected, emittedBeforeTick,
@@ -542,16 +597,16 @@ SwitchCurrent(t) ==
            curId == IF curIdx > 0 THEN segs[curIdx].id ELSE 0
        IN IF curId = tSwitchSeg[t] THEN
              /\ segs' = IF curIdx > 0
-                        THEN Append([segs EXCEPT ![curIdx].sealed = TRUE], EmptySeg(tClearSeg[t]))
-                        ELSE <<EmptySeg(tClearSeg[t])>>
+                        THEN Append([segs EXCEPT ![curIdx].sealed = TRUE], EmptySeg(tClearSeg[t], instance))
+                        ELSE <<EmptySeg(tClearSeg[t], instance)>>
              /\ nextSegId' = nextSegId + 1
              /\ tPhase' = [tPhase EXCEPT ![t] = "clearing_next"]
              /\ tSwitchSeg' = [tSwitchSeg EXCEPT ![t] = 0]
              /\ UNCHANGED <<nextSeg, tClearSeg, switchViolation>>
           ELSE IF Mutant = "switch_without_cas" THEN
              /\ segs' = IF curIdx > 0
-                        THEN Append([segs EXCEPT ![curIdx].sealed = TRUE], EmptySeg(nextSegId))
-                        ELSE <<EmptySeg(nextSegId)>>
+                        THEN Append([segs EXCEPT ![curIdx].sealed = TRUE], EmptySeg(nextSegId, instance))
+                        ELSE <<EmptySeg(nextSegId, instance)>>
              /\ nextSegId' = nextSegId + 1
              /\ nextSeg' = 0
              /\ switchViolation' = TRUE
@@ -568,7 +623,8 @@ SwitchCurrent(t) ==
     /\ UNCHANGED <<
         status, deleted, instance, nextSeq, lastCrash,
         tSeq, tFrame, ring, queue, durableSegs,
-        memDropped, persistedGap, durableGap, evictState, pendingEvictSegId,
+        memDropped, persistedGap, durableGap, evictedMaxId, durableEvictedMaxId,
+        gapFileCount, durableGapFileCount, evictState, pendingEvictSegId,
         pendingEvictEvents, evictedOpenSeg, exitRecords, durableExitRecords,
         recoveredEvents, recoveredSeq, recoveredGap, tornFound, diskFull,
         convLog, convExpected, emitted, emittedBeforeTick, completedEvents,
@@ -590,7 +646,8 @@ ClearNext(t) ==
     /\ UNCHANGED <<
         status, deleted, instance, nextSeq, nextSegId, lastCrash,
         tSeq, tFrame, tSwitchSeg, switchViolation, ring, queue, segs, durableSegs,
-        memDropped, persistedGap, durableGap,
+        memDropped, persistedGap, durableGap, evictedMaxId, durableEvictedMaxId,
+        gapFileCount, durableGapFileCount,
         evictState, pendingEvictSegId, pendingEvictEvents, evictedOpenSeg,
         exitRecords, durableExitRecords, recoveredEvents, recoveredSeq,
         recoveredGap, tornFound, diskFull, convLog, convExpected, emitted,
@@ -616,7 +673,8 @@ WriteHeader(t) ==
         status, deleted, instance, nextSeq, nextSegId, lastCrash,
         tSeq, tFrame, tSwitchSeg, tClearSeg, switchViolation, ring, queue, durableSegs,
         nextSeg,
-        memDropped, persistedGap, durableGap, evictState, pendingEvictSegId,
+        memDropped, persistedGap, durableGap, evictedMaxId, durableEvictedMaxId,
+        gapFileCount, durableGapFileCount, evictState, pendingEvictSegId,
         pendingEvictEvents, evictedOpenSeg, exitRecords, durableExitRecords,
         recoveredEvents, recoveredSeq, recoveredGap, tornFound, diskFull,
         convLog, convExpected, emitted, emittedBeforeTick, completedEvents,
@@ -641,7 +699,8 @@ Copy(t) ==
         status, deleted, instance, nextSeq, nextSegId, lastCrash,
         tSeq, tFrame, tSwitchSeg, tClearSeg, switchViolation, ring, queue, durableSegs,
         nextSeg,
-        memDropped, persistedGap, durableGap, evictState, pendingEvictSegId,
+        memDropped, persistedGap, durableGap, evictedMaxId, durableEvictedMaxId,
+        gapFileCount, durableGapFileCount, evictState, pendingEvictSegId,
         pendingEvictEvents, evictedOpenSeg, exitRecords, durableExitRecords,
         recoveredEvents, recoveredSeq, recoveredGap, tornFound, diskFull,
         convLog, convExpected, emitted, emittedBeforeTick, completedEvents,
@@ -669,7 +728,8 @@ Commit(t) ==
         status, deleted, instance, nextSeq, nextSegId, lastCrash,
         tSeq, tSwitchSeg, tClearSeg, switchViolation, ring, queue, durableSegs,
         nextSeg,
-        memDropped, persistedGap, durableGap, evictState, pendingEvictSegId,
+        memDropped, persistedGap, durableGap, evictedMaxId, durableEvictedMaxId,
+        gapFileCount, durableGapFileCount, evictState, pendingEvictSegId,
         pendingEvictEvents, evictedOpenSeg, exitRecords, durableExitRecords,
         recoveredEvents, recoveredSeq, recoveredGap, tornFound, diskFull,
         convLog, convExpected, emitted, emittedBeforeTick,
@@ -691,7 +751,8 @@ Prealloc ==
     /\ UNCHANGED <<
         status, deleted, instance, nextSeq, nextSegId, lastCrash,
         tPhase, tSeq, tFrame, tSwitchSeg, tClearSeg, switchViolation, ring, queue, segs, durableSegs,
-        memDropped, persistedGap, durableGap, evictState, pendingEvictSegId,
+        memDropped, persistedGap, durableGap, evictedMaxId, durableEvictedMaxId,
+        gapFileCount, durableGapFileCount, evictState, pendingEvictSegId,
         pendingEvictEvents, evictedOpenSeg, exitRecords, durableExitRecords,
         recoveredEvents, recoveredSeq, recoveredGap, tornFound, diskFull,
         convLog, convExpected, emitted, emittedBeforeTick, completedEvents,
@@ -700,15 +761,15 @@ Prealloc ==
         powerLostPrev, syncedInFlight, expectedInFlight
        >>
 
-(* Size-cap eviction step 1 ("mmap" and "queue"): when Len(segs) > MaxSegs, *)
-(* write the durable gap record first for the oldest sealed segment with no  *)
-(* reserved frame in it (or mutate to omit/reorder gap or pick open/in-use). *)
+(* Size-cap eviction step 1 ("mmap" and "queue"): when OverCap, atomically *)
+(* rewrite the single summary record (or add a gap file in gap_per_segment) *)
+(* for the oldest sealed segment with no reserved frame in it.              *)
 EvictWriteGap ==
     /\ Design \in {"mmap", "queue"}
     /\ status = "open"
     /\ ~deleted
     /\ evictState = "idle"
-    /\ Len(segs) > MaxSegs
+    /\ OverCap
     /\ \E k \in 1..Len(segs) :
         /\ (Mutant # "evict_open" =>
                 /\ k = 1
@@ -721,24 +782,35 @@ EvictWriteGap ==
                  /\ evictedOpenSeg' = (evictedOpenSeg \/ ~seg.sealed \/ HasInFlightInSeg(seg.id))
                  /\ UNCHANGED <<evictState, pendingEvictSegId, pendingEvictEvents,
                                 persistedGap, persistedGapSet, durableGap,
-                                durableGapSet, evictedDurableSet>>
+                                durableGapSet, evictedDurableSet,
+                                evictedMaxId, durableEvictedMaxId,
+                                gapFileCount, durableGapFileCount>>
               ELSE IF Mutant = "delete_before_gap" THEN
                  /\ segs' = RemoveSegAt(segs, k)
                  /\ evictState' = "deleted_awaiting_gap"
                  /\ pendingEvictEvents' = evs
                  /\ evictedOpenSeg' = (evictedOpenSeg \/ ~seg.sealed \/ HasInFlightInSeg(seg.id))
                  /\ UNCHANGED <<pendingEvictSegId, persistedGap, persistedGapSet,
-                                durableGap, durableGapSet, evictedDurableSet>>
+                                durableGap, durableGapSet, evictedDurableSet,
+                                evictedMaxId, durableEvictedMaxId,
+                                gapFileCount, durableGapFileCount>>
               ELSE
                  LET newGapSet == persistedGapSet \cup evs
                      newGap == Cardinality(newGapSet)
+                     newMax == [evictedMaxId EXCEPT ![seg.inst] = IF seg.id > @ THEN seg.id ELSE @]
+                     newFiles == IF Mutant = "gap_per_segment" THEN gapFileCount + 1 ELSE 1
                  IN /\ persistedGapSet' = newGapSet
                     /\ persistedGap' = newGap
+                    /\ evictedMaxId' = newMax
+                    /\ gapFileCount' = newFiles
                     /\ IF Design = "mmap"
                        THEN /\ durableGapSet' = newGapSet
                             /\ durableGap' = newGap
                             /\ evictedDurableSet' = evictedDurableSet \cup evs
-                       ELSE UNCHANGED <<durableGapSet, durableGap, evictedDurableSet>>
+                            /\ durableEvictedMaxId' = newMax
+                            /\ durableGapFileCount' = newFiles
+                       ELSE UNCHANGED <<durableGapSet, durableGap, evictedDurableSet,
+                                       durableEvictedMaxId, durableGapFileCount>>
                     /\ evictState' = "gap_written"
                     /\ pendingEvictSegId' = seg.id
                     /\ UNCHANGED <<segs, pendingEvictEvents, evictedOpenSeg>>
@@ -772,7 +844,8 @@ EvictDeleteSeg ==
         status, deleted, instance, nextSeq, nextSegId, lastCrash,
         tPhase, tSeq, tFrame, tSwitchSeg, tClearSeg, switchViolation, ring, queue, durableSegs,
         nextSeg,
-        memDropped, persistedGap, durableGap, pendingEvictEvents,
+        memDropped, persistedGap, durableGap, evictedMaxId, durableEvictedMaxId,
+        gapFileCount, durableGapFileCount, pendingEvictEvents,
         exitRecords, durableExitRecords, recoveredEvents, recoveredSeq,
         recoveredGap, tornFound, diskFull, convLog, convExpected, emitted,
         emittedBeforeTick, completedEvents, committedBeforeTick,
@@ -804,7 +877,8 @@ EvictFinishGap ==
         status, deleted, instance, nextSeq, nextSegId, lastCrash,
         tPhase, tSeq, tFrame, tSwitchSeg, tClearSeg, switchViolation, ring, queue, segs, durableSegs,
         nextSeg,
-        memDropped, pendingEvictSegId, evictedOpenSeg, exitRecords,
+        memDropped, evictedMaxId, durableEvictedMaxId, gapFileCount, durableGapFileCount,
+        pendingEvictSegId, evictedOpenSeg, exitRecords,
         durableExitRecords, recoveredEvents, recoveredSeq, recoveredGap,
         tornFound, diskFull, convLog, convExpected, emitted,
         emittedBeforeTick, completedEvents, committedBeforeTick,
@@ -823,6 +897,8 @@ Tick ==
     /\ ~deleted
     /\ \/ durableSegs # segs
        \/ durableGap # persistedGap
+       \/ durableEvictedMaxId # evictedMaxId
+       \/ durableGapFileCount # gapFileCount
        \/ durableExitRecords # exitRecords
        \/ emittedBeforeTick # emitted
        \/ committedBeforeTick # completedEvents
@@ -830,6 +906,8 @@ Tick ==
     /\ durableSegs' = segs
     /\ durableGap' = persistedGap
     /\ durableGapSet' = persistedGapSet
+    /\ durableEvictedMaxId' = evictedMaxId
+    /\ durableGapFileCount' = gapFileCount
     /\ durableExitRecords' = exitRecords
     /\ emittedBeforeTick' = emitted
     /\ committedBeforeTick' = completedEvents
@@ -838,7 +916,7 @@ Tick ==
     /\ UNCHANGED <<
         status, deleted, instance, nextSeq, nextSegId, lastCrash,
         tPhase, tSeq, tFrame, tSwitchSeg, tClearSeg, switchViolation, ring, queue, segs, nextSeg,
-        memDropped, persistedGap, evictState,
+        memDropped, persistedGap, evictedMaxId, gapFileCount, evictState,
         pendingEvictSegId, pendingEvictEvents, evictedOpenSeg, exitRecords,
         recoveredEvents, recoveredSeq, recoveredGap, tornFound, diskFull,
         convLog, convExpected, emitted, completedEvents,
@@ -875,7 +953,8 @@ CleanExit ==
     /\ UNCHANGED <<
         deleted, instance, nextSeq, nextSegId, tSeq, switchViolation,
         durableSegs, memDropped, persistedGap,
-        durableGap, evictedOpenSeg, durableExitRecords, recoveredEvents,
+        durableGap, evictedMaxId, durableEvictedMaxId, gapFileCount, durableGapFileCount,
+        evictedOpenSeg, durableExitRecords, recoveredEvents,
         recoveredSeq, recoveredGap, tornFound, diskFull, convLog,
         convExpected, emitted, emittedBeforeTick, completedEvents,
         committedBeforeTick,
@@ -902,7 +981,8 @@ ProcessCrash ==
     /\ memDropped' = 0
     /\ UNCHANGED <<
         deleted, instance, nextSeq, nextSegId, switchViolation, segs, durableSegs, tSeq,
-        persistedGap, durableGap, evictedOpenSeg, exitRecords,
+        persistedGap, durableGap, evictedMaxId, durableEvictedMaxId,
+        gapFileCount, durableGapFileCount, evictedOpenSeg, exitRecords,
         durableExitRecords, recoveredEvents, recoveredSeq, recoveredGap,
         tornFound, diskFull, convLog, convExpected, emitted,
         emittedBeforeTick, completedEvents, committedBeforeTick,
@@ -930,6 +1010,8 @@ PowerLoss ==
     /\ nextSeg' = 0
     /\ persistedGap' = durableGap
     /\ persistedGapSet' = durableGapSet
+    /\ evictedMaxId' = durableEvictedMaxId
+    /\ gapFileCount' = durableGapFileCount
     /\ exitRecords' = durableExitRecords
     /\ expectedInFlight' = syncedInFlight
     /\ LET surviving ==
@@ -943,14 +1025,15 @@ PowerLoss ==
           /\ completedEvents' = completedEvents \cap survivingDone
     /\ UNCHANGED <<
         deleted, instance, nextSeq, nextSegId, switchViolation, tSeq, durableSegs,
-        durableGap, evictedOpenSeg,
+        durableGap, durableEvictedMaxId, durableGapFileCount, evictedOpenSeg,
         durableExitRecords, recoveredEvents, recoveredSeq, recoveredGap,
         tornFound, diskFull, convLog, convExpected, emitted,
         emittedBeforeTick, committedBeforeTick,
         durableGapSet, evictedDurableSet, powerLostPrev, syncedInFlight
        >>
 
-(* Reopen: new process starts, scans segments, cuts torn frames, records gaps/exits. *)
+(* Reopen: new process starts, skips evicted segment indexes, scans remaining *)
+(* segments, cuts torn frames, records gaps/exits.                           *)
 Reopen ==
     /\ status \in {"down", "exited"}
     /\ ~deleted
@@ -970,15 +1053,18 @@ Reopen ==
           /\ recoveredGap' = 0
           /\ tornFound' = {}
           /\ UNCHANGED <<segs, durableSegs, nextSeg,
-                         persistedGap, durableGap,
+                         persistedGap, durableGap, evictedMaxId, durableEvictedMaxId,
+                         gapFileCount, durableGapFileCount,
                          persistedGapSet, durableGapSet, exitRecords,
                          durableExitRecords>>
        ELSE
-          LET recSeq == AllCommittedSeq(segs)
+          LET vis == VisibleSegs(segs)
+              recSeq == AllCommittedSeq(vis)
               recEvs == EventSeqSet(recSeq)
-              torn == AllTornSet(segs)
-              repaired == RepairSegs(segs)
-              newGapSet == persistedGapSet \cup mappedDroppedSet \cup torn
+              torn == AllTornSet(vis)
+              visDropped == TotalMappedDroppedSet(vis)
+              repaired == RepairSegs(vis)
+              newGapSet == persistedGapSet \cup visDropped \cup torn
               newGap == Cardinality(newGapSet)
               newExits == IF Mutant = "no_exit_mark"
                           THEN exitRecords
@@ -992,12 +1078,15 @@ Reopen ==
              /\ nextSeg' = 0
              /\ persistedGap' = newGap
              /\ durableGap' = newGap
+             /\ durableEvictedMaxId' = evictedMaxId
+             /\ durableGapFileCount' = gapFileCount
              /\ persistedGapSet' = newGapSet
              /\ durableGapSet' = newGapSet
              /\ exitRecords' = newExits
              /\ durableExitRecords' = newExits
     /\ UNCHANGED <<
         deleted, nextSegId, lastCrash, switchViolation, tSeq, ring, queue, memDropped,
+        evictedMaxId, gapFileCount,
         evictedOpenSeg, diskFull, convLog, convExpected, emitted,
         emittedBeforeTick, completedEvents, committedBeforeTick,
         evictedDurableSet, powerLost, syncedInFlight, expectedInFlight
@@ -1014,7 +1103,8 @@ DiskFull ==
         status, deleted, instance, nextSeq, nextSegId, lastCrash,
         tPhase, tSeq, tFrame, tSwitchSeg, tClearSeg, switchViolation, ring, queue, segs, durableSegs,
         nextSeg,
-        memDropped, persistedGap, durableGap, evictState, pendingEvictSegId,
+        memDropped, persistedGap, durableGap, evictedMaxId, durableEvictedMaxId,
+        gapFileCount, durableGapFileCount, evictState, pendingEvictSegId,
         pendingEvictEvents, evictedOpenSeg, exitRecords, durableExitRecords,
         recoveredEvents, recoveredSeq, recoveredGap, tornFound,
         convLog, convExpected, emitted, emittedBeforeTick, completedEvents,
@@ -1039,6 +1129,10 @@ SessionDelete ==
     /\ memDropped' = 0
     /\ persistedGap' = 0
     /\ durableGap' = 0
+    /\ evictedMaxId' = [i \in 1..MaxInstances |-> 0]
+    /\ durableEvictedMaxId' = [i \in 1..MaxInstances |-> 0]
+    /\ gapFileCount' = 0
+    /\ durableGapFileCount' = 0
     /\ exitRecords' = {}
     /\ durableExitRecords' = {}
     /\ recoveredEvents' = {}
@@ -1097,6 +1191,9 @@ TypeOK ==
     /\ justReopened \in {"none", "process", "power", "clean"}
     /\ tPhase \in [Threads -> {"idle", "offset_reserved", "header_written", "copied", "switching", "clearing_next", "waiting_prealloc"}]
     /\ tSeq \in [Threads -> 0..MaxEvents]
+    /\ \A i \in 1..Len(segs) : segs[i].cursor \in 0..SegCap
+    /\ \A i \in 1..MaxInstances : evictedMaxId[i] \in Nat
+    /\ gapFileCount \in Nat
     /\ switchViolation \in BOOLEAN
     /\ evictState \in {"idle", "gap_written", "deleted_awaiting_gap"}
     /\ evictedOpenSeg \in BOOLEAN
@@ -1168,6 +1265,9 @@ DeleteRemovesAll ==
         /\ memDropped = 0
         /\ persistedGap = 0
         /\ durableGap = 0
+        /\ gapFileCount = 0
+        /\ durableGapFileCount = 0
+        /\ \A i \in 1..MaxInstances : evictedMaxId[i] = 0
         /\ exitRecords = {}
         /\ durableExitRecords = {}
         /\ recoveredEvents = {}
@@ -1185,5 +1285,16 @@ EvictOnlySealed ==
 \* Segment switch CAS: each full segment is sealed once and gets at most one successor.
 OneSwitchPerSegment ==
     ~switchViolation
+
+\* R3.7 CapNeverWedged: whenever the folder (segments + gap metadata) is over cap,
+\* an evictable sealed segment exists.
+CapNeverWedged ==
+    (~deleted /\ Design \in {"mmap", "queue"} /\ OverCap) =>
+        \E k \in 1..Len(segs) : segs[k].sealed
+
+\* Summary watermark: after Reopen, recovered events and gap-counted events are disjoint.
+NoDoubleCount ==
+    (~deleted /\ status = "open" /\ justReopened \in {"process", "power", "clean"}) =>
+        (recoveredEvents \cap persistedGapSet = {})
 
 =============================================================================

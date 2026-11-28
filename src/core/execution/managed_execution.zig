@@ -786,6 +786,10 @@ const Entry = struct {
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
         defer self.mutex.unlock(zio);
+        if (self.activity_tracker) |*tracker| {
+            tracker.deinit();
+            self.activity_tracker = null;
+        }
         self.process_pid = pid;
         self.process_include_root = include_root;
         self.activity_sample = null;
@@ -813,6 +817,15 @@ const Entry = struct {
         const sample = self.sampleProcessActivityLocked() orelse return;
         self.activity_sample = sample;
         self.activity_sampled_output_ms = output_ms;
+    }
+
+    fn maybeRefreshActivityBaselineLocked(self: *Entry, active: bool, now_ms: i64, limit_ms: u64) void {
+        if (active and self.process_pid != null and
+            self.activity_sampled_output_ms != self.last_output_ms and
+            quiet_notice.quietMs(now_ms, self.last_output_ms) >= limit_ms / 2)
+        {
+            self.refreshActivityBaselineLocked(self.last_output_ms);
+        }
     }
 
     fn sampleQuietActivityLocked(self: *Entry, output_ms: i64) quiet_notice.Activity {
@@ -937,12 +950,7 @@ pub const Runtime = struct {
             entry.mutex.lockUncancelable(zio);
             const terminal = entry.isTerminal();
             const last_output_ms = entry.last_output_ms;
-            if (!terminal and entry.process_pid != null and
-                entry.activity_sampled_output_ms != last_output_ms and
-                quiet_notice.quietMs(io_mod.milliTimestamp(), last_output_ms) >= limit_ms / 2)
-            {
-                entry.refreshActivityBaselineLocked(last_output_ms);
-            }
+            entry.maybeRefreshActivityBaselineLocked(!terminal, io_mod.milliTimestamp(), limit_ms);
             entry.mutex.unlock(zio);
             if (terminal) break;
             if (input.cancel_flag) |flag| {
@@ -1316,12 +1324,7 @@ pub const Runtime = struct {
             const terminal = entry.isTerminal();
             const preempted = entry.preempted_waiter == waiter_id;
             const last_output_ms = entry.last_output_ms;
-            if (!terminal and !preempted and entry.process_pid != null and
-                entry.activity_sampled_output_ms != last_output_ms and
-                quiet_notice.quietMs(io_mod.milliTimestamp(), last_output_ms) >= limit_ms / 2)
-            {
-                entry.refreshActivityBaselineLocked(last_output_ms);
-            }
+            entry.maybeRefreshActivityBaselineLocked(!terminal and !preempted, io_mod.milliTimestamp(), limit_ms);
             entry.mutex.unlock(zio);
             if (preempted) {
                 traceDroppedCrossing(
@@ -3898,4 +3901,62 @@ test "a managed rebuild without a launch refuses a placed command instead of run
         error.SandboxUnavailable,
         execution_router.prepareAuthorizedRoute(owned, rebuilt, rebindAuthority(authority, rebuilt)),
     );
+}
+
+test "Entry.onProcessStarted resets activity_tracker so a rerun samples the new root" {
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+
+    var input = StartCapturedInput{
+        .execution_id = "entry-rerun-tracker-reset",
+        .command = "true",
+        .cwd = "/tmp",
+        .environment = .legacy,
+        .authority = undefined,
+        .max_output_bytes = 4096,
+        .timeout_ms = 10_000,
+        .command_artifact_dir = null,
+        .yield_time_ms = 0,
+    };
+    input.authority = testAuthority(input);
+    const entry = try Entry.init(&runtime, input);
+    defer entry.deinit();
+
+    var first = try std.process.spawn(io, .{
+        .argv = &.{ "sh", "-c", "printf R; exec sleep 30" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer _ = first.kill(io);
+    var second = try std.process.spawn(io, .{
+        .argv = &.{ "sh", "-c", "printf R; exec sleep 30" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer _ = second.kill(io);
+    var ready: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), try first.stdout.?.readStreaming(io, &.{&ready}));
+    try std.testing.expectEqual(@as(usize, 1), try second.stdout.?.readStreaming(io, &.{&ready}));
+
+    Entry.onProcessStarted(entry, first.id.?, true);
+    {
+        entry.mutex.lockUncancelable(io);
+        defer entry.mutex.unlock(io);
+        _ = entry.sampleProcessActivityLocked() orelse return error.TestExpectedEqual;
+        try std.testing.expectEqual(first.id.?, entry.activity_tracker.?.root.?.pid);
+    }
+
+    Entry.onProcessStarted(entry, second.id.?, true);
+    {
+        entry.mutex.lockUncancelable(io);
+        defer entry.mutex.unlock(io);
+        try std.testing.expect(entry.activity_tracker == null);
+        _ = entry.sampleProcessActivityLocked() orelse return error.TestExpectedEqual;
+        try std.testing.expectEqual(second.id.?, entry.activity_tracker.?.root.?.pid);
+    }
 }

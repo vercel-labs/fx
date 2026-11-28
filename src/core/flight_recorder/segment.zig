@@ -13,6 +13,12 @@ comptime {
 
 pub const name_buf_bytes: usize = 64;
 
+/// Racing producers can each add one reservation past the last one that fit, so the count keeps this headroom.
+const max_racing_reservations: u32 = 1 << 16;
+/// The largest segment file a writer creates. A frame takes at least `frameBytes(0)` bytes, so the reservations of
+/// a full segment, plus the racing ones, stay below the 24-bit count. The offset stays far below its 40 bits too.
+pub const max_file_bytes: usize = @as(usize, format.max_cursor_count - max_racing_reservations) * format.frameBytes(0);
+
 // macOS <sys/fcntl.h>: F_PREALLOCATE = 42 (`std.c.F.PREALLOCATE`),
 // F_ALLOCATEALL = 4, F_PEOFPOSMODE = 3, struct fstore.
 const f_allocateall: u32 = 4;
@@ -38,21 +44,55 @@ pub fn sealedFileName(buf: *[name_buf_bytes]u8, instance: u64, index: u64) []con
     return std.mem.print(buf, "{x:0>16}-{d:0>8}.seg", .{ instance, index }) catch unreachable;
 }
 
-pub fn gapFileName(buf: *[name_buf_bytes]u8, instance: u64, index: u64) []const u8 {
-    return std.mem.print(buf, "gap-{x:0>16}-{d:0>8}.json", .{ instance, index }) catch unreachable;
-}
+pub const SegmentName = struct {
+    instance: u64,
+    index: u64,
+    sealed: bool,
+};
 
-pub fn parseSealedName(name: []const u8) ?ParsedName {
-    const suffix = ".seg";
-    if (!std.mem.endsWith(u8, name, suffix)) return null;
-    const stem = name[0 .. name.len - suffix.len];
+/// Parses `<instance hex>-<index dec>.open` and `.seg`. Any other name is null.
+pub fn parseSegmentName(name: []const u8) ?SegmentName {
+    const sealed = std.mem.endsWith(u8, name, ".seg");
+    if (!sealed and !std.mem.endsWith(u8, name, ".open")) return null;
+    const suffix_len: usize = if (sealed) ".seg".len else ".open".len;
+    const stem = name[0 .. name.len - suffix_len];
     const dash = std.mem.findScalar(u8, stem, '-') orelse return null;
     if (dash != 16) return null;
     const instance = std.fmt.parseInt(u64, stem[0..dash], 16) catch return null;
     const index_str = stem[dash + 1 ..];
     if (index_str.len == 0) return null;
     const index = std.fmt.parseInt(u64, index_str, 10) catch return null;
-    return .{ .instance = instance, .index = index };
+    return .{ .instance = instance, .index = index, .sealed = sealed };
+}
+
+pub fn parseSealedName(name: []const u8) ?ParsedName {
+    const parsed = parseSegmentName(name) orelse return null;
+    if (!parsed.sealed) return null;
+    return .{ .instance = parsed.instance, .index = parsed.index };
+}
+
+/// A directory entry can be a regular file even when the filesystem does not report its kind (`.unknown`).
+/// Callers check the kind with `statFile` before they trust it.
+pub fn mayBeRegularFile(kind: std.Io.File.Kind) bool {
+    return kind == .file or kind == .unknown;
+}
+
+/// Reads a whole file. The size is checked before any allocation, so a file over `max_bytes` is refused.
+pub fn readFileBounded(gpa: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, name: []const u8, max_bytes: usize) ![]u8 {
+    var file = try dir.openFile(io, name, .{});
+    defer file.close(io);
+    const stat = try file.stat(io);
+    const size = std.math.cast(usize, stat.size) orelse return error.FileTooLarge;
+    if (size > max_bytes) return error.FileTooLarge;
+    const buf = try gpa.alloc(u8, size);
+    errdefer gpa.free(buf);
+    var total: usize = 0;
+    while (total < buf.len) {
+        const n = try file.readPositionalAll(io, buf[total..], total);
+        if (n == 0) return error.UnexpectedEndOfFile;
+        total += n;
+    }
+    return buf;
 }
 
 pub const CreateError = std.Io.File.OpenError || std.Io.File.SetLengthError || std.posix.MMapError || std.mem.Allocator.Error || error{
@@ -266,6 +306,45 @@ test "create preallocates, maps, seals, and unlinks a segment file" {
 
     try unlink(tmp.dir, testing.io, "000000000000abcd-00000003.seg");
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "000000000000abcd-00000003.seg", .{}));
+}
+
+test "segment names parse for open and sealed files, and nothing else" {
+    const open = parseSegmentName("000000000000002a-00000003.open").?;
+    try testing.expectEqual(@as(u64, 0x2a), open.instance);
+    try testing.expectEqual(@as(u64, 3), open.index);
+    try testing.expect(!open.sealed);
+
+    const sealed = parseSegmentName("000000000000002a-00000004.seg").?;
+    try testing.expectEqual(@as(u64, 0x2a), sealed.instance);
+    try testing.expectEqual(@as(u64, 4), sealed.index);
+    try testing.expect(sealed.sealed);
+
+    try testing.expect(parseSegmentName("gap-000000000000002a-00000000.json") == null);
+    try testing.expect(parseSegmentName("gaps.json") == null);
+}
+
+test "an entry whose kind the directory does not report is still a candidate" {
+    try testing.expect(mayBeRegularFile(.file));
+    try testing.expect(mayBeRegularFile(.unknown));
+    try testing.expect(!mayBeRegularFile(.directory));
+}
+
+test "a file over the size bound is refused before it is read" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(testing.io, "big.seg", .{
+        .read = true,
+        .truncate = true,
+        .exclusive = false,
+        .permissions = .fromMode(0o600),
+    });
+    try file.setLength(testing.io, 8192);
+    file.close(testing.io);
+
+    try testing.expectError(
+        error.FileTooLarge,
+        readFileBounded(testing.allocator, tmp.dir, testing.io, "big.seg", 4096),
+    );
 }
 
 test "preallocation failure returns an error and leaves no file" {

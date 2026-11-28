@@ -27,11 +27,13 @@ type SegObservation = {
 
 type GapObservation = {
   name: string;
-  instance: number;
-  index: number;
+  segments: number;
   events: number;
   frames: number;
-  bytes: number;
+  dropped: number;
+  missing: number;
+  torn: number;
+  unreadable: number;
 };
 
 type ScriptObservation = {
