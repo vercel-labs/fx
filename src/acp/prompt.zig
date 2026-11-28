@@ -4200,6 +4200,7 @@ fn pushSystemNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     // NoTurnEndingNotice).
     // Display only: a failed send (a closed client or no memory) drops this text, but must not end the turn, which still answers session/prompt with its stop reason.
     if (ctx.state.client_notices) return ctx.sendNotice(.warning, text) catch {};
+    // The same holds for the agent message.
     ctx.sendAgentText(message_id, text) catch {};
 }
 
