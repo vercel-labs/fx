@@ -141,9 +141,12 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("Enter");
       // Keys still reach the picker: the search filters the rows at once,
       // and the opening row keeps its mark when it shows again.
-      await active.sendLiteral("1");
+      // The search also matches workspace path words, which the temp folder's
+      // random name fills, so it types what only the older title holds.
+      const search = "FIRST 1";
+      await active.sendLiteral(search);
       await active.waitForPane((pane) => rowOf(pane, OLDER).length > 0 && rowOf(pane, NEWER).length === 0, TIMEOUT);
-      await active.sendKeys("BSpace");
+      for (let typed = 0; typed < search.length; typed++) await active.sendKeys("BSpace");
       await active.waitForPane((pane) => rowOf(pane, OLDER).length > 0 && rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
 
       writeFileSync(fixture.release, "");
