@@ -200,6 +200,7 @@ const subagent_description =
 const subagent_properties = [_]model_tool_schema.Property{
     .{ .name = "action", .json_type = .string, .shape = &.{ .enum_values = &.{ "message", "wait", "status", "stop", "close", "approve", "deny" } }, .description = "wait blocks you, and the user cannot talk to you meanwhile. When nothing is left to do but wait, end your turn with a short status instead: each report starts your next turn. A subagent may still wait, since the end of its turn sends its report. approve allows the approval request a subagent waits on, once; deny refuses it, with message as the reason. Ask the user first only when the action is risky or you cannot judge it." },
     .{ .name = "agent", .json_type = .string, .description = "For message, stop, close, approve, and deny, optional for status: a lowercase name. As a subagent, \"parent\" is the agent that started you." },
+    .{ .name = "agents", .json_type = .array, .shape = &.{ .array_values = .{ .json_type = .string } }, .description = "For close: several names to close at once." },
     .{ .name = "message", .json_type = .string, .description = "For message: its task, or a message for its turn. For deny: why." },
     .{ .name = "instructions", .json_type = .string, .description = "For message: system instructions for this child." },
     .{ .name = "report", .json_type = .string, .shape = &.{ .enum_values = &.{ "final", "every_turn", "never" } }, .description = "For message: when it reports back. final, the default, when your work ends; every_turn after each turn; never only on failure." },
@@ -961,9 +962,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "3bdb1dbc97eb46dee5f93089d42a4565b2a17b9794f4968c14ad91e0fb900549"
+            "d924d0646fde4940f5fd973b78d8ee5d01a49d27fbb0ffb1f44f915bfe0364f7"
         else
-            "5a8304577f30c723af582f95800c0799d863c9e70453d2292deeff23857e13d8",
+            "be77033a9c47e09a74e7da8af8890ef381c7dfde8d8e8c4945d432e9aef6b9f8",
         &actual_hex,
     );
 }
@@ -1451,6 +1452,7 @@ test "built-in subagent owns product metadata schema and callbacks" {
     try std.testing.expect(std.mem.find(u8, schema_json, "\"enum\":[\"message\",\"wait\",\"status\",\"stop\",\"close\",\"approve\",\"deny\"]") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"enum\":[\"final\",\"every_turn\",\"never\"]") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"task\":") == null);
+    try std.testing.expect(std.mem.find(u8, schema_json, "\"agents\":") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"instructions\":") != null);
     // Creation-time routing overrides are advertised on both actions.
     try std.testing.expect(std.mem.find(u8, schema_json, "\"model\":") != null);
