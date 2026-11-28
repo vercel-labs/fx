@@ -13819,6 +13819,8 @@ test "app_input_runtime submit keeps a prompt in the composer only once the held
     try std.testing.expectEqualStrings("after the restart", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqualStrings("fx restarts for the update once the prompt is empty; clear it, or send it after the restart", app.notice_body.items);
     try std.testing.expectEqual(auto_upgrade.RestartWait.releasing, app.upgrader.restart);
+    try std.testing.expectEqualStrings("update", app.notice_topic.items);
+    try std.testing.expectEqual(types.NoticeTone.neutral, app.notice_tone);
 }
 
 test "app_input_runtime idle submit commits its frame before credential preflight" {
