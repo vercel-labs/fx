@@ -1,0 +1,53 @@
+{
+  "covers": [
+    "U7-dismiss"
+  ],
+  "title": "The user dismisses the copy question; the dismissal sets the decline mark, so the repeat in the same turn gets no prompt.",
+  "setup": {
+    "calls": {
+      "c1": {
+        "req": "remote",
+        "rule": "none",
+        "floor": "none",
+        "sub": false,
+        "repo": "A"
+      }
+    },
+    "surface": "interactive",
+    "login": "valid",
+    "configured": false,
+    "configValid": true,
+    "destOk": true,
+    "sandbox": true,
+    "records": {
+      "A": "none"
+    },
+    "answers": [
+      "decline"
+    ],
+    "cancels": {},
+    "retries": {
+      "c1": 1
+    },
+    "newTurns": 0,
+    "loginChange": null,
+    "outcomes": {
+      "c1": [
+        "refused",
+        "refused"
+      ]
+    },
+    "prompts": 1,
+    "writes": 0,
+    "sandboxAfter": true,
+    "recordsAfter": {
+      "A": "none"
+    }
+  },
+  "tamper": {
+    "setup": "consent-without-yes"
+  },
+  "drive": {
+    "dismiss": true
+  }
+}
