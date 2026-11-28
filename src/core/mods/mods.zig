@@ -87,6 +87,7 @@ pub const InstallResult = union(enum) {
     source_invalid: source.Problem,
     fetch_failed: source.Failed,
     no_manifest,
+    not_regular_manifest,
     bad_manifest: manifest.DecodeError,
     /// The store said `exists`, `busy`, `missing`, or refused the copy as `invalid`.
     refused: store.Outcome,
@@ -136,6 +137,7 @@ pub const PrepareResult = union(enum) {
     source_invalid: source.Problem,
     fetch_failed: source.Failed,
     no_manifest,
+    not_regular_manifest,
     bad_manifest: manifest.DecodeError,
     bad_providers: struct {
         path: []const u8,
@@ -202,6 +204,7 @@ pub fn install(
         .source_invalid => |problem| .{ .source_invalid = problem },
         .fetch_failed => |failed| .{ .fetch_failed = failed },
         .no_manifest => .no_manifest,
+        .not_regular_manifest => .not_regular_manifest,
         .bad_manifest => |err| .{ .bad_manifest = err },
         .bad_providers => |bad| .{ .refused = .{ .invalid = switch (bad.err) {
             else => .bad_manifest,
@@ -319,6 +322,12 @@ fn prepareFrom(
             alloc.destroy(arena);
             return .no_manifest;
         },
+        .not_regular_file => {
+            if (temp_to_discard) |temp| source.discard(io_mod.getIo(), temp);
+            arena.deinit();
+            alloc.destroy(arena);
+            return .not_regular_manifest;
+        },
         .bad => |err| {
             if (temp_to_discard) |temp| source.discard(io_mod.getIo(), temp);
             arena.deinit();
@@ -407,22 +416,24 @@ fn resolveFolder(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !?[]u8 
 const ReadManifest = union(enum) {
     ok: manifest.Manifest,
     missing,
+    not_regular_file,
     bad: manifest.DecodeError,
 };
 
 fn readManifest(alloc: std.mem.Allocator, io: std.Io, dir_path: []const u8) !ReadManifest {
     var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
     defer dir.close(io);
-    const bytes = dir.readFileAlloc(io, "mod.json", alloc, .limited(manifest.max_bytes + 1)) catch |err| switch (err) {
-        error.FileNotFound => return .missing,
-        error.StreamTooLong => return .{ .bad = error.TooLarge },
-        else => return err,
+    return switch (try store.readManifestFromDir(alloc, dir, io, null)) {
+        .ok => |m| .{ .ok = m },
+        .problem => |prob| switch (prob) {
+            .no_manifest => .missing,
+            .not_regular_file, .unreadable_manifest => .not_regular_file,
+            .too_large => .{ .bad = error.TooLarge },
+            .bad_manifest => |err| .{ .bad = err },
+            .open_file_failed => |err| err,
+            .dangling, .open_dir_failed, .name_mismatch => unreachable,
+        },
     };
-    const decoded = manifest.decode(alloc, bytes) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => |other| return .{ .bad = other },
-    };
-    return .{ .ok = decoded };
 }
 
 fn gitOps() source.Ops {
@@ -1145,4 +1156,74 @@ test "prepareInstall parses providers before prompt and cleans up on discard" {
     var after_load = try load(alloc, root, "glm");
     defer after_load.deinit(alloc);
     try std.testing.expect(after_load == .mod);
+}
+
+test "install and prepareInstall refuse a mod.json link or named pipe without hanging" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "mods");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "mods");
+    defer alloc.free(root);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "outside.json",
+        .data = "{\"name\":\"glm\",\"version\":\"1.0.0\"}",
+    });
+    const outside_path = try tmp.dir.realPathFileAlloc(io, "outside.json", alloc);
+    defer alloc.free(outside_path);
+
+    try tmp.dir.createDirPath(io, "pipes");
+    const pipes_dir = try tmp.dir.realPathFileAlloc(io, "pipes", alloc);
+    defer alloc.free(pipes_dir);
+    const fifo_target = try std.Io.Dir.path.join(alloc, &.{ pipes_dir, "manifest.fifo" });
+    defer alloc.free(fifo_target);
+    const mkfifo1 = try std.process.run(alloc, io, .{ .argv = &.{ "mkfifo", fifo_target } });
+    defer alloc.free(mkfifo1.stdout);
+    defer alloc.free(mkfifo1.stderr);
+    try std.testing.expect(mkfifo1.term == .exited and mkfifo1.term.exited == 0);
+
+    // 1. mod.json links to a regular file outside the source folder.
+    try tmp.dir.createDirPath(io, "src_sym_file");
+    var sym_file_dir = try tmp.dir.openDir(io, "src_sym_file", .{});
+    defer sym_file_dir.close(io);
+    try sym_file_dir.symLink(io, outside_path, "mod.json", .{ .is_directory = false });
+    const src_sym_file = try tmp.dir.realPathFileAlloc(io, "src_sym_file", alloc);
+    defer alloc.free(src_sym_file);
+
+    // 2. mod.json links to a named pipe.
+    try tmp.dir.createDirPath(io, "src_sym_fifo");
+    var sym_fifo_dir = try tmp.dir.openDir(io, "src_sym_fifo", .{});
+    defer sym_fifo_dir.close(io);
+    try sym_fifo_dir.symLink(io, fifo_target, "mod.json", .{ .is_directory = false });
+    const src_sym_fifo = try tmp.dir.realPathFileAlloc(io, "src_sym_fifo", alloc);
+    defer alloc.free(src_sym_fifo);
+
+    // 3. mod.json itself is a named pipe inside the source folder.
+    try tmp.dir.createDirPath(io, "src_real_fifo");
+    const src_real_fifo = try tmp.dir.realPathFileAlloc(io, "src_real_fifo", alloc);
+    defer alloc.free(src_real_fifo);
+    const src_fifo_path = try std.Io.Dir.path.join(alloc, &.{ src_real_fifo, "mod.json" });
+    defer alloc.free(src_fifo_path);
+    const mkfifo2 = try std.process.run(alloc, io, .{ .argv = &.{ "mkfifo", src_fifo_path } });
+    defer alloc.free(mkfifo2.stdout);
+    defer alloc.free(mkfifo2.stderr);
+    try std.testing.expect(mkfifo2.term == .exited and mkfifo2.term.exited == 0);
+
+    var call_arena = std.heap.ArenaAllocator.init(alloc);
+    defer call_arena.deinit();
+    for ([_][]const u8{ src_sym_file, src_sym_fifo, src_real_fifo }) |src_path| {
+        const started_ms = io_mod.milliTimestamp();
+        const prep = try prepareInstall(call_arena.allocator(), root, src_path, null);
+        try std.testing.expect(prep == .not_regular_manifest);
+        const res = try install(call_arena.allocator(), root, src_path, null);
+        try std.testing.expect(res == .not_regular_manifest);
+        try std.testing.expect(io_mod.milliTimestamp() - started_ms < 2_000);
+    }
+
+    var loaded = try load(alloc, root, "glm");
+    defer loaded.deinit(alloc);
+    try std.testing.expect(loaded == .none);
 }

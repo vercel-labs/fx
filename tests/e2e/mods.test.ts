@@ -519,6 +519,26 @@ describe("mod threats", () => {
     } finally { f.close(); }
   }, 60000);
 
+  test("a mod.json linking to a named pipe is refused quickly without installing", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const fifoPath = join(f.home, "manifest.fifo");
+      const mkfifo = Bun.spawnSync(["mkfifo", fifoPath]);
+      expect(mkfifo.exitCode).toBe(0);
+
+      const folder = join(f.home, "sources", "fifo-link");
+      mkdirSync(folder, { recursive: true });
+      symlinkSync(fifoPath, join(folder, "mod.json"));
+
+      const started = Date.now();
+      const added = await fxMod(f, ["add", "--yes", folder]);
+      expect(Date.now() - started).toBeLessThan(10_000);
+      expect(added.code).toBe(1);
+      expect(added.stderr).toContain("mod.json must be a regular file, not a link or special file.");
+      expect(isModLink(f, "glm")).toBe(false);
+    } finally { f.close(); }
+  }, 15000);
+
   test("the install screen names each variable a provider sends, and the header that carries it", async () => {
     const f = fixture(() => completion("glm-model", "unused"));
     try {

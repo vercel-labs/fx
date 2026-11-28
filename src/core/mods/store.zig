@@ -853,6 +853,27 @@ pub fn readManifestAt(
     };
     defer mod_dir.close(io);
 
+    return readManifestFromDir(arena, mod_dir, io, expected_name);
+}
+
+/// Reads and validates `mod.json` inside `mod_dir`. Checks kind with a no-follow
+/// stat before opening so named pipes and devices never block and links are
+/// refused, then opens no-follow and checks the file kind again.
+pub fn readManifestFromDir(
+    arena: std.mem.Allocator,
+    mod_dir: std.Io.Dir,
+    io: std.Io,
+    expected_name: ?[]const u8,
+) error{OutOfMemory}!ManifestRead {
+    // Checked before opening: opening a named pipe or device can block, and
+    // symbolic links must be refused before reading any bytes.
+    const pre_stat = mod_dir.statFile(io, manifest_file_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return .{ .problem = .no_manifest },
+        error.IsDir, error.NotDir, error.SymLinkLoop => return .{ .problem = .not_regular_file },
+        else => return .{ .problem = .{ .open_file_failed = err } },
+    };
+    if (pre_stat.kind != .file) return .{ .problem = .not_regular_file };
+
     var mf_file = mod_dir.openFile(io, manifest_file_name, .{
         .mode = .read_only,
         .follow_symlinks = false,
@@ -875,8 +896,10 @@ pub fn readManifestAt(
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .problem = .{ .bad_manifest = err } },
     };
-    if (!std.mem.eql(u8, decoded.name, expected_name)) {
-        return .{ .problem = .name_mismatch };
+    if (expected_name) |exp| {
+        if (!std.mem.eql(u8, decoded.name, exp)) {
+            return .{ .problem = .name_mismatch };
+        }
     }
     return .{ .ok = decoded };
 }
@@ -1499,4 +1522,71 @@ test "a source that ships its own source record is refused as reserved" {
     var loaded = try load(alloc, s, "glm");
     defer loaded.deinit(alloc);
     try std.testing.expect(loaded == .none);
+}
+
+test "readManifestFromDir refuses links and named pipes without blocking" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "outside.json",
+        .data = "{\"name\":\"glm\",\"version\":\"1.0.0\"}",
+    });
+    const outside_path = try tmp.dir.realPathFileAlloc(io, "outside.json", alloc);
+    defer alloc.free(outside_path);
+
+    try tmp.dir.createDirPath(io, "fifo_dir");
+    const fifo_dir_path = try tmp.dir.realPathFileAlloc(io, "fifo_dir", alloc);
+    defer alloc.free(fifo_dir_path);
+    const fifo_path = try std.Io.Dir.path.join(alloc, &.{ fifo_dir_path, "pipe" });
+    defer alloc.free(fifo_path);
+    const mkfifo_res = try std.process.run(alloc, io, .{ .argv = &.{ "mkfifo", fifo_path } });
+    defer alloc.free(mkfifo_res.stdout);
+    defer alloc.free(mkfifo_res.stderr);
+    try std.testing.expect(mkfifo_res.term == .exited and mkfifo_res.term.exited == 0);
+
+    // 1. mod.json is a symlink to an outside regular file.
+    try tmp.dir.createDirPath(io, "sym_file");
+    var sym_file_dir = try tmp.dir.openDir(io, "sym_file", .{});
+    defer sym_file_dir.close(io);
+    try sym_file_dir.symLink(io, outside_path, manifest_file_name, .{ .is_directory = false });
+    {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const res = try readManifestFromDir(arena_state.allocator(), sym_file_dir, io, null);
+        try std.testing.expect(res == .problem and res.problem == .not_regular_file);
+    }
+
+    // 2. mod.json is a symlink to a named pipe (must return immediately, not hang).
+    try tmp.dir.createDirPath(io, "sym_fifo");
+    var sym_fifo_dir = try tmp.dir.openDir(io, "sym_fifo", .{});
+    defer sym_fifo_dir.close(io);
+    try sym_fifo_dir.symLink(io, fifo_path, manifest_file_name, .{ .is_directory = false });
+    {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const res = try readManifestFromDir(arena_state.allocator(), sym_fifo_dir, io, null);
+        try std.testing.expect(res == .problem and res.problem == .not_regular_file);
+    }
+
+    // 3. mod.json itself is a named pipe (must return immediately, not hang).
+    try tmp.dir.createDirPath(io, "real_fifo");
+    const real_fifo_dir_path = try tmp.dir.realPathFileAlloc(io, "real_fifo", alloc);
+    defer alloc.free(real_fifo_dir_path);
+    const real_fifo_manifest = try std.Io.Dir.path.join(alloc, &.{ real_fifo_dir_path, manifest_file_name });
+    defer alloc.free(real_fifo_manifest);
+    const mkfifo2 = try std.process.run(alloc, io, .{ .argv = &.{ "mkfifo", real_fifo_manifest } });
+    defer alloc.free(mkfifo2.stdout);
+    defer alloc.free(mkfifo2.stderr);
+    try std.testing.expect(mkfifo2.term == .exited and mkfifo2.term.exited == 0);
+    var real_fifo_dir = try tmp.dir.openDir(io, "real_fifo", .{});
+    defer real_fifo_dir.close(io);
+    {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const res = try readManifestFromDir(arena_state.allocator(), real_fifo_dir, io, null);
+        try std.testing.expect(res == .problem and res.problem == .not_regular_file);
+    }
 }

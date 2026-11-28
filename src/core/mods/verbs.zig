@@ -437,6 +437,10 @@ noinline fn runAdd(c: Context, arena: Allocator, root: []const u8, arg: []const 
             try writeErrLine(c, "add", "mod.json is missing.");
             return 1;
         },
+        .not_regular_manifest => {
+            try writeErrLine(c, "add", "mod.json must be a regular file, not a link or special file.");
+            return 1;
+        },
         .bad_manifest => |err| {
             try writeErrLine(c, "add", mods.manifest.message(err));
             return 1;
@@ -672,8 +676,10 @@ fn readModDetails(arena: Allocator, root: []const u8, name: []const u8, link_pat
     const io = io_mod.getIo();
     var dir = std.Io.Dir.cwd().openDir(io, link_path, .{}) catch return .{};
     defer dir.close(io);
-    const bytes = dir.readFileAlloc(io, "mod.json", arena, .limited(mods.manifest.max_bytes + 1)) catch return .{};
-    const decoded = mods.manifest.decode(arena, bytes) catch return .{};
+    const decoded = switch (mods.store.readManifestFromDir(arena, dir, io, name) catch return .{}) {
+        .ok => |m| m,
+        .problem => return .{},
+    };
     const providers_val = decoded.providers orelse return .{ .description = decoded.description };
 
     const canonical_link = std.Io.Dir.path.join(arena, &.{ root, name }) catch return .{ .description = decoded.description };
@@ -971,4 +977,83 @@ test "mods verbs exercise cli and shell add preview, list, show, on/off, update,
     try std.testing.expectEqual(@as(u8, 2), try runTestVerbs(alloc, .cli, home, &.{ "list", "--yes", "--json" }, &prompt, &out, &err));
     try std.testing.expect(std.mem.find(u8, out.items, "\"kind\":\"mod_list\"") != null);
     try std.testing.expect(std.mem.find(u8, out.items, "\"code\":\"InvalidLocalSurfaceArgs\"") != null);
+}
+
+test "add and show refuse a mod.json that is a link or named pipe without hanging" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "home/.fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "outside.json",
+        .data = "{\"name\":\"glm\",\"version\":\"1.0.0\",\"description\":\"Leaked\"}",
+    });
+    const outside_path = try tmp.dir.realPathFileAlloc(io, "outside.json", alloc);
+    defer alloc.free(outside_path);
+
+    try tmp.dir.createDirPath(io, "pipes");
+    const pipes_dir = try tmp.dir.realPathFileAlloc(io, "pipes", alloc);
+    defer alloc.free(pipes_dir);
+    const fifo_path = try std.Io.Dir.path.join(alloc, &.{ pipes_dir, "pipe" });
+    defer alloc.free(fifo_path);
+    const mkfifo1 = try std.process.run(alloc, io, .{ .argv = &.{ "mkfifo", fifo_path } });
+    defer alloc.free(mkfifo1.stdout);
+    defer alloc.free(mkfifo1.stderr);
+    try std.testing.expect(mkfifo1.term == .exited and mkfifo1.term.exited == 0);
+
+    try tmp.dir.createDirPath(io, "src_sym");
+    var sym_dir = try tmp.dir.openDir(io, "src_sym", .{});
+    defer sym_dir.close(io);
+    try sym_dir.symLink(io, outside_path, "mod.json", .{ .is_directory = false });
+    const src_sym = try tmp.dir.realPathFileAlloc(io, "src_sym", alloc);
+    defer alloc.free(src_sym);
+
+    try tmp.dir.createDirPath(io, "src_fifo");
+    const src_fifo = try tmp.dir.realPathFileAlloc(io, "src_fifo", alloc);
+    defer alloc.free(src_fifo);
+    const src_fifo_mf = try std.Io.Dir.path.join(alloc, &.{ src_fifo, "mod.json" });
+    defer alloc.free(src_fifo_mf);
+    const mkfifo2 = try std.process.run(alloc, io, .{ .argv = &.{ "mkfifo", src_fifo_mf } });
+    defer alloc.free(mkfifo2.stdout);
+    defer alloc.free(mkfifo2.stderr);
+    try std.testing.expect(mkfifo2.term == .exited and mkfifo2.term.exited == 0);
+
+    try tmp.dir.createDirPath(io, "src_sym_fifo");
+    var sym_fifo_dir = try tmp.dir.openDir(io, "src_sym_fifo", .{});
+    defer sym_fifo_dir.close(io);
+    try sym_fifo_dir.symLink(io, fifo_path, "mod.json", .{ .is_directory = false });
+    const src_sym_fifo = try tmp.dir.realPathFileAlloc(io, "src_sym_fifo", alloc);
+    defer alloc.free(src_sym_fifo);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    var err: std.ArrayList(u8) = .empty;
+    defer err.deinit(alloc);
+    var prompt: TestPrompt = .{};
+
+    for ([_][]const u8{ src_sym, src_sym_fifo, src_fifo }) |src_path| {
+        out.clearRetainingCapacity();
+        err.clearRetainingCapacity();
+        const started_ms = io_mod.milliTimestamp();
+        try std.testing.expectEqual(@as(u8, 1), try runTestVerbs(alloc, .cli, home, &.{ "add", src_path, "--yes" }, &prompt, &out, &err));
+        try std.testing.expect(io_mod.milliTimestamp() - started_ms < 2_000);
+        try std.testing.expect(std.mem.find(u8, err.items, "mod.json must be a regular file, not a link or special file.") != null);
+    }
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ src_sym, src_sym_fifo, src_fifo }) |dir_path| {
+        const started_ms = io_mod.milliTimestamp();
+        const details = readModDetails(arena, home, "glm", dir_path);
+        try std.testing.expect(io_mod.milliTimestamp() - started_ms < 2_000);
+        try std.testing.expectEqualStrings("", details.description);
+        try std.testing.expectEqual(@as(usize, 0), details.providers.len);
+        try std.testing.expect(details.err == null);
+    }
 }
