@@ -47,13 +47,25 @@ import sys
 args = sys.argv[1:]
 if args[0] != "view" or "--json" not in args:
     raise SystemExit(f"unexpected npm arguments: {args}")
-# npm reads no options after "--" and keeps the last value of a repeated
-# option, so each required flag must be the only use of its option before it.
+# npm reads no options after "--", keeps the last value of a repeated option,
+# takes "--no-<name>" and any unique start of a name, and lets offline and
+# cache settings win over --prefer-online. So before "--", every option npm
+# could read as one of these settings must be exactly a required flag, once.
+required = json.loads(os.environ["FAKE_NPM_REQUIRED_FLAGS"])
+guarded = [flag[2:].split("=", 1)[0] for flag in required] + ["offline", "prefer-offline", "cache-min", "userconfig"]
 options = args[:args.index("--")] if "--" in args else args
-for flag in json.loads(os.environ["FAKE_NPM_REQUIRED_FLAGS"]):
-    name = flag.split("=", 1)[0]
-    uses = [a for a in options if a.split("=", 1)[0] in (name, f"--no-{name[2:]}")]
-    if uses != [flag]:
+for index, arg in enumerate(options):
+    if not arg.startswith("--"):
+        continue
+    name = arg[2:].split("=", 1)[0]
+    name = name[3:] if name.startswith("no-") else name
+    if not any(setting.startswith(name) for setting in guarded):
+        continue
+    value_follows = index + 1 < len(options) and options[index + 1] in ("true", "false")
+    if arg not in required or value_follows:
+        raise SystemExit(f"npm view overrides the wait with {arg}: {args}")
+for flag in required:
+    if options.count(flag) != 1:
         raise SystemExit(f"npm view lacks {flag}: {args}")
 name, version = args[1].rsplit("@", 1)
 plan = json.loads(pathlib.Path(os.environ["FAKE_NPM_PLAN"]).read_text())
@@ -229,7 +241,32 @@ class WaitForPublishedPackagesTests(unittest.TestCase):
                 self.assertNotEqual(script, self.script)
                 result = self.run_wait({}, script=script)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertIn(f"npm view lacks {flag}", result.stdout + result.stderr)
+                self.assertIn(f"npm view overrides the wait with {override}", result.stdout + result.stderr)
+
+    def test_the_wait_fails_when_another_option_changes_how_npm_asks(self) -> None:
+        tail = " 2>/tmp/npm-view.err"
+        edits = {
+            "--prefer-offline": self.script.replace(tail, f" --prefer-offline{tail}", 1),
+            "--offline": self.script.replace(tail, f" --offline{tail}", 1),
+            "--cache-min=9999": self.script.replace(tail, f" --cache-min=9999{tail}", 1),
+            "--userconfig=/tmp/npmrc": self.script.replace(tail, f" --userconfig=/tmp/npmrc{tail}", 1),
+            "--no-prefer-on": self.script.replace(tail, f" --no-prefer-on{tail}", 1),
+            "--reg=https://example.invalid/": self.script.replace(tail, f" --reg=https://example.invalid/{tail}", 1),
+            "--fetch-time=1": self.script.replace(tail, f" --fetch-time=1{tail}", 1),
+            "--prefer-online false": self.script.replace("--prefer-online ", "--prefer-online false ", 1),
+        }
+        for option, script in edits.items():
+            with self.subTest(option=option):
+                self.assertNotEqual(script, self.script)
+                result = self.run_wait({}, script=script)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"npm view overrides the wait with {option.split()[0]}", result.stdout + result.stderr)
+                self.assertNotIn("npm shows", result.stdout)
+
+    def test_the_wait_step_sets_no_npm_config_in_its_environment(self) -> None:
+        start = self.job.index(f"- name: {WAIT_STEP}\n")
+        step = self.job[start:self.job.index("        run: |", start)]
+        self.assertNotIn("npm_config_", step.lower())
 
     def test_an_npm_error_on_several_lines_stays_on_one_annotation_line(self) -> None:
         result = self.run_wait({"@libfx/libfx-darwin-arm64": {"error": "E401", "pretty": True}})
