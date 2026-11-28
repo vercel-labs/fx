@@ -196,7 +196,9 @@ async function stopReasons(fxBin: string, helpers: Helpers): Promise<StopObserva
     }
   };
   await single("finished", "finished", [helpers.fakeGatewayFinalText("Done."), helpers.fakeGatewayFinalText("Next.")], { probe: true });
-  await single("length", "length_limit", [lengthReply()]);
+  // A cut reply that holds text makes fx ask the model to go on, and the third
+  // cut reply in a row ends the turn length-limited (output_limit.zig decide).
+  await single("length", "length_limit", [lengthReply(), lengthReply(), lengthReply()]);
   await single("auth", "dropped_failure", [unauthorized(), helpers.fakeGatewayFinalText("Next.")], { probe: true });
   // The step limit of two ends the turn after its second model request, and
   // the next prompt carries on from where it stopped.
@@ -318,7 +320,7 @@ async function stopReasons(fxBin: string, helpers: Helpers): Promise<StopObserva
 
   // A steering prompt the turn absorbs, and the turn then ends: both responses
   // carry the turn's reason.
-  const steered = async (name: string, cause: string, second: unknown, steps?: number) => {
+  const steered = async (name: string, cause: string, seconds: unknown[], steps?: number) => {
     const run = makeRun(`fx-acp-conf-steer-${name}-`);
     const asked = deferred();
     const release = deferred();
@@ -328,7 +330,7 @@ async function stopReasons(fxBin: string, helpers: Helpers): Promise<StopObserva
         await release.promise;
         return helpers.fakeGatewayFinalText("First answer.");
       },
-      second,
+      ...seconds,
     ]);
     const acp = spawnAcp(fxBin, run, gateway, steps === undefined ? {} : { FX_MAX_AGENT_STEPS: String(steps) });
     try {
@@ -354,10 +356,10 @@ async function stopReasons(fxBin: string, helpers: Helpers): Promise<StopObserva
       rmSync(run.root, { recursive: true, force: true });
     }
   };
-  await steered("length", "length_limit", lengthReply());
+  await steered("length", "length_limit", [lengthReply(), lengthReply(), lengthReply()]);
   // The steering prompt starts the second model request, which asks for a
   // command and meets the step limit of two.
-  await steered("step-limit", "step_limit", shellCall(helpers, "steer_limit_step"), 2);
+  await steered("step-limit", "step_limit", [shellCall(helpers, "steer_limit_step")], 2);
   return observations;
 }
 
@@ -462,7 +464,7 @@ function randomOutputPlans(count: number, seed: number): OutputPlan[] {
 }
 
 /// The runner delivers a chunk at once when it fills 4096 bytes or ends a line,
-/// which sends one progress frame. What is left at exit waits for the call to end.
+/// which sends one output frame. What is left at exit waits for the call to end.
 const sendsFrame = (chunk: PlanChunk) => chunk.pad > 0 || chunk.bytes.at(-1) === NEWLINE;
 
 /// A POSIX shell command that writes each chunk. After each chunk that sends a
@@ -479,11 +481,18 @@ function commandFor(plan: OutputPlan, gates: string[]): string {
   }).join("; ");
 }
 
-/// The progress frames fx has sent so far for `callId`: updates that carry text.
+/// An output update has no status or `in_progress`. Only `completed` and
+/// `failed` end the call, and fx's content updates for command output have no
+/// status (`writeToolCallContentUpdate` in src/acp/types.zig).
+function isOutputStatus(status: unknown): boolean {
+  return status === undefined || status === "in_progress";
+}
+
+/// The output frames fx has sent so far for `callId`: updates that carry text.
 function progressFrames(acp: Acp, callId: string): number {
   return acp.lines.filter(({ message }) => {
     const update = message?.params?.update;
-    if (update?.toolCallId !== callId || update.sessionUpdate !== "tool_call_update" || update.status !== "in_progress") return false;
+    if (update?.toolCallId !== callId || update.sessionUpdate !== "tool_call_update" || !isOutputStatus(update.status)) return false;
     return (update.content ?? []).some((item: any) => (item?.content?.text ?? "") !== "");
   }).length;
 }
@@ -531,10 +540,11 @@ async function commandOutput(fxBin: string, helpers: Helpers, plan: OutputPlan):
         continue;
       }
       if (update?.toolCallId !== callId || update.sessionUpdate !== "tool_call_update") continue;
-      if (update.status !== "in_progress") {
+      if (update.status === "completed" || update.status === "failed") {
         finished = true;
         continue;
       }
+      if (!isOutputStatus(update.status)) throw new Error(`${plan.name}: unexpected status ${update.status} on an output update`);
       const text = (update.content ?? []).map((item: any) => item?.content?.text ?? "").join("");
       if (text === "") continue;
       if (finished) throw new Error(`${plan.name}: progress after the call's final update`);
