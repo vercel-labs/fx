@@ -12,6 +12,7 @@ const file_index = @import("../../core/workspace/file_index.zig");
 const ui_render = @import("../render.zig");
 const input_presentation = @import("input_presentation.zig");
 const row_text = @import("row_text.zig");
+const usage_presentation = @import("usage_presentation.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 
 const Allocator = std.mem.Allocator;
@@ -832,8 +833,9 @@ pub noinline fn composePickerOptionRowAnnotated(
     if (start_col > 1) try row_text.appendAbsoluteColumn(alloc, &row, start_col);
     // Model, provider, model-catalog, and effort pickers signal selection by
     // brightness alone, like the question panel; other pickers keep the filled row.
+    // Exhaustive over PickerKind; `.usage` draws through composeAndPushUsageMenuRows.
     const selected_style = switch (kind) {
-        .model_stage, .provider_stage, .models, .effort => ui_render.selected_completion_style,
+        .model_stage, .provider_stage, .models, .effort, .usage => ui_render.selected_completion_style,
         .file, .slash, .skills, .help, .settings, .sessions, .fork, .agents, .mcp, .auth => ui_render.approval_button_inactive_style,
     };
     const base_style = if (selected) selected_style else ui_render.dim_style;
@@ -946,6 +948,7 @@ pub fn composePickerStatusRowWithProvider(
         .fork => "nothing to fork yet",
         .agents => "no fx instances open",
         .mcp => "no MCP items available",
+        .usage => usage_presentation.no_matching_models_text,
         .auth => "authentication actions unavailable",
     };
 
@@ -2176,6 +2179,17 @@ test "compose model picker status row aligns to active token" {
 
     try std.testing.expect(std.mem.find(u8, row.items, "\x1b[23G") != null);
     try std.testing.expect(std.mem.find(u8, row.items, "no matching mode") != null);
+}
+
+test "model picker status row says loading over a failure while a retry runs" {
+    var loading = try composePickerStatusRow(std.testing.allocator, .model_stage, .model, true, true, 1, 60);
+    defer loading.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.find(u8, loading.items, "loading models...") != null);
+    try std.testing.expect(std.mem.find(u8, loading.items, "unable to load models") == null);
+
+    var failed = try composePickerStatusRow(std.testing.allocator, .model_stage, .model, false, true, 1, 60);
+    defer failed.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.find(u8, failed.items, "unable to load models") != null);
 }
 
 test "auth onboarding composes the welcome copy and setup choices" {

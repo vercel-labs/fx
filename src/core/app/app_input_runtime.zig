@@ -1,12 +1,15 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
+const ctrl_r_byte: u8 = 18;
 const file_picker_path = @import("../input/file_picker_path.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
 const wait_card = @import("../agent/wait_card.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_auth_runtime = @import("app_auth_runtime.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
+const personal_shortcut_runtime = @import("personal_shortcut_runtime.zig");
+const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_trust_runtime = @import("app_trust_runtime.zig");
 const app_workspace_runtime = @import("app_workspace_runtime.zig");
@@ -48,6 +51,7 @@ const usage = @import("../../usage/usage.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const file_index = @import("../workspace/file_index.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
+const command_router = @import("../slash_commands/command_router.zig");
 const types = @import("../shared/types.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const auto_upgrade = @import("../upgrade/auto_upgrade.zig");
@@ -174,6 +178,14 @@ fn validateExplicitModelSelection(selection: ExplicitModelSelection, capabilitie
     return .{ .selection = selection };
 }
 
+test "chord unregistered command text is unknown and never routed" {
+    const builtin_commands = @import("../../builtins/commands.zig");
+    const parsed = command_router.parse(builtin_commands.slash_registry, "/no-such-command");
+    try std.testing.expect(parsed == .unknown);
+    const status = command_router.parse(builtin_commands.slash_registry, "/status");
+    try std.testing.expectEqual(command_router.ChordCommandRoute.run_now, command_router.chordCommandRoute(status));
+}
+
 /// What a keystroke means while the wait card holds the keys. The card's own
 /// keys arrive as question actions; every other control byte belongs to its
 /// own handler (Ctrl+O, Ctrl+P, Ctrl+X, Esc), and typed text is ignored so it
@@ -202,6 +214,7 @@ pub fn Runtime(comptime App: type) type {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
         const history_rt = input_history_runtime.HistoryRuntime(App);
         const completion_rt = input_completion_runtime.CompletionRuntime(App);
+        const personal_shortcut_rt = personal_shortcut_runtime.Runtime(App);
         const provider_picker_rt = provider_picker_runtime.Runtime(App);
         const paste_rt = input_paste_runtime.PasteEditRuntime(App);
         const submit_rt = input_submit_runtime.SubmitRuntime(App);
@@ -559,6 +572,13 @@ pub fn Runtime(comptime App: type) type {
                     }
                 },
                 .yank => {
+                    // A killed image yanked into a menu's query would outlive
+                    // the query, as a pasted one would (`modelPickerBorrowsComposer`).
+                    const killed_images = app.input_runtime.kill_ring.images.items.len;
+                    if (killed_images > 0 and paste_rt.modelPickerBorrowsComposer(app)) {
+                        debug_trace.logf("input", "yank skipped reason=menu_borrows_composer images={d}", .{killed_images});
+                        return;
+                    }
                     const first_image_id = app.peekNextImageId(agent);
                     switch (try app.input_runtime.killRingState(&agent.pending_images).yank(
                         app.alloc,
@@ -583,7 +603,7 @@ pub fn Runtime(comptime App: type) type {
                     }
                 },
                 .insert_newline => {
-                    if (commandSkillsMenuActive(app) or modelMenuActive(app) or sessionMenuActive(agent)) return;
+                    if (commandSkillsMenuActive(app) or modelMenuActive(app) or sessionMenuActive(agent) or usageMenuActive(app) or app.input_runtime.effort_menu.active) return;
                     dismissActiveMenusThenRedraw(app, agent);
                     switch (try insertComposerSliceBounded(app, agent, "\n", max_input_len, false)) {
                         .inserted => app.shell.render_requests.request(.footer),
@@ -651,10 +671,37 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
+        /// True when no surface sits above the composer: trust, paste, approval,
+        /// question, transcript, agents, pickers, menus, and an open model
+        /// picker all keep their own keys.
+        fn composerOwnsKeyboard(app: *App, agent: *AppAgent) bool {
+            if (comptime @hasField(AppAgent, "wait_card_prompt")) {
+                if (agent.wait_card_prompt.isActive()) return false;
+            }
+            if (comptime @hasField(App, "trust")) {
+                if (app.trust.asking()) return false;
+            }
+            if (terminalPasteActive(app)) return false;
+            if (agent.question_prompt.isActive() or approvalOwnsCurrentSurface(app, agent)) return false;
+            if (agentsMenuActive(app) or modelPickerShortcutBlocked(app, agent)) return false;
+            if (modelMenuActive(app) or app.input_runtime.model_picker_draft != null) return false;
+            if (completion_rt.hasModelQuery(app) or app.input_runtime.effort_menu.active or
+                completion_rt.slashCompletionCount(app, agent) > 0) return false;
+            return activeCompactCommandMenu(app) == null;
+        }
+
         pub fn prepareTerminalDecode(app: *App, agent: *AppAgent) !?input_action.TerminalDecodeContext {
             if (!try app_worker_runtime.Runtime(App).authorizeInteractiveAdmission(app, agent)) return null;
             const paste_active = terminalPasteActive(app);
             return terminalDecodeContext(app, agent, paste_active);
+        }
+
+        fn ingressCancelPending(ingress: input_action.TerminalInputIngress) bool {
+            const event = ingress.event orelse return false;
+            return switch (event) {
+                .action => |decoded| decoded.cancel_pending,
+                else => false,
+            };
         }
 
         pub fn handleTerminalInputIngressWithLimits(
@@ -664,6 +711,13 @@ pub fn Runtime(comptime App: type) type {
             max_prompt_history: usize,
         ) !?u8 {
             if (!ingress.has_routing_work()) return null;
+            if (ingress.event) |event| {
+                const user_key = switch (event) {
+                    .paste_byte, .raw => true,
+                    .action => |decoded| decoded.action != .ignore,
+                };
+                if (user_key) app_upgrade_runtime.Runtime(App).noteUserInput(app, io_mod.milliTimestamp());
+            }
             if (comptime @hasField(App, "trust")) {
                 if (try app_trust_runtime.Runtime(App).routeIngress(app, ingress)) return null;
             }
@@ -701,6 +755,13 @@ pub fn Runtime(comptime App: type) type {
             // is a preview.
             if (ingress.event) |event| {
                 if (try routeAgentsMenuInput(app, event)) return ingress.replay_byte_after_routing;
+            }
+
+            // A chord the profile binds claims its key before the original
+            // event routes. A replayed byte arrives as its own ingress without
+            // a chord, so a byte such as 6 never reads as Ctrl+F here.
+            if (ingress.chord) |chord| {
+                if (!ingressCancelPending(ingress) and try routeBoundChord(app, agents.screenAgentOf(app), chord)) return null;
             }
 
             var replay_byte = ingress.replay_byte_after_routing;
@@ -748,6 +809,7 @@ pub fn Runtime(comptime App: type) type {
                 terminalPasteActive(app),
             );
             if (ingress.event) |event| {
+                app_upgrade_runtime.Runtime(App).noteUserInput(app, now);
                 switch (event) {
                     .action => |decoded| {
                         std.debug.assert(decoded.action == .escape);
@@ -772,6 +834,7 @@ pub fn Runtime(comptime App: type) type {
                 if (agents.screenAgentOf(app).session_persistence.pending_live_session_policy != null or
                     app.terminal_input_runtime.hasDeferredSessionInput())
                 {
+                    app_upgrade_runtime.Runtime(App).noteUserInput(app, io_mod.milliTimestamp());
                     if (try app.terminal_input_runtime.deferSessionInputByte(app.alloc, byte, input_limits.composer_bytes)) return;
                     if (agents.screenAgentOf(app).session_persistence.pending_live_session_policy != null) {
                         try session_rt.cancelPendingLiveSessionForInputLimit(app, agents.screenAgentOf(app));
@@ -836,7 +899,7 @@ pub fn Runtime(comptime App: type) type {
                 );
                 const replay = replay_byte orelse return;
                 context = try prepareTerminalDecode(app, agents.screenAgentOf(app)) orelse return;
-                ingress = app.terminal_input_runtime.decodeTerminalByte(replay, context);
+                ingress = app.terminal_input_runtime.decodeReplayedTerminalByte(replay, context);
             }
         }
 
@@ -1035,6 +1098,7 @@ pub fn Runtime(comptime App: type) type {
                         debug_trace.logf("input", "open_agent_list refused reason={s}", .{reason});
                         return .done;
                     }
+                    _ = cancelEffortMenu(app, "agent_list_opened");
                     dismissActiveMenusThenRedraw(app, agents.screenAgentOf(app));
                     // The list sets the draft aside itself, so the model
                     // picker's goes back to the composer first.
@@ -1097,6 +1161,16 @@ pub fn Runtime(comptime App: type) type {
 
             if (activeCompactCommandMenu(app)) |menu| {
                 try routeCompactCommandMenuEscapeAction(app, menu, resolved);
+                return .done;
+            }
+
+            if (usageMenuActive(app) and
+                app.input_runtime.edit_state.input.items.len == 0 and
+                (resolved == .cursor_left or resolved == .cursor_right))
+            {
+                if (try cycleUsageMenuPeriod(app, if (resolved == .cursor_left) -1 else 1)) {
+                    app.shell.render_requests.request(.footer);
+                }
                 return .done;
             }
 
@@ -1179,6 +1253,16 @@ pub fn Runtime(comptime App: type) type {
                 .mouse_pointer,
                 => {},
                 .clear_line => {
+                    // The open `/effort` menu holds only its query in the
+                    // composer; the draft it set aside, and that draft's
+                    // pending images, stay for the menu to give back.
+                    if (app.input_runtime.effort_menu.active) {
+                        app.input_runtime.inputResetState().clearCurrent(app.alloc);
+                        paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
+                        syncEffortMenu(app);
+                        app.shell.render_requests.request(.footer);
+                        return .done;
+                    }
                     dismissActiveMenusThenRedraw(app, agents.screenAgentOf(app));
                     if (draftHasState(app, agents.screenAgentOf(app))) {
                         clearDraftState(app, agents.screenAgentOf(app), "clear_line");
@@ -1192,6 +1276,8 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                     } else if (cycleModelMenuProvider(app, -1) or cycleSkillsMenuSource(app, -1)) {
                         app.shell.render_requests.request(.footer);
+                    } else if (try cycleUsageMenuPeriod(app, -1)) {
+                        app.shell.render_requests.request(.footer);
                     } else {
                         try app_permission_runtime.Runtime(App).toggleMode(app, agents.screenAgentOf(app));
                     }
@@ -1200,37 +1286,24 @@ pub fn Runtime(comptime App: type) type {
                     if (comptime agents.hasAgentField(App, "session_persistence") and
                         runtime_profile.allows(App, .durable_sessions))
                     {
-                        if (settingsMenuActive(app) or helpMenuActive(app) or skillsMenuActive(app) or modelMenuActive(app)) return .done;
+                        if (settingsMenuActive(app) or helpMenuActive(app) or skillsMenuActive(app) or modelMenuActive(app) or usageMenuActive(app)) return .done;
+                        _ = cancelEffortMenu(app, "session_picker_opened");
                         if (try refuseSessionActionWithDraft(app, agents.screenAgentOf(app), "submit or clear the draft before switching sessions")) return .done;
                         dismissActiveMenusThenRedraw(app, agents.screenAgentOf(app));
                         try app_session_runtime.Runtime(App).openAllSessionPicker(app, agents.screenAgentOf(app));
                         app.shell.render_requests.request(.footer);
                     }
                 },
-                .open_model_catalog => {
-                    if (comptime @hasField(App, "model_cache")) {
-                        // A second Ctrl+P backs out of the shortcut's flow
-                        // from the catalog or its inline effort and fast stages.
-                        if (exitModelPickerShortcutIfActive(app)) return .done;
-                        if (modelMenuActive(app)) {
-                            _ = closeModelMenu(app, true);
-                            app.shell.render_requests.request(.footer);
-                            return .done;
-                        }
-                        if (modelPickerShortcutBlocked(app, agents.screenAgentOf(app))) return .done;
-                        try openModelPickerShortcut(app);
-                    }
-                },
+                .open_model_catalog => try openModelCatalogKey(app, agents.screenAgentOf(app)),
                 .cycle_effort => {
                     // Ctrl+T sets the effort of the agent on screen, as
                     // `/effort` does.
                     const agent = agents.screenAgentOf(app);
                     if (effortCycleShortcutBlocked(app, agent)) return .done;
                     // The `/effort` menu marks the level that was in use
-                    // when it opened.
-                    if (cancelEffortMenu(app)) {
-                        debug_trace.logf("input", "effort menu closed without applying its highlight reason=ctrl_t_cycle", .{});
-                    }
+                    // when it opened, so Ctrl+T closes it without applying
+                    // its highlight.
+                    _ = cancelEffortMenu(app, "ctrl_t_cycle");
                     try session_commands.Commands(App).cycleEffort(app, agent);
                     app.shell.render_requests.request(.footer);
                 },
@@ -1374,15 +1447,7 @@ pub fn Runtime(comptime App: type) type {
                     return true;
                 }
                 switch (byte) {
-                    '\t' => if (menu == .usage) {
-                        try refreshUsageMenu(app, app.input_runtime.usage_menu.period.next());
-                    },
                     '\r' => try submitCompactCommandMenuSelection(app, menu, max_input_len),
-                    'r', 'R' => if (menu == .usage) {
-                        if (comptime runtime_profile.allows(App, .profile_usage)) {
-                            try reloadUsageMenu(app, app.input_runtime.usage_menu.period);
-                        }
-                    },
                     10 => {
                         _ = moveCompactCommandMenu(app, menu, 1);
                         app.shell.render_requests.request(.footer);
@@ -1535,6 +1600,12 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                     } else if (cycleModelMenuProvider(app, 1) or cycleSkillsMenuSource(app, 1)) {
                         app.shell.render_requests.request(.footer);
+                    } else if (try cycleUsageMenuPeriod(app, 1)) {
+                        app.shell.render_requests.request(.footer);
+                    } else if (app.input_runtime.effort_menu.active) {
+                        // The open `/effort` menu owns Tab, as the `/model`
+                        // menu does. It has no tabs, and its query is never a
+                        // command to complete.
                     } else if (picker_state.isBareModelCommandAtCursor(&app.input_runtime.edit_state)) {
                         try completion_rt.openCurrentModelPicker(app);
                     } else if (picker_state.isBareEffortCommandAtCursor(&app.input_runtime.edit_state)) {
@@ -1577,7 +1648,11 @@ pub fn Runtime(comptime App: type) type {
                 },
                 ' ' => {
                     dismissMentionSkillsMenuForSpace(app);
+                    // Under the open `/effort` menu the composer is only its
+                    // query, so a typed `/model <id> ` switches nothing.
+                    const effort_menu_open = app.input_runtime.effort_menu.active;
                     if (app.input_runtime.edit_state.selectionRange() == null and
+                        !effort_menu_open and
                         !commandSkillsMenuActive(app) and
                         completion_rt.hasModelQuery(app))
                     {
@@ -1585,6 +1660,7 @@ pub fn Runtime(comptime App: type) type {
                             app.shell.render_requests.request(.footer);
                         }
                     } else if (app.input_runtime.edit_state.selectionRange() == null and
+                        !effort_menu_open and
                         !agent.stream.active and
                         !commandSkillsMenuActive(app) and
                         provider_picker_rt.hasQuery(app) and
@@ -1602,6 +1678,11 @@ pub fn Runtime(comptime App: type) type {
                         }
                     }
                 },
+                ctrl_r_byte => {
+                    if ((comptime runtime_profile.allows(App, .profile_usage)) and usageMenuActive(app)) {
+                        try reloadUsageMenu(app, app.input_runtime.usage_menu.period);
+                    }
+                },
                 22 => {
                     if (paste_rt.modelPickerBorrowsComposer(app)) {
                         debug_trace.logf("input", "image attach skipped reason=model_picker_borrows_composer", .{});
@@ -1617,6 +1698,7 @@ pub fn Runtime(comptime App: type) type {
                 },
                 '\r' => {
                     if (try submitEffortMenuSelection(app, agent)) return;
+                    if (submitUsageMenuSelection(app)) return;
                     if (try submitAgentsMenuSelection(app)) return;
                     if (try submitSettingsMenuSelection(app, agent)) return;
                     if (try submitHelpMenuSelection(app, max_input_len, max_prompt_history)) return;
@@ -1689,7 +1771,7 @@ pub fn Runtime(comptime App: type) type {
                             selection.start
                         else
                             app.input_runtime.edit_state.cursor;
-                        if (byte == '$' and !file_picker_path.contains_position(app.input_runtime.edit_state.input.items, insertion_start) and !helpMenuActive(app) and !commandSkillsMenuActive(app) and !modelMenuActive(app)) {
+                        if (byte == '$' and !file_picker_path.contains_position(app.input_runtime.edit_state.input.items, insertion_start) and !helpMenuActive(app) and !commandSkillsMenuActive(app) and !modelMenuActive(app) and !usageMenuActive(app) and !app.input_runtime.effort_menu.active) {
                             if ((try insertComposerSliceBounded(app, agent, &.{byte}, max_input_len, false)) == .limit_exceeded) {
                                 try input_limit_feedback.report(App, app, .composer, 1);
                                 return;
@@ -1749,9 +1831,19 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
+        /// Like the model picker, the open `/effort` menu borrows the
+        /// composer; Ctrl+C and Ctrl+D back out of it and give the draft
+        /// back instead of clearing that draft's images or exiting.
+        fn exitEffortMenuIfActive(app: *App, reason: []const u8) bool {
+            if (!cancelEffortMenu(app, reason)) return false;
+            app.shell.render_requests.request(.footer);
+            return true;
+        }
+
         fn handleSemanticCtrlC(app: *App, agent: *AppAgent) !void {
             if (exitModelPickerShortcutIfActive(app)) return;
             if (exitMcpHostMenuIfActive(app)) return;
+            if (exitEffortMenuIfActive(app, "ctrl_c")) return;
             if (agent.stream.active and draftHasState(app, agent)) {
                 clearDraftState(app, agent, "ctrl_c");
                 app.shell.render_requests.request(.footer);
@@ -1822,6 +1914,7 @@ pub fn Runtime(comptime App: type) type {
 
         fn handleSemanticCtrlD(app: *App, agent: *AppAgent, max_input_len: usize) !void {
             if (exitModelPickerShortcutIfActive(app)) return;
+            if (exitEffortMenuIfActive(app, "ctrl_d")) return;
             if (app.input_runtime.edit_state.input.items.len > 0) {
                 try routeComposerShortcutAction(app, agent, .delete_forward, max_input_len);
                 return;
@@ -1853,6 +1946,7 @@ pub fn Runtime(comptime App: type) type {
             if (mcpHostMenuActive(app)) return true;
             if (helpMenuActive(app)) return true;
             if (modelMenuActive(app)) return true;
+            if (usageMenuActive(app)) return true;
             if (sessionMenuActive(agent)) return true;
             if (comptime !@hasField(App, "skills")) return false;
             if (!app.skills.menu.active) return false;
@@ -2286,17 +2380,19 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
+        fn usageMenuActive(app: *App) bool {
+            return app.input_runtime.usage_menu.active;
+        }
+
         const CompactCommandMenuKind = enum {
             statusline,
             info_panel,
-            usage,
             workspace,
         };
 
         fn activeCompactCommandMenu(app: *App) ?CompactCommandMenuKind {
             if (app.input_runtime.statusline_menu.active) return .statusline;
             if (app.input_runtime.info_panel.active) return .info_panel;
-            if (app.input_runtime.usage_menu.active) return .usage;
             if (app.input_runtime.workspace_menu.active) return .workspace;
             return null;
         }
@@ -2360,10 +2456,84 @@ pub fn Runtime(comptime App: type) type {
         fn openModelBrowseCatalog(app: *App) !void {
             if (comptime !@hasField(App, "model_cache")) return;
             if (comptime @hasField(App, "skills")) app.skills.closeMenu();
+            _ = cancelEffortMenu(app, "model_menu_opened");
             try openModelMenu(app);
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
             paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
             app.shell.render_requests.request(.footer);
+        }
+
+        /// Ctrl+P and a personal shortcut bound to `/model` share this path.
+        fn openModelCatalogKey(app: *App, agent: *AppAgent) !void {
+            if (comptime !@hasField(App, "model_cache")) return;
+            // A second Ctrl+P backs out of the shortcut's flow
+            // from the catalog or its inline effort and fast stages.
+            if (exitModelPickerShortcutIfActive(app)) return;
+            if (modelMenuActive(app)) {
+                _ = closeModelMenu(app, true);
+                app.shell.render_requests.request(.footer);
+                return;
+            }
+            if (modelPickerShortcutBlocked(app, agent)) return;
+            // Before the draft is set aside: the query is the menu's, not a
+            // draft to give back.
+            _ = cancelEffortMenu(app, "model_menu_opened");
+            try openModelPickerShortcut(app);
+        }
+
+        /// A personal shortcut with no binding does nothing, as an unbound
+        /// Ctrl+digit always has. A preset never runs while a picker or menu
+        /// owns the keyboard, so the preset path never borrows the composer.
+        /// Runs the profile's binding for `chord` when the composer owns the
+        /// keyboard. Returns false when nothing ran, so the original event
+        /// routes exactly as before (unbound chords, other focus, prompts).
+        fn routeBoundChord(app: *App, agent: *AppAgent, chord: shortcut_rules.Chord) !bool {
+            if (comptime !@hasField(App, "personal_shortcuts")) return false;
+            const entry = app.personal_shortcuts.map.find(chord) orelse return false;
+            if (!composerOwnsKeyboard(app, agent)) return false;
+            // fx keeps reserved keys for itself (shortcut_rules.reserved). The loader
+            // refuses them; this is the same rule at the dispatch point.
+            if (chord.reservedReason() != null) return false;
+            switch (entry.action) {
+                .select_model => |*preset| try personal_shortcut_rt.applyPreset(app, agent, preset),
+                .command => |*command| try runBoundCommand(app, agent, command.text()),
+            }
+            app.shell.render_requests.request(.footer);
+            return true;
+        }
+
+        /// A bound command is a slash command the router recognizes, never the
+        /// shell and never prompt text. Read-only and reversible commands run
+        /// from the key and keep the draft. `/model` alone opens the native
+        /// catalog. Only commands explicitly classified for preview enter an empty
+        /// composer, and run only on Enter through the normal submit path with
+        /// its confirmations. An existing draft is never replaced.
+        fn runBoundCommand(app: *App, agent: *AppAgent, text: []const u8) !void {
+            if (comptime !@hasDecl(App, "handleCommand")) return;
+            const parsed = command_router.parse(app.slashRegistry(), text);
+            switch (command_router.chordCommandRoute(parsed)) {
+                .refuse => return refuseBoundChord(app, "this command is not available from shortcuts; nothing ran"),
+                .run_now => try app.handleCommand(text),
+                .open_catalog => try openModelCatalogKey(app, agent),
+                .preview => {
+                    if (draftHasState(app, agent)) {
+                        return refuseBoundChord(app, "clear the draft to use this shortcut's command; nothing changed");
+                    }
+                    try app.input_runtime.textReplacementState().replace(app.alloc, text);
+                    app.shell.render_requests.request(.footer);
+                },
+            }
+        }
+
+        fn writeShortcutRefusal(app: *App, body: []const u8) !void {
+            try app.writeDomainNotice(.{ .topic = "shortcut", .tone = .warning, .body = body }, true);
+        }
+
+        /// A bound key already took the key, so the refusal says why nothing ran.
+        /// The trace holds the fixed reason only, never the command text.
+        fn refuseBoundChord(app: *App, body: []const u8) !void {
+            debug_trace.logf("shortcut", "bound chord took the key, then refused: {s}", .{body});
+            return writeShortcutRefusal(app, body);
         }
 
         /// Ctrl+P opens the same catalog `/model` opens, but the composer is
@@ -2421,7 +2591,7 @@ pub fn Runtime(comptime App: type) type {
         fn modelPickerShortcutBlocked(app: *App, agent: *AppAgent) bool {
             if (settingsMenuActive(app) or helpMenuActive(app) or
                 skillsMenuActive(app) or sessionMenuActive(agent) or forkMenuActive(agent) or mcpHostMenuActive(app) or
-                agentsMenuActive(app)) return true;
+                agentsMenuActive(app) or usageMenuActive(app)) return true;
             if (comptime @hasField(App, "auth")) {
                 if (app.auth.pickerView().active) return true;
             }
@@ -2455,11 +2625,11 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn dismissActiveMenusForComposerEdit(app: *App, agent: *AppAgent) bool {
-            // The fork and effort menus read no query from the composer, so an
-            // edit closes them. The agent list searches with it instead.
+            // The fork menu reads no query from the composer, so an edit
+            // closes it. The agent list and the effort menu filter with it
+            // instead.
             const fork_menu_closed = cancelForkMenu(app, agent);
-            const effort_menu_closed = cancelEffortMenu(app);
-            return dismissAuthPickerForComposerEdit(app, agent) or fork_menu_closed or effort_menu_closed;
+            return dismissAuthPickerForComposerEdit(app, agent) or fork_menu_closed;
         }
 
         fn dismissActiveMenusThenRedraw(app: *App, agent: *AppAgent) void {
@@ -2601,14 +2771,10 @@ pub fn Runtime(comptime App: type) type {
                 app.shell.render_requests.request(.footer);
                 return;
             }
-            if (menu == .usage) {
-                if (app.input_runtime.usage_menu.openDetail()) app.shell.render_requests.request(.footer);
-                return;
-            }
             const snapshot = app_commands.settingsCatalogSnapshot(app);
             const change = switch (menu) {
                 .statusline => app.input_runtime.statusline_menu.selectedChange(snapshot),
-                .info_panel, .usage, .workspace => unreachable,
+                .info_panel, .workspace => unreachable,
             } orelse return;
             if (comptime @hasDecl(App, "notificationPreferences")) {
                 try app_commands.applySettingsCatalogMenuChange(app, change);
@@ -2651,10 +2817,6 @@ pub fn Runtime(comptime App: type) type {
             return switch (menu) {
                 .statusline => app.input_runtime.statusline_menu.move(delta),
                 .info_panel => scrollInfoPanel(app, delta),
-                .usage => app.input_runtime.usage_menu.moveModel(
-                    delta,
-                    usageMenuVisibleModelItems(app),
-                ),
                 .workspace => if (comptime @hasDecl(App, "workspaceAccess"))
                     app.input_runtime.workspace_menu.move(
                         delta,
@@ -2677,24 +2839,22 @@ pub fn Runtime(comptime App: type) type {
             );
         }
 
-        fn usageMenuVisibleModelItems(app: *App) u16 {
-            const projection = render_input.usageMenuProjection(
-                &app.input_runtime.usage_menu,
-            );
-            const menu: render_input.CompactCommandMenuProjection = .{
-                .usage = projection,
-            };
-            const visible_rows = @min(
-                compact_command_menu_presentation.desiredRowCount(
-                    menu,
-                    app.shell.layout.cols,
-                ),
-                app.shell.layout.rows -| 3,
-            );
-            return std.math.cast(u16, compact_command_menu_presentation.usageVisibleModelItems(
-                projection,
-                visible_rows,
-            )) orelse std.math.maxInt(u16);
+        fn submitUsageMenuSelection(app: *App) bool {
+            if (!usageMenuActive(app)) return false;
+            if (app.input_runtime.usage_menu.openDetail(app.input_runtime.edit_state.input.items)) {
+                app.shell.render_requests.request(.footer);
+            }
+            return true;
+        }
+
+        fn cycleUsageMenuPeriod(app: *App, delta: i32) !bool {
+            if (!usageMenuActive(app)) return false;
+            const current = app.input_runtime.usage_menu.period;
+            const next = if (delta < 0) current.previous() else current.next();
+            if (next != current) {
+                try refreshUsageMenu(app, next);
+            }
+            return true;
         }
 
         fn routeCompactCommandMenuEscapeAction(
@@ -2702,23 +2862,6 @@ pub fn Runtime(comptime App: type) type {
             menu: CompactCommandMenuKind,
             resolved: input_action.Action,
         ) !void {
-            if (menu == .usage and
-                (resolved == .cursor_left or resolved == .cursor_right))
-            {
-                const current = app.input_runtime.usage_menu.period;
-                const next = if (resolved == .cursor_left)
-                    current.previous()
-                else
-                    current.next();
-                if (next != current) {
-                    try refreshUsageMenu(app, next);
-                }
-                return;
-            }
-            if (menu == .usage and resolved == .toggle_permission_mode) {
-                try refreshUsageMenu(app, app.input_runtime.usage_menu.period.previous());
-                return;
-            }
             if (menu == .statusline and
                 (resolved == .cursor_left or resolved == .cursor_right))
             {
@@ -2726,7 +2869,7 @@ pub fn Runtime(comptime App: type) type {
                 const delta: i32 = if (resolved == .cursor_left) -1 else 1;
                 const change = switch (menu) {
                     .statusline => app.input_runtime.statusline_menu.changeSelectedOption(&snapshot, delta),
-                    .info_panel, .usage, .workspace => unreachable,
+                    .info_panel, .workspace => unreachable,
                 } orelse return;
                 if (comptime @hasDecl(App, "notificationPreferences")) {
                     try app_commands.applySettingsCatalogMenuChange(app, change);
@@ -2992,8 +3135,19 @@ pub fn Runtime(comptime App: type) type {
             syncHelpMenu(app);
             syncSkillsMenu(app);
             syncModelMenu(app);
+            syncUsageMenu(app);
+            syncEffortMenu(app);
             syncSessionMenu(app, agent);
             syncMcpHostMenu(app);
+        }
+
+        fn syncUsageMenu(app: *App) void {
+            if (!app.input_runtime.usage_menu.active) return;
+            app.input_runtime.usage_menu.resetForQuery();
+        }
+
+        fn syncEffortMenu(app: *App) void {
+            app.input_runtime.effort_menu.setQuery(app.input_runtime.edit_state.input.items);
         }
 
         fn syncMcpHostMenu(app: *App) void {
@@ -3250,7 +3404,7 @@ pub fn Runtime(comptime App: type) type {
                     _ = disarmEscapeInterrupt(app, "approval_prompt");
                     return;
                 }
-                if (cancelCompactCommandMenu(app) or (try cancelMcpHostMenu(app)) or cancelSettingsMenu(app) or cancelHelpMenu(app) or cancelModelMenu(app) or cancelSkillsMenu(app) or cancelSessionMenu(app, agent) or cancelForkMenu(app, agent) or cancelEffortMenu(app)) {
+                if (cancelCompactCommandMenu(app) or (try cancelMcpHostMenu(app)) or cancelUsageMenu(app) or cancelSettingsMenu(app) or cancelHelpMenu(app) or cancelModelMenu(app) or cancelSkillsMenu(app) or cancelSessionMenu(app, agent) or cancelForkMenu(app, agent) or cancelEffortMenu(app, "escape")) {
                     _ = disarmEscapeClear(app);
                     _ = disarmEscapeInterrupt(app, "menu");
                     app.shell.render_requests.request(.footer);
@@ -3304,7 +3458,7 @@ pub fn Runtime(comptime App: type) type {
                 _ = disarmEscapeClear(app);
                 return;
             }
-            if (cancelCompactCommandMenu(app) or (try cancelMcpHostMenu(app)) or cancelSettingsMenu(app) or cancelHelpMenu(app) or cancelModelMenu(app) or cancelSkillsMenu(app) or cancelSessionMenu(app, agent) or cancelForkMenu(app, agent) or cancelEffortMenu(app)) {
+            if (cancelCompactCommandMenu(app) or (try cancelMcpHostMenu(app)) or cancelUsageMenu(app) or cancelSettingsMenu(app) or cancelHelpMenu(app) or cancelModelMenu(app) or cancelSkillsMenu(app) or cancelSessionMenu(app, agent) or cancelForkMenu(app, agent) or cancelEffortMenu(app, "escape")) {
                 _ = disarmEscapeClear(app);
                 app.shell.render_requests.request(.footer);
                 return;
@@ -3375,20 +3529,27 @@ pub fn Runtime(comptime App: type) type {
                 app.input_runtime.info_panel.close();
                 return true;
             }
-            if (app.input_runtime.usage_menu.active) {
-                // Esc on a model's detail screen goes back to the tables.
-                if (app.input_runtime.usage_menu.closeDetail()) {
-                    app.shell.render_requests.request(.footer);
-                } else {
-                    app_commands.Handlers(App).closeUsageMenu(app);
-                }
-                return true;
-            }
             if (app.input_runtime.workspace_menu.active) {
                 app.input_runtime.workspace_menu.close();
                 return true;
             }
             return false;
+        }
+
+        fn cancelUsageMenu(app: *App) bool {
+            if (!usageMenuActive(app)) return false;
+            const query = app.input_runtime.edit_state.input.items;
+            if (query.len > 0) {
+                const prev_name = app.input_runtime.usage_menu.selectedModelName(query);
+                debug_trace.logf("input", "usage search cleared bytes={d} reason=esc", .{query.len});
+                app.input_runtime.inputResetState().clearCurrent(app.alloc);
+                paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
+                app.input_runtime.usage_menu.preserveSelectionAfterQueryClear(prev_name);
+                return true;
+            }
+            if (app.input_runtime.usage_menu.closeDetail()) return true;
+            app_commands.Handlers(App).closeUsageMenu(app);
+            return true;
         }
 
         fn cancelHelpMenu(app: *App) bool {
@@ -3419,17 +3580,22 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        fn cancelEffortMenu(app: *App) bool {
-            if (!app.input_runtime.effort_menu.active) return false;
-            app.input_runtime.effort_menu.close(app.alloc);
-            return true;
+        fn cancelEffortMenu(app: *App, reason: []const u8) bool {
+            return app.input_runtime.cancelEffortMenu(app.alloc, reason);
         }
 
         /// Applies the level highlighted in the `/effort` menu and closes it.
+        /// With no level matching the query, Enter keeps the menu open and
+        /// never sends the query as a prompt.
         fn submitEffortMenuSelection(app: *App, agent: *AppAgent) !bool {
             const menu = &app.input_runtime.effort_menu;
-            const effort = menu.selectedEffort() orelse return false;
-            menu.close(app.alloc);
+            if (!menu.active) return false;
+            const effort = menu.selectedEffort() orelse {
+                debug_trace.logf("input", "effort menu enter ignored reason=no_matching_level", .{});
+                app.shell.render_requests.request(.footer);
+                return true;
+            };
+            _ = cancelEffortMenu(app, "applied");
             try session_commands.Commands(App).selectEffort(app, agent, effort);
             app.shell.render_requests.request(.footer);
             return true;
@@ -3737,6 +3903,7 @@ const RoutingSubagents = struct {
 const RoutingUpgradeStatus = struct {
     state: auto_upgrade.State = .ready,
     stop_count: usize = 0,
+    last_user_input_ms: ?i64 = null,
 
     pub fn getState(self: *const RoutingUpgradeStatus) auto_upgrade.State {
         return self.state;
@@ -4007,6 +4174,7 @@ const RoutingFakeApp = struct {
     expected_file_completion_kind: ?file_index.CandidateKind = null,
     validated_file_completion_kind: ?file_index.CandidateKind = null,
     file_completion_error: ?file_index.SearchError = null,
+    usage_reload_count: usize = 0,
     file_completions_depend_on_index: bool = true,
     file_index_refresh_count: usize = 0,
     file_index_loading: bool = false,
@@ -4176,6 +4344,13 @@ const RoutingFakeApp = struct {
         period: usage.Period,
     ) !void {
         self.input_runtime.usage_menu.period = period;
+    }
+
+    pub fn reloadUsageMenu(
+        self: *RoutingFakeApp,
+        _: usage.Period,
+    ) !void {
+        self.usage_reload_count += 1;
     }
 
     pub fn isCurrentFileCompletion(self: *RoutingFakeApp, _: []const u8, _: []const u8, kind: file_index.CandidateKind) bool {
@@ -8515,6 +8690,64 @@ test "app_input_runtime Ghostty Escape release leaves the usage dashboard open" 
     try std.testing.expect(app.input_runtime.usage_menu.active);
 }
 
+test "app_input_runtime usage dashboard accepts search typing, refreshes on ctrl+r, and clears query before detail on Esc" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.input_runtime.usage_menu.active = true;
+
+    try feedRoutingBytes(&app, "rop");
+    try std.testing.expectEqualStrings("rop", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.usage_reload_count);
+
+    app.input_runtime.usage_menu.detail = true;
+    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_r_byte, 4096, 100);
+    try std.testing.expectEqual(@as(usize, 1), app.usage_reload_count);
+    try std.testing.expect(app.input_runtime.usage_menu.active);
+    try std.testing.expect(!app.agent().session_persistence.session_picker.active);
+    try std.testing.expectEqualStrings("rop", app.input_runtime.edit_state.input.items);
+
+    try feedRoutingBytes(&app, "\x1b[114;9u");
+    try std.testing.expect(!app.agent().session_persistence.session_picker.active);
+
+    try feedRoutingBytes(&app, "\x1b[27;1:1u");
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.input_runtime.usage_menu.active);
+    try std.testing.expect(app.input_runtime.usage_menu.detail);
+
+    try feedRoutingBytes(&app, "\x1b[27;1:1u");
+    try std.testing.expect(app.input_runtime.usage_menu.active);
+    try std.testing.expect(!app.input_runtime.usage_menu.detail);
+
+    try feedRoutingBytes(&app, "\x1b[27;1:1u");
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+}
+
+test "app_input_runtime usage dashboard preserves a stashed draft across search and clears search on Ctrl+C" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+
+    try feedRoutingBytes(&app, "keep my prompt");
+    try std.testing.expectEqualStrings("keep my prompt", app.input_runtime.edit_state.input.items);
+
+    app.input_runtime.stashUsageDraft();
+    app.input_runtime.usage_menu.active = true;
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+
+    try feedRoutingBytes(&app, "op");
+    try std.testing.expectEqualStrings("op", app.input_runtime.edit_state.input.items);
+
+    // Ctrl+C clears the active search without touching the stashed prompt or closing /usage.
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.input_runtime.usage_menu.active);
+
+    try feedRoutingBytes(&app, "\x1b[27;1:1u");
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expectEqualStrings("keep my prompt", app.input_runtime.edit_state.input.items);
+}
+
 test "app_input_runtime decoded kitty Backspace edits the draft without cancelling" {
     const alloc = std.testing.allocator;
     const sequences = [_][]const u8{ "\x1b[127u", "\x1b[127;1u" };
@@ -9556,6 +9789,32 @@ test "app_input_runtime ctrl+t closes the open effort menu and cycles from the l
     try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
 }
 
+test "app_input_runtime typing over the open effort menu filters it, and Enter with no match sends nothing" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.setGatewayControls("test/model", &routing_cycle_efforts, false);
+    try app.input_runtime.effort_menu.open(alloc, "test/model", app.resolvedModelCapabilities("test/model"), .auto);
+
+    try feedRoutingBytes(&app, "zz");
+    try std.testing.expect(app.input_runtime.effort_menu.active);
+    try std.testing.expectEqualStrings("zz", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.effort_menu.levels().len);
+    try feedRoutingBytes(&app, "\r");
+    try std.testing.expect(app.input_runtime.effort_menu.active);
+    try std.testing.expectEqualStrings("zz", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+
+    try feedRoutingBytes(&app, "\x7f\x7fh");
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.effort_menu.levels().len);
+    try std.testing.expect(app.input_runtime.effort_menu.levels()[0].eql(routing_cycle_efforts[2]));
+    try feedRoutingBytes(&app, "\r");
+    try std.testing.expect(!app.input_runtime.effort_menu.active);
+    try std.testing.expectEqual(routing_cycle_efforts[2], app.agent().effort);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+}
+
 test "app_input_runtime ctrl+c while the picker borrows the composer keeps the stashed draft and its image" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
@@ -10520,6 +10779,40 @@ test "app_input_runtime empty composer paste checks the clipboard for an image" 
     const trace = try readTraceFileForTest(alloc, trace_path);
     defer alloc.free(trace);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "composer paste empty action=clipboard_image"));
+}
+
+test "app_input_runtime control-only composer paste drops its bytes without a clipboard check" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "control-only-composer-paste.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+
+    const notices_before = app.notice_write_count;
+    try feedRoutingBytes(&app, "\x1b[200~\x01\x02\x1b[201~");
+    try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.clipboard_image_reads);
+    try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
+    try std.testing.expectEqualStrings(
+        "Pasted text contains unsupported bytes and was not added to the draft.",
+        app.notice_body.items,
+    );
+    debug_trace.shutdown();
+
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "composer paste dropped bytes=2 reason=unsupported_bytes"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "action=clipboard_image"));
 }
 
 test "app_input_runtime empty composer paste skips the clipboard while the model picker borrows the composer" {
@@ -13784,7 +14077,12 @@ test "app_input_runtime submit holds a prompt while the upgrade restart waits, a
     try std.testing.expect(app.last_prompt == null);
     try std.testing.expect(app.agent().submission.pending == null);
     try std.testing.expectEqualStrings("after the restart", app.input_runtime.edit_state.input.items);
-    try std.testing.expect(std.mem.endsWith(u8, app.notice_body.items, "; send this after the restart, or press Ctrl+G to cancel it"));
+    try std.testing.expectEqualStrings("update", app.notice_topic.items);
+    try std.testing.expectEqual(types.NoticeTone.neutral, app.notice_tone);
+    try std.testing.expectEqualStrings(
+        "fx restarts for the update once the running turns stop and the prompt is empty; send this after the restart, or press Ctrl+G to cancel it",
+        app.notice_body.items,
+    );
 
     // Once the held turns are let go, Ctrl+G no longer cancels the restart.
     app.upgrader.restart = .releasing;
@@ -13792,8 +14090,12 @@ test "app_input_runtime submit holds a prompt while the upgrade restart waits, a
     try std.testing.expect(app.last_prompt == null);
     try std.testing.expect(app.agent().submission.pending == null);
     try std.testing.expectEqualStrings("after the restart", app.input_runtime.edit_state.input.items);
-    try std.testing.expect(std.mem.endsWith(u8, app.notice_body.items, "; send this after the restart"));
-    try std.testing.expect(std.mem.find(u8, app.notice_body.items, "Ctrl+G") == null);
+    try std.testing.expectEqualStrings("update", app.notice_topic.items);
+    try std.testing.expectEqual(types.NoticeTone.neutral, app.notice_tone);
+    try std.testing.expectEqualStrings(
+        "fx restarts for the update once the running turns stop and the prompt is empty; send this after the restart",
+        app.notice_body.items,
+    );
     try std.testing.expectEqual(@as(usize, 2), app.notice_count);
 }
 
@@ -17023,4 +17325,39 @@ test "app_input_runtime decoded paste zeroes auth code paste buffer on invalid i
     for (app.input_runtime.paste.buffer.allocatedSlice()) |byte| {
         try std.testing.expectEqual(@as(u8, 0), byte);
     }
+}
+
+test "app_input_runtime mouse and paste ingress update the idle upgrade quiet timestamp" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const limits: paste_framing.InputLimits = .{};
+
+    app.upgrader.last_user_input_ms = 1_000;
+    _ = try Runtime(RoutingFakeApp).handleTerminalInputIngressWithLimits(
+        &app,
+        .{ .event = .{ .action = .{ .action = .ignore } } },
+        limits,
+        100,
+    );
+    try std.testing.expectEqual(@as(?i64, 1_000), app.upgrader.last_user_input_ms);
+
+    _ = try Runtime(RoutingFakeApp).handleTerminalInputIngressWithLimits(
+        &app,
+        .{ .event = .{ .action = .{ .action = .{ .mouse_wheel = .down } } } },
+        limits,
+        100,
+    );
+    const after_mouse = app.upgrader.last_user_input_ms.?;
+    try std.testing.expect(after_mouse > 1_000);
+
+    app.upgrader.last_user_input_ms = 2_000;
+    app.input_runtime.paste.begin(.composer, limits.composer_bytes);
+    _ = try Runtime(RoutingFakeApp).handleTerminalInputIngressWithLimits(
+        &app,
+        .{ .event = .{ .paste_byte = 'a' } },
+        limits,
+        100,
+    );
+    try std.testing.expect(app.upgrader.last_user_input_ms.? > 2_000);
 }

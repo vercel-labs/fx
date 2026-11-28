@@ -220,7 +220,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
             };
 
             // Never let all-control-byte decoded composer text reach
-            // finalizePastedBlock, which treats an empty buffer as a clipboard image check.
+            // finalizePastedBlock, which checks the clipboard for an empty buffer that carried no bytes.
             if (capture.owner == .composer and
                 app.input_runtime.paste.overflow_bytes == 0 and
                 app.input_runtime.paste.buffer.items.len == 0)
@@ -447,11 +447,15 @@ pub fn PasteEditRuntime(comptime App: type) type {
         }
 
         /// The model picker lends the composer out as its query box: the
-        /// catalog, then a Ctrl+P flow's inline stages. An image attached
-        /// there would outlive the query, so image input stays out of it.
+        /// catalog, then a Ctrl+P flow's inline stages. The `/effort` menu
+        /// does too. An image attached there would outlive the query, so
+        /// image input stays out of it.
         pub fn modelPickerBorrowsComposer(app: *const App) bool {
             if (comptime @hasField(@TypeOf(app.input_runtime), "model_picker_draft")) {
                 if (app.input_runtime.model_picker_draft != null) return true;
+            }
+            if (comptime @hasField(@TypeOf(app.input_runtime), "effort_menu")) {
+                if (app.input_runtime.effort_menu.active) return true;
             }
             if (comptime !@hasField(App, "model_cache")) return false;
             return app.model_cache.menu.active;
@@ -468,7 +472,15 @@ pub fn PasteEditRuntime(comptime App: type) type {
         }
 
         pub fn finalizePastedBlock(app: *App, agent: *AppAgent, max_input_len: usize) !void {
-            if (app.input_runtime.paste.buffer.items.len == 0) return checkClipboardOnEmptyPaste(app);
+            if (app.input_runtime.paste.buffer.items.len == 0) {
+                if (app.input_runtime.paste.carried_bytes == 0) return checkClipboardOnEmptyPaste(app);
+                debug_trace.logf(
+                    "input",
+                    "composer paste dropped bytes={d} reason=unsupported_bytes",
+                    .{app.input_runtime.paste.carried_bytes},
+                );
+                return rejectUnsupportedPaste(app, .footer);
+            }
 
             // Inline image paths create pending attachments, not pasted-text blocks.
             if (image_attachments.hasImagePathToken(app.input_runtime.paste.buffer.items)) {
@@ -751,6 +763,10 @@ pub fn PasteEditRuntime(comptime App: type) type {
         fn maybeOpenPastedSkillMenu(app: *App, start: usize, end: usize) void {
             if (comptime !@hasField(App, "skills")) return;
             if (app.skills.menu.active) return;
+            // A pasted `$name` is part of the open `/effort` menu's query.
+            if (comptime @hasField(@TypeOf(app.input_runtime), "effort_menu")) {
+                if (app.input_runtime.effort_menu.active) return;
+            }
 
             const input = app.input_runtime.edit_state.input.items;
             var index = @min(start, input.len);

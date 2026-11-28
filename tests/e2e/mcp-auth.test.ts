@@ -22,6 +22,7 @@ import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { startIdleDropProxy } from "./fixtures/idle-drop-proxy";
 import { startLegacyStreamableHttpFixture } from "./fixtures/mcp-legacy-remote";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
+import { PtySession, revokeAvailable } from "./pty-session";
 import { stdoutFrames } from "./render-lab/tape";
 import {
   fakeGatewayFinalText,
@@ -30,7 +31,6 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
-  turnSettled,
 } from "./tmux-helpers";
 import { zigGlobalCacheDir } from "./zig-build";
 
@@ -1924,6 +1924,136 @@ describe("MCP login", () => {
     expect(auth.tokenExchanges).toBe(1);
   }, 40_000);
 
+  // revoke(2) takes fx's terminal away, as a logout can. macOS 15 then polls
+  // the terminal as readable and fails every read with EIO; stdin-eio.c gives
+  // newer macOS the same answer, so the run reaches the paste wait's failed
+  // read everywhere. The wait used to go round again at once, at full CPU,
+  // until the login's own deadline (`tests/tla/terminal_hangup/TerminalHangup.tla`
+  // `GoneIsQuiet`). It must end the way a command whose terminal hung up
+  // ends: exit 129 with nothing on stderr, and start no authorization.
+  test.skipIf(!revokeAvailable())("a revoked terminal ends fx mcp login --no-browser quietly instead of spinning", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    const root = createRoot(auth, true, "http", auth.url, false);
+    const dir = join(root.root, "pty");
+    mkdirSync(dir);
+    const library = join(dir, "stdin-eio.dylib");
+    const built = Bun.spawnSync(["cc", "-dynamiclib", "-O2", "-Wall", "-Wextra", join(import.meta.dirname, "fixtures", "stdin-eio.c"), "-o", library]);
+    expect(built.stderr.toString()).toBe("");
+    expect(built.exitCode).toBe(0);
+    const eioRecord = join(dir, "stdin-eio.record");
+    // A fake `open` first on PATH, so nothing can start a browser.
+    const pty = await PtySession.launch({
+      bin: FX_BIN,
+      args: ["mcp", "login", "--no-browser", "fixture"],
+      cwd: root.workspace,
+      dir,
+      env: {
+        HOME: root.home,
+        PATH: [root.bin, "/usr/bin", "/bin"].join(delimiter),
+        TERM: "xterm-256color",
+        FX_HOME: join(root.home, ".fx"),
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_SOUND: "0",
+        FX_AUTO_UPGRADE: "0",
+        AI_GATEWAY_API_KEY: "fake-mcp-login-revoked-key",
+        DYLD_INSERT_LIBRARIES: library,
+        FX_STDIN_EIO_MODE: "revoked",
+        FX_STDIN_EIO_RECORD: eioRecord,
+      },
+    });
+    try {
+      expect(await pty.waitForOutput((text) => text.includes("paste the address"), 15_000)).toBe(true);
+      // fx waits for a pasted address.
+      expect(await pty.waitForQuietOutput(300, 15_000)).toBe(true);
+      pty.revoke();
+      const exit = await pty.waitForExit(3_000);
+      // A spin shows in CPU, and, because stdin-eio.c appends to its record on
+      // every call and a slow disk throttles that, in how many passes fx made.
+      const passes = () => (existsSync(eioRecord) ? readFileSync(eioRecord, "utf8").split("\n").length : 0);
+      let spinning = false;
+      if (!exit) {
+        const cpuBefore = pty.cpuSeconds() ?? 0;
+        const passesBefore = passes();
+        await Bun.sleep(1_000);
+        spinning = (pty.cpuSeconds() ?? 0) - cpuBefore >= 0.5 || passes() - passesBefore >= 100;
+      }
+      expect({ exit, spinning }).toEqual({ exit: { code: 129, signal: null }, spinning: false });
+      expect(pty.stderr()).toBe("");
+      expect(readFileSync(eioRecord, "utf8")).toContain("read-eio-revoked");
+      // The sign-in never got past its address: nothing was approved or exchanged, and nothing was saved.
+      expect(auth.authorizationRequests).toBe(0);
+      expect(auth.tokenExchanges).toBe(0);
+      expect(existsSync(root.openLog)).toBe(false);
+      expect(await statusOf(root)).not.toBe("signed_in");
+    } finally {
+      await pty.dispose();
+    }
+  }, 60_000);
+
+  // The macOS test above, on Linux, where revoke(2) does not exist: stdin-eio-linux.c
+  // answers stdin as a revoked terminal does once FX_STDIN_EIO_ARM exists, so
+  // the paste wait's read fails with EIO and the terminal no longer answers as one.
+  test.skipIf(process.platform !== "linux")("a terminal that reads EIO and stops answering as one ends fx mcp login --no-browser quietly on Linux", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    const root = createRoot(auth, true, "http", auth.url, false);
+    const dir = join(root.root, "pty");
+    mkdirSync(dir);
+    const library = join(dir, "stdin-eio-linux.so");
+    const built = Bun.spawnSync(["cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", join(import.meta.dirname, "fixtures", "stdin-eio-linux.c"), "-o", library, "-ldl"]);
+    expect(built.stderr.toString()).toBe("");
+    expect(built.exitCode).toBe(0);
+    const arm = join(dir, "stdin-eio.arm");
+    const eioRecord = join(dir, "stdin-eio.record");
+    const pty = await PtySession.launch({
+      bin: FX_BIN,
+      args: ["mcp", "login", "--no-browser", "fixture"],
+      cwd: root.workspace,
+      dir,
+      env: {
+        HOME: root.home,
+        PATH: [root.bin, "/usr/bin", "/bin"].join(delimiter),
+        TERM: "xterm-256color",
+        FX_HOME: join(root.home, ".fx"),
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_SOUND: "0",
+        FX_AUTO_UPGRADE: "0",
+        AI_GATEWAY_API_KEY: "fake-mcp-login-linux-eio-key",
+        LD_PRELOAD: library,
+        FX_STDIN_EIO_ARM: arm,
+        FX_STDIN_EIO_RECORD: eioRecord,
+      },
+    });
+    try {
+      expect(await pty.waitForOutput((text) => text.includes("paste the address"), 15_000)).toBe(true);
+      // fx waits for a pasted address; then the terminal starts failing.
+      expect(await pty.waitForQuietOutput(300, 15_000)).toBe(true);
+      writeFileSync(arm, "");
+      const exit = await pty.waitForExit(5_000);
+      // A spin shows in CPU, and in how many passes fx made on the failing terminal.
+      const passes = () => (existsSync(eioRecord) ? readFileSync(eioRecord, "utf8").split("\n").length : 0);
+      let spinning = false;
+      if (!exit) {
+        const cpuBefore = pty.cpuSeconds() ?? 0;
+        const passesBefore = passes();
+        await Bun.sleep(1_000);
+        spinning = (pty.cpuSeconds() ?? 0) - cpuBefore >= 0.5 || passes() - passesBefore >= 100;
+      }
+      expect({ exit, spinning }).toEqual({ exit: { code: 129, signal: null }, spinning: false });
+      expect(pty.stderr()).toBe("");
+      expect(readFileSync(eioRecord, "utf8")).toContain("read-eio");
+      expect(readFileSync(eioRecord, "utf8")).toContain("isatty-0");
+      // The sign-in never got past its address: nothing was approved or exchanged, and nothing was saved.
+      expect(auth.authorizationRequests).toBe(0);
+      expect(auth.tokenExchanges).toBe(0);
+      expect(existsSync(root.openLog)).toBe(false);
+      expect(await statusOf(root)).not.toBe("signed_in");
+    } finally {
+      await pty.dispose();
+    }
+  }, 60_000);
+
   test("fx mcp login takes only its own return: a stray return and a silent connection don't end or hold up the sign-in", async () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url);
@@ -2887,13 +3017,13 @@ describe("MCP login", () => {
     });
     await tui.waitForComposer(15_000);
     await tui.sendText("Call the fixture.");
-    await tui.waitForPane((pane) => pane.includes("First call done.") && turnSettled(pane), 20_000);
+    await tui.waitForReplyAndTurnEnd("First call done.", 20_000);
     // The server stops taking that login and its refresh, so the next call needs a login.
     auth.validTokens.clear();
     options.rejectRefresh = true;
     await tui.waitForComposer(5_000);
     await tui.sendText("Call it again.");
-    await tui.waitForPane((pane) => pane.includes("It needs a login.") && turnSettled(pane), 20_000);
+    await tui.waitForReplyAndTurnEnd("It needs a login.", 20_000);
     // Another fx with the same profile signs in, and gets a new token.
     options.rotateAuthorizationToken = true;
     auth.validTokens.add(ACCESS_REFRESHED);
@@ -2932,7 +3062,7 @@ describe("MCP login", () => {
     });
     await tui.waitForComposer(15_000);
     await tui.sendText("Call the fixture.");
-    await tui.waitForPane((pane) => pane.includes("First call done.") && turnSettled(pane), 20_000);
+    await tui.waitForReplyAndTurnEnd("First call done.", 20_000);
     // Another fx signs in again and saves a new token; the server then takes
     // only that one, and refuses the shell's refresh.
     options.rotateAuthorizationToken = true;
@@ -2942,7 +3072,7 @@ describe("MCP login", () => {
     options.rejectRefresh = true;
     await tui.waitForComposer(5_000);
     await tui.sendText("Call it again.");
-    await tui.waitForPane((pane) => pane.includes("Second call done.") && turnSettled(pane), 20_000);
+    await tui.waitForReplyAndTurnEnd("Second call done.", 20_000);
     // The shell's own login was refused, and the other fx's stays saved.
     expect(readFileSync(storePath, "utf8")).toContain(ACCESS_REFRESHED);
     await tui.waitForComposer(5_000);
@@ -2976,7 +3106,7 @@ describe("MCP login", () => {
     // The first token stops working, so the shell refreshes and saves the new one.
     auth.validTokens.delete(ACCESS_INITIAL);
     await tui.sendText("Call the fixture.");
-    await tui.waitForPane((pane) => pane.includes("First call done.") && turnSettled(pane), 20_000);
+    await tui.waitForReplyAndTurnEnd("First call done.", 20_000);
     expect(auth.refreshes).toBe(1);
     expect(readFileSync(storePath, "utf8")).toContain(ACCESS_REFRESHED);
     // Then that one stops too, and its refresh is refused.
@@ -2984,7 +3114,7 @@ describe("MCP login", () => {
     options.rejectRefresh = true;
     await tui.waitForComposer(5_000);
     await tui.sendText("Call it again.");
-    await tui.waitForPane((pane) => pane.includes("Second call done.") && turnSettled(pane), 20_000);
+    await tui.waitForReplyAndTurnEnd("Second call done.", 20_000);
     expect(JSON.parse(readFileSync(storePath, "utf8")).servers).toEqual([]);
     // The trace says why the login went, and holds no token.
     const trace = readFileSync(root.trace, "utf8");
@@ -3035,7 +3165,7 @@ describe("MCP login", () => {
     });
     await tui.waitForComposer(15_000);
     await tui.sendText("Call the fixture.");
-    await tui.waitForPane((pane) => pane.includes("First call done.") && turnSettled(pane), 20_000);
+    await tui.waitForReplyAndTurnEnd("First call done.", 20_000);
     // The access token runs out for every fx holding it, and another fx
     // refreshes it first.
     auth.validTokens.delete(ACCESS_INITIAL);
@@ -3046,7 +3176,7 @@ describe("MCP login", () => {
     // Then the shell needs a token too.
     await tui.waitForComposer(5_000);
     await tui.sendText("Call it again.");
-    await tui.waitForPane((pane) => pane.includes("Second call done.") && turnSettled(pane), 20_000);
+    await tui.waitForReplyAndTurnEnd("Second call done.", 20_000);
     expect(auth.replays).toBe(0);
     const calls = auth.requests.filter((r) => r.body.includes("\"tools/call\""));
     expect(calls.at(-1)?.authorization).toBe(`Bearer ${ACCESS_REFRESHED}-1`);
@@ -3306,7 +3436,7 @@ describe("MCP login", () => {
     });
     await tui.waitForComposer(15_000);
     await tui.sendText("Call the fixture.");
-    await tui.waitForPane((pane) => pane.includes("First call done.") && turnSettled(pane), 20_000);
+    await tui.waitForReplyAndTurnEnd("First call done.", 20_000);
     auth.validTokens.delete(ACCESS_INITIAL);
     // Another fx keeps the saved logins busy past both waits for them.
     const holder = await holdStoreLock(root, 6);
@@ -3677,7 +3807,7 @@ describe("MCP login", () => {
     });
     await tui.waitForComposer(15_000);
     await tui.sendText("Call the MCP fixture.");
-    await tui.waitForPane((pane) => pane.includes("First call complete.") && turnSettled(pane), 20_000);
+    await tui.waitForReplyAndTurnEnd("First call complete.", 20_000);
     const deadline = Date.now() + 10_000;
     while (listens().length < 1 && Date.now() < deadline) await Bun.sleep(25);
     expect(listens()).toHaveLength(1);
@@ -3781,7 +3911,7 @@ describe("MCP login", () => {
 
     // The retry waits for that renewal, which fx drops after its 30 s.
     await tui.sendText("Retry the protected MCP fixture.");
-    await tui.waitForPane((pane) => pane.includes("Retry ended.") && turnSettled(pane), 45_000);
+    await tui.waitForReplyAndTurnEnd("Retry ended.", 45_000);
     const waited = Date.now() - renewalStarted;
     expect(waited).toBeGreaterThan(28_000);
     expect(waited).toBeLessThan(40_000);
