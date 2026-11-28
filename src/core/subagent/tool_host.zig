@@ -14027,7 +14027,7 @@ test "statusOf propagates OutOfMemory instead of WriteFailed on writer OOM" {
     // must grow past the arena's initial chunk on the backing allocator.
     const pad: [64]u8 = @splat('c');
     for (0..64) |idx| {
-        const closed_name = try std.fmt.allocPrint(alloc, "closed_{d:0>2}_{s}", .{ idx, &pad });
+        const closed_name = try alloc.print("closed_{d:0>2}_{s}", .{ idx, &pad });
         try runtime.user_closed.append(alloc, closed_name);
     }
 
@@ -14067,7 +14067,7 @@ test "batch close propagates OutOfMemory when closeManyAgent hits OOM before any
 
     const long_purpose: [160]u8 = @splat('p');
     for (0..25) |idx| {
-        const name = try std.fmt.allocPrint(arena, "agent_{d:0>2}", .{idx});
+        const name = try arena.print("agent_{d:0>2}", .{idx});
         _ = try callTool(runtime, arena, .{
             .message = .{
                 .agent = name,
