@@ -47,8 +47,13 @@ import sys
 args = sys.argv[1:]
 if args[0] != "view" or "--json" not in args:
     raise SystemExit(f"unexpected npm arguments: {args}")
+# npm reads no options after "--" and keeps the last value of a repeated
+# option, so each required flag must be the only use of its option before it.
+options = args[:args.index("--")] if "--" in args else args
 for flag in json.loads(os.environ["FAKE_NPM_REQUIRED_FLAGS"]):
-    if flag not in args:
+    name = flag.split("=", 1)[0]
+    uses = [a for a in options if a.split("=", 1)[0] in (name, f"--no-{name[2:]}")]
+    if uses != [flag]:
         raise SystemExit(f"npm view lacks {flag}: {args}")
 name, version = args[1].rsplit("@", 1)
 plan = json.loads(pathlib.Path(os.environ["FAKE_NPM_PLAN"]).read_text())
@@ -201,6 +206,27 @@ class WaitForPublishedPackagesTests(unittest.TestCase):
             with self.subTest(flag=flag):
                 script, count = re.subn(rf" {re.escape(flag)}(?= )", "", self.script)
                 self.assertEqual(count, 1, f"the wait must pass {flag} to npm view once")
+                result = self.run_wait({}, script=script)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"npm view lacks {flag}", result.stdout + result.stderr)
+
+    def test_the_wait_fails_when_a_required_npm_flag_comes_after_the_end_of_options(self) -> None:
+        for flag in REQUIRED_NPM_FLAGS:
+            with self.subTest(flag=flag):
+                script, count = re.subn(rf" {re.escape(flag)}(?= )", "", self.script)
+                self.assertEqual(count, 1)
+                script = script.replace(" 2>/tmp/npm-view.err", f" -- {flag} 2>/tmp/npm-view.err", 1)
+                result = self.run_wait({}, script=script)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"npm view lacks {flag}", result.stdout + result.stderr)
+
+    def test_the_wait_fails_when_a_later_flag_overrides_a_required_value(self) -> None:
+        for flag in REQUIRED_NPM_FLAGS:
+            name = flag.split("=", 1)[0]
+            override = f"--no-{name[2:]}" if name == flag else f"{name}=other"
+            with self.subTest(flag=flag):
+                script = self.script.replace(" 2>/tmp/npm-view.err", f" {override} 2>/tmp/npm-view.err", 1)
+                self.assertNotEqual(script, self.script)
                 result = self.run_wait({}, script=script)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(f"npm view lacks {flag}", result.stdout + result.stderr)
