@@ -467,6 +467,21 @@ test "terminalGone and terminalInputGone are false for a regular file" {
     try std.testing.expect(!terminalInputGone(file.handle));
 }
 
+test "a descriptor that was closed is gone, without a crash" {
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    _ = std.c.close(pipe[0]);
+    _ = std.c.close(pipe[1]);
+
+    try std.testing.expect(terminalGone(pipe[0], error.InputOutput));
+}
+
+test "terminalInputGone is false for /dev/zero, a character device that is not a terminal" {
+    const zero_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/zero", .{});
+    defer zero_file.close(io_mod.getIo());
+
+    try std.testing.expect(!terminalInputGone(zero_file.handle));
+}
+
 test "terminalInputGone is false for /dev/null, which macOS poll reports as POLLNVAL" {
     const null_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/null", .{});
     defer null_file.close(io_mod.getIo());
