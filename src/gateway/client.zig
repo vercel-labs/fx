@@ -472,16 +472,12 @@ const UsageGetOperation = struct {
 pub fn fetchGatewayGetResult(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const u8) !GetResult {
     var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
     defer client.deinit();
-    return fetchGatewayGet(alloc, api_key, path, &client, .any_length);
+    return fetchGatewayGet(alloc, api_key, path, &client);
 }
 
-/// How an open-job GET checks its body against Content-Length.
-const GatewayGetBodyCheck = enum { any_length, whole_body };
-
 /// The GET of `fetchGatewayGetResult`, on `client`, or with no client on an
-/// open job (`fetchOnOpenJob`, or `fetchWholeBodyOnOpenJob` for `.whole_body`).
-/// The check applies to an open job only.
-fn fetchGatewayGet(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const u8, client: ?*std.http.Client, body_check: GatewayGetBodyCheck) !GetResult {
+/// open job, where a body shorter than its Content-Length is `error.HttpBodyCutOff`.
+fn fetchGatewayGet(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const u8, client: ?*std.http.Client) !GetResult {
     const default_url = try alloc.print("{s}{s}", .{ gatewayBaseUrl(), path });
     defer alloc.free(default_url);
     const url = try resolveE2eGatewayUrl(e2e_gateway_credits_url_env, default_url);
@@ -506,13 +502,10 @@ fn fetchGatewayGet(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const
         .response_writer = &out.writer,
         .redirect_behavior = .unhandled,
     };
-    std.debug.assert(client == null or body_check == .any_length);
     const result = if (client) |own|
         try fetchWithClient(own, options)
-    else if (body_check == .whole_body)
-        try fetchWholeBodyOnOpenJob(options)
     else
-        try fetchOnOpenJob(options);
+        try fetchWholeBodyOnOpenJob(options);
 
     return .{
         .status = result.status,
@@ -543,7 +536,7 @@ const GatewayGetOperation = struct {
     path: []const u8,
 
     fn run(self: *@This()) !GetResult {
-        return fetchGatewayGet(self.alloc, self.api_key, self.path, null, .whole_body);
+        return fetchGatewayGet(self.alloc, self.api_key, self.path, null);
     }
 };
 
