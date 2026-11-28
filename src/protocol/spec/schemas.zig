@@ -80,15 +80,15 @@ fn requireStringField(value: std.json.Value, file_name: []const u8, field_name: 
     return found.string;
 }
 
-test "requireField and requireStringField fail on a missing field, a non-object, and a non-string" {
+test "findField and findStringField fail on a missing field, a non-object, and a non-string" {
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"text\": \"x\", \"count\": 1}", .{});
     defer parsed.deinit();
-    try std.testing.expect((try requireField(parsed.value, "test.json", "count")) == .integer);
-    try std.testing.expectEqualStrings("x", try requireStringField(parsed.value, "test.json", "text"));
-    try std.testing.expectError(error.TestUnexpectedResult, requireField(parsed.value, "test.json", "missing"));
-    try std.testing.expectError(error.TestUnexpectedResult, requireField(.null, "test.json", "text"));
-    try std.testing.expectError(error.TestUnexpectedResult, requireStringField(parsed.value, "test.json", "count"));
-    try std.testing.expectError(error.TestUnexpectedResult, requireStringField(parsed.value, "test.json", "missing"));
+    try std.testing.expect((try findField(parsed.value, "count")) == .integer);
+    try std.testing.expectEqualStrings("x", try findStringField(parsed.value, "text"));
+    try std.testing.expectError(error.MissingField, findField(parsed.value, "missing"));
+    try std.testing.expectError(error.MissingField, findField(.null, "text"));
+    try std.testing.expectError(error.FieldNotString, findStringField(parsed.value, "count"));
+    try std.testing.expectError(error.MissingField, findStringField(parsed.value, "missing"));
 }
 
 /// Reports whether `values` is an object with `want` among its string values. ACP's `meta.json`
@@ -591,10 +591,20 @@ fn checkNamesTableAgainstAcp(table: []const u8, failure: *TableFailure) !usize {
     return checkNamesTable(table, agent_methods, client_methods, failure);
 }
 
-/// Expects `checkNamesTableAgainstAcp` to fail with `expected` on `table`.
+/// Expects `checkNamesTableAgainstAcp` to fail with `expected` on `table`. A row error must also name
+/// the failing row, which is the last row of each such table in these tests.
 fn expectNamesTableError(expected: anyerror, table: []const u8) !void {
     var failure: TableFailure = .{};
     try std.testing.expectError(expected, checkNamesTableAgainstAcp(table, &failure));
+    if (expected == error.TableTooLong or expected == error.TableHasNoRows) return;
+    try std.testing.expectEqualStrings(lastRow(table), failure.line);
+}
+
+/// Returns the last line of `table` that has text, without its line ending.
+fn lastRow(table: []const u8) []const u8 {
+    const trimmed = std.mem.trimEnd(u8, table, " \t\r\n");
+    const start = if (std.mem.findScalarLast(u8, trimmed, '\n')) |at| at + 1 else 0;
+    return trimmed[start..];
 }
 
 /// Prints why a table check failed. The test that calls the check prints it, because the checks print
@@ -721,6 +731,13 @@ test "a names table rejects a client method as the new name of a client to fx ro
 
 test "a names table rejects a blank old name" {
     try expectNamesTableError(error.MalformedTableRow, "| `  ` | client to fx, request | `_sh.fx/session/steer` | Adds text |");
+}
+
+test "checkNameRow rejects a blank old name made of spaces, tabs, or line endings" {
+    for ([_][]const u8{ "  ", "\t", "\r\n", " \t\r\n " }) |old| {
+        try std.testing.expectError(error.BlankOldName, checkNameRow(old, "_sh.fx/session/steer", "client to fx, request", .null, .null, &[_][]const u8{}, &[_][]const u8{}));
+    }
+    try checkNameRow("libfx/steer", "_sh.fx/session/steer", "client to fx, request", .null, .null, &[_][]const u8{}, &[_][]const u8{});
 }
 
 test "a names table rejects a standard ACP method renamed to itself" {
@@ -1121,6 +1138,11 @@ test "specSpanKind sorts the backticked spans of sh-fx.md" {
     try std.testing.expectEqual(SpecSpanKind.other, specSpanKind("session"));
 }
 
+fn expectNameScanError(expected: anyerror, doc: []const u8) !void {
+    var failure: NameScanFailure = .{};
+    try std.testing.expectError(expected, scanBacktickedNames(std.testing.allocator, doc, &failure));
+}
+
 test "the backticked name scan skips fenced code blocks but checks prose after them" {
     const backtick_in_fence =
         "Use `sh.fx/steering` here.\n" ++
@@ -1128,10 +1150,7 @@ test "the backticked name scan skips fenced code blocks but checks prose after t
         "{ \"sh.fx/example\": \"a`b\" }\n" ++
         "```\n" ++
         "Then `_sh.fx/Bad` breaks the rules.\n";
-    try std.testing.expectError(
-        error.TestUnexpectedResult,
-        checkBacktickedNames(std.testing.allocator, backtick_in_fence),
-    );
+    try expectNameScanError(error.BadName, backtick_in_fence);
 
     const bad_name_in_fence =
         "```\n" ++
@@ -1145,20 +1164,14 @@ test "the backticked name scan fails on an unmatched backtick instead of skippin
     const stray_backtick =
         "A stray ` here.\n" ++
         "Then `_sh.fx/Bad` breaks the rules.\n";
-    try std.testing.expectError(
-        error.TestUnexpectedResult,
-        checkBacktickedNames(std.testing.allocator, stray_backtick),
-    );
+    try expectNameScanError(error.UnmatchedBacktick, stray_backtick);
 
     const indented_fence =
         "   ```\n" ++
         "{ \"a\": \"`\" }\n" ++
         "   ```\n" ++
         "Then `_sh.fx/Bad` breaks the rules.\n";
-    try std.testing.expectError(
-        error.TestUnexpectedResult,
-        checkBacktickedNames(std.testing.allocator, indented_fence),
-    );
+    try expectNameScanError(error.BadName, indented_fence);
 }
 
 test "the backticked name scan checks names after a fenced block that holds one backtick" {
@@ -1172,14 +1185,13 @@ test "the backticked name scan checks names after a fenced block that holds one 
 
 test "the backticked name scan checks a padded span as Markdown shows it, without its spaces" {
     // Markdown drops the space at each end of a code span, so ` sh.fx/BadName ` shows sh.fx/BadName.
+    var failure: NameScanFailure = .{};
     try std.testing.expectError(
-        error.TestUnexpectedResult,
-        checkBacktickedNames(std.testing.allocator, "Then ` sh.fx/BadName ` breaks the rules.\n"),
+        error.BadName,
+        scanBacktickedNames(std.testing.allocator, "Then ` sh.fx/BadName ` breaks the rules.\n", &failure),
     );
-    try std.testing.expectError(
-        error.TestUnexpectedResult,
-        checkBacktickedNames(std.testing.allocator, "Then `\t_sh.fx/session/Bad\t` breaks the rules.\n"),
-    );
+    try std.testing.expectEqualStrings("sh.fx/BadName", failure.span);
+    try expectNameScanError(error.BadName, "Then `\t_sh.fx/session/Bad\t` breaks the rules.\n");
     try std.testing.expectEqual(
         @as(usize, 2),
         try checkBacktickedNames(std.testing.allocator, "Use ` sh.fx/steering ` and ` _sh.fx/session/steer ` here.\n"),
@@ -1197,28 +1209,19 @@ test "the backticked name scan checks whitespace that Markdown keeps in a code s
         "Then ` sh.fx/steering` here.\n",
         "Then `  sh.fx/steering  ` here.\n",
         "Then `\tsh.fx/steering\t` here.\n",
-    }) |doc| try std.testing.expectError(error.TestUnexpectedResult, checkBacktickedNames(std.testing.allocator, doc));
+    }) |doc| try expectNameScanError(error.BadName, doc);
 }
 
 test "the backticked name scan reads line endings at the ends of a code span as spaces" {
-    try std.testing.expectError(
-        error.TestUnexpectedResult,
-        checkBacktickedNames(std.testing.allocator, "Then `\nsh.fx/BadName\n` breaks the rules.\n"),
-    );
+    try expectNameScanError(error.BadName, "Then `\nsh.fx/BadName\n` breaks the rules.\n");
     try std.testing.expectEqual(@as(usize, 1), try checkBacktickedNames(std.testing.allocator, "Use `\nsh.fx/steering\n` here.\n"));
     try std.testing.expectEqual(@as(usize, 0), try checkBacktickedNames(std.testing.allocator, "The prefix ` sh.fx/ ` is skipped.\n"));
 }
 
 test "the backticked name scan reads a double-backtick code span as one span" {
-    try std.testing.expectError(
-        error.TestUnexpectedResult,
-        checkBacktickedNames(std.testing.allocator, "Then ``sh.fx/BadName`` breaks the rules.\n"),
-    );
+    try expectNameScanError(error.BadName, "Then ``sh.fx/BadName`` breaks the rules.\n");
     try std.testing.expectEqual(@as(usize, 1), try checkBacktickedNames(std.testing.allocator, "Use ``a`b`` and `sh.fx/steering` here.\n"));
-    try std.testing.expectError(
-        error.TestUnexpectedResult,
-        checkBacktickedNames(std.testing.allocator, "A stray `` run is never closed.\n"),
-    );
+    try expectNameScanError(error.UnmatchedBacktick, "A stray `` run is never closed.\n");
 }
 
 test "a fenced block that is never closed fails the backticked name scan" {
@@ -1228,10 +1231,7 @@ test "a fenced block that is never closed fails the backticked name scan" {
         "never closed\n" ++
         "Then `_sh.fx/Bad` and a stray ` here.\n";
     try std.testing.expectError(error.UnclosedFence, proseOutsideFences(std.testing.allocator, unclosed_fence));
-    try std.testing.expectError(
-        error.TestUnexpectedResult,
-        checkBacktickedNames(std.testing.allocator, unclosed_fence),
-    );
+    try expectNameScanError(error.UnclosedFence, unclosed_fence);
 }
 
 test "the Schema section lists each type of sh-fx.schema.json once" {
