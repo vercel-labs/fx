@@ -3404,8 +3404,12 @@ test "sandbox_team and sandbox_project parse, merge, and refuse what is not a Ve
 
     try std.testing.expectError(error.InvalidSandboxTeamType, parseSettingsJson(alloc, "{\"sandbox_team\":5}"));
     try std.testing.expectError(error.InvalidSandboxTeamValue, parseSettingsJson(alloc, "{\"sandbox_team\":\"\"}"));
+    try std.testing.expectError(error.InvalidSandboxTeamValue, parseSettingsJson(alloc, "{\"sandbox_team\":\".\"}"));
+    try std.testing.expectError(error.InvalidSandboxTeamValue, parseSettingsJson(alloc, "{\"sandbox_team\":\"..\"}"));
     try std.testing.expectError(error.InvalidSandboxTeamValue, parseSettingsJson(alloc, "{\"sandbox_team\":\"a b\"}"));
     try std.testing.expectError(error.InvalidSandboxTeamValue, parseSettingsJson(alloc, "{\"sandbox_team\":\"acme/evil\"}"));
+    try std.testing.expectError(error.InvalidSandboxProjectValue, parseSettingsJson(alloc, "{\"sandbox_project\":\".\"}"));
+    try std.testing.expectError(error.InvalidSandboxProjectValue, parseSettingsJson(alloc, "{\"sandbox_project\":\"..\"}"));
     const long_name: []const u8 = &@as([101]u8, @splat('a'));
     const too_long = try alloc.print("{{\"sandbox_team\":\"{s}\"}}", .{long_name});
     defer alloc.free(too_long);

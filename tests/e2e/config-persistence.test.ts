@@ -1731,6 +1731,10 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         ]);
         const tooLong = await runFx(["config", "set", "sandbox_project", "a".repeat(101)], { cwd, env });
         expect(tooLong.code).toBe(2);
+        const dotTeam = await runFx(["config", "set", "sandbox_team", ".."], { cwd, env });
+        expect(dotTeam.code).toBe(2);
+        const dotProj = await runFx(["config", "set", "sandbox_project", "."], { cwd, env });
+        expect(dotProj.code).toBe(2);
         expect(settings()).toEqual({ sandbox_team: "acme" });
 
         const unset = await runFx(["config", "unset", "sandbox_team"], { cwd, env });

@@ -320,7 +320,7 @@ test "the settings.json schema bounds sandbox names to Vercel name characters" {
         try std.testing.expectEqualStrings("string", schema.get("type").?.string);
         try std.testing.expectEqual(@as(i64, 1), schema.get("minLength").?.integer);
         try std.testing.expectEqual(@as(i64, settings_keys.max_resource_name_bytes), schema.get("maxLength").?.integer);
-        try std.testing.expectEqualStrings(settings_keys.resource_name_pattern, schema.get("pattern").?.string);
+        try std.testing.expectEqualStrings("^(?:[.]*[A-Za-z0-9_-][A-Za-z0-9._-]*|[.]{3,})$", schema.get("pattern").?.string);
     }
 }
 
