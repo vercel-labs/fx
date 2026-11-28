@@ -1,6 +1,7 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
+const app_commands = @import("app_commands.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
@@ -1811,6 +1812,7 @@ pub fn Bindings(comptime App: type) type {
                 // kept as the draft.
                 if (comptime @hasField(App, "input_runtime")) {
                     if (comptime @hasDecl(InputRuntime, "cancelEffortMenu")) _ = app.input_runtime.cancelEffortMenu(app.alloc, "worker_model_picker");
+                    if (comptime @hasField(InputRuntime, "usage_menu")) app_commands.Handlers(App).closeUsageMenu(app, "worker_model_picker");
                     app.input_runtime.stashModelPickerDraft();
                 }
                 try input_completion_runtime.CompletionRuntime(App).openCurrentModelPicker(app);
