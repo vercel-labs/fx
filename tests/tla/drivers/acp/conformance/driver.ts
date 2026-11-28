@@ -279,15 +279,8 @@ async function stopReasons(fxBin: string, helpers: Helpers): Promise<StopObserva
     { mode: "full-access", probe: true, keeps: ["tool_1"] },
   );
 
-  // A failed turn fx leaves out: HTTP 400 on the first request, and a stream
-  // that breaks inside a tool call before any call ran.
+  // A failed turn fx leaves out: HTTP 400 on the first request. There is no broken-stream case: ACP retries a dropped stream without a cap (recovery.zig retry_budget_ms, Recovery.tla BudgetEnds), so it never ends the turn.
   await single("first-400", "dropped_failure", [badRequest(), next()], { probe: true });
-  const brokenSearch = () => new Response(
-    `data: ${JSON.stringify({ type: "tool-input-start", id: "search_open", toolName: "exa_search" })}\n\n`
-      + `data: ${JSON.stringify({ type: "tool-input-delta", id: "search_open", delta: "{\"query\":" })}\n\n`,
-    { headers: { "content-type": "text/event-stream" } },
-  );
-  await single("broken-search", "dropped_failure", [...Array.from({ length: 12 }, brokenSearch), next()], { probe: true, keeps: ["search_open"] });
 
   // A cancel while the model is still answering.
   {
