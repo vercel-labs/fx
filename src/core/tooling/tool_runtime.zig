@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const toolbox = @import("toolbox.zig");
 const execution_memory = @import("../agent/execution_memory.zig");
 const observation = @import("../agent/runtime/observation.zig");
@@ -1133,7 +1134,7 @@ const McpCallBridgeState = struct {
             .context = @ptrCast(self),
             .authorize_fn = authorizeBridgeCall,
             .authorize_file_fn = if (comptime tool_bridge.supported) (if (self.file_ops) authorizeBridgeFile else null) else null,
-            .authorize_bash_tool_fn = if (comptime tool_bridge.supported) (if (self.file_ops) authorizeBridgeBashTool else null) else null,
+            .authorize_bash_tool_fn = if (comptime tool_bridge.supported and build_options.builtin_tools) (if (self.file_ops) authorizeBridgeBashTool else null) else null,
             .call_fn = runBridgeCall,
             .lookup_fn = lookupBridge,
         };
@@ -2528,7 +2529,10 @@ fn runBridgeCall(
             const authority: *BridgeAuthority = @ptrCast(@alignCast(prepared));
             return switch (authority.*) {
                 .file => |*file_auth| runBridgeFileCall(state.runtime, arena, request_id, file_auth, cancel),
-                .bash_tool => |*tool_auth| runBridgeBashToolCall(tool_auth.ctx, arena, request_id, tool_auth.operation, tool_auth.tool_call, tool_auth.refusal, tool_auth.usage, tool_auth.images, tool_auth.execution_authority, cancel),
+                .bash_tool => |*tool_auth| if (comptime build_options.builtin_tools)
+                    runBridgeBashToolCall(tool_auth.ctx, arena, request_id, tool_auth.operation, tool_auth.tool_call, tool_auth.refusal, tool_auth.usage, tool_auth.images, tool_auth.execution_authority, cancel)
+                else
+                    .{ .status = .failed, .bytes = mcp_call_capability.file_tool_unavailable_text },
             };
         }
     }
