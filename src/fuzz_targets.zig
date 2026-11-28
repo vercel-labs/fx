@@ -11,6 +11,8 @@ test {
     _ = @import("core/agent/assistant_presentation.zig");
     _ = @import("core/agent/presentation/inline_render.zig");
     _ = @import("core/auth/credentials.zig");
+    _ = @import("core/auth/google_oauth.zig");
+    _ = @import("core/auth/google_session.zig");
     _ = @import("core/auth/pending_revocation.zig");
     _ = @import("core/auth/oauth_session.zig");
     _ = @import("core/agent/runtime/execution_memory.zig");
@@ -82,6 +84,8 @@ test {
     _ = @import("core/workspace/tool_files.zig");
     _ = @import("gateway/chat_completions_protocol.zig");
     _ = @import("gateway/client.zig");
+    _ = @import("gateway/gemini_errors.zig");
+    _ = @import("gateway/gemini_interactions_protocol.zig");
     _ = @import("gateway/openai_codex.zig");
     _ = @import("gateway/responses_protocol.zig");
     _ = @import("gateway/sse.zig");
@@ -100,10 +104,12 @@ test {
     _ = @import("ui/transcript/transcript_window_fuzz.zig");
     _ = @import("core/runner/vercel/vercel.zig");
     _ = @import("core/runner/config.zig");
+    _ = @import("core/runner/consent.zig");
     _ = @import("core/runner/vercel/api.zig");
     _ = @import("core/runner/vercel/bring_back.zig");
     _ = @import("core/runner/vercel/credentials.zig");
     _ = @import("core/runner/vercel/exec.zig");
     _ = @import("core/runner/vercel/isolated.zig");
     _ = @import("core/runner/vercel/sandbox.zig");
+    _ = @import("core/input/paste_framing.zig");
 }
