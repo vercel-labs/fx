@@ -5853,7 +5853,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "a resize after resuming such a transcript reprints it until the next turn ends",
+  "a resize after resuming such a transcript still reprints it after the next turn ends",
   async () => {
     const reply = "PICKER_COMPACTED_AFTER_RESUME";
     const fixture = compactedSessionFixture([reply]);
@@ -5866,8 +5866,7 @@ test.skipIf(!tmuxAvailable())(
       active = await resumeFromPicker(fixture);
       await active.waitForPane((value) => stripAnsi(value).includes(tail), TIMEOUT);
       // A resize clears the screen and its scrollback and reprints what the
-      // transcript holds. Before the next turn ends, that is still the cycle
-      // before the compaction.
+      // transcript holds. Before the next turn ends, that is the resumed cycle.
       await active.resizeWindow(120, 32, 500);
       const resized = stripAnsi(
         await active.waitForStableScrollback(
@@ -5881,20 +5880,21 @@ test.skipIf(!tmuxAvailable())(
       }
       expect(stripAnsi(await active.capturePane())).toContain(tail);
 
-      // After the next turn ends, the cycle leaves memory, and the next
-      // resize reprints only what came after the compaction.
+      // Under current-session retention (L1, L18, L22), the resumed cycle stays
+      // in memory after the next turn ends and a resize still reprints all of it.
       await active.sendText("Give a short answer after the resume.");
       await active.waitForPane((pane) => pane.includes(reply) && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
       await active.resizeWindow(100, 32, 500);
       const after = stripAnsi(
         await active.waitForStableScrollback(
-          (value) => stripAnsi(value).includes(reply) && !stripAnsi(value).includes(rows[0]!),
+          (value) => stripAnsi(value).includes(reply) && stripAnsi(value).includes(tail),
           TIMEOUT,
           500,
         ),
       );
-      expect(countOccurrences(after, reply)).toBe(1);
-      expect(countOccurrences(after, rows[0]!)).toBe(0);
+      for (const row of [...rows, tail, reply]) {
+        expect(countOccurrences(after, row)).toBe(1);
+      }
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd()).toBe(true);
       await active.kill();
@@ -8365,7 +8365,6 @@ test.skipIf(!tmuxAvailable())(
     // typed during the command is steering that waits behind it, so it sits in
     // the queue (the `┋` row) until the test releases the command.
     const releaseFifo = join(root, "release-queued-tool");
-    execFileSync("mkfifo", [releaseFifo]);
     const command = `read -r _ < ${JSON.stringify(releaseFifo)}; printf QUEUE_TOOL_DONE`;
     const gateway = startDynamicFakeGateway(async (body) => {
       if (body.includes("QUEUE_TOOL_DONE")) {
@@ -8384,6 +8383,7 @@ test.skipIf(!tmuxAvailable())(
     const relaunched = () => existsSync(argvLogPath) && readFileSync(argvLogPath, "utf8").includes("\t--upgrade-relaunch");
 
     try {
+      execFileSync("mkfifo", [releaseFifo]);
       writeFileSync(stderrPath, "");
       active = await TmuxSession.create({
         cmd: shellQuote(installedFx),
@@ -9362,7 +9362,6 @@ test.skipIf(!tmuxAvailable())(
     mkdirSync(home);
     mkdirSync(workspace);
     mkdirSync(installDir);
-    execFileSync("mkfifo", [releaseFifo]);
     const workspaceRoot = realpathSync(workspace);
     const installedFx = join(installDir, "fx");
     copyFileSync(FX_BIN, installedFx);
@@ -9377,6 +9376,7 @@ test.skipIf(!tmuxAvailable())(
     let active: TmuxSession | null = null;
 
     try {
+      execFileSync("mkfifo", [releaseFifo]);
       writeFileSync(stderrPath, "");
       active = await TmuxSession.create({
         cmd: shellQuote(installedFx),
@@ -9492,7 +9492,7 @@ test.skipIf(!tmuxAvailable())(
         250,
       );
       expect(relaunched()).toBe(false);
-      expect(await active.capturePane()).not.toContain("fx restarts for the upgrade");
+      expect(await active.capturePane()).not.toContain("fx restarts for the update");
 
       const version = (await runFx(["--version"])).stdout.trim();
       releaseTurn();

@@ -144,6 +144,11 @@ function pickerRows(grid: string[]): string[] {
   return grid.slice(rules[0]! + 1, rules[1]!).map((line) => line.trim()).filter(Boolean);
 }
 
+// The @ menu rows without the notice of a stale selection.
+function pickerChoices(pane: string): string[] {
+  return pickerRows(pane.split("\n")).filter((row) => !row.startsWith("Selection unavailable"));
+}
+
 function composerTextFromPane(pane: string): string {
   return pane.split("\n")
     .filter(isComposerLine)
@@ -1050,6 +1055,12 @@ describe("@ file picker", () => {
         await active.sendLiteral("Review @nested/deep");
         await active.waitForText("nested/deep/", TIMEOUT);
         await active.sendKeys("Tab");
+        // A file index adoption can hold the input pass, so the key may land
+        // after a fixed pause. Wait for the frame that shows its result.
+        await active.waitForPane(
+          (pane) => composerTextFromPane(pane) === "Review @nested/deep/",
+          TIMEOUT,
+        );
         acceptedDirectoryPrompt = await composerPlainText(active);
         expect(acceptedDirectoryPrompt).toBe("Review @nested/deep/");
         normalProofFrame = await active.capturePane();
@@ -1068,10 +1079,16 @@ describe("@ file picker", () => {
           "file picker Enter consumed selected=true",
           2,
         );
-        expect([
+        // The trace line comes before the frame that shows the chosen path.
+        const duplicateChoices = [
           "@duplicate-a/shared-profile.txt",
           "@duplicate-b/shared-profile.txt",
-        ]).toContain(await composerPlainText(active));
+        ];
+        await active.waitForPane(
+          (pane) => duplicateChoices.includes(composerTextFromPane(pane)),
+          TIMEOUT,
+        );
+        expect(duplicateChoices).toContain(await composerPlainText(active));
 
         await clearComposer(active);
         await active.sendLiteral("@stale-kind-file");
@@ -1085,12 +1102,23 @@ describe("@ file picker", () => {
         await waitForFileSlice(current.tracePath, staleFileTraceOffset, [
           "file index generation adopted",
         ]);
-        await active.waitForText("stale-kind-file.txt/", TIMEOUT);
+        // The query's first frame can still show the old file row. Then the
+        // refreshed rows no longer hold the selected row, the picker marks the
+        // selection stale, and Enter waits for a choice. Down chooses the only
+        // row in both cases.
+        await active.waitForPane(
+          (pane) => pickerChoices(pane).join("\n") === "stale-kind-file.txt/",
+          TIMEOUT,
+        );
         const refreshedFileTraceOffset = readFileSync(current.tracePath, "utf8").length;
-        await active.sendKeys("Enter");
+        await active.sendKeys("Down Enter");
         await waitForFileSlice(current.tracePath, refreshedFileTraceOffset, [
           "file picker Enter consumed selected=true",
         ]);
+        await active.waitForPane(
+          (pane) => composerTextFromPane(pane).includes("@stale-kind-file.txt/"),
+          TIMEOUT,
+        );
         expect(await composerPlainText(active)).toContain("@stale-kind-file.txt/");
 
         await clearComposer(active);
@@ -1108,14 +1136,26 @@ describe("@ file picker", () => {
         await waitForFileSlice(current.tracePath, staleDirectoryTraceOffset, [
           "file index generation adopted",
         ]);
+        // The adopted index reaches the picker only at the next frame commit,
+        // and a key sent before it acts on the old flip-kind-dir/ rows. Wait
+        // until only the refreshed file row is painted; Down chooses it when
+        // the selection went stale, as above.
+        await active.waitForPane(
+          (pane) => pickerChoices(pane).join("\n") === "flip-kind-dir",
+          TIMEOUT,
+        );
         const refreshedDirectoryTraceOffset = readFileSync(
           current.tracePath,
           "utf8",
         ).length;
-        await active.sendKeys("Enter");
+        await active.sendKeys("Down Enter");
         await waitForFileSlice(current.tracePath, refreshedDirectoryTraceOffset, [
           "file picker Enter consumed selected=true",
         ]);
+        await active.waitForPane(
+          (pane) => composerTextFromPane(pane) === "@flip-kind-dir",
+          TIMEOUT,
+        );
         expect(await composerPlainText(active)).toBe("@flip-kind-dir");
 
         await clearComposer(active);

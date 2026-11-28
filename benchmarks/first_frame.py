@@ -27,6 +27,7 @@ import math
 import os
 import re
 import select
+import signal
 import struct
 import subprocess
 import sys
@@ -113,7 +114,13 @@ def run_once(binary, cwd, env, window_s, marker, rows, cols, background_reply=Tr
             exited = time.perf_counter()
             break
         if eof_sent is not None and time.perf_counter() - eof_sent > 10:
-            proc.kill()
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
             _, status, rusage = os.wait4(proc.pid, 0)
             exited = time.perf_counter()
             status = -9

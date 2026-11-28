@@ -9,7 +9,10 @@ const lab = @import("lab.zig");
 const script_default_segment_bytes: usize = 4096;
 const script_default_sync_ms: u32 = 60_000;
 const max_script_scan_retries: usize = 5;
-const wake_state_waiting: u32 = 2;
+
+fn validPayloadBytes(bytes: usize) bool {
+    return bytes >= lab.min_payload_bytes and bytes <= fr.format.max_payload_bytes;
+}
 const max_wait_recorder_yields: usize = 1_000_000;
 
 const ScriptAction = struct {
@@ -45,14 +48,16 @@ const SegObservation = struct {
     dropped: u64,
 };
 
+/// The eviction summary, reported once when any segment was evicted.
 const GapObservation = struct {
     name: []const u8,
-    instance: u64,
-    index: u64,
+    segments: u64,
     events: u64,
     frames: u64,
-    bytes: u64,
-    unreadable: bool,
+    dropped: u64,
+    missing: u64,
+    torn: u64,
+    unreadable: u64,
 };
 
 const ScriptObservation = struct {
@@ -75,15 +80,6 @@ const ScriptObservation = struct {
     @"error": ?[]const u8 = null,
 };
 
-const GapDetailJson = struct {
-    reason: []const u8 = "",
-    instance: u64 = 0,
-    index: u64 = 0,
-    events: u64 = 0,
-    frames: u64 = 0,
-    bytes: u64 = 0,
-};
-
 const ScriptSession = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -91,7 +87,7 @@ const ScriptSession = struct {
     rec: ?*fr.Recorder = null,
     instance: u64 = 1,
     segment_bytes: usize = script_default_segment_bytes,
-    max_session_bytes: u64 = lab.default_max_session_bytes,
+    max_session_bytes: u64 = fr.default_max_session_bytes,
     sync_ms: u32 = script_default_sync_ms,
     payload_bytes: usize = lab.default_payload_bytes,
     fail_prealloc: bool = false,
@@ -130,24 +126,9 @@ fn parseFailPreallocMode(action: ScriptAction) !bool {
     return error.InvalidFailPreallocMode;
 }
 
-fn parseSegName(name: []const u8) ?struct { instance: u64, index: u64, sealed: bool } {
-    const sealed = std.mem.endsWith(u8, name, ".seg");
-    const open = std.mem.endsWith(u8, name, ".open");
-    if (!sealed and !open) return null;
-    const suffix_len: usize = if (sealed) 4 else 5;
-    const stem = name[0 .. name.len - suffix_len];
-    const dash = std.mem.findScalar(u8, stem, '-') orelse return null;
-    if (dash != 16) return null;
-    const instance = std.fmt.parseInt(u64, stem[0..dash], 16) catch return null;
-    const index = std.fmt.parseInt(u64, stem[dash + 1 ..], 10) catch return null;
-    return .{ .instance = instance, .index = index, .sealed = sealed };
-}
-
 fn emitOneScriptEvent(session: *ScriptSession, tid: u32, payload_bytes: usize) !void {
     const rec = session.rec orelse return error.NotRunning;
-    if (payload_bytes < lab.min_payload_bytes or payload_bytes > fr.format.max_payload_bytes) {
-        return error.InvalidPayloadBytes;
-    }
+    if (!validPayloadBytes(payload_bytes)) return error.InvalidPayloadBytes;
     const buf = try session.gpa.alloc(u8, payload_bytes);
     defer session.gpa.free(buf);
     @memset(buf[lab.min_payload_bytes..], 0xA5);
@@ -256,7 +237,7 @@ fn executeScriptAction(session: *ScriptSession, action: ScriptAction) ?[]const u
         const enabled = parseFailPreallocMode(action) catch return "invalid fail_prealloc mode";
         session.fail_prealloc = enabled;
         if (session.rec) |rec| {
-            rec.inner.fail_prealloc_from_index = if (enabled) 0 else null;
+            rec.inner.setFailPreallocFromIndex(if (enabled) 0 else null);
         }
         return null;
     }
@@ -287,6 +268,7 @@ fn executeScriptAction(session: *ScriptSession, action: ScriptAction) ?[]const u
         if (thread_count == 0 or thread_count > 2) return "invalid burst threads";
         const events_per_thread = action.events_per_thread orelse 4;
         const pbytes = action.payload_bytes orelse session.payload_bytes;
+        if (!validPayloadBytes(pbytes)) return "invalid payload_bytes";
         const delay_us = action.delay_us orelse 0;
 
         var progress: ?lab.ProgressMap = if (action.progress_path) |p|
@@ -299,7 +281,6 @@ fn executeScriptAction(session: *ScriptSession, action: ScriptAction) ?[]const u
         var started_counter: std.atomic.Value(u64) = .init(0);
         var threads: [2]std.Thread = undefined;
         var spawned: usize = 0;
-        errdefer for (threads[0..spawned]) |t| t.join();
 
         while (spawned < thread_count) : (spawned += 1) {
             const tid: u32 = @intCast(spawned);
@@ -318,7 +299,11 @@ fn executeScriptAction(session: *ScriptSession, action: ScriptAction) ?[]const u
                 .completed_slot = if (progress) |*pm| pm.slotFor(tid * 2 + 1) else null,
                 .started_counter = &started_counter,
                 .signal_after_started = action.signal_after_started,
-            }}) catch |err| return @errorName(err);
+            }}) catch |err| {
+                // The workers already started must finish before the progress map closes.
+                for (threads[0..spawned]) |t| t.join();
+                return @errorName(err);
+            };
         }
         for (threads[0..spawned]) |t| t.join();
         session.emitted_count += @as(u64, thread_count) * events_per_thread;
@@ -339,7 +324,7 @@ fn waitForRecorderParked(rec: *fr.Recorder) !void {
     var yields: usize = 0;
     while (yields < max_wait_recorder_yields) : (yields += 1) {
         if (rec.inner.stopping.load(.acquire)) return;
-        if (rec.inner.wake_state.load(.acquire) == wake_state_waiting) return;
+        if (rec.inner.wake_state.load(.acquire) == fr.wake_state_waiting) return;
         try std.Thread.yield();
     }
     return error.RecorderNotParked;
@@ -353,14 +338,16 @@ fn scanScriptFolder(
     segments: *std.ArrayList(SegObservation),
     gaps: *std.ArrayList(GapObservation),
 ) !void {
+    var summary = try fr.gaps.Summary.loadOrFresh(session.gpa, session.dir, session.io);
+    defer summary.deinit(session.gpa);
+
     var it = session.dir.iterate();
     while (try it.next(session.io)) |entry| {
-        if (entry.kind != .file and entry.kind != .unknown) continue;
-        if (parseSegName(entry.name)) |meta| {
-            const bytes = lab.readFileBytes(session.gpa, session.dir, session.io, entry.name, null) catch |err| {
-                if (err == error.FileNotFound) return err;
-                return err;
-            };
+        if (!fr.segment.mayBeRegularFile(entry.kind)) continue;
+        if (fr.segment.parseSegmentName(entry.name)) |meta| {
+            // A segment the summary counts is not live, even while its file remains.
+            if (summary.skips(meta.instance, meta.index)) continue;
+            const bytes = try fr.segment.readFileBounded(session.gpa, session.dir, session.io, entry.name, fr.segment.max_file_bytes);
             defer session.gpa.free(bytes);
 
             var res = fr.read(session.gpa, bytes) catch |err| {
@@ -385,23 +372,19 @@ fn scanScriptFolder(
                 .overflowed = res.overflowed,
                 .dropped = res.dropped,
             });
-        } else if (std.mem.startsWith(u8, entry.name, "gap-") and std.mem.endsWith(u8, entry.name, ".json")) {
-            const bytes = lab.readFileBytes(session.gpa, session.dir, session.io, entry.name, lab.max_gap_file_bytes) catch |err| {
-                if (err == error.FileNotFound) return err;
-                return err;
-            };
-            defer session.gpa.free(bytes);
-            const gap = try std.json.parseFromSliceLeaky(GapDetailJson, scratch, bytes, .{ .ignore_unknown_fields = true });
-            try gaps.append(scratch, .{
-                .name = try scratch.dupe(u8, entry.name),
-                .instance = gap.instance,
-                .index = gap.index,
-                .events = gap.events,
-                .frames = gap.frames,
-                .bytes = gap.bytes,
-                .unreadable = std.mem.eql(u8, gap.reason, fr.gap_reason_unreadable),
-            });
         }
+    }
+    if (summary.segments > 0) {
+        try gaps.append(scratch, .{
+            .name = fr.gaps.file_name,
+            .segments = summary.segments,
+            .events = summary.totals.events,
+            .frames = summary.totals.frames,
+            .dropped = summary.totals.dropped,
+            .missing = summary.totals.missing,
+            .torn = summary.totals.torn,
+            .unreadable = summary.unreadable,
+        });
     }
 }
 
@@ -444,13 +427,6 @@ fn writeScriptObservation(
 
     std.mem.sort(SegObservation, segments.items, {}, struct {
         fn lessThan(_: void, a: SegObservation, b: SegObservation) bool {
-            if (a.instance != b.instance) return a.instance < b.instance;
-            return a.index < b.index;
-        }
-    }.lessThan);
-
-    std.mem.sort(GapObservation, gaps.items, {}, struct {
-        fn lessThan(_: void, a: GapObservation, b: GapObservation) bool {
             if (a.instance != b.instance) return a.instance < b.instance;
             return a.index < b.index;
         }
@@ -530,16 +506,24 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) !void {
     }
 }
 
-test "parseSegName parses open and sealed segment file names" {
-    const open = parseSegName("000000000000002a-00000003.open").?;
-    try testing.expectEqual(@as(u64, 0x2a), open.instance);
-    try testing.expectEqual(@as(u64, 3), open.index);
-    try testing.expect(!open.sealed);
+test "a burst whose payload cannot hold its header is refused, not run" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // The session closes its own handle, so it gets a second one and `tmp` closes the first.
+    var session: ScriptSession = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .dir = try tmp.dir.openDir(testing.io, ".", .{ .iterate = true }),
+    };
+    defer session.deinit();
 
-    const sealed = parseSegName("000000000000002a-00000004.seg").?;
-    try testing.expectEqual(@as(u64, 0x2a), sealed.instance);
-    try testing.expectEqual(@as(u64, 4), sealed.index);
-    try testing.expect(sealed.sealed);
-
-    try testing.expect(parseSegName("gap-000000000000002a-00000000.json") == null);
+    try testing.expectEqual(@as(?[]const u8, null), executeScriptAction(&session, .{
+        .op = "start",
+        .segment_bytes = 4096,
+        .instance = 0x5405,
+    }));
+    try testing.expectEqualStrings("invalid payload_bytes", executeScriptAction(&session, .{
+        .op = "burst",
+        .payload_bytes = 1,
+    }).?);
 }

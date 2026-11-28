@@ -1,8 +1,7 @@
 //! Pure layouts of a flight recorder segment: the 64-byte segment header, the
 //! frame header, the commit trailer, and the packed cursor word. No I/O, no
 //! clock, no allocation. Integers are little-endian and every offset is
-//! 8-byte aligned. The spec `docs/flight-recorder/slice2-spec.md` defines
-//! each value here.
+//! 8-byte aligned. The tests in this file pin each offset and each value.
 
 const std = @import("std");
 const testing = std.testing;

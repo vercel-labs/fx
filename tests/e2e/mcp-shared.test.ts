@@ -168,7 +168,7 @@ async function waitFor(label: string, predicate: () => boolean, timeoutMs = 20_0
 
 /** Every owner process for `fxHome`, by its arguments. */
 function ownerPids(fxHome: string): number[] {
-  const listed = Bun.spawnSync(["ps", "-eo", "pid,stat,args"]).stdout.toString();
+  const listed = Bun.spawnSync(["ps", "-ww", "-eo", "pid,stat,args"]).stdout.toString();
   const found: number[] = [];
   for (const line of listed.split("\n")) {
     if (!line.includes(OWNER_MARK) || !line.includes(fxHome)) continue;
