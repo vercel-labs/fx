@@ -270,6 +270,21 @@ var test_cancel_watcher_waiting: ?*std.Io.Event = null;
 var test_open_poll_ms: ?i64 = null;
 /// Waits `waitForOpen` began while its open still ran.
 var test_open_waits_while_running: std.atomic.Value(u32) = .init(0);
+/// How long a test waits for a wait it expects to begin or end before it fails.
+const test_open_wait_limit_ms: i64 = 3_000;
+const test_open_wait_limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(test_open_wait_limit_ms), .clock = .awake } };
+
+/// Yields until `OpenJob.waitForOpen` began a wait, for at most
+/// `test_open_wait_limit_ms`. Returns whether it began one.
+fn openWaitBeganForTest() bool {
+    const give_up_ms = io_mod.milliTimestamp() + test_open_wait_limit_ms;
+    while (test_open_waits_while_running.load(.monotonic) == 0) {
+        if (io_mod.milliTimestamp() >= give_up_ms) return false;
+        // A failed yield only checks the count once more.
+        std.Thread.yield() catch {};
+    }
+    return true;
+}
 
 pub const StreamResult = struct {
     status: std.http.Status,
@@ -3333,10 +3348,13 @@ test "gateway cancel watcher wakes when done is set without finishing its poll" 
     var watcher_waiting: std.Io.Event = .unset;
     test_cancel_watcher_waiting = &watcher_waiting;
     const thread = try spawn_gateway_cancel_watcher(&done, &cancel, null, null, stream);
-    watcher_waiting.waitUncancelable(zio);
+    // A plain test thread is never cancelled, and a timeout leaves the check
+    // below to fail after the watcher is stopped.
+    watcher_waiting.waitTimeout(zio, test_open_wait_limit) catch {};
     const started_ms = io_mod.milliTimestamp();
     done.set(zio);
     thread.join();
+    try std.testing.expect(watcher_waiting.isSet());
     try std.testing.expect(io_mod.milliTimestamp() - started_ms < 1000);
 }
 
@@ -13046,6 +13064,63 @@ test "waitForOpen returns when the open finishes, not at the next poll" {
     try std.testing.expect(elapsed_ms < 5_000);
     // Fails the old loop, which slept a fixed 2 ms and never read the poll hook.
     try std.testing.expect(test_open_waits_while_running.load(.monotonic) <= 3);
+    try waitForOpenJobs(pool);
+}
+
+test "waitForOpen in a cancelled task walks away at once, and the job's thread frees it later" {
+    const Guard = struct {
+        fn run(lookup: *StuckLookupOpen, cancel_returned: *std.Io.Event) void {
+            // Holds the lookup until the cancel returned. A plain thread is never
+            // cancelled, and a cancel that waits for the open times out here and
+            // still releases it, so the elapsed check fails instead of hanging.
+            cancel_returned.waitTimeout(io_mod.getIo(), test_open_wait_limit) catch {};
+            lookup.release.store(true, .seq_cst);
+        }
+    };
+    const poll_ms = 500;
+    const Task = struct {
+        fn run(pool: *http_pool.HttpPool, url: []const u8, lookup: *StuckLookupOpen) anyerror!OpenedRequest {
+            var cancel_flag = std.atomic.Value(bool).init(false);
+            // Ends the wait of code that ignores the cancel, so the test fails
+            // instead of hanging.
+            var epoch = ConnectionSetupEpoch.init(.{ .timeout_ms = 2_000 });
+            var reused = false;
+            return openGatewayRequestBounded(pool, try std.Uri.parse(url), .{}, lookup.override(), &epoch, &cancel_flag, &reused);
+        }
+    };
+    const zio = io_mod.getIo();
+    test_open_poll_ms = poll_ms;
+    defer test_open_poll_ms = null;
+    test_open_waits_while_running.store(0, .monotonic);
+    var fixture: PooledOpenFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const pool = &fixture.pool;
+    var stuck: StuckLookupOpen = .{};
+    var cancel_returned: std.Io.Event = .unset;
+    const guard = try std.Thread.spawn(.{}, Guard.run, .{ &stuck, &cancel_returned });
+    defer {
+        cancel_returned.set(zio);
+        guard.join();
+    }
+
+    var task = try zio.concurrent(Task.run, .{ pool, fixture.url, &stuck });
+    const wait_began = openWaitBeganForTest();
+    const started = std.Io.Clock.Timestamp.now(zio, .awake);
+    // Awaited before any check, so a failed check leaves no task running.
+    var result = task.cancel(zio);
+    defer if (result) |*opened| opened.deinit() else |_| {};
+    const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds();
+    try std.testing.expect(wait_began);
+    try std.testing.expectError(error.Canceled, result);
+    // The cancel ends the wait itself, not the next poll.
+    try std.testing.expect(elapsed_ms < poll_ms);
+    try std.testing.expectEqual(@as(u32, 1), pool.open_jobs.load(.acquire));
+
+    // The job's thread owns the job after the walk-away and frees it once the
+    // lookup ends; the testing allocator, which the pool's client uses,
+    // checks that it did.
+    cancel_returned.set(zio);
     try waitForOpenJobs(pool);
 }
 
