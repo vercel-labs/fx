@@ -595,6 +595,15 @@ test "a names table row has both outer bars and exactly four cells" {
     }) |line| try std.testing.expect(tableRowCells(names_table_cells, line) == null);
 }
 
+test "a table row trims tabs as well as spaces, so a cell of only a tab is empty" {
+    try std.testing.expect(tableRowCells(names_table_cells, "| `libfx/steer` | \t | `_sh.fx/session/steer` | Adds text |") == null);
+    try std.testing.expect(tableRowCells(names_table_cells, "| `libfx/steer` | client to fx, request | `_sh.fx/session/steer` |\t|") == null);
+    const cells = tableRowCells(names_table_cells, "\t|\t`libfx/steer`\t| client to fx, request | `_sh.fx/session/steer` | Adds text\t|\t");
+    try std.testing.expect(cells != null);
+    try std.testing.expectEqualStrings("`libfx/steer`", cells.?[0]);
+    try std.testing.expectEqualStrings("Adds text", cells.?[3]);
+}
+
 test "a names table rejects a row without an opening bar" {
     try expectNamesTableError(error.MalformedTableRow, "`libfx/steer` | client to fx, request | `_sh.fx/session/steer` | Adds text |");
 }
@@ -826,6 +835,10 @@ test "a keys table rejects a row with an empty cell" {
     try expectKeysTableError(error.MalformedTableRow, "| `_meta.fx.steer` | `session/prompt` params |  | `_meta` key | Makes a prompt a steer |");
 }
 
+test "a keys table rejects a row whose Where cell is only a tab" {
+    try expectKeysTableError(error.MalformedTableRow, "| `_meta.fx.steer` |\t| `sh.fx/steer` | `_meta` key | Makes a prompt a steer |");
+}
+
 test "a keys table rejects a key name that is not an sh.fx key" {
     try expectKeysTableError(error.NotAnShFxKey, "| `_meta.fx.steer` | `session/prompt` params | `sh.fx/journal_seq` | `_meta` key | Makes a prompt a steer |");
 }
@@ -1039,6 +1052,22 @@ test "the backticked name scan checks names after a fenced block that holds one 
         "```\n" ++
         "Use `sh.fx/steering` and `_sh.fx/session/steer` here.\n";
     try std.testing.expectEqual(@as(usize, 2), try checkBacktickedNames(std.testing.allocator, one_backtick_in_fence));
+}
+
+test "the backticked name scan checks a padded span as Markdown shows it, without its spaces" {
+    // Markdown drops the space at each end of a code span, so ` sh.fx/BadName ` shows sh.fx/BadName.
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        checkBacktickedNames(std.testing.allocator, "Then ` sh.fx/BadName ` breaks the rules.\n"),
+    );
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        checkBacktickedNames(std.testing.allocator, "Then `\t_sh.fx/session/Bad\t` breaks the rules.\n"),
+    );
+    try std.testing.expectEqual(
+        @as(usize, 2),
+        try checkBacktickedNames(std.testing.allocator, "Use ` sh.fx/steering ` and ` _sh.fx/session/steer ` here.\n"),
+    );
 }
 
 test "a fenced block that is never closed fails the backticked name scan" {
