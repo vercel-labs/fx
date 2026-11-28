@@ -1518,6 +1518,24 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
       },
     );
   }, TIMEOUT * 4);
+
+  test("malformed .fx.json does not block a consented remote command or blame settings.json", async () => {
+    await withSetup({ teams: [teamWithSandbox(fakeTeam)] }, async (setup) => {
+      await withSandboxFixture(
+        shellCall({ command: "echo ok", runner: "remote" }),
+        async (fixture) => {
+          writeFileSync(join(fixture.workspace, ".fx.json"), "{not valid json\n");
+          const run = await acpRun(fixture, ["Run it."], answerCopy("Yes"));
+          const texts = toolTexts(fixture.gateway);
+          expect(texts).not.toContain("could not read settings");
+          expect(texts).toContain("ok");
+        },
+        undefined,
+        true,
+        setup,
+      );
+    });
+  }, TIMEOUT * 3);
 });
 
 describe("remote setup without a channel, and the login refusals (AC-7, AC-18, AC-30, E10)", () => {
