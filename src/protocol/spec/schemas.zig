@@ -325,6 +325,10 @@ test "the capability maps in sh-fx.schema.json check sh.fx keys and leave other 
                 return error.TestUnexpectedResult;
             };
             try std.testing.expectEqualStrings("object", try requireStringField(target, fx_schema.path, "type"));
+            if (closesOtherKeys(target)) {
+                std.debug.print("{s} gives {s} the type {s}, which sets additionalProperties to false and rejects the optional fields a capability may grow\n", .{ type_name, name, ref });
+                return error.TestUnexpectedResult;
+            }
         }
 
         const property_names = try requireField(def, fx_schema.path, "propertyNames");
@@ -1156,7 +1160,11 @@ test "the Schema section lists each type of sh-fx.schema.json once" {
         var parts = std.mem.splitScalar(u8, line, '|');
         _ = parts.next();
         const name = codeCell(std.mem.trim(u8, parts.next() orelse "", " ")) orelse "";
-        if (field(defs, name) == null or count == listed.len) {
+        if (count == listed.len) {
+            std.debug.print("the Schema section lists more than {d} types, more than this test holds\n", .{listed.len});
+            return error.TestUnexpectedResult;
+        }
+        if (field(defs, name) == null) {
             std.debug.print("the Schema section lists \"{s}\", which sh-fx.schema.json doesn't define\n", .{name});
             return error.TestUnexpectedResult;
         }
