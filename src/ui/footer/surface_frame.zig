@@ -24,6 +24,7 @@ const resume_menu_presentation = @import("resume_menu_presentation.zig");
 const effort_menu_presentation = @import("effort_menu_presentation.zig");
 const fork_menu_presentation = @import("fork_menu_presentation.zig");
 const agents_menu_presentation = @import("agents_menu_presentation.zig");
+const usage_presentation = @import("usage_presentation.zig");
 const question_ui = @import("question_ui.zig");
 const wait_card_ui = @import("wait_card_ui.zig");
 const trust_prompt_ui = @import("trust_prompt_ui.zig");
@@ -133,6 +134,7 @@ const FooterSurfaceProjection = struct {
     picker_kind: PickerKind,
     picker_items: []const []const u8,
     picker_annotations: []const []const u8,
+    picker_detail_lines: []const []const u8,
     file_picker_items: []const file_index.SearchResult,
     picker_selection_index: usize,
     picker_window_start: usize,
@@ -189,6 +191,7 @@ const FooterSurfaceProjection = struct {
             .picker_kind = self.picker_kind,
             .picker_items = self.picker_items,
             .picker_annotations = self.picker_annotations,
+            .picker_detail_lines = self.picker_detail_lines,
             .file_picker_items = self.file_picker_items,
             .picker_selection_index = self.picker_selection_index,
             .picker_window_start = self.picker_window_start,
@@ -421,7 +424,8 @@ fn buildFooterSurfaceProjection(
     const show_agents_menu = !viewer_active and !show_auth_picker and !show_settings_menu and !show_mcp_menu and !show_help_menu and !show_session_menu and !show_fork_menu and !modal_active and ctx.agents_menu.active();
     const show_models_menu = !viewer_active and !show_auth_picker and !show_settings_menu and !show_mcp_menu and !show_help_menu and !show_session_menu and !show_fork_menu and !show_agents_menu and !modal_active and ctx.model_menu.active;
     const show_effort_menu = !viewer_active and !show_auth_picker and !show_settings_menu and !show_mcp_menu and !show_help_menu and !show_session_menu and !show_fork_menu and !show_agents_menu and !show_models_menu and !modal_active and ctx.effort_menu.active;
-    const show_inline_catalog = show_settings_menu or show_mcp_menu or show_help_menu or show_session_menu or show_fork_menu or show_agents_menu or show_models_menu or show_effort_menu;
+    const show_usage_menu = !viewer_active and !show_auth_picker and !show_settings_menu and !show_mcp_menu and !show_help_menu and !show_session_menu and !show_fork_menu and !show_agents_menu and !show_models_menu and !show_effort_menu and !modal_active and ctx.usage_menu.active;
+    const show_inline_catalog = show_settings_menu or show_mcp_menu or show_help_menu or show_session_menu or show_fork_menu or show_agents_menu or show_models_menu or show_effort_menu or show_usage_menu;
     const show_skills_query = !viewer_active and !show_auth_picker and !show_inline_catalog and !modal_active and ctx.skills_menu.active;
     const show_model_query = !viewer_active and !show_auth_picker and !show_inline_catalog and !show_skills_query and !modal_active and
         ctx.model_query_active;
@@ -469,6 +473,7 @@ fn buildFooterSurfaceProjection(
     else
         &.{};
     const picker_annotations: []const []const u8 = if (show_provider_query) ctx.provider_picker_annotations else &.{};
+    const picker_detail_lines: []const []const u8 = if (show_provider_query) ctx.provider_picker_detail_lines else &.{};
     const file_picker_items: []const file_index.SearchResult = if (show_file_query) ctx.file_completions else &.{};
     const picker_selection_index: usize = if (show_skills_query)
         ctx.skills_menu.selected_index
@@ -526,6 +531,8 @@ fn buildFooterSurfaceProjection(
         .models
     else if (show_effort_menu)
         .effort
+    else if (show_usage_menu)
+        .usage
     else if (show_slash_query)
         .slash
     else if (show_auth_picker)
@@ -690,6 +697,13 @@ fn buildFooterSurfaceProjection(
         )
     else if (show_effort_menu)
         effort_menu_presentation.menuRowCount(ctx.effort_menu, effort_picker_row_budget)
+    else if (show_usage_menu)
+        picker_presentation.inlinePickerRowBudgetCapped(
+            shell.layout.rows,
+            geometry.input_extra,
+            banner_rows,
+            @intCast(@min(usage_presentation.desiredRowCount(ctx.usage_menu), std.math.maxInt(u16))),
+        )
     else if (show_skills_query)
         skills_menu_presentation.inlineMenuRowCount(
             ctx.skills_menu,
@@ -734,6 +748,7 @@ fn buildFooterSurfaceProjection(
         .picker_kind = picker_kind,
         .picker_items = picker_items,
         .picker_annotations = picker_annotations,
+        .picker_detail_lines = picker_detail_lines,
         .file_picker_items = file_picker_items,
         .picker_selection_index = picker_selection_index,
         .picker_window_start = picker_window_start,
@@ -933,6 +948,7 @@ pub const SurfaceFooterMeasurement = struct {
     picker_kind: PickerKind = .model_stage,
     picker_items: []const []const u8 = &.{},
     picker_annotations: []const []const u8 = &.{},
+    picker_detail_lines: []const []const u8 = &.{},
     file_picker_items: []const file_index.SearchResult = &.{},
     picker_selection_index: usize = 0,
     picker_window_start: usize = 0,
@@ -1077,6 +1093,7 @@ pub const SurfaceFooterMeasurement = struct {
             .picker_kind = self.picker_kind,
             .picker_items = self.picker_items,
             .picker_annotations = self.picker_annotations,
+            .picker_detail_lines = self.picker_detail_lines,
             .file_picker_items = self.file_picker_items,
             .picker_selection_index = self.picker_selection_index,
             .picker_window_start = self.picker_window_start,
@@ -1215,6 +1232,7 @@ pub noinline fn measureSurfaceFooter(
     measurement.show_picker = projection.show_picker;
     measurement.picker_items = projection.picker_items;
     measurement.picker_annotations = projection.picker_annotations;
+    measurement.picker_detail_lines = projection.picker_detail_lines;
     measurement.file_picker_items = projection.file_picker_items;
     measurement.picker_selection_index = projection.picker_selection_index;
     measurement.picker_window_start = projection.picker_window_start;
