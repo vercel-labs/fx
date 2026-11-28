@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -2103,4 +2104,68 @@ describe("custom connection command auth", () => {
       f.close();
     }
   }, 30000);
+
+  test("13. SIGINT while waiting for helper also ends what the helper started", async () => {
+    const f = fixture();
+    let helperPid: number | null = null;
+    let childPid: number | null = null;
+    try {
+      const pidFile = join(f.home, "helper.pid");
+      const childPidFile = join(f.home, "helper-child.pid");
+      // The helper starts a child in the background, which stays in the
+      // helper's process group, then waits.
+      const helper = installCommandHelper(f.home, "starts-child.sh", [
+        "sleep 61 &",
+        `echo $! > "${childPidFile}.part" && mv "${childPidFile}.part" "${childPidFile}"`,
+        `echo $$ > "${pidFile}.part" && mv "${pidFile}.part" "${pidFile}"`,
+        "exec sleep 60",
+      ].join("\n"));
+      connection(f).auth = { type: "command", command: [helper] };
+      f.save();
+
+      const env = Object.fromEntries(Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0" })).filter((entry): entry is [string, string] => entry[1] !== undefined));
+      const child = Bun.spawn([FX_BIN, "ask", "--no-save", "hello"], {
+        cwd: f.workspace,
+        env,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+
+      const started = await waitForCondition(() => {
+        if (!existsSync(pidFile) || !existsSync(childPidFile)) return false;
+        helperPid = Number(readFileSync(pidFile, "utf8").trim());
+        childPid = Number(readFileSync(childPidFile, "utf8").trim());
+        return Number.isInteger(helperPid) && helperPid > 0 && Number.isInteger(childPid) && childPid > 0;
+      }, 5000);
+      expect(started).toBe(true);
+
+      child.kill("SIGINT");
+      const exitedInTime = await Promise.race([
+        child.exited.then(() => true),
+        Bun.sleep(10000).then(() => false),
+      ]);
+      if (!exitedInTime) {
+        child.kill("SIGKILL");
+        throw new Error("SIGINT did not end fx ask while waiting for command auth helper");
+      }
+
+      const allGone = await waitForCondition(() => !processRuns(helperPid!) && !processRuns(childPid!), 3000);
+      expect(allGone).toBe(true);
+    } finally {
+      for (const pid of [helperPid, childPid]) {
+        if (pid !== null) {
+          try { process.kill(pid, "SIGKILL"); } catch {}
+        }
+      }
+      f.close();
+    }
+  }, 25000);
 });
+
+/** Whether `pid` runs; a process that was killed but not yet reaped counts as gone. */
+function processRuns(pid: number): boolean {
+  const ps = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
+  const stat = (ps.stdout ?? "").trim();
+  return stat.length > 0 && !stat.startsWith("Z");
+}

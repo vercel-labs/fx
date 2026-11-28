@@ -7,6 +7,7 @@ const std = @import("std");
 const configured_provider = @import("../config/configured_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const process_group = @import("../shared/process_group.zig");
 const select_watch = @import("../shared/select_watch.zig");
 const secret = @import("secret.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -254,8 +255,10 @@ fn abandonRun(alloc: std.mem.Allocator, select: *std.Io.Select(RunEvent), watch:
     };
 }
 
+/// The helper runs in a process group of its own, so what it starts ends
+/// with its run, also on a cancel or a time limit.
 fn runChild(spawn: *const Spawn) std.process.RunError!std.process.RunResult {
-    return std.process.run(spawn.alloc, io_mod.getIo(), .{
+    return process_group.run(spawn.alloc, io_mod.getIo(), .{
         .argv = spawn.argv,
         .cwd = childCwd(spawn.cwd),
         .stdout_limit = .limited(max_output_bytes),
@@ -516,6 +519,81 @@ test "cancel stops a running helper" {
     defer result.deinit(std.testing.allocator);
     _ = try expectFailure(&result, .cancelled);
     try std.testing.expect(io_mod.milliTimestamp() - started_ms < 2_000);
+}
+
+test "run stops what a helper started when the helper outlives its timeout" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const script = try backgroundChildScript(alloc, &tmp);
+    defer alloc.free(script);
+    var result = try run(alloc, &.{ "/bin/sh", "-c", script }, null, null, 1_000);
+    defer result.deinit(alloc);
+    _ = try expectFailure(&result, .timed_out);
+    try expectBackgroundChildGone(alloc, &tmp);
+}
+
+test "cancel stops what a running helper started" {
+    const Canceller = struct {
+        flag: *std.atomic.Value(bool),
+        tmp: *std.testing.TmpDir,
+
+        // Cancels once the helper has started its child, so the cancel
+        // always finds that child running.
+        fn run(self: *@This()) void {
+            const deadline_ms = io_mod.milliTimestamp() + 5_000;
+            while (io_mod.milliTimestamp() < deadline_ms) {
+                if (self.tmp.dir.access(std.testing.io, "bg.pid", .{})) |_| break else |_| {}
+                // The helper gives no signal but the file, so this polls for it.
+                io_mod.sleep(10 * std.time.ns_per_ms);
+            }
+            self.flag.store(true, .release);
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const script = try backgroundChildScript(alloc, &tmp);
+    defer alloc.free(script);
+    var cancel = std.atomic.Value(bool).init(false);
+    var canceller = Canceller{ .flag = &cancel, .tmp = &tmp };
+    const thread = try std.Thread.spawn(.{}, Canceller.run, .{&canceller});
+    var result = try run(alloc, &.{ "/bin/sh", "-c", script }, null, &cancel, test_timeout_ms);
+    thread.join();
+    defer result.deinit(alloc);
+    _ = try expectFailure(&result, .cancelled);
+    try expectBackgroundChildGone(alloc, &tmp);
+}
+
+/// A helper that starts `sleep 61` in the background, writes its pid to
+/// `bg.pid` in `tmp`, and then waits. The caller frees the script.
+fn backgroundChildScript(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    return alloc.print("sleep 61 & echo $! > '{s}/bg.pid.part' && mv '{s}/bg.pid.part' '{s}/bg.pid'; exec sleep 60", .{ dir, dir, dir });
+}
+
+/// Fails unless the helper's background child is gone within 2 seconds. A
+/// child that was killed but that no parent has reaped yet counts as gone.
+fn expectBackgroundChildGone(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir) !void {
+    const io = std.testing.io;
+    const text = try tmp.dir.readFileAlloc(io, "bg.pid", alloc, .limited(64));
+    defer alloc.free(text);
+    const pid_text = std.mem.trim(u8, text, " \n");
+    _ = try std.fmt.parseInt(std.posix.pid_t, pid_text, 10);
+    const deadline_ms = io_mod.milliTimestamp() + 2_000;
+    while (true) {
+        const ps = try std.process.run(alloc, io, .{ .argv = &.{ "ps", "-o", "stat=", "-p", pid_text } });
+        defer alloc.free(ps.stdout);
+        defer alloc.free(ps.stderr);
+        const stat = std.mem.trim(u8, ps.stdout, " \n");
+        if (stat.len == 0 or stat[0] == 'Z') return;
+        if (io_mod.milliTimestamp() >= deadline_ms) return error.TestUnexpectedResult;
+        // A killed process gives no signal to a process that is not its
+        // parent, so this polls `ps` until it is gone.
+        io_mod.sleep(20 * std.time.ns_per_ms);
+    }
 }
 
 test "command helper output decodes or is refused on fuzzed bytes" {
