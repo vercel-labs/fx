@@ -720,10 +720,6 @@ const App = struct {
         return RenderAppRuntime.anyMenuOrPickerActive(self, agent);
     }
 
-    pub fn anyDraftNonEmpty(self: *const Self, agent: *const agents.Agent) bool {
-        return UpgradeAppRuntime.anyDraftNonEmpty(self, agent);
-    }
-
     pub fn init(
         alloc: Allocator,
         launch: *cli_surface.InteractiveLaunch,
@@ -5980,6 +5976,7 @@ test {
     _ = @import("core/github/github_publish.zig");
     _ = @import("core/github/github_workflows.zig");
     _ = @import("core/hosts/host.zig");
+    _ = @import("core/hosts/native.zig");
     _ = @import("core/hooks/common.zig");
     _ = @import("core/hooks/definitions.zig");
     _ = @import("core/hooks/prompt.zig");
