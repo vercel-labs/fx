@@ -3953,7 +3953,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         var no_cancel = std.atomic.Value(bool).init(false);
         const catalog_input = serverCatalogInput(state, &no_cancel);
         if (state.token_pass_run) |*check| if (check.named.saved_as) |team| if (check.home) |home| {
-            state.capability_resolver.useSavedCatalog(state.alloc, startup_catalog, catalog_input, home, team);
+            state.capability_resolver.useSavedCatalog(state.alloc, startup_catalog, catalog_input, home, team, .read_and_save);
         };
         state.capability_resolver.startLoad(state.alloc, startup_catalog, catalog_input);
     }

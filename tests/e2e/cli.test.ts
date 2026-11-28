@@ -5649,13 +5649,15 @@ describe("cli: credits", () => {
           FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
           FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
         };
-        const first = await runFx(["ask", "--json", "--no-save", "Say hello."], { env, timeoutMs: TIMEOUT });
+        // A run that saves its session saves the catalog too.
+        const first = await runFx(["ask", "--json", "Say hello."], { env, timeoutMs: TIMEOUT });
         expect(first.code, first.stderr).toBe(0);
         expect(first.stdout).toContain("FIRST_ASK");
         expect(existsSync(path)).toBe(true);
 
         // Ten minutes later the catalog is due, and AI Gateway never answers
-        // for it. Waiting for it would take its 30-second deadline.
+        // for it. Waiting for it would take its 30-second deadline. A
+        // --no-save run reads the saved catalog too.
         const text = readFileSync(path, "utf8");
         const newline = text.indexOf("\n");
         const header = JSON.parse(text.slice(0, newline));
@@ -5668,6 +5670,73 @@ describe("cli: credits", () => {
         expect(second.stdout).toContain("SAVED_CATALOG_ASK");
         expect(gateway.modelRequests.length).toBe(2);
         expect(Date.now() - started).toBeLessThan(10_000);
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask --no-save leaves a due saved model catalog as it was while a fresh one arrives",
+    async () => {
+      const home = createIsolatedTestHome();
+      let freshCatalog = false;
+      let catalogServed: () => void = () => {};
+      const freshServed = new Promise<void>((resolve) => { catalogServed = resolve; });
+      const gateway = startFakeGateway([
+        fakeGatewayFinalText("SAVED_ASK"),
+        // The reply waits until the fresh catalog went out, so a run that
+        // saved it would have it before it ends.
+        async () => {
+          await freshServed;
+          return fakeGatewayFinalText("NO_SAVE_ASK");
+        },
+      ], {
+        models: () => {
+          if (!freshCatalog) return [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }];
+          catalogServed();
+          return [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: "fake/fresh-model", type: "language", tags: ["tool-use"] },
+          ];
+        },
+        usage: (url) => url.pathname === "/coding-agent/v1/credits"
+          ? Response.json({ balance: "5.00", token_pass: null })
+          : null,
+      });
+      const path = join(home, ".fx", "cache", "model-catalog-v1.json");
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-no-save-catalog-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+        };
+        const first = await runFx(["ask", "--json", "Say hello."], { env, timeoutMs: TIMEOUT });
+        expect(first.code, first.stderr).toBe(0);
+        expect(first.stdout).toContain("SAVED_ASK");
+
+        // Ten minutes later the saved catalog is due, so the next run fetches
+        // a fresh one in the background.
+        const text = readFileSync(path, "utf8");
+        const newline = text.indexOf("\n");
+        const header = JSON.parse(text.slice(0, newline));
+        header.saved_ms = Date.now() - 10 * 60_000;
+        const due = JSON.stringify(header) + text.slice(newline);
+        writeFileSync(path, due);
+        freshCatalog = true;
+        const second = await runFx(["ask", "--json", "--no-save", "Say hello again."], { env, timeoutMs: TIMEOUT });
+        expect(second.code, second.stderr).toBe(0);
+        expect(second.stdout).toContain("NO_SAVE_ASK");
+        expect(gateway.modelRequests.length).toBe(2);
+        expect(readFileSync(path, "utf8")).toBe(due);
       } finally {
         gateway.stop();
         cleanupIsolatedTestHome(home);

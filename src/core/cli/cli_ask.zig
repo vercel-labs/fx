@@ -1998,7 +1998,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                 cfg.provider_set.select(.gateway).credits orelse gateway_provider.unavailable_credits_provider,
                 .{ .credential = ctx.api_key, .credential_source = source, .tenant = ctx.gateway_team },
             );
-            startModelCatalog(&ctx, token_pass_run.?.home, named.saved_as);
+            startModelCatalog(&ctx, token_pass_run.?.home, named.saved_as, options.save_session);
             token_pass_run.?.awaitAnswer(alloc, null);
             const nothing_chose_model = startup.model_source == .compiled_default and
                 options.model_override == null and
@@ -2611,14 +2611,16 @@ fn optionalCredentialFieldEqual(left: ?[]const u8, right: ?[]const u8) bool {
 /// starts the catalog's load in the background, so the turn's first
 /// capability lookup waits for none while a saved catalog answers. A due
 /// load saves what it fetches for the next run, and this run keeps the
-/// catalog it started with.
-fn startModelCatalog(ctx: *AskContext, home: ?[]const u8, team: ?[token_pass.identity_len]u8) void {
+/// catalog it started with. A run that saves nothing (`--no-save`) reads
+/// the saved catalog but never writes one.
+fn startModelCatalog(ctx: *AskContext, home: ?[]const u8, team: ?[token_pass.identity_len]u8, save_session: bool) void {
     const catalog = ctx.cfg.provider_set.select(ctx.provider).model_catalog orelse return;
     const input: model_catalog.FetchInput = .{
         .access = ctx.model_catalog_access,
         .endpoint = ctx.cfg.gateway_models_path,
     };
-    if (home) |dir| if (team) |id| ctx.capability_resolver.useSavedCatalog(ctx.alloc, catalog, input, dir, id);
+    const use: gateway_provider.SavedCatalogUse = if (save_session) .read_and_save else .read_only;
+    if (home) |dir| if (team) |id| ctx.capability_resolver.useSavedCatalog(ctx.alloc, catalog, input, dir, id, use);
     ctx.capability_resolver.startLoad(ctx.alloc, catalog, input);
 }
 
