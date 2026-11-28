@@ -9459,7 +9459,7 @@ test.skipIf(!tmuxAvailable())(
         250,
       );
       expect(relaunched()).toBe(false);
-      expect(await active.capturePane()).not.toContain("fx restarts for the upgrade");
+      expect(await active.capturePane()).not.toContain("fx restarts for the update");
 
       const version = (await runFx(["--version"])).stdout.trim();
       releaseTurn();
