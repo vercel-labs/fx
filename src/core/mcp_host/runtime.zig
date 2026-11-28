@@ -504,8 +504,8 @@ pub const Runtime = struct {
     /// comes back to a value the catalog already saw. Replaced with
     /// `resolved`.
     tools_epochs: []std.atomic.Value(u64),
-    /// Owner thread only: the last `drain` held a request while a server a
-    /// reload dropped stops, so the owner looks again soon.
+    /// Owner thread only: the last `drain` held a request, for a retired runtime's servers or for a server a
+    /// reload dropped, so the owner looks again soon.
     holding: bool = false,
     thread: ?std.Thread = null,
     /// Set by `retire`; read by the owner thread.
@@ -1090,7 +1090,9 @@ pub const Runtime = struct {
                     const dropped_stopping = if (req.kind.starts()) |name| r.engine.stopping(name) else false;
                     if ((retiring_now and req.kind.mayStart()) or dropped_stopping) held: {
                         r.queue.append(r.gpa, req) catch break :held; // out of memory: handled now
-                        if (dropped_stopping) r.holding = true;
+                        // The count of retired runtimes can fall to 0 before the owner naps, and nothing wakes it then
+                        // (`tests/tla/mcp_host/OwnerWake.tla` `HeldStartLooksAgainSoon`).
+                        r.holding = true;
                         continue;
                     }
                     taken.items[kept] = req;
@@ -4046,6 +4048,58 @@ test "while a retired host's servers stop, nothing starts a server, and a cancel
     try testing.expect(std.Io.Clock.awake.now(testing.io).toMilliseconds() - ended_ms < 500);
     lister.join();
     try testing.expect(listed.load(.acquire));
+}
+
+/// A runtime without an owner thread and a request on its queue that waits for a retired runtime and starts no server.
+fn startWithHeldRequest(r: *Runtime, f: *Fixture, req: *Request) !void {
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
+    errdefer r.deinit();
+    try r.queue.append(r.gpa, req);
+}
+
+test "a start held for a retired host looks again within the short nap, though its servers were gone before the nap" {
+    waitRetired();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var r: Runtime = undefined;
+    var req: Request = .{ .kind = .pick_up, .alloc = testing.allocator };
+    try startWithHeldRequest(&r, &f, &req);
+    defer r.deinit();
+
+    retireStarted();
+    var retiring_held = true;
+    defer if (retiring_held) retireEnded();
+    // The owner drains while a retired runtime stops its servers: the start waits in the queue.
+    _ = r.drain();
+    try testing.expectEqual(@as(usize, 1), r.queue.items.len);
+    // Its servers are gone before the owner reads how long to nap.
+    retireEnded();
+    retiring_held = false;
+    try testing.expect(r.waitMs() <= retiring_wait_ms);
+}
+
+test "the owner naps as long as an idle one once the start it held has run" {
+    waitRetired();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var r: Runtime = undefined;
+    var req: Request = .{ .kind = .pick_up, .alloc = testing.allocator };
+    try startWithHeldRequest(&r, &f, &req);
+    defer r.deinit();
+
+    retireStarted();
+    var retiring_held = true;
+    defer if (retiring_held) retireEnded();
+    _ = r.drain();
+    retireEnded();
+    retiring_held = false;
+    // The next drain runs the start, and nothing is held any more.
+    _ = r.drain();
+    try testing.expectEqual(@as(usize, 0), r.queue.items.len);
+    try testing.expectEqual(@as(u32, idle_wait_ms), r.waitMs());
 }
 
 test "a call held while a retired host's servers stop ends when cancelled, and its server never starts" {
