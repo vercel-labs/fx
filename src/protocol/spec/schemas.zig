@@ -438,20 +438,21 @@ fn TableRow(comptime cells_per_row: usize) type {
     };
 }
 
-/// Returns the trimmed cells of one table row, or null unless the line has an opening bar, a closing
+/// Returns the cells of one table row, trimmed of spaces and tabs, or null unless the line has an opening bar, a closing
 /// bar, exactly `cells_per_row` cells between them, and no empty cell.
 fn tableRowCells(comptime cells_per_row: usize, line: []const u8) ?[cells_per_row][]const u8 {
     var parts = std.mem.splitScalar(u8, line, '|');
     const opening = parts.next() orelse return null;
-    if (std.mem.trim(u8, opening, " ").len != 0) return null;
+    const blank = " \t";
+    if (std.mem.trim(u8, opening, blank).len != 0) return null;
     var cells: [cells_per_row][]const u8 = undefined;
     for (&cells) |*cell| {
         const part = parts.next() orelse return null;
-        cell.* = std.mem.trim(u8, part, " ");
+        cell.* = std.mem.trim(u8, part, blank);
         if (cell.*.len == 0) return null;
     }
     const closing = parts.next() orelse return null;
-    if (std.mem.trim(u8, closing, " ").len != 0) return null;
+    if (std.mem.trim(u8, closing, blank).len != 0) return null;
     if (parts.next() != null) return null;
     return cells;
 }
@@ -973,8 +974,10 @@ fn checkBacktickedNames(allocator: std.mem.Allocator, doc: []const u8) !usize {
     var names: usize = 0;
     var spans = std.mem.splitScalar(u8, prose, '`');
     var inside = false;
-    while (spans.next()) |span| : (inside = !inside) {
+    while (spans.next()) |raw_span| : (inside = !inside) {
         if (!inside) continue;
+        // Markdown drops the space at each end of a code span, so the name is checked as it shows.
+        const span = std.mem.trim(u8, raw_span, " \t");
         const ok = switch (specSpanKind(span)) {
             .skip, .other => continue,
             .method => isMethodName(span),
