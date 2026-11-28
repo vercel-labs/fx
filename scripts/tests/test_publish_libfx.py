@@ -17,6 +17,15 @@ WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "publish-libfx.yml"
 WAIT_STEP = "Wait for npm to show every published package"
 VERIFY_STEP = "Download and compare the immutable registry versions"
 VERSION = "1.2.3"
+# The wait step must ask npm past its cache, give up on one stalled request
+# within its deadline, and ask the public registry. The fake npm refuses a
+# call that lacks any of these.
+REQUIRED_NPM_FLAGS = (
+    "--prefer-online",
+    "--fetch-timeout=30000",
+    "--fetch-retries=0",
+    "--registry=https://registry.npmjs.org/",
+)
 PACKAGES = (
     "libfx",
     "@libfx/libfx-darwin-arm64",
@@ -38,6 +47,9 @@ import sys
 args = sys.argv[1:]
 if args[0] != "view" or "--json" not in args:
     raise SystemExit(f"unexpected npm arguments: {args}")
+for flag in json.loads(os.environ["FAKE_NPM_REQUIRED_FLAGS"]):
+    if flag not in args:
+        raise SystemExit(f"npm view lacks {flag}: {args}")
 name, version = args[1].rsplit("@", 1)
 plan = json.loads(pathlib.Path(os.environ["FAKE_NPM_PLAN"]).read_text())
 calls_path = pathlib.Path(os.environ["FAKE_NPM_CALLS"])
@@ -116,11 +128,14 @@ class WaitForPublishedPackagesTests(unittest.TestCase):
             "FAKE_NPM_PLAN": str(self.root / "plan.json"),
             "FAKE_NPM_CALLS": str(self.root / "calls.json"),
             "FAKE_SLEEP_CALLS": str(self.root / "sleeps"),
+            "FAKE_NPM_REQUIRED_FLAGS": json.dumps(REQUIRED_NPM_FLAGS),
         }
 
-    def run_wait(self, plan: dict, deadline_seconds: int | None = None) -> subprocess.CompletedProcess[str]:
+    def run_wait(
+        self, plan: dict, deadline_seconds: int | None = None, script: str | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         (self.root / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
-        script = self.script
+        script = self.script if script is None else script
         if deadline_seconds is not None:
             script, count = re.subn(r"\bdeadline_seconds=\d+\n", f"deadline_seconds={deadline_seconds}\n", script)
             self.assertEqual(count, 1, "the wait must name its deadline once")
@@ -180,6 +195,15 @@ class WaitForPublishedPackagesTests(unittest.TestCase):
         self.assertEqual(self.sleeps(), 0)
         self.assertIn("::error::npm view @libfx/libfx-darwin-arm64@1.2.3 failed with exit 1 and code 'E401'", result.stdout)
         self.assertIn("npm error code E401", result.stderr)
+
+    def test_the_wait_fails_when_it_drops_any_required_npm_flag(self) -> None:
+        for flag in REQUIRED_NPM_FLAGS:
+            with self.subTest(flag=flag):
+                script, count = re.subn(rf" {re.escape(flag)}(?= )", "", self.script)
+                self.assertEqual(count, 1, f"the wait must pass {flag} to npm view once")
+                result = self.run_wait({}, script=script)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"npm view lacks {flag}", result.stdout + result.stderr)
 
     def test_an_npm_error_on_several_lines_stays_on_one_annotation_line(self) -> None:
         result = self.run_wait({"@libfx/libfx-darwin-arm64": {"error": "E401", "pretty": True}})
