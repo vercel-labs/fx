@@ -66,6 +66,25 @@ fn stringField(value: std.json.Value, name: []const u8) ?[]const u8 {
     return if (found == .string) found.string else null;
 }
 
+/// Returns the field `field_name` of `value`, which is parsed from `file_name`. A missing field
+/// prints both names before the test fails, so the failure says what to fix.
+fn requireField(value: std.json.Value, file_name: []const u8, field_name: []const u8) !std.json.Value {
+    return field(value, field_name) orelse {
+        std.debug.print("{s} is missing field {s}\n", .{ file_name, field_name });
+        return error.TestUnexpectedResult;
+    };
+}
+
+/// Like `requireField`, and also fails when the field is not a string.
+fn requireStringField(value: std.json.Value, file_name: []const u8, field_name: []const u8) ![]const u8 {
+    const found = try requireField(value, file_name, field_name);
+    if (found != .string) {
+        std.debug.print("{s} field {s} is not a string\n", .{ file_name, field_name });
+        return error.TestUnexpectedResult;
+    }
+    return found.string;
+}
+
 /// Reports whether `values` is an object with `want` among its string values. ACP's `meta.json`
 /// lists methods this way, keyed by a Rust identifier, such as `"session_prompt": "session/prompt"`.
 fn hasStringValue(values: std.json.Value, want: []const u8) bool {
@@ -142,17 +161,18 @@ test "ACP's method lists are version 1 and the unstable list includes every stab
     const unstable = try parseSpecFile(acp_meta_unstable);
     defer unstable.deinit();
 
-    for ([_]std.json.Value{ stable.value, unstable.value }) |meta| {
-        const version = field(meta, "version") orelse return error.TestUnexpectedResult;
-        try std.testing.expect(version == .integer and version.integer == 1);
-    }
-    try std.testing.expect(hasStringValue(field(stable.value, "agentMethods") orelse .null, "session/prompt"));
-    try std.testing.expect(hasStringValue(field(stable.value, "clientMethods") orelse .null, "session/update"));
+    const stable_version = try requireField(stable.value, acp_meta.path, "version");
+    try std.testing.expect(stable_version == .integer and stable_version.integer == 1);
+    const unstable_version = try requireField(unstable.value, acp_meta_unstable.path, "version");
+    try std.testing.expect(unstable_version == .integer and unstable_version.integer == 1);
+    try std.testing.expect(hasStringValue(try requireField(stable.value, acp_meta.path, "agentMethods"), "session/prompt"));
+    try std.testing.expect(hasStringValue(try requireField(stable.value, acp_meta.path, "clientMethods"), "session/update"));
 
     for ([_][]const u8{ "agentMethods", "clientMethods", "protocolMethods" }) |list| {
-        const stable_list = field(stable.value, list) orelse return error.TestUnexpectedResult;
-        const unstable_list = field(unstable.value, list) orelse return error.TestUnexpectedResult;
+        const stable_list = try requireField(stable.value, acp_meta.path, list);
+        const unstable_list = try requireField(unstable.value, acp_meta_unstable.path, list);
         try std.testing.expect(stable_list == .object);
+        try std.testing.expect(unstable_list == .object);
         for (stable_list.object.values()) |method| {
             try std.testing.expect(method == .string);
             if (!hasStringValue(unstable_list, method.string)) {
@@ -169,8 +189,8 @@ test "the unstable ACP schema includes every stable type" {
     const unstable = try parseSpecFile(acp_schema_unstable);
     defer unstable.deinit();
 
-    const stable_defs = field(stable.value, "$defs") orelse return error.TestUnexpectedResult;
-    const unstable_defs = field(unstable.value, "$defs") orelse return error.TestUnexpectedResult;
+    const stable_defs = try requireField(stable.value, acp_schema.path, "$defs");
+    const unstable_defs = try requireField(unstable.value, acp_schema_unstable.path, "$defs");
     try std.testing.expect(stable_defs == .object and unstable_defs == .object);
     try std.testing.expect(stable_defs.object.count() > 0);
     for (stable_defs.object.keys()) |name| {
@@ -187,11 +207,11 @@ test "sh-fx.schema.json uses the JSON Schema draft of ACP's schema" {
     const fx = try parseSpecFile(fx_schema);
     defer fx.deinit();
 
-    const acp_draft = stringField(acp.value, "$schema") orelse return error.TestUnexpectedResult;
-    const fx_draft = stringField(fx.value, "$schema") orelse return error.TestUnexpectedResult;
+    const acp_draft = try requireStringField(acp.value, acp_schema.path, "$schema");
+    const fx_draft = try requireStringField(fx.value, fx_schema.path, "$schema");
     try std.testing.expectEqualStrings(acp_draft, fx_draft);
 
-    const fx_defs = field(fx.value, "$defs") orelse return error.TestUnexpectedResult;
+    const fx_defs = try requireField(fx.value, fx_schema.path, "$defs");
     try std.testing.expect(fx_defs == .object);
 }
 
@@ -212,6 +232,9 @@ test "isMethodName accepts the documented method names and rejects others" {
         "_sh.fx/session/steer/",
         "_sh.fx/session/2steer",
         "_sh.fx/a/b/c",
+        "",
+        "_sh.fx/s\u{e9}ssion/steer",
+        "_sh.fx/session/steer\n",
     }) |name| try std.testing.expect(!isMethodName(name));
 }
 
@@ -227,6 +250,9 @@ test "isKeyName accepts the documented key names and rejects others" {
         "sh.fx/a/b",
         "fx/steering",
         "sh.fx/2steering",
+        "",
+        "sh.fx/st\u{e9}ering",
+        "sh.fx/steering\n",
     }) |name| try std.testing.expect(!isKeyName(name));
 }
 
@@ -261,6 +287,13 @@ fn expectCapabilityValue(value: std.json.Value) !void {
     try std.testing.expectEqualStrings("#/$defs/Capability", stringField(value, "$ref") orelse "");
 }
 
+/// Reports whether a schema object closes its keys to every name it does not list: `additionalProperties`
+/// is `false`. An absent value, `true`, or a schema object leaves the other keys open.
+fn closesOtherKeys(schema: std.json.Value) bool {
+    const additional = field(schema, "additionalProperties") orelse return false;
+    return additional == .bool and !additional.bool;
+}
+
 test "the capability maps in sh-fx.schema.json check sh.fx keys and leave other keys open" {
     const parsed = try parseSpecFile(fx_schema);
     defer parsed.deinit();
@@ -269,6 +302,10 @@ test "the capability maps in sh-fx.schema.json check sh.fx keys and leave other 
     for ([_][]const u8{ "AgentCapabilitiesMeta", "ClientCapabilitiesMeta" }) |type_name| {
         const def = field(defs, type_name) orelse return error.TestUnexpectedResult;
         try std.testing.expectEqualStrings("object", stringField(def, "type") orelse "");
+        if (closesOtherKeys(def)) {
+            std.debug.print("{s} sets additionalProperties to false, which rejects other vendors' keys\n", .{type_name});
+            return error.TestUnexpectedResult;
+        }
         const properties = field(def, "properties") orelse return error.TestUnexpectedResult;
         try std.testing.expect(properties == .object);
         for (properties.object.keys(), properties.object.values()) |name, value| {
@@ -297,6 +334,24 @@ test "the capability maps in sh-fx.schema.json check sh.fx keys and leave other 
     }
     const capability = field(defs, "Capability") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("object", stringField(capability, "type") orelse "");
+    if (closesOtherKeys(capability)) {
+        std.debug.print("Capability sets additionalProperties to false, which rejects the optional fields a capability may grow\n", .{});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "closesOtherKeys is true only when additionalProperties is false" {
+    const cases = [_]struct { json: []const u8, closes: bool }{
+        .{ .json = "{}", .closes = false },
+        .{ .json = "{\"additionalProperties\": true}", .closes = false },
+        .{ .json = "{\"additionalProperties\": false}", .closes = true },
+        .{ .json = "{\"additionalProperties\": {\"type\": \"string\"}}", .closes = false },
+    };
+    for (cases) |case| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, case.json, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(case.closes, closesOtherKeys(parsed.value));
+    }
 }
 
 /// Checks that each `$ref` under `value` names a type of sh-fx.schema.json or of ACP's schema, and
@@ -791,27 +846,151 @@ test "a keys table with no rows fails" {
     try expectKeysTableError(error.TableHasNoRows, "| Today | Where | New | Kind | What it carries |\n| --- | --- | --- | --- | --- |\n");
 }
 
-test "every sh.fx name in sh-fx.md follows the naming rules" {
+/// What a backticked span of sh-fx.md is, before its name is checked.
+const SpecSpanKind = enum { skip, method, key, other };
+
+/// Sorts a backticked span of sh-fx.md. The bare prefixes and the `<placeholder>` forms are skipped.
+/// Any other span that starts with `_sh.fx/` or `sh.fx/` is a name to check, even when it ends in `/`.
+fn specSpanKind(span: []const u8) SpecSpanKind {
+    if (std.mem.eql(u8, span, "sh.fx/") or std.mem.eql(u8, span, "_sh.fx/")) return .skip;
+    if (std.mem.findScalar(u8, span, '<') != null) return .skip;
+    if (std.mem.startsWith(u8, span, "_sh.fx/")) return .method;
+    if (std.mem.startsWith(u8, span, "sh.fx/")) return .key;
+    return .other;
+}
+
+/// Returns the lines of `doc` outside its fenced code blocks, each followed by a newline. A line that
+/// starts with ``` opens or closes a block, and a block still open at the end is an error, since the
+/// lines after its opening would go unchecked. The caller frees the result.
+fn proseOutsideFences(allocator: std.mem.Allocator, doc: []const u8) ![]u8 {
+    var prose: std.ArrayList(u8) = .empty;
+    errdefer prose.deinit(allocator);
+    var in_fence = false;
+    var lines = std.mem.splitScalar(u8, doc, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "```")) {
+            in_fence = !in_fence;
+            continue;
+        }
+        if (in_fence) continue;
+        try prose.appendSlice(allocator, line);
+        try prose.append(allocator, '\n');
+    }
+    if (in_fence) return error.UnclosedFence;
+    return prose.toOwnedSlice(allocator);
+}
+
+/// Checks each sh.fx name in backticks outside the fenced code blocks of `doc`. Returns how many it checked.
+fn checkBacktickedNames(allocator: std.mem.Allocator, doc: []const u8) !usize {
+    const prose = proseOutsideFences(allocator, doc) catch |err| switch (err) {
+        error.UnclosedFence => {
+            std.debug.print("sh-fx.md has a fenced block that is never closed\n", .{});
+            return error.TestUnexpectedResult;
+        },
+        else => return err,
+    };
+    defer allocator.free(prose);
+    // An unmatched backtick would flip which spans count as code for the rest of the file and skip
+    // names without a word, so it fails the scan instead.
+    if (std.mem.count(u8, prose, "`") % 2 != 0) {
+        std.debug.print("sh-fx.md has an unmatched backtick outside its fenced blocks\n", .{});
+        return error.TestUnexpectedResult;
+    }
     var names: usize = 0;
-    var spans = std.mem.splitScalar(u8, fx_spec.bytes, '`');
+    var spans = std.mem.splitScalar(u8, prose, '`');
     var inside = false;
     while (spans.next()) |span| : (inside = !inside) {
         if (!inside) continue;
-        // Skip the bare prefixes and placeholder forms such as `sh.fx/<name>`.
-        if (std.mem.endsWith(u8, span, "/") or std.mem.findScalar(u8, span, '<') != null) continue;
-        const ok = if (std.mem.startsWith(u8, span, "_sh.fx/"))
-            isMethodName(span)
-        else if (std.mem.startsWith(u8, span, "sh.fx/"))
-            isKeyName(span)
-        else
-            continue;
+        const ok = switch (specSpanKind(span)) {
+            .skip, .other => continue,
+            .method => isMethodName(span),
+            .key => isKeyName(span),
+        };
         names += 1;
         if (!ok) {
             std.debug.print("sh-fx.md names {s}, which breaks the naming rules\n", .{span});
             return error.TestUnexpectedResult;
         }
     }
+    return names;
+}
+
+test "every sh.fx name in sh-fx.md follows the naming rules" {
+    const names = try checkBacktickedNames(std.testing.allocator, fx_spec.bytes);
     try std.testing.expect(names > 0);
+}
+
+test "specSpanKind sorts the backticked spans of sh-fx.md" {
+    try std.testing.expectEqual(SpecSpanKind.method, specSpanKind("_sh.fx/session/steer"));
+    try std.testing.expectEqual(SpecSpanKind.method, specSpanKind("_sh.fx/session/steer/"));
+    try std.testing.expectEqual(SpecSpanKind.key, specSpanKind("sh.fx/steering"));
+    try std.testing.expectEqual(SpecSpanKind.key, specSpanKind("sh.fx/steering/"));
+    try std.testing.expectEqual(SpecSpanKind.skip, specSpanKind("sh.fx/"));
+    try std.testing.expectEqual(SpecSpanKind.skip, specSpanKind("_sh.fx/"));
+    try std.testing.expectEqual(SpecSpanKind.skip, specSpanKind("sh.fx/<name>"));
+    try std.testing.expectEqual(SpecSpanKind.other, specSpanKind("session"));
+}
+
+test "the backticked name scan skips fenced code blocks but checks prose after them" {
+    const backtick_in_fence =
+        "Use `sh.fx/steering` here.\n" ++
+        "```json\n" ++
+        "{ \"sh.fx/example\": \"a`b\" }\n" ++
+        "```\n" ++
+        "Then `_sh.fx/Bad` breaks the rules.\n";
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        checkBacktickedNames(std.testing.allocator, backtick_in_fence),
+    );
+
+    const bad_name_in_fence =
+        "```\n" ++
+        "`_sh.fx/Bad`\n" ++
+        "```\n" ++
+        "Use `sh.fx/steering` here.\n";
+    try std.testing.expectEqual(@as(usize, 1), try checkBacktickedNames(std.testing.allocator, bad_name_in_fence));
+}
+
+test "the backticked name scan fails on an unmatched backtick instead of skipping names" {
+    const stray_backtick =
+        "A stray ` here.\n" ++
+        "Then `_sh.fx/Bad` breaks the rules.\n";
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        checkBacktickedNames(std.testing.allocator, stray_backtick),
+    );
+
+    const indented_fence =
+        "   ```\n" ++
+        "{ \"a\": \"`\" }\n" ++
+        "   ```\n" ++
+        "Then `_sh.fx/Bad` breaks the rules.\n";
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        checkBacktickedNames(std.testing.allocator, indented_fence),
+    );
+}
+
+test "the backticked name scan checks names after a fenced block that holds one backtick" {
+    const one_backtick_in_fence =
+        "```json\n" ++
+        "{ \"a\": \"`\" }\n" ++
+        "```\n" ++
+        "Use `sh.fx/steering` and `_sh.fx/session/steer` here.\n";
+    try std.testing.expectEqual(@as(usize, 2), try checkBacktickedNames(std.testing.allocator, one_backtick_in_fence));
+}
+
+test "a fenced block that is never closed fails the backticked name scan" {
+    const unclosed_fence =
+        "Use `sh.fx/steering` here.\n" ++
+        "```text\n" ++
+        "never closed\n" ++
+        "Then `_sh.fx/Bad` and a stray ` here.\n";
+    try std.testing.expectError(error.UnclosedFence, proseOutsideFences(std.testing.allocator, unclosed_fence));
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        checkBacktickedNames(std.testing.allocator, unclosed_fence),
+    );
 }
 
 test "the Schema section lists each type of sh-fx.schema.json once" {

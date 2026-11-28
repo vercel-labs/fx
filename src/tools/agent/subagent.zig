@@ -22,6 +22,7 @@ const DecodeError = error{
     InvalidFieldType,
     MissingField,
     UnknownField,
+    ConflictingFields,
     InvalidEnum,
 };
 
@@ -34,7 +35,9 @@ pub const message_fields = [_][]const u8{ "action", "agent", "instructions", "me
 pub const wait_fields = [_][]const u8{ "action", "agent" };
 pub const status_fields = [_][]const u8{ "action", "agent" };
 pub const stop_fields = [_][]const u8{ "action", "agent" };
-pub const close_fields = [_][]const u8{ "action", "agent" };
+pub const close_fields = [_][]const u8{ "action", "agent", "agents" };
+pub const approve_fields = [_][]const u8{ "action", "agent" };
+pub const deny_fields = [_][]const u8{ "action", "agent", "message" };
 
 /// Where a rejected call went wrong, so the correction can name it.
 const Problem = struct {
@@ -56,7 +59,7 @@ pub fn decode(
     defer parsed.deinit();
 
     var problem: Problem = .{};
-    const request_input = parseRoot(parsed.value, &problem) catch |err| {
+    const request_input = parseRoot(arena, parsed.value, &problem) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         debug_trace.logf("subagent", "request decode rejected code={s} field={s}", .{ decodeErrorCode(err), problem.field });
         const correction = try problemText(arena, err, problem);
@@ -101,26 +104,33 @@ fn refused(ctx: tool_dispatch.DispatchContext, why: refusal.Refusal) tool_dispat
 
 /// Pure: the correction a model sees for a call that failed to decode.
 fn problemText(arena: Allocator, err: DecodeError, problem: Problem) Allocator.Error![]const u8 {
-    const fields = "message takes agent, message, instructions, report, model, effort, and profile; wait and status take an optional agent; stop and close take agent.";
+    const fields = "message takes agent, message, instructions, report, model, effort, and profile; wait and status take an optional agent; stop and approve take agent; close takes agent or agents; deny takes agent and an optional message.";
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        error.InvalidEnum => "action must be \"message\", \"wait\", \"status\", \"stop\", or \"close\".",
+        error.InvalidEnum => "action must be \"message\", \"wait\", \"status\", \"stop\", \"close\", \"approve\", or \"deny\".",
         error.MissingField => if (std.mem.eql(u8, problem.field, "action"))
-            "action is required: \"message\" with agent and message, \"wait\", \"status\", or \"stop\" or \"close\" with agent."
+            "action is required: \"message\" with agent and message, \"wait\", \"status\", or \"stop\" or \"close\" or \"approve\" or \"deny\" with agent."
         else if (std.mem.eql(u8, problem.action, "stop"))
             "stop needs agent."
         else if (std.mem.eql(u8, problem.action, "close"))
-            "close needs agent."
+            "close needs agent or agents."
+        else if (std.mem.eql(u8, problem.action, "approve"))
+            "approve needs agent."
+        else if (std.mem.eql(u8, problem.action, "deny"))
+            "deny needs agent."
         else
             "message needs agent and message.",
         error.UnknownField => if (problem.action.len == 0)
             try arena.print("{s} cannot sit beside request. Put every field at the top level without request.", .{problem.field})
         else
             try arena.print("{s} does not apply to {s}. " ++ fields, .{ problem.field, problem.action }),
+        error.ConflictingFields => "close takes either agent or agents, not both.",
         error.InvalidFieldType => if (problem.field.len == 0)
             "subagent arguments must be a JSON object."
         else if (std.mem.eql(u8, problem.field, "request"))
             "request must be an object. Put the fields at the top level instead."
+        else if (std.mem.eql(u8, problem.field, "agents"))
+            "agents must be a list of strings."
         else
             try arena.print("{s} must be a string.", .{problem.field}),
     };
@@ -132,11 +142,12 @@ fn decodeErrorCode(err: DecodeError) []const u8 {
         error.InvalidFieldType => "invalid_field_type",
         error.MissingField => "missing_field",
         error.UnknownField => "unknown_field",
+        error.ConflictingFields => "conflicting_fields",
         error.InvalidEnum => "invalid_enum",
     };
 }
 
-fn parseRoot(value: std.json.Value, problem: *Problem) DecodeError!model_contract.RequestInput {
+fn parseRoot(arena: Allocator, value: std.json.Value, problem: *Problem) DecodeError!model_contract.RequestInput {
     const root = try objectValue(value);
     const request = if (root.get("request")) |request_value| blk: {
         try rejectUnknown(root, &.{"request"}, problem);
@@ -185,7 +196,37 @@ fn parseRoot(value: std.json.Value, problem: *Problem) DecodeError!model_contrac
     if (std.mem.eql(u8, action, "close")) {
         problem.action = "close";
         try rejectOutsideAction(request, &close_fields, problem);
+        const has_agent = request.get("agent") != null;
+        const has_agents = request.get("agents") != null;
+        if (has_agent and has_agents) {
+            problem.field = "agents";
+            return error.ConflictingFields;
+        }
+        if (has_agents) {
+            problem.field = "agents";
+            const raw_agents = request.get("agents").?;
+            if (raw_agents != .array) return error.InvalidFieldType;
+            const items = raw_agents.array.items;
+            const names = try arena.alloc([]const u8, items.len);
+            for (items, names) |item, *out| {
+                out.* = try stringValue(item);
+            }
+            return .{ .close = .{ .agents = names } };
+        }
         return .{ .close = .{ .agent = try requiredString(request, "agent", problem) } };
+    }
+    if (std.mem.eql(u8, action, "approve")) {
+        problem.action = "approve";
+        try rejectOutsideAction(request, &approve_fields, problem);
+        return .{ .approve = .{ .agent = try requiredString(request, "agent", problem) } };
+    }
+    if (std.mem.eql(u8, action, "deny")) {
+        problem.action = "deny";
+        try rejectOutsideAction(request, &deny_fields, problem);
+        return .{ .deny = .{
+            .agent = try requiredString(request, "agent", problem),
+            .message = try optionalFilledString(request, "message", problem),
+        } };
     }
     return error.InvalidEnum;
 }
@@ -319,7 +360,7 @@ pub fn call(
 pub fn readsOnly(erased: tool_dispatch.ToolInput) bool {
     return switch (erased.as(Input).request) {
         .wait, .status => true,
-        .message, .stop, .close => false,
+        .message, .stop, .close, .approve, .deny => false,
     };
 }
 
@@ -462,7 +503,7 @@ test "a message that made its subagent marks the call's row, not what the model 
     }
 }
 
-test "decode accepts the five actions and nothing else" {
+test "decode accepts the seven actions and nothing else" {
     try expectRequestTag("{\"request\":{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\"}}", .message);
     try expectRequestTag("{\"request\":{\"action\":\"message\",\"agent\":\"reviewer\",\"instructions\":\"Review strictly.\",\"message\":\"next\"}}", .message);
     try expectRequestTag("{\"request\":{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\",\"model\":\"gpt-5.6-sol-fast\"}}", .message);
@@ -472,6 +513,9 @@ test "decode accepts the five actions and nothing else" {
     try expectRequestTag("{\"action\":\"status\",\"agent\":\"reviewer\"}", .status);
     try expectRequestTag("{\"action\":\"stop\",\"agent\":\"reviewer\"}", .stop);
     try expectRequestTag("{\"action\":\"close\",\"agent\":\"reviewer\"}", .close);
+    try expectRequestTag("{\"action\":\"approve\",\"agent\":\"reviewer\"}", .approve);
+    try expectRequestTag("{\"action\":\"deny\",\"agent\":\"reviewer\",\"message\":\"not now\"}", .deny);
+    try expectRequestTag("{\"action\":\"deny\",\"agent\":\"reviewer\"}", .deny);
     try expectDecodeFailure("{\"request\":{\"action\":\"run\",\"task\":\"do it\"}}", "invalid_enum");
     try expectDecodeFailure("{\"request\":{\"action\":\"stop\",\"child_id\":\"01J00000000000000000000000\"}}", "unknown_field");
     try expectDecodeFailure("{\"request\":{\"action\":\"cancel\",\"child_id\":\"01J00000000000000000000000\"}}", "invalid_enum");
@@ -502,14 +546,14 @@ test "decode accepts flat calls and names what a rejected call got wrong" {
     try expectCorrection("{\"action\":\"wait\",\"agent\":7}", "invalid_field_type", "agent must be a string.");
     try expectCorrection("{\"action\":\"wait\",\"message\":\"x\"}", "unknown_field", "message does not apply to wait.");
     try expectCorrection("{\"action\":\"stop\"}", "missing_field", "stop needs agent.");
-    try expectCorrection("{\"action\":\"close\"}", "missing_field", "close needs agent.");
+    try expectCorrection("{\"action\":\"close\"}", "missing_field", "close needs agent or agents.");
     try expectCorrection("{\"action\":\"message\",\"agent\":\"reviewer\"}", "missing_field", "message needs agent and message.");
     try expectCorrection("{\"task\":\"x\"}", "missing_field", "action is required");
     try expectCorrection("{\"request\":{\"action\":\"wait\"},\"task\":\"y\"}", "unknown_field", "task cannot sit beside request");
     try expectCorrection("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":7}", "invalid_field_type", "message must be a string.");
     try expectCorrection("{\"request\":null}", "invalid_field_type", "request must be an object");
     try expectCorrection("[]", "invalid_field_type", "must be a JSON object");
-    try expectCorrection("{\"action\":\"run\"}", "invalid_enum", "action must be \"message\", \"wait\", \"status\", \"stop\", or \"close\"");
+    try expectCorrection("{\"action\":\"run\"}", "invalid_enum", "action must be \"message\", \"wait\", \"status\", \"stop\", \"close\", \"approve\", or \"deny\"");
 }
 
 test "decode ignores empty fields the action does not take" {
@@ -719,6 +763,13 @@ test "every call the decoder refuses tells the model what is wrong and what to d
         .{ .args = "{\"action\":\"stop\",\"agent\":\"Ghost\"}", .code = "invalid_agent" },
         .{ .args = "{\"action\":\"stop\",\"agent\":\"parent\"}", .code = "invalid_agent" },
         .{ .args = "{\"action\":\"close\",\"agent\":\"parent\"}", .code = "invalid_agent" },
+        .{ .args = "{\"action\":\"close\",\"agent\":\"a\",\"agents\":[\"b\"]}", .code = "conflicting_fields" },
+        .{ .args = "{\"action\":\"close\",\"agents\":[]}", .code = "invalid_agent" },
+        .{ .args = "{\"action\":\"close\",\"agents\":[\"a\",7]}", .code = "invalid_field_type" },
+        .{ .args = "{\"action\":\"close\",\"agents\":[\"parent\"]}", .code = "invalid_agent" },
+        .{ .args = "{\"action\":\"wait\",\"agents\":[\"a\"]}", .code = "unknown_field" },
+        .{ .args = "{\"action\":\"approve\",\"agent\":\"parent\"}", .code = "invalid_agent" },
+        .{ .args = "{\"action\":\"deny\",\"agent\":\"parent\"}", .code = "invalid_agent" },
         .{ .args = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"\"}", .code = "invalid_message" },
         .{ .args = "{" ++ message ++ ",\"instructions\":\"a\\u0000b\"}", .code = "invalid_instructions" },
         .{ .args = "{" ++ message ++ ",\"report\":\"often\"}", .code = "invalid_report" },
@@ -762,6 +813,49 @@ test "call reports compact host unavailability" {
                     "\"error_code\":\"host_unavailable\"",
                 ) != null),
             }
+        },
+    }
+}
+
+test "decode accepts batch close, folds duplicates, and refuses invalid agents shapes" {
+    try expectRequestTag("{\"action\":\"close\",\"agents\":[\"alpha\",\"beta\"]}", .close);
+    try expectRequestTag("{\"action\":\"close\",\"agents\":[\"alpha\",\"beta\",\"alpha\"]}", .close);
+    try expectDecodeFailure("{\"action\":\"close\",\"agent\":\"alpha\",\"agents\":[\"beta\"]}", "conflicting_fields");
+    try expectDecodeFailure("{\"action\":\"close\"}", "missing_field");
+    try expectDecodeFailure("{\"action\":\"close\",\"agents\":[]}", "invalid_agent");
+    try expectDecodeFailure("{\"action\":\"close\",\"agents\":\"alpha\"}", "invalid_field_type");
+    try expectDecodeFailure("{\"action\":\"close\",\"agents\":[\"alpha\",7]}", "invalid_field_type");
+    try expectDecodeFailure("{\"action\":\"close\",\"agents\":[\"alpha\",\"Bad Name\"]}", "invalid_agent");
+    try expectDecodeFailure("{\"action\":\"close\",\"agents\":[\"parent\"]}", "invalid_agent");
+    try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"alpha\",\"message\":\"hi\",\"agents\":[\"beta\"]}", "unknown_field");
+    try expectDecodeFailure("{\"action\":\"wait\",\"agents\":[\"beta\"]}", "unknown_field");
+    try expectDecodeFailure("{\"action\":\"wait\",\"agents\":[]}", "unknown_field");
+
+    const alloc = std.testing.allocator;
+    var too_many: std.ArrayList(u8) = .empty;
+    defer too_many.deinit(alloc);
+    try too_many.appendSlice(alloc, "{\"action\":\"close\",\"agents\":[");
+    for (0..257) |i| {
+        if (i > 0) try too_many.append(alloc, ',');
+        try too_many.print(alloc, "\"a{d}\"", .{i});
+    }
+    try too_many.appendSlice(alloc, "]}");
+    try expectDecodeFailure(too_many.items, "invalid_agent");
+
+    // Verify duplicate folding preserves first-seen order in the validated request.
+    const alloc2 = std.testing.allocator;
+    const deduped = try decode(.{ .allocator = alloc2 }, "{\"action\":\"close\",\"agents\":[\"alpha\",\"beta\",\"alpha\"]}");
+    switch (deduped) {
+        .failure => |msg| {
+            defer alloc2.free(msg);
+            return error.TestUnexpectedResult;
+        },
+        .input => |input| {
+            defer input.deinit(alloc2);
+            const names = input.as(Input).request.close.many;
+            try std.testing.expectEqual(@as(usize, 2), names.len);
+            try std.testing.expectEqualStrings("alpha", names[0]);
+            try std.testing.expectEqualStrings("beta", names[1]);
         },
     }
 }
