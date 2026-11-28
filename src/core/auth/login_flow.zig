@@ -2010,7 +2010,7 @@ fn readLineFromFile(alloc: Allocator, file: std.Io.File) ![]u8 {
     var read_buf: [1024]u8 = undefined;
     var reader = file.reader(io_mod.getIo(), &read_buf);
     const line = reader.interface.takeDelimiter('\n') catch |err| {
-        if (ui_terminal.terminalGone(file.handle, err) or
+        if (ui_terminal.lineReadGone(file.handle, err, reader.err) or
             ui_terminal.terminalInputGone(file.handle))
         {
             return error.TerminalHungUp;

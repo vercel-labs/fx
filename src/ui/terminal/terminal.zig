@@ -153,8 +153,7 @@ pub fn terminalInputGone(fd: std.posix.fd_t) bool {
 /// `std.Io.Reader` reports a failed read as `ReadFailed` and keeps the real
 /// error in the file reader's `err`, so that stored error is the one to check.
 pub fn lineReadGone(fd: std.posix.fd_t, interface_err: anyerror, reader_err: ?anyerror) bool {
-    _ = reader_err;
-    return terminalGone(fd, interface_err);
+    return terminalGone(fd, reader_err orelse interface_err);
 }
 
 test "a line read that failed with EIO in the file reader is gone when the descriptor is" {
