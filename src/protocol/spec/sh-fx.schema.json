@@ -32,6 +32,7 @@
       "properties": {
         "sh.fx/promptDelivery": { "$ref": "#/$defs/PromptDeliveryCapability" },
         "sh.fx/hostSteering": { "$ref": "#/$defs/Capability" },
+        "sh.fx/follow": { "$ref": "#/$defs/Capability" },
         "sh.fx/logPosition": { "$ref": "#/$defs/Capability" },
         "sh.fx/sessionState": { "$ref": "#/$defs/Capability" },
         "sh.fx/listChanges": { "$ref": "#/$defs/Capability" }
@@ -49,6 +50,7 @@
       },
       "properties": {
         "sh.fx/promptDelivery": { "$ref": "#/$defs/Capability" },
+        "sh.fx/follow": { "$ref": "#/$defs/Capability" },
         "sh.fx/logPosition": { "$ref": "#/$defs/Capability" },
         "sh.fx/sessionState": { "$ref": "#/$defs/Capability" },
         "sh.fx/listChanges": { "$ref": "#/$defs/Capability" }
@@ -109,7 +111,7 @@
       "enum": ["after_position", "full"]
     },
     "Cwd": {
-      "description": "The value of sh.fx/cwd in the `_meta` of a `session/load` or `session/resume` response: the folder of the session, as a non-empty path.",
+      "description": "The value of sh.fx/cwd in the `_meta` of a `session/load` or `session/resume` response to a client that lists sh.fx/follow: the folder of the session, as a non-empty path.",
       "type": "string",
       "minLength": 1
     },
