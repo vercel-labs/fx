@@ -729,6 +729,14 @@ const App = struct {
         return self.screen_owner orelse &self.main_agent;
     }
 
+    pub fn anyMenuOrPickerActive(self: *const Self, agent: *const agents.Agent) bool {
+        return RenderAppRuntime.anyMenuOrPickerActive(self, agent);
+    }
+
+    pub fn anyDraftNonEmpty(self: *const Self, agent: *const agents.Agent) bool {
+        return UpgradeAppRuntime.anyDraftNonEmpty(self, agent);
+    }
+
     pub fn init(
         alloc: Allocator,
         launch: *cli_surface.InteractiveLaunch,
@@ -5847,6 +5855,7 @@ test {
     _ = @import("acp/server.zig");
     _ = @import("acp/libfx_hooks.zig");
     _ = @import("acp/types.zig");
+    _ = @import("protocol/spec/schemas.zig");
     _ = @import("core/mcp_host/model.zig");
     _ = @import("core/output/activity_status.zig");
     _ = @import("core/agent/agent_runtime.zig");
