@@ -547,6 +547,7 @@ pub const Runtime = struct {
     closed_unseen: std.ArrayList([]u8) = .empty,
     /// Whether `closed_unseen` holds a child, read without the lock.
     closed_waiting: std.atomic.Value(bool) = .init(false),
+    test_batch_roster_error: if (@import("builtin").is_test) ?anyerror else void = if (@import("builtin").is_test) null else {},
     /// Continuations `continueYieldedWorks` saved whose slots have not
     /// started yet, until `startHeldContinues`. Guarded by `admission_mutex`.
     held_continues: std.ArrayList(HeldContinue) = .empty,
@@ -3291,11 +3292,11 @@ pub const Runtime = struct {
             else => a.print(" The {d} messages waiting for it were dropped.", .{closed.dropped}) catch "",
         };
         state.closed_count += 1;
-        try writer.print("Closed {s}{s}.{s}\n", .{
+        writer.print("Closed {s}{s}.{s}\n", .{
             agent,
             if (closed.stopped) ", ending its turn" else "",
             dropped_text,
-        });
+        }) catch return error.OutOfMemory;
         state.lines_written += 1;
     }
 
@@ -3303,6 +3304,13 @@ pub const Runtime = struct {
     /// line per name and ending with the reopen note.
     fn closeMany(self: *Runtime, alloc: Allocator, agents_list: []const []const u8) !ManagedExecutionResult {
         return self.closeManyWith(alloc, agents_list, callCloseChild);
+    }
+
+    fn batchRoster(self: *Runtime, alloc: Allocator) ![]const []const u8 {
+        if (comptime @import("builtin").is_test) {
+            if (self.test_batch_roster_error) |err| return err;
+        }
+        return self.roster(alloc, false);
     }
 
     fn closeManyWith(
@@ -3319,7 +3327,10 @@ pub const Runtime = struct {
         var state: BatchCloseState = .{};
 
         for (agents_list) |agent| {
+            const closed_before = state.closed_count;
             self.closeManyAgent(a, agent, &out.writer, &state, close_fn) catch |err| {
+                // Once close_fn closed the child, never report it as failed/open.
+                if (state.closed_count > closed_before) return error.OutOfMemory;
                 recordBatchCloseError(&out.writer, &state, agent, null, err);
             };
         }
@@ -3329,16 +3340,25 @@ pub const Runtime = struct {
         }
 
         if (state.any_not_open) {
-            const open = try self.roster(a, false);
-            refusal.writeOpenRoster(&out.writer, open) catch return error.OutOfMemory;
-            try out.writer.writeByte('\n');
+            if (self.batchRoster(a)) |open| {
+                refusal.writeOpenRoster(&out.writer, open) catch return error.OutOfMemory;
+                out.writer.writeByte('\n') catch return error.OutOfMemory;
+            } else |err| {
+                if (state.closed_count == 0) return err;
+                debug_trace.logf("mailbox", "batch close roster skipped err={s}", .{@errorName(err)});
+            }
         }
-        try out.writer.writeAll("A later message to a closed name starts a new one.");
+        out.writer.writeAll("A later message to a closed name starts a new one.") catch return error.OutOfMemory;
 
         if (state.closed_count > 0) {
             return self.encodeManaged(alloc, .{ .ok = true, .result = out.written() });
         }
-        const err_code: []const u8 = if (state.any_not_saved) "close_not_saved" else @tagName(std.meta.Tag(refusal.Refusal).child_unavailable);
+        const err_code: []const u8 = if (state.any_not_saved)
+            "close_not_saved"
+        else if (!state.any_not_open and state.first_err != null)
+            @tagName(std.meta.Tag(refusal.Refusal).host_failure)
+        else
+            @tagName(std.meta.Tag(refusal.Refusal).child_unavailable);
         return self.encodeManaged(alloc, .{
             .ok = false,
             .error_code = err_code,
@@ -13735,6 +13755,7 @@ test "batch close reports per-name failure and closes remaining names when close
     // when no name can produce a line (OOM), propagate the error.
     const only_failed = try runtime.closeManyWith(arena, &.{"beta"}, FakeClose.close);
     try expectBodyHas(only_failed.body, "\"ok\":false");
+    try expectBodyHas(only_failed.body, "\"error_code\":\"host_failure\"");
     try expectBodyHas(only_failed.body, "The close of beta failed, so it is still open.");
 
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
@@ -13745,7 +13766,7 @@ test "batch close reports per-name failure and closes remaining names when close
 }
 
 test "batch close still reports a closed agent when dropped-count formatting fails with OOM" {
-    const alloc = std.testing.allocator;
+    const alloc = testing_allocator.no_resize;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -13798,4 +13819,85 @@ test "batch close still reports a closed agent when dropped-count formatting fai
         }
     }
     try std.testing.expect(saw_close_with_oom);
+}
+
+test "batch close never reports an already-closed agent as open when writer.print hits OOM" {
+    const alloc = testing_allocator.no_resize;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "alpha", .message = "one" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+
+    const StubClose = struct {
+        var calls: usize = 0;
+        fn close(rt: *Runtime, child_id: []const u8, by: Runtime.CloseBy) anyerror!?Runtime.Closed {
+            _ = rt;
+            _ = child_id;
+            _ = by;
+            calls += 1;
+            return .{ .stopped = false, .dropped = 2 };
+        }
+    };
+
+    var small_buf: [8]u8 = undefined;
+    var small_writer: std.Io.Writer = .fixed(&small_buf);
+    var direct_state: Runtime.BatchCloseState = .{};
+    try std.testing.expectError(
+        error.OutOfMemory,
+        runtime.closeManyAgent(arena, "alpha", &small_writer, &direct_state, StubClose.close),
+    );
+    try std.testing.expectEqual(@as(usize, 1), direct_state.closed_count);
+
+    const repeated: [100][]const u8 = @splat("alpha");
+    var saw_post_close_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 32) : (fail_index += 1) {
+        StubClose.calls = 0;
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        const result = runtime.closeManyWith(failing.allocator(), &repeated, StubClose.close) catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => {
+                if (StubClose.calls > 0) saw_post_close_oom = true;
+                continue;
+            },
+            else => return err,
+        };
+        defer alloc.free(result.body);
+        if (StubClose.calls == repeated.len) break;
+    }
+    try std.testing.expect(saw_post_close_oom);
+}
+
+test "batch close keeps closed lines when roster lookup fails after closing an agent" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "alpha", .message = "one" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+
+    runtime.test_batch_roster_error = error.Unexpected;
+    defer runtime.test_batch_roster_error = null;
+
+    const result = try runtime.closeManyWith(arena, &.{ "alpha", "missing" }, Runtime.callCloseChild);
+    try expectBodyHas(result.body, "\"ok\":true");
+    try expectBodyHas(result.body, "Closed alpha.");
+    try expectBodyHas(result.body, "No open subagent is named \\\"missing\\\".");
+    try std.testing.expect(std.mem.find(u8, result.body, "Open subagents:") == null);
 }
