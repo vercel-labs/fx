@@ -17919,6 +17919,62 @@ test("fx ask --json encodes control bytes in permission target resolution failur
   }
 });
 
+test("fx ask --json encodes control bytes once in grep_files and glob_files path failures", async () => {
+  const root = createFixtureRoot("encode-grep-glob-paths");
+  const tracePath = join(root.root, "trace.log");
+  writeFileSync(
+    join(root.home, ".fx", "settings.json"),
+    JSON.stringify({ permission_mode: "full-access" }),
+  );
+  mkdirSync(join(root.workspace, "bad\u001b\ndir"), { recursive: true });
+  mkdirSync(join(root.workspace, "escape"), { recursive: true });
+  const badGrepPath = "/nonexistent_eb47_dir/x\u001b]0;rd\nline2";
+  const responses = [
+    fakeGatewaySse([
+      { type: "tool-call", toolCallId: "grep_bad_path_1", toolName: "grep_files", input: { pattern: "needle", path: badGrepPath } },
+      { type: "tool-call", toolCallId: "glob_bad_path_1", toolName: "glob_files", input: { pattern: "../escape/*.zig", path: "bad\u001b\ndir" } },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]),
+    fakeGatewayFinalText("Saw encoded grep and glob errors."),
+  ];
+  const gateway = startGateway(() =>
+    responses.shift() ?? new Response("unexpected request", { status: 500 })
+  );
+  try {
+    const result = await runFx(
+      ["ask", "--json", "Search the paths."],
+      {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway, tracePath),
+        timeoutMs: 15_000,
+      },
+    );
+    expect(result.code, `stdout=${result.stdout}\nstderr=${result.stderr}`).toBe(0);
+    const json = parseAskJson(result.stdout);
+    expect(json.exit_code).toBe(0);
+    expect(json.output).toBe("Saw encoded grep and glob errors.");
+    expect(gateway.requestCount()).toBe(2);
+    const nextRequestBody = gateway.requests[1]!.body;
+
+    const grepOutput = toolResultOutput(nextRequestBody, "grep_bad_path_1");
+    expect(grepOutput).not.toContain("\u001b");
+    expect(grepOutput).not.toContain("\n");
+    expect(grepOutput).not.toContain("&amp;#x1b;");
+    expect(grepOutput).not.toContain("&amp;#x0a;");
+    expect(grepOutput).toContain("Path not found: /nonexistent_eb47_dir/x&#x1b;]0;rd&#x0a;line2");
+
+    const globOutput = toolResultOutput(nextRequestBody, "glob_bad_path_1");
+    expect(globOutput).not.toContain("\u001b");
+    expect(globOutput).not.toContain("\n");
+    expect(globOutput).not.toContain("&amp;#x1b;");
+    expect(globOutput).not.toContain("&amp;#x0a;");
+    expect(globOutput).toContain("Unable to resolve glob search root: bad&#x1b;&#x0a;dir (PathOutsideWorkspace)");
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+});
+
 test("fx ask --json reports unsupported tty shell as a failed tool result and continues", async () => {
   const root = createFixtureRoot("unsupported-shell-tool-result");
   const tracePath = join(root.root, "trace.log");
