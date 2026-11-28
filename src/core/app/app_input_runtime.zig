@@ -1255,30 +1255,6 @@ pub fn Runtime(comptime App: type) type {
                 .mouse_wheel,
                 .mouse_pointer,
                 => {},
-                .clear_line => {
-                    // The open `/effort` menu holds only its query in the
-                    // composer; the draft it set aside, and that draft's
-                    // pending images, stay for the menu to give back.
-                    if (app.input_runtime.effort_menu.active) {
-                        app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                        paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-                        syncEffortMenu(app);
-                        app.shell.render_requests.request(.footer);
-                        return .done;
-                    }
-                    if (usageMenuActive(app)) {
-                        app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                        paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-                        syncUsageMenu(app);
-                        app.shell.render_requests.request(.footer);
-                        return .done;
-                    }
-                    dismissActiveMenusThenRedraw(app, agents.screenAgentOf(app));
-                    if (draftHasState(app, agents.screenAgentOf(app))) {
-                        clearDraftState(app, agents.screenAgentOf(app), "clear_line");
-                        app.shell.render_requests.request(.footer);
-                    }
-                },
                 .toggle_permission_mode => {
                     if (cycleHelpMenuCategory(app, -1) or cycleSettingsMenuCategory(app, -1)) {
                         app.shell.render_requests.request(.footer);
@@ -8904,7 +8880,7 @@ test "U1: Ctrl+C under /usage clears search first, arms exit hint second, then c
     try std.testing.expect(app.input_runtime.usage_draft == null);
 }
 
-test "U2: clear_line under /usage clears only the query and preserves stashed draft images" {
+test "U2: Ctrl+U under /usage clears only the query and preserves stashed draft images" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -8920,16 +8896,7 @@ test "U2: clear_line under /usage clears only the query and preserves stashed dr
     app.input_runtime.usage_menu.active = true;
     try feedRoutingBytes(&app, "gp");
 
-    const outcome = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(
-        &app,
-        .clear_line,
-        null,
-        null,
-        null,
-        false,
-        4096,
-    );
-    try std.testing.expect(outcome == .done);
+    try feedRoutingBytes(&app, "\x15");
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.input_runtime.usage_menu.active);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
@@ -9833,8 +9800,8 @@ test "app_input_runtime ctrl+p catalog enter offers the effort and fast stages b
 
 test "app_input_runtime ctrl+p inline stages back out to the draft without changing the model" {
     const alloc = std.testing.allocator;
-    const Exit = enum { escape, ctrl_p, clear_line, paste_before_query };
-    for ([_]Exit{ .escape, .ctrl_p, .clear_line, .paste_before_query }) |exit| {
+    const Exit = enum { escape, ctrl_p, ctrl_u, paste_before_query };
+    for ([_]Exit{ .escape, .ctrl_p, .ctrl_u, .paste_before_query }) |exit| {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         try enterRoutingShortcutEffortStage(&app, "keep me", 2);
@@ -9846,7 +9813,7 @@ test "app_input_runtime ctrl+p inline stages back out to the draft without chang
                 try Runtime(RoutingFakeApp).flushPendingEscape(&app, (&app).agent(), 0);
             },
             .ctrl_p => try feedRoutingBytes(&app, "\x10"),
-            .clear_line => try feedRoutingBytes(&app, "\x15"),
+            .ctrl_u => try feedRoutingBytes(&app, "\x15"),
             // The paste completes at the delivery epoch, after ingress.
             .paste_before_query => {
                 try feedRoutingBytes(&app, "\x01");
