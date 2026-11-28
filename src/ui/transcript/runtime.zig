@@ -4862,16 +4862,9 @@ pub fn wrapAssistantText(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
 
 const default_command_output_block_cap: usize = 1024 * 1024;
 const full_transcript_snapshot_clone_max_bytes: usize = 8 * 1024 * 1024;
-const resume_publication_rows_per_frame: u32 = 64;
-
-/// How many rows of a resumed history one frame may write into scrollback.
-const ResumePublicationBatch = enum {
-    /// `resume_publication_rows_per_frame`, so input stays live meanwhile.
-    paced,
-    /// All the rows it owes: the footer grew, and the history must reach the
-    /// new viewport top before a later frame defers (`finish_at_new_top`).
-    rest,
-};
+/// How many flow bytes of a resumed history one frame may write, so the
+/// loop reads input between frames however large the history is.
+pub const resume_publication_bytes_per_frame: usize = 128 * 1024;
 
 pub const PaintTraceState = struct {
     transcript_top: u16 = 0,
@@ -9573,10 +9566,9 @@ pub const TranscriptRuntime = struct {
         resize_reflow_rows: u16,
         semantic_rows: u32,
         semantic_progress_rows: u32,
-        batch: ResumePublicationBatch,
     ) u16 {
-        const semantic_cap = if (self.notebook.pending_resume_source != null and batch == .paced)
-            resume_publication_rows_per_frame
+        const semantic_cap = if (self.notebook.pending_resume_source != null)
+            resumePublicationRowCap(prepared, self.layout.cols, source_visual_offset)
         else
             std.math.maxInt(u32);
         const planned = frameInlineScrollBudgetCapped(
@@ -9716,6 +9708,16 @@ pub const TranscriptRuntime = struct {
         return @min(target_offset, floor_rows);
     }
 
+    /// A reset that clears the terminal for a resumed history no frame has
+    /// drawn yet, as a session switch asks for it: its frames write that
+    /// history as startup does, a byte budget each, not all of it in one
+    /// replay that keeps input waiting until the terminal took it.
+    fn resetStartsResumePublication(self: *const TranscriptRuntime) bool {
+        return self.terminal_reset_pending and
+            self.transcript_commit_state == .invalid and
+            self.pendingResumeFlow().len > 0;
+    }
+
     pub fn planTranscriptScrollForFrame(
         self: *const TranscriptRuntime,
         prepared: *const transcript_painter.PreparedTranscriptSurfacePaint,
@@ -9731,7 +9733,7 @@ pub const TranscriptRuntime = struct {
                 if (restore_projection) {
                     facts.semantic_rows = 0;
                     facts.semantic_progress_rows = 0;
-                    facts.planned_rows = self.plannedTranscriptRows(prepared, facts.source_visual_offset, facts.resize_reflow_rows, 0, 0, .paced);
+                    facts.planned_rows = self.plannedTranscriptRows(prepared, facts.source_visual_offset, facts.resize_reflow_rows, 0, 0);
                 }
             }
         }
@@ -9746,7 +9748,7 @@ pub const TranscriptRuntime = struct {
     ) TranscriptScrollFacts {
         const target_offset = prepared.sourceVisualOffset();
         const target_total_visual_rows = prepared.sourceTotalVisualRows();
-        if (self.terminal_reset_pending) {
+        if (self.terminal_reset_pending and !self.resetStartsResumePublication()) {
             debug_trace.logf(
                 "scroll",
                 "transcript_transition_plan source_state=reset target_visual_offset={d} target_total_visual_rows={d} planned_rows=0",
@@ -9800,8 +9802,8 @@ pub const TranscriptRuntime = struct {
                 // further down the same history flow. The rows up to the old
                 // top would then no longer fit, and every later frame would
                 // defer and lose its append base, so the first frame that
-                // sees the new top writes the rest of the history, up to that
-                // top, at once. Other recovery keeps its own pace.
+                // sees the new top owes the rest of the history, up to that
+                // top, and writes it a byte budget a frame like the rest.
                 const finish_at_new_top = self.notebook.pending_resume_source != null and
                     source_equal and
                     recovery_progress_compatible and
@@ -9896,7 +9898,6 @@ pub const TranscriptRuntime = struct {
                         resize_reflow_rows,
                         semantic_rows,
                         semantic_progress_rows,
-                        if (finish_at_new_top) .rest else .paced,
                     );
                 debug_trace.logf(
                     "scroll",
@@ -9937,7 +9938,10 @@ pub const TranscriptRuntime = struct {
             .invalid => {
                 // Materialize authoritative pre-viewport rows into native scrollback.
                 if (self.pendingResumeFlow().len > 0) {
-                    const semantic_rows: u32 = frameInlineScrollBudget(0, target_offset);
+                    // Every row above the screen top is owed; a frame writes
+                    // a budget of them (`plannedTranscriptRows`), and the
+                    // receipt carries the rest.
+                    const semantic_rows: u32 = target_offset;
                     return .{
                         .target_visual_offset = target_offset,
                         .semantic_rows = semantic_rows,
@@ -9948,7 +9952,6 @@ pub const TranscriptRuntime = struct {
                             0,
                             semantic_rows,
                             semantic_rows,
-                            .paced,
                         ),
                         .source_compatible = true,
                         .recovery_progress_compatible = true,
@@ -10090,7 +10093,6 @@ pub const TranscriptRuntime = struct {
             resize_reflow_rows,
             semantic_rows,
             semantic_rows,
-            .paced,
         );
         if (history_behind_viewport and !geometry_rebase and
             semantic_rows == 0 and releasable_advance > 0 and
@@ -11026,8 +11028,10 @@ pub const TranscriptRuntime = struct {
                     }
                 }
             },
+            // The reset clears the screen this append writes on, so its
+            // invalidation spoils nothing the append needs.
             .invalid => if (self.pendingResumeFlow().len > 0 and
-                !destructive_invalidation)
+                (!destructive_invalidation or self.resetStartsResumePublication()))
             {
                 return .{
                     .flow_len = 0,
@@ -11620,7 +11624,7 @@ pub const TranscriptRuntime = struct {
         errdefer if (presentation_resume_bytes.len > 0) {
             alloc.free(presentation_resume_bytes);
         };
-        if (plan.reset_terminal) {
+        if (plan.reset_terminal and !self.resetStartsResumePublication()) {
             const replay_padding_rows = target_layout.terminal_rows -| target.cursor_row;
             document_append_bytes = try transcript_painter.prepareResetReplayDocument(
                 self,
@@ -15312,11 +15316,11 @@ test "oversized resume publication starts without a prior committed frame" {
 
     const facts = runtime.planTranscriptScroll(&prepared);
     try std.testing.expect(facts.target_visual_offset > std.math.maxInt(u16));
-    try std.testing.expectEqual(@as(u32, std.math.maxInt(u16)), facts.semantic_rows);
-    try std.testing.expectEqual(
-        @as(u16, resume_publication_rows_per_frame),
-        facts.planned_rows,
-    );
+    // Every row above the screen top is owed, past what one frame scrolls.
+    try std.testing.expectEqual(facts.target_visual_offset, facts.semantic_rows);
+    // Each row is `row\n`, so a frame writes the rows of one byte budget.
+    const budget_rows = resume_publication_bytes_per_frame / "row\n".len;
+    try std.testing.expectEqual(@as(u16, budget_rows), facts.planned_rows);
     try std.testing.expect(facts.recovery_progress_compatible);
     try std.testing.expect(facts.recovery_tracks_semantic_progress);
     const scroll_plan = render_engine.frame_scroll_plan.merge(
@@ -15332,10 +15336,7 @@ test "oversized resume publication starts without a prior committed frame" {
         facts.semantic_rows,
         facts.semantic_progress_rows,
     );
-    try std.testing.expectEqual(
-        @as(u32, resume_publication_rows_per_frame),
-        accepted.semantic_rows,
-    );
+    try std.testing.expectEqual(@as(u32, budget_rows), accepted.semantic_rows);
     try std.testing.expect(accepted.semantic_rows < facts.semantic_rows);
 
     const append_base = (try runtime.resolveTransitionAppendBase(
@@ -15672,14 +15673,6 @@ test "transition commit keeps unplanned physical scroll as recovery debt" {
     try std.testing.expectEqual(@as(u16, 1), diagnostic.remaining_unplanned_scroll_rows);
 }
 
-fn frameInlineScrollBudget(resize_reflow_rows: u16, semantic_rows: u32) u16 {
-    return frameInlineScrollBudgetCapped(
-        resize_reflow_rows,
-        semantic_rows,
-        std.math.maxInt(u32),
-    );
-}
-
 test "a line fx wrote marks the text entry that shows it, and nothing else" {
     const alloc = std.testing.allocator;
     var runtime: TranscriptRuntime = .{};
@@ -15816,36 +15809,71 @@ test "pending resume publication rebases when the candidate gains one transcript
     try std.testing.expect(facts.geometry_rebase);
 }
 
-test "pending resume publication yields after a bounded row batch" {
+test "pending resume publication yields after a byte budget, also after the footer grew" {
     const alloc = std.testing.allocator;
-    var runtime: TranscriptRuntime = .{};
+    const layout = invalidationTestLayout();
+    var runtime = TranscriptRuntime{ .layout = layout, .owned_top_row = 1 };
     defer runtime.deinit(alloc);
-    const prepared = transcript_painter.PreparedTranscriptSurfacePaint{ .selection = .{
-        .top_row = 1,
-        .bottom_row = 1,
-        .start_line = 0,
-        .partial_skip_rows = 0,
-        .line_count = 1,
-    } };
-
-    try std.testing.expectEqual(
-        @as(u16, 1_000),
-        runtime.plannedTranscriptRows(&prepared, 0, 0, 1_000, 0, .paced),
+    var flow: std.ArrayList(u8) = .empty;
+    defer flow.deinit(alloc);
+    const row = "a resumed row of thirty bytes\n";
+    for (0..20_000) |_| try flow.appendSlice(alloc, row);
+    var source = try source_preparation.prepareFullTranscriptViewportSource(&runtime, alloc, try alloc.dupe(u8, flow.items));
+    defer source.deinit(alloc);
+    var metrics: Metrics = .{};
+    var prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForArea(
+        alloc,
+        &metrics,
+        &source,
+        .{ .top = 1, .bottom = layout.content_bottom },
     );
+    defer prepared.deinit(alloc);
+
+    // Without a pending resume nothing paces the rows.
+    try std.testing.expectEqual(@as(u16, 1_000), runtime.plannedTranscriptRows(&prepared, 0, 0, 1_000, 0));
     runtime.notebook.pending_resume_source = try source_preparation.prepareFullTranscriptViewportSource(
         &runtime,
         alloc,
         try alloc.dupe(u8, "pending"),
     );
-    try std.testing.expectEqual(
-        @as(u16, resume_publication_rows_per_frame),
-        runtime.plannedTranscriptRows(&prepared, 0, 0, 1_000, 0, .paced),
-    );
-    // The frame that sees a taller footer writes all it owes.
-    try std.testing.expectEqual(
-        @as(u16, 1_000),
-        runtime.plannedTranscriptRows(&prepared, 0, 0, 1_000, 0, .rest),
-    );
+    const budget_rows: u16 = @intCast(resume_publication_bytes_per_frame / row.len);
+    try std.testing.expectEqual(budget_rows, runtime.plannedTranscriptRows(&prepared, 0, 0, 19_000, 0));
+    // From a later row, as the frame after a taller footer plans, the
+    // budget is the same: no frame writes all the rows it owes at once.
+    try std.testing.expectEqual(budget_rows, runtime.plannedTranscriptRows(&prepared, 5_000, 0, 14_000, 0));
+    // Fewer rows owed than the budget holds: all of them.
+    try std.testing.expectEqual(@as(u16, 7), runtime.plannedTranscriptRows(&prepared, 0, 0, 7, 0));
+}
+
+/// How many rows from `first_row` one frame of a resumed history writes:
+/// those whose flow bytes fit in `resume_publication_bytes_per_frame`, and
+/// at least one.
+fn resumePublicationRowCap(
+    prepared: *const transcript_painter.PreparedTranscriptSurfacePaint,
+    cols: u16,
+    first_row: u32,
+) u32 {
+    const rows_left = prepared.sourceTotalVisualRows() -| first_row;
+    const start = flowOffsetBeforeVisualRow(prepared, cols, first_row);
+    var fits: u32 = 1;
+    var too_many: u32 = rows_left + 1;
+    while (too_many - fits > 1) {
+        const rows = fits + (too_many - fits) / 2;
+        const end = flowOffsetBeforeVisualRow(prepared, cols, first_row + rows);
+        if (end -| start <= resume_publication_bytes_per_frame) fits = rows else too_many = rows;
+    }
+    return fits;
+}
+
+/// The flow bytes before visual row `row`: exact inside a wrapped line, and
+/// rounded to the line start where only folded lines precede it.
+fn flowOffsetBeforeVisualRow(
+    prepared: *const transcript_painter.PreparedTranscriptSurfacePaint,
+    cols: u16,
+    row: u32,
+) usize {
+    return transcript_painter.preparedTranscriptFlowOffsetForVisualOffset(prepared, cols, row) orelse
+        TranscriptRuntime.flowOffsetForVisualRowsFloor(prepared, row);
 }
 
 fn frameInlineScrollBudgetCapped(

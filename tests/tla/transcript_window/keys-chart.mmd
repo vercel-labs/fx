@@ -1,0 +1,19 @@
+%% Keys while a reprint writes, from TranscriptWindow.tla with Keys = TRUE
+%% (spec/MCResumeKeys.cfg). Left out: saves, compactions, Ctrl+O, log
+%% replies, crashes, and blocks finishing during the reprint.
+stateDiagram-v2
+    [*] --> Shown
+    Shown --> Writing: a resumed session opens, or the screen is resized
+    Writing --> Writing: the loop writes the next slice
+    Writing --> KeyWaits: you press a key
+    KeyWaits --> KeyWaitsOneSlice: the frame in progress writes its slice
+    KeyWaits --> Writing: the loop reads the key and shows it
+    KeyWaitsOneSlice --> Writing: the loop reads the key and shows it
+    KeyWaitsOneSlice --> KeyWaitsTooLong: another slice before the key is read
+    Writing --> Shown: the last slice is written
+    KeyWaitsTooLong: Breaks KeyWaitsForOneSlice
+    note right of KeyWaitsTooLong
+        Shortest path: a session opens, you press a key, the frame writes
+        all its blocks in one slice (MCResumeInOneFrame.cfg), or the loop
+        skips reading input between slices (mutation slice-ignores-keys).
+    end note

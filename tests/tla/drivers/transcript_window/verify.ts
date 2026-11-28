@@ -3,7 +3,8 @@
 //
 //   1. the pinned TLC and the Java that runs it;
 //   2. TLC on TranscriptWindow.tla with the saved, --no-save, and Ctrl+O
-//      liveness configs;
+//      liveness configs, the keys config, and the one-frame resume config,
+//      which must fail;
 //   3. the state graphs of the two sweep configs;
 //   4. pure-core-imports: the core imports only std and touches no clock,
 //      file, process, thread, or global state;
@@ -68,12 +69,18 @@ try {
 
   let at = performance.now();
   const models: Record<string, unknown> = {};
-  for (const cfg of ["MCTranscriptWindow", "MCTranscriptWindowUnsaved", "MCCtrlOReachesStart"]) {
+  for (const cfg of ["MCTranscriptWindow", "MCTranscriptWindowUnsaved", "MCCtrlOReachesStart", "MCResumeKeys"]) {
     const run = await checkTlc(join(out, "model", cfg), "TranscriptWindow", `${cfg}.cfg`, specFiles());
     models[cfg] = { verdict: run.verdict, property: run.property, distinct: run.distinct, depth: run.depth, ms: run.durationMs, tlc: run.tlcVersion };
     const pinned = run.tlcVersion === PINNED_TLC_VERSION;
     stage(`model ${cfg}`, run.verdict === "pass" && pinned, `${run.verdict}${run.property ? ` (${run.property})` : ""}, ${run.distinct} distinct states, depth ${run.depth}${pinned ? "" : `, TLC is ${run.tlcVersion}`}`);
   }
+  // A resume written in one frame: a key pressed meanwhile waits for every
+  // held block, and the model must say so.
+  const oneFrame = await checkTlc(join(out, "model", "MCResumeInOneFrame"), "TranscriptWindow", "MCResumeInOneFrame.cfg", specFiles());
+  models.MCResumeInOneFrame = { verdict: oneFrame.verdict, property: oneFrame.property, distinct: oneFrame.distinct, depth: oneFrame.depth, ms: oneFrame.durationMs };
+  stage("model MCResumeInOneFrame", oneFrame.verdict === "violated" && oneFrame.property === "KeyWaitsForOneSlice",
+    `${oneFrame.verdict}${oneFrame.property ? ` (${oneFrame.property})` : ""}; must break KeyWaitsForOneSlice`);
   report.models = models;
 
   const graphs: Record<string, string> = {};

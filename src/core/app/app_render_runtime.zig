@@ -5656,6 +5656,9 @@ test "core.app_render_runtime resume publication preserves the pre-scroll origin
         .{ .origin = 5, .rows = 12, .post_top = 1 },
         .{ .origin = 1, .rows = 80, .post_top = 1 },
         .{ .origin = 5, .rows = 80, .post_top = 1 },
+        // More history than one frame's byte budget: a second frame
+        // continues where the first stopped.
+        .{ .origin = 5, .rows = 9_000, .post_top = 1 },
     };
     for (cases) |case| {
         errdefer std.debug.panic("resume origin={d} rows={d}", .{ case.origin, case.rows });
@@ -5717,10 +5720,10 @@ test "core.app_render_runtime resume publication preserves the pre-scroll origin
         try std.testing.expectEqual(case.post_top, app.shell.committed_frame_layout.transcript_area.top);
 
         const history_rows: u32 = case.rows -| 9;
-        const first_history = @min(history_rows, 64);
         const diagnostic = app.shell.transcriptCommitDiagnostic();
-        if (history_rows > 64) {
-            try std.testing.expectEqual(first_history, diagnostic.history_visual_offset);
+        const first_history = @min(history_rows, diagnostic.history_visual_offset);
+        try std.testing.expect(first.len <= transcript_runtime.resume_publication_bytes_per_frame + resumed_history_frame_overhead_bytes);
+        if (first_history < history_rows) {
             try std.testing.expectEqual(history_rows - first_history, diagnostic.remaining_inline_rows);
         }
         try std.testing.expectEqual(@as(u16, 0), diagnostic.remaining_unplanned_scroll_rows);
@@ -5730,7 +5733,7 @@ test "core.app_render_runtime resume publication preserves the pre-scroll origin
         var expected_buf: [32]u8 = undefined;
         try std.testing.expectEqualStrings(try std.mem.print(&expected_buf, "ORIGIN_ROW_{d:0>3}", .{first_history}), row.items);
 
-        if (history_rows > 64) {
+        if (first_history < history_rows) {
             try std.testing.expectEqual(.recovering, diagnostic.state);
             const receipt = app.shell.transcript_commit_state.recovering;
             try std.testing.expect(receipt.materialized_flow_len != null);
@@ -5790,6 +5793,12 @@ const resumed_history_notice: types.SemanticNotice = .{
         "terminal, as a restored prompt's notice can, so the transcript grows by more than one row " ++
         "in the frame right after the resumed history is handed off.",
 };
+/// Rows wide enough that a few thousand of them need several publication frames.
+const resumed_history_wide_padding = " wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww";
+/// What a publication frame may write besides its history bytes: the screen's
+/// repaint and its escape sequences.
+const resumed_history_frame_overhead_bytes: usize = 16 * 1024;
+const resumed_history_old_session_rows = 30;
 
 /// What grows during a resume, or right after it.
 const ResumeGrowth = enum {
@@ -5804,15 +5813,133 @@ const ResumeGrowth = enum {
     notice_after_handoff,
 };
 
-/// Resumes `resumed_history_rows` numbered rows into the 12-row coordinator
-/// terminal and paints frames until the resumed flow is released, with
-/// `growth` applied. Appends the history rows each frame wrote into
-/// scrollback to `frame_rows`, and checks that every row reached the
-/// terminal once, in order, above what grew.
+/// How the resumed history reaches the screen.
+const ResumeStart = enum {
+    /// `fx --resume <id>`: the history is written below what the terminal shows.
+    startup,
+    /// The picker or `/resume` while another session is on the screen: the
+    /// switch clears the terminal and its scrollback first.
+    session_switch,
+};
+
+const ResumedHistory = struct {
+    rows: u32 = resumed_history_rows,
+    /// Text after each row's number, to make the rows wider.
+    padding: []const u8 = "",
+    start: ResumeStart = .startup,
+    growth: ResumeGrowth = .none,
+    max_frames: usize = 40,
+};
+
+/// What the frames of one resume wrote.
+const ResumedHistoryFrames = struct {
+    rows: std.ArrayList(u32) = .empty,
+    bytes: std.ArrayList(usize) = .empty,
+
+    fn deinit(self: *ResumedHistoryFrames, alloc: std.mem.Allocator) void {
+        self.rows.deinit(alloc);
+        self.bytes.deinit(alloc);
+    }
+
+    fn expectEachWithinBudget(self: *const ResumedHistoryFrames) !void {
+        const limit = transcript_runtime.resume_publication_bytes_per_frame + resumed_history_frame_overhead_bytes;
+        for (self.bytes.items) |bytes| try std.testing.expect(bytes <= limit);
+    }
+};
+
+/// Feeds one frame to `physical` and appends to `exported` each row that
+/// scrolls off its top. A clear of the scrollback (`CSI 3 J`) empties
+/// `exported`, as it empties a terminal's scrollback. The frame may scroll
+/// only with line feeds, one row each.
+fn feedResumedHistoryFrame(
+    alloc: std.mem.Allocator,
+    physical: *vt_emulator.Grid,
+    exported: *std.ArrayList(u8),
+    bytes: []const u8,
+) !void {
+    const clear_scrollback = "\x1b[3J";
+    var top_row: std.ArrayList(u8) = .empty;
+    defer top_row.deinit(alloc);
+    var rest = bytes;
+    while (rest.len > 0) {
+        const line_end = if (std.mem.findScalar(u8, rest, '\n')) |index| index + 1 else rest.len;
+        const clear_end = if (std.mem.find(u8, rest[0..line_end], clear_scrollback)) |index| index + clear_scrollback.len else null;
+        const segment = rest[0 .. clear_end orelse line_end];
+        rest = rest[segment.len..];
+        top_row.clearRetainingCapacity();
+        try physical.rowTextTrimmed(1, &top_row);
+        var stats: vt_emulator.FeedStats = .{};
+        try physical.feedWithStats(segment, &stats);
+        if (clear_end != null) {
+            exported.clearRetainingCapacity();
+            continue;
+        }
+        if (stats.scroll_rows > 1) return error.TestUnexpectedMultiRowScroll;
+        if (stats.scroll_rows == 1) {
+            try exported.appendSlice(alloc, top_row.items);
+            try exported.append(alloc, '\n');
+        }
+    }
+}
+
+fn resumedHistoryFlow(alloc: std.mem.Allocator, history: ResumedHistory) ![]u8 {
+    var flow: std.ArrayList(u8) = .empty;
+    errdefer flow.deinit(alloc);
+    for (0..history.rows) |i| {
+        var buf: [32]u8 = undefined;
+        try flow.appendSlice(alloc, try std.mem.print(&buf, "{s}HISTORY_ROW_{d:0>6}", .{ if (i == 0) "" else "\n", i }));
+        try flow.appendSlice(alloc, history.padding);
+    }
+    return flow.toOwnedSlice(alloc);
+}
+
+/// Opens a session of `resumed_history_old_session_rows` rows and paints it
+/// until its frames settle, as the session a switch leaves, then clears it
+/// the way the switch does.
+fn paintSessionTheSwitchLeaves(
+    alloc: std.mem.Allocator,
+    app: *CoordinatorTestApp,
+    file: std.Io.File,
+    offset: *u64,
+    physical: *vt_emulator.Grid,
+    scrollback: *std.ArrayList(u8),
+) !void {
+    var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &app.shell, 0, 1);
+    defer projection.deinit();
+    var flow: std.ArrayList(u8) = .empty;
+    defer flow.deinit(alloc);
+    for (0..resumed_history_old_session_rows) |i| {
+        var buf: [32]u8 = undefined;
+        try flow.appendSlice(alloc, try std.mem.print(&buf, "{s}OLD_SESSION_ROW_{d}", .{ if (i == 0) "" else "\n", i }));
+    }
+    _ = try projection.appendRawClassified(flow.items, .unknown_raw);
+    try projection.finalize();
+    projection.install(&app.shell);
+    app.shell.render_requests.request(.first_frame);
+    var settle_frames: usize = 0;
+    while (settle_frames < 3) {
+        app.shell.render_requests.request(.transcript);
+        app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(app, app.agent());
+        const bytes = try readCoordinatorFrameBytes(alloc, file, offset);
+        defer alloc.free(bytes);
+        try feedResumedHistoryFrame(alloc, physical, scrollback, bytes);
+        if (app.shell.notebook.pending_resume_source == null) settle_frames += 1;
+    }
+    try std.testing.expect(std.mem.find(u8, scrollback.items, "OLD_SESSION_ROW_0") != null);
+    app.shell.clearTranscript(alloc);
+}
+
+/// Resumes `history.rows` numbered rows into the 12-row coordinator terminal
+/// and paints frames until the resumed flow is released, with
+/// `history.growth` applied. Records the history rows and the bytes each
+/// frame wrote, and checks that every row reached the terminal's scrollback
+/// once, in order, above what grew, and that nothing of the session a
+/// switch left stays.
 fn publishResumedHistory(
     alloc: std.mem.Allocator,
-    growth: ResumeGrowth,
-    frame_rows: *std.ArrayList(u32),
+    history: ResumedHistory,
+    frames: *ResumedHistoryFrames,
 ) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5823,40 +5950,43 @@ fn publishResumedHistory(
     app.terminal_client.source_running = false;
     try app.shell.initViewport(&app.metrics, 1);
 
-    var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &app.shell, 0, 1);
-    defer projection.deinit();
-    var flow: std.ArrayList(u8) = .empty;
-    defer flow.deinit(alloc);
-    for (0..resumed_history_rows) |i| {
-        var buf: [32]u8 = undefined;
-        try flow.appendSlice(alloc, try std.mem.print(
-            &buf,
-            "{s}HISTORY_ROW_{d:0>3}",
-            .{ if (i == 0) "" else "\n", i },
-        ));
-    }
-    _ = try projection.appendRawClassified(flow.items, .unknown_raw);
-    try projection.finalize();
-    projection.install(&app.shell);
-
     var physical = try vt_emulator.Grid.init(alloc, 80, 12);
     defer physical.deinit();
     physical.defer_sync_updates = false;
     var scrollback: std.ArrayList(u8) = .empty;
     defer scrollback.deinit(alloc);
     var offset: u64 = 0;
-    app.shell.render_requests.request(.first_frame);
+    if (history.start == .session_switch) {
+        try paintSessionTheSwitchLeaves(alloc, &app, file, &offset, &physical, &scrollback);
+    }
+
+    var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &app.shell, 0, 1);
+    defer projection.deinit();
+    const flow = try resumedHistoryFlow(alloc, history);
+    defer alloc.free(flow);
+    _ = try projection.appendRawClassified(flow, .unknown_raw);
+    try projection.finalize();
+    projection.install(&app.shell);
+    switch (history.start) {
+        .startup => app.shell.render_requests.request(.first_frame),
+        // As `finishLiveSessionResume` asks for it.
+        .session_switch => {
+            try app.shell.requestTerminalReset(&app.metrics);
+            app.shell.render_requests.request(.footer);
+        },
+    }
+
     var settle_frames: usize = 0;
     var notice_added = false;
     while (settle_frames < 3) {
-        if (frame_rows.items.len == 40) return error.TestResumePublicationNeverFinished;
-        if (growth == .notice_after_handoff and !notice_added and
-            frame_rows.items.len > 0 and app.shell.notebook.pending_resume_source == null)
+        if (frames.rows.items.len == history.max_frames) return error.TestResumePublicationNeverFinished;
+        if (history.growth == .notice_after_handoff and !notice_added and
+            frames.rows.items.len > 0 and app.shell.notebook.pending_resume_source == null)
         {
             _ = try app.shell.appendSemanticNotice(alloc, resumed_history_notice);
             notice_added = true;
         }
-        if (frame_rows.items.len == 1) switch (growth) {
+        if (frames.rows.items.len == 1) switch (history.growth) {
             .none, .notice_after_handoff => {},
             .prompt_card => app.agent().submission.pending = .{ .draft = .{
                 .turn_id = 1,
@@ -5875,27 +6005,30 @@ fn publishResumedHistory(
         try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
         const bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
         defer alloc.free(bytes);
-        try feedRewritePublicationFrame(alloc, &physical, &scrollback, bytes);
-        try frame_rows.append(alloc, @intCast(std.mem.count(u8, scrollback.items, "\n") - rows_before));
+        try feedResumedHistoryFrame(alloc, &physical, &scrollback, bytes);
+        try frames.bytes.append(alloc, bytes.len);
+        try frames.rows.append(alloc, @intCast(std.mem.count(u8, scrollback.items, "\n") -| rows_before));
         if (app.shell.notebook.pending_resume_source == null) settle_frames += 1;
     }
     try std.testing.expectEqual(.stable, app.shell.transcriptCommitDiagnostic().state);
 
     const text = try rewritePublicationText(alloc, &physical, scrollback.items);
     defer alloc.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "OLD_SESSION_ROW") == null);
     var next_row: usize = 0;
     var last_row_end: usize = 0;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
         const label = "HISTORY_ROW_";
         if (!std.mem.startsWith(u8, line, label)) continue;
+        const digits = line[label.len..][0..6];
         // A gap or a repeat shows as the expected and the found row number.
-        try std.testing.expectEqual(next_row, try std.fmt.parseInt(usize, line[label.len..], 10));
+        try std.testing.expectEqual(next_row, try std.fmt.parseInt(usize, digits, 10));
         next_row += 1;
         last_row_end = lines.index orelse text.len;
     }
-    try std.testing.expectEqual(@as(usize, resumed_history_rows), next_row);
-    const grown = switch (growth) {
+    try std.testing.expectEqual(@as(usize, history.rows), next_row);
+    const grown = switch (history.growth) {
         .none => return,
         .prompt_card => resumed_history_prompt,
         .taller_composer => "COMPOSER_LINE_THREE",
@@ -5905,61 +6038,102 @@ fn publishResumedHistory(
     try std.testing.expect(std.mem.find(u8, text, grown).? > last_row_end);
 }
 
-/// The first frame writes one batch, the frame after the footer grew writes
-/// the rest, and later frames write nothing more.
-fn expectRestAfterGrowth(frame_rows: []const u32) !void {
-    try std.testing.expectEqual(@as(u32, 64), frame_rows[0]);
-    try std.testing.expect(frame_rows[1] > 64);
-    for (frame_rows[2..]) |rows| try std.testing.expectEqual(@as(u32, 0), rows);
+/// A history several publication frames long.
+const resumed_history_several_frames: ResumedHistory = .{ .rows = 6_000, .padding = resumed_history_wide_padding };
+
+test "core.app_render_runtime a prompt sent while resumed history publishes keeps each frame within its byte budget" {
+    const alloc = std.testing.allocator;
+    var frames: ResumedHistoryFrames = .{};
+    defer frames.deinit(alloc);
+    errdefer std.debug.print("rows per frame: {any}\nbytes per frame: {any}\n", .{ frames.rows.items, frames.bytes.items });
+    var history = resumed_history_several_frames;
+    history.growth = .prompt_card;
+    try publishResumedHistory(alloc, history, &frames);
+
+    // The taller footer moves the screen top down; the rest of the history
+    // still goes out one budget at a time, so the prompt does not freeze fx.
+    try frames.expectEachWithinBudget();
 }
 
-test "core.app_render_runtime a prompt sent while resumed history publishes writes the rest in its next frame" {
+test "core.app_render_runtime a composer of several lines while resumed history publishes keeps each frame within its byte budget" {
     const alloc = std.testing.allocator;
-    var frame_rows: std.ArrayList(u32) = .empty;
-    defer frame_rows.deinit(alloc);
-    errdefer std.debug.print("rows per frame: {any}\n", .{frame_rows.items});
-    try publishResumedHistory(alloc, .prompt_card, &frame_rows);
-
-    // Without this, the taller footer leaves the rest of the history waiting
-    // until the turn ends, and the prompt's card waits with it.
-    try expectRestAfterGrowth(frame_rows.items);
-}
-
-test "core.app_render_runtime a composer of several lines while resumed history publishes writes the rest in its next frame" {
-    const alloc = std.testing.allocator;
-    var frame_rows: std.ArrayList(u32) = .empty;
-    defer frame_rows.deinit(alloc);
-    errdefer std.debug.print("rows per frame: {any}\n", .{frame_rows.items});
-    try publishResumedHistory(alloc, .taller_composer, &frame_rows);
+    var frames: ResumedHistoryFrames = .{};
+    defer frames.deinit(alloc);
+    errdefer std.debug.print("rows per frame: {any}\nbytes per frame: {any}\n", .{ frames.rows.items, frames.bytes.items });
+    var history = resumed_history_several_frames;
+    history.growth = .taller_composer;
+    try publishResumedHistory(alloc, history, &frames);
 
     // No prompt was sent; the footer grew all the same.
-    try expectRestAfterGrowth(frame_rows.items);
+    try frames.expectEachWithinBudget();
 }
 
 test "core.app_render_runtime a notice right after resumed history is handed off leaves every history row in scrollback" {
     const alloc = std.testing.allocator;
-    var frame_rows: std.ArrayList(u32) = .empty;
-    defer frame_rows.deinit(alloc);
-    errdefer std.debug.print("rows per frame: {any}\n", .{frame_rows.items});
+    var frames: ResumedHistoryFrames = .{};
+    defer frames.deinit(alloc);
+    errdefer std.debug.print("rows per frame: {any}\n", .{frames.rows.items});
     // Without this, the frame after the handoff moves the screen top down by
     // the notice's rows without scrolling, and paints over the last history
     // rows before they reach scrollback.
-    try publishResumedHistory(alloc, .notice_after_handoff, &frame_rows);
+    try publishResumedHistory(alloc, .{ .growth = .notice_after_handoff }, &frames);
 }
 
-test "core.app_render_runtime resumed history with no prompt publishes in paced batches" {
+test "core.app_render_runtime resumed history publishes in frames of at most one byte budget" {
     const alloc = std.testing.allocator;
-    var frame_rows: std.ArrayList(u32) = .empty;
-    defer frame_rows.deinit(alloc);
-    errdefer std.debug.print("rows per frame: {any}\n", .{frame_rows.items});
-    try publishResumedHistory(alloc, .none, &frame_rows);
+    var frames: ResumedHistoryFrames = .{};
+    defer frames.deinit(alloc);
+    errdefer std.debug.print("rows per frame: {any}\nbytes per frame: {any}\n", .{ frames.rows.items, frames.bytes.items });
+    try publishResumedHistory(alloc, resumed_history_several_frames, &frames);
 
+    try frames.expectEachWithinBudget();
+    var flow_bytes: usize = 0;
     var batches: usize = 0;
-    for (frame_rows.items) |rows| {
-        try std.testing.expect(rows <= 64);
-        if (rows > 0) batches += 1;
+    for (frames.rows.items, frames.bytes.items) |rows, bytes| {
+        if (rows == 0) continue;
+        batches += 1;
+        flow_bytes += bytes;
     }
-    try std.testing.expect(batches >= 4);
+    // A batch is sized by bytes, not by a fixed count of rows, so a few
+    // batches carry the whole history.
+    try std.testing.expect(batches >= 2);
+    try std.testing.expect(batches <= @divCeil(flow_bytes, transcript_runtime.resume_publication_bytes_per_frame) + 1);
+}
+
+test "core.app_render_runtime resumed history of more rows than one frame can scroll publishes every row" {
+    const alloc = std.testing.allocator;
+    var frames: ResumedHistoryFrames = .{};
+    defer frames.deinit(alloc);
+    errdefer std.debug.print("rows per frame: {any}\n", .{frames.rows.items});
+    // A frame scrolls at most `maxInt(u16)` rows; the rows still to write
+    // must not be capped there, or the publication stops after one batch.
+    try publishResumedHistory(alloc, .{ .rows = std.math.maxInt(u16) + 4_465, .max_frames = 200 }, &frames);
+}
+
+test "core.app_render_runtime a session switch publishes its history in paced frames after clearing the terminal" {
+    const alloc = std.testing.allocator;
+    var frames: ResumedHistoryFrames = .{};
+    defer frames.deinit(alloc);
+    errdefer std.debug.print("rows per frame: {any}\nbytes per frame: {any}\n", .{ frames.rows.items, frames.bytes.items });
+    var history = resumed_history_several_frames;
+    history.start = .session_switch;
+    try publishResumedHistory(alloc, history, &frames);
+
+    // One frame that writes the whole conversation keeps keys from showing
+    // until the terminal took all of it.
+    try frames.expectEachWithinBudget();
+}
+
+test "core.app_render_runtime a prompt sent while a switched session publishes keeps each frame within its byte budget" {
+    const alloc = std.testing.allocator;
+    var frames: ResumedHistoryFrames = .{};
+    defer frames.deinit(alloc);
+    errdefer std.debug.print("rows per frame: {any}\nbytes per frame: {any}\n", .{ frames.rows.items, frames.bytes.items });
+    var history = resumed_history_several_frames;
+    history.start = .session_switch;
+    history.growth = .prompt_card;
+    try publishResumedHistory(alloc, history, &frames);
+    try frames.expectEachWithinBudget();
 }
 
 test "core.app_render_runtime first requested startup frame commits through the ordinary coordinator" {

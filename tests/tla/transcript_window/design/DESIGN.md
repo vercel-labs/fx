@@ -83,6 +83,13 @@ current code.
 - The paint, reprint and repaint effects are not run: the main screen keeps
   its painter, and a resize keeps its clear and replay over the current
   session's held entries.
+- A resumed history is written in slices, for `fx --resume <id>` and for a
+  session the picker or `/resume` opens: the switch clears the terminal and
+  its scrollback, and each frame then writes the rows of at most
+  `resume_publication_bytes_per_frame` flow bytes (128 KiB) into scrollback,
+  oldest first, also after the footer grows. The loop reads input between
+  frames, so keys and Esc answer during the write (L23); a resize keeps its
+  one replay.
 - A frame feeds the terminal parser only the bytes it has not fed before.
   The transcript anchor keeps the parser state at three points of the flow
   (the history replay base, and where the last append started and ended), and
@@ -204,6 +211,7 @@ maps it onto the TLA+ variables.
 | L20 PaintedOnce | No step paints a block already on the screen in this epoch. |
 | L21 ReadBounded | One log reply moves the window by at most `Step` blocks, so a reply costs a bounded amount of work. |
 | L22 CompactionKeepsHistory | `compacted` leaves `held_first` unchanged and emits no `drop`, even between turns when the log already holds everything. |
+| L23 KeyWaitsForOneSlice | A key pressed while a reprint writes waits for at most one slice, `KeyBudget` blocks, before the loop reads it: the loop reads input between slices. |
 | L17 PureCore | `transcript_window.zig` imports only `std` and reads no clock, environment, or global. |
 
 ## Enforcement
@@ -231,6 +239,7 @@ maps it onto the TLA+ variables.
 | L20 | `prop:PaintedOnce`, `trace:PaintedOnce` |
 | L21 | `prop:ReadBounded`, `trace:ReadBounded` |
 | L22 | `prop:CompactionKeepsHistory`, `trace:CompactionKeepsHistory` |
+| L23 | `inv:KeyWaitsForOneSlice`; `MCResumeInOneFrame.cfg`, a resume written in one slice, must break it |
 | L17 | `check:pure-core-imports` (the verify source check), not model checkable |
 
 Prefixes: `inv:` is an invariant in `spec/TranscriptWindow.tla` checked by

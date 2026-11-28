@@ -8,7 +8,10 @@
 \* Drops happen only when the session changes (/new, /clear, or clearing before
 \* /resume), and drop only the departing session's blocks.
 \*
-\* design/DESIGN.md holds the decisions (D1-D11) and laws (L1-L22) this checks.
+\* The person's keys reach only the loop around the core (KeyPressed,
+\* KeyHandled); MCResumeKeys.cfg turns them on.
+\*
+\* design/DESIGN.md holds the decisions (D1-D11) and laws (L1-L23) this checks.
 EXTENDS Integers, Sequences, FiniteSets
 
 CONSTANTS
@@ -18,6 +21,8 @@ CONSTANTS
     Window,      \* blocks Ctrl+O holds
     Step,        \* blocks one log read asks for
     Slice,       \* blocks one reprint slice writes
+    KeyBudget,   \* reprint blocks a pressed key may wait for before the loop reads it
+    Keys,        \* TRUE: the person presses keys (MCResumeKeys.cfg); FALSE keeps the other configs small
     MaxTokens,   \* log reads over a run
     Saved,       \* TRUE for a saved session, FALSE for --no-save
     OnlyOlder    \* TRUE: the user only scrolls older and the log answers well (CtrlOReachesStart)
@@ -28,12 +33,15 @@ VARIABLES
     coOpen, coLo, coHi, coAtStart, pending, pendingDir, nextToken,
     out, act,
     alive, cycleStarts,
-    painted      \* blocks on the screen in this epoch, from the paint effects
+    painted,     \* blocks on the screen in this epoch, from the paint effects
+    keyWaiting,  \* the person pressed a key the loop has not read yet
+    keyWait      \* reprint blocks written since that key
 
 core == <<cycle, cycleFirst, heldFirst, nextSeq, savedThrough, live, turnOpen,
           paintedThrough, reprinting, coOpen, coLo, coHi, coAtStart,
           pending, pendingDir, nextToken>>
-vars == <<core, out, act, alive, cycleStarts, painted>>
+keys == <<keyWaiting, keyWait>>
+vars == <<core, out, act, alive, cycleStarts, painted, keys>>
 
 Min(a, b) == IF a < b THEN a ELSE b
 Max(a, b) == IF a > b THEN a ELSE b
@@ -50,6 +58,7 @@ Init ==
     /\ out = <<>> /\ act = [name |-> "Init"]
     /\ alive = TRUE /\ cycleStarts = {0}
     /\ painted = {}
+    /\ keyWaiting = FALSE /\ keyWait = 0
 
 \* Leaving or clearing the session (/new, /clear, or clearing before an
 \* in-process /resume): drops all held blocks of the old session and starts
@@ -143,8 +152,11 @@ Resized ==
                    turnOpen, coOpen, coLo, coHi, coAtStart, pending, pendingDir,
                    nextToken, alive, cycleStarts>>
 
+\* The loop reads input after each frame, so while a key waits no second
+\* slice follows the one in progress (src/ui/event_loop.zig).
 ReprintTick ==
     /\ alive /\ reprinting
+    /\ (~keyWaiting \/ keyWait = 0)
     /\ act' = [name |-> "ReprintTick"]
     /\ IF paintedThrough >= nextSeq
           THEN /\ reprinting' = FALSE /\ out' = <<[kind |-> "repaint_live"]>>
@@ -299,6 +311,21 @@ ResumedSession ==
 
 Resumed == ResumedCrash \/ ResumedSession
 
+\* The person presses a key while a reprint writes; at other times the loop
+\* reads it before any slice, so the model leaves those keys out.
+KeyPressed ==
+    /\ Keys /\ alive /\ reprinting /\ ~keyWaiting
+    /\ keyWaiting' = TRUE /\ keyWait' = 0
+    /\ out' = <<>> /\ act' = [name |-> "KeyPressed"]
+    /\ UNCHANGED core /\ UNCHANGED <<alive, cycleStarts>>
+
+\* The loop reads the key between two frames and shows it.
+KeyHandled ==
+    /\ alive /\ keyWaiting
+    /\ keyWaiting' = FALSE /\ keyWait' = 0
+    /\ out' = <<>> /\ act' = [name |-> "KeyHandled"]
+    /\ UNCHANGED core /\ UNCHANGED <<alive, cycleStarts>>
+
 -----------------------------------------------------------------------------
 
 UserMoves ==
@@ -322,21 +349,35 @@ PaintedBy(o) ==
 PaintedUpdate ==
     painted' = IF act'.name \in {"Resized", "Resumed", "SessionCleared"} THEN {} ELSE painted \cup PaintedBy(out')
 
-Next == (UserMoves \/ EnvMoves) /\ PaintedUpdate
+KeyMoves == KeyPressed \/ KeyHandled
+
+\* Reprint blocks one step's effects write.
+SliceBlocks(o) == IF Len(o) > 0 /\ o[1].kind = "reprint_slice" THEN o[1].to - o[1].from ELSE 0
+
+\* While a key waits, every reprint block written counts against it, up to
+\* one past the budget: enough to show the law broken, few enough states.
+KeysWait ==
+    /\ keyWaiting' = keyWaiting
+    /\ keyWait' = IF keyWaiting THEN Min(keyWait + SliceBlocks(out'), KeyBudget + 1) ELSE keyWait
+
+Next == (((UserMoves \/ EnvMoves) /\ KeysWait) \/ KeyMoves) /\ PaintedUpdate
 
 \* The pending read answered with the right count.
 GoodReply == LogReadDone(pending, Min(Step, Available(pendingDir)))
 
-\* Each fair action carries the screen update, since alone it leaves `painted'` open.
+\* Each fair action carries the screen and key updates, since alone it leaves
+\* `painted'` and the key variables open.
 Fairness ==
-    /\ WF_vars(ReprintTick /\ PaintedUpdate)
-    /\ WF_vars((\E t \in 1..MaxSeq : SavedThrough(t)) /\ PaintedUpdate)
-    /\ WF_vars(TurnEnded /\ PaintedUpdate)
-    /\ WF_vars((\E id \in Ids : BlockFinished(id)) /\ PaintedUpdate)
+    \* Strong: a waiting key disables the tick until the loop reads it.
+    /\ SF_vars(ReprintTick /\ KeysWait /\ PaintedUpdate)
+    /\ WF_vars(KeyHandled /\ PaintedUpdate)
+    /\ WF_vars((\E t \in 1..MaxSeq : SavedThrough(t)) /\ KeysWait /\ PaintedUpdate)
+    /\ WF_vars(TurnEnded /\ KeysWait /\ PaintedUpdate)
+    /\ WF_vars((\E id \in Ids : BlockFinished(id)) /\ KeysWait /\ PaintedUpdate)
     \* Only recovery after a crash is owed; a /resume is the user's choice.
-    /\ WF_vars(~alive /\ Resumed /\ PaintedUpdate)
-    /\ SF_vars(GoodReply /\ PaintedUpdate)
-    /\ (OnlyOlder => WF_vars(CtrlOScrolledOlder /\ PaintedUpdate))
+    /\ WF_vars(~alive /\ Resumed /\ KeysWait /\ PaintedUpdate)
+    /\ SF_vars(GoodReply /\ KeysWait /\ PaintedUpdate)
+    /\ (OnlyOlder => WF_vars(CtrlOScrolledOlder /\ KeysWait /\ PaintedUpdate))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -353,6 +394,7 @@ TypeOK ==
     /\ coOpen \in BOOLEAN /\ coLo \in 0..MaxSeq /\ coHi \in 0..MaxSeq
     /\ pending \in 0..MaxTokens /\ nextToken \in 1..(MaxTokens + 1)
     /\ alive \in BOOLEAN
+    /\ keyWaiting \in BOOLEAN /\ keyWait \in 0..(KeyBudget + 1)
 
 \* L2: drops never happen with live blocks or an open turn of the current
 \* session, and never drop blocks of the active session.
@@ -420,6 +462,10 @@ OldSessionDroppedOnChange ==
 \* L18 (action property): no drop ever happens except on a session change.
 NoDropDuringSession ==
     [][(\E i \in DOMAIN out' : out'[i].kind = "drop") => act'.name = "SessionCleared"]_vars
+
+\* L23: a key pressed while a reprint writes waits for at most one slice of
+\* KeyBudget blocks before the loop reads it.
+KeyWaitsForOneSlice == keyWaiting => keyWait <= KeyBudget
 
 \* L22 (action property): a compaction keeps all history held and emits no drop.
 CompactionKeepsHistory ==

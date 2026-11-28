@@ -183,6 +183,14 @@
       "constants": "MCTranscriptWindowSweep",
       "find": "          THEN LET n == Min(Min(count, Step), Available(pendingDir))",
       "replace": "          THEN LET n == Min(count, Available(pendingDir))"
+    },
+    {
+      "id": "slice-ignores-keys",
+      "bug": "The loop writes the next reprint slice before it reads a key pressed meanwhile, so the key waits for the whole reprint.",
+      "law": "KeyWaitsForOneSlice",
+      "constants": "MCResumeKeys",
+      "find": "    /\\ (~keyWaiting \\/ keyWait = 0)\n",
+      "replace": ""
     }
   ],
   "core": [

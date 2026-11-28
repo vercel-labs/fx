@@ -23,6 +23,8 @@ export const SPEC_FILES = [
   "MCCtrlOReachesStart.cfg",
   "MCTranscriptWindowSweep.cfg",
   "MCTranscriptWindowSweepUnsaved.cfg",
+  "MCResumeKeys.cfg",
+  "MCResumeInOneFrame.cfg",
   "TraceTranscriptWindow.tla",
   "TraceTranscriptWindow.cfg",
 ];

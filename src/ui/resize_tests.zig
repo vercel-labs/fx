@@ -11129,7 +11129,11 @@ test "tall recovering resumed transcript holds pending restore until handoff, th
 
         var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &h.shell, 0, 1);
         errdefer projection.deinit();
-        for (0..80) |i| {
+        // Each line has at least twenty bytes, so the history is taller than
+        // one publication frame's byte budget and the first frame leaves the
+        // transcript recovering.
+        const tall_history_lines = transcript_runtime.resume_publication_bytes_per_frame / 20;
+        for (0..tall_history_lines) |i| {
             var buf: [64]u8 = undefined;
             const line = try std.mem.print(&buf, "resumed history line {d}\n", .{i});
             _ = try projection.appendRawClassified(line, .unknown_raw);
