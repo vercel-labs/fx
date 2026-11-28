@@ -469,6 +469,7 @@ test("every runtime FX_TEST_* switch fx reads is in DEFAULT_UNSET_ENV_KEYS", () 
   expect(switches).toContain("FX_TEST_SHELL_QUIET_NOTICE_MS");
   expect(switches).toContain("FX_TEST_MCP_IDLE_MS");
   const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS);
+  expect(DEFAULT_UNSET_ENV_KEYS.filter((name, idx) => DEFAULT_UNSET_ENV_KEYS.indexOf(name) !== idx)).toEqual([]);
   expect([...switches].filter((name) => !unset.has(name)).sort()).toEqual([]);
 });
 
