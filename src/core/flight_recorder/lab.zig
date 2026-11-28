@@ -8,9 +8,6 @@ const lab_script = @import("lab_script.zig");
 
 pub const default_payload_bytes: usize = 4 + 8 + 48;
 pub const min_payload_bytes: usize = 4 + 8;
-const default_sync_ms: u32 = 1000;
-pub const default_max_session_bytes: u64 = 1024 * 1024 * 1024;
-pub const max_gap_file_bytes: usize = 1024 * 1024;
 // Tells a test driver that the recorder runs and its progress file is mapped.
 const ready_line = "{\"ready\":true}\n";
 
@@ -19,8 +16,8 @@ const EmitConfig = struct {
     thread_count: u32,
     events_per_thread: u64,
     segment_bytes: usize = fr.format.segment_bytes,
-    sync_ms: u32 = default_sync_ms,
-    max_session_bytes: u64 = default_max_session_bytes,
+    sync_ms: u32 = fr.default_sync_interval_ms,
+    max_session_bytes: u64 = fr.default_max_session_bytes,
     progress_path: ?[]const u8 = null,
     payload_bytes: usize = default_payload_bytes,
     delay_us: u64 = 0,
@@ -44,6 +41,7 @@ const ReadSummary = struct {
     dropped: u64,
     gap_events: u64,
     unreadable_gaps: u64,
+    unreadable_summaries: u64,
     newer: u64,
 };
 
@@ -52,13 +50,6 @@ const EmitSummary = struct {
     startup_buffered: u64,
     startup_dropped: u64,
     segments: u64,
-};
-
-const GapJson = struct {
-    reason: []const u8 = "",
-    events: u64 = 0,
-    dropped: u64 = 0,
-    missing: u64 = 0,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -259,6 +250,9 @@ fn runEmit(gpa: std.mem.Allocator, io: std.Io, cfg: EmitConfig) !void {
         .max_session_bytes = cfg.max_session_bytes,
         .sync_interval_ms = cfg.sync_ms,
     });
+    // A recorder that is still running when an error returns is stopped here; the normal path stops it itself.
+    var stopped = false;
+    errdefer if (!stopped) rec.stop();
 
     // Wait for the recorder thread's first tick so segment 0 is active before
     // producers advance progress (when disk is full, tick_count still reaches 1).
@@ -293,6 +287,7 @@ fn runEmit(gpa: std.mem.Allocator, io: std.Io, cfg: EmitConfig) !void {
     const pre_stop_startup_dropped: u64 = if (had_segment_before_stop) 0 else rec.inner.startup_dropped.load(.monotonic);
 
     rec.stop();
+    stopped = true;
 
     const seg_count = try countSegmentFiles(io, dir);
     const summary: EmitSummary = .{
@@ -317,30 +312,12 @@ fn countSegmentFiles(io: std.Io, dir: std.Io.Dir) !u64 {
     var count: u64 = 0;
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
-        if (entry.kind != .file and entry.kind != .unknown) continue;
+        if (!fr.segment.mayBeRegularFile(entry.kind)) continue;
         if (std.mem.endsWith(u8, entry.name, ".seg") or std.mem.endsWith(u8, entry.name, ".open")) {
             count += 1;
         }
     }
     return count;
-}
-
-pub fn readFileBytes(gpa: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, name: []const u8, max_bytes: ?usize) ![]u8 {
-    var file = try dir.openFile(io, name, .{});
-    defer file.close(io);
-    const stat = try file.stat(io);
-    const limit = max_bytes orelse std.math.maxInt(usize);
-    if (stat.size > limit) return error.FileTooLarge;
-    const size: usize = @intCast(stat.size);
-    const buf = try gpa.alloc(u8, size);
-    errdefer gpa.free(buf);
-    var total: usize = 0;
-    while (total < buf.len) {
-        const n = try file.readPositionalAll(io, buf[total..], total);
-        if (n == 0) break;
-        total += n;
-    }
-    return buf[0..total];
 }
 
 fn runRead(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) !void {
@@ -360,57 +337,53 @@ fn runRead(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) !void {
     var total_missing: u64 = 0;
     var total_overflowed: u64 = 0;
     var total_dropped: u64 = 0;
-    var total_gap_events: u64 = 0;
-    var total_unreadable_gaps: u64 = 0;
     var total_newer: u64 = 0;
+
+    // The summary counts every evicted segment once. The segment files it names are skipped, even if they remain.
+    var summary = try fr.gaps.Summary.loadOrFresh(gpa, dir, io);
+    defer summary.deinit(gpa);
+    total_torn += summary.totals.torn;
+    total_missing += summary.totals.missing;
+    total_dropped += summary.totals.dropped;
+    const total_gap_events = summary.totals.events;
+    // A summary entry counted as unreadable claims no counts, so it is reported apart from the totals.
+    const total_unreadable_gaps = summary.unreadable;
 
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
-        if (entry.kind != .file and entry.kind != .unknown) continue;
-        const is_seg = std.mem.endsWith(u8, entry.name, ".seg");
-        const is_open = std.mem.endsWith(u8, entry.name, ".open");
-        if (is_seg or is_open) {
-            const bytes = try readFileBytes(gpa, dir, io, entry.name, null);
-            defer gpa.free(bytes);
+        if (!fr.segment.mayBeRegularFile(entry.kind)) continue;
+        const parsed = fr.segment.parseSegmentName(entry.name) orelse continue;
+        if (summary.skips(parsed.instance, parsed.index)) continue;
 
-            var res = fr.read(gpa, bytes) catch |err| {
-                // An `.open` file left by SIGKILL before header initialization has no events.
-                if (is_open and (err == error.TooShort or err == error.BadMagic)) continue;
-                return err;
-            };
-            defer res.deinit(gpa);
+        const bytes = try fr.segment.readFileBounded(gpa, dir, io, entry.name, fr.segment.max_file_bytes);
+        defer gpa.free(bytes);
 
-            if (res.version_status == .newer) {
-                total_newer += 1;
-                continue;
-            }
+        var res = fr.read(gpa, bytes) catch |err| {
+            // An `.open` file left by SIGKILL before header initialization has no events.
+            if (!parsed.sealed and (err == error.TooShort or err == error.BadMagic)) continue;
+            return err;
+        };
+        defer res.deinit(gpa);
 
-            total_frames += res.frames.items.len;
-            total_torn += res.torn.items.len;
-            total_holes += res.holes.items.len;
-            total_missing += res.missing;
-            total_overflowed += res.overflowed;
-            total_dropped += res.dropped;
+        if (res.version_status == .newer) {
+            total_newer += 1;
+            continue;
+        }
 
-            for (res.frames.items) |frame| {
-                if (frame.payload.len < min_payload_bytes) continue;
-                const tid = std.mem.readInt(u32, frame.payload[0..4], .little);
-                const local_idx = std.mem.readInt(u64, frame.payload[4..12], .little);
-                const gop = try per_thread.getOrPut(gpa, tid);
-                if (!gop.found_existing) gop.value_ptr.* = .empty;
-                try gop.value_ptr.append(gpa, local_idx);
-            }
-        } else if (std.mem.startsWith(u8, entry.name, "gap-") and std.mem.endsWith(u8, entry.name, ".json")) {
-            const bytes = try readFileBytes(gpa, dir, io, entry.name, max_gap_file_bytes);
-            defer gpa.free(bytes);
-            var scratch = std.heap.ArenaAllocator.init(gpa);
-            defer scratch.deinit();
-            const gap = try std.json.parseFromSliceLeaky(GapJson, scratch.allocator(), bytes, .{ .ignore_unknown_fields = true });
-            total_gap_events += gap.events;
-            total_dropped += gap.dropped;
-            total_missing += gap.missing;
-            // Such a record claims no count, so it is reported apart from the totals, not as zero loss.
-            if (std.mem.eql(u8, gap.reason, fr.gap_reason_unreadable)) total_unreadable_gaps += 1;
+        total_frames += res.frames.items.len;
+        total_torn += res.torn.items.len;
+        total_holes += res.holes.items.len;
+        total_missing += res.missing;
+        total_overflowed += res.overflowed;
+        total_dropped += res.dropped;
+
+        for (res.frames.items) |frame| {
+            if (frame.payload.len < min_payload_bytes) continue;
+            const tid = std.mem.readInt(u32, frame.payload[0..4], .little);
+            const local_idx = std.mem.readInt(u64, frame.payload[4..12], .little);
+            const gop = try per_thread.getOrPut(gpa, tid);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.append(gpa, local_idx);
         }
     }
 
@@ -441,6 +414,7 @@ fn runRead(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) !void {
         .dropped = total_dropped,
         .gap_events = total_gap_events,
         .unreadable_gaps = total_unreadable_gaps,
+        .unreadable_summaries = summary.unreadable_summaries,
         .newer = total_newer,
     };
 
