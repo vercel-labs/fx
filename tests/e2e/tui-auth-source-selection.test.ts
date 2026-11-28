@@ -512,6 +512,8 @@ function startFakeOAuth(
     expireDeviceCode?: boolean;
     beforeRefreshResponse?: () => void | Promise<void>;
     teams?: Array<{ id: string; slug: string; name: string }>;
+    /** Answers the team list with this HTTP status instead of the teams. */
+    teamsStatus?: number;
     /** Each sign-in gets its own device code, and the token endpoint answers
      * authorization_pending until this approves the code, as a person does
      * in the browser. */
@@ -615,6 +617,7 @@ function startFakeOAuth(
         }
         case "/v2/teams":
           if (options.teamsDelayMs) await Bun.sleep(options.teamsDelayMs);
+          if (options.teamsStatus) return new Response("teams unavailable", { status: options.teamsStatus });
           return Response.json({ teams: options.teams ?? [] });
         case "/oauth/revoke": {
           if (options.revokeDelayMs) await Bun.sleep(options.revokeDelayMs);
@@ -2758,6 +2761,38 @@ tmuxTest(
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
   90_000,
+);
+
+tmuxTest(
+  "a /login whose Vercel team list cannot load shows the notice and saves no login",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-login-teams-failed-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    gateway = startFakeGateway([]);
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, { teamsStatus: 500 });
+    const authPath = join(home, ".fx", "auth.json");
+
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl);
+    await session.waitForComposer(TIMEOUT);
+    await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "AI_GATEWAY_API_KEY");
+    await session.sendText("/login");
+    await session.waitForPane(
+      (pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"),
+      TIMEOUT,
+    );
+    await session.sendKeys("Enter");
+    await session.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), TIMEOUT);
+    await session.sendKeys("Enter");
+    const notice = await session.waitForText("Your Vercel teams could not be loaded", TIMEOUT);
+    expect(notice).toContain("The current credential is unchanged.");
+    expect(oauth.requests.some((request) => request.path === "/v2/teams")).toBe(true);
+    expect(existsSync(authPath)).toBe(false);
+    expect(await session.captureFullScrollback()).not.toContain("Signed in to Vercel.");
+    await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "AI_GATEWAY_API_KEY");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
 );
 
 tmuxTest(
