@@ -23,6 +23,7 @@ const host_stream_provider = @import("host_stream_provider.zig");
 const open_job = @import("../core/shared/open_job.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const raw_answer_testing = @import("raw_answer_testing.zig");
+const host_transport_testing = @import("host_transport_testing.zig");
 
 pub fn isRetryableGatewayError(err: anyerror) bool {
     return err == error.HttpConnectionClosing or
@@ -267,6 +268,9 @@ var resolved_model_trace_emitted = std.atomic.Value(bool).init(false);
 var test_cancel_watcher_spawn_error: ?anyerror = null;
 var test_cancel_watcher_poll_ms: ?i64 = null;
 var test_cancel_watcher_waiting: ?*std.Io.Event = null;
+var test_open_poll_ms: ?i64 = null;
+/// Waits `waitForOpen` began while its open still ran.
+var test_open_waits_while_running: std.atomic.Value(u32) = .init(0);
 
 pub const StreamResult = struct {
     status: std.http.Status,
@@ -354,7 +358,7 @@ pub fn fetchUsageGetThroughHost(
     var headers_buf: [5]std.http.Header = undefined;
     headers_buf[0] = .{ .name = "authorization", .value = authorization };
     const extra = usageExtraHeaders(headers_buf[1..5], gateway_team, account);
-    const response = try host_stream_provider.get(
+    const response = host_stream_provider.getBounded(
         alloc,
         transport,
         url,
@@ -366,7 +370,10 @@ pub fn fetchUsageGetThroughHost(
             .raw = .fromMilliseconds(usage_request_timeout_ms),
         }),
         cooperative_pulse,
-    );
+    ) catch |err| switch (err) {
+        error.ResponseTooLarge => return error.UsageResponseTooLarge,
+        else => return err,
+    };
     return .{ .status = response.status, .body = response.body };
 }
 
@@ -451,8 +458,13 @@ const UsageGetOperation = struct {
             .limited(usage_response_max_bytes),
         ) catch |err| switch (err) {
             error.StreamTooLong => return error.UsageResponseTooLarge,
+            error.ReadFailed => return bodyReadError(&response),
             else => return err,
         };
+        if (plainBodyCutOff(&response, body.len)) {
+            self.alloc.free(body);
+            return error.HttpBodyCutOff;
+        }
         return .{ .status = response.head.status, .body = body };
     }
 };
@@ -460,12 +472,16 @@ const UsageGetOperation = struct {
 pub fn fetchGatewayGetResult(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const u8) !GetResult {
     var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
     defer client.deinit();
-    return fetchGatewayGet(alloc, api_key, path, &client);
+    return fetchGatewayGet(alloc, api_key, path, &client, .any_length);
 }
 
+/// How an open-job GET checks its body against Content-Length.
+const GatewayGetBodyCheck = enum { any_length, whole_body };
+
 /// The GET of `fetchGatewayGetResult`, on `client`, or with no client on an
-/// open job (`fetchOnOpenJob`).
-fn fetchGatewayGet(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const u8, client: ?*std.http.Client) !GetResult {
+/// open job (`fetchOnOpenJob`, or `fetchWholeBodyOnOpenJob` for `.whole_body`).
+/// The check applies to an open job only.
+fn fetchGatewayGet(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const u8, client: ?*std.http.Client, body_check: GatewayGetBodyCheck) !GetResult {
     const default_url = try alloc.print("{s}{s}", .{ gatewayBaseUrl(), path });
     defer alloc.free(default_url);
     const url = try resolveE2eGatewayUrl(e2e_gateway_credits_url_env, default_url);
@@ -490,7 +506,13 @@ fn fetchGatewayGet(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const
         .response_writer = &out.writer,
         .redirect_behavior = .unhandled,
     };
-    const result = if (client) |own| try fetchWithClient(own, options) else try fetchOnOpenJob(options);
+    std.debug.assert(client == null or body_check == .any_length);
+    const result = if (client) |own|
+        try fetchWithClient(own, options)
+    else if (body_check == .whole_body)
+        try fetchWholeBodyOnOpenJob(options)
+    else
+        try fetchOnOpenJob(options);
 
     return .{
         .status = result.status,
@@ -521,7 +543,7 @@ const GatewayGetOperation = struct {
     path: []const u8,
 
     fn run(self: *@This()) !GetResult {
-        return fetchGatewayGet(self.alloc, self.api_key, self.path, null);
+        return fetchGatewayGet(self.alloc, self.api_key, self.path, null, .whole_body);
     }
 };
 
@@ -1441,6 +1463,8 @@ const OpenJob = struct {
     pool: ?*http_pool.HttpPool,
     operation: RequestOpenOperation,
     handoff: open_job.Handoff = .{},
+    /// Set by `run` before its publish, to wake `waitForOpen`.
+    finished: std.Io.Event = .unset,
     result: anyerror!std.http.Client.Request = error.ConnectionSetupTimedOut,
 
     fn start(
@@ -1484,6 +1508,8 @@ const OpenJob = struct {
     fn run(self: *OpenJob) void {
         const pool = self.pool;
         self.result = self.openUnlessAbandoned();
+        // Set before publish: after `.hand_over` the request may already have freed the job.
+        self.finished.set(io_mod.getIo());
         switch (self.handoff.publish()) {
             // The request may free the job from here on.
             .hand_over => {},
@@ -1574,7 +1600,11 @@ const OpenJob = struct {
                 null;
             const stopped = stop_reason orelse switch (self.handoff.poll()) {
                 .wait => {
-                    zio.sleep(.fromMilliseconds(open_poll_ms), .awake) catch |err| switch (err) {
+                    if (builtin.is_test and !self.finished.isSet()) _ = test_open_waits_while_running.fetchAdd(1, .monotonic);
+                    // Once `run` set the event, this wait returns at once until
+                    // publish lands: a short spin.
+                    self.finished.waitTimeout(zio, .{ .duration = .{ .raw = .fromMilliseconds(openPollMs()), .clock = .awake } }) catch |err| switch (err) {
+                        error.Timeout => {},
                         error.Canceled => task_cancelled = true,
                     };
                     continue;
@@ -1639,8 +1669,16 @@ const OpenJob = struct {
     }
 };
 
-/// How often a request checks on its open job.
+/// How often a request checks cancel and its deadline while it waits for its
+/// open job. A finished open wakes the wait at once.
 const open_poll_ms = 2;
+
+fn openPollMs() i64 {
+    if (builtin.is_test) {
+        if (test_open_poll_ms) |ms| return ms;
+    }
+    return open_poll_ms;
+}
 
 /// Fires once the request walked away from its open job.
 const RequestGone = struct {
@@ -2616,7 +2654,8 @@ fn headerValue(headers: []const std.http.Header, name: []const u8) ?[]const u8 {
     return null;
 }
 
-fn sleepGatewayRetry(delay_ns: u64, cancel_flag: *std.atomic.Value(bool)) (std.Io.Cancelable || error{Cancelled})!void {
+/// Sleeps `delay_ns`, ending early with `error.Cancelled` once `cancel_flag` is set.
+pub fn sleepGatewayRetry(delay_ns: u64, cancel_flag: *std.atomic.Value(bool)) (std.Io.Cancelable || error{Cancelled})!void {
     var remaining_ns = delay_ns;
     while (remaining_ns > 0) {
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
@@ -2935,6 +2974,18 @@ fn bodyReadError(response: *const std.http.Client.Response) anyerror {
     return error.ReadFailed;
 }
 
+pub const OAuthFetchResult = struct {
+    status: std.http.Status,
+    dpop_nonce: ?[]u8 = null,
+    date_header: ?[]u8 = null,
+
+    pub fn deinit(self: *OAuthFetchResult, alloc: std.mem.Allocator) void {
+        if (self.dpop_nonce) |nonce| secret.zeroAndFree(alloc, nonce);
+        if (self.date_header) |date| alloc.free(date);
+        self.* = .{ .status = .internal_server_error };
+    }
+};
+
 /// `std.http.Client.fetch` with the connection opened by `openRequestOnJob`,
 /// for an operation that `runBoundedHttpOperation` runs. Redirects are not
 /// followed: `options.redirect_behavior` must be `.unhandled`, and the
@@ -2952,6 +3003,48 @@ pub fn fetchWholeBodyOnOpenJob(options: std.http.Client.FetchOptions) !std.http.
     var opened = try openRequestOnJob(fetchMethod(options), try fetchUri(options), fetchRequestOptions(options));
     defer opened.deinit();
     return fetchOnRequest(&opened.request, options, true);
+}
+
+/// Focused variant of `fetchOnOpenJob` for OAuth requests that also copies
+/// `DPoP-Nonce` and `Date` response headers when present. Caller owns the
+/// returned slices and releases them with `OAuthFetchResult.deinit`.
+pub fn fetchOnOpenJobWithResponseHeaders(
+    alloc: std.mem.Allocator,
+    options: std.http.Client.FetchOptions,
+) !OAuthFetchResult {
+    std.debug.assert(options.redirect_behavior == .unhandled);
+    var opened = try openRequestOnJob(fetchMethod(options), try fetchUri(options), fetchRequestOptions(options));
+    defer opened.deinit();
+
+    const req = &opened.request;
+    try sendFetchRequest(req, options);
+    var response = try req.receiveHead(&.{});
+
+    // Read headers before reading the body, which reuses the head's buffer.
+    var dpop_nonce: ?[]u8 = null;
+    errdefer if (dpop_nonce) |nonce| secret.zeroAndFree(alloc, nonce);
+    var date_header: ?[]u8 = null;
+    errdefer if (date_header) |date| alloc.free(date);
+
+    var header_it = response.head.iterateHeaders();
+    while (header_it.next()) |header| {
+        const trimmed = std.mem.trim(u8, header.value, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        if (std.ascii.eqlIgnoreCase(header.name, "dpop-nonce")) {
+            if (dpop_nonce) |prev| secret.zeroAndFree(alloc, prev);
+            dpop_nonce = try alloc.dupe(u8, trimmed);
+        } else if (std.ascii.eqlIgnoreCase(header.name, "date")) {
+            if (date_header) |prev| alloc.free(prev);
+            date_header = try alloc.dupe(u8, trimmed);
+        }
+    }
+
+    try readFetchResponseBody(&response, req.client.allocator, options, false);
+    return .{
+        .status = response.head.status,
+        .dpop_nonce = dpop_nonce,
+        .date_header = date_header,
+    };
 }
 
 /// `std.http.Client.fetch` on a client the caller owns, without its panic on
@@ -2984,9 +3077,7 @@ fn fetchRequestOptions(options: std.http.Client.FetchOptions) std.http.Client.Re
     };
 }
 
-/// Sends an opened request and reads its answer as `std.http.Client.fetch`
-/// does, except that a failed body read returns `bodyReadError`.
-fn fetchOnRequest(req: *std.http.Client.Request, options: std.http.Client.FetchOptions, require_whole_body: bool) !std.http.Client.FetchResult {
+fn sendFetchRequest(req: *std.http.Client.Request, options: std.http.Client.FetchOptions) !void {
     if (options.payload) |payload| {
         req.transfer_encoding = .{ .content_length = payload.len };
         var body = try req.sendBodyUnflushed(&.{});
@@ -2996,16 +3087,30 @@ fn fetchOnRequest(req: *std.http.Client.Request, options: std.http.Client.FetchO
     } else {
         try req.sendBodiless();
     }
+}
 
+/// Sends an opened request and reads its answer as `std.http.Client.fetch`
+/// does, except that a failed body read returns `bodyReadError`.
+fn fetchOnRequest(req: *std.http.Client.Request, options: std.http.Client.FetchOptions, require_whole_body: bool) !std.http.Client.FetchResult {
+    try sendFetchRequest(req, options);
     var response = try req.receiveHead(&.{});
+    try readFetchResponseBody(&response, req.client.allocator, options, require_whole_body);
+    return .{ .status = response.head.status };
+}
+
+fn readFetchResponseBody(
+    response: *std.http.Client.Response,
+    client_alloc: std.mem.Allocator,
+    options: std.http.Client.FetchOptions,
+    require_whole_body: bool,
+) !void {
     const response_writer = options.response_writer orelse {
         _ = response.reader(&.{}).discardRemaining() catch |err| switch (err) {
-            error.ReadFailed => return bodyReadError(&response),
+            error.ReadFailed => return bodyReadError(response),
         };
-        return .{ .status = response.head.status };
+        return;
     };
 
-    const client_alloc = req.client.allocator;
     const decompress_buffer: []u8 = switch (response.head.content_encoding) {
         .identity => &.{},
         .zstd => options.decompress_buffer orelse try client_alloc.alloc(u8, std.compress.zstd.default_window_len),
@@ -3020,12 +3125,11 @@ fn fetchOnRequest(req: *std.http.Client.Request, options: std.http.Client.FetchO
     const body_len = reader.streamRemaining(response_writer) catch |err| switch (err) {
         error.ReadFailed => {
             if (decompressError(response.head.content_encoding, &decompress)) |decoded| return decoded;
-            return bodyReadError(&response);
+            return bodyReadError(response);
         },
         else => |e| return e,
     };
-    if (require_whole_body and plainBodyCutOff(&response, body_len)) return error.HttpBodyCutOff;
-    return .{ .status = response.head.status };
+    if (require_whole_body and plainBodyCutOff(response, body_len)) return error.HttpBodyCutOff;
 }
 
 /// True when a plain 200 body is shorter than its Content-Length. The std
@@ -3341,6 +3445,8 @@ test "a request whose local address leaves the machine fails at once as a lost c
 /// thinking model alone and turn a dead connection into a failed read: a reset
 /// at the first probe after the network returns, or `ConnectionTimedOut` once
 /// every probe goes unanswered. Both are retried like any dropped stream.
+/// Keepalive runs only while no sent data waits for an acknowledgment, so the
+/// same budget also caps how long sent data may go unacknowledged.
 const dead_peer_probe = struct {
     /// Silence before the first probe.
     const idle_s: c_int = 15;
@@ -3349,6 +3455,9 @@ const dead_peer_probe = struct {
     const interval_s: c_int = 5;
     /// Unanswered probes before the read fails: 15 s + 6 x 5 s = 45 s.
     const count: c_int = 6;
+    /// Sent data unacknowledged this long drops the connection. Linux also
+    /// counts data that a peer's full receive window holds back.
+    const unacked_s: c_int = idle_s + interval_s * count;
 };
 
 const SocketOption = struct { level: i32, name: u32, value: c_int };
@@ -3361,12 +3470,14 @@ const dead_peer_probe_options: []const SocketOption = switch (builtin.target.os.
         .{ .level = std.posix.IPPROTO.TCP, .name = std.posix.TCP.KEEPALIVE, .value = dead_peer_probe.idle_s },
         .{ .level = std.posix.IPPROTO.TCP, .name = std.posix.TCP.KEEPINTVL, .value = dead_peer_probe.interval_s },
         .{ .level = std.posix.IPPROTO.TCP, .name = std.posix.TCP.KEEPCNT, .value = dead_peer_probe.count },
+        .{ .level = std.posix.IPPROTO.TCP, .name = std.posix.TCP.RXT_CONNDROPTIME, .value = dead_peer_probe.unacked_s },
     },
     .linux => &.{
         .{ .level = std.posix.SOL.SOCKET, .name = std.posix.SO.KEEPALIVE, .value = 1 },
         .{ .level = std.posix.IPPROTO.TCP, .name = std.posix.TCP.KEEPIDLE, .value = dead_peer_probe.idle_s },
         .{ .level = std.posix.IPPROTO.TCP, .name = std.posix.TCP.KEEPINTVL, .value = dead_peer_probe.interval_s },
         .{ .level = std.posix.IPPROTO.TCP, .name = std.posix.TCP.KEEPCNT, .value = dead_peer_probe.count },
+        .{ .level = std.posix.IPPROTO.TCP, .name = std.posix.TCP.USER_TIMEOUT, .value = dead_peer_probe.unacked_s * std.time.ms_per_s },
     },
     else => &.{},
 };
@@ -3428,6 +3539,18 @@ test "a watched model connection probes for a dead peer" {
         // BSD reports a set flag as its bit, not as 1.
         if (option.value == 1) try std.testing.expect(value != 0) else try std.testing.expectEqual(option.value, value);
     }
+}
+
+test "dead-peer probes also drop data the peer never acknowledges" {
+    const expected: SocketOption = switch (builtin.target.os.tag) {
+        .macos => .{ .level = std.posix.IPPROTO.TCP, .name = std.posix.TCP.RXT_CONNDROPTIME, .value = dead_peer_probe.unacked_s },
+        .linux => .{ .level = std.posix.IPPROTO.TCP, .name = std.posix.TCP.USER_TIMEOUT, .value = dead_peer_probe.unacked_s * std.time.ms_per_s },
+        else => return error.SkipZigTest,
+    };
+    for (dead_peer_probe_options) |option| {
+        if (option.level == expected.level and option.name == expected.name) return std.testing.expectEqual(expected.value, option.value);
+    }
+    return error.TestExpectedUnackedDataLimit;
 }
 
 test "a refused probe option is reported instead of failing the request" {
@@ -11620,6 +11743,113 @@ test "fetchWholeBodyOnOpenJob accepts a complete chunked answer whose Content-Le
     try std.testing.expectEqual(std.http.Status.ok, result.status);
 }
 
+test "usage GET reports a 200 body cut inside its Content-Length as cut off" {
+    const alloc = std.testing.allocator;
+    var server = try raw_answer_testing.AnswerServer.start(alloc, short_plain_answer);
+    const url = try server.url(alloc, "/v1/usage");
+    defer alloc.free(url);
+    var cancel = std.atomic.Value(bool).init(false);
+    const result = fetchUsageGet(alloc, "usage-key", null, .none, url, &cancel);
+    try server.finish();
+    try std.testing.expectError(error.HttpBodyCutOff, result);
+}
+
+test "usage GET returns a whole 200 body" {
+    const alloc = std.testing.allocator;
+    var server = try raw_answer_testing.AnswerServer.start(alloc, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}");
+    const url = try server.url(alloc, "/v1/usage");
+    defer alloc.free(url);
+    var cancel = std.atomic.Value(bool).init(false);
+    const result = fetchUsageGet(alloc, "usage-key", null, .none, url, &cancel);
+    try server.finish();
+    var fetched = try result;
+    defer fetched.deinit(alloc);
+    try std.testing.expectEqual(std.http.Status.ok, fetched.status);
+    try std.testing.expectEqualStrings("{\"data\":[]}", fetched.body);
+}
+
+test "usage GET keeps the status of a 503 whose body is short" {
+    const alloc = std.testing.allocator;
+    var server = try raw_answer_testing.AnswerServer.start(alloc, "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{\"error\":");
+    const url = try server.url(alloc, "/v1/usage");
+    defer alloc.free(url);
+    var cancel = std.atomic.Value(bool).init(false);
+    const result = fetchUsageGet(alloc, "usage-key", null, .none, url, &cancel);
+    try server.finish();
+    var fetched = try result;
+    defer fetched.deinit(alloc);
+    try std.testing.expectEqual(std.http.Status.service_unavailable, fetched.status);
+}
+
+test "usage GET reports a chunked answer cut before its last chunk as HttpChunkTruncated" {
+    const alloc = std.testing.allocator;
+    var server = try raw_answer_testing.AnswerServer.start(alloc, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nb\r\n{\"data\":[]}\r\n");
+    const url = try server.url(alloc, "/v1/usage");
+    defer alloc.free(url);
+    var cancel = std.atomic.Value(bool).init(false);
+    const result = fetchUsageGet(alloc, "usage-key", null, .none, url, &cancel);
+    try server.finish();
+    try std.testing.expectError(error.HttpChunkTruncated, result);
+}
+
+test "usage GET through a host reports an answer over its size cap as too large" {
+    const alloc = std.testing.allocator;
+    const body = try alloc.alloc(u8, usage_response_max_bytes + 1);
+    defer alloc.free(body);
+    @memset(body, 'x');
+    const responses = [_]host_transport_testing.FakeTransport.Response{.{ .status = 200, .body = body }};
+    var fake: host_transport_testing.FakeTransport = .{ .responses = &responses };
+    defer fake.deinit();
+    var cancel = std.atomic.Value(bool).init(false);
+    try std.testing.expectError(
+        error.UsageResponseTooLarge,
+        fetchUsageGetThroughHost(alloc, fake.transport(), "usage-key", null, .none, "https://usage.example.test/v1/usage", &cancel, null),
+    );
+}
+
+test "credits GET reports a 200 body cut inside its Content-Length as cut off" {
+    const alloc = std.testing.allocator;
+    var server = try raw_answer_testing.AnswerServer.start(alloc, short_plain_answer);
+    const url = try server.url(alloc, "/v1/credits");
+    defer alloc.free(url);
+    const env = try raw_answer_testing.Env.install(alloc, &[_][2][]const u8{.{ e2e_gateway_credits_url_env, url }});
+    defer env.deinit();
+    var cancel = std.atomic.Value(bool).init(false);
+    const result = fetchGatewayGetResultCancellable(alloc, "credits-key", "/v1/credits", &cancel);
+    try server.finish();
+    try std.testing.expectError(error.HttpBodyCutOff, result);
+}
+
+test "credits GET returns a whole 200 body" {
+    const alloc = std.testing.allocator;
+    var server = try raw_answer_testing.AnswerServer.start(alloc, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}");
+    const url = try server.url(alloc, "/v1/credits");
+    defer alloc.free(url);
+    const env = try raw_answer_testing.Env.install(alloc, &[_][2][]const u8{.{ e2e_gateway_credits_url_env, url }});
+    defer env.deinit();
+    var cancel = std.atomic.Value(bool).init(false);
+    const result = fetchGatewayGetResultCancellable(alloc, "credits-key", "/v1/credits", &cancel);
+    try server.finish();
+    var fetched = try result;
+    defer fetched.deinit(alloc);
+    try std.testing.expectEqual(std.http.Status.ok, fetched.status);
+    try std.testing.expectEqualStrings("{\"data\":[]}", fetched.body);
+}
+
+test "API key validator GET keeps status 200 for a 200 body cut inside its Content-Length" {
+    const alloc = std.testing.allocator;
+    var server = try raw_answer_testing.AnswerServer.start(alloc, short_plain_answer);
+    const url = try server.url(alloc, "/v1/models");
+    defer alloc.free(url);
+    const env = try raw_answer_testing.Env.install(alloc, &[_][2][]const u8{.{ e2e_gateway_credits_url_env, url }});
+    defer env.deinit();
+    const result = fetchGatewayGetResult(alloc, "validator-key", "/v1/models");
+    try server.finish();
+    var fetched = try result;
+    defer fetched.deinit(alloc);
+    try std.testing.expectEqual(std.http.Status.ok, fetched.status);
+}
+
 fn readLoopbackGatewayRequest(zio: std.Io, stream: std.Io.net.Stream, fixture: *LoopbackGatewayFixture) !void {
     var socket_buffer: [4096]u8 = undefined;
     var reader = stream.reader(zio, &socket_buffer);
@@ -12907,6 +13137,42 @@ test "a pooled open hands over a request that carries the caller's URI and heade
     try std.testing.expectEqual(text(uri.host.?).ptr, text(request.uri.host.?).ptr);
     try std.testing.expectEqual(@as([*]const std.http.Header, &extra), request.extra_headers.ptr);
     try std.testing.expectEqualStrings("Bearer test", request.headers.authorization.override);
+    try waitForOpenJobs(pool);
+}
+
+test "waitForOpen returns when the open finishes, not at the next poll" {
+    const zio = io_mod.getIo();
+    test_open_poll_ms = 60_000;
+    defer test_open_poll_ms = null;
+    test_open_waits_while_running.store(0, .monotonic);
+    var fixture: PooledOpenFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const pool = &fixture.pool;
+
+    var stuck: StuckLookupOpen = .{};
+    const Release = struct {
+        fn run(lookup: *StuckLookupOpen) void {
+            lookup.waitEntered();
+            // Holds the open 50 ms. A loop that sleeps the old fixed 2 ms wakes about
+            // 25 times in it; a wait the finished open wakes begins once.
+            io_mod.sleep(50 * std.time.ns_per_ms);
+            lookup.release.store(true, .seq_cst);
+        }
+    };
+    const release = try std.Thread.spawn(.{}, Release.run, .{&stuck});
+    defer release.join();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var epoch = ConnectionSetupEpoch.init(.{ .timeout_ms = 30_000 });
+    var reused = false;
+    const started = std.Io.Clock.Timestamp.now(zio, .awake);
+    var opened = try openGatewayRequestBounded(pool, try std.Uri.parse(fixture.url), .{}, stuck.override(), &epoch, &cancel_flag, &reused);
+    defer opened.deinit();
+    const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds();
+    // Fails a wait that sleeps out the whole 60 s poll.
+    try std.testing.expect(elapsed_ms < 5_000);
+    // Fails the old loop, which slept a fixed 2 ms and never read the poll hook.
+    try std.testing.expect(test_open_waits_while_running.load(.monotonic) <= 3);
     try waitForOpenJobs(pool);
 }
 

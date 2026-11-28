@@ -42,7 +42,7 @@ import {
   hasEmptyComposer,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
-import { childLines, childWork, committedRootTurns, compactionRecordPath, holdChildAnswer, type LogLine, logLines, onlySessionId, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, waitForRootTurnCommitted } from "./saved-sessions";
+import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, holdChildAnswer, type LogLine, logLines, onlySessionId, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, waitForRootTurnCommitted } from "./saved-sessions";
 
 // The session store: every `fx ask` entry and exit, the files it writes, and the faults a real disk and a real
 // crash produce: kills mid-stream and mid-tool, a torn tail, a flipped
@@ -664,10 +664,10 @@ test("fx ask finishes and leaves a FIFO alone when one sits at its start capture
   // block fx for good.
   const held = join(fixture.root, "start-capture-held");
   const release = join(fixture.root, "start-capture-release");
-  const mkfifo = Bun.spawnSync(["mkfifo", held]);
-  expect(mkfifo.exitCode).toBe(0);
   const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("FIFO_LEFT_ALONE"));
   try {
+    const mkfifo = Bun.spawnSync(["mkfifo", held]);
+    expect(mkfifo.exitCode).toBe(0);
     const result = await runFx(["ask", "--json", "--auto", "Say done."], {
       cwd: fixture.workspace,
       env: { ...env(fixture, gateway), FX_TEST_WORKSPACE_CAPTURE_START_HELD: held, FX_TEST_WORKSPACE_CAPTURE_START_RELEASE: release },
@@ -896,13 +896,15 @@ test("fx ask saves to v2, resumes by id and by last, and never writes v1", async
     expect(first.output).toBe("V2_FIRST_ANSWER");
     const id: string = first.session_id;
     expect(id.length).toBeGreaterThan(0);
-    // The first turn saves the runtime context it captured right after its
-    // user message (D94), checkpoints recovery before the model call and
-    // clears it after the call completes, alongside the model call (D96).
+    // The first turn saves the toolbox menu it sent (D103) and the runtime
+    // context it captured (D94) right after its user message, checkpoints
+    // recovery before the model call and clears it after the call
+    // completes, alongside the model call (D96).
     expect(shape(logLines(fixture.home, id))).toEqual([
       "session_created",
       "turn_started",
       "item:user",
+      "item:toolbox_menu",
       "item:runtime_context",
       "item:recovery",
       "item:model_call",
@@ -931,8 +933,9 @@ test("fx ask saves to v2, resumes by id and by last, and never writes v1", async
 
     const kinds = logLines(fixture.home, id).map((line) => line.kind);
     expect(kinds.filter((kind) => kind === "turn_committed").length).toBe(3);
-    // The resumed turns send the saved copy and save none of their own.
+    // The resumed turns send the saved copies and save none of their own.
     expect(shape(logLines(fixture.home, id)).filter((kind) => kind === "item:runtime_context").length).toBe(1);
+    expect(shape(logLines(fixture.home, id)).filter((kind) => kind === "item:toolbox_menu").length).toBe(1);
     expectNoV1Sessions(fixture);
   } finally {
     gateway.stop();
@@ -1806,7 +1809,7 @@ test.skipIf(!tmuxAvailable())("the interactive app saves to v2 and resumes with 
   try {
     const first = await startApp(fixture, gateway, []);
     await first.session.sendText("First interactive question.");
-    await first.session.waitForPane((pane) => pane.includes("APP_V2_FIRST") && turnSettled(pane), TIMEOUT);
+    await first.session.waitForReplyAndTurnEnd("APP_V2_FIRST", TIMEOUT);
     await quitApp(first);
     const id = onlySessionId(fixture.home);
     expectNoV1Sessions(fixture);
@@ -1979,7 +1982,7 @@ test.skipIf(!tmuxAvailable())("the picker shows a session open in another fx as 
   try {
     const owner = await startApp(fixture, gateway, []);
     await owner.session.sendText("Hold this session open.");
-    await owner.session.waitForPane((pane) => pane.includes("PICKER_BUSY_SAVED") && turnSettled(pane), TIMEOUT);
+    await owner.session.waitForReplyAndTurnEnd("PICKER_BUSY_SAVED", TIMEOUT);
     const id = onlySessionId(fixture.home);
 
     const contenderStderr = join(fixture.root, "contender-stderr.log");
@@ -2014,6 +2017,147 @@ test.skipIf(!tmuxAvailable())("the picker shows a session open in another fx as 
     rmSync(fixture.root, { recursive: true, force: true });
   }
 }, TIMEOUT * 4);
+
+const DAY_MS = 86_400_000;
+
+/// The rows of the `fx -r` picker on screen, top to bottom, as title and age.
+function pickerRows(pane: string, titles: readonly string[]): { title: string; age: string }[] {
+  const rows: { title: string; age: string }[] = [];
+  for (const line of pane.split("\n")) {
+    const title = titles.find((candidate) => new RegExp(`(^|\\s)${candidate}\\s`).test(line));
+    const age = / · (now|\d+[mhd]) · /.exec(line)?.[1];
+    if (title && age) rows.push({ title, age });
+  }
+  return rows;
+}
+
+test.skipIf(!tmuxAvailable())("opening a session from the picker and quitting without a turn keeps its age and place (D104)", async () => {
+  const fixture = createFixture("fx-v2-picker-activity-");
+  const gateway = replyToLatest([]);
+  let picker: TmuxSession | null = null;
+  try {
+    // Three sessions an older fx saved weeks ago, converted with their own
+    // times, and a newer one it saved that stays in the old format.
+    copyV1Fixture(fixture.home, "plain", 3, fixture.workspace);
+    expect((await command(fixture, gateway, ["sessions", "convert", "--json"])).code).toBe(0);
+    copyV1Fixture(fixture.home, "remembered", 1, fixture.workspace);
+    const titles = ["CONV_FIRST remembered", "CONV_FIRST 3", "CONV_FIRST 2", "CONV_FIRST 1"];
+    const listed = async () => {
+      const result = await command(fixture, gateway, ["sessions", "--json"]);
+      expect(result.code).toBe(0);
+      return JSON.parse(result.stdout).sessions.map((entry: any) => ({ title: entry.title, updated: entry.updated_at_ms }));
+    };
+    const before = await listed();
+    expect(before.map((entry: any) => entry.title)).toEqual(titles);
+    const ages = before.map((entry: any) => ({ title: entry.title, age: `${Math.floor((Date.now() - entry.updated) / DAY_MS)}d` }));
+    const showsTheList = (pane: string) => JSON.stringify(pickerRows(pane, titles)) === JSON.stringify(ages);
+
+    const stderrPath = join(fixture.root, "picker-stderr.log");
+    const openPicker = async () => {
+      writeFileSync(stderrPath, "");
+      picker = await TmuxSession.create({
+        cmd: `${FX_BIN} -r`,
+        cwd: fixture.workspace,
+        env: { ...env(fixture, gateway), NO_COLOR: "1" },
+        stderrPath,
+        width: 120,
+        height: 30,
+      });
+      return picker;
+    };
+
+    // The oldest, converted one, then the one still in the old format.
+    for (const title of ["CONV_FIRST 1", "CONV_FIRST remembered"]) {
+      const session = await openPicker();
+      await session.waitForPane(showsTheList, TIMEOUT);
+      await session.sendLiteralText(title);
+      await session.waitForPane((pane) => pickerRows(pane, titles).map((row) => row.title).join() === title, TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForComposer(TIMEOUT);
+      await session.sendKeys("C-c");
+      await session.waitForText("press ctrl+c again to exit", TIMEOUT);
+      await session.sendKeys("C-c");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      await session.kill();
+      picker = null;
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    }
+
+    // Each keeps the age of its last turn and its place below newer ones.
+    const again = await openPicker();
+    await again.waitForPane(showsTheList, TIMEOUT);
+    const after = await listed();
+    expect(after.map((entry: any) => entry.title)).toEqual(titles);
+    for (const [index, entry] of after.entries()) expect(Date.now() - entry.updated).toBeGreaterThan(DAY_MS * Number.parseInt(ages[index]!.age));
+    expect(after.find((entry: any) => entry.title === "CONV_FIRST 1").updated).toBe(before.find((entry: any) => entry.title === "CONV_FIRST 1").updated);
+    expect(gateway.requests).toHaveLength(0);
+  } finally {
+    if (picker) await (picker as TmuxSession).kill();
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 6);
+
+test("a converted session that never had a turn keeps its old time and place (D104)", async () => {
+  const fixture = createFixture("fx-v2-convert-empty-");
+  const gateway = replyToLatest([]);
+  try {
+    copyV1Fixture(fixture.home, "plain", 1, fixture.workspace);
+    const [empty] = copyV1Fixture(fixture.home, "empty", 1, fixture.workspace);
+    // Saved before the other one, with no turn.
+    const old = 1_790_000_000_000;
+    const metadata = join(fixture.home, ".fx", "sessions", empty!, "session.json");
+    writeFileSync(metadata, JSON.stringify({ ...JSON.parse(readFileSync(metadata, "utf8")), created_at_ms: old, updated_at_ms: old }));
+    utimesSync(join(fixture.home, ".fx", "sessions", empty!, "events.jsonl"), old / 1000, old / 1000);
+    const listed = async () => {
+      const result = await command(fixture, gateway, ["sessions", "--json"]);
+      expect(result.code).toBe(0);
+      return JSON.parse(result.stdout).sessions.map((entry: any) => ({ id: entry.id, updated: entry.updated_at_ms }));
+    };
+    const before = await listed();
+    expect(before.at(-1)).toEqual({ id: empty, updated: old });
+
+    const converted = await command(fixture, gateway, ["sessions", "convert", "--json"]);
+    expect(converted.code).toBe(0);
+    expect(JSON.parse(converted.stdout).converted).toBe(2);
+    expect((await listed()).map((entry: any) => entry.id)).toEqual(before.map((entry: any) => entry.id));
+    expect((await listed()).at(-1)).toEqual({ id: empty, updated: old });
+    expect(gateway.requests).toHaveLength(0);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
+test.skipIf(!tmuxAvailable())("-c stays on the session the app worked in after it opens a newer fx ask session without a turn (D104)", async () => {
+  const fixture = createFixture("fx-v2-continue-worked-");
+  const gateway = replyToLatest([["Work in the app.", "APP_WORKED"], ["Work in ask.", "ASK_WORKED"]]);
+  try {
+    const app = await startApp(fixture, gateway, []);
+    await app.session.sendText("Work in the app.");
+    await app.session.waitForReplyAndTurnEnd("APP_WORKED", TIMEOUT);
+    await quitApp(app);
+    const asked = await ask(fixture, gateway, ["Work in ask."]);
+    expect(asked.code).toBe(0);
+    const askId = JSON.parse(asked.stdout).session_id;
+
+    const expectContinueOpensTheAppSession = async () => {
+      const continued = await startApp(fixture, gateway, ["-c"]);
+      const scrollback = await scrollbackContains(continued.session, "APP_WORKED");
+      expect(scrollback).not.toContain("ASK_WORKED");
+      await quitApp(continued);
+    };
+    await expectContinueOpensTheAppSession();
+    // Open the newer ask session in the app, and quit with no turn.
+    const opened = await startApp(fixture, gateway, ["--resume", askId]);
+    expect(await scrollbackContains(opened.session, "ASK_WORKED")).toContain("ASK_WORKED");
+    await quitApp(opened);
+    await expectContinueOpensTheAppSession();
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 6);
 
 /// The env that traces one launch's session wiring to `trace`.
 function wiringTrace(trace: string) {
@@ -2089,7 +2233,7 @@ test.skipIf(!tmuxAvailable())(forkTest, async () => {
     const app = await startApp(fixture, gateway, [], true, wiringTrace(trace));
     for (const [prompt, answer] of [["Fork prompt one.", "FORK_ONE"], ["Fork prompt two.", "FORK_TWO"], ["Fork prompt three.", "FORK_THREE"]]) {
       await app.session.sendText(prompt!);
-      await app.session.waitForPane((pane) => pane.includes(answer!) && turnSettled(pane), TIMEOUT);
+      await app.session.waitForReplyAndTurnEnd(answer!, TIMEOUT);
     }
     await app.session.sendText("/rename Fork source");
     await app.session.waitForText('renamed to "Fork source"', TIMEOUT);
@@ -2174,7 +2318,7 @@ test.skipIf(!tmuxAvailable())(forkBusyChildTest, async () => {
   try {
     app = await startApp(fixture, gateway, [], true, { FX_PERMISSION_MODE: "full-access", FX_TRACE: "1", FX_TRACE_LOG: trace });
     await app.session.sendText("Fork busy prompt one.");
-    await app.session.waitForPane((pane) => pane.includes("BUSY_ONE") && turnSettled(pane), TIMEOUT);
+    await app.session.waitForReplyAndTurnEnd("BUSY_ONE", TIMEOUT);
     await app.session.waitForStableComposer();
     await app.session.sendText("Fork busy prompt two.");
     await scrollbackContains(app.session, "BUSY_PARENT_SENT");
@@ -2305,7 +2449,7 @@ test.skipIf(!tmuxAvailable())("/fork stops a subagent waiting on a long shell co
   try {
     app = await startApp(fixture, gateway, [], true, { FX_PERMISSION_MODE: "full-access" });
     await app.session.sendText("Fork shell prompt one.");
-    await app.session.waitForPane((pane) => pane.includes("SHELL_ONE") && turnSettled(pane), TIMEOUT);
+    await app.session.waitForReplyAndTurnEnd("SHELL_ONE", TIMEOUT);
     await app.session.waitForStableComposer();
     await app.session.sendText("Fork shell prompt two.");
     await scrollbackContains(app.session, "SHELL_PARENT_SENT");
@@ -2367,7 +2511,7 @@ test.skipIf(!tmuxAvailable())("a fork that stopped a working subagent leaves its
   try {
     app = await startApp(fixture, gateway, [], true, { FX_PERMISSION_MODE: "full-access" });
     await app.session.sendText("Fork stop prompt one.");
-    await app.session.waitForPane((pane) => pane.includes("STOP_ONE") && turnSettled(pane), TIMEOUT);
+    await app.session.waitForReplyAndTurnEnd("STOP_ONE", TIMEOUT);
     await app.session.waitForStableComposer();
     await app.session.sendText("Fork stop prompt two.");
     await scrollbackContains(app.session, "STOP_PARENT_SENT");
@@ -2957,10 +3101,10 @@ test.skipIf(!tmuxAvailable())("a fork of a long session ends with its notice and
     const lastLine = lines.at(-1)!;
     longAnswer = ["```text", ...lines, "```"].join("\n");
     await app.session.sendText("Long fork prompt one.");
-    await app.session.waitForPane((pane) => pane.includes(lastLine) && turnSettled(pane), TIMEOUT);
+    await app.session.waitForReplyAndTurnEnd(lastLine, TIMEOUT);
     await app.session.waitForStableComposer();
     await app.session.sendText("Long fork prompt two.");
-    await app.session.waitForPane((pane) => pane.includes("LONG_FORK_TWO") && turnSettled(pane), TIMEOUT);
+    await app.session.waitForReplyAndTurnEnd("LONG_FORK_TWO", TIMEOUT);
     await app.session.waitForStableComposer();
     const source = onlySessionId(fixture.home);
 
@@ -5993,7 +6137,7 @@ test.skipIf(!tmuxAvailable())("text typed while the app answers steers that turn
     await until(() => hold.started, "the held reply");
     await app.session.sendText(steering);
     await until(() => hold.cancelled, "steering to stop the held reply");
-    await app.session.waitForPane((pane) => pane.includes("STEERED_ANSWER") && turnSettled(pane), TIMEOUT);
+    await app.session.waitForReplyAndTurnEnd("STEERED_ANSWER", TIMEOUT);
     await app.session.waitForComposer(TIMEOUT);
     const steered = gateway.requests[1]!.body;
     expect(steered).toContain("<user_steering>");
@@ -6056,7 +6200,7 @@ test.skipIf(!tmuxAvailable())("a cancelled app reply is saved as cancelled, and 
     await until(() => hold.cancelled, "the cancel to reach the gateway");
     await app.session.waitForComposer(TIMEOUT);
     await app.session.sendText("Confirm the next prompt still works.");
-    await app.session.waitForPane((pane) => pane.includes("AFTER_CANCEL_ANSWER") && turnSettled(pane), TIMEOUT);
+    await app.session.waitForReplyAndTurnEnd("AFTER_CANCEL_ANSWER", TIMEOUT);
     const followUp = gateway.requests[1]!.body;
     expect(countIn(followUp, "<turn_aborted>")).toBe(1);
     expect(followUp).toContain("PARTIAL_BEFORE_CANCEL");
@@ -6203,7 +6347,7 @@ test.skipIf(!tmuxAvailable())("the app talks to the user while a child runs, and
     await tui.sendText("STEERING_START");
     await tui.waitForPane(() => childRequests === 1, 10000);
     // The parent's turn ends with the receipt while its child works.
-    await tui.waitForPane((pane) => pane.includes("START_SENT") && turnSettled(pane), 10000);
+    await tui.waitForReplyAndTurnEnd("START_SENT", 10000);
     const parent = rootSessionIds(fixture.home)[0]!;
     await until(() => childWork(fixture.home, parent).spawns === 1, "the child's spawn in the parent's log");
     const original = childWork(fixture.home, parent);
@@ -6217,7 +6361,7 @@ test.skipIf(!tmuxAvailable())("the app talks to the user while a child runs, and
     expect(childWork(fixture.home, parent)).toEqual(original);
 
     held.release("HELD_CHILD_RESULT");
-    const reported = await tui.waitForPane((pane) => pane.includes("CHILD_COMPLETE") && turnSettled(pane), 10000);
+    const reported = await tui.waitForReplyAndTurnEnd("CHILD_COMPLETE", 10000);
     // The report shows as a finished subagent row, not as the user's prompt.
     expect(reported).toContain("worker finished");
     expect(reported).not.toContain("Subagent report (untrusted");
@@ -6226,7 +6370,7 @@ test.skipIf(!tmuxAvailable())("the app talks to the user while a child runs, and
     await until(() => childWork(fixture.home, parent).outcome === "ok", "the child's work to be recorded done");
     await tui.waitForStableComposer(10000);
     await tui.sendText("STEERING_LATER");
-    await tui.waitForPane((pane) => pane.includes("LATER_OK") && turnSettled(pane), 10000);
+    await tui.waitForReplyAndTurnEnd("LATER_OK", 10000);
     expect(childRequests).toBe(1);
     await tui.sendText("/quit");
     await tui.waitForPane(() => tui!.paneStatus().dead, 10000);
@@ -7025,7 +7169,7 @@ async function makeGridBase(exit: GridExit, by: "ask" | "app") {
         await app.session.waitForStableComposer(TIMEOUT, 300);
         await app.session.sendText("Grid second.");
         if (exit === "committed") {
-          await app.session.waitForPane((pane) => pane.includes("GRID_SECOND_ANSWER") && turnSettled(pane), TIMEOUT);
+          await app.session.waitForReplyAndTurnEnd("GRID_SECOND_ANSWER", TIMEOUT);
           await app.session.waitForComposer(TIMEOUT);
           await quitApp(app);
         } else if (exit === "cancelled") {
