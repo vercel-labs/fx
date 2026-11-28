@@ -261,6 +261,13 @@ fn expectCapabilityValue(value: std.json.Value) !void {
     try std.testing.expectEqualStrings("#/$defs/Capability", stringField(value, "$ref") orelse "");
 }
 
+/// Reports whether a schema object closes its keys to every name it does not list: `additionalProperties`
+/// is `false`. An absent value, `true`, or a schema object leaves the other keys open.
+fn closesOtherKeys(schema: std.json.Value) bool {
+    const additional = field(schema, "additionalProperties") orelse return false;
+    return additional == .bool and !additional.bool;
+}
+
 test "the capability maps in sh-fx.schema.json check sh.fx keys and leave other keys open" {
     const parsed = try parseSpecFile(fx_schema);
     defer parsed.deinit();
@@ -269,6 +276,10 @@ test "the capability maps in sh-fx.schema.json check sh.fx keys and leave other 
     for ([_][]const u8{ "AgentCapabilitiesMeta", "ClientCapabilitiesMeta" }) |type_name| {
         const def = field(defs, type_name) orelse return error.TestUnexpectedResult;
         try std.testing.expectEqualStrings("object", stringField(def, "type") orelse "");
+        if (closesOtherKeys(def)) {
+            std.debug.print("{s} sets additionalProperties to false, which rejects other vendors' keys\n", .{type_name});
+            return error.TestUnexpectedResult;
+        }
         const properties = field(def, "properties") orelse return error.TestUnexpectedResult;
         try std.testing.expect(properties == .object);
         for (properties.object.keys(), properties.object.values()) |name, value| {
@@ -358,26 +369,63 @@ test "every JSON example in sh-fx.md parses as a JSON object with sh.fx _meta ke
     try std.testing.expect(examples > 0);
 }
 
-test "every sh.fx name in sh-fx.md follows the naming rules" {
+/// What a backticked span of sh-fx.md is, before its name is checked.
+const SpecSpanKind = enum { skip, method, key, other };
+
+/// Sorts a backticked span of sh-fx.md. The bare prefixes and the `<placeholder>` forms are skipped.
+/// Any other span that starts with `_sh.fx/` or `sh.fx/` is a name to check, even when it ends in `/`.
+fn specSpanKind(span: []const u8) SpecSpanKind {
+    if (std.mem.eql(u8, span, "sh.fx/") or std.mem.eql(u8, span, "_sh.fx/")) return .skip;
+    if (std.mem.findScalar(u8, span, '<') != null) return .skip;
+    if (std.mem.startsWith(u8, span, "_sh.fx/")) return .method;
+    if (std.mem.startsWith(u8, span, "sh.fx/")) return .key;
+    return .other;
+}
+
+/// Returns the lines of `doc` outside its fenced code blocks, each followed by a newline. A line that
+/// starts with ``` opens or closes a block. The caller frees the result.
+fn proseOutsideFences(allocator: std.mem.Allocator, doc: []const u8) ![]u8 {
+    var prose: std.ArrayList(u8) = .empty;
+    errdefer prose.deinit(allocator);
+    var in_fence = false;
+    var lines = std.mem.splitScalar(u8, doc, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "```")) {
+            in_fence = !in_fence;
+            continue;
+        }
+        if (in_fence) continue;
+        try prose.appendSlice(allocator, line);
+        try prose.append(allocator, '\n');
+    }
+    return prose.toOwnedSlice(allocator);
+}
+
+/// Checks each sh.fx name in backticks outside the fenced code blocks of `doc`. Returns how many it checked.
+fn checkBacktickedNames(allocator: std.mem.Allocator, doc: []const u8) !usize {
+    const prose = try proseOutsideFences(allocator, doc);
+    defer allocator.free(prose);
     var names: usize = 0;
-    var spans = std.mem.splitScalar(u8, fx_spec.bytes, '`');
+    var spans = std.mem.splitScalar(u8, prose, '`');
     var inside = false;
     while (spans.next()) |span| : (inside = !inside) {
         if (!inside) continue;
-        // Skip the bare prefixes and placeholder forms such as `sh.fx/<name>`.
-        if (std.mem.endsWith(u8, span, "/") or std.mem.findScalar(u8, span, '<') != null) continue;
-        const ok = if (std.mem.startsWith(u8, span, "_sh.fx/"))
-            isMethodName(span)
-        else if (std.mem.startsWith(u8, span, "sh.fx/"))
-            isKeyName(span)
-        else
-            continue;
+        const ok = switch (specSpanKind(span)) {
+            .skip, .other => continue,
+            .method => isMethodName(span),
+            .key => isKeyName(span),
+        };
         names += 1;
         if (!ok) {
             std.debug.print("sh-fx.md names {s}, which breaks the naming rules\n", .{span});
             return error.TestUnexpectedResult;
         }
     }
+    return names;
+}
+
+test "every sh.fx name in sh-fx.md follows the naming rules" {
+    const names = try checkBacktickedNames(std.testing.allocator, fx_spec.bytes);
     try std.testing.expect(names > 0);
 }
 
