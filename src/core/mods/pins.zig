@@ -299,6 +299,7 @@ fn acquireSharedWithDeadline(
             file.close(io);
             return .busy;
         }
+        // A blocking flock has no deadline, so the wait polls; a sleep cut short only tries again sooner.
         io.sleep(.fromMilliseconds(lock_poll_interval_ms), .awake) catch {};
     }
 }
@@ -383,6 +384,7 @@ test "pin takes shared flock, rejects disabled/missing/bad links, and reload swa
         steps: std.ArrayList(Step) = .empty,
         fn hook(ctx: ?*anyopaque, s: Step) void {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            // A lost step fails the test's check of the step list.
             self.steps.append(std.testing.allocator, s) catch {};
         }
     };
@@ -462,6 +464,7 @@ test "pin retries when cleanup removes resolved folder before lock (ModUse no-ch
 
         fn onStep(ctx: ?*anyopaque, s: Step) void {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            // A lost step fails the test's check of the step list.
             self.steps.append(std.testing.allocator, s) catch {};
             // Between resolve (of v1) and lock, changer switches to v2 and deletes v1.
             if (s == .resolved and !self.raced) {

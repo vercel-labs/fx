@@ -199,6 +199,7 @@ test "app_mods_runtime records skills refresh only on a successful mod change" {
     defer std.testing.allocator.free(add_cmd);
     try state.runVerbs(home, add_cmd);
     while (state.active_jobs.load(.acquire) > 0) {
+        // The job lowers the count only when it ends; a sleep cut short only checks sooner.
         io_mod.getIo().sleep(.fromMilliseconds(5), .awake) catch {};
     }
     try std.testing.expect(state.takeSkillsRefresh());
@@ -207,6 +208,7 @@ test "app_mods_runtime records skills refresh only on a successful mod change" {
     // A non-mutating command (`list`) does not request a skill refresh.
     try state.runVerbs(home, "list");
     while (state.active_jobs.load(.acquire) > 0) {
+        // The job lowers the count only when it ends; a sleep cut short only checks sooner.
         io_mod.getIo().sleep(.fromMilliseconds(5), .awake) catch {};
     }
     try std.testing.expect(!state.takeSkillsRefresh());

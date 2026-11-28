@@ -218,6 +218,7 @@ pub const ModPins = struct {
     /// collects.
     pub fn releaseForCleanup(self: *ModPins, alloc: std.mem.Allocator, current: ?*const ModPins) [][]u8 {
         var names: std.ArrayList([]u8) = .empty;
+        // Without memory for the names, none are returned, and the next change collects.
         self.appendNamesNotPinnedBy(alloc, &names, current) catch {};
         self.deinit(alloc);
         return names.toOwnedSlice(alloc) catch {
@@ -382,6 +383,7 @@ pub fn freeCleanupNames(alloc: std.mem.Allocator, names: [][]u8) void {
 /// holder may keep a version busy, and the next change or collect sweeps it.
 fn collectEach(root_path: []const u8, ops: ModPins.Ops, names: []const []u8) void {
     for (names) |mod_name| {
+        // A version that is still busy stays, and the next change or collect sweeps it.
         _ = store.collect(.{ .root_path = root_path, .ops = ops.store_ops }, mod_name) catch {};
     }
 }

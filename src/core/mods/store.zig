@@ -658,9 +658,9 @@ fn runChange(
     keep_copy = true;
     store.ops.step(store.ops.ctx, .switched);
 
-    // The change is done once the link switched. What collect cannot delete
-    // now is never read, and the next change of this mod collects it.
+    // The change is done once the link switched.
     if (store.ops.collect_after_switch) {
+        // What collect cannot delete now is never read, and the next change of this mod collects it.
         collectForMod(root_dir, io, name, off_name) catch {};
     }
     return .ok;

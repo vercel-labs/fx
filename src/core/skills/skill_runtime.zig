@@ -6975,6 +6975,7 @@ fn waitForAbsentForTest(path: []const u8) bool {
     const deadline_ms = io_mod.milliTimestamp() + test_refresh_wait_ms;
     while (dirExistsForTest(path)) {
         if (io_mod.milliTimestamp() >= deadline_ms) return false;
+        // The cleanup thread gives no signal when it is done, so the test polls for the folder to go.
         io_mod.sleep(std.time.ns_per_ms);
     }
     return true;
