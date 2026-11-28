@@ -1408,6 +1408,64 @@ describe.each(OTHER_PROTOCOLS)("custom connection on $protocol", ({ protocol, fa
 
 // The bytes a real server sent, unedited (`fixtures/custom-endpoint-captures/`):
 // a tool call, then text, for each protocol.
+describe("fx's own summary on a connection whose model binds its reasoning", () => {
+  // Claude signs its thinking for the exact messages it was written after.
+  // The fake refuses a signed block sent after other messages, as Claude does,
+  // so no turn Claude signed may stay after fx's own summary unchanged.
+  test("an anthropic-messages connection keeps no turn whose thinking Claude signed after fx's summary", async () => {
+    const model = "claude-opus-4-6";
+    const signature = /signature-t\d+/g;
+    const firstPrefix = new Map<string, string>();
+    const refused: string[] = [];
+    let replies = 0;
+    const withoutCacheMarkers = (value: unknown): unknown => Array.isArray(value)
+      ? value.map(withoutCacheMarkers)
+      : value !== null && typeof value === "object"
+        ? Object.fromEntries(Object.entries(value).filter(([key]) => key !== "cache_control").map(([key, inner]) => [key, withoutCacheMarkers(inner)]))
+        : value;
+    const f = fixture(undefined, {
+      [messagesFake.path]: body => {
+        for (const [index, message] of body.messages.entries()) {
+          for (const name of JSON.stringify(message).match(signature) ?? []) {
+            const prefix = JSON.stringify(withoutCacheMarkers(body.messages.slice(0, index)));
+            if (!firstPrefix.has(name)) firstPrefix.set(name, prefix);
+            else if (firstPrefix.get(name) !== prefix) {
+              refused.push(`${name} at messages.${index}`);
+              return messagesFake.errorResponse(400, `messages.${index}: Invalid signature in thinking block`);
+            }
+          }
+        }
+        replies += 1;
+        const text = `Turn ${replies} done.\n` + "alpha beta gamma delta sample line\n".repeat(450);
+        return messagesFake.reasoningCompletion(body.model, `Thinking about turn ${replies}.`, text, `signature-t${replies}`, { input: Math.ceil(JSON.stringify(body).length / 4), output: 5 });
+      },
+    });
+    connection(f).protocol = "anthropic-messages";
+    connection(f).model_metadata = { [model]: { context_window: 200000, max_output_tokens: 8192, supports_tool_use: true } };
+    f.settings.models.local = model;
+    f.save();
+    const sent = () => f.requests.filter(request => request.path === messagesFake.path);
+    const summarized = () => sent().filter(request => JSON.stringify(request.body.messages).includes("<compacted_conversation>"));
+    let id: string | undefined;
+    try {
+      // Each turn fits the part fx's summary keeps raw, a few times over.
+      for (let turn = 1; turn <= 80 && summarized().length < 2; turn++) {
+        const result = await runFx(["ask", "--json", ...(id ? ["--resume", id] : []), `TURN ${turn} Continue.`], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+        if (result.code !== 0) throw new Error(`turn ${turn}: ${refused.join(", ")}\n${result.stdout}${result.stderr}`);
+        id = JSON.parse(result.stdout).session_id;
+      }
+      expect(summarized().length).toBeGreaterThanOrEqual(2);
+      // What Claude had signed when fx's summary was first sent.
+      const signedBefore = new Set(sent().slice(0, sent().indexOf(summarized()[0])).flatMap(request => JSON.stringify(request.body.messages).match(signature) ?? []));
+      for (const request of summarized()) {
+        const kept = request.body.messages.flatMap((message: unknown) => JSON.stringify(message).match(signature) ?? []);
+        expect(kept.filter((name: string) => signedBefore.has(name))).toEqual([]);
+      }
+      expect(refused).toEqual([]);
+    } finally { f.close(); }
+  }, 240000);
+});
+
 describe("replay: fx reads the replies a real local server sent", () => {
   const capture = (name: string) => new Response(readFileSync(join(REPO_ROOT, "tests/e2e/fixtures/custom-endpoint-captures", name)), { headers: { "content-type": "text/event-stream" } });
   test.each([

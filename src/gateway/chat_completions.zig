@@ -10,6 +10,7 @@ const model_catalog_metadata = @import("../core/gateway/model_catalog_metadata.z
 const classifier = @import("../core/permissions/auto_classifier.zig");
 const gateway_step = @import("../core/agent/runtime/gateway_step.zig");
 const review_messages = @import("vercel_protocol.zig");
+const vercel_model_policy = @import("vercel_model_policy.zig");
 const io = @import("../core/shared/io.zig");
 const types = @import("../core/shared/types.zig");
 const model_provider = @import("../core/config/model_provider.zig");
@@ -30,7 +31,9 @@ pub fn bundle(definition: *const definitions.Definition) provider_set.Bundle {
         // is on only when the settings name one.
         .capabilities = .{ .vision_fallback = definition.vision_model != null, .vision_model = definition.vision_model, .declares_effort_levels = true },
         .title_model = definition.title_model,
-        .agent_stream = .{ .context = context, .stream_fn = stream, .build_request_fn = build, .project_replay_fn = replay_projection(definition.protocol) },
+        // Each protocol sends signed or encrypted reasoning back, so a model
+        // that binds it does here too.
+        .agent_stream = .{ .context = context, .stream_fn = stream, .build_request_fn = build, .project_replay_fn = replay_projection(definition.protocol), .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm },
         .model_catalog = model_catalog_provider(definition),
         .cli_model_catalog = .{ .context = context, .fetch_fn = fetch_cli_catalog },
         .permission_reviewer = .{ .context = context, .review_fn = review },

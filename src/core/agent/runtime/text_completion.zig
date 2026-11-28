@@ -320,9 +320,11 @@ pub const CompactorCaller = struct {
         };
     }
 
+    /// Every route's stream says which of its replies bind their reasoning:
+    /// fx's own summary over it keeps none of them raw.
     fn bindsReasoning(context: *anyopaque, model: []const u8) bool {
         const self: *CompactorCaller = @ptrCast(@alignCast(context));
-        return self.provider == .gateway and self.stream_provider.bindsReasoning(model);
+        return self.stream_provider.bindsReasoning(model);
     }
 
     /// Sends the start of the request the agent was about to send, or all of
@@ -961,8 +963,11 @@ test "the summary caller asks its Gateway stream which replies bind their reason
     try testing.expect(!caller.bindsReasoning());
     try testing.expect(caller.modelBindsReasoning("anthropic/claude-opus-5.1"));
     try testing.expect(!caller.modelBindsReasoning("google/gemini-3-pro"));
-    // Another provider's route does not take the Gateway's policy.
+    // Another route takes its own stream's answer, and a stream without one
+    // counts no reply as bound.
     summary_model.provider = .codex;
+    try testing.expect(summary_model.caller().modelBindsReasoning("anthropic/claude-opus-5.1"));
+    summary_model.stream_provider.binds_reasoning_fn = null;
     try testing.expect(!summary_model.caller().modelBindsReasoning("anthropic/claude-opus-5.1"));
 }
 
