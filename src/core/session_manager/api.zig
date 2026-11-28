@@ -593,7 +593,9 @@ pub const Session = struct {
         // that stays held in memory does no disk I/O at all (D2).
         if (!s.inner.staysHeld(events)) try s.manager.ready();
         const result = try s.inner.appendReport(events, ts_ms);
-        if (result.published or result.listing_changed) s.updateIndex();
+        // The first work is written at once, so `-c` finds a session the
+        // host worked in even when fx dies before the close (D104).
+        if (result.published or result.listing_changed or result.first_work) s.updateIndex();
         return result.last_seq;
     }
 
@@ -1223,6 +1225,26 @@ const api_tests = struct {
         const moved = (try m.lastOpened(gpa, "/w", .app)).?;
         defer gpa.free(moved);
         try testing.expectEqualStrings(ask_id, moved);
+    }
+
+    test "-c finds a session the app worked in when fx dies before the close (D104)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .ask });
+        _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        s.release();
+
+        const r = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app });
+        _ = try r.append(&.{ .turn_started, piece });
+        // fx is killed mid-turn: nothing more is written, not even `closed`.
+        r.inner.abandon();
+        const continued = (try m.lastOpened(gpa, "/w", .app)).?;
+        defer gpa.free(continued);
+        try testing.expectEqualStrings(id, continued);
     }
 
     test "a resume from another workspace lists the session there at once, and keeps -c (D42)" {

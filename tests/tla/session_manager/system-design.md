@@ -2305,9 +2305,10 @@ cached prompt prefix):
     an activity line. An index write gives the host using the session that
     time as its `opened` entry only when that host worked in it through the
     handle: it created the session with its first turn or a fork, or wrote
-    an activity line. Opening a session, even another host's newer one, and
-    leaving it without a turn changes no `opened` entry, and an import is
-    no host's work. `-c` (`.last_opened`) then picks the session the host
+    an activity line. The handle's first work writes the entry at once, so
+    the credit survives a crash before the close. Opening a session, even
+    another host's newer one, and leaving it without a turn changes no
+    `opened` entry, and an import is no host's work. `-c` (`.last_opened`) then picks the session the host
     last worked in, not the one it last opened.
   - **Read:** a resume, `peek`, and a rebuild find the newest activity line
     in the same backward scan that finds the newest snapshot; when only

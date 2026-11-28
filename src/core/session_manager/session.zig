@@ -359,6 +359,8 @@ pub const Session = struct {
         published: bool,
         /// The batch set the title or the workspace.
         listing_changed: bool,
+        /// The batch is this handle's first work in the session (`worked`).
+        first_work: bool,
     };
 
     /// `append`, plus what the catalog needs to know. `ts_ms` stamps the
@@ -371,6 +373,7 @@ pub const Session = struct {
             defer session.mutex.unlock(io);
             session.observe(.mutex_acquired);
             const was_held = session.phase == .held;
+            const had_worked = session.worked;
             // An import's batches keep their own times; a host's append
             // after the publish, and the lines after it, take the clock.
             session.import_ts = ts_ms;
@@ -381,6 +384,7 @@ pub const Session = struct {
                 .published = was_held and session.phase == .live,
                 // Only a published session is in the index.
                 .listing_changed = session.phase == .live and changesListing(events),
+                .first_work = session.phase == .live and !had_worked and session.worked,
             };
         };
         if (sync_through) |seq| try session.syncThrough(seq);
