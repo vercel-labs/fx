@@ -1372,22 +1372,24 @@ test "checkRefs accepts a $ref to a type that exists and counts it" {
     try std.testing.expectEqual(@as(usize, 1), refs);
 }
 
-test "checkRefs fails on a $ref to a type that does not exist" {
+test "scanRefs fails on a $ref to a type that does not exist and names the reference" {
     const fx = try parseSpecFile(fx_schema);
     defer fx.deinit();
     const acp = try parseSpecFile(acp_schema);
     defer acp.deinit();
     const fx_defs = field(fx.value, "$defs") orelse return error.TestUnexpectedResult;
     const acp_defs = field(acp.value, "$defs") orelse return error.TestUnexpectedResult;
-    for ([_][]const u8{
-        "{\"$ref\": \"#/$defs/NoSuchType\"}",
-        "{\"$ref\": \"acp/v1/schema.json#/$defs/NoSuchType\"}",
-        "{\"properties\": {\"x\": {\"$ref\": \"#/$defs/NoSuchType\"}}}",
-    }) |bytes| {
-        const doc = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+    for ([_]struct { bytes: []const u8, ref: []const u8 }{
+        .{ .bytes = "{\"$ref\": \"#/$defs/NoSuchType\"}", .ref = "#/$defs/NoSuchType" },
+        .{ .bytes = "{\"$ref\": \"acp/v1/schema.json#/$defs/NoSuchType\"}", .ref = "acp/v1/schema.json#/$defs/NoSuchType" },
+        .{ .bytes = "{\"properties\": {\"x\": {\"$ref\": \"#/$defs/NoSuchType\"}}}", .ref = "#/$defs/NoSuchType" },
+    }) |case| {
+        const doc = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, case.bytes, .{});
         defer doc.deinit();
         var refs: usize = 0;
-        try std.testing.expectError(error.TestUnexpectedResult, checkRefs(doc.value, fx_defs, acp_defs, &refs));
+        var failure: RefFailure = .{};
+        try std.testing.expectError(error.NoSuchType, scanRefs(doc.value, fx_defs, acp_defs, &refs, &failure));
+        try std.testing.expectEqualStrings(case.ref, failure.ref);
         try std.testing.expectEqual(@as(usize, 0), refs);
     }
 }
@@ -1410,22 +1412,27 @@ test "tableValues reads the quoted first-column values of its table" {
     try std.testing.expectEqualStrings("queue", values[1]);
 }
 
-test "tableValues fails when the document has no table with the header" {
+test "scanTableValues fails when the document has no table with the header" {
     var buffer: [4][]const u8 = undefined;
+    var failure: TableFailure = .{};
     try std.testing.expectError(
-        error.TestUnexpectedResult,
-        tableValues("\n| `sh.fx/other` | Meaning |\n| --- | --- |\n| `\"steer\"` | Adds |\n", "| `sh.fx/delivery` |", &buffer),
+        error.NoTable,
+        scanTableValues("\n| `sh.fx/other` | Meaning |\n| --- | --- |\n| `\"steer\"` | Adds |\n", "| `sh.fx/delivery` |", &buffer, &failure),
     );
 }
 
-test "tableValues fails on a row whose value is not quoted" {
+test "scanTableValues fails on a row whose value is not quoted and names the row" {
     const doc = "\n| `sh.fx/delivery` | Meaning |\n| --- | --- |\n| `steer` | Adds |\n";
     var buffer: [4][]const u8 = undefined;
-    try std.testing.expectError(error.TestUnexpectedResult, tableValues(doc, "| `sh.fx/delivery` |", &buffer));
+    var failure: TableFailure = .{};
+    try std.testing.expectError(error.MalformedRow, scanTableValues(doc, "| `sh.fx/delivery` |", &buffer, &failure));
+    try std.testing.expectEqualStrings("| `steer` | Adds |", failure.line);
 }
 
-test "tableValues fails when the table has more rows than its buffer" {
+test "scanTableValues fails when the table has more rows than its buffer and names the extra row" {
     const doc = "\n| `sh.fx/delivery` | Meaning |\n| --- | --- |\n| `\"steer\"` | Adds |\n| `\"queue\"` | Holds |\n";
     var buffer: [1][]const u8 = undefined;
-    try std.testing.expectError(error.TestUnexpectedResult, tableValues(doc, "| `sh.fx/delivery` |", &buffer));
+    var failure: TableFailure = .{};
+    try std.testing.expectError(error.TableTooLong, scanTableValues(doc, "| `sh.fx/delivery` |", &buffer, &failure));
+    try std.testing.expectEqualStrings("| `\"queue\"` | Holds |", failure.line);
 }
