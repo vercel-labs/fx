@@ -125,6 +125,13 @@ const MUTANTS: Mutant[] = [
     to: `       THEN /\\ turn' = turn`,
     expect: "StopEffect",
   },  {
+    id: "closed-cancel-stops",
+    note: "a session/cancel from a client that closed the session still stops the turn",
+    from: `    /\\ open[c] /\\ turn # None\n    /\\ IF Rules \\/ c = turn`,
+    to: `    /\\ turn # None\n    /\\ IF Rules \\/ c = turn`,
+    expect: "ClosedNoStop",
+  },
+  {
     id: "roster-to-closed-client",
     note: "fx sends the list of clients to a client that closed the session",
     from: `RosterOut(c, now) == IF Rules /\\ now[c] THEN`,
@@ -137,7 +144,7 @@ const SPEC_FILES = ["AcpSharedSession.tla", "MCAcpSharedSession.tla", "MCAcpShar
 
 /// Checks a mutant against its target property alone, so a kill shows that
 /// property catches the mistake whichever one TLC would check first.
-const TEMPORAL_PROPERTIES = new Set(["StopEffect"]);
+const TEMPORAL_PROPERTIES = new Set(["StopEffect", "ClosedNoStop"]);
 
 function targetCfg(target: string): string {
   const kind = TEMPORAL_PROPERTIES.has(target) ? "PROPERTY" : "INVARIANT";
