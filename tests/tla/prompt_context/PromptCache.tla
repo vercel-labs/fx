@@ -116,16 +116,16 @@
 (* runtime block follow the current values on every request. Mutation      *)
 (* "overlay_not_saved" freezes them but recaptures them when fx restarts.  *)
 (* Event "effort" is a user turn that asks for another reasoning effort,   *)
-(* for a model that takes the change as a message (GPT-6 and later, D104). *)
+(* for a model that takes the change as a message (GPT-6 and later, D105). *)
 (* The request's own effort is part of the provider's cache key, so it is  *)
 (* modeled as part of the first block. With Notes the request keeps the    *)
 (* session's first effort and an update block, "eff", comes right before   *)
 (* that turn's message (src/gateway/vercel_protocol.zig). Mutation         *)
 (* "effort_follows_current" is fx before that: the request's own effort    *)
 (* follows the turn's. fx's own summary restarts that first effort at the  *)
-(* running turn's (D104, src/core/agent/runtime/effort_anchor.zig          *)
+(* running turn's (D105, src/core/agent/runtime/effort_anchor.zig          *)
 (* sessionAnchor): the request right after it may miss the stable prefix,  *)
-(* the one miss D104 accepts. Mutation "anchor_restarts_at_effort" also    *)
+(* the one miss D105 accepts. Mutation "anchor_restarts_at_effort" also    *)
 (* restarts it at an "effort" turn, which no exception covers.             *)
 (*                                                                         *)
 (* Event "summary" is fx's own summary written inside a turn: it replaces  *)
@@ -461,7 +461,7 @@ Continue(kind) ==
                                     ELSE a.pending \/ (summarizing /\ ~a.own /\ Mutation = "summary_stale"),
                         !.summarized = a.summarized \/ summarizing]
       req == Lead(next) \o hist
-      \* The one miss D104 accepts: fx's own summary restarts the anchor at
+      \* The one miss D105 accepts: fx's own summary restarts the anchor at
       \* the running turn's effort (effort_anchor.zig sessionAnchor), so the
       \* request right after it names another effort and reads nothing. Only
       \* a summary whose request effort really changes counts; a summary that
@@ -540,7 +540,7 @@ SessionReuse ==
 
 (* When the turn context changes mid-session, the stable instructions are   *)
 (* still read, except right after a summary that restarted the request's   *)
-(* effort (D104, effort_anchor.zig sessionAnchor; see restarted above).    *)
+(* effort (D105, effort_anchor.zig sessionAnchor; see restarted above).    *)
 ContextChangeKeepsStable ==
   \A i \in 1..Len(log) : log[i].changed /\ ~log[i].restarted => log[i].read >= PosStable
 

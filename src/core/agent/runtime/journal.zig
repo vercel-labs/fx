@@ -69,7 +69,7 @@ const delta_version: u8 = 2;
 const naming_version: u8 = 3;
 /// The version of an event that holds a turn `session_codec` writes at
 /// execution schema 11 or later (`executionUsesNotesSchema`: D93, D94, D103,
-/// D104), whatever else it holds, so an fx that reads only up to version 3
+/// D105), whatever else it holds, so an fx that reads only up to version 3
 /// reports a newer journal instead of an invalid one.
 const notes_version: u8 = 4;
 /// The most event bytes one load accepts, and the most bytes one snapshot
@@ -1993,7 +1993,7 @@ test "a turn with context notes or a saved runtime context is a version 4 event 
     try std.testing.expectEqualStrings("{}", (try parseSnapshot(snapshot)).open_turn.?);
 }
 
-test "a turn with a saved effort and a tool result folds back from a version 4 event and checkpoint (D104)" {
+test "a turn with a saved effort and a tool result folds back from a version 4 event and checkpoint (D105)" {
     // The codec writes this turn's execution as schema 14, and the journal
     // and checkpoint read it back through the codec.
     const alloc = std.testing.allocator;

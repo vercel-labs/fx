@@ -3919,7 +3919,7 @@ pub const Session = struct {
     /// How many of `encoded` the open turn already holds. A streamed piece
     /// that differs from the final turn is a bug, except one case: a turn
     /// that decided its effort again after a compaction inside it changes
-    /// its saved `turn_effort` piece (D104). Either way the stale turn is
+    /// its saved `turn_effort` piece (D105). Either way the stale turn is
     /// closed as superseded and the whole turn is written afresh, never
     /// mixed, so the trace line names it a mismatch.
     /// `phase` and `results`, the rebuild's tool result count, only name
@@ -7809,7 +7809,7 @@ fn itemType(kind: PieceKind) ?[]const u8 {
         .interrupted => "interruption",
         .context_checkpoint => null,
         // An older fx leaves out an item type it does not know (D17, D93, D94,
-        // D103, D104).
+        // D103, D105).
         .context_note => "context_note",
         .runtime_context => "runtime_context",
         .toolbox_menu => "toolbox_menu",
@@ -12659,7 +12659,7 @@ test "a turn's toolbox menu and noted hash come back on resume and in a fork, sa
     try testing.expectEqual(@as(?types.ToolboxNoted, noted), forked.history[1].assistant.execution.toolbox_noted);
 }
 
-test "a turn's effort and update come back on resume, saved once right after its user message and ahead of its toolbox menu (D104)" {
+test "a turn's effort and update come back on resume, saved once right after its user message and ahead of its toolbox menu (D105)" {
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();

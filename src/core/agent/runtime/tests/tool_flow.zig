@@ -3883,7 +3883,7 @@ test "fx's own summary in a turn that sent an earlier turn's runtime context cap
     try std.testing.expect(third_hooks.history_turns.items[0].assistant.execution.runtime_context == null);
 }
 
-test "a GPT-6 turn that fx's own summary cuts decides its effort again and captures the current turn context (D94, D104)" {
+test "a GPT-6 turn that fx's own summary cuts decides its effort again and captures the current turn context (D94, D105)" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

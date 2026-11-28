@@ -304,7 +304,7 @@ describe("provider compaction", () => {
   // After a provider's block, GPT-6 runs at the request's own effort plus
   // the updates sent after the block, not at the effort the replaced turns
   // set (measured live). Each turn saves the update it sent, so the kept
-  // turns keep their bytes, and a new turn decides against that (D104).
+  // turns keep their bytes, and a new turn decides against that (D105).
   const effortModels = (contextWindow: () => number) => (() => [{ id: FAMILIES.openai.model, type: "language", tags: ["tool-use", "reasoning"], context_window: contextWindow(), max_tokens: 8192, reasoning_options: [{ type: "effort", values: ["low", "medium", "high", "xhigh"] }] }]) as any;
   const effortUpdates = (body: Body) => body.prompt.flatMap((message, index) => {
     const value = (message.providerOptions as any)?.openai?.reasoningEffortUpdate;
@@ -322,7 +322,7 @@ describe("provider compaction", () => {
     return effort;
   };
 
-  test("a GPT-6 block keeps the session's first effort, and the turn after its kept turns sets its own (D104)", async () => {
+  test("a GPT-6 block keeps the session's first effort, and the turn after its kept turns sets its own (D105)", async () => {
     // Turn 1 asks for high and turns 2 to 6 for low. The block replaces
     // turns 1 to 3 and keeps 4 to 6, which went out with no update.
     const model = FAMILIES.openai.model;
@@ -357,7 +357,7 @@ describe("provider compaction", () => {
     }, (turn) => ["--effort", turn === 1 ? "high" : "low"]);
   }, 240_000);
 
-  test("a second GPT-6 block keeps turns with and without their own update unchanged (D104)", async () => {
+  test("a second GPT-6 block keeps turns with and without their own update unchanged (D105)", async () => {
     // Block 1 replaces turns 1 and 2 and keeps 3 to 5, which went out with no
     // update; turn 6 is new after it and sends `low`. A smaller context window
     // makes turn 7 compact again, keeping turns from both kinds.
@@ -419,7 +419,7 @@ describe("provider compaction", () => {
   // Turns 1 to 4 ask for high and turns 5 and 6 for low; turn 4's long reply
   // makes the block replace turns 1 to 4 and keep 5 and 6. Turn 5's update
   // rides after the block, so the model runs at low there, and turn 7, which
-  // asks for high, must send its own update (D104).
+  // asks for high, must send its own update (D105).
   async function effortAfterKeptUpdate(compactAt: number) {
     const model = FAMILIES.openai.model;
     const { root, home, cwd } = fixture(model);
@@ -479,17 +479,17 @@ describe("provider compaction", () => {
     }
   }
 
-  test("a GPT-6 turn after a resumed block counts the update a kept turn saved (D104)", async () => {
+  test("a GPT-6 turn after a resumed block counts the update a kept turn saved (D105)", async () => {
     // Turn 6 compacts at its first request; turn 7 is a new process.
     await effortAfterKeptUpdate(6);
   }, 240_000);
 
-  test("a GPT-6 turn that compacts at its first request counts the update a kept turn saved (D104)", async () => {
+  test("a GPT-6 turn that compacts at its first request counts the update a kept turn saved (D105)", async () => {
     // Turn 7 compacts at its first request and decides again in the same process.
     await effortAfterKeptUpdate(7);
   }, 240_000);
 
-  test("a GPT-6 block that keeps the running turn's steps leaves the rest of that turn at the anchor, and the next turn decides again (D104)", async () => {
+  test("a GPT-6 block that keeps the running turn's steps leaves the rest of that turn at the anchor, and the next turn decides again (D105)", async () => {
     // Turn 1 asks for high and turns 2 and 3 for low; turns 1 and 2 have long
     // replies. Turn 3 runs at low through turn 2's update and sends none of
     // its own. Its first step's text takes its second request past the

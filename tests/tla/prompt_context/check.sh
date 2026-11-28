@@ -32,7 +32,7 @@
 #
 # p6-openai-effort.cfg adds a turn that asks for another reasoning effort on
 # GPT-6: the request keeps the session's first effort and an update block rides
-# right before that turn's message (D104). p6-mutant-effort-follows-current.cfg
+# right before that turn's message (D105). p6-mutant-effort-follows-current.cfg
 # lets the request's own effort follow the turn, as fx did, which
 # MidSessionKeepsHistory catches.
 # p6-summary.cfg and p6-openai-summary.cfg add fx's own summary inside a turn: a
@@ -40,7 +40,7 @@
 # so the next turn sends the same bytes. p6-mutant-summary-stale.cfg keeps the
 # earlier copy and saves none, as fx did, which MidSessionKeepsHistory catches.
 # p6-openai-effort-summary.cfg turns on both: fx's summary restarts the request's
-# effort at the running turn's (D104), and only the request right after a
+# effort at the running turn's (D105), and only the request right after a
 # summary that changed it may miss the stable prefix. The two mutants above run
 # again with both events on (p6-mutant-effort-follows-current-summary.cfg,
 # p6-mutant-summary-stale-effort.cfg), and p6-mutant-anchor-restarts-at-effort.cfg

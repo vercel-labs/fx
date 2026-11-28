@@ -53,7 +53,7 @@ pub const TurnFinalizationGuard = struct {
     toolbox_noted: ?types.ToolboxNoted = null,
     /// The effort this turn asked for, for a model that takes effort changes
     /// as messages, and the update it sends before its message. Every save of
-    /// the turn carries them, from the first (D104).
+    /// the turn carries them, from the first (D105).
     turn_effort: ?types.ReasoningEffort = null,
     effort_update: ?types.ReasoningEffort = null,
     lease_allocator: Allocator = std.heap.c_allocator,

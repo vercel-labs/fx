@@ -1543,7 +1543,7 @@ pub const ConversationTurnBuilder = struct {
     }
 
     /// The effort a turn asked for comes right after its user message, once,
-    /// ahead of its toolbox records and its runtime context (D104).
+    /// ahead of its toolbox records and its runtime context (D105).
     pub fn setTurnEffort(self: *ConversationTurnBuilder, effort: types.ReasoningEffort, update: ?types.ReasoningEffort) !void {
         if (!self.holdsOnlyTurnStart() or self.turn_effort != null or self.runtime_context != null or
             self.toolbox_menu != null or self.toolbox_noted != null)

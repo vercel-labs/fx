@@ -163,7 +163,7 @@ pub const Request = struct {
     /// a resume after the compaction sends it too (D103).
     toolbox_menu: ?ToolboxMenu = null,
     /// The effort the conversation's requests named, for a model that takes
-    /// effort changes as messages. A provider block keeps it (D104).
+    /// effort changes as messages. A provider block keeps it (D105).
     reasoning_anchor: ?[]const u8 = null,
 };
 

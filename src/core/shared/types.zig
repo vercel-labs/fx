@@ -1791,11 +1791,11 @@ pub const ExecutionMemory = struct {
     /// The reasoning effort this turn asked for, saved only for a model that
     /// takes effort changes as messages (`vercel_model_policy.effortUpdates`).
     /// Every save of the turn carries it. Every request names the session's
-    /// first saved effort as its own (D104).
+    /// first saved effort as its own (D105).
     turn_effort: ?ReasoningEffort = null,
     /// The update this turn sent right before its message, decided once from
     /// saved data, or null for none. Every later request sends it the same
-    /// way, so the turn's bytes never change (D104). Set only with
+    /// way, so the turn's bytes never change (D105). Set only with
     /// `turn_effort`.
     effort_update: ?ReasoningEffort = null,
     turn_summary: ?TurnSummary = null,
@@ -2153,7 +2153,7 @@ pub const ChatMessage = struct {
     replay_fallback: ?[]const u8 = null,
     /// On a turn's first user message, for a model that takes effort changes
     /// as messages: the update the turn sent, which the Gateway request
-    /// writer prints right before this message (D104).
+    /// writer prints right before this message (D105).
     effort_update: ?ReasoningEffort = null,
     /// The user's own answer to a question fx asked, which the security
     /// review and compaction take as the user's words. Set from the call

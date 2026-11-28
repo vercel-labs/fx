@@ -163,9 +163,9 @@ pub const resumed_request_notice: core_types.SemanticNotice = .{
 /// What the transcript shows, in place of `resumed_request_notice`, when a
 /// turn that stopped for an upgrade's restart goes on after it.
 pub const continued_turn_notice: core_types.SemanticNotice = .{
-    .topic = "upgrade",
+    .topic = "update",
     .tone = .neutral,
-    .body = "continuing the turn after the upgrade",
+    .body = "continuing the turn after the update",
 };
 
 pub fn projectSnapshotLocator(buffer: []u8, path: []const u8) ![]const u8 {
@@ -2258,7 +2258,7 @@ fn appendActiveContextHistoryChatMessagesWithTrailingProjection(
     }
 }
 
-test "each turn projects the update it saved on its own message, after a provider block too (D104)" {
+test "each turn projects the update it saved on its own message, after a provider block too (D105)" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

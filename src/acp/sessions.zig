@@ -2012,7 +2012,7 @@ fn planExecutionReplay(
     _ = try appendSteeringReplay(arena, &frames, execution.steering, steering_index, null);
     // `execution.context_notes`, `execution.runtime_context`, the toolbox
     // records and `execution.turn_effort` never replay: they are fx's context
-    // for the model, not messages of the conversation (D93, D94, D103, D104).
+    // for the model, not messages of the conversation (D93, D94, D103, D105).
     return frames.toOwnedSlice(arena);
 }
 

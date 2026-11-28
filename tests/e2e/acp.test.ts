@@ -3132,7 +3132,7 @@ describe("acp: model-independent", () => {
     "ACP effort change on GPT-6 keeps the session's first effort and sends the change as an update",
     async () => {
       // GPT-6 drops its whole prompt cache when the request's own effort
-      // changes (D104).
+      // changes (D105).
       const model = "openai/gpt-6.1-sol";
       const root = createIsolatedRoot("fx-acp-effort-update-");
       const gateway = startFakeGateway(
