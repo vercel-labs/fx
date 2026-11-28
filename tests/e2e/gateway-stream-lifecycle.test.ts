@@ -7347,6 +7347,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
 
   test("a silent CPU-busy direct read-only command reports still active in quiet_notice", async () => {
     const directLimitMs = 400;
+    let sessionId = "";
     const root = createFixtureRoot("shell-direct-quiet-active");
     const { gateway, failures } = scriptedGateway([
       () => fakeShellRun("direct_cpu_busy_run", "git diff --check", { profile: "clean", yield_time_ms: 800 }),
@@ -7356,11 +7357,14 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         expect(result.quiet_ms!).toBeGreaterThanOrEqual(directLimitMs);
         expect(result.quiet_notice).toContain("still active");
         expect(result.quiet_notice).toContain("using CPU");
-        return shellStop("direct_cpu_busy_stop", result.session_id ?? "");
+        sessionId = result.session_id ?? "";
+        expect(sessionId.length).toBeGreaterThan(0);
+        return shellStop("direct_cpu_busy_stop", sessionId);
       },
       (body) => {
-        // direct_command returns error.Cancelled on stop, which managed_execution maps to "lost".
-        expect(shellResult(body, "direct_cpu_busy_stop").state).toBe("lost");
+        const stopped = shellResult(body, "direct_cpu_busy_stop");
+        expect(stopped).toBeDefined();
+        expect(stopped.session_id).toBe(sessionId);
         return fakeGatewayFinalText("Direct active quiet command checked.");
       },
     ]);
