@@ -1544,6 +1544,78 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
   }, 90_000);
 
+  test.skipIf(!tmuxAvailable())("/mcp blinks the working marker while a shared stdio server lists again after a refused first list", async () => {
+    // The server stays ready after it refuses its first tool list, so the
+    // list that opening its screen asks for changes no phase: the session
+    // must still hear that a list is on its way, and blink until it ends.
+    const root = createRoot();
+    const retryStarted = join(root.home, "retry-started");
+    const retryGate = join(root.home, "retry-go");
+    const script = join(root.home, "refuse-then-gate-stdio.mjs");
+    writeFileSync(
+      script,
+      `import { existsSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const gate = async (path) => { while (!existsSync(path)) await new Promise((resolve) => setTimeout(resolve, 20)); };
+const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+let lists = 0;
+for await (const line of createInterface({ input: process.stdin })) {
+  if (!line.trim()) continue;
+  const message = JSON.parse(line);
+  if (message.method === "initialize") {
+    send({ id: message.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "refuser", version: "1" } } });
+  } else if (message.method === "tools/list") {
+    lists += 1;
+    if (lists === 1) {
+      send({ id: message.id, error: { code: -32601, message: "no list yet" } });
+    } else {
+      writeFileSync(${JSON.stringify(retryStarted)}, String(lists));
+      await gate(${JSON.stringify(retryGate)});
+      send({ id: message.id, result: { tools: [{ name: "recovered", description: "Recovered.", inputSchema: { type: "object", properties: {} } }] } });
+    }
+  } else if (message.id !== undefined) {
+    send({ id: message.id, error: { code: -32601, message: "Method not found" } });
+  }
+}
+`,
+    );
+    writeFileSync(root.profilePath, JSON.stringify({ mcpServers: { refuser: { command: process.execPath, args: [script], startup_timeout_ms: 60_000 } } }));
+    gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    try {
+      tui = await TmuxSession.create({
+        isolated: true,
+        cwd: root.workspace,
+        width: 120,
+        height: 36,
+        env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+      });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("/mcp");
+      await tui.waitForText("MCP servers  1", 10_000);
+      await tui.waitForText(/› refuser +ready, tool list refused/, 15_000);
+
+      // Its screen asks for the list again; the server holds the answer.
+      await tui.sendKeys("Enter");
+      const startedBy = Date.now() + 10_000;
+      while (!existsSync(retryStarted) && Date.now() < startedBy) await Bun.sleep(20);
+      expect(existsSync(retryStarted)).toBe(true);
+      await tui.waitForText("Loading tools…", 10_000);
+      await markerBlinks(tui, "ready, tool list refused");
+
+      // Back on the list, the row blinks too while the list is out.
+      await tui.sendKeys("Escape");
+      await tui.waitForText(/› refuser +. ready, tool list refused/, 5_000);
+      await markerBlinks(tui, "ready, tool list refused");
+
+      writeFileSync(retryGate, "go");
+      await tui.waitForText(/› refuser +ready, 1 tool/, 15_000);
+      expect(lineWith(await tui.capturePane(), "refuser")).not.toContain("•");
+    } finally {
+      // The server waits on its gate; open it so it can end with fx.
+      writeFileSync(retryGate, "go");
+    }
+  }, 90_000);
+
   test.skipIf(!tmuxAvailable())("/mcp names HOME and writes nothing when HOME is not absolute", async () => {
     // fx treats a relative HOME as unset, and the shell's /mcp must not build
     // `.fx/mcp.json` against the workspace instead.
