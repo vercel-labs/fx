@@ -1,5 +1,5 @@
-// Answers polls and reads on stdin the way a system answers in two cases this
-// machine never produces, so the driver can run the built fx against them.
+// Answers polls and reads on stdin the way a system answers in a case this
+// machine never produces, so the driver can run the built fx against it.
 // Loaded with DYLD_INSERT_LIBRARIES on macOS.
 //
 //   FX_STDIN_EIO_MODE=revoked  once stdin's terminal is gone (tcgetattr on it
@@ -11,10 +11,6 @@
 //                              answers POLLNVAL and a read of 0. A read that
 //                              was already waiting when the terminal went, and
 //                              returns 0, fails with EIO too.
-//   FX_STDIN_EIO_MODE=live     while the file FX_STDIN_EIO_ARM exists, a read
-//                              on stdin fails with EIO and the terminal stays
-//                              as it is: a background read that SIGTTIN did
-//                              not stop.
 //
 // Each rewritten answer appends a line to FX_STDIN_EIO_RECORD, the evidence
 // that the boundary was reached. Every other call passes through untouched,
@@ -47,11 +43,6 @@ static int stdin_gone(void) {
     return tcgetattr(STDIN_FILENO, &settings) != 0;
 }
 
-static int live_armed(void) {
-    const char *arm = getenv("FX_STDIN_EIO_ARM");
-    return mode_is("live") && arm && access(arm, F_OK) == 0;
-}
-
 static int fault_poll(struct pollfd *fds, nfds_t count, int timeout) {
     int ready = poll(fds, count, timeout);
     if (ready <= 0 || !mode_is("revoked")) return ready;
@@ -66,8 +57,8 @@ static int fault_poll(struct pollfd *fds, nfds_t count, int timeout) {
 }
 
 static ssize_t fault_read(int fd, void *buf, size_t size) {
-    if (fd == STDIN_FILENO && ((mode_is("revoked") && stdin_gone()) || live_armed())) {
-        record(mode_is("revoked") ? "read-eio-revoked" : "read-eio-live");
+    if (fd == STDIN_FILENO && mode_is("revoked") && stdin_gone()) {
+        record("read-eio-revoked");
         errno = EIO;
         return -1;
     }
