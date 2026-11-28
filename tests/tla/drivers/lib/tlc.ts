@@ -120,10 +120,13 @@ export async function runTlc(
   };
 }
 
-/// The distinct state count of a TLC run, from its final summary.
+/// The distinct state count of a TLC run, from its final summary. TLC prints a
+/// progress line during the run too, and a count of a thousand or more has
+/// commas, so the last match is read with its commas removed.
 export function distinctStatesOf(output: string): number | null {
-  const distinct = /(\d+) distinct states found/.exec(output)?.[1];
-  return distinct ? Number(distinct) : null;
+  const counts = [...output.matchAll(/([\d,]+) distinct states found/g)];
+  const last = counts.at(-1)?.[1];
+  return last ? Number(last.replaceAll(",", "")) : null;
 }
 
 export function writeJson(path: string, value: unknown) {

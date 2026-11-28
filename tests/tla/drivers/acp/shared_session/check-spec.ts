@@ -124,7 +124,8 @@ const MUTANTS: Mutant[] = [
     from: `       THEN /\\ turn' = None`,
     to: `       THEN /\\ turn' = turn`,
     expect: "StopEffect",
-  },  {
+  },
+  {
     id: "closed-cancel-stops",
     note: "a session/cancel from a client that closed the session still stops the turn",
     from: `    /\\ open[c] /\\ turn # None\n    /\\ IF Rules \\/ c = turn`,
