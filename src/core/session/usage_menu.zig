@@ -7,7 +7,7 @@ const usage = @import("../../usage/usage.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const list_window = @import("../shared/list_window.zig");
 
-pub const NameMatches = struct {
+const NameMatches = struct {
     source: union(enum) {
         models: []const usage.report.ModelRow,
         shares: []const usage.codex.Share,
@@ -209,12 +209,6 @@ pub const State = struct {
         return filterCount(modelFilter(self.listedModels(), query));
     }
 
-    pub fn filteredModelAt(self: *const State, query: []const u8, display_index: usize) ?usage.report.ModelRow {
-        const models = self.listedModels();
-        const raw_index = filterAt(modelFilter(models, query), display_index) orelse return null;
-        return models[raw_index];
-    }
-
     pub fn selectedModelName(self: *const State, query: []const u8) ?[]const u8 {
         const models = self.listedModels();
         if (models.len == 0) return null;
@@ -395,10 +389,9 @@ test "fuzzy filter covers AI Gateway models, Codex models, and Grok products and
     defer state.close();
     state.open(try testSnapshot(&.{ "anthropic/claude-opus-4-6", "openai/gpt-5", "anthropic/claude-sonnet-4-5" }), 1);
     try std.testing.expectEqual(@as(usize, 3), state.filteredModelCount("op"));
-    try std.testing.expectEqualStrings("anthropic/claude-opus-4-6", state.filteredModelAt("op", 0).?.model);
-    try std.testing.expectEqualStrings("openai/gpt-5", state.filteredModelAt("op", 1).?.model);
-    try std.testing.expectEqualStrings("anthropic/claude-sonnet-4-5", state.filteredModelAt("op", 2).?.model);
+    try std.testing.expectEqualStrings("anthropic/claude-opus-4-6", state.selectedModelName("op").?);
     try std.testing.expect(state.moveModel(1, 5, "op"));
+    try std.testing.expectEqualStrings("openai/gpt-5", state.selectedModelName("op").?);
     try std.testing.expect(state.moveModel(1, 5, "op"));
     try std.testing.expectEqualStrings("anthropic/claude-sonnet-4-5", state.selectedModelName("op").?);
     try std.testing.expect(state.openDetail("op"));

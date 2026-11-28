@@ -18,7 +18,6 @@ import {
   cleanupIsolatedTestHome,
   createIsolatedTestHome,
   DEFAULT_UNSET_ENV_KEYS,
-  envWithoutFxHome,
   FX_BIN,
   fxChildEnv,
   needsProcessSnapshot,
@@ -817,13 +816,6 @@ tmuxTest("tmux launch drops an inherited FX_HOME unless the test passes one", as
     else process.env.FX_HOME = previous;
     rmSync(root, { recursive: true, force: true });
   }
-});
-
-test("envWithoutFxHome drops FX_HOME and keeps the rest", () => {
-  const env = { FX_HOME: "/Users/example/profile", HOME: "/Users/example", PATH: "/usr/bin" };
-
-  expect(envWithoutFxHome(env)).toEqual({ HOME: "/Users/example", PATH: "/usr/bin" });
-  expect(env.FX_HOME).toBe("/Users/example/profile");
 });
 
 test("fxChildEnv drops every name on the unset list and keeps the caller's own", () => {
