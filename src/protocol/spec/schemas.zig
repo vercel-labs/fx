@@ -412,10 +412,11 @@ fn section(doc: []const u8, comptime title: []const u8) ?[]const u8 {
     return doc[start..end];
 }
 
-/// Returns the text inside one pair of backticks that wraps all of `cell`, or null.
+/// Returns the text inside one pair of backticks that wraps all of `cell`, or null. A span of only spaces is null.
 fn codeCell(cell: []const u8) ?[]const u8 {
     if (cell.len < 3 or cell[0] != '`' or cell[cell.len - 1] != '`') return null;
     const inner = cell[1 .. cell.len - 1];
+    if (std.mem.trim(u8, inner, " ").len == 0) return null;
     return if (std.mem.findScalar(u8, inner, '`') == null) inner else null;
 }
 
@@ -549,8 +550,8 @@ fn printTableFailure(name: []const u8, max_rows_name: []const u8, max_rows: usiz
     switch (err) {
         error.MalformedTableRow => std.debug.print("sh-fx.md has a malformed row in its {s}: {s}\n", .{ name, failure.line }),
         error.UnknownDirection => std.debug.print("sh-fx.md {s} row has an unknown direction, which must be client to fx or fx to client, then request or notification: {s}\n", .{ name, failure.line }),
-        error.BlankOldName => std.debug.print("sh-fx.md {s} row has an old name that is blank inside its backticks: {s}\n", .{ name, failure.line }),
         error.OldNameIsShFxName => std.debug.print("sh-fx.md {s} row renames a name that is already an sh.fx name: {s}\n", .{ name, failure.line }),
+        error.TodayIsShFxKey => std.debug.print("sh-fx.md {s} row renames a key that is already an sh.fx key: {s}\n", .{ name, failure.line }),
         error.NewNameNotValid => std.debug.print("sh-fx.md {s} row's new name is neither an sh.fx method name nor a standard ACP method sent the same way: {s}\n", .{ name, failure.line }),
         error.SameStandardName => std.debug.print("sh-fx.md {s} row renames a standard ACP method to itself: {s}\n", .{ name, failure.line }),
         error.RepeatedOldName => std.debug.print("sh-fx.md {s} row repeats the old name of an earlier row: {s}\n", .{ name, failure.line }),
@@ -684,9 +685,9 @@ test "a names table of exactly the row cap passes and one more row fails" {
     try expectNamesTableError(error.TableTooLong, comptime namesTableWithRows(max_names_table_rows + 1));
 }
 
-/// Checks one row of the names table: a known direction, an old name that is not blank and not already
-/// an sh.fx name, a new name that is an sh.fx method or a standard ACP method sent the same way, a
-/// standard method that is not renamed to itself, and names that no earlier row used. It returns the
+/// Checks one row of the names table: a known direction, an old name that is not already an sh.fx name,
+/// a new name that is an sh.fx method or a standard ACP method sent the same way, a standard method that
+/// is not renamed to itself, and names that no earlier row used. It returns the
 /// error for the first cause it finds and prints nothing: `printTableFailure` says why.
 fn checkNameRow(
     old: []const u8,
@@ -698,7 +699,6 @@ fn checkNameRow(
     seen_news: []const []const u8,
 ) error{
     UnknownDirection,
-    BlankOldName,
     OldNameIsShFxName,
     NewNameNotValid,
     SameStandardName,
@@ -708,7 +708,6 @@ fn checkNameRow(
     const to_fx = std.mem.cutPrefix(u8, direction, "client to fx, ");
     const kind = to_fx orelse std.mem.cutPrefix(u8, direction, "fx to client, ") orelse "";
     if (!std.mem.eql(u8, kind, "request") and !std.mem.eql(u8, kind, "notification")) return error.UnknownDirection;
-    if (std.mem.trim(u8, old, " ").len == 0) return error.BlankOldName;
     if (isMethodName(old)) return error.OldNameIsShFxName;
     const standard = hasStringValue(if (to_fx != null) agent_methods else client_methods, new);
     if (!isMethodName(new) and !standard) return error.NewNameNotValid;
@@ -743,6 +742,10 @@ fn checkKeysTable(table: []const u8, failure: *TableFailure) !usize {
         if (today == null or kind == null) {
             failure.line = row.line;
             return error.MalformedTableRow;
+        }
+        if (isKeyName(today.?)) {
+            failure.line = row.line;
+            return error.TodayIsShFxKey;
         }
         const new: []const u8 = switch (kind.?) {
             .removed => if (std.mem.eql(u8, cells[2], "-")) "-" else {
