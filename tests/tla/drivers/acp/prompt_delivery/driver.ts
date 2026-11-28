@@ -126,8 +126,15 @@ async function runPlan(plan: Plan, dir: string, next: boolean) {
   /// Waits for every prompt still open to get its answer.
   const settle = async () => {
     const open = [...outstanding.keys()];
-    const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`no answer within 30 s for ${open.filter((label) => answers[label] === undefined).join(", ")}`)), 30_000));
-    await Promise.race([Promise.all([...outstanding.values()]), timeout]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`no answer within 30 s for ${open.filter((label) => answers[label] === undefined).join(", ")}`)), 30_000);
+    });
+    try {
+      await Promise.race([Promise.all([...outstanding.values()]), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
     outstanding.clear();
   };
 
