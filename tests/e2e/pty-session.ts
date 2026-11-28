@@ -17,8 +17,6 @@ import { dlopen, FFIType, ptr } from "bun:ffi";
 
 export type PtyExit = { code: number | null; signal: string | null };
 
-export type TerminalFlags = { input: number; output: number; local: number; control: number };
-
 /// revoke(2) exists on macOS and the BSDs; Linux has none.
 export function revokeAvailable(): boolean {
   return process.platform === "darwin";
@@ -42,7 +40,6 @@ const WRAPPER = 'tty > "$1" || exit 97; exec 2> "$2"; shift 2; exec "$@"';
 export class PtySession {
   readonly pid: number;
   readonly stderrPath: string;
-  readonly flagsBefore: TerminalFlags;
   private readonly terminal: Bun.Terminal;
   private readonly proc: Bun.Subprocess;
   private readonly ttyPath: string;
@@ -56,14 +53,12 @@ export class PtySession {
     proc: Bun.Subprocess,
     ttyPath: string,
     stderrPath: string,
-    flagsBefore: TerminalFlags,
   ) {
     this.terminal = terminal;
     this.proc = proc;
     this.pid = proc.pid;
     this.ttyPath = ttyPath;
     this.stderrPath = stderrPath;
-    this.flagsBefore = flagsBefore;
     void proc.exited.then(() => {
       this.exit = { code: proc.exitCode, signal: proc.signalCode ?? null };
     });
@@ -94,7 +89,6 @@ export class PtySession {
         } else pending.push(text);
       },
     });
-    const flagsBefore = flagsOf(terminal);
     const ttyFile = join(opts.dir, "tty");
     const stderrPath = join(opts.dir, "stderr.log");
     const assignments = Object.entries(opts.env).map(([key, value]) => `${key}=${value}`);
@@ -107,7 +101,7 @@ export class PtySession {
       if (Date.now() > deadline) throw new Error("the PTY wrapper never wrote its terminal name");
       await Bun.sleep(5);
     }
-    session = new PtySession(terminal, proc, readFileSync(ttyFile, "utf8").trim(), stderrPath, flagsBefore);
+    session = new PtySession(terminal, proc, readFileSync(ttyFile, "utf8").trim(), stderrPath);
     session.text = pending.join("");
     return session;
   }
@@ -152,19 +146,6 @@ export class PtySession {
     revokeTerminal(this.ttyPath);
   }
 
-  /// revoke(2) on the slave while fx is stopped, so the revoke lands between
-  /// two of its polls rather than in one: a poll fx was waiting in restarts
-  /// after SIGCONT and meets the revoked terminal.
-  async revokeBetweenPolls(): Promise<void> {
-    process.kill(this.pid, "SIGSTOP");
-    await Bun.sleep(20);
-    try {
-      this.revoke();
-    } finally {
-      process.kill(this.pid, "SIGCONT");
-    }
-  }
-
   /// Closes the master: the terminal hangs up.
   hangUp(): void {
     if (!this.masterOpen) return;
@@ -172,11 +153,6 @@ export class PtySession {
     try {
       this.terminal.close();
     } catch {}
-  }
-
-  /// The terminal's settings now, read through the master.
-  flagsNow(): TerminalFlags {
-    return flagsOf(this.terminal);
   }
 
   /// fx's user and system CPU time so far, in seconds, or null once it is gone.
@@ -210,13 +186,4 @@ export class PtySession {
     }
     this.hangUp();
   }
-}
-
-function flagsOf(terminal: Bun.Terminal): TerminalFlags {
-  return {
-    input: terminal.inputFlags,
-    output: terminal.outputFlags,
-    local: terminal.localFlags,
-    control: terminal.controlFlags,
-  };
 }
