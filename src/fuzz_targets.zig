@@ -99,6 +99,7 @@ test {
     _ = @import("ui/transcript/transcript_window_fuzz.zig");
     _ = @import("core/runner/vercel/vercel.zig");
     _ = @import("core/runner/config.zig");
+    _ = @import("core/runner/consent.zig");
     _ = @import("core/runner/vercel/api.zig");
     _ = @import("core/runner/vercel/bring_back.zig");
     _ = @import("core/runner/vercel/credentials.zig");
