@@ -40,6 +40,23 @@ SECRET_NAMES = (
 )
 
 
+GOOGLE_CLIENT_SECRET_ONLY = (
+    "    secrets:\n"
+    "      FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}\n"
+)
+
+
+def assert_pgso_caller_passes_only_google_client_secret(test: unittest.TestCase, caller: str) -> None:
+    """A PGSO caller may pass fx's Google OAuth client secret, which the
+    release binaries are built with, and no other secret: signing secrets
+    stay in the signing jobs."""
+    test.assertEqual(1, caller.count("secrets:"))
+    test.assertIn(GOOGLE_CLIENT_SECRET_ONLY, caller)
+    test.assertEqual(1, caller.count("${{ secrets."))
+    for secret_name in SECRET_NAMES:
+        test.assertNotIn(secret_name, caller)
+
+
 class MacosSigningScriptTests(unittest.TestCase):
     def write_tool(self, root: pathlib.Path, name: str, body: str) -> pathlib.Path:
         path = root / name
@@ -631,6 +648,51 @@ class MacosSigningWorkflowTests(unittest.TestCase):
             npm_publish_job,
         )
 
+    def test_libfx_publish_guard_lets_only_stable_publish_a_tag_other_than_dev(
+        self,
+    ) -> None:
+        publish_libfx = PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
+        publish_step = publish_libfx.split(
+            "      - name: Publish the verified archive with npm trusted publishing\n", 1
+        )[1].split("\n      - name: ", 1)[0]
+
+        self.assertIn("NPM_TAG: ${{ needs.metadata.outputs.npm_tag }}", publish_step)
+        self.assertIn("CHANNEL: ${{ needs.metadata.outputs.channel }}", publish_step)
+
+        script_lines = [
+            line.strip() for line in publish_step.split("        run: |\n", 1)[1].splitlines()
+        ]
+        # The guard must run before anything else in the step, so nothing can
+        # publish or change CHANNEL or NPM_TAG before it decides.
+        self.assertEqual("set -euo pipefail", script_lines[0])
+        self.assertTrue(
+            script_lines[1].startswith('if [ "$CHANNEL" != stable ]'),
+            f"the dev-tag guard is not the first command of the publish step: {script_lines[1]!r}",
+        )
+        guard_start = 1
+        guard_end = script_lines.index("fi", guard_start) + 1
+        guard = "\n".join(script_lines[guard_start:guard_end]) + "\n"
+
+        cases = [
+            ("stable", "latest", 0),
+            ("stable", "dev", 0),
+            ("dev", "dev", 0),
+            ("dev", "latest", 1),
+            ("dev", "", 1),
+            ("", "latest", 1),
+            ("", "dev", 0),
+        ]
+        for channel, npm_tag, want in cases:
+            with self.subTest(channel=channel, npm_tag=npm_tag):
+                result = subprocess.run(
+                    ["bash", "-c", "set -euo pipefail\n" + guard],
+                    env={"PATH": os.environ["PATH"], "CHANNEL": channel, "NPM_TAG": npm_tag},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(want, result.returncode, result.stdout + result.stderr)
+
     def test_stable_release_is_the_only_workflow_with_signing_secrets(self) -> None:
         release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
         pgso = PGSO_WORKFLOW_PATH.read_text(encoding="utf-8")
@@ -655,7 +717,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         arm64_caller = release.split("  build-macos-arm64:\n", 1)[1].split(
             "\n  sign-macos-arm64:\n", 1
         )[0]
-        self.assertNotIn("secrets:", arm64_caller)
+        assert_pgso_caller_passes_only_google_client_secret(self, arm64_caller)
         self.assertNotIn("package_release", arm64_caller)
         sign_release = release.split("  sign-macos-arm64:\n", 1)[1].split(
             "\n  release:\n", 1
@@ -753,7 +815,7 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
                 caller = self.release_job(job)
                 self.assertIn(f"uses: ./.github/workflows/{workflow_path.name}", caller)
                 self.assertIn("evidence-retention-days: 90", caller)
-                self.assertNotIn("secrets:", caller)
+                assert_pgso_caller_passes_only_google_client_secret(self, caller)
                 workflow = workflow_path.read_text(encoding="utf-8")
                 triggers = workflow.split("\njobs:\n", 1)[0]
                 self.assertIn("  workflow_call:\n", triggers)

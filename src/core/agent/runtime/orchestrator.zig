@@ -3039,7 +3039,7 @@ fn rejectPermissionForLiveAuthority(
     outcome.denial_reason = .policy_denied;
     outcome.execution_authority = null;
     outcome.feedback = null;
-    outcome.human_approval = .none;
+    outcome.human_approval = command_admission.no_human_approval;
 }
 
 const PreparationClassifierContext = struct {
@@ -5406,6 +5406,7 @@ fn needsUserFailureKind(
     failure: agent_stream_provider.Failure,
     credential_source: ?types.CredentialSource,
 ) ?runtime_request_recovery.Failure.Kind {
+    if (failure.daily_limit) return .daily_limit;
     if (failure.kind == .quota_exhausted or
         gateway_error_format.namesOutOfCredits(alloc, failure.detail orelse ""))
     {
@@ -5438,9 +5439,24 @@ fn gatewayLogin(credential_source: ?types.CredentialSource) bool {
 fn signInRepairs(credential_source: ?types.CredentialSource) bool {
     const source = credential_source orelse return false;
     return switch (source) {
-        .fx_login, .chatgpt_subscription, .grok_subscription => true,
-        .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .host_managed, .configured => false,
+        .fx_login, .chatgpt_subscription, .grok_subscription, .google_subscription => true,
+        .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured => false,
     };
+}
+
+test "signInRepairs enables sign-in repair for Google AI Pro or Ultra plan and disables it for Gemini API key" {
+    try std.testing.expect(signInRepairs(.google_subscription));
+    try std.testing.expect(!signInRepairs(.gemini_api_key));
+    try std.testing.expect(!signInRepairs(null));
+    const unauthorized = agent_stream_provider.Failure{ .kind = .unauthorized };
+    try std.testing.expectEqual(
+        @as(?runtime_request_recovery.Failure.Kind, .sign_in),
+        needsUserFailureKind(std.testing.allocator, unauthorized, .google_subscription),
+    );
+    try std.testing.expectEqual(
+        @as(?runtime_request_recovery.Failure.Kind, null),
+        needsUserFailureKind(std.testing.allocator, unauthorized, .gemini_api_key),
+    );
 }
 
 /// The provider's HTTP error detail, clipped, as fx shows it.
@@ -5449,8 +5465,10 @@ fn httpFailureDetail(
     failure: agent_stream_provider.Failure,
     job: QueuedPrompt,
     request_capabilities: model_capabilities.Capabilities,
+    prefer_interactive: bool,
 ) ![]const u8 {
-    const detail = if (failure.detail) |body| std.mem.trim(u8, body, " \r\n\t") else "";
+    const raw = if (prefer_interactive) (failure.interactive_detail orelse failure.detail) else failure.detail;
+    const detail = if (raw) |body| std.mem.trim(u8, body, " \r\n\t") else "";
     const clipped = detail[0..@min(detail.len, http_error_detail_max_bytes)];
     return runtime_gateway_step.gatewayHttpErrorDetail(
         arena,
@@ -5470,7 +5488,7 @@ fn pushWaitingHttpFailureReason(
     job: QueuedPrompt,
     request_capabilities: model_capabilities.Capabilities,
 ) !void {
-    const detail = try httpFailureDetail(arena, failure, job, request_capabilities);
+    const detail = try httpFailureDetail(arena, failure, job, request_capabilities, true);
     if (deps.push_interactive_notice) |push| {
         const notice = try gateway_error_format.formatHttpErrorNotice(arena, failureStatus(failure), detail);
         try push(deps.ctx, .{
@@ -5504,7 +5522,7 @@ fn pushRefusedTeamHint(deps: *const AgentRuntimeDeps, arena: Allocator, job: Que
     try deps.pushWarningNotice(message);
 }
 
-const UserAnswer = enum { resend, cancelled, switch_model };
+const UserAnswer = enum { resend, cancelled, switch_model, use_gemini_api_key };
 
 /// Reads the provider, model and capabilities a subagent's continued request
 /// runs with: the pick its worker holds for this one wait, taken so no later
@@ -5547,8 +5565,13 @@ fn waitForUser(
     request_recovery: *runtime_request_recovery.RequestRecovery,
     deps: *const AgentRuntimeDeps,
     kind: runtime_request_recovery.Failure.Kind,
+    failure: agent_stream_provider.Failure,
+    job: QueuedPrompt,
 ) !UserAnswer {
-    var send = try request_recovery.failed(.{ .kind = kind });
+    var send = try request_recovery.failed(.{
+        .kind = kind,
+        .retry_after_ms = if (kind == .daily_limit) retryAfterMs(failure.retry_after_seconds) else null,
+    });
     // fx compacts a request that is too long before it reports one, so the
     // module's compacted send would repeat the same request. That send fails
     // the same way without going out, and the module asks the user.
@@ -5562,6 +5585,15 @@ fn waitForUser(
         return switch (choice) {
             .retry => if (try request_recovery.userContinue() != null) .resend else .cancelled,
             .switch_model => .switch_model,
+            .cancel => .cancelled,
+        };
+    };
+    if (kind == .daily_limit) if (deps.ask_daily_limit) |ask| {
+        const choice = try ask(deps.ctx, job.model, job.credential_source == .google_subscription);
+        debug_trace.logf("recovery", "daily limit choice={s}", .{@tagName(choice)});
+        return switch (choice) {
+            .switch_model => .switch_model,
+            .use_api_key => .use_gemini_api_key,
             .cancel => .cancelled,
         };
     };
@@ -6264,6 +6296,7 @@ fn renewRejectedCredentialForJob(
     job_arena: Allocator,
     active_api_key: *[]const u8,
     owned_api_key: *?[]u8,
+    google_sign_in_required: *bool,
     trace_ctx: TraceContext,
 ) !bool {
     // A host can free the active key while it loads the stored one, such as
@@ -6272,6 +6305,7 @@ fn renewRejectedCredentialForJob(
     const rejected = try alloc.dupe(u8, active_api_key.*);
     defer secret.zeroAndFree(alloc, rejected);
     const renewal = try credential_renewal.renewRejected(deps, alloc, jobSignIn(job.*), rejected, trace_ctx);
+    google_sign_in_required.* = renewal.google_sign_in_required;
     // Adopt the stored one even when it is the rejected token: the job then
     // owns the bytes it holds if the forced refresh gives nothing.
     if (renewal.stored) |stored| adoptJobCredential(alloc, job, job_arena, .reload, stored, active_api_key, owned_api_key, trace_ctx) catch |err| {
@@ -6300,6 +6334,7 @@ fn pushTerminalProviderFailureStatus(
     if (reason == .content_filter) {
         try request.replaceStatus(.{
             .kind = .content_filter,
+            .attempt = request.attempt(),
             .diagnostic = diagnostic,
         });
         return;
@@ -6333,6 +6368,7 @@ fn finishUncertainToolReview(
     );
     try request.replaceStatus(.{
         .kind = .unsafe_tool_start,
+        .attempt = request.attempt(),
         .diagnostic = diagnostic,
     });
     try finalization.finish(.paused, null, null);
@@ -6349,6 +6385,7 @@ fn pushUnsafeNoRetryStatus(
             .assistant_output => .unsafe_assistant_output,
             .tool_start => .unsafe_tool_start,
         },
+        .attempt = request.attempt(),
         .diagnostic = diagnostic,
     });
 }
@@ -7282,7 +7319,7 @@ fn processQueuedPromptInner(
         .{ active_history.len, stable_prefix.items.len + history_messages.items.len, history_messages.items.len, interrupted_turns, history_turn_kinds, projected_roles, partial_interrupted_closures },
     );
     for (job.grants) |grant| {
-        try local_grants.append(arena, .{ .tool_name = grant.tool_name, .target_path = grant.target_path });
+        try local_grants.append(arena, .{ .tool_name = grant.tool_name, .target_path = grant.target_path, .shell_epoch = grant.shell_epoch });
     }
 
     // The turn's images are saved before any request is built, so a note
@@ -8927,6 +8964,7 @@ fn processQueuedPromptLoop(
         // The next send reads the stored credential again, after a sign-in.
         var credential_reload_pending = false;
         var auth_retry_used = false;
+        var google_sign_in_required = false;
         // The gateway's reason for refusing this request's login is on
         // screen; its resends do not repeat it.
         var auth_reason_shown = false;
@@ -9225,15 +9263,15 @@ fn processQueuedPromptLoop(
             provider_opts.provider_strict = config.provider_strict;
             runtime_telemetry.traceGatewayProviderOptions(step_ctx, gateway_model, attempt_fast_mode, step_effort, provider_opts);
             // A custom connection sends an effort level only when the model's
-            // settings declare it, and the Gateway only when its catalog lists
-            // it. One the person set and the model does not declare is left
-            // out, and the session says so once
-            // (`tests/tla/configured_provider/ConfiguredRequest.tla`
-            // IgnoredEffortNoticed, NoticeOncePerSession). A Gateway catalog
-            // that failed cannot say what it lists, so its drop stays quiet
+            // settings declare it, and providers whose catalog declares effort
+            // levels only when that catalog lists it. One the person set and
+            // the model does not declare is left out, and the session says so
+            // once (`tests/tla/configured_provider/ConfiguredRequest.tla`
+            // IgnoredEffortNoticed, NoticeOncePerSession). A catalog that
+            // failed cannot say what it lists, so its drop stays quiet
             // (`deps.zig` model_catalog_failure).
             const effort_catalog_known = job.provider == .configured or
-                (job.provider == .gateway and deps.model_catalog_failure != null and request_catalog_failure == null);
+                (config.provider_capabilities.declares_effort_levels and deps.model_catalog_failure != null and request_catalog_failure == null);
             if (effort_catalog_known and !step_effort.isDefault() and provider_opts.reasoning == null and !ignored_effort_notified) {
                 ignored_effort_notified = true;
                 if (deps.push_session_notice) |push| {
@@ -9955,6 +9993,7 @@ fn processQueuedPromptLoop(
                     arena,
                     &active_api_key,
                     &owned_refreshed_api_key,
+                    &google_sign_in_required,
                     step_ctx,
                 )) {
                     auth_retry_used = true;
@@ -10223,7 +10262,7 @@ fn processQueuedPromptLoop(
                 continue;
             }
 
-            if (response_failure) |failure| if (isRetryableModelFailure(failure.kind)) {
+            if (response_failure) |failure| if (isRetryableModelFailure(failure.kind) and !failure.daily_limit) {
                 // 429 and 5xx wait and resend through the recovery module,
                 // which honors the server's Retry-After. Esc during the wait
                 // falls through to the cancel path below.
@@ -10317,7 +10356,7 @@ fn processQueuedPromptLoop(
                         request_recovery.sign_in_renewed = .{ .ctx = &stored_sign_in, .check = StoredSignInWatch.renewed };
                     }
                     defer request_recovery.sign_in_renewed = null;
-                    switch (try waitForUser(&request_recovery, deps, kind)) {
+                    switch (try waitForUser(&request_recovery, deps, kind, failure, job)) {
                         .resend => {
                             stream_result.deinit(arena);
                             stream_result_set = false;
@@ -10354,6 +10393,10 @@ fn processQueuedPromptLoop(
                                 reset_stream_for_next_attempt = true;
                                 continue;
                             }
+                        },
+                        .use_gemini_api_key => {
+                            restorePromptAfterTerminalFailure(deps, job, config);
+                            try deps.push_event(deps.ctx, .open_google_api_key_picker);
                         },
                         .cancelled => {},
                     }
@@ -10868,7 +10911,10 @@ fn processQueuedPromptLoop(
                 if (config.recovery_retry_budget_exhausted) |out| out.* = true;
             }
             if (!http_failure_notice_shown) {
-                const http_detail = try httpFailureDetail(arena, failure, job, request_capabilities);
+                const http_detail = if (google_sign_in_required)
+                    credentials.google_sign_in_required_message
+                else
+                    try httpFailureDetail(arena, failure, job, request_capabilities, request_recovery.canAskUser());
                 try deps.push_http_error(deps.ctx, failureStatus(failure), http_detail, job.credential_source);
             }
             if (stop_state.retained_candidate != null) {
@@ -12240,7 +12286,7 @@ fn processQueuedPromptLoop(
 
                     if (decision == .always) {
                         const target_path = try deps.permission_target_for_call(deps.ctx, arena, parallel_call, advertised_dynamic_tool_names);
-                        try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, parallel_call, target_path);
+                        try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, parallel_call, target_path, permission_outcome.human_approval.shell_epoch);
                     }
 
                     if (!parallel_status_started[group_index]) {
@@ -13336,7 +13382,7 @@ fn processQueuedPromptLoop(
                     return;
                 }
                 permission_result = maybe_revalidated.?;
-                if (exact_human_approval != .once) {
+                if (permission_result.human_approval.kind != .none) {
                     exact_human_approval = permission_result.human_approval;
                 }
             }
@@ -13570,6 +13616,7 @@ fn processQueuedPromptLoop(
                         deps,
                         &local_grants,
                         offer.grants,
+                        permission_outcome.human_approval.shell_epoch,
                     );
                 } else if (execution_authority == .vision_paths) {
                     for (execution_authority.vision_paths.targets) |target| {
@@ -13580,11 +13627,12 @@ fn processQueuedPromptLoop(
                             config.workspace_root,
                             tool_call,
                             target.canonical_path,
+                            permission_outcome.human_approval.shell_epoch,
                         );
                     }
                 } else {
                     const target_path = try deps.permission_target_for_call(deps.ctx, arena, tool_call, advertised_dynamic_tool_names);
-                    try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, tool_call, target_path);
+                    try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, tool_call, target_path, permission_outcome.human_approval.shell_epoch);
                 }
             }
 
@@ -14746,4 +14794,27 @@ test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and
     try std.testing.expectEqual(@as(usize, 1), notice_fake.history_turns.items.len);
     try std.testing.expectEqual(@as(?u64, 64), notice_fake.history_turns.items[0].assistant.user.input_id);
     try std.testing.expectEqual(@as(?u64, 64), notice_fake.finish_user_input_id);
+}
+
+test "pushUnsafeNoRetryStatus records request.attempt() on unsafe_assistant_output and unsafe_tool_start" {
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    var fake = support.FakeAgentRuntimeDeps.init(alloc);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var fixture = support.PromptFixture{};
+    var request = runtime_request_recovery.RequestRecovery.init(&deps, &fixture.cancel_flag, .{});
+    defer request.deinit();
+
+    _ = try request.start(false, null);
+    try pushUnsafeNoRetryStatus(&request, .assistant_output, types.ModelFailureDiagnostic.init("provider_error"));
+    const first = fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1];
+    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.unsafe_assistant_output, first.kind);
+    try std.testing.expectEqual(@as(usize, 1), first.attempt);
+
+    _ = try request.failed(.{ .kind = .content_filter });
+    try pushUnsafeNoRetryStatus(&request, .tool_start, types.ModelFailureDiagnostic.init("provider_error"));
+    const second = fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1];
+    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.unsafe_tool_start, second.kind);
+    try std.testing.expectEqual(@as(usize, 2), second.attempt);
 }

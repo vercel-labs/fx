@@ -65,6 +65,9 @@ pub const Runtime = struct {
     /// subagent, which borrows the composer as its query box. Holds the
     /// person's draft until the pick or the picker's close gives it back.
     card_model_picker_draft: ?composer_stash.State = null,
+    /// Set while `/usage` opens over an existing composer draft (e.g. via a
+    /// personal shortcut) and borrows the composer as its search box.
+    usage_draft: ?composer_stash.State = null,
     /// The draft the composer held when the `/effort` menu opened. The menu
     /// borrows the composer as its query box and gives the draft back when
     /// it closes, as the model picker shortcut does.
@@ -93,6 +96,7 @@ pub const Runtime = struct {
         self.edit_history.deinit(alloc);
         if (self.model_picker_draft) |*draft| draft.deinit(alloc);
         if (self.card_model_picker_draft) |*draft| draft.deinit(alloc);
+        if (self.usage_draft) |*draft| draft.deinit(alloc);
         if (self.effort_menu_draft) |*draft| draft.deinit(alloc);
     }
 
@@ -150,6 +154,66 @@ pub const Runtime = struct {
         self.card_model_picker_draft = null;
         draft.restore(alloc, self.composerStashView());
         return true;
+    }
+
+    pub fn stashUsageDraft(self: *Runtime) void {
+        if (self.usage_draft != null) return;
+        if (self.edit_state.input.items.len == 0 and
+            self.entities.pasted_blocks.items.len == 0 and
+            self.entities.image_tokens.items.len == 0) return;
+        self.usage_draft = composer_stash.State.capture(self.composerStashView());
+    }
+
+    pub fn restoreUsageDraft(self: *Runtime, alloc: Allocator) bool {
+        var draft = self.usage_draft orelse return false;
+        self.usage_draft = null;
+        draft.restore(alloc, self.composerStashView());
+        return true;
+    }
+
+    pub fn closeUsageMenuClearingQuery(self: *Runtime, alloc: Allocator, reason: []const u8) bool {
+        if (!self.usage_menu.active) return false;
+        debug_trace.logf("input", "usage menu closed and its query cleared reason={s} query_bytes={d} pasted_blocks={d} image_tokens={d} draft_restored={}", .{
+            reason,
+            self.edit_state.input.items.len,
+            self.entities.pasted_blocks.items.len,
+            self.entities.image_tokens.items.len,
+            self.usage_draft != null,
+        });
+        self.usage_menu.close();
+        self.inputResetState().clearCurrent(alloc);
+        pasted_blocks.clearBlocks(alloc, &self.entities.pasted_blocks);
+        if (self.usage_draft) |*draft| {
+            draft.restore(alloc, self.composerStashView());
+            self.usage_draft = null;
+        }
+        return true;
+    }
+
+    pub fn hasActiveMenu(self: *const Runtime) bool {
+        return self.help_menu.active or
+            self.settings_menu.active or
+            self.statusline_menu.active or
+            self.info_panel.active or
+            self.effort_menu.active or
+            self.usage_menu.active or
+            self.workspace_menu.active;
+    }
+
+    pub fn hasStashedDraft(self: *const Runtime) bool {
+        if (self.model_picker_draft) |*draft| {
+            if (draft.hasDraft()) return true;
+        }
+        if (self.card_model_picker_draft) |*draft| {
+            if (draft.hasDraft()) return true;
+        }
+        if (self.usage_draft) |*draft| {
+            if (draft.hasDraft()) return true;
+        }
+        if (self.effort_menu_draft) |*draft| {
+            if (draft.hasDraft()) return true;
+        }
+        return false;
     }
 
     pub fn composerStashView(self: *Runtime) composer_stash.State.ComposerView {

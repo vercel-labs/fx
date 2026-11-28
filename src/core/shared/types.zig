@@ -3,6 +3,7 @@ const testing_allocator = @import("testing_allocator.zig");
 const text_utils = @import("text_utils.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const recovery = @import("../recovery/recovery.zig");
+const quiet_notice = @import("../execution/quiet_notice.zig");
 const json_decode = @import("json_decode.zig");
 
 pub const Layout = struct {
@@ -121,6 +122,8 @@ pub const CredentialSource = enum {
     stored_key,
     chatgpt_subscription,
     grok_subscription,
+    gemini_api_key,
+    google_subscription,
     host_managed,
     configured,
 };
@@ -1530,6 +1533,7 @@ pub const ToolResultMemory = struct {
 pub const QuietCrossing = struct {
     command: []const u8,
     quiet_ms: u64,
+    activity: quiet_notice.Activity = .{},
 };
 
 pub const ToolExecutionStep = struct {
@@ -1884,7 +1888,7 @@ pub fn dupeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
         null;
     errdefer if (command_output_replay) |replay| freeCommandOutputReplay(alloc, replay);
     const quiet_crossing: ?QuietCrossing = if (memory.quiet_crossing) |crossing|
-        .{ .command = try alloc.dupe(u8, crossing.command), .quiet_ms = crossing.quiet_ms }
+        .{ .command = try alloc.dupe(u8, crossing.command), .quiet_ms = crossing.quiet_ms, .activity = crossing.activity }
     else
         null;
     return .{
@@ -3342,6 +3346,9 @@ pub const ToolPermissionDecision = enum {
 pub const PermissionGrant = struct {
     tool_name: []u8,
     target_path: []u8,
+    /// The shell approval epoch a bash grant was made under. It matches only
+    /// while the shell owner is still in that epoch; other grants ignore it.
+    shell_epoch: u64,
 };
 
 pub const PermissionAction = enum {
@@ -4511,6 +4518,7 @@ pub fn dupePermissionGrantSlice(alloc: std.mem.Allocator, grants: []const Permis
         copy[i] = .{
             .tool_name = tool_name,
             .target_path = target_path,
+            .shell_epoch = grant.shell_epoch,
         };
         copied += 1;
     }
@@ -4854,6 +4862,7 @@ test "Permission helpers duplicate and free grants rules and rule sets" {
     const alloc = std.testing.allocator;
 
     const grants = [_]PermissionGrant{.{
+        .shell_epoch = 0,
         .tool_name = @constCast("run_command"),
         .target_path = @constCast("/tmp/workspace"),
     }};
@@ -4968,4 +4977,12 @@ test "dupePersistedContextNotes leaves nothing behind when a later note fails to
         dupeThenFreeContextNotes,
         .{@as([]const PersistedContextNote, &notes)},
     );
+}
+
+test "copying permission grants keeps each shell epoch" {
+    const alloc = std.testing.allocator;
+    var grants = [_]PermissionGrant{.{ .tool_name = @constCast("bash"), .target_path = @constCast("echo x"), .shell_epoch = 3 }};
+    const copy = try dupePermissionGrantSlice(alloc, &grants);
+    defer freePermissionGrantSlice(alloc, copy);
+    try std.testing.expectEqual(@as(u64, 3), copy[0].shell_epoch);
 }
