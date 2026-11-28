@@ -120,14 +120,7 @@
       "type": "object",
       "properties": {
         "clientId": { "$ref": "#/$defs/ClientId" },
-        "clientInfo": {
-          "type": "object",
-          "properties": {
-            "name": { "type": "string" },
-            "title": { "type": "string" },
-            "version": { "type": "string" }
-          }
-        }
+        "clientInfo": { "$ref": "acp/v1/schema.json#/$defs/Implementation" }
       },
       "required": ["clientId"]
     },
