@@ -581,4 +581,165 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
     },
     TIMEOUT,
   );
+
+  test(
+    "E1: Right arrow on /provider codex under /usage keeps /usage open and leaves query unchanged",
+    async () => {
+      const { env } = start("fx-tui-usage-right-", { report: (from) => rows(from) });
+      session = await TmuxSession.create({
+        env: { ...env, AI_GATEWAY_API_KEY: "e2e-usage-key" },
+      });
+      await session.waitForComposer(TIMEOUT);
+
+      await session.sendText("/usage");
+      await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
+      await session.sendLiteralText("/provider codex");
+      await session.waitForText("┃ /provider codex", TIMEOUT);
+      await session.sendKeys("Right");
+      await session.sendKeys("Tab");
+      const pane = await session.waitForText("Usage 0  [today]  7d  month", 5_000);
+      const composer = pane.split("\n").find((line) => line.includes("┃")) ?? "";
+      expect(composer).toContain("/provider codex");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "E2: switching away from /usage via Ctrl+X clears search query instead of leaving it in composer",
+    async () => {
+      const { env } = start("fx-tui-usage-agents-", { report: (from) => rows(from) });
+      session = await TmuxSession.create({
+        cmd: `${FX_BIN} --instances 2`,
+        env: { ...env, AI_GATEWAY_API_KEY: "e2e-usage-key" },
+      });
+      await session.waitForComposer(TIMEOUT);
+
+      await session.sendText("/usage");
+      await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
+      await session.sendLiteralText("op");
+      await session.waitForText("┃ op", TIMEOUT);
+      await session.sendHexBytes(["18"]);
+      await session.waitForText("Agents 2", 5_000);
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("Agents 2"), 5_000);
+      await session.sendLiteralText("x");
+      const pane = await session.waitForText("┃", 5_000);
+      const composer = pane.split("\n").find((line) => line.includes("┃")) ?? "";
+      expect(composer).toContain("x");
+      expect(composer).not.toContain("op");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "E3: bracketed-pasting a PNG path under /usage keeps path as search text and attaches no image",
+    async () => {
+      const { home, env } = start("fx-tui-usage-png-", { report: (from) => rows(from) });
+      const pngPath = join(home, "tiny.png");
+      writeFileSync(
+        pngPath,
+        Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+          "base64",
+        ),
+      );
+      session = await TmuxSession.create({
+        env: { ...env, AI_GATEWAY_API_KEY: "e2e-usage-key" },
+      });
+      await session.waitForComposer(TIMEOUT);
+
+      await session.sendText("/usage");
+      await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
+      const pasteBytes = Buffer.from(`\x1b[200~${pngPath}\x1b[201~`, "utf8");
+      await session.sendHexBytes(Array.from(pasteBytes, (b) => b.toString(16).padStart(2, "0")));
+      const during = await session.waitForText("tiny.png", 5_000);
+      expect(during).not.toContain("[Image 1]");
+
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("tiny.png"), 5_000);
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("tab period"), 5_000);
+      await session.sendLiteralText("after");
+      const after = await session.waitForText("┃ after", 5_000);
+      expect(after).not.toContain("[Image 1]");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "E4: bracketed-pasting $demo under /usage does not hijack Tab via skills menu",
+    async () => {
+      const { home, env } = start("fx-tui-usage-skill-", { report: (from) => rows(from) });
+      const skillDir = join(home, ".fx", "skills", "demo");
+      mkdirSync(skillDir, { recursive: true });
+      writeFileSync(join(skillDir, "SKILL.md"), "---\nname: demo\ndescription: demo skill\n---\nDemo\n");
+      session = await TmuxSession.create({
+        env: { ...env, AI_GATEWAY_API_KEY: "e2e-usage-key" },
+      });
+      await session.waitForComposer(TIMEOUT);
+
+      await session.sendText("/usage");
+      await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
+      const pasteBytes = Buffer.from("\x1b[200~$demo\x1b[201~", "utf8");
+      await session.sendHexBytes(Array.from(pasteBytes, (b) => b.toString(16).padStart(2, "0")));
+      await session.waitForText("┃ $demo", 5_000);
+      await session.sendKeys("Tab");
+      const switched = await session.waitForText("Usage 0  [today]  7d  month", 5_000);
+      expect(switched).toContain("[today]");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "E5: Ctrl+C under /usage preserves stashed draft text and attached image without tracing draft cleared",
+    async () => {
+      const { home, env } = start("fx-tui-usage-img-ctrlc-", { report: (from) => rows(from) });
+      const fxDir = join(home, ".fx");
+      mkdirSync(fxDir, { recursive: true });
+      writeFileSync(
+        join(fxDir, "settings.json"),
+        JSON.stringify({ session_titles: false, shortcuts: { "ctrl+f": "/usage" } }),
+      );
+      const pngPath = join(home, "tiny.png");
+      writeFileSync(
+        pngPath,
+        Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+          "base64",
+        ),
+      );
+      const tracePath = join(home, "trace.log");
+      session = await TmuxSession.create({
+        env: {
+          ...env,
+          AI_GATEWAY_API_KEY: "e2e-usage-key",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "input",
+        },
+      });
+      await session.waitForComposer(TIMEOUT);
+
+      await session.sendLiteralText("keep draft ");
+      await session.waitForText("┃ keep draft", TIMEOUT);
+      const pasteBytes = Buffer.from(`\x1b[200~${pngPath}\x1b[201~`, "utf8");
+      await session.sendHexBytes(Array.from(pasteBytes, (b) => b.toString(16).padStart(2, "0")));
+      await session.waitForText("[Image 1]", TIMEOUT);
+
+      await session.sendHexBytes(["06"]);
+      await session.waitForText("tab period", TIMEOUT);
+      await session.sendLiteralText("gp");
+      await session.waitForText("┃ gp", TIMEOUT);
+      await session.sendHexBytes(["03"]);
+      await session.waitForPane((pane) => !pane.includes("┃ gp"), 5_000);
+      await session.sendKeys("Escape");
+      const restored = await session.waitForPane(
+        (pane) => !pane.includes("tab period") && pane.includes("keep draft"),
+        5_000,
+      );
+      expect(restored).toContain("[Image 1]");
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).not.toContain("draft cleared reason=ctrl_c");
+    },
+    TIMEOUT,
+  );
 });

@@ -7345,6 +7345,65 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     );
   }, 60_000);
 
+  test("a silent CPU-busy direct read-only command reports still active in quiet_notice", async () => {
+    const directLimitMs = 400;
+    let sessionId = "";
+    const root = createFixtureRoot("shell-direct-quiet-active");
+    const { gateway, failures } = scriptedGateway([
+      () => fakeShellRun("direct_cpu_busy_run", "git diff --check", { profile: "clean", yield_time_ms: 800 }),
+      (body) => {
+        const result = shellResult(body, "direct_cpu_busy_run");
+        expect(result.state).toBe("running");
+        expect(result.quiet_ms!).toBeGreaterThanOrEqual(directLimitMs);
+        expect(result.quiet_notice).toContain("still active");
+        expect(result.quiet_notice).toContain("using CPU");
+        sessionId = result.session_id ?? "";
+        expect(sessionId.length).toBeGreaterThan(0);
+        return shellStop("direct_cpu_busy_stop", sessionId);
+      },
+      (body) => {
+        const stopped = shellResult(body, "direct_cpu_busy_stop");
+        expect(stopped).toBeDefined();
+        expect(stopped.session_id).toBe(sessionId);
+        return fakeGatewayFinalText("Direct active quiet command checked.");
+      },
+    ]);
+    try {
+      const runGit = (args: string[]) => {
+        const res = Bun.spawnSync(["git", ...args], { cwd: root.workspace, stdout: "pipe", stderr: "pipe" });
+        expect(res.exitCode, res.stderr.toString()).toBe(0);
+      };
+      runGit(["init", "-q"]);
+      runGit(["config", "user.email", "test@example.com"]);
+      runGit(["config", "user.name", "Test"]);
+      const leftBlock = Array.from({ length: 150_000 }, (_, i) => `L${String(i).padStart(6, "0")}\n`).join("");
+      const rightBlock = Array.from({ length: 150_000 }, (_, i) => `R${String(i).padStart(6, "0")}\n`).join("");
+      const leftFile = leftBlock.repeat(10);
+      const rightFile = rightBlock.repeat(10);
+      for (let idx = 0; idx < 4; idx += 1) {
+        writeFileSync(join(root.workspace, `big-${idx}.txt`), leftFile);
+      }
+      runGit(["add", "big-0.txt", "big-1.txt", "big-2.txt", "big-3.txt"]);
+      runGit(["commit", "-q", "-m", "init"]);
+      for (let idx = 0; idx < 4; idx += 1) {
+        writeFileSync(join(root.workspace, `big-${idx}.txt`), rightFile);
+      }
+
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Run the silent CPU-busy direct command fixture."],
+        { cwd: root.workspace, env: quietEnv(root, gateway, directLimitMs), timeoutMs: 40_000 },
+      );
+      expect(failures).toEqual([]);
+      expect(result.code, result.stderr).toBe(0);
+      expect(parseAskJson(result.stdout).output).toContain("Direct active quiet command checked.");
+      expect(readFileSync(join(root.root, "trace.log"), "utf8")).toContain("authority=direct_only route=direct_read_only");
+      expect(gateway.requestCount()).toBe(3);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   test("shell keeps a detached daemon across calls and stops same-session jobs", async () => {
     const root = createFixtureRoot("shell-detached-daemon");
     const tracePath = join(root.root, "trace.log");

@@ -318,6 +318,91 @@ function gatewayPromptText(body: string): string {
   return request.prompt.map((message) => nestedText(message.content)).join("\n");
 }
 
+function sandboxSetupPrompt(options: {
+  fxBin: string;
+  sandboxTeam?: string;
+  sandboxProject?: string;
+  lastDestination?: { teamSlug: string; projectName: string };
+}): string {
+  const last = options.lastDestination
+    ? `${options.lastDestination.teamSlug} / ${options.lastDestination.projectName}`
+    : "none yet";
+  return [
+    "Help me choose where fx runs remote shell commands: the Vercel team and project of fx's remote runner.",
+    "Current settings:",
+    `- sandbox_team: ${options.sandboxTeam ?? "not set"}`,
+    `- sandbox_project: ${options.sandboxProject ?? "not set"}`,
+    `- Last destination used: ${last}`,
+    "When sandbox_team is not set, fx finds the team itself (from the Vercel CLI's current team or the account's default team) and uses project fx-sandbox when sandbox_project is not set; do not guess the CLI's current team or inspect Vercel CLI files yourself.",
+    "1. Show my current choice from the facts above.",
+    "2. If the Vercel CLI is installed, list my teams with `vercel teams ls`, and ask me with the ask tool which team to use, with keeping the current choice as one option.",
+    "3. Then list the projects of that one team with `vercel project ls --scope <team>`, and ask me which project to use, with fx-sandbox as one option. If a Vercel command waits for a login, stop it and ask me instead.",
+    `4. Save my answer with \`${options.fxBin} config set sandbox_team <slug>\` and \`${options.fxBin} config set sandbox_project <name>\`, or go back to the defaults with \`${options.fxBin} config unset sandbox_team\` and \`${options.fxBin} config unset sandbox_project\`.`,
+    "fx asks me again before it first copies a repository to a team or project I have not used.",
+  ].join("\n");
+}
+
+// Starts fx in a fresh profile whose settings set experimental.sandbox_execution
+// to `sandboxExecution`, and points it at the module's `gateway`.
+async function launchSandboxSession(
+  sandboxExecution: boolean,
+  extras: {
+    sandboxTeam?: string;
+    sandboxProject?: string;
+    lastDestination?: { teamSlug: string; projectName: string };
+  } = {},
+): Promise<string> {
+  const root = mkdtempSync(join(tmpdir(), "fx-sandbox-setup-"));
+  workDirs.push(root);
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  const stderrPath = join(root, "stderr.log");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  writeFileSync(
+    join(home, ".fx", "settings.json"),
+    JSON.stringify({
+      experimental: { sandbox_execution: sandboxExecution },
+      ...(extras.sandboxTeam ? { sandbox_team: extras.sandboxTeam } : {}),
+      ...(extras.sandboxProject ? { sandbox_project: extras.sandboxProject } : {}),
+    }),
+  );
+  if (extras.lastDestination) {
+    mkdirSync(join(home, ".fx", "sandbox"), { recursive: true });
+    writeFileSync(
+      join(home, ".fx", "sandbox", "config.json"),
+      JSON.stringify({
+        remote: {
+          backend: "vercel",
+          team_id: "team_1",
+          team_slug: extras.lastDestination.teamSlug,
+          project_id: "prj_1",
+          project_name: extras.lastDestination.projectName,
+          user_id: "usr_1",
+          confirmed_at: "2026-11-28T10:00:00Z",
+        },
+      }),
+    );
+  }
+  session = await TmuxSession.create({
+    cwd: workspace,
+    env: {
+      HOME: home,
+      AI_GATEWAY_API_KEY: "fake-sandbox-setup-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_GATEWAY_BASE_URL: gateway!.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway!.chatUrl,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_AUTO_UPGRADE: "0",
+    },
+    width: 160,
+    height: 40,
+    stderrPath,
+  });
+  await session.waitForComposer(10_000);
+  return stderrPath;
+}
+
 function countOccurrences(text: string, needle: string): number {
   return text.split(needle).length - 1;
 }
@@ -993,6 +1078,87 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "sandbox setup sends the setup prompt with running fx path, settings, and last destination",
+    async () => {
+      const fxBin = realpathSync(FX_BIN);
+      gateway = startFakeGateway([fakeGatewayFinalText("SANDBOX_SETUP_SENT")]);
+      const stderrPath = await launchSandboxSession(true);
+
+      await session!.sendText("/sandbox setup");
+      await session!.waitForReplyAndTurnEnd("SANDBOX_SETUP_SENT", 10_000);
+
+      expect(gateway.requests).toHaveLength(1);
+      expect(gatewayPromptText(gateway.requests[0]!.body)).toContain(sandboxSetupPrompt({ fxBin }));
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await session!.sendText("/quit");
+      expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+
+      gateway.stop();
+      gateway = startFakeGateway([fakeGatewayFinalText("SANDBOX_SETUP_CONFIGURED")]);
+      const stderrPath2 = await launchSandboxSession(true, {
+        sandboxTeam: "acme",
+        sandboxProject: "web",
+        lastDestination: { teamSlug: "old-team", projectName: "fx-sandbox" },
+      });
+
+      await session!.sendText("/sandbox setup");
+      await session!.waitForReplyAndTurnEnd("SANDBOX_SETUP_CONFIGURED", 10_000);
+
+      expect(gateway.requests).toHaveLength(1);
+      expect(gatewayPromptText(gateway.requests[0]!.body)).toContain(
+        sandboxSetupPrompt({
+          fxBin,
+          sandboxTeam: "acme",
+          sandboxProject: "web",
+          lastDestination: { teamSlug: "old-team", projectName: "fx-sandbox" },
+        }),
+      );
+      expect(readFileSync(stderrPath2, "utf8")).toBe("");
+
+      await session!.sendText("/quit");
+      expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "sandbox setup with remote commands off names the setting and sends no turn",
+    async () => {
+      gateway = startFakeGateway([]);
+      await launchSandboxSession(false);
+
+      await session!.sendText("/sandbox setup");
+      await session!.waitForText("Remote commands are off", 5_000);
+      await session!.waitForText("fx config set experimental.sandbox_execution true", 5_000);
+
+      expect(gateway.requests).toHaveLength(0);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "sandbox without a known word shows its usage and sends no turn",
+    async () => {
+      gateway = startFakeGateway([]);
+      await launchSandboxSession(true);
+
+      await session!.sendText("/sandbox");
+      await session!.waitForText("usage: /sandbox setup", 5_000);
+      await session!.sendText("/sandbox other");
+      await session!.waitForPane(
+        (pane) => countOccurrences(pane, "usage: /sandbox setup") >= 2,
+        5_000,
+      );
+
+      expect(gateway.requests).toHaveLength(0);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "linked skill metadata is visible and usable from the skills menu",
     async () => {
       const fixture = createLinkedMetadataSkillsMenuFixture();
@@ -1417,7 +1583,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       ).toBe(69);
       expect(closedComposerRow).toBe(73);
       await session.sendLiteralText("/");
-      await session.waitForText("Commands 40", 5_000);
+      await session.waitForText("Commands 41", 5_000);
       const afterSlash = await capture("after-slash");
       expect(visibleTranscriptTailRow(afterSlash)).toBe(60);
       expect(composerRow(afterSlash)).toBe(64);
@@ -1941,7 +2107,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(10_000);
 
       await session.sendText("/help");
-      let grid = await waitForHelpMenu(session, 40);
+      let grid = await waitForHelpMenu(session, 41);
       let pane = grid.join("\n");
       expect(pane).toContain("𝒇x");
       expect(pane).toContain("Run /help for commands");
@@ -1957,7 +2123,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       grid = await waitForHelpMenu(session, 5);
       expect(grid.join("\n")).toContain("[General]");
       await session.sendKeys("BTab");
-      grid = await waitForHelpMenu(session, 40);
+      grid = await waitForHelpMenu(session, 41);
       expect(grid.join("\n")).toContain("[All]");
 
       await session.sendLiteralText("clipboard");
@@ -1968,11 +2134,11 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(pane).not.toContain("/clear");
 
       await session.sendKeys("C-u");
-      await waitForHelpMenu(session, 40);
+      await waitForHelpMenu(session, 41);
       await session.sendKeys("Down");
       await session.sendKeys("Enter");
       pane = await session.waitForPane(
-        (current) => hasEmptyComposer(current) && !current.includes("Commands 40"),
+        (current) => hasEmptyComposer(current) && !current.includes("Commands 41"),
         5_000,
       );
       expect(composerContains(pane, "/clear")).toBe(false);
@@ -1981,7 +2147,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("C-u");
       await session.sendText("/help");
-      await waitForHelpMenu(session, 40);
+      await waitForHelpMenu(session, 41);
       await session.sendLiteralText("additional directories");
       await waitForHelpMenu(session, 1);
       await session.sendKeys("Enter");
@@ -1998,7 +2164,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("C-u");
       await session.sendText("/help");
-      await waitForHelpMenu(session, 40);
+      await waitForHelpMenu(session, 41);
       await session.sendLiteralText("no command can match this query");
       await session.waitForText("No commands found.", 5_000);
       await session.sendKeys("Escape");
@@ -2576,7 +2742,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
 
       await session.sendText("/help");
-      grid = await waitForHelpMenu(session, 40);
+      grid = await waitForHelpMenu(session, 41);
       expect(grid.join("\n")).toContain("Run /help for commands");
       expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
       expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
@@ -4762,7 +4928,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(10_000);
 
       await session.sendLiteralText("/");
-      await session.waitForText("Commands 40", 5_000);
+      await session.waitForText("Commands 41", 5_000);
 
       for (let i = 0; i < 5; i += 1) {
         await session.sendKeys("Down");

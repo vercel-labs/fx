@@ -818,6 +818,9 @@ pub fn CompletionRuntime(comptime App: type) type {
                 if (app.model_cache.menu.active) return true;
             }
             if (app.input_runtime.effort_menu.active) return true;
+            if (comptime @hasField(@TypeOf(app.input_runtime), "usage_menu")) {
+                if (app.input_runtime.usage_menu.active) return true;
+            }
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 if (agent.session_persistence.session_picker.active) return true;
             }
