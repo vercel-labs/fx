@@ -485,3 +485,25 @@ test "the backticked name scan fails on an unmatched backtick instead of skippin
         checkBacktickedNames(std.testing.allocator, indented_fence),
     );
 }
+
+test "the backticked name scan checks names after a fenced block that holds one backtick" {
+    const one_backtick_in_fence =
+        "```json\n" ++
+        "{ \"a\": \"`\" }\n" ++
+        "```\n" ++
+        "Use `sh.fx/steering` and `_sh.fx/session/steer` here.\n";
+    try std.testing.expectEqual(@as(usize, 2), try checkBacktickedNames(std.testing.allocator, one_backtick_in_fence));
+}
+
+test "a fenced block that is never closed fails the backticked name scan" {
+    const unclosed_fence =
+        "Use `sh.fx/steering` here.\n" ++
+        "```text\n" ++
+        "never closed\n" ++
+        "Then `_sh.fx/Bad` and a stray ` here.\n";
+    try std.testing.expectError(error.UnclosedFence, proseOutsideFences(std.testing.allocator, unclosed_fence));
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        checkBacktickedNames(std.testing.allocator, unclosed_fence),
+    );
+}
