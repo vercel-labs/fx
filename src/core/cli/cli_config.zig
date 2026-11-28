@@ -643,6 +643,8 @@ pub fn effectiveValue(
     }
     if (eql(u8, key, "provider_strict")) return boolean(state.provider_strict);
     if (eql(u8, key, "review_model")) return if (state.review_model.len == 0) .none else string(state.review_model);
+    if (eql(u8, key, settings_keys.sandbox_project_key)) return if (state.sandbox_project.len == 0) .none else string(state.sandbox_project);
+    if (eql(u8, key, settings_keys.sandbox_team_key)) return if (state.sandbox_team.len == 0) .none else string(state.sandbox_team);
     if (eql(u8, key, "session_titles")) return boolean(state.session_title_generation);
     if (eql(u8, key, "cache_warming")) return boolean(state.cache_warming);
     if (eql(u8, key, "rex_session_rename")) return boolean(state.rex_session_rename);
@@ -1362,6 +1364,48 @@ test "effective entries show the value in use and the layer that set it" {
     };
     try std.testing.expect(!fast_mode.?.value.bool);
     try std.testing.expectEqual(settings_entries.Origin.default, fast_mode.?.origin);
+}
+
+test "effectiveValue and effectiveEntries drop rejected sandbox_team and sandbox_project values" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const state = app_lifecycle.StartupState{ .agent_step_limit = 25 };
+    try std.testing.expect((try effectiveValue(arena, &state, .gateway, settings_keys.sandbox_team_key)) == .none);
+    try std.testing.expect((try effectiveValue(arena, &state, .gateway, settings_keys.sandbox_project_key)) == .none);
+
+    const rejected_set = [_]settings_entries.Entry{
+        .{ .key = settings_keys.sandbox_team_key, .value = .{ .string = "bad team" }, .origin = .global },
+        .{ .key = settings_keys.sandbox_project_key, .value = .{ .string = "bad/proj" }, .origin = .global },
+    };
+    const entries = try effectiveEntries(arena, &state, .gateway, &rejected_set);
+    for (entries) |entry| {
+        try std.testing.expect(!std.mem.eql(u8, entry.key, settings_keys.sandbox_team_key));
+        try std.testing.expect(!std.mem.eql(u8, entry.key, settings_keys.sandbox_project_key));
+    }
+
+    var resolved = app_lifecycle.StartupState{
+        .agent_step_limit = 25,
+        .sandbox_team = @constCast("acme"),
+        .sandbox_project = @constCast("fx-sandbox"),
+    };
+    const team_val = try effectiveValue(arena, &resolved, .gateway, settings_keys.sandbox_team_key);
+    try std.testing.expectEqualStrings("acme", team_val.value.string);
+    const proj_val = try effectiveValue(arena, &resolved, .gateway, settings_keys.sandbox_project_key);
+    try std.testing.expectEqualStrings("fx-sandbox", proj_val.value.string);
+
+    const valid_set = [_]settings_entries.Entry{
+        .{ .key = settings_keys.sandbox_team_key, .value = .{ .string = "acme" }, .origin = .global },
+        .{ .key = settings_keys.sandbox_project_key, .value = .{ .string = "fx-sandbox" }, .origin = .workspace },
+    };
+    const valid_entries = try effectiveEntries(arena, &resolved, .gateway, &valid_set);
+    try std.testing.expectEqualStrings(settings_keys.sandbox_team_key, valid_entries[0].key);
+    try std.testing.expectEqualStrings("acme", valid_entries[0].value.string);
+    try std.testing.expectEqual(settings_entries.Origin.global, valid_entries[0].origin);
+    try std.testing.expectEqualStrings(settings_keys.sandbox_project_key, valid_entries[1].key);
+    try std.testing.expectEqualStrings("fx-sandbox", valid_entries[1].value.string);
+    try std.testing.expectEqual(settings_entries.Origin.workspace, valid_entries[1].origin);
 }
 
 test "a step count past a JSON integer is shown, not cast" {

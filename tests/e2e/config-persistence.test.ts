@@ -1738,6 +1738,14 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         expect(settings()).toEqual({});
         const unsetGet = await runFx(["config", "get", "sandbox_team"], { cwd, env });
         expect([unsetGet.code, unsetGet.stdout]).toEqual([1, ""]);
+
+        writeFileSync(settingsPath, JSON.stringify({ sandbox_team: "bad team", sandbox_project: "bad/proj" }) + "\n", { mode: 0o600 });
+        const badTeamGet = await runFx(["config", "get", "sandbox_team"], { cwd, env });
+        expect([badTeamGet.code, badTeamGet.stdout]).toEqual([1, ""]);
+        expect(badTeamGet.stderr).toContain("malformed_settings");
+        const badProjGet = await runFx(["config", "get", "sandbox_project"], { cwd, env });
+        expect([badProjGet.code, badProjGet.stdout]).toEqual([1, ""]);
+        expect(badProjGet.stderr).toContain("malformed_settings");
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
