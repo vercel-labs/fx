@@ -56,12 +56,31 @@ fn classifyWaitpid(pid: std.posix.pid_t, waited: std.posix.pid_t, err: std.posix
     return .failed;
 }
 
+/// One waitpid call and the errno it set. `err` is read right after the call.
+const WaitpidResult = struct {
+    waited: std.posix.pid_t,
+    err: std.posix.E,
+};
+
+const SystemWaitpid = struct {
+    fn waitpid(_: *SystemWaitpid, pid: std.posix.pid_t, status: *c_int) WaitpidResult {
+        const waited = std.c.waitpid(pid, status, std.c.W.NOHANG);
+        return .{ .waited = waited, .err = std.posix.errno(waited) };
+    }
+};
+
 fn reapExited(child: *std.process.Child) !?std.process.Child.Term {
+    var system: SystemWaitpid = .{};
+    return reapExitedWith(child, &system);
+}
+
+/// `waiter.waitpid(pid, status)` makes one call. Tests pass a fake waiter.
+fn reapExitedWith(child: *std.process.Child, waiter: anytype) !?std.process.Child.Term {
     const pid = child.id orelse return error.WaitFailed;
     while (true) {
         var status: c_int = undefined;
-        const waited = std.c.waitpid(pid, &status, std.c.W.NOHANG);
-        switch (classifyWaitpid(pid, waited, std.posix.errno(waited))) {
+        const reply = waiter.waitpid(pid, &status);
+        switch (classifyWaitpid(pid, reply.waited, reply.err)) {
             .retry => continue,
             .still_running => return null,
             .failed => return error.WaitFailed,
@@ -163,4 +182,72 @@ test "waitWithDeadline classifies the waited pid as exited" {
 test "waitWithDeadline classifies other waitpid errors and other pids as failed" {
     try std.testing.expectEqual(WaitStep.failed, classifyWaitpid(7, -1, .CHILD));
     try std.testing.expectEqual(WaitStep.failed, classifyWaitpid(7, 3, .SUCCESS));
+}
+
+/// Replays a fixed list of waitpid replies. Past the end it reports ECHILD,
+/// which reapExitedWith treats as a failure, so a loop that asks too often fails.
+const FakeWaitpid = struct {
+    replies: []const WaitpidResult,
+    exit_status: c_int = 0,
+    calls: usize = 0,
+
+    fn waitpid(self: *FakeWaitpid, pid: std.posix.pid_t, status: *c_int) WaitpidResult {
+        _ = pid;
+        self.calls += 1;
+        if (self.calls > self.replies.len) return .{ .waited = -1, .err = .CHILD };
+        status.* = self.exit_status;
+        return self.replies[self.calls - 1];
+    }
+};
+
+fn testChild(pid: std.posix.pid_t) std.process.Child {
+    return .{
+        .id = pid,
+        .thread_handle = {},
+        .stdin = null,
+        .stdout = null,
+        .stderr = null,
+        .request_resource_usage_statistics = false,
+    };
+}
+
+test "waitWithDeadline retries an EINTR waitpid, then returns the exit status" {
+    var child = testChild(7);
+    var fake = FakeWaitpid{
+        .replies = &.{
+            .{ .waited = -1, .err = .INTR },
+            .{ .waited = 7, .err = .SUCCESS },
+        },
+        .exit_status = 3 << 8,
+    };
+    const maybe_term = try reapExitedWith(&child, &fake);
+    const term = maybe_term orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    switch (term) {
+        .exited => |code| try std.testing.expectEqual(@as(u8, 3), code),
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(child.id == null);
+}
+
+test "waitWithDeadline keeps a child that is still running after an EINTR" {
+    var child = testChild(7);
+    var fake = FakeWaitpid{
+        .replies = &.{
+            .{ .waited = -1, .err = .INTR },
+            .{ .waited = 0, .err = .SUCCESS },
+        },
+    };
+    try std.testing.expect((try reapExitedWith(&child, &fake)) == null);
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    try std.testing.expect(child.id != null);
+}
+
+test "waitWithDeadline fails on a waitpid error that is not EINTR" {
+    var child = testChild(7);
+    var fake = FakeWaitpid{
+        .replies = &.{.{ .waited = -1, .err = .CHILD }},
+    };
+    try std.testing.expectError(error.WaitFailed, reapExitedWith(&child, &fake));
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
 }
