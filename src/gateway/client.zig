@@ -277,9 +277,10 @@ const test_open_wait_limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilli
 /// Yields until `OpenJob.waitForOpen` began a wait, for at most
 /// `test_open_wait_limit_ms`. Returns whether it began one.
 fn openWaitBeganForTest() bool {
-    const give_up_ms = io_mod.milliTimestamp() + test_open_wait_limit_ms;
+    const zio = io_mod.getIo();
+    const started = std.Io.Clock.Timestamp.now(zio, .awake);
     while (test_open_waits_while_running.load(.monotonic) == 0) {
-        if (io_mod.milliTimestamp() >= give_up_ms) return false;
+        if (started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds() >= test_open_wait_limit_ms) return false;
         // A failed yield only checks the count once more.
         std.Thread.yield() catch {};
     }

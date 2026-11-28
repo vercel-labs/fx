@@ -4529,6 +4529,8 @@ test "web_fetch ResolveJob frees result when lookup finishes just as cancel arri
         }
     };
     const host_name = try std.Io.net.HostName.init("example.com");
+    test_resolve_job_allocator = std.testing.allocator;
+    defer test_resolve_job_allocator = null;
     const job = try ResolveJob.start(host_name, 443, InstantLookup.run, null, null);
     const published = resolveJobPublishedForTest(job);
     // Walks away either way, so a failed check leaves no job to the test.
