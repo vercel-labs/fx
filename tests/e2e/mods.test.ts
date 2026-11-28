@@ -160,6 +160,21 @@ describe("fx mod add", () => {
     } finally { f.close(); }
   }, 60000);
 
+  test("a clone that fails names git's reason, not its progress line or the folder fx cloned into", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const repo = makeRepo(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      for (const source of [`file://${join(f.home, "repos", "missing")}`, `file://${repo}@nosuchtag`]) {
+        const failed = await fxMod(f, ["add", "--yes", source]);
+        expect(failed.code, failed.stderr).toBe(1);
+        expect(failed.stderr).toStartWith("fx mod add: git failed: fatal: ");
+        expect(failed.stderr).not.toContain("Cloning into");
+        expect(failed.stderr).not.toContain(".fetch");
+        expect(isModLink(f, "glm")).toBe(false);
+      }
+    } finally { f.close(); }
+  }, 60000);
+
   test("without a terminal and without --yes, add prints the screen, refuses, and installs nothing", async () => {
     const f = fixture(() => completion("glm-model", "unused"));
     try {

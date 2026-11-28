@@ -266,6 +266,7 @@ pub fn fetch(
 /// Deletes a temp folder that `fetch` made. The copy holds only a clone, and
 /// the caller has already reported its result, so a failed delete is ignored.
 pub fn discard(io: std.Io, temp: []const u8) void {
+    // A folder left here sits in `.fetch`, which a later fetch sweeps once it is an hour old.
     std.Io.Dir.cwd().deleteTree(io, temp) catch {};
 }
 
@@ -287,7 +288,9 @@ fn cloneInto(
 
     var clone_args: std.ArrayList([]const u8) = .empty;
     defer clone_args.deinit(alloc);
-    try clone_args.appendSlice(alloc, &.{ "clone", "--depth", "1" });
+    // --quiet keeps git's progress lines off stderr, so the first line of a
+    // failure is git's own reason (`gitFailed`), never a folder fx made.
+    try clone_args.appendSlice(alloc, &.{ "clone", "--quiet", "--depth", "1" });
     if (git.ref) |ref| {
         if (commit_ref == null) try clone_args.appendSlice(alloc, &.{ "--branch", ref });
     }
@@ -297,10 +300,10 @@ fn cloneInto(
     }
 
     if (commit_ref) |commit| {
-        if (try runQuiet(alloc, ops, dir, &.{ "fetch", "--depth", "1", "origin", commit }, cancel, started_ns)) |step_failed| {
+        if (try runQuiet(alloc, ops, dir, &.{ "fetch", "--quiet", "--depth", "1", "origin", commit }, cancel, started_ns)) |step_failed| {
             return .{ .failed = step_failed };
         }
-        if (try runQuiet(alloc, ops, dir, &.{ "checkout", "--detach", commit }, cancel, started_ns)) |step_failed| {
+        if (try runQuiet(alloc, ops, dir, &.{ "checkout", "--quiet", "--detach", commit }, cancel, started_ns)) |step_failed| {
             return .{ .failed = step_failed };
         }
     }
@@ -484,10 +487,14 @@ const FakeGit = struct {
     saw_branch: bool = false,
     saw_fetch: bool = false,
     saw_checkout: bool = false,
+    /// Clone, fetch, and checkout calls that ran without `--quiet`.
+    loud: usize = 0,
 
     fn run(ctx: ?*anyopaque, alloc: std.mem.Allocator, request: Request) anyerror!Run {
         const self: *FakeGit = @ptrCast(@alignCast(ctx.?));
         self.calls += 1;
+        const prints_progress = hasArg(request.argv, "clone") or hasArg(request.argv, "fetch") or hasArg(request.argv, "checkout");
+        if (prints_progress and !hasArg(request.argv, "--quiet")) self.loud += 1;
         self.last_timeout_ms = request.timeout_ms;
         if (self.stall) return .timed_out;
         if (self.stderr.len > 0) {
@@ -648,6 +655,21 @@ test "a git failure keeps its first stderr line" {
     const result = try fetch(alloc, testOps(&fake), .{ .url = "file:///repo", .ref = null }, scratch, null);
     try std.testing.expectEqual(Failure.git_failed, result.failed.kind);
     try std.testing.expectEqualStrings("fatal: repository not found", result.failed.detail);
+}
+
+test "clone, fetch, and checkout run with --quiet, so no progress line comes before git's reason" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const scratch = try scratchPath(alloc, &tmp);
+
+    var fake: FakeGit = .{ .io = std.testing.io, .commit = test_commit };
+    const result = try fetch(alloc, testOps(&fake), .{ .url = "file:///repo", .ref = test_commit }, scratch, null);
+    try std.testing.expect(result == .ok);
+    try std.testing.expect(fake.saw_fetch and fake.saw_checkout);
+    try std.testing.expectEqual(@as(usize, 0), fake.loud);
 }
 
 test "a clone that prints no commit is refused" {
