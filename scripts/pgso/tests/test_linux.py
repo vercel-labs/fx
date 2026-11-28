@@ -79,8 +79,8 @@ class LinuxPlatformTests(unittest.TestCase):
 
     def test_each_platform_has_its_own_size_ceiling(self) -> None:
         self.assertEqual(7.500, macos.SIZE_CEILING_MIB)
-        self.assertEqual(8.000, linux.ARM64.SIZE_CEILING_MIB)
-        self.assertEqual(10.250, linux.X86_64.SIZE_CEILING_MIB)
+        self.assertEqual(8.250, linux.ARM64.SIZE_CEILING_MIB)
+        self.assertEqual(10.500, linux.X86_64.SIZE_CEILING_MIB)
 
     def test_each_ceiling_leaves_the_preferred_headroom_over_main_s_measured_candidate(self) -> None:
         # main's candidates: Linux at e5f7156367, macOS at 0edd97b3e4.
@@ -88,6 +88,19 @@ class LinuxPlatformTests(unittest.TestCase):
             ("macOS arm64", 7_380_704, macos.SIZE_CEILING_MIB),
             ("Linux arm64", 7_617_584, linux.ARM64.SIZE_CEILING_MIB),
             ("Linux x86_64", 9_787_872, linux.X86_64.SIZE_CEILING_MIB),
+        ):
+            with self.subTest(platform=name):
+                evidence = size_gate(size_bytes, ceiling_mib)
+                self.assertTrue(
+                    evidence.preferred_headroom_met,
+                    f"{name}: {evidence.headroom_mib:.3f} MiB under the {ceiling_mib:.3f} MiB ceiling",
+                )
+
+    def test_each_linux_ceiling_leaves_the_preferred_headroom_over_the_hooks_candidate(self) -> None:
+        # vercel-labs/fx#2146's candidates at 46bdc05012, the change that adds user hooks.
+        for name, size_bytes, ceiling_mib in (
+            ("Linux arm64", 8_282_912, linux.ARM64.SIZE_CEILING_MIB),
+            ("Linux x86_64", 10_622_344, linux.X86_64.SIZE_CEILING_MIB),
         ):
             with self.subTest(platform=name):
                 evidence = size_gate(size_bytes, ceiling_mib)

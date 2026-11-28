@@ -503,16 +503,6 @@ function captureFxProcessState(): string {
   }
 }
 
-// A copy of env without FX_HOME, which moves fx's profile out of HOME, so fx
-// gets a developer's FX_HOME only when a test passes one itself.
-export function envWithoutFxHome(
-  env: Record<string, string | undefined> = process.env,
-): Record<string, string | undefined> {
-  const copy = { ...env };
-  delete copy.FX_HOME;
-  return copy;
-}
-
 /// The credentials fx reads from the environment.
 export const CREDENTIAL_ENV_KEYS = [
   "AI_GATEWAY_API_KEY",
@@ -541,6 +531,12 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_GROK_REVOKE_URL",
   "FX_TEST_GROK_TOKEN_URL",
   "FX_TEST_GROK_USERINFO_URL",
+  "FX_TEST_GEMINI_BASE_URL",
+  "FX_TEST_GOOGLE_AUTH_URL",
+  "FX_TEST_GOOGLE_CLIENT_ID",
+  "FX_TEST_GOOGLE_CLIENT_SECRET",
+  "FX_TEST_GOOGLE_REVOKE_URL",
+  "FX_TEST_GOOGLE_TOKEN_URL",
   "FX_TEST_OPENAI_CODEX_MODELS_URL",
   "FX_TEST_OPENAI_CODEX_RESPONSES_URL",
   "FX_TEST_XAI_GROK_MODALITIES_URL",
