@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import signal
 import statistics
 import subprocess
 import tempfile
@@ -33,15 +34,73 @@ def summarize(values):
     }
 
 
+def owner_pids_for(fx_home):
+    target = str(fx_home)
+    ps = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True)
+    if ps.returncode != 0:
+        return []
+    pids = []
+    self_pid = os.getpid()
+    for line in ps.stdout.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        if pid == self_pid:
+            continue
+        tokens = parts[1].split()
+        if "--fx-internal-mcp-owner" in tokens and target in tokens:
+            pids.append(pid)
+    return pids
+
+
+def wait_or_stop_owner(fx_home, grace_s=3.0):
+    deadline = time.monotonic() + grace_s
+    while time.monotonic() < deadline:
+        if not owner_pids_for(fx_home):
+            return
+        time.sleep(0.05)
+
+    pids = owner_pids_for(fx_home)
+    if not pids:
+        return
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    term_deadline = time.monotonic() + 0.5
+    while time.monotonic() < term_deadline:
+        if not owner_pids_for(fx_home):
+            return
+        time.sleep(0.05)
+
+    for pid in owner_pids_for(fx_home):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    kill_deadline = time.monotonic() + 0.2
+    while time.monotonic() < kill_deadline:
+        if not owner_pids_for(fx_home):
+            return
+        time.sleep(0.02)
+
+
 def run_one(binary, server_count, fixture_path, runtime_bin, keep_trace=False):
     # Use a short path under /tmp because Unix domain socket paths are limited to 103 bytes on macOS.
     root = Path(tempfile.mkdtemp(prefix="fx-mcp-ready-", dir="/tmp"))
+    fx_home = root / "home" / ".fx"
     server = None
     proc = None
     succeeded = False
     try:
         home = root / "home"
-        fx_home = home / ".fx"
         workspace = root / "workspace"
         fx_home.mkdir(mode=0o700, parents=True)
         workspace.mkdir()
@@ -180,14 +239,6 @@ def run_one(binary, server_count, fixture_path, runtime_bin, keep_trace=False):
                 if "owner connected socket=" in line and owner_connect_ms is None:
                     owner_connect_ms = int(line.split(" ", 1)[0])
 
-        # Wait for detached owner/fixture processes for this isolated HOME to exit (exit_grace_ms = 500ms).
-        deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline:
-            ps = subprocess.run(["pgrep", "-f", str(home)], capture_output=True, text=True)
-            if ps.returncode != 0:
-                break
-            time.sleep(0.05)
-
         res = {
             "launch_to_ready_ms": (arrivals[1] - t_spawn) * 1000,
             "search_to_ready_ms": (arrivals[1] - arrivals[0]) * 1000,
@@ -205,6 +256,9 @@ def run_one(binary, server_count, fixture_path, runtime_bin, keep_trace=False):
         if server is not None:
             server.shutdown()
             server.server_close()
+        # Wait for the detached owner for this run's fx_home (exit_grace_ms = 500ms) on every path
+        # before deleting root so it cannot recreate run/ or sockets after rmtree.
+        wait_or_stop_owner(fx_home)
         if not (keep_trace and succeeded):
             shutil.rmtree(root, ignore_errors=True)
 
