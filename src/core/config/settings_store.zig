@@ -124,6 +124,9 @@ pub const UserSettingsPatch = struct {
     notification_max: ?bool = null,
     /// `light`, `dark`, or a theme file name under ~/.fx/themes.
     theme: ?[]const u8 = null,
+    /// `sandbox_team` and `sandbox_project`, Vercel names the remote runner copies to.
+    sandbox_team: ?[]const u8 = null,
+    sandbox_project: ?[]const u8 = null,
     auto_upgrade: ?bool = null,
     max_agent_steps: ?u32 = null,
     max_tool_result_bytes: ?u32 = null,
@@ -131,6 +134,7 @@ pub const UserSettingsPatch = struct {
     provider_strict: ?bool = null,
     context: ?bool = null,
     cache_warming: ?bool = null,
+    rex_session_rename: ?bool = null,
     /// `experimental.sandbox_execution`, the profile-only switch for sandboxed shell runs.
     experimental_sandbox_execution: ?bool = null,
     /// One `tool_placement.<tool>` entry.
@@ -162,6 +166,8 @@ pub const UserSettingsPatch = struct {
             self.notification_attention_required == null and
             self.notification_max == null and
             self.theme == null and
+            self.sandbox_team == null and
+            self.sandbox_project == null and
             self.auto_upgrade == null and
             self.max_agent_steps == null and
             self.max_tool_result_bytes == null and
@@ -169,6 +175,7 @@ pub const UserSettingsPatch = struct {
             self.provider_strict == null and
             self.context == null and
             self.cache_warming == null and
+            self.rex_session_rename == null and
             self.experimental_sandbox_execution == null and
             self.tool_placement == null and
             self.shortcut == null and
@@ -1033,6 +1040,12 @@ fn validateUserPatch(patch: UserSettingsPatch) !void {
             .custom => |name| if (!theme_mod.validThemeName(name)) return error.InvalidSettingsFormat,
         } else return error.InvalidSettingsFormat;
     }
+    if (patch.sandbox_team) |team| {
+        if (!settings_keys.fitsText(.resource_name, team)) return error.InvalidSettingsFormat;
+    }
+    if (patch.sandbox_project) |project| {
+        if (!settings_keys.fitsText(.resource_name, project)) return error.InvalidSettingsFormat;
+    }
     if (patch.max_tool_result_bytes) |bytes| {
         if (bytes < tool_result_limits.min_configured_tool_result_bytes) return error.InvalidSettingsFormat;
     }
@@ -1444,6 +1457,8 @@ fn applyUserPatchToRoot(
         }
     }
     if (patch.theme) |value| application.changed = try putString(arena, &root.object, "theme", value) or application.changed;
+    if (patch.sandbox_team) |value| application.changed = try putString(arena, &root.object, "sandbox_team", value) or application.changed;
+    if (patch.sandbox_project) |value| application.changed = try putString(arena, &root.object, "sandbox_project", value) or application.changed;
     if (patch.auto_upgrade) |value| application.changed = try putBool(arena, &root.object, "auto_upgrade", value) or application.changed;
     if (patch.max_agent_steps) |value| application.changed = try putInteger(arena, &root.object, "max_agent_steps", value) or application.changed;
     if (patch.max_tool_result_bytes) |value| application.changed = try putInteger(arena, &root.object, "max_tool_result_bytes", value) or application.changed;
@@ -1451,6 +1466,7 @@ fn applyUserPatchToRoot(
     if (patch.provider_strict) |value| application.changed = try putBool(arena, &root.object, "provider_strict", value) or application.changed;
     if (patch.context) |value| application.changed = try putBool(arena, &root.object, "context", value) or application.changed;
     if (patch.cache_warming) |value| application.changed = try putBool(arena, &root.object, "cache_warming", value) or application.changed;
+    if (patch.rex_session_rename) |value| application.changed = try putBool(arena, &root.object, "rex_session_rename", value) or application.changed;
     if (patch.tool_placement) |entry| {
         const placements = if (root.object.getPtr("tool_placement")) |value| blk: {
             if (value.* != .object) return error.InvalidSettingsFormat;
@@ -1627,9 +1643,11 @@ fn cleanupLegacyWorkspacePreferences(
 
 /// The settings paths a patch from `fx config set` or `unset` writes that the
 /// `/settings` cleanup above doesn't already cover.
-fn configWrittenPaths(patch: UserSettingsPatch) [9]?[]const u8 {
+fn configWrittenPaths(patch: UserSettingsPatch) [12]?[]const u8 {
     return .{
         if (patch.theme != null) "theme" else null,
+        if (patch.sandbox_team != null) "sandbox_team" else null,
+        if (patch.sandbox_project != null) "sandbox_project" else null,
         if (patch.auto_upgrade != null) "auto_upgrade" else null,
         if (patch.max_agent_steps != null) "max_agent_steps" else null,
         if (patch.max_tool_result_bytes != null) "max_tool_result_bytes" else null,
@@ -1637,6 +1655,7 @@ fn configWrittenPaths(patch: UserSettingsPatch) [9]?[]const u8 {
         if (patch.provider_strict != null) "provider_strict" else null,
         if (patch.context != null) "context" else null,
         if (patch.cache_warming != null) "cache_warming" else null,
+        if (patch.rex_session_rename != null) "rex_session_rename" else null,
         patch.remove,
     };
 }
@@ -2038,7 +2057,7 @@ fn putModelPreference(
         .gateway => "model",
         .codex => "codex_model",
         .grok => "grok_model",
-        .configured => return changed,
+        .google, .configured => return changed,
     };
     if (root.contains(legacy_key)) {
         _ = root.orderedRemove(legacy_key);

@@ -76,7 +76,6 @@ const shell_runtime = @import("../../ui/shell_runtime.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const resume_projection = @import("../../ui/transcript/resume_projection.zig");
 const tool_group_projection = @import("../../ui/transcript/tool_group_projection.zig");
-const question_ui = @import("../../ui/footer/question_ui.zig");
 const render_input = @import("../../ui/footer/render_input.zig");
 const ui_input = @import("../../ui/input/runtime.zig");
 const ui_render = @import("../../ui/render.zig");
@@ -2461,6 +2460,7 @@ pub fn Runtime(comptime App: type) type {
                 try projection.finalize();
                 const finalization_finished_ns = io_mod.nanoTimestamp();
                 try app.installResumeProjection(agent, &projection, holds_previous);
+                setResumedArchiveBoundary(app, agent, holds_previous);
                 const install_finished_ns = io_mod.nanoTimestamp();
                 debug_trace.logf(
                     "session",
@@ -3389,6 +3389,46 @@ pub fn Runtime(comptime App: type) type {
             agent.session_title.clearRetainingCapacity();
             try appendTitleWithoutControlBytes(app, agent, title);
             syncTerminalTitle(app, agent);
+            renameRexSession(app, agent);
+        }
+
+        /// In a Rex tab, asks Rex to name its session after the main chat's
+        /// title. A subagent's title never reaches Rex. The rename runs in the
+        /// background and decides there whether Rex lets agents rename.
+        fn renameRexSession(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "rex_rename") or !@hasField(App, "main_agent")) return;
+            if (agent != &app.main_agent) return;
+            if (firstFramePending(app)) return app.rex_rename.deferUntilFirstFrame();
+            requestRexRename(app, agent);
+        }
+
+        /// Sends the rename that a resumed title asked for before the first
+        /// frame, once the frame is on screen.
+        pub fn renameRexSessionAfterFirstFrame(app: *App) void {
+            if (comptime !@hasField(App, "rex_rename") or !@hasField(App, "main_agent")) return;
+            if (firstFramePending(app)) return;
+            if (!app.rex_rename.takeDeferred()) return;
+            requestRexRename(app, &app.main_agent);
+        }
+
+        fn firstFramePending(app: *App) bool {
+            if (comptime !@hasField(App, "shell")) return false;
+            if (comptime !@hasField(@TypeOf(app.shell), "render_requests")) return false;
+            return app.shell.render_requests.hasReason(.first_frame);
+        }
+
+        fn requestRexRename(app: *App, agent: *AppAgent) void {
+            const title = cachedSessionTitle(agent) orelse return;
+            app.rex_rename.request(app.alloc, .{
+                .env = .{
+                    .rex_bin_dir = io_mod.getenv("REX_BIN_DIR"),
+                    .rex_block = io_mod.getenv("REX_BLOCK"),
+                    .rex_server = io_mod.getenv("REX_SERVER"),
+                },
+                .workspace_root = app.workspace_root,
+                .setting_on = app.rex_session_rename_enabled,
+                .title = title,
+            });
         }
 
         pub fn clearCachedSessionTitle(app: *App, agent: *AppAgent) void {
@@ -4297,9 +4337,7 @@ pub fn Runtime(comptime App: type) type {
                     self: *Self,
                     answers: []const types.QuestionAnswer,
                 ) !u32 {
-                    const text = try self.app.prepareHistoricalQuestionResolution(answers);
-                    defer self.app.alloc.free(text);
-                    return self.projection.appendReplaceableLine(text);
+                    return self.projection.appendQuestionAnswers(answers);
                 }
 
                 fn appendDiff(self: *Self, payload: diff.DiffEntryPayload) !void {
@@ -4508,15 +4546,14 @@ pub fn Runtime(comptime App: type) type {
             if (read.pendingFor(back, generation)) return;
             const v2 = agent.session_persistence.v2 orelse return error.SessionPersistenceUnavailable;
             const started_ns = io_mod.nanoTimestamp();
-            const newest = (try v2.previousCompactionCursor(app.alloc, null)).cursor orelse return error.TranscriptArchiveUnavailable;
-            const holds_previous = app.shell.transcriptWindowHoldsPreviousCycle();
+            const held_start = agent.session_persistence.resumed_archive_boundary orelse return error.TranscriptArchiveUnavailable;
             const cache = &agent.session_persistence.transcript_archive_boundaries;
-            const stale = if (cache.key) |key| !std.meta.eql(key.newest, newest) or key.holds_previous != holds_previous else true;
+            const stale = if (cache.key) |key| !std.meta.eql(key.newest, held_start) else true;
             if (stale) {
                 cache.starts.clearRetainingCapacity();
-                cache.key = .{ .newest = newest, .holds_previous = holds_previous };
+                cache.key = .{ .newest = held_start, .holds_previous = false };
                 cache.damaged_from = null;
-                cache.held_start = if (holds_previous) cache.startOf(1, try v2.previousCompactionCursor(app.alloc, newest)) else newest;
+                cache.held_start = held_start;
             }
             while (cache.starts.items.len < back) {
                 // Below `back`, a u32, so the cast holds.
@@ -4667,18 +4704,31 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// Whether Ctrl+O can page into older compaction cycles: the window
-        /// holds only the newest cycle, and the log holds the older ones.
+        fn setResumedArchiveBoundary(app: *App, agent: *AppAgent, holds_previous: bool) void {
+            agent.session_persistence.resumed_archive_boundary = null;
+            if (comptime !runtime_profile.allows(App, .durable_sessions)) return;
+            const v2 = agent.session_persistence.v2 orelse return;
+            const newest = v2.previousCompactionCursor(app.alloc, null) catch return;
+            const boundary = if (!holds_previous)
+                newest.cursor
+            else if (newest.cursor) |cursor|
+                (v2.previousCompactionCursor(app.alloc, cursor) catch return).cursor
+            else
+                null;
+            agent.session_persistence.resumed_archive_boundary = boundary;
+        }
+
+        /// Whether Ctrl+O can page into older compaction cycles: only when a
+        /// resume left older cycles unloaded in the session log.
         fn syncTranscriptArchiveAvailable(app: *App, agent: *AppAgent) void {
             if (comptime !@hasField(App, "shell")) return;
             if (comptime !@hasField(@TypeOf(app.shell), "transcript_archive_available")) return;
             if (!transcriptInContext(app, agent)) return;
-            const v2 = agent.session_persistence.v2 orelse {
+            if (agent.session_persistence.v2 == null) {
                 app.shell.transcript_archive_available = false;
                 return;
-            };
-            const newest = v2.previousCompactionCursor(app.alloc, null) catch null;
-            app.shell.transcript_archive_available = if (newest) |found| found.cursor != null else false;
+            }
+            app.shell.transcript_archive_available = agent.session_persistence.resumed_archive_boundary != null;
         }
 
         /// Builds the notebook of the agent in context from `history`, as
@@ -4710,6 +4760,7 @@ pub fn Runtime(comptime App: type) type {
             scratch.swapSlot(&slot);
             app.shell.swapSlot(&slot);
             transcript_runtime.TranscriptRuntime.deinitSlot(&slot, app.alloc);
+            setResumedArchiveBoundary(app, agent, holds_previous);
             syncTranscriptArchiveAvailable(app, agent);
         }
 
@@ -5901,6 +5952,7 @@ pub fn Runtime(comptime App: type) type {
             clearAcceptedInputHooks(agent);
             const handoff_intent = agent.session_persistence.resume_handoff_intent;
             agent.session_persistence.resume_handoff_intent = .none;
+            agent.session_persistence.resumed_archive_boundary = null;
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
             discardAnyPendingCancelledCommand(app, agent, "writable_session_close");
@@ -6948,14 +7000,6 @@ const TestApp = struct {
 
     fn historicalToolActivityKind(self: *TestApp, _: anytype, call: types.ToolCall) types.ToolActivityKind {
         return tool_dispatch.toolActivityKindForCall(self.alloc, builtin_tools.advertisement_set.registry, call);
-    }
-
-    fn prepareHistoricalQuestionResolution(self: *TestApp, answers: []const types.QuestionAnswer) ![]u8 {
-        return question_ui.composeResolvedQuestionAnswers(
-            self.alloc,
-            answers,
-            self.shell.layout.cols,
-        );
     }
 
     pub fn snapshotMcpToolNames(self: *TestApp, alloc: Allocator) ![][]u8 {
@@ -13506,9 +13550,6 @@ const Eb03SwitchApp = struct {
     }
     fn historicalToolActivityKind(self: *Eb03SwitchApp, _: anytype, call: types.ToolCall) types.ToolActivityKind {
         return tool_dispatch.toolActivityKindForCall(self.alloc, builtin_tools.advertisement_set.registry, call);
-    }
-    fn prepareHistoricalQuestionResolution(self: *Eb03SwitchApp, answers: []const types.QuestionAnswer) ![]u8 {
-        return question_ui.composeResolvedQuestionAnswers(self.alloc, answers, self.shell.layout.cols);
     }
 };
 

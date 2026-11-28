@@ -572,6 +572,7 @@ pub const WorkerEvent = union(enum) {
     notification: notification_contract.Notification,
     question_requested,
     open_model_picker,
+    open_google_api_key_picker,
     semantic_notice: types.SemanticNotice,
     /// One settled model call, which Ctrl+O shows where it happened. Its
     /// strings are owned like the rest of the event.
@@ -4290,7 +4291,7 @@ fn dupePendingBatchSnapshot(alloc: std.mem.Allocator, pending: OwnedQuestionBatc
 fn appendGrantToQueuedPrompt(alloc: std.mem.Allocator, prompt: *QueuedPrompt, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) !void {
     for (prompt.grants) |*grant| {
         if (!std.mem.eql(u8, grant.tool_name, tool_name) or !std.mem.eql(u8, grant.target_path, target_path)) continue;
-        if (!permissions.grantAppliesInShellEpoch(grant.*, shell_epoch)) grant.shell_epoch = shell_epoch;
+        permissions.advanceGrantShellEpoch(grant, shell_epoch);
         return;
     }
     const tool_name_dup = try alloc.dupe(u8, tool_name);
@@ -5617,6 +5618,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .notification => |notification| .{ .notification = notification },
         .question_requested => .question_requested,
         .open_model_picker => .open_model_picker,
+        .open_google_api_key_picker => .open_google_api_key_picker,
         .semantic_notice => |notice| .{ .semantic_notice = try types.dupeSemanticNotice(alloc, notice) },
         .model_call => |record| .{ .model_call = try types.dupeModelCallRecord(alloc, record) },
         .route_recovery_status => |status| .{ .route_recovery_status = status },
@@ -5712,7 +5714,7 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
             owned.deinit(alloc);
         },
         .notification => {},
-        .open_model_picker => {},
+        .open_model_picker, .open_google_api_key_picker => {},
         .semantic_notice => |notice| types.freeSemanticNotice(alloc, notice),
         .model_call => |record| types.freeModelCallRecordStrings(alloc, record),
         .route_recovery_status => {},
@@ -5974,7 +5976,7 @@ fn dupeToolResultMemory(
         null;
     errdefer if (command_output_replay) |replay| types.freeCommandOutputReplay(alloc, replay);
     const quiet_crossing: ?types.QuietCrossing = if (memory.quiet_crossing) |crossing|
-        .{ .command = try alloc.dupe(u8, crossing.command), .quiet_ms = crossing.quiet_ms }
+        .{ .command = try alloc.dupe(u8, crossing.command), .quiet_ms = crossing.quiet_ms, .activity = crossing.activity }
     else
         null;
     return .{
@@ -11910,6 +11912,18 @@ test "a bash approval made again after a shell refresh keeps one queued grant at
 
     try appendGrantToQueuedPrompt(alloc, &prompt, "bash", "git status", 0);
     try appendGrantToQueuedPrompt(alloc, &prompt, "bash", "git status", 1);
+
+    try std.testing.expectEqual(@as(usize, 1), prompt.grants.len);
+    try std.testing.expectEqual(@as(u64, 1), prompt.grants[0].shell_epoch);
+}
+
+test "a late bash approval from an older shell epoch leaves a queued grant at its epoch" {
+    const alloc = std.testing.allocator;
+    var prompt = try makePrompt(alloc, "grant", "model");
+    defer freeQueuedPrompt(alloc, prompt);
+
+    try appendGrantToQueuedPrompt(alloc, &prompt, "bash", "git status", 1);
+    try appendGrantToQueuedPrompt(alloc, &prompt, "bash", "git status", 0);
 
     try std.testing.expectEqual(@as(usize, 1), prompt.grants.len);
     try std.testing.expectEqual(@as(u64, 1), prompt.grants[0].shell_epoch);

@@ -15,11 +15,14 @@ const image_attachments = @import("../../../images/image_attachments.zig");
 const io_mod = @import("../../../shared/io.zig");
 const diff = @import("../../../output/diff.zig");
 const file_mutation = @import("../../../tooling/file_mutation.zig");
+const file_mutation_contract = @import("../../../tooling/file_mutation_contract.zig");
 const command_result_mapping = @import("../../../tooling/command_result_mapping.zig");
 const tool_dispatch = @import("../../../tooling/tool_dispatch.zig");
 const model_tool_schema = @import("../../../tooling/model_tool_schema.zig");
+const tooling_tool_admission = @import("../../../tooling/tool_admission.zig");
 const tool_specs = @import("../../../tooling/tool_specs.zig");
 const tool_result_errors = @import("../../../tooling/tool_result_errors.zig");
+const workspace_access = @import("../../../workspace/workspace_access.zig");
 const context_contract = @import("../../../workspace/context_contract.zig");
 const diagnostics = @import("../../../workspace/diagnostics.zig");
 const lifecycle_hooks = @import("../../../hooks/hooks.zig");
@@ -37,6 +40,8 @@ const recovery = @import("../../../recovery/recovery.zig");
 const command_admission = @import("../../../permissions/command_admission.zig");
 const shell_snapshot = @import("../../../terminal/shell_snapshot.zig");
 const permission_auto_classifier = @import("../../../permissions/auto_classifier.zig");
+const permission_prompter = @import("../../../permissions/permission_prompter.zig");
+const permission_request = @import("../../../permissions/permission_request.zig");
 const permissions = @import("../../../permissions/permissions.zig");
 const auto_classifier_context = @import("../../../permissions/auto_classifier_context.zig");
 
@@ -4178,7 +4183,10 @@ test "same-batch retarget defers stale scoped call before permission and reloads
     try std.testing.expectEqual(@as(usize, 2), execution.tool_steps.len);
     try std.testing.expectEqual(@as(usize, 3), execution.tool_steps[0].tool_results.len);
     try std.testing.expectEqualStrings("retargeted", execution.tool_steps[0].tool_results[0].output);
-    try std.testing.expectEqualStrings("Not executed", execution.tool_steps[0].tool_results[1].output);
+    try std.testing.expectEqualStrings(
+        types.target_changed_tool_result_output,
+        execution.tool_steps[0].tool_results[1].output,
+    );
     try std.testing.expectEqual(types.PersistedToolStatus.failure, execution.tool_steps[0].tool_results[1].status);
     try std.testing.expectEqualStrings("stable info", execution.tool_steps[0].tool_results[2].output);
     try std.testing.expectEqualStrings("new scope access", execution.tool_steps[1].tool_results[0].output);
@@ -4251,10 +4259,162 @@ test "same-batch file mutation retarget stops before permission and execution" {
     try std.testing.expectEqual(@as(usize, 1), execution.tool_steps.len);
     try std.testing.expectEqual(@as(usize, 2), execution.tool_steps[0].tool_results.len);
     try std.testing.expectEqualStrings("retargeted", execution.tool_steps[0].tool_results[0].output);
-    try std.testing.expectEqualStrings("Not executed", execution.tool_steps[0].tool_results[1].output);
+    try std.testing.expectEqualStrings(
+        types.file_mutation_target_changed_tool_result_output,
+        execution.tool_steps[0].tool_results[1].output,
+    );
     try std.testing.expectEqual(
         types.PersistedToolStatus.failure,
         execution.tool_steps[0].tool_results[1].status,
+    );
+}
+
+test "same-batch target deletion or kind change explains why read_file did not run" {
+    const alloc = std.testing.allocator;
+    defer EmptyApplicableContext.reset();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace/old");
+    {
+        var deleted_file = try tmp.dir.createFile(std.testing.io, "workspace/deleted.txt", .{});
+        defer deleted_file.close(std.testing.io);
+        try deleted_file.writeStreamingAll(std.testing.io, "gone");
+        var kind_file = try tmp.dir.createFile(std.testing.io, "workspace/old/item.txt", .{});
+        defer kind_file.close(std.testing.io);
+        try kind_file.writeStreamingAll(std.testing.io, "old");
+    }
+    try tmp.dir.symLink(std.testing.io, "old", "workspace/link", .{ .is_directory = true });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const deleted_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "deleted.txt" });
+    defer alloc.free(deleted_path);
+    const link_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "link" });
+    defer alloc.free(link_path);
+
+    const MutateOnExecute = struct {
+        deleted_path: []const u8,
+        link_path: []const u8,
+        fn run(raw: *anyopaque, request: runtime_tool_contracts.ToolExecutionRequest) !runtime_tool_contracts.ToolExecutionResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (std.mem.eql(u8, request.call.name, "terminal")) {
+                var cwd = std.Io.Dir.cwd();
+                try cwd.deleteFile(io_mod.getIo(), self.deleted_path);
+                try cwd.deleteFile(io_mod.getIo(), self.link_path);
+                var file = try cwd.createFile(io_mod.getIo(), self.link_path, .{});
+                file.close(io_mod.getIo());
+                return .{ .model_output = "mutated" };
+            }
+            return .{ .model_output = "unexpected" };
+        }
+    };
+    var mutate_override = MutateOnExecute{
+        .deleted_path = deleted_path,
+        .link_path = link_path,
+    };
+
+    const calls = [_]ToolCall{
+        toolCall("mutate", "terminal", "{\"action\":\"exec\",\"command\":\"true\"}"),
+        toolCall("deleted_read", "read_file", "{\"path\":\"deleted.txt\"}"),
+        toolCall("kind_changed_read", "read_file", "{\"path\":\"link/item.txt\"}"),
+    };
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls, .streamed_tool_starts = &calls },
+        .{ .content = "Final" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.context_enabled = true;
+    hooks.context_registry = EmptyApplicableContext.registry;
+    hooks.tool_execution_override = .{ .context = &mutate_override, .execute_fn = MutateOnExecute.run };
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var job = fixture.job();
+    job.permission_mode = .auto;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.index);
+    try expectBodyContains(&gateway, 1, types.target_unavailable_tool_result_output);
+    const execution = hooks.history_turns.items[0].assistant.execution;
+    try std.testing.expectEqual(@as(usize, 1), execution.tool_steps.len);
+    try std.testing.expectEqual(@as(usize, 3), execution.tool_steps[0].tool_results.len);
+    try std.testing.expectEqualStrings("mutated", execution.tool_steps[0].tool_results[0].output);
+    try std.testing.expectEqualStrings(
+        types.target_unavailable_tool_result_output,
+        execution.tool_steps[0].tool_results[1].output,
+    );
+    try std.testing.expectEqualStrings(
+        types.target_unavailable_tool_result_output,
+        execution.tool_steps[0].tool_results[2].output,
+    );
+}
+
+test "same-batch file mutation target deletion reports target unavailable" {
+    const alloc = std.testing.allocator;
+    defer EmptyApplicableContext.reset();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    {
+        var file = try tmp.dir.createFile(std.testing.io, "workspace/target.txt", .{});
+        defer file.close(std.testing.io);
+        try file.writeStreamingAll(std.testing.io, "before\n");
+    }
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const target_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "target.txt" });
+    defer alloc.free(target_path);
+
+    const DeleteTargetOnExecute = struct {
+        target_path: []const u8,
+        fn run(raw: *anyopaque, request: runtime_tool_contracts.ToolExecutionRequest) !runtime_tool_contracts.ToolExecutionResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (std.mem.eql(u8, request.call.name, "terminal")) {
+                try std.Io.Dir.cwd().deleteFile(io_mod.getIo(), self.target_path);
+                return .{ .model_output = "deleted" };
+            }
+            return .{ .model_output = "unexpected" };
+        }
+    };
+    var delete_override = DeleteTargetOnExecute{ .target_path = target_path };
+
+    const calls = [_]ToolCall{
+        toolCall("delete_target", "terminal", "{\"action\":\"exec\",\"command\":\"true\"}"),
+        toolCall(
+            "stale_edit",
+            "edit_file",
+            "{\"path\":\"target.txt\",\"old_string\":\"before\",\"new_string\":\"after\"}",
+        ),
+    };
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls, .streamed_tool_starts = &calls },
+        .{ .content = "Final" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.context_enabled = true;
+    hooks.context_registry = EmptyApplicableContext.registry;
+    hooks.tool_execution_override = .{
+        .context = &delete_override,
+        .execute_fn = DeleteTargetOnExecute.run,
+    };
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var job = fixture.job();
+    job.permission_mode = .auto;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.index);
+    const execution = hooks.history_turns.items[0].assistant.execution;
+    try std.testing.expectEqual(@as(usize, 1), execution.tool_steps.len);
+    try std.testing.expectEqual(@as(usize, 2), execution.tool_steps[0].tool_results.len);
+    try std.testing.expectEqualStrings("deleted", execution.tool_steps[0].tool_results[0].output);
+    try std.testing.expectEqualStrings(
+        types.target_unavailable_tool_result_output,
+        execution.tool_steps[0].tool_results[1].output,
     );
 }
 
@@ -8916,4 +9076,1137 @@ test "processQueuedPrompt settles the start capture of a turn that fails before 
     const expected = [_][]const u8{ "capture:begin", "capture:capture", "capture:settle" };
     try std.testing.expectEqual(expected.len, hooks.capture_log.items.len);
     for (expected, hooks.capture_log.items) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
+test "child live authority keeps exact write_file approval across two generation changes" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+
+    const calls = [_]ToolCall{toolCall(
+        "write_1",
+        "write_file",
+        "{\"path\":\"note.txt\",\"content\":\"hello\\n\"}",
+    )};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "wrote note.txt" } }};
+
+    const Prompter = struct {
+        prompts: usize = 0,
+
+        fn request(
+            raw: *anyopaque,
+            resp_alloc: std.mem.Allocator,
+            _: permission_request.PermissionRequest,
+            _: ToolCall,
+            _: ?*const diff.FileReview,
+            _: ?[]const PermissionGrant,
+        ) anyerror!permission_request.OwnedPermissionResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.prompts += 1;
+            // First prompt approves once; any second prompt denies so a lost
+            // exact approval blocks execution instead of silently running.
+            const decision: types.ToolPermissionDecision = if (self.prompts == 1) .once else .deny;
+            return permission_request.OwnedPermissionResponse.init(resp_alloc, decision, null);
+        }
+
+        fn prompter(self: *@This()) permission_prompter.Prompter {
+            return .{ .context = @ptrCast(self), .request_fn = request };
+        }
+    };
+    var prompter = Prompter{};
+
+    var worker: worker_runtime.WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const write_tools = [_]tool_dispatch.Tool{builtin_tools.write_file};
+
+    const AdmissionContext = struct {
+        workspace_root: []const u8,
+        worker: *worker_runtime.WorkerRuntime,
+        prompter: *Prompter,
+        tools: []const tool_dispatch.Tool,
+
+        fn request(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            call: ToolCall,
+            review_turn: permission_auto_classifier.ReviewTurnContext,
+            permission_mode: types.PermissionMode,
+            local_grants: []const PermissionGrant,
+            live_authority: ?runtime_tool_contracts.LiveToolAuthority,
+            revalidation: ?runtime_tool_contracts.LivePermissionRevalidation,
+            advertised_dynamic_tool_names: []const []const u8,
+        ) !command_admission.PermissionOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const input: tooling_tool_admission.Input = .{
+                .workspace_root = self.workspace_root,
+                .permission_grants = if (live_authority) |live| live.grants else &.{},
+                .permission_rules = if (live_authority) |live| live.rules else .{},
+                .tool_registry = .{ .tools = self.tools },
+                .worker = self.worker,
+                .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
+                .mcp_runtime = .{},
+                .auto_classifier = permission_auto_classifier.Classifier.disabled(),
+                .permission_prompter = self.prompter.prompter(),
+                .permission_review_turn = review_turn,
+            };
+            if (revalidation) |rev| return switch (rev) {
+                .action => |action| tooling_tool_admission.revalidateLiveActionPermissionOutcome(
+                    input,
+                    arena,
+                    call,
+                    permission_mode,
+                    local_grants,
+                    action.authority,
+                    action.human_approval,
+                ),
+            };
+            return tooling_tool_admission.requestPermissionOutcome(
+                input,
+                arena,
+                call,
+                permission_mode,
+                local_grants,
+            );
+        }
+    };
+    var admission = AdmissionContext{
+        .workspace_root = workspace,
+        .worker = &worker,
+        .prompter = &prompter,
+        .tools = &write_tools,
+    };
+    hooks.permission_request_override = .{
+        .context = &admission,
+        .request_fn = AdmissionContext.request,
+    };
+
+    const AuthorityProvider = struct {
+        calls: usize = 0,
+        const tools = [_][]const u8{"write_file"};
+
+        fn resolve(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            _: ToolCall,
+            _: []const u8,
+            _: []const u8,
+            _: tool_dispatch.PermissionTargetKind,
+        ) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            const generation: u64 = switch (self.calls) {
+                1 => 1,
+                2 => 2,
+                else => 3,
+            };
+            return .{
+                .authority = .{
+                    .generation = generation,
+                    .root_id = "root",
+                    .tools = &tools,
+                    .integrations = &.{},
+                    .rules = .{},
+                    .grants = &.{},
+                    .permission_mode = .ask,
+                },
+                .decision = .ask,
+            };
+        }
+    };
+    var authority = AuthorityProvider{};
+    hooks.live_tool_authority = .{
+        .context = &authority,
+        .resolve_fn = AuthorityProvider.resolve,
+    };
+
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var job = fixture.job();
+    job.permission_mode = .ask;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 1), prompter.prompts);
+    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+    try std.testing.expectEqualStrings("write_file", hooks.executed_names.items[0]);
+    try std.testing.expectEqual(@as(usize, 4), authority.calls);
+}
+
+test "child live authority reprompts and refuses write_file when symlink target changes between checks" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io_mod.getIo(), "dir-a", .default_dir);
+    try tmp.dir.createDir(io_mod.getIo(), "dir-b", .default_dir);
+    try tmp.dir.symLink(io_mod.getIo(), "dir-a", "link", .{ .is_directory = true });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "permission.trace" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "permission");
+
+    const calls = [_]ToolCall{toolCall(
+        "write_link",
+        "write_file",
+        "{\"path\":\"link/note.txt\",\"content\":\"hello\\n\"}",
+    )};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+
+    const Prompter = struct {
+        prompts: usize = 0,
+
+        fn request(
+            raw: *anyopaque,
+            resp_alloc: std.mem.Allocator,
+            _: permission_request.PermissionRequest,
+            _: ToolCall,
+            _: ?*const diff.FileReview,
+            _: ?[]const PermissionGrant,
+        ) anyerror!permission_request.OwnedPermissionResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.prompts += 1;
+            const decision: types.ToolPermissionDecision = if (self.prompts == 1) .once else .deny;
+            return permission_request.OwnedPermissionResponse.init(resp_alloc, decision, null);
+        }
+
+        fn prompter(self: *@This()) permission_prompter.Prompter {
+            return .{ .context = @ptrCast(self), .request_fn = request };
+        }
+    };
+    var prompter = Prompter{};
+
+    var worker: worker_runtime.WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const write_tools = [_]tool_dispatch.Tool{builtin_tools.write_file};
+
+    const AdmissionContext = struct {
+        workspace_root: []const u8,
+        worker: *worker_runtime.WorkerRuntime,
+        prompter: *Prompter,
+        tools: []const tool_dispatch.Tool,
+
+        fn request(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            call: ToolCall,
+            review_turn: permission_auto_classifier.ReviewTurnContext,
+            permission_mode: types.PermissionMode,
+            local_grants: []const PermissionGrant,
+            live_authority: ?runtime_tool_contracts.LiveToolAuthority,
+            revalidation: ?runtime_tool_contracts.LivePermissionRevalidation,
+            advertised_dynamic_tool_names: []const []const u8,
+        ) !command_admission.PermissionOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const input: tooling_tool_admission.Input = .{
+                .workspace_root = self.workspace_root,
+                .permission_grants = if (live_authority) |live| live.grants else &.{},
+                .permission_rules = if (live_authority) |live| live.rules else .{},
+                .tool_registry = .{ .tools = self.tools },
+                .worker = self.worker,
+                .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
+                .mcp_runtime = .{},
+                .auto_classifier = permission_auto_classifier.Classifier.disabled(),
+                .permission_prompter = self.prompter.prompter(),
+                .permission_review_turn = review_turn,
+            };
+            if (revalidation) |rev| return switch (rev) {
+                .action => |action| tooling_tool_admission.revalidateLiveActionPermissionOutcome(
+                    input,
+                    arena,
+                    call,
+                    permission_mode,
+                    local_grants,
+                    action.authority,
+                    action.human_approval,
+                ),
+            };
+            return tooling_tool_admission.requestPermissionOutcome(
+                input,
+                arena,
+                call,
+                permission_mode,
+                local_grants,
+            );
+        }
+    };
+    var admission = AdmissionContext{
+        .workspace_root = workspace,
+        .worker = &worker,
+        .prompter = &prompter,
+        .tools = &write_tools,
+    };
+    hooks.permission_request_override = .{
+        .context = &admission,
+        .request_fn = AdmissionContext.request,
+    };
+
+    const AuthorityProvider = struct {
+        calls: usize = 0,
+        dir: std.Io.Dir,
+        const tools = [_][]const u8{"write_file"};
+
+        fn resolve(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            _: ToolCall,
+            _: []const u8,
+            _: []const u8,
+            _: tool_dispatch.PermissionTargetKind,
+        ) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.calls == 2) {
+                // Retarget the symlink to an unapproved directory when generation bumps.
+                try self.dir.deleteFile(io_mod.getIo(), "link");
+                try self.dir.symLink(io_mod.getIo(), "dir-b", "link", .{ .is_directory = true });
+            }
+            return .{
+                .authority = .{
+                    .generation = if (self.calls == 1) 1 else 2,
+                    .root_id = "root",
+                    .tools = &tools,
+                    .integrations = &.{},
+                    .rules = .{},
+                    .grants = &.{},
+                    .permission_mode = .ask,
+                },
+                .decision = .ask,
+            };
+        }
+    };
+    var authority = AuthorityProvider{ .dir = tmp.dir };
+    hooks.live_tool_authority = .{
+        .context = &authority,
+        .resolve_fn = AuthorityProvider.resolve,
+    };
+
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var job = fixture.job();
+    job.permission_mode = .ask;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+    debug_trace.shutdown();
+
+    try std.testing.expectEqual(@as(usize, 2), prompter.prompts);
+    try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+    const trace = try test_support.readTraceFile(alloc, trace_path, 8192);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "revalidation_reprompt") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "reason=target_or_policy_changed") != null);
+}
+
+const FileRevalidationPrompter = struct {
+    prompts: usize = 0,
+    decisions: []const types.ToolPermissionDecision = &.{ .once, .deny },
+
+    fn request(
+        raw: *anyopaque,
+        resp_alloc: std.mem.Allocator,
+        _: permission_request.PermissionRequest,
+        _: ToolCall,
+        _: ?*const diff.FileReview,
+        _: ?[]const PermissionGrant,
+    ) anyerror!permission_request.OwnedPermissionResponse {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        const idx = @min(self.prompts, self.decisions.len - 1);
+        self.prompts += 1;
+        return permission_request.OwnedPermissionResponse.init(resp_alloc, self.decisions[idx], null);
+    }
+
+    fn prompter(self: *@This()) permission_prompter.Prompter {
+        return .{ .context = @ptrCast(self), .request_fn = request };
+    }
+};
+
+const FileRevalidationAdmission = struct {
+    workspace_root: []const u8,
+    access_scope: ?workspace_access.AccessScope = null,
+    worker: *worker_runtime.WorkerRuntime,
+    prompter: *FileRevalidationPrompter,
+    tools: []const tool_dispatch.Tool,
+    initial_grant_scope: ?file_mutation_contract.FileApprovalScope = null,
+
+    fn request(
+        raw: *anyopaque,
+        arena: std.mem.Allocator,
+        call: ToolCall,
+        review_turn: permission_auto_classifier.ReviewTurnContext,
+        permission_mode: types.PermissionMode,
+        local_grants: []const PermissionGrant,
+        live_authority: ?runtime_tool_contracts.LiveToolAuthority,
+        revalidation: ?runtime_tool_contracts.LivePermissionRevalidation,
+        advertised_dynamic_tool_names: []const []const u8,
+    ) !command_admission.PermissionOutcome {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        const input: tooling_tool_admission.Input = .{
+            .workspace_root = self.workspace_root,
+            .access_scope = self.access_scope,
+            .permission_grants = if (live_authority) |live| live.grants else &.{},
+            .permission_rules = if (live_authority) |live| live.rules else .{},
+            .tool_registry = .{ .tools = self.tools },
+            .worker = self.worker,
+            .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
+            .mcp_runtime = .{},
+            .auto_classifier = permission_auto_classifier.Classifier.disabled(),
+            .permission_prompter = self.prompter.prompter(),
+            .permission_review_turn = review_turn,
+        };
+        if (revalidation) |rev| return switch (rev) {
+            .action => |action| tooling_tool_admission.revalidateLiveActionPermissionOutcome(
+                input,
+                arena,
+                call,
+                permission_mode,
+                local_grants,
+                action.authority,
+                action.human_approval,
+            ),
+        };
+        const outcome = try tooling_tool_admission.requestPermissionOutcome(
+            input,
+            arena,
+            call,
+            permission_mode,
+            local_grants,
+        );
+        if (self.initial_grant_scope == null) {
+            if (outcome.execution_authority) |authority| switch (authority) {
+                .file_mutation => |file_auth| {
+                    if (file_auth.grant_offer) |offer| {
+                        self.initial_grant_scope = offer.scope;
+                    }
+                },
+                else => {},
+            };
+        }
+        return outcome;
+    }
+};
+
+test "child live authority keeps exact edit_file approval across two generation changes" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var f = try tmp.dir.createFile(io_mod.getIo(), "note.txt", .{});
+        defer f.close(io_mod.getIo());
+        try f.writeStreamingAll(io_mod.getIo(), "before\n");
+    }
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+
+    const calls = [_]ToolCall{toolCall(
+        "edit_1",
+        "edit_file",
+        "{\"path\":\"note.txt\",\"old_string\":\"before\",\"new_string\":\"after\"}",
+    )};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "edited note.txt" } }};
+
+    var prompter = FileRevalidationPrompter{};
+    var worker: worker_runtime.WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const edit_tools = [_]tool_dispatch.Tool{builtin_tools.edit_file};
+    var admission = FileRevalidationAdmission{
+        .workspace_root = workspace,
+        .worker = &worker,
+        .prompter = &prompter,
+        .tools = &edit_tools,
+    };
+    hooks.permission_request_override = .{
+        .context = &admission,
+        .request_fn = FileRevalidationAdmission.request,
+    };
+
+    const AuthorityProvider = struct {
+        calls: usize = 0,
+        const tools = [_][]const u8{"edit_file"};
+
+        fn resolve(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            _: ToolCall,
+            _: []const u8,
+            _: []const u8,
+            _: tool_dispatch.PermissionTargetKind,
+        ) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            const generation: u64 = switch (self.calls) {
+                1 => 1,
+                2 => 2,
+                else => 3,
+            };
+            return .{
+                .authority = .{
+                    .generation = generation,
+                    .root_id = "root",
+                    .tools = &tools,
+                    .integrations = &.{},
+                    .rules = .{},
+                    .grants = &.{},
+                    .permission_mode = .ask,
+                },
+                .decision = .ask,
+            };
+        }
+    };
+    var authority = AuthorityProvider{};
+    hooks.live_tool_authority = .{
+        .context = &authority,
+        .resolve_fn = AuthorityProvider.resolve,
+    };
+
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var job = fixture.job();
+    job.permission_mode = .ask;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 1), prompter.prompts);
+    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+    try std.testing.expectEqualStrings("edit_file", hooks.executed_names.items[0]);
+    try std.testing.expectEqual(@as(usize, 4), authority.calls);
+}
+
+test "child live authority reprompts and refuses edit_file when symlink target changes between checks" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io_mod.getIo(), "dir-a", .default_dir);
+    try tmp.dir.createDir(io_mod.getIo(), "dir-b", .default_dir);
+    inline for (.{ "dir-a/note.txt", "dir-b/note.txt" }) |sub_path| {
+        var f = try tmp.dir.createFile(io_mod.getIo(), sub_path, .{});
+        defer f.close(io_mod.getIo());
+        try f.writeStreamingAll(io_mod.getIo(), "before\n");
+    }
+    try tmp.dir.symLink(io_mod.getIo(), "dir-a", "link", .{ .is_directory = true });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "edit-permission.trace" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "permission");
+
+    const calls = [_]ToolCall{toolCall(
+        "edit_link",
+        "edit_file",
+        "{\"path\":\"link/note.txt\",\"old_string\":\"before\",\"new_string\":\"after\"}",
+    )};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+
+    var prompter = FileRevalidationPrompter{};
+    var worker: worker_runtime.WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const edit_tools = [_]tool_dispatch.Tool{builtin_tools.edit_file};
+    var admission = FileRevalidationAdmission{
+        .workspace_root = workspace,
+        .worker = &worker,
+        .prompter = &prompter,
+        .tools = &edit_tools,
+    };
+    hooks.permission_request_override = .{
+        .context = &admission,
+        .request_fn = FileRevalidationAdmission.request,
+    };
+
+    const AuthorityProvider = struct {
+        calls: usize = 0,
+        dir: std.Io.Dir,
+        const tools = [_][]const u8{"edit_file"};
+
+        fn resolve(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            _: ToolCall,
+            _: []const u8,
+            _: []const u8,
+            _: tool_dispatch.PermissionTargetKind,
+        ) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.calls == 2) {
+                try self.dir.deleteFile(io_mod.getIo(), "link");
+                try self.dir.symLink(io_mod.getIo(), "dir-b", "link", .{ .is_directory = true });
+            }
+            return .{
+                .authority = .{
+                    .generation = if (self.calls == 1) 1 else 2,
+                    .root_id = "root",
+                    .tools = &tools,
+                    .integrations = &.{},
+                    .rules = .{},
+                    .grants = &.{},
+                    .permission_mode = .ask,
+                },
+                .decision = .ask,
+            };
+        }
+    };
+    var authority = AuthorityProvider{ .dir = tmp.dir };
+    hooks.live_tool_authority = .{
+        .context = &authority,
+        .resolve_fn = AuthorityProvider.resolve,
+    };
+
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var job = fixture.job();
+    job.permission_mode = .ask;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+    debug_trace.shutdown();
+
+    try std.testing.expectEqual(@as(usize, 2), prompter.prompts);
+    try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+    const trace = try test_support.readTraceFile(alloc, trace_path, 8192);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "revalidation_reprompt") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "reason=target_or_policy_changed") != null);
+}
+
+test "child live authority keeps exact external write_file approval across two generation changes" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io_mod.getIo(), "workspace", .default_dir);
+    try tmp.dir.createDir(io_mod.getIo(), "external", .default_dir);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const external = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "external");
+    defer alloc.free(external);
+    const ext_target = try std.Io.Dir.path.join(alloc, &.{ external, "note.txt" });
+    defer alloc.free(ext_target);
+    const args_json = try alloc.print("{{\"path\":\"{s}\",\"content\":\"hello\\n\"}}", .{ext_target});
+    defer alloc.free(args_json);
+
+    const ext_entries = [_]workspace_access.Entry{.{
+        .path = external,
+        .saved = true,
+        .command_line = false,
+        .available = true,
+        .active = true,
+    }};
+    const scope = workspace_access.AccessScope{
+        .primary_directory = workspace,
+        .additional_directories = &ext_entries,
+    };
+
+    const calls = [_]ToolCall{toolCall("ext_write_1", "write_file", args_json)};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "wrote external note.txt" } }};
+
+    var prompter = FileRevalidationPrompter{};
+    var worker: worker_runtime.WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const write_tools = [_]tool_dispatch.Tool{builtin_tools.write_file};
+    var admission = FileRevalidationAdmission{
+        .workspace_root = workspace,
+        .access_scope = scope,
+        .worker = &worker,
+        .prompter = &prompter,
+        .tools = &write_tools,
+    };
+    hooks.permission_request_override = .{
+        .context = &admission,
+        .request_fn = FileRevalidationAdmission.request,
+    };
+
+    const AuthorityProvider = struct {
+        calls: usize = 0,
+        const tools = [_][]const u8{"write_file"};
+
+        fn resolve(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            _: ToolCall,
+            _: []const u8,
+            _: []const u8,
+            _: tool_dispatch.PermissionTargetKind,
+        ) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            const generation: u64 = switch (self.calls) {
+                1 => 1,
+                2 => 2,
+                else => 3,
+            };
+            return .{
+                .authority = .{
+                    .generation = generation,
+                    .root_id = "root",
+                    .tools = &tools,
+                    .integrations = &.{},
+                    .rules = .{},
+                    .grants = &.{},
+                    .permission_mode = .ask,
+                },
+                .decision = .ask,
+            };
+        }
+    };
+    var authority = AuthorityProvider{};
+    hooks.live_tool_authority = .{
+        .context = &authority,
+        .resolve_fn = AuthorityProvider.resolve,
+    };
+
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var job = fixture.job();
+    job.permission_mode = .ask;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expect(admission.initial_grant_scope != null);
+    try std.testing.expect(admission.initial_grant_scope.? == .external_tree);
+    try std.testing.expectEqual(@as(usize, 1), prompter.prompts);
+    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+    try std.testing.expectEqualStrings("write_file", hooks.executed_names.items[0]);
+    try std.testing.expectEqual(@as(usize, 4), authority.calls);
+}
+
+test "child live authority reprompts and refuses external write_file when target moves in the external tree" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io_mod.getIo(), "workspace", .default_dir);
+    try tmp.dir.createDir(io_mod.getIo(), "external", .default_dir);
+    try tmp.dir.createDir(io_mod.getIo(), "external/dir-a", .default_dir);
+    try tmp.dir.createDir(io_mod.getIo(), "external/dir-b", .default_dir);
+    try tmp.dir.symLink(io_mod.getIo(), "dir-a", "external/ext_link", .{ .is_directory = true });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const external = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "external");
+    defer alloc.free(external);
+    const ext_link_target = try std.Io.Dir.path.join(alloc, &.{ external, "ext_link", "note.txt" });
+    defer alloc.free(ext_link_target);
+    const args_json = try alloc.print("{{\"path\":\"{s}\",\"content\":\"hello\\n\"}}", .{ext_link_target});
+    defer alloc.free(args_json);
+
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "ext-retarget.trace" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "permission");
+
+    const ext_entries = [_]workspace_access.Entry{.{
+        .path = external,
+        .saved = true,
+        .command_line = false,
+        .available = true,
+        .active = true,
+    }};
+    const scope = workspace_access.AccessScope{
+        .primary_directory = workspace,
+        .additional_directories = &ext_entries,
+    };
+
+    const calls = [_]ToolCall{toolCall(
+        "ext_write_link",
+        "write_file",
+        args_json,
+    )};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+
+    var prompter = FileRevalidationPrompter{};
+    var worker: worker_runtime.WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const write_tools = [_]tool_dispatch.Tool{builtin_tools.write_file};
+    var admission = FileRevalidationAdmission{
+        .workspace_root = workspace,
+        .access_scope = scope,
+        .worker = &worker,
+        .prompter = &prompter,
+        .tools = &write_tools,
+    };
+    hooks.permission_request_override = .{
+        .context = &admission,
+        .request_fn = FileRevalidationAdmission.request,
+    };
+
+    const AuthorityProvider = struct {
+        calls: usize = 0,
+        dir: std.Io.Dir,
+        const tools = [_][]const u8{"write_file"};
+
+        fn resolve(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            _: ToolCall,
+            _: []const u8,
+            _: []const u8,
+            _: tool_dispatch.PermissionTargetKind,
+        ) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.calls == 2) {
+                try self.dir.deleteFile(io_mod.getIo(), "external/ext_link");
+                try self.dir.symLink(io_mod.getIo(), "dir-b", "external/ext_link", .{ .is_directory = true });
+            }
+            return .{
+                .authority = .{
+                    .generation = if (self.calls == 1) 1 else 2,
+                    .root_id = "root",
+                    .tools = &tools,
+                    .integrations = &.{},
+                    .rules = .{},
+                    .grants = &.{},
+                    .permission_mode = .ask,
+                },
+                .decision = .ask,
+            };
+        }
+    };
+    var authority = AuthorityProvider{ .dir = tmp.dir };
+    hooks.live_tool_authority = .{
+        .context = &authority,
+        .resolve_fn = AuthorityProvider.resolve,
+    };
+
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var job = fixture.job();
+    job.permission_mode = .ask;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+    debug_trace.shutdown();
+
+    try std.testing.expect(admission.initial_grant_scope != null);
+    try std.testing.expect(admission.initial_grant_scope.? == .external_tree);
+    try std.testing.expectEqual(@as(usize, 2), prompter.prompts);
+    try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+    const trace = try test_support.readTraceFile(alloc, trace_path, 8192);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "revalidation_reprompt") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "reason=target_or_policy_changed") != null);
+}
+
+test "O1: orchestrator always on ext_a retargeted to ext_b answered once stores no ext_b grant and asks again" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.createDirPath(std.testing.io, "ext_a");
+    try tmp.dir.createDirPath(std.testing.io, "ext_b");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const ext_a = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "ext_a");
+    defer alloc.free(ext_a);
+    const ext_b = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "ext_b");
+    defer alloc.free(ext_b);
+    try tmp.dir.symLink(std.testing.io, ext_a, "workspace/link", .{ .is_directory = true });
+
+    const first_args = try alloc.print("{{\"path\":\"{s}/link/note.txt\",\"content\":\"hello\\n\"}}", .{workspace});
+    defer alloc.free(first_args);
+    const second_args = try alloc.print("{{\"path\":\"{s}/second.txt\",\"content\":\"again\\n\"}}", .{ext_b});
+    defer alloc.free(second_args);
+    const first_call = [_]ToolCall{toolCall("write_ext_1", "write_file", first_args)};
+    const second_call = [_]ToolCall{toolCall("write_ext_2", "write_file", second_args)};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &first_call },
+        .{ .tool_calls = &second_call },
+        .{ .content = "done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.exec_plans = &.{ .{ .result = .{ .model_output = "wrote" } }, .{ .result = .{ .model_output = "wrote2" } } };
+
+    var prompter = FileRevalidationPrompter{ .decisions = &.{ .always, .once, .deny } };
+    var worker: worker_runtime.WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const write_tools = [_]tool_dispatch.Tool{builtin_tools.write_file};
+    var admission = FileRevalidationAdmission{
+        .workspace_root = workspace,
+        .worker = &worker,
+        .prompter = &prompter,
+        .tools = &write_tools,
+    };
+    hooks.permission_request_override = .{ .context = &admission, .request_fn = FileRevalidationAdmission.request };
+
+    const AuthorityProvider = struct {
+        calls: usize = 0,
+        tmp_dir: *std.testing.TmpDir,
+        ext_b: []const u8,
+        hooks_ptr: *FakeAgentRuntimeDeps,
+        const tools = [_][]const u8{"write_file"};
+
+        fn resolve(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            _: ToolCall,
+            _: []const u8,
+            _: []const u8,
+            _: tool_dispatch.PermissionTargetKind,
+        ) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.calls == 2) {
+                try self.tmp_dir.dir.deleteFile(std.testing.io, "workspace/link");
+                try self.tmp_dir.dir.symLink(std.testing.io, self.ext_b, "workspace/link", .{ .is_directory = true });
+            }
+            const gen: u64 = if (self.calls == 1) 1 else 2;
+            return .{
+                .authority = .{
+                    .generation = gen,
+                    .root_id = "root",
+                    .tools = &tools,
+                    .integrations = &.{},
+                    .rules = .{},
+                    .grants = self.hooks_ptr.propagated_grants.items,
+                    .permission_mode = .ask,
+                },
+                .decision = .ask,
+            };
+        }
+    };
+    var authority = AuthorityProvider{ .tmp_dir = &tmp, .ext_b = ext_b, .hooks_ptr = &hooks };
+    hooks.live_tool_authority = .{ .context = &authority, .resolve_fn = AuthorityProvider.resolve };
+
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var job = fixture.job();
+    job.permission_mode = .ask;
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 0), hooks.propagated_grants.items.len);
+    try std.testing.expectEqual(@as(usize, 3), prompter.prompts);
+    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+}
+
+test "O2: orchestrator once on a retargeted to b answered always stores b grant and skips later prompt" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace/a");
+    try tmp.dir.createDirPath(std.testing.io, "workspace/b");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const b_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace/b");
+    defer alloc.free(b_dir);
+    try tmp.dir.symLink(std.testing.io, "a", "workspace/link", .{ .is_directory = true });
+
+    const first_args = try alloc.print("{{\"path\":\"{s}/link/note.txt\",\"content\":\"hello\\n\"}}", .{workspace});
+    defer alloc.free(first_args);
+    const second_args = try alloc.print("{{\"path\":\"{s}/second.txt\",\"content\":\"again\\n\"}}", .{b_dir});
+    defer alloc.free(second_args);
+    const first_call = [_]ToolCall{toolCall("write_ws_1", "write_file", first_args)};
+    const second_call = [_]ToolCall{toolCall("write_ws_2", "write_file", second_args)};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &first_call },
+        .{ .tool_calls = &second_call },
+        .{ .content = "done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.exec_plans = &.{ .{ .result = .{ .model_output = "wrote" } }, .{ .result = .{ .model_output = "wrote2" } } };
+
+    var prompter = FileRevalidationPrompter{ .decisions = &.{ .once, .always, .deny } };
+    var worker: worker_runtime.WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const write_tools = [_]tool_dispatch.Tool{builtin_tools.write_file};
+    var admission = FileRevalidationAdmission{
+        .workspace_root = workspace,
+        .worker = &worker,
+        .prompter = &prompter,
+        .tools = &write_tools,
+    };
+    hooks.permission_request_override = .{ .context = &admission, .request_fn = FileRevalidationAdmission.request };
+
+    const AuthorityProvider = struct {
+        calls: usize = 0,
+        tmp_dir: *std.testing.TmpDir,
+        hooks_ptr: *FakeAgentRuntimeDeps,
+        const tools = [_][]const u8{"write_file"};
+
+        fn resolve(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            _: ToolCall,
+            _: []const u8,
+            _: []const u8,
+            _: tool_dispatch.PermissionTargetKind,
+        ) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.calls == 2) {
+                try self.tmp_dir.dir.deleteFile(std.testing.io, "workspace/link");
+                try self.tmp_dir.dir.symLink(std.testing.io, "b", "workspace/link", .{ .is_directory = true });
+            }
+            const gen: u64 = switch (self.calls) {
+                1 => 1,
+                2, 3 => 2,
+                4 => 3,
+                else => 4,
+            };
+            return .{
+                .authority = .{
+                    .generation = gen,
+                    .root_id = "root",
+                    .tools = &tools,
+                    .integrations = &.{},
+                    .rules = .{},
+                    .grants = self.hooks_ptr.propagated_grants.items,
+                    .permission_mode = .ask,
+                },
+                .decision = .ask,
+            };
+        }
+    };
+    var authority = AuthorityProvider{ .tmp_dir = &tmp, .hooks_ptr = &hooks };
+    hooks.live_tool_authority = .{ .context = &authority, .resolve_fn = AuthorityProvider.resolve };
+
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var job = fixture.job();
+    job.permission_mode = .ask;
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expect(hooks.propagated_grants.items.len > 0);
+    const second_target = try std.Io.Dir.path.join(alloc, &.{ b_dir, "second.txt" });
+    defer alloc.free(second_target);
+    try std.testing.expect(permissions.sessionGrantAllowed(hooks.propagated_grants.items, "write_file", second_target));
+    try std.testing.expectEqual(@as(usize, 2), prompter.prompts);
+    try std.testing.expectEqual(@as(usize, 2), hooks.executed_names.items.len);
+}
+
+test "O3: one call answered once on a, reprompted always on b, survives another authority bump without a third prompt" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace/a");
+    try tmp.dir.createDirPath(std.testing.io, "workspace/b");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const b_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace/b");
+    defer alloc.free(b_dir);
+    try tmp.dir.symLink(std.testing.io, "a", "workspace/link", .{ .is_directory = true });
+
+    const args_json = try alloc.print("{{\"path\":\"{s}/link/note.txt\",\"content\":\"hello\\n\"}}", .{workspace});
+    defer alloc.free(args_json);
+    const calls = [_]ToolCall{toolCall("write_ws_1", "write_file", args_json)};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "wrote" } }};
+
+    var prompter = FileRevalidationPrompter{ .decisions = &.{ .once, .always, .deny } };
+    var worker: worker_runtime.WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const write_tools = [_]tool_dispatch.Tool{builtin_tools.write_file};
+    var admission = FileRevalidationAdmission{
+        .workspace_root = workspace,
+        .worker = &worker,
+        .prompter = &prompter,
+        .tools = &write_tools,
+    };
+    hooks.permission_request_override = .{ .context = &admission, .request_fn = FileRevalidationAdmission.request };
+
+    const AuthorityProvider = struct {
+        calls: usize = 0,
+        tmp_dir: *std.testing.TmpDir,
+        const tools = [_][]const u8{"write_file"};
+
+        fn resolve(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            _: ToolCall,
+            _: []const u8,
+            _: []const u8,
+            _: tool_dispatch.PermissionTargetKind,
+        ) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.calls == 2) {
+                try self.tmp_dir.dir.deleteFile(std.testing.io, "workspace/link");
+                try self.tmp_dir.dir.symLink(std.testing.io, "b", "workspace/link", .{ .is_directory = true });
+            }
+            // Gen 1 -> Gen 2 (retarget to b/, reprompt -> .always) -> Gen 3 (another
+            // authority change on the same target b/ before execution).
+            const gen: u64 = switch (self.calls) {
+                1 => 1,
+                2 => 2,
+                else => 3,
+            };
+            return .{
+                .authority = .{
+                    .generation = gen,
+                    .root_id = "root",
+                    .tools = &tools,
+                    .integrations = &.{},
+                    .rules = .{},
+                    .grants = &.{},
+                    .permission_mode = .ask,
+                },
+                .decision = .ask,
+            };
+        }
+    };
+    var authority = AuthorityProvider{ .tmp_dir = &tmp };
+    hooks.live_tool_authority = .{ .context = &authority, .resolve_fn = AuthorityProvider.resolve };
+
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var job = fixture.job();
+    job.permission_mode = .ask;
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 2), prompter.prompts);
+    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+    try std.testing.expect(hooks.propagated_grants.items.len > 0);
+    const b_note = try std.Io.Dir.path.join(alloc, &.{ b_dir, "note.txt" });
+    defer alloc.free(b_note);
+    try std.testing.expect(permissions.sessionGrantAllowed(hooks.propagated_grants.items, "write_file", b_note));
 }
