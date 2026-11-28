@@ -13,7 +13,7 @@
 (* Rules (Rules = TRUE):                                                   *)
 (*  - fx sends a prompt that starts a turn to every other client that has *)
 (*    the session open, and never back to its sender. Steers, which every *)
-(*    client sees, are in AcpPromptDelivery.                              *)
+(*    client sees, are not modeled here.                                   *)
 (*  - fx sends a permission request to every client that has the session  *)
 (*    open, and to one that opens it while the request waits. The first   *)
 (*    answer decides; fx cancels the request on the others and ignores    *)
