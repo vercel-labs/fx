@@ -22,6 +22,7 @@ const command_router = @import("../slash_commands/command_router.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const runner = @import("../runner/runner.zig");
+const host_target = @import("../hosts/target.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const editor_state = @import("../input/editor_state.zig");
 const settings_catalog = @import("../config/settings_catalog.zig");
@@ -177,6 +178,11 @@ fn handleShellCommand(app: anytype, rest: []const u8) !void {
 fn handleSandboxCommand(app: anytype, rest: []const u8) !void {
     if (!std.mem.eql(u8, std.mem.trim(u8, rest, " \t"), "setup")) {
         try app.writeDomainNotice(.{ .topic = "", .tone = .@"error", .body = "usage: /sandbox setup" }, true);
+        return;
+    }
+    // fx in WebAssembly has no remote runner, so it carries none of the setup code.
+    if (comptime host_target.is_wasm) {
+        try app.writeDomainNotice(.{ .topic = "sandbox", .tone = .neutral, .body = "Remote commands are not available in this build of fx." }, true);
         return;
     }
     const App = @TypeOf(app.*);
