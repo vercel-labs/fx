@@ -156,7 +156,7 @@ pub fn lineReadGone(fd: std.posix.fd_t, interface_err: anyerror, reader_err: ?an
     return terminalGone(fd, reader_err orelse interface_err);
 }
 
-test "a line read that failed with EIO in the file reader is gone when the descriptor is" {
+test "a line read that failed with EIO in the file reader is gone when its descriptor is closed" {
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     _ = std.c.close(pipe[0]);
     _ = std.c.close(pipe[1]);
