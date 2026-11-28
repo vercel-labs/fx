@@ -2018,7 +2018,7 @@ function inlineMenu(grid: string[]) {
   return { rows: grid.slice(top + 1, bottom), hint: grid[bottom + 1] ?? "" };
 }
 
-const forkLayoutTest = "/fork shows a counted header and numbered prompts without blank rows, holds Shift+Tab, and keeps fork in a narrow hint";
+const forkLayoutTest = "/fork shows a counted header and numbered prompts split by one blank row, holds Shift+Tab, and keeps fork in a narrow hint";
 test.skipIf(!tmuxAvailable())(forkLayoutTest, async () => {
   const fixture = createFixture("fx-v2-app-fork-layout-");
   const longPrompt = "Fork layout two is a long prompt that wraps past the end of one row in an eighty column window";
@@ -2049,7 +2049,15 @@ test.skipIf(!tmuxAvailable())(forkLayoutTest, async () => {
     expect(wide.rows.some((row) => /^ {5}\S/.test(row) && !row.includes("Fork layout four"))).toBe(true);
     expect(wide.rows).toContain("  3  Fork layout three");
     expect(wide.rows).toContain("     Fork layout four after blanks");
-    expect(wide.rows.slice(2).filter((row) => row.trim() === "" || row.trim() === "…")).toEqual([]);
+    // Exactly one blank row between prompts, none inside a prompt, and no lone "…".
+    const body = wide.rows.slice(2);
+    expect(body.filter((row) => row.trim() === "…")).toEqual([]);
+    const blanks = body.flatMap((row, index) => (row.trim() === "" ? [index] : []));
+    expect(blanks.length).toBe(2);
+    for (const [gap, number] of blanks.map((index, n) => [index, n + 2] as const)) {
+      expect(body[gap - 1]!.trim()).not.toBe("");
+      expect(body[gap + 1]!.startsWith(`  ${number}  `)).toBe(true);
+    }
     expect(wide.hint).toBe("↑↓ navigate     enter fork     esc close");
 
     // Shift+Tab with the menu open must not switch the permission mode behind it.
