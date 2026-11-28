@@ -503,16 +503,6 @@ function captureFxProcessState(): string {
   }
 }
 
-// A copy of env without FX_HOME, which moves fx's profile out of HOME, so fx
-// gets a developer's FX_HOME only when a test passes one itself.
-export function envWithoutFxHome(
-  env: Record<string, string | undefined> = process.env,
-): Record<string, string | undefined> {
-  const copy = { ...env };
-  delete copy.FX_HOME;
-  return copy;
-}
-
 /// The credentials fx reads from the environment.
 export const CREDENTIAL_ENV_KEYS = [
   "AI_GATEWAY_API_KEY",

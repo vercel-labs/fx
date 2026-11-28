@@ -915,7 +915,7 @@ describe("cli: closed terminal", () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-pty-")));
     const stderrPath = join(root, "stderr.log");
     const env: Record<string, string> = {};
-    for (const [k, v] of Object.entries({ ...process.env, ...opts.env })) {
+    for (const [k, v] of Object.entries(fxChildEnv(opts.env))) {
       if (v !== undefined) env[k] = v;
     }
     const proc = Bun.spawn(
@@ -1259,6 +1259,49 @@ describe("cli: closed terminal", () => {
         expect(result).toEqual({ status: 0, stderr: "" });
       } finally {
         cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "PTY helper strips ambient DEFAULT_UNSET_ENV_KEYS switches from fx",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-pty-env-isolation-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+      const gateway = startDynamicFakeGateway(async () => fakeGatewayFinalText("PTY_CLEAN_OK"));
+      const prevDurableFail = process.env.FX_TEST_FAIL_ON_DURABLE_MUTATION;
+      process.env.FX_TEST_FAIL_ON_DURABLE_MUTATION = "1";
+      try {
+        const result = await runInPty({
+          mode: "open",
+          argv: ["ask", "--json", "--auto", "Say hi."],
+          cwd: workspace,
+          env: {
+            HOME: home,
+            TERM: "xterm-256color",
+            AI_GATEWAY_API_KEY: "pty-env-key",
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          },
+        });
+        expect(result).toEqual({ status: 0, stderr: "" });
+      } finally {
+        if (prevDurableFail === undefined) delete process.env.FX_TEST_FAIL_ON_DURABLE_MUTATION;
+        else process.env.FX_TEST_FAIL_ON_DURABLE_MUTATION = prevDurableFail;
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
       }
     },
     TIMEOUT,
