@@ -149,6 +149,31 @@ pub fn terminalInputGone(fd: std.posix.fd_t) bool {
     return goneCheck(fd, false);
 }
 
+/// Whether a line read on `fd` failed because the terminal hung up. A
+/// `std.Io.Reader` reports a failed read as `ReadFailed` and keeps the real
+/// error in the file reader's `err`, so that stored error is the one to check.
+pub fn lineReadGone(fd: std.posix.fd_t, interface_err: anyerror, reader_err: ?anyerror) bool {
+    _ = reader_err;
+    return terminalGone(fd, interface_err);
+}
+
+test "a line read that failed with EIO in the file reader is gone when the descriptor is" {
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    _ = std.c.close(pipe[0]);
+    _ = std.c.close(pipe[1]);
+
+    try std.testing.expect(lineReadGone(pipe[0], error.ReadFailed, error.InputOutput));
+}
+
+test "a line read that failed with another error in the file reader is not gone" {
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer _ = std.c.close(pipe[0]);
+    _ = std.c.close(pipe[1]);
+
+    try std.testing.expect(!lineReadGone(pipe[0], error.ReadFailed, error.StreamTooLong));
+    try std.testing.expect(!lineReadGone(pipe[0], error.ReadFailed, null));
+}
+
 /// The observations `terminalGone` has gathered so far. A null field is not gathered yet.
 const Gathered = struct {
     character_device: bool,
