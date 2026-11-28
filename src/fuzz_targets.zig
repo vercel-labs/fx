@@ -26,6 +26,7 @@ test {
     _ = @import("core/app/app_agents_runtime.zig");
     _ = @import("core/app/app_session_runtime.zig");
     _ = @import("core/cli/doctor_child_status.zig");
+    _ = @import("core/upgrade/update_target.zig");
     _ = @import("core/app/trace_report.zig");
     _ = @import("core/compactor/compactor.zig");
     _ = @import("core/app/host_record.zig");
@@ -98,10 +99,12 @@ test {
     _ = @import("ui/transcript/transcript_window_fuzz.zig");
     _ = @import("core/runner/vercel/vercel.zig");
     _ = @import("core/runner/config.zig");
+    _ = @import("core/runner/consent.zig");
     _ = @import("core/runner/vercel/api.zig");
     _ = @import("core/runner/vercel/bring_back.zig");
     _ = @import("core/runner/vercel/credentials.zig");
     _ = @import("core/runner/vercel/exec.zig");
     _ = @import("core/runner/vercel/isolated.zig");
     _ = @import("core/runner/vercel/sandbox.zig");
+    _ = @import("core/input/paste_framing.zig");
 }

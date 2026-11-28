@@ -915,7 +915,7 @@ describe("cli: closed terminal", () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-pty-")));
     const stderrPath = join(root, "stderr.log");
     const env: Record<string, string> = {};
-    for (const [k, v] of Object.entries({ ...process.env, ...opts.env })) {
+    for (const [k, v] of Object.entries(fxChildEnv(opts.env))) {
       if (v !== undefined) env[k] = v;
     }
     const proc = Bun.spawn(
@@ -1259,6 +1259,49 @@ describe("cli: closed terminal", () => {
         expect(result).toEqual({ status: 0, stderr: "" });
       } finally {
         cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "PTY helper strips ambient DEFAULT_UNSET_ENV_KEYS switches from fx",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-pty-env-isolation-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+      const gateway = startDynamicFakeGateway(async () => fakeGatewayFinalText("PTY_CLEAN_OK"));
+      const prevDurableFail = process.env.FX_TEST_FAIL_ON_DURABLE_MUTATION;
+      process.env.FX_TEST_FAIL_ON_DURABLE_MUTATION = "1";
+      try {
+        const result = await runInPty({
+          mode: "open",
+          argv: ["ask", "--json", "--auto", "Say hi."],
+          cwd: workspace,
+          env: {
+            HOME: home,
+            TERM: "xterm-256color",
+            AI_GATEWAY_API_KEY: "pty-env-key",
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          },
+        });
+        expect(result).toEqual({ status: 0, stderr: "" });
+      } finally {
+        if (prevDurableFail === undefined) delete process.env.FX_TEST_FAIL_ON_DURABLE_MUTATION;
+        else process.env.FX_TEST_FAIL_ON_DURABLE_MUTATION = prevDurableFail;
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
       }
     },
     TIMEOUT,
@@ -5523,9 +5566,23 @@ describe("cli: credits", () => {
       const home = createIsolatedTestHome();
       const workspace = join(home, "workspace");
       mkdirSync(workspace);
-      const gateway = startFakeGateway([fakeGatewayFinalText("CATALOG_PASS_ASK")], {
+      const tracePath = join(home, "title-trace.log");
+      let titleSent = false;
+      const gateway = startFakeGateway([
+        async () => {
+          const deadline = Date.now() + 10_000;
+          while (Date.now() < deadline) {
+            if (titleSent && existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=title_generation_done")) break;
+            await Bun.sleep(10);
+          }
+          return fakeGatewayFinalText("CATALOG_PASS_ASK");
+        },
+      ], {
         models: tokenPassCatalog(true),
-        titleResponses: [fakeGatewayFinalText("Catalog Pass Title")],
+        titleResponses: [() => {
+          titleSent = true;
+          return fakeGatewayFinalText("Catalog Pass Title");
+        }],
         usage: (url) => url.pathname === "/coding-agent/v1/credits" ? new Response("unavailable", { status: 503 }) : null,
       });
       try {
@@ -5541,6 +5598,8 @@ describe("cli: credits", () => {
             FX_GATEWAY_CHAT_URL: gateway.chatUrl,
             FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
             FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "session",
           },
           timeoutMs: TIMEOUT,
         });
@@ -5550,6 +5609,10 @@ describe("cli: credits", () => {
         // default, titles itself with a Token Pass model, and saves the answer.
         expect(gateway.requests.map((request) => request.headers.get("ai-language-model-id"))).toEqual(["deepseek/deepseek-v4.1-flash"]);
         expect(gateway.titleRequests.map((request) => request.headers.get("ai-language-model-id"))).toEqual(["zai/glm-5.3-flash"]);
+        expect(existsSync(tracePath)).toBe(true);
+        const trace = readFileSync(tracePath, "utf8");
+        expect(trace).toContain("event=title_generation_done status=generated");
+        expect(trace).not.toContain("reason=exit_no_wait");
         expect(Object.values(JSON.parse(readFileSync(join(home, ".fx", "token-pass.json"), "utf8")).teams)).toEqual(["has_pass"]);
       } finally {
         gateway.stop();
