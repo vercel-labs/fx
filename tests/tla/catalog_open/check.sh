@@ -21,4 +21,5 @@ CatalogOpen mutant-use-old NeverOlderThanADay
 CatalogOpen mutant-wait-with-catalog NeverWaitWithCatalog
 CatalogOpen mutant-saved-marks-answer SavedMarksNeverAnswer
 CatalogOpen mutant-skip-landed LandedTakenNext
+CatalogOpen mutant-save-before-land NeverWaitForSave
 EOF

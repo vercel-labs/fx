@@ -9,10 +9,11 @@
 (* A process starts its catalog load at start (ACP `initialize`). In       *)
 (* design "b" it first reads the saved file: one for its team that is not  *)
 (* older than a day answers at once, and a young one needs no load. A      *)
-(* load that fetches the team's catalog writes a temporary file and        *)
-(* renames it over the saved one before it ends. A request takes a load    *)
-(* that has ended, goes on with the catalog it holds while a load runs,    *)
-(* and waits only when it holds none. Design "a" reads and writes no file. *)
+(* load that fetches the team's catalog lands at once, then writes a       *)
+(* temporary file and renames it over the saved one before it ends. A      *)
+(* request takes a load that has landed, goes on with the catalog it holds *)
+(* while a load runs, and waits only when it holds none. Design "a" reads  *)
+(* and writes no file.                                                     *)
 (*                                                                         *)
 (* Mutants (design "b"):                                                   *)
 (*   "no-rename"          - the load writes the saved file in place.       *)
@@ -21,7 +22,8 @@
 (*   "wait-with-catalog"  - a request with a catalog waits for a load.     *)
 (*   "saved-marks-answer" - a saved catalog's Token Pass marks answer      *)
 (*                          for the team.                                  *)
-(*   "skip-landed"        - a request leaves a load that has ended.        *)
+(*   "skip-landed"        - a request leaves a load that has landed.       *)
+(*   "save-before-land"   - a load lands only after its save.              *)
 (***************************************************************************)
 EXTENDS Naturals
 
@@ -30,7 +32,9 @@ CONSTANTS Procs, Teams, MaxVersion, Design, Mutant
 Ages == {"young", "due", "old"}
 NextAge == [young |-> "due", due |-> "old", old |-> "old"]
 NoCatalog == [src |-> "none", team |-> "none", version |-> 0]
-LoadStates == {"none", "running", "saving", "renaming", "landed", "failed"}
+\* "saving": a load that waits for its save before it lands ("save-before-land").
+LoadStates == {"none", "running", "saving", "landed", "failed"}
+SaveStates == {"none", "writing", "renaming"}
 
 VARIABLES
     file,        \* the saved file: [present, whole, team, version, age]
@@ -39,6 +43,7 @@ VARIABLES
     team,        \* [Procs -> Teams]: its credential's team
     cat,         \* [Procs -> [src, team, version]]: the catalog it holds
     load,        \* [Procs -> LoadStates]
+    save,        \* [Procs -> SaveStates]: the save its load's thread runs
     loadVer,     \* [Procs -> 0..MaxVersion]: what its load fetched
     waiting,     \* [Procs -> BOOLEAN]: a request waits for the load
     warm,        \* [Procs -> BOOLEAN]: it started with a usable saved file
@@ -46,7 +51,7 @@ VARIABLES
     answer,      \* [Procs -> {"none", "fetched", "saved"}]: whose marks answered Token Pass
     stale        \* [Procs -> BOOLEAN]: a request after a load ended kept the older catalog
 
-vars == <<file, gw, up, team, cat, load, loadVer, waiting, warm, usedAge, answer, stale>>
+vars == <<file, gw, up, team, cat, load, save, loadVer, waiting, warm, usedAge, answer, stale>>
 
 TypeOK ==
     /\ file \in [present : BOOLEAN, whole : BOOLEAN, team : Teams \cup {"none"},
@@ -56,6 +61,7 @@ TypeOK ==
     /\ team \in [Procs -> Teams]
     /\ cat \in [Procs -> [src : {"none", "saved", "fetched"}, team : Teams \cup {"none"}, version : 0..MaxVersion]]
     /\ load \in [Procs -> LoadStates]
+    /\ save \in [Procs -> SaveStates]
     /\ loadVer \in [Procs -> 0..MaxVersion]
     /\ waiting \in [Procs -> BOOLEAN]
     /\ warm \in [Procs -> BOOLEAN]
@@ -72,6 +78,7 @@ Init ==
     /\ team \in [Procs -> Teams]
     /\ cat = [p \in Procs |-> NoCatalog]
     /\ load = [p \in Procs |-> "none"]
+    /\ save = [p \in Procs |-> "none"]
     /\ loadVer = [p \in Procs |-> 0]
     /\ waiting = [p \in Procs |-> FALSE]
     /\ warm = [p \in Procs |-> FALSE]
@@ -103,34 +110,42 @@ Start(p) ==
                 /\ usedAge' = [usedAge EXCEPT ![p] = "none"]
                 /\ load' = [load EXCEPT ![p] = "running"]
     /\ up' = [up EXCEPT ![p] = TRUE]
-    /\ UNCHANGED <<file, gw, loadVer, waiting, answer, stale>>
+    /\ UNCHANGED <<file, gw, save, loadVer, waiting, answer, stale>>
 
-\* The load's request answers with what AI Gateway serves now.
+\* The load's request answers with what AI Gateway serves now. In design
+\* "b" the catalog lands at once and the load's thread then saves it. One
+\* save at a time per process: a later load fetches after the earlier one's
+\* save, which in fx only orders two renames that each replace the file whole.
 Fetched(p) ==
-    /\ up[p] /\ load[p] = "running"
+    /\ up[p] /\ load[p] = "running" /\ save[p] = "none"
     /\ loadVer' = [loadVer EXCEPT ![p] = gw]
-    /\ load' = [load EXCEPT ![p] = IF Design = "b" THEN "saving" ELSE "landed"]
+    /\ IF Design = "b"
+       THEN /\ save' = [save EXCEPT ![p] = "writing"]
+            /\ load' = [load EXCEPT ![p] = IF Mutant = "save-before-land" THEN "saving" ELSE "landed"]
+       ELSE /\ load' = [load EXCEPT ![p] = "landed"]
+            /\ UNCHANGED save
     /\ UNCHANGED <<file, gw, up, team, cat, waiting, warm, usedAge, answer, stale>>
 
 FetchFailed(p) ==
     /\ up[p] /\ load[p] = "running"
     /\ load' = [load EXCEPT ![p] = "failed"]
-    /\ UNCHANGED <<file, gw, up, team, cat, loadVer, waiting, warm, usedAge, answer, stale>>
+    /\ UNCHANGED <<file, gw, up, team, cat, save, loadVer, waiting, warm, usedAge, answer, stale>>
 
 \* durableReplaceVerified writes a temporary file of its own first.
 WriteTemp(p) ==
-    /\ up[p] /\ load[p] = "saving"
+    /\ up[p] /\ save[p] = "writing"
     /\ IF Mutant = "no-rename"
        THEN file' = [file EXCEPT !.present = TRUE, !.whole = FALSE]
        ELSE UNCHANGED file
-    /\ load' = [load EXCEPT ![p] = "renaming"]
-    /\ UNCHANGED <<gw, up, team, cat, loadVer, waiting, warm, usedAge, answer, stale>>
+    /\ save' = [save EXCEPT ![p] = "renaming"]
+    /\ UNCHANGED <<gw, up, team, cat, load, loadVer, waiting, warm, usedAge, answer, stale>>
 
-\* The rename replaces the file whole, and the load ends after it.
+\* The rename replaces the file whole, and the load's thread ends after it.
 Rename(p) ==
-    /\ up[p] /\ load[p] = "renaming"
+    /\ up[p] /\ save[p] = "renaming"
     /\ file' = [present |-> TRUE, whole |-> TRUE, team |-> team[p], version |-> loadVer[p], age |-> "young"]
-    /\ load' = [load EXCEPT ![p] = "landed"]
+    /\ save' = [save EXCEPT ![p] = "none"]
+    /\ load' = [load EXCEPT ![p] = IF load[p] = "saving" THEN "landed" ELSE load[p]]
     /\ UNCHANGED <<gw, up, team, cat, loadVer, waiting, warm, usedAge, answer, stale>>
 
 \* saved_catalog_plan.request for a request that reads the catalog:
@@ -146,7 +161,7 @@ Request(p) ==
             /\ load' = [load EXCEPT ![p] = "none"]
             /\ UNCHANGED <<cat, waiting>>
        ELSE IF cat[p].src # "none"
-       THEN IF Mutant = "wait-with-catalog" /\ load[p] \in {"running", "saving", "renaming"}
+       THEN IF Mutant = "wait-with-catalog" /\ load[p] \in {"running", "saving"}
             THEN /\ waiting' = [waiting EXCEPT ![p] = TRUE]
                  /\ UNCHANGED <<cat, load>>
             ELSE \* Go on; a due catalog starts a load in the background.
@@ -158,7 +173,7 @@ Request(p) ==
             /\ load' = [load EXCEPT ![p] = IF load[p] = "none" THEN "running" ELSE load[p]]
             /\ UNCHANGED cat
     /\ stale' = [stale EXCEPT ![p] = stale[p] \/ (load[p] = "landed" /\ cat'[p].version < loadVer[p])]
-    /\ UNCHANGED <<file, gw, up, team, loadVer, warm, usedAge, answer>>
+    /\ UNCHANGED <<file, gw, up, team, save, loadVer, warm, usedAge, answer>>
 
 \* A waiting request ends when the load ends, either way.
 Served(p) ==
@@ -168,14 +183,14 @@ Served(p) ==
                                  ELSE cat[p]]
     /\ load' = [load EXCEPT ![p] = "none"]
     /\ waiting' = [waiting EXCEPT ![p] = FALSE]
-    /\ UNCHANGED <<file, gw, up, team, loadVer, warm, usedAge, answer, stale>>
+    /\ UNCHANGED <<file, gw, up, team, save, loadVer, warm, usedAge, answer, stale>>
 
 \* token_pass_team.catalogAnswers: only a fetched catalog's marks answer.
 MarksAnswer(p) ==
     /\ up[p] /\ answer[p] = "none" /\ cat[p].src # "none"
     /\ cat[p].src = "fetched" \/ Mutant = "saved-marks-answer"
     /\ answer' = [answer EXCEPT ![p] = cat[p].src]
-    /\ UNCHANGED <<file, gw, up, team, cat, load, loadVer, waiting, warm, usedAge, stale>>
+    /\ UNCHANGED <<file, gw, up, team, cat, load, save, loadVer, waiting, warm, usedAge, stale>>
 
 \* kill -9 at any step: the saved file stays as it is, and a temporary file
 \* written before the rename is left beside it.
@@ -184,6 +199,7 @@ Crash(p) ==
     /\ up' = [up EXCEPT ![p] = FALSE]
     /\ cat' = [cat EXCEPT ![p] = NoCatalog]
     /\ load' = [load EXCEPT ![p] = "none"]
+    /\ save' = [save EXCEPT ![p] = "none"]
     /\ loadVer' = [loadVer EXCEPT ![p] = 0]
     /\ waiting' = [waiting EXCEPT ![p] = FALSE]
     /\ warm' = [warm EXCEPT ![p] = FALSE]
@@ -195,12 +211,12 @@ Crash(p) ==
 Age ==
     /\ file.present /\ file.age # "old"
     /\ file' = [file EXCEPT !.age = NextAge[file.age]]
-    /\ UNCHANGED <<gw, up, team, cat, load, loadVer, waiting, warm, usedAge, answer, stale>>
+    /\ UNCHANGED <<gw, up, team, cat, load, save, loadVer, waiting, warm, usedAge, answer, stale>>
 
 CatalogChanges ==
     /\ gw < MaxVersion
     /\ gw' = gw + 1
-    /\ UNCHANGED <<file, up, team, cat, load, loadVer, waiting, warm, usedAge, answer, stale>>
+    /\ UNCHANGED <<file, up, team, cat, load, save, loadVer, waiting, warm, usedAge, answer, stale>>
 
 Next ==
     \/ \E p \in Procs :
@@ -237,8 +253,11 @@ WarmStartNeverWaits == \A p \in Procs : waiting[p] => ~warm[p]
 \* A saved catalog's Token Pass marks never answer for the team.
 SavedMarksNeverAnswer == \A p \in Procs : answer[p] # "saved"
 
-\* The first request after a load ends takes its catalog.
+\* The first request after a load lands takes its catalog.
 LandedTakenNext == \A p \in Procs : ~stale[p]
+
+\* A request that waits for a load never waits for that load's save.
+NeverWaitForSave == \A p \in Procs : waiting[p] /\ save[p] # "none" => load[p] \in {"landed", "failed"}
 
 \* A waiting request ends.
 WaitEnds == \A p \in Procs : waiting[p] ~> ~waiting[p]
