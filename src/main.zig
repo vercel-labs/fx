@@ -9372,28 +9372,34 @@ test "subagents' workers and main's worker add approvals while main's worker and
         }
     };
     var race = Race{ .app = app };
-    const first_writer = try std.Thread.spawn(.{}, Race.write, .{ &race, &first.agent, "a" });
-    const second_writer = try std.Thread.spawn(.{}, Race.write, .{ &race, &second.agent, "b" });
-    // Main's worker writes its own answers, each at once. Main's thread writes
-    // the same answers below, as it does when it handles the events that carry
-    // them.
-    const main_writer = try std.Thread.spawn(.{}, Race.write, .{ &race, &app.main_agent, "m" });
-    const worker_reader = try std.Thread.spawn(.{}, Race.readAsWorker, .{&race});
-    const main_reader = try std.Thread.spawn(.{}, Race.readAsMainThread, .{&race});
-    const display_reader = try std.Thread.spawn(.{}, Race.readForDisplay, .{&race});
-    // Main's thread handles the events for main's own answers meanwhile: the
-    // same approvals its worker has written, which add no second row.
-    for (0..Race.approvals) |i| {
-        var buf: [16]u8 = undefined;
-        const target = try std.mem.print(&buf, "m-{d}", .{i});
-        try Permission.allowForSession(app, &app.main_agent, "skill", target, 0);
+    // Every thread joins once when this block ends, so a failing assertion
+    // below cannot join one twice. The three writers decrement `writers_left`
+    // themselves and every reader starts only after all three, so a started
+    // reader always sees it reach zero and a join cannot hang.
+    {
+        const first_writer = try std.Thread.spawn(.{}, Race.write, .{ &race, &first.agent, "a" });
+        defer first_writer.join();
+        const second_writer = try std.Thread.spawn(.{}, Race.write, .{ &race, &second.agent, "b" });
+        defer second_writer.join();
+        // Main's worker writes its own answers, each at once. Main's thread writes
+        // the same answers below, as it does when it handles the events that carry
+        // them.
+        const main_writer = try std.Thread.spawn(.{}, Race.write, .{ &race, &app.main_agent, "m" });
+        defer main_writer.join();
+        const worker_reader = try std.Thread.spawn(.{}, Race.readAsWorker, .{&race});
+        defer worker_reader.join();
+        const main_reader = try std.Thread.spawn(.{}, Race.readAsMainThread, .{&race});
+        defer main_reader.join();
+        const display_reader = try std.Thread.spawn(.{}, Race.readForDisplay, .{&race});
+        defer display_reader.join();
+        // Main's thread handles the events for main's own answers meanwhile: the
+        // same approvals its worker has written, which add no second row.
+        for (0..Race.approvals) |i| {
+            var buf: [16]u8 = undefined;
+            const target = try std.mem.print(&buf, "m-{d}", .{i});
+            try Permission.allowForSession(app, &app.main_agent, "skill", target, 0);
+        }
     }
-    first_writer.join();
-    second_writer.join();
-    main_writer.join();
-    worker_reader.join();
-    main_reader.join();
-    display_reader.join();
 
     try std.testing.expectEqual(@as(u32, 0), race.torn.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 3 * Race.approvals), grantCount(app, &app.main_agent));

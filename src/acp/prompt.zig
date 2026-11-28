@@ -5767,12 +5767,14 @@ test "a refresh and a tool call share the server's sign-in" {
     var calls = std.atomic.Value(usize).init(0);
     var adopted = std.atomic.Value(usize).init(0);
     var failures = std.atomic.Value(usize).init(0);
-    const caller = try std.Thread.spawn(.{}, Caller.run, .{ &ctx, alloc, &calls, &failures });
-    // A failed second spawn must not free the state the caller reads.
-    errdefer caller.join();
-    const adopter = try std.Thread.spawn(.{}, Adopter.run, .{ &state, alloc, &adopted, &failures });
-    caller.join();
-    adopter.join();
+    // Both threads join once when this block ends, so a failing assertion
+    // below cannot join one twice.
+    {
+        const caller = try std.Thread.spawn(.{}, Caller.run, .{ &ctx, alloc, &calls, &failures });
+        defer caller.join();
+        const adopter = try std.Thread.spawn(.{}, Adopter.run, .{ &state, alloc, &adopted, &failures });
+        defer adopter.join();
+    }
     // Both threads ran every round without a failure, so neither stopped early.
     try std.testing.expectEqual(Caller.rounds, calls.load(.monotonic));
     try std.testing.expectEqual(Adopter.rounds, adopted.load(.monotonic));
@@ -7033,7 +7035,7 @@ const SignInRace = struct {
         var number: u32 = 1;
         while (number <= self.publishes) : (number += 1) {
             publish(self.state, number) catch return;
-            _ = self.published.fetchAdd(1, .monotonic);
+            _ = self.published.fetchAdd(1, .release);
         }
     }
 
@@ -7080,12 +7082,14 @@ test "ACP turn sign-in is one whole credential while a refresh publishes beside 
     try SignInRace.publish(&state, 0);
 
     var race: SignInRace = .{ .state = &state, .publishes = 4000, .rounds = 4000 };
-    const publisher = try std.Thread.spawn(.{}, SignInRace.runPublisher, .{&race});
-    // A failed second spawn must not free the state the publisher writes.
-    errdefer publisher.join();
-    const capturer = try std.Thread.spawn(.{}, SignInRace.runCapturer, .{&race});
-    publisher.join();
-    capturer.join();
+    // Both threads join once when this block ends, so a failing assertion
+    // below cannot join one twice.
+    {
+        const publisher = try std.Thread.spawn(.{}, SignInRace.runPublisher, .{&race});
+        defer publisher.join();
+        const capturer = try std.Thread.spawn(.{}, SignInRace.runCapturer, .{&race});
+        defer capturer.join();
+    }
 
     // Both threads ran every round, so neither finished before it began, and no
     // capture between two publishes was torn.
