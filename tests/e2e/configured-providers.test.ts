@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { copyFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv, REPO_ROOT, runFx } from "../evals/eval-helpers";
 import { completion, neverAnswers, stallsAfterFirstChunk, toolCompletion, createConfiguredProviderFixture as fixture } from "./fixtures/chat-completions";
@@ -1732,4 +1733,55 @@ describe("custom connection errors name the setting", () => {
       expect(f.requests[1].headers["x-org"]).toBe("org-fixture-123");
     } finally { f.close(); }
   }, 30000);
+});
+
+/** A private CA and a 127.0.0.1 server certificate it signs, made with openssl. */
+function makePrivateCa(dir: string) {
+  const run = (args: string[]) => {
+    const result = Bun.spawnSync(["openssl", ...args], { cwd: dir, stderr: "pipe" });
+    if (result.exitCode !== 0) throw new Error(`openssl ${args[0]} failed: ${result.stderr.toString()}`);
+  };
+  writeFileSync(join(dir, "san.cnf"), "subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n");
+  run(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "ca.key", "-days", "2", "-subj", "/CN=fx e2e private CA", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-out", "ca.pem"]);
+  run(["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "server.key", "-subj", "/CN=127.0.0.1", "-out", "server.csr"]);
+  run(["x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-days", "2", "-extfile", "san.cnf", "-out", "server.pem"]);
+  return { caPath: join(dir, "ca.pem"), cert: readFileSync(join(dir, "server.pem"), "utf8"), key: readFileSync(join(dir, "server.key"), "utf8") };
+}
+
+describe("custom connection behind a private CA", () => {
+  test("reaches an HTTPS server only through the CA in SSL_CERT_FILE", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fx-private-ca-"));
+    const pki = makePrivateCa(dir);
+    const served: string[] = [];
+    const tls = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { cert: pki.cert, key: pki.key },
+      async fetch(request) {
+        const body = await request.json();
+        served.push(new URL(request.url).pathname);
+        return completion(body.model, "private CA reply");
+      },
+    });
+    const f = fixture();
+    f.settings.providers.local.base_url = `https://127.0.0.1:${tls.port}/v1`;
+    f.save();
+    const ask = (env: Record<string, string | undefined>, timeoutMs = 60000) =>
+      runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: { ...f.env, ...env }, timeoutMs });
+    try {
+      // Without the CA the handshake never completes, so fx retries until the
+      // run is stopped, and the server never receives a request.
+      const untrusted = await ask({ SSL_CERT_FILE: undefined }, 10000);
+      expect(untrusted.code).not.toBe(0);
+      expect(served).toEqual([]);
+      const trusted = await ask({ SSL_CERT_FILE: pki.caPath });
+      if (trusted.code !== 0) throw new Error(trusted.stdout + trusted.stderr);
+      expect(JSON.parse(trusted.stdout).output).toBe("private CA reply");
+      expect(served).toEqual(["/v1/chat/completions"]);
+    } finally {
+      tls.stop(true);
+      f.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 150000);
 });

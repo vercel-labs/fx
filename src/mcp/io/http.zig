@@ -31,7 +31,12 @@ pub const Options = struct {
     /// sat idle without either end hearing of it, and a request sent on it
     /// would wait out its timeout.
     max_idle_ms: u32 = 60_000,
+    /// Loads the client's trusted roots before a TLS request, supplied by
+    /// the host. Null uses std's system store alone.
+    prepare_tls: ?PrepareTls = null,
 };
+
+pub const PrepareTls = *const fn (*std.http.Client, std.Uri) anyerror!void;
 
 pub const Method = enum { post, get, delete };
 
@@ -506,6 +511,11 @@ pub const Client = struct {
     /// connection it failed on is closed, where `std.http` would keep it for
     /// the next request to fail on too. Null when it couldn't go out.
     fn openSent(c: *Client, method: Method, uri: std.Uri, options: std.http.Client.RequestOptions, body: ?[]u8) Io.Cancelable!?std.http.Client.Request {
+        // Before any kept connection is taken, so a failure leaves none to release.
+        if (c.options.prepare_tls) |prepare| prepare(&c.http, uri) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return null,
+        };
         var fresh = false;
         while (true) {
             var with = options;

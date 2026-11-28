@@ -515,6 +515,7 @@ pub fn plainErrorText(raw: []const u8, buf: []u8) []const u8 {
         .{ "ConnectionSetupTimedOut", "connection took too long to open" },
         .{ "TlsInitializationFailed", "couldn't make a secure connection" },
         .{ "CertificateBundleLoadFailure", "couldn't load trusted certificates" },
+        .{ "SslCertFileUnusable", "SSL_CERT_FILE is set but could not be read or has no certificate" },
         .{ "Timeout", "timed out" },
         .{ "StreamStalled", "stream stalled" },
         .{ "UnknownHostName", "cannot resolve host" },
