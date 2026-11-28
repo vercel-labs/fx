@@ -61,11 +61,6 @@ fn field(value: std.json.Value, name: []const u8) ?std.json.Value {
     return value.object.get(name);
 }
 
-fn stringField(value: std.json.Value, name: []const u8) ?[]const u8 {
-    const found = field(value, name) orelse return null;
-    return if (found == .string) found.string else null;
-}
-
 /// Returns the field `field_name` of `value`, which is parsed from `file_name`. A missing field
 /// prints both names before the test fails, so the failure says what to fix.
 fn requireField(value: std.json.Value, file_name: []const u8, field_name: []const u8) !std.json.Value {
@@ -281,15 +276,15 @@ test "the name patterns in sh-fx.schema.json equal this file's pattern constants
             std.debug.print("sh-fx.schema.json has no {s} type\n", .{expected.type_name});
             return error.TestUnexpectedResult;
         };
-        try std.testing.expectEqualStrings("string", stringField(def, "type") orelse "");
-        try std.testing.expectEqualStrings(expected.pattern, stringField(def, "pattern") orelse "");
+        try std.testing.expectEqualStrings("string", try requireStringField(def, fx_schema.path, "type"));
+        try std.testing.expectEqualStrings(expected.pattern, try requireStringField(def, fx_schema.path, "pattern"));
     }
 }
 
 /// Checks one entry of a capability map: a `$ref` to the `Capability` type.
 fn expectCapabilityValue(value: std.json.Value) !void {
     try std.testing.expect(value == .object);
-    try std.testing.expectEqualStrings("#/$defs/Capability", stringField(value, "$ref") orelse "");
+    try std.testing.expectEqualStrings("#/$defs/Capability", try requireStringField(value, fx_schema.path, "$ref"));
 }
 
 /// Reports whether a schema object closes its keys to every name it does not list: `additionalProperties`
@@ -306,7 +301,7 @@ test "the capability maps in sh-fx.schema.json check sh.fx keys and leave other 
 
     for ([_][]const u8{ "AgentCapabilitiesMeta", "ClientCapabilitiesMeta" }) |type_name| {
         const def = try requireField(defs, fx_schema.path, type_name);
-        try std.testing.expectEqualStrings("object", stringField(def, "type") orelse "");
+        try std.testing.expectEqualStrings("object", try requireStringField(def, fx_schema.path, "type"));
         if (closesOtherKeys(def)) {
             std.debug.print("{s} sets additionalProperties to false, which rejects other vendors' keys\n", .{type_name});
             return error.TestUnexpectedResult;
@@ -322,8 +317,8 @@ test "the capability maps in sh-fx.schema.json check sh.fx keys and leave other 
         }
 
         const property_names = try requireField(def, fx_schema.path, "propertyNames");
-        const if_pattern = stringField(field(property_names, "if") orelse .null, "pattern") orelse "";
-        const then_pattern = stringField(field(property_names, "then") orelse .null, "pattern") orelse "";
+        const if_pattern = try requireStringField(try requireField(property_names, fx_schema.path, "if"), fx_schema.path, "pattern");
+        const then_pattern = try requireStringField(try requireField(property_names, fx_schema.path, "then"), fx_schema.path, "pattern");
         try std.testing.expectEqualStrings("^sh\\.fx/", if_pattern);
         try std.testing.expectEqualStrings(key_name_pattern, then_pattern);
 
@@ -333,7 +328,7 @@ test "the capability maps in sh-fx.schema.json check sh.fx keys and leave other 
         try expectCapabilityValue(pattern_properties.object.values()[0]);
     }
     const capability = try requireField(defs, fx_schema.path, "Capability");
-    try std.testing.expectEqualStrings("object", stringField(capability, "type") orelse "");
+    try std.testing.expectEqualStrings("object", try requireStringField(capability, fx_schema.path, "type"));
     if (closesOtherKeys(capability)) {
         std.debug.print("Capability sets additionalProperties to false, which rejects the optional fields a capability may grow\n", .{});
         return error.TestUnexpectedResult;
