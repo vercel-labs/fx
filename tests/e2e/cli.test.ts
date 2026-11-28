@@ -9012,7 +9012,6 @@ describe("cli: ask stream events", () => {
       writeFileSync(join(workspace, "q.txt"), "hello\n");
       const outPath = join(home, "out.txt");
       const errPath = join(home, "err.txt");
-      const tracePath = join(home, "trace-pipe.log");
       const gateway = startFakeGateway([
         fakeGatewaySse([
           { type: "tool-input-start", id: "c1", toolName: "read_file" },
@@ -9028,22 +9027,18 @@ describe("cli: ask stream events", () => {
           FX_GATEWAY_BASE_URL: gateway.baseUrl,
           FX_GATEWAY_CHAT_URL: gateway.chatUrl,
           FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TRACE_STDERR: "1",
           FX_TRACE_SCOPES: "cli_ask,core",
         });
         const pyScript = [
-          "import os, resource, signal, subprocess, sys",
-          "r_fd, w_fd = os.pipe()",
-          "os.set_inheritable(w_fd, True)",
-          "env = dict(os.environ)",
-          "env['FX_TRACE_LOG'] = f'/dev/fd/{w_fd}'",
+          "import resource, signal, subprocess, sys",
           "def limit():",
           "    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)",
           "    resource.setrlimit(resource.RLIMIT_FSIZE, (150, 150))",
-          "p = subprocess.Popen(sys.argv[4:], env=env, stdout=open(sys.argv[1], 'wb'), stderr=open(sys.argv[2], 'wb'), pass_fds=(w_fd,), preexec_fn=limit)",
-          "os.close(w_fd)",
-          "trace_bytes = os.fdopen(r_fd, 'rb').read()",
-          "open(sys.argv[3], 'wb').write(trace_bytes)",
-          "sys.exit(p.wait())",
+          "p = subprocess.Popen(sys.argv[3:], stdout=open(sys.argv[1], 'wb'), stderr=subprocess.PIPE, preexec_fn=limit)",
+          "_, stderr_bytes = p.communicate()",
+          "open(sys.argv[2], 'wb').write(stderr_bytes)",
+          "sys.exit(p.returncode)",
         ].join("\n");
         const proc = Bun.spawn(
           [
@@ -9052,7 +9047,6 @@ describe("cli: ask stream events", () => {
             pyScript,
             outPath,
             errPath,
-            tracePath,
             FX_BIN,
             "ask",
             "--stream-events",
@@ -9066,10 +9060,10 @@ describe("cli: ask stream events", () => {
         );
         const exitCode = await proc.exited;
         expect(exitCode).toBe(1);
-        expect(readFileSync(errPath, "utf8")).toContain("couldn't write the output");
-        const trace = readFileSync(tracePath, "utf8");
-        expect(trace.match(/ask output write failed/g)?.length).toBe(1);
-        expect(trace.match(/stream result dropped reason=OutputWriteFailed/g)?.length).toBe(1);
+        const stderr = readFileSync(errPath, "utf8");
+        expect(stderr).toContain("couldn't write the output");
+        expect(stderr.match(/ask output write failed/g)?.length).toBe(1);
+        expect(stderr.match(/stream result dropped reason=OutputWriteFailed/g)?.length).toBe(1);
       } finally {
         gateway.stop();
         cleanupIsolatedTestHome(home);
