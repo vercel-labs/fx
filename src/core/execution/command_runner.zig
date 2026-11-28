@@ -4046,16 +4046,16 @@ fn collectSpawnedProcess(
             .output_incomplete = true,
         };
     }
-    if (process_notified) {
-        if (cfg.on_process_exited) |cb| cb(cfg.process_observer_ctx);
-        process_notified = false;
-    }
     const status = try waitForCollectedProcess(
         &observer,
         collected_output.source,
         process_group_id,
         leader_status,
     );
+    if (process_notified) {
+        if (cfg.on_process_exited) |cb| cb(cfg.process_observer_ctx);
+        process_notified = false;
+    }
     wait_pending = false;
     var output_incomplete = collected_output.output_incomplete;
     if (io_mod.getenv("FX_TEST_COMMAND_OUTPUT_INCOMPLETE_AFTER_EXIT") != null) {
