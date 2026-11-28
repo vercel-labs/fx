@@ -395,8 +395,8 @@ test "every $ref in sh-fx.schema.json names a type that exists" {
     defer fx.deinit();
     const acp = try parseSpecFile(acp_schema);
     defer acp.deinit();
-    const fx_defs = field(fx.value, "$defs") orelse return error.TestUnexpectedResult;
-    const acp_defs = field(acp.value, "$defs") orelse return error.TestUnexpectedResult;
+    const fx_defs = try requireField(fx.value, fx_schema.path, "$defs");
+    const acp_defs = try requireField(acp.value, acp_schema.path, "$defs");
     var refs: usize = 0;
     try checkRefs(fx.value, fx_defs, acp_defs, &refs);
     try std.testing.expect(refs > 0);
@@ -1146,7 +1146,7 @@ test "the Schema section lists each type of sh-fx.schema.json once" {
     };
     const parsed = try parseSpecFile(fx_schema);
     defer parsed.deinit();
-    const defs = field(parsed.value, "$defs") orelse return error.TestUnexpectedResult;
+    const defs = try requireField(parsed.value, fx_schema.path, "$defs");
 
     var listed: [64][]const u8 = undefined;
     var count: usize = 0;
@@ -1204,7 +1204,7 @@ fn tableValues(doc: []const u8, comptime header: []const u8, out: [][]const u8) 
 test "the steering tables give the values of the schema's delivery types" {
     const parsed = try parseSpecFile(fx_schema);
     defer parsed.deinit();
-    const defs = field(parsed.value, "$defs") orelse return error.TestUnexpectedResult;
+    const defs = try requireField(parsed.value, fx_schema.path, "$defs");
     const tables = .{
         .{ "| `sh.fx/delivery` |", "PromptDelivery" },
         .{ "| `sh.fx/steeringDelivery` |", "SteeringDelivery" },
@@ -1212,8 +1212,8 @@ test "the steering tables give the values of the schema's delivery types" {
     inline for (tables) |table| {
         var buffer: [16][]const u8 = undefined;
         const values = try tableValues(fx_spec.bytes, table[0], &buffer);
-        const def = field(defs, table[1]) orelse return error.TestUnexpectedResult;
-        const want = field(def, "enum") orelse return error.TestUnexpectedResult;
+        const def = try requireField(defs, fx_schema.path, table[1]);
+        const want = try requireField(def, fx_schema.path, "enum");
         try std.testing.expect(want == .array);
         if (want.array.items.len != values.len) {
             std.debug.print("the table under {s} gives {d} values, and {s} has {d}\n", .{ table[0], values.len, table[1], want.array.items.len });
@@ -1231,8 +1231,8 @@ test "checkRefs accepts a $ref to a type that exists and counts it" {
     defer fx.deinit();
     const acp = try parseSpecFile(acp_schema);
     defer acp.deinit();
-    const fx_defs = field(fx.value, "$defs") orelse return error.TestUnexpectedResult;
-    const acp_defs = field(acp.value, "$defs") orelse return error.TestUnexpectedResult;
+    const fx_defs = try requireField(fx.value, fx_schema.path, "$defs");
+    const acp_defs = try requireField(acp.value, acp_schema.path, "$defs");
     const doc = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"$ref\": \"#/$defs/Capability\"}", .{});
     defer doc.deinit();
     var refs: usize = 0;
@@ -1245,8 +1245,8 @@ test "checkRefs fails on a $ref to a type that does not exist" {
     defer fx.deinit();
     const acp = try parseSpecFile(acp_schema);
     defer acp.deinit();
-    const fx_defs = field(fx.value, "$defs") orelse return error.TestUnexpectedResult;
-    const acp_defs = field(acp.value, "$defs") orelse return error.TestUnexpectedResult;
+    const fx_defs = try requireField(fx.value, fx_schema.path, "$defs");
+    const acp_defs = try requireField(acp.value, acp_schema.path, "$defs");
     for ([_][]const u8{
         "{\"$ref\": \"#/$defs/NoSuchType\"}",
         "{\"$ref\": \"acp/v1/schema.json#/$defs/NoSuchType\"}",
