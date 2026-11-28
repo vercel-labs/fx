@@ -679,6 +679,8 @@ class AcpClient {
   private pendingSessionTargets = new Map<number | string, string>();
   private pendingNewSessions = new Set<number | string>();
   readonly rawLines: string[] = [];
+  /// Woken on each chunk read from stdout, so a wait resumes on the line, not on a timer.
+  private arrivals = new Set<() => void>();
   private permissionOptionId: "allow_once" | "allow_always" | "reject_once" = "reject_once";
   private elicitationHandler?: (
     params: Record<string, unknown>,
@@ -699,6 +701,7 @@ class AcpClient {
           this.queue.push(line);
         }
       }
+      for (const wake of [...this.arrivals]) wake();
     });
     proc.stderr!.on("data", (chunk: Buffer) => { this._stderrChunks.push(chunk); });
     proc.on("close", () => { this._closed = true; });
@@ -801,6 +804,25 @@ class AcpClient {
 
   endStdin(): void {
     this.proc.stdin!.end();
+  }
+
+  /// Resolves when a line that is already read, or one read later, matches. The timer is only
+  /// the deadline: a line that never comes fails the test with its message instead of hanging.
+  waitForRawLine(matches: (line: string) => boolean, timeoutMs: number): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const check = () => {
+        if (!this.rawLines.some(matches)) return;
+        clearTimeout(deadline);
+        this.arrivals.delete(check);
+        resolve();
+      };
+      const deadline = setTimeout(() => {
+        this.arrivals.delete(check);
+        reject(new Error(`no matching line from fx acp after ${timeoutMs} ms`));
+      }, timeoutMs);
+      this.arrivals.add(check);
+      check();
+    });
   }
 
   async readLine(timeoutMs = 10_000): Promise<object> {
@@ -16031,6 +16053,67 @@ test("ACP history pages: a reply past the page is cut at a paragraph start, and 
   }
 }, 180000);
 
+// The last reply is past the newest page's 64 KiB but inside an older page's 256 KiB, so the
+// newest page cuts it and the next page must send only the part before the cut.
+test("ACP history pages: a multi-turn chat whose last reply is over one newest page joins back into the whole history", async () => {
+  const long = historyParagraphs("long", 50, 4000);
+  const { fixture, sessionId } = await savedHistoryChat(["first reply", "second reply", long]);
+  try {
+    const whole = await loadHistoryChat(fixture, sessionId);
+    const wholeHistory = historyOf(whole.updates);
+    await whole.client.close();
+    const paged = await loadHistoryChat(fixture, sessionId, { fx: { historyPages: true } });
+    try {
+      let cursor = paged.loaded.result._meta.fx.historyCursor;
+      expect(cursor.part).toBeGreaterThan(0);
+      let shown = historyOf(paged.updates.slice(0, newestEnd(paged.updates)));
+      let pages = 0;
+      while (cursor) {
+        const page = await paged.client.request("_fx/session/history", { sessionId, cursor }, 600 + pages) as any;
+        if (page.error) throw new Error(JSON.stringify(page.error));
+        const updates = historyOf(page.result.updates);
+        if (page.result.continues) {
+          const last = updates[updates.length - 1];
+          const below = shown[0];
+          expect(last.sessionUpdate).toBe("agent_message_chunk");
+          expect(below.sessionUpdate).toBe("agent_message_chunk");
+          shown = [...updates.slice(0, -1), { ...last, content: { ...last.content, text: last.content.text + below.content.text } }, ...shown.slice(1)];
+        } else shown = [...updates, ...shown];
+        cursor = page.result.cursor;
+        pages += 1;
+        expect(pages).toBeLessThan(20);
+      }
+      expect(pages).toBeGreaterThan(0);
+      expect(shown).toEqual(wholeHistory);
+    } finally {
+      await paged.client.close();
+    }
+  } finally {
+    fixture.close();
+  }
+}, 180000);
+
+test("ACP history pages: a cursor whose part is past the reply is refused", async () => {
+  const { fixture, sessionId } = await savedHistoryChat(["short reply", historyParagraphs("huge", 60, 5000)]);
+  try {
+    const paged = await loadHistoryChat(fixture, sessionId, { fx: { historyPages: true } });
+    try {
+      const cursor = paged.loaded.result._meta.fx.historyCursor;
+      const far = await paged.client.request("_fx/session/history", { sessionId, cursor: { ...cursor, part: 2 ** 62 } }, 700) as any;
+      expect(far.error?.code).toBe(-32602);
+      expect(far.error?.message).toBe("Unknown history cursor");
+      const beyond = await paged.client.request("_fx/session/history", { sessionId, cursor: { ...cursor, part: 2 ** 40 } }, 701) as any;
+      expect(beyond.error?.code).toBe(-32602);
+      const valid = await paged.client.request("_fx/session/history", { sessionId, cursor }, 702) as any;
+      expect(valid.error).toBeUndefined();
+    } finally {
+      await paged.client.close();
+    }
+  } finally {
+    fixture.close();
+  }
+}, 180000);
+
 test("ACP history pages: a page is answered while a turn runs, and an unknown cursor is refused", async () => {
   let release: () => void = () => {};
   const held = new Promise<void>((resolve) => { release = resolve; });
@@ -16048,8 +16131,7 @@ test("ACP history pages: a page is answered while a turn runs, and an unknown cu
       // The turn is still waiting for its reply, so the page came first.
       expect(paged.client.rawLines.some((line) => JSON.parse(line).id === 300)).toBe(false);
       release();
-      const deadline = Date.now() + TIMEOUT;
-      while (!paged.client.rawLines.some((line) => JSON.parse(line).id === 300) && Date.now() < deadline) await Bun.sleep(50);
+      await paged.client.waitForRawLine((line) => JSON.parse(line).id === 300, TIMEOUT);
       const done = paged.client.rawLines.map((line) => JSON.parse(line)).find((m: any) => m.id === 300);
       expect(done?.result?.stopReason).toBe("end_turn");
 

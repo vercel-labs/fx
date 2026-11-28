@@ -42,6 +42,8 @@ class Acp {
   private nextId = 1;
   private stderrText = "";
   private readonly exited: Promise<number | null>;
+  /// Woken on each chunk read from stdout, so an answer is awaited, not polled for.
+  private readonly arrivals = new Set<() => void>();
 
   constructor(bin: string, cwd: string, env: Record<string, string>) {
     this.proc = spawn(bin, ["acp"], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
@@ -50,6 +52,7 @@ class Acp {
       const parts = this.buffer.split("\n");
       this.buffer = parts.pop() ?? "";
       for (const part of parts) if (part.trim()) this.lines.push(JSON.parse(part));
+      for (const wake of [...this.arrivals]) wake();
     });
     this.proc.stderr!.on("data", (chunk: Buffer) => (this.stderrText += chunk.toString("utf8")));
     this.exited = new Promise((resolve) => this.proc.on("close", (code) => resolve(code)));
@@ -70,9 +73,25 @@ class Acp {
         if (found.error) throw new Error(`request ${id} failed: ${JSON.stringify(found.error)}\n${this.stderrText}`);
         return found.result;
       }
-      if (Date.now() > deadline) throw new Error(`no answer to request ${id} after ${timeoutMs} ms\n${this.stderrText}`);
-      await Bun.sleep(5);
+      if (!(await this.nextLine(deadline - Date.now()))) throw new Error(`no answer to request ${id} after ${timeoutMs} ms\n${this.stderrText}`);
     }
+  }
+
+  /// Resolves true when the next chunk arrives, false at the deadline: the timer bounds a hung
+  /// fx, and a live fx answers by waking the waiter.
+  private nextLine(ms: number): Promise<boolean> {
+    return new Promise((resolve) => {
+      const wake = () => {
+        clearTimeout(timer);
+        this.arrivals.delete(wake);
+        resolve(true);
+      };
+      const timer = setTimeout(() => {
+        this.arrivals.delete(wake);
+        resolve(false);
+      }, Math.max(0, ms));
+      this.arrivals.add(wake);
+    });
   }
 
   async request(method: string, params: object): Promise<any> {
@@ -81,6 +100,8 @@ class Acp {
 
   async close(): Promise<number | null> {
     this.proc.stdin!.end();
+    // A deadline, not a wait: the exit itself is awaited through `exited`. The timer only
+    // kills an fx that never exits, so a hung process fails the run instead of hanging it.
     const code = await Promise.race([this.exited, Bun.sleep(STEP_TIMEOUT_MS).then(() => "timeout" as const)]);
     if (code === "timeout") {
       this.proc.kill("SIGKILL");

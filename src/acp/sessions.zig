@@ -1363,6 +1363,26 @@ fn historyRequest(value: std.json.Value) ?struct { session_id: []const u8, curso
     } };
 }
 
+test "ACP history request parser handles fuzzed request bytes" {
+    try std.testing.fuzz({}, fuzzHistoryRequest, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "{}",
+            "{\"sessionId\":\"s\",\"cursor\":{\"offset\":0,\"seq\":1}}",
+            "{\"sessionId\":\"s\",\"cursor\":{\"offset\":5,\"seq\":2,\"part\":4611686018427387904}}",
+            "{\"sessionId\":\"s\",\"cursor\":{\"offset\":-1,\"seq\":1}}",
+        }) ++ @import("fuzz_corpus").acp_history_request.*),
+    });
+}
+
+fn fuzzHistoryRequest(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [4096]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const parsed = std.json.parseFromSlice(std.json.Value, std.testing.allocator, buffer[0..len], .{}) catch return;
+    defer parsed.deinit();
+    _ = historyRequest(parsed.value);
+}
+
 fn freshAcpState(
     state: *server.ServerState,
     alloc: Allocator,

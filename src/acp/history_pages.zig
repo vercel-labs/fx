@@ -63,7 +63,8 @@ const Turn = struct {
     /// Every update of the turn, as a whole load sends it.
     whole: []const []const u8,
     /// For a turn that ends with a reply a cut can shorten: the updates
-    /// before the reply, and the reply. Kept only for a turn past the budget.
+    /// before the reply, and the reply. Kept for a turn past the budget, and for
+    /// the turn a cursor's `part` cuts.
     head: []const []const u8 = &.{},
     reply: ?[]const u8 = null,
 };
@@ -92,7 +93,9 @@ pub fn build(
 
     var capture: Capture = .{ .arena = arena };
     var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
-    var collector: Collector = .{ .state = state, .arena = arena, .session_id = session_id, .sources = &sources, .capture = &capture, .budget = budget };
+    // A cut turn is the page's newest: `before` is the turn after it.
+    const cut_turn: ?usize = if (end) |c| (if (c.part > 0) found.turns.len - 1 else null) else null;
+    var collector: Collector = .{ .state = state, .arena = arena, .session_id = session_id, .sources = &sources, .capture = &capture, .budget = budget, .cut_turn = cut_turn };
     state.history_capture = &capture;
     defer state.history_capture = null;
     try v2.visitHistoryRange(arena, found.turns[0], if (before) |c| c.offset else null, &collector);
@@ -100,17 +103,23 @@ pub fn build(
 
     if (turns.len != found.turns.len) {
         // Each turn start the scan found is one turn of the replay; when they
-        // don't pair up, the page goes whole, with no cut.
+        // don't pair up, the page goes whole, with no cut, so a cursor's `part` can't be honored.
         debug_trace.logf("acp", "event=history_page_unpaired starts={d} turns={d}", .{ found.turns.len, turns.len });
+        if (end) |c| if (c.part > 0) return error.InvalidCursor;
         var all: std.ArrayList([]const u8) = .empty;
         for (turns) |turn| try all.appendSlice(arena, turn.whole);
         const next: ?Cursor = if (found.older) .{ .offset = found.turns[0].offset, .seq = found.turns[0].seq } else null;
         return .{ .updates = all.items, .next = next, .damaged = found.damaged, .continues = continues };
     }
 
-    // The newest turn may be cut short by the cursor's `part`.
+    // The newest turn may be cut short by the cursor's `part`: only inside its reply, and
+    // only a turn whose reply was kept apart can be cut.
     const newest = turns[turns.len - 1];
     const limit: ?usize = if (end) |c| (if (c.part > 0) @intCast(c.part) else null) else null;
+    if (limit) |part| {
+        const reply = newest.reply orelse return error.InvalidCursor;
+        if (part > reply.len) return error.InvalidCursor;
+    }
     var sizes = try arena.alloc(usize, turns.len);
     for (turns, sizes) |turn, *size| size.* = bytesOf(turn.whole);
     if (limit) |part| sizes[turns.len - 1] = bytesOf(newest.head) + part;
@@ -146,6 +155,8 @@ const Collector = struct {
     sources: *runtime_tool_presentation.ReplayedSavedOutputSources,
     capture: *Capture,
     budget: usize,
+    /// Index in `turns` of the turn a cursor's `part` cuts, if any.
+    cut_turn: ?usize = null,
     turns: std.ArrayList(Turn) = .empty,
 
     pub fn append(self: *Collector, turn: types.HistoryTurn) !void {
@@ -154,7 +165,9 @@ const Collector = struct {
         try sessions.sendHistoryTurnAsUpdates(self.state, self.arena, self.session_id, self.sources, turn);
         const whole = try self.take();
         var entry: Turn = .{ .whole = whole };
-        if (turn == .assistant and bytesOf(whole) > self.budget) {
+        const index = self.turns.items.len;
+        const cut = self.cut_turn == index;
+        if (turn == .assistant and (bytesOf(whole) > self.budget or cut)) {
             const assistant = turn.assistant;
             try sessions.sendUserHistoryTurn(self.state, self.arena, self.session_id, assistant.user);
             try sessions.sendExecutionHistory(self.state, self.arena, self.session_id, self.sources, assistant.execution);
