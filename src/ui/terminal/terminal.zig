@@ -554,6 +554,8 @@ test "a descriptor that was closed is gone, without a crash" {
 }
 
 test "terminalInputGone is false for /dev/zero, a character device that is not a terminal" {
+    // macOS poll reports POLLNVAL for /dev/zero, so it reads as a hang-up there, as it did before #2605.
+    if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
     const zero_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/zero", .{});
     defer zero_file.close(io_mod.getIo());
 
