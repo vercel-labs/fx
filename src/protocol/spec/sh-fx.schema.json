@@ -82,7 +82,7 @@
       "type": "object",
       "properties": {
         "requestId": {
-          "description": "The request id of the `session/prompt` that sent the steer, or null for a host steer.",
+          "description": "The request id of the `session/prompt` that sent the steer, or null for a host steer. fx sends it only to the client that sent the steer; other clients get the chunk without it.",
           "$ref": "acp/v1/schema.json#/$defs/RequestId"
         },
         "inputId": {
