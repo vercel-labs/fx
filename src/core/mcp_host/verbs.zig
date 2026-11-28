@@ -736,7 +736,8 @@ fn writeListRefusal(w: *Writer, s: Status) !void {
     try w.print("  tool list  newer list {s}: {s}. fx still uses the older list of {d} tool{s}.\n", .{ kind, why, s.tools, if (s.tools == 1) "" else "s" });
 }
 
-fn statusToken(s: Status) []const u8 {
+/// The `status` word of `list --json` and `show --json`, which `fx doctor` reads from each check child (`src/core/cli/doctor_probes.zig`).
+pub fn statusToken(s: Status) []const u8 {
     return switch (s.state) {
         .disabled => "disabled",
         .waiting_for_approval => "waiting_for_approval",
