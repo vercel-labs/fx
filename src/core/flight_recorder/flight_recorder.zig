@@ -5,13 +5,19 @@ const testing = std.testing;
 
 pub const format = @import("format.zig");
 pub const reader = @import("reader.zig");
-const segment = @import("segment.zig");
+/// The eviction summary (`gaps.json`). Readers of a folder load it and skip the segments it counts.
+pub const gaps = @import("gaps.zig");
+/// File names, parsing, and bounded reads of segment files, shared by the writer and every reader.
+pub const segment = @import("segment.zig");
 const writer = @import("writer.zig");
 
 pub const Result = reader.Result;
 pub const read = reader.read;
-/// The gap reason of an evicted segment whose counts are unknown. Gap readers must not count it as zero loss.
-pub const gap_reason_unreadable = writer.gap_reason_unreadable;
+/// Defaults shared with the lab, so the test program cannot drift from the writer.
+pub const default_max_session_bytes = writer.max_session_bytes;
+pub const default_sync_interval_ms = writer.sync_interval_ms;
+/// The wake word a recorder thread parks on. Test scripts read it to know that the thread is parked.
+pub const wake_state_waiting = writer.wake_state_waiting;
 
 pub const Options = struct {
     folder: std.Io.Dir,
@@ -88,18 +94,7 @@ pub const Recorder = struct {
 };
 
 fn readFileBytes(gpa: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, name: []const u8) ![]u8 {
-    var file = try dir.openFile(io, name, .{});
-    defer file.close(io);
-    const stat = try file.stat(io);
-    const buf = try gpa.alloc(u8, @intCast(stat.size));
-    errdefer gpa.free(buf);
-    var total: usize = 0;
-    while (total < buf.len) {
-        const n = try file.readPositionalAll(io, buf[total..], total);
-        if (n == 0) break;
-        total += n;
-    }
-    return buf[0..total];
+    return segment.readFileBounded(gpa, dir, io, name, segment.max_file_bytes);
 }
 
 test "emit then stop reads frames in order and splits 3x max_payload_bytes" {
@@ -328,7 +323,7 @@ test "no next segment ready counts dropped in mapped header without waiting" {
     try testing.expect(total_dropped > 0);
 }
 
-test "cap writes gap record before unlinking oldest sealed segment and never removes open" {
+test "cap writes the summary before unlinking oldest sealed segment and never removes open" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -387,31 +382,23 @@ test "cap writes gap record before unlinking oldest sealed segment and never rem
     try testing.expect(probe.saw_seg_while_gap_present);
     try testing.expect(probe.saw_open_present);
 
-    var gap_names: std.ArrayList([]u8) = .empty;
-    defer {
-        for (gap_names.items) |n| testing.allocator.free(n);
-        gap_names.deinit(testing.allocator);
-    }
     var seg_indices: std.ArrayList(u64) = .empty;
     defer seg_indices.deinit(testing.allocator);
 
     var it = tmp.dir.iterate();
     while (try it.next(testing.io)) |entry| {
-        if (std.mem.startsWith(u8, entry.name, "gap-") and std.mem.endsWith(u8, entry.name, ".json")) {
-            try gap_names.append(testing.allocator, try testing.allocator.dupe(u8, entry.name));
-        } else if (std.mem.endsWith(u8, entry.name, ".seg")) {
+        if (std.mem.endsWith(u8, entry.name, ".seg")) {
             const parsed = segment.parseSealedName(entry.name) orelse return error.InvalidSegmentName;
             try seg_indices.append(testing.allocator, parsed.index);
         }
     }
-
-    try testing.expect(gap_names.items.len > 0);
     try testing.expect(seg_indices.items.len >= 1);
 
-    // Gap record for segment 0 exists, names it, and segment 0 itself was unlinked.
-    const first_gap = try readFileBytes(testing.allocator, tmp.dir, testing.io, "gap-000000000000def0-00000000.json");
-    defer testing.allocator.free(first_gap);
-    try testing.expect(std.mem.find(u8, first_gap, "000000000000def0-00000000.seg") != null);
+    // The summary counts segment 0 as evicted, and once segment 0 is unlinked its watermark is cleared.
+    var summary = try gaps.Summary.load(testing.allocator, tmp.dir, testing.io);
+    defer summary.deinit(testing.allocator);
+    try testing.expect(summary.segments >= 1);
+    try testing.expectEqual(@as(usize, 0), summary.instances.items.len);
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "000000000000def0-00000000.seg", .{}));
 }
 
@@ -699,36 +686,26 @@ test "failed seals do not grow the folder past max_session_bytes" {
     try testing.expectEqual(@as(u64, cap_test_events), totals.frames + totals.dropped);
 }
 
-const GapTotals = struct {
-    records: u64 = 0,
-    frames: u64 = 0,
-    dropped: u64 = 0,
-    missing: u64 = 0,
-};
-
-fn sumGapRecords(dir: std.Io.Dir) !GapTotals {
-    const GapCounts = struct {
-        frames: u64 = 0,
-        dropped: u64 = 0,
-        missing: u64 = 0,
-    };
-    var totals: GapTotals = .{};
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
+/// The events a folder accounts for, counted as a reader counts them: each live file the summary has not counted,
+/// plus the summary's own totals. A segment the summary counts is never counted again, even while its file remains.
+fn accountedEvents(dir: std.Io.Dir) !u64 {
+    var summary = try gaps.Summary.loadOrFresh(testing.allocator, dir, testing.io);
+    defer summary.deinit(testing.allocator);
+    var total = summary.totals.frames + summary.totals.dropped + summary.totals.missing;
     var it = dir.iterate();
     while (try it.next(testing.io)) |entry| {
-        if (!std.mem.startsWith(u8, entry.name, "gap-") or !std.mem.endsWith(u8, entry.name, ".json")) continue;
-        const bytes = try readFileBytes(arena.allocator(), dir, testing.io, entry.name);
-        const gap = try std.json.parseFromSliceLeaky(GapCounts, arena.allocator(), bytes, .{ .ignore_unknown_fields = true });
-        totals.records += 1;
-        totals.frames += gap.frames;
-        totals.dropped += gap.dropped;
-        totals.missing += gap.missing;
+        const parsed = segment.parseSegmentName(entry.name) orelse continue;
+        if (summary.skips(parsed.instance, parsed.index)) continue;
+        const bytes = try readFileBytes(testing.allocator, dir, testing.io, entry.name);
+        defer testing.allocator.free(bytes);
+        var res = try read(testing.allocator, bytes);
+        defer res.deinit(testing.allocator);
+        total += res.frames.items.len + res.dropped + res.missing;
     }
-    return totals;
+    return total;
 }
 
-test "eviction after drops names the dropped count in the gap record" {
+test "eviction after drops keeps the dropped count in the summary" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const payload = "0123456789abcdef0123456789abcdef";
@@ -760,12 +737,39 @@ test "eviction after drops names the dropped count in the gap record" {
     try tickAndWait(second);
     second.stop();
 
-    const segments = try totalSegments(tmp.dir);
-    const gaps = try sumGapRecords(tmp.dir);
-    try testing.expect(gaps.records >= 1);
-    const accounted = segments.frames + segments.dropped + segments.missing +
-        gaps.frames + gaps.dropped + gaps.missing;
-    try testing.expectEqual(@as(u64, 110), accounted);
+    var summary = try gaps.Summary.load(testing.allocator, tmp.dir, testing.io);
+    defer summary.deinit(testing.allocator);
+    try testing.expect(summary.segments >= 1);
+    try testing.expectEqual(@as(u64, 110), try accountedEvents(tmp.dir));
+}
+
+test "a crash between the eviction summary and the unlink does not count a segment twice" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const payload = "0123456789abcdef0123456789abcdef";
+
+    // The first unlink fails, which leaves an evicted segment on disk exactly as a crash after the summary would.
+    const rec = try Recorder.start(testing.allocator, .{
+        .folder = tmp.dir,
+        .io = testing.io,
+        .instance = 0x5601,
+        .segment_bytes = switch_pause_segment_bytes,
+        .max_session_bytes = 3 * switch_pause_segment_bytes,
+        .sync_interval_ms = 5000,
+        .fault_once_for_test = .unlink,
+    });
+    try waitForTicks(rec, 1);
+    for (0..200) |i| {
+        if (i % 10 == 0) try tickAndWait(rec);
+        rec.emit(1, 1, payload);
+    }
+    try tickAndWait(rec);
+    try tickAndWait(rec);
+    const failures = rec.stats().evict_failures;
+    rec.stop();
+
+    try testing.expectEqual(@as(u64, 1), failures);
+    try testing.expectEqual(@as(u64, 200), try accountedEvents(tmp.dir));
 }
 
 const SyncCounter = struct {
@@ -801,7 +805,7 @@ test "a burst of wakes syncs the current segment at most once per sync interval"
     try testing.expectEqual(@as(u64, 1), sync_count);
 }
 
-test "a sealed segment the reader cannot parse is evicted with an unreadable gap record" {
+test "a sealed segment the reader cannot parse is evicted and counted as unreadable" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const payload = "0123456789abcdef0123456789abcdef";
@@ -838,27 +842,13 @@ test "a sealed segment the reader cannot parse is evicted with an unreadable gap
 
     try testing.expect(!fileExists(tmp.dir, corrupt_name));
 
-    var gap_name_buf: [segment.name_buf_bytes]u8 = undefined;
-    const gap_name = segment.gapFileName(&gap_name_buf, corrupt_instance, 0);
-    const GapView = struct {
-        reason: []const u8 = "",
-        events: u64 = 0,
-        frames: u64 = 0,
-        dropped: u64 = 0,
-        missing: u64 = 0,
-        bytes: u64 = 0,
-    };
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const bytes = try readFileBytes(arena.allocator(), tmp.dir, testing.io, gap_name);
-    const gap = try std.json.parseFromSliceLeaky(GapView, arena.allocator(), bytes, .{ .ignore_unknown_fields = true });
-
-    try testing.expectEqualStrings("cap_unreadable", gap.reason);
-    try testing.expectEqual(@as(u64, 0), gap.events);
-    try testing.expectEqual(@as(u64, 0), gap.frames);
-    try testing.expectEqual(@as(u64, 0), gap.dropped);
-    try testing.expectEqual(@as(u64, 0), gap.missing);
-    try testing.expectEqual(@as(u64, switch_pause_segment_bytes), gap.bytes);
+    // The summary counts the evicted file as unreadable: its counts are unknown, so it adds none. The readable
+    // segments evicted with it are still counted.
+    var summary = try gaps.Summary.load(testing.allocator, tmp.dir, testing.io);
+    defer summary.deinit(testing.allocator);
+    try testing.expectEqual(@as(u64, 1), summary.unreadable);
+    try testing.expect(summary.segments > summary.unreadable);
+    try testing.expectEqual(summary.totals.frames, summary.totals.events);
 }
 
 test "a session cap below three segments is refused at start" {
@@ -1102,10 +1092,118 @@ test "events emitted before segment 0 exists are counted in stats once the start
     }
     rec.inner.stop();
 
-    const stats = rec.stats();
-    const buffered: u64 = rec.inner.startup_count;
-    try testing.expect(stats.startup_dropped > 0);
-    try testing.expectEqual(emitted, buffered + stats.startup_dropped);
+    // Segment 0 never existed, so no event reached a segment: the buffered ones are counted as dropped at stop.
+    try testing.expectEqual(emitted, rec.stats().startup_dropped);
+}
+
+test "a full segment keeps its offset within one frame of capacity and its committed frames intact" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const payload = "0123456789abcdef0123456789abcdef";
+    const frame_bytes = format.frameBytes(payload.len);
+    const frames_that_fit = (switch_pause_segment_bytes - format.segment_header_bytes) / frame_bytes;
+    const drops: u64 = 5000;
+
+    // No next segment is ever prepared, so once segment 0 is full every later emit is a drop.
+    const rec = try Recorder.start(testing.allocator, .{
+        .folder = tmp.dir,
+        .io = testing.io,
+        .instance = 0x5401,
+        .segment_bytes = switch_pause_segment_bytes,
+        .fail_prealloc_for_test = true,
+    });
+    while (rec.inner.current.load(.acquire) == null) try std.Thread.yield();
+    const seg = rec.inner.current.load(.acquire).?;
+    for (0..frames_that_fit + drops) |_| rec.emit(1, 1, payload);
+    const offset = format.unpackCursor(seg.cursorPtr().load(.acquire)).offset;
+    rec.stop();
+
+    try testing.expect(offset <= switch_pause_segment_bytes + frame_bytes);
+
+    const bytes = try readFileBytes(testing.allocator, tmp.dir, testing.io, "0000000000005401-00000000.seg");
+    defer testing.allocator.free(bytes);
+    var res = try read(testing.allocator, bytes);
+    defer res.deinit(testing.allocator);
+    try testing.expectEqual(frames_that_fit, res.frames.items.len);
+    try testing.expectEqual(drops, res.dropped);
+}
+
+test "a segment size whose frame count could wrap the 24-bit count is refused at start" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // One more frame of the smallest size than the 24-bit count holds. Segment 0 is never created here.
+    const too_big: usize = (@as(usize, format.max_cursor_count) + 1) * format.frameBytes(0);
+
+    var rec: Recorder = undefined;
+    const result = rec.inner.start(testing.allocator, .{
+        .folder = tmp.dir,
+        .io = testing.io,
+        .instance = 0x5404,
+        .segment_bytes = too_big,
+        .fail_prealloc_from_index = 0,
+    });
+    if (result) |_| {
+        rec.inner.stop();
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try testing.expectEqual(error.CapacityTooLarge, err);
+    }
+}
+
+test "a session of 45 segments keeps recording at the three-segment minimum cap" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const payload = "0123456789abcdef0123456789abcdef";
+    const frames_per_segment = (cap_test_segment_bytes - format.segment_header_bytes) / format.frameBytes(payload.len);
+    const events = 45 * frames_per_segment;
+
+    const rec = try Recorder.start(testing.allocator, .{
+        .folder = tmp.dir,
+        .io = testing.io,
+        .instance = 0x5403,
+        .segment_bytes = cap_test_segment_bytes,
+        .max_session_bytes = cap_test_max_segments * cap_test_segment_bytes,
+        .sync_interval_ms = 5000,
+    });
+    try waitForTicks(rec, 1);
+    for (0..events) |i| {
+        if (i % 10 == 0) try tickAndWait(rec);
+        rec.emit(1, 1, payload);
+    }
+    try tickAndWait(rec);
+    const over_cap = rec.inner.over_cap.load(.acquire);
+    rec.stop();
+
+    try testing.expect(!over_cap);
+    const totals = try totalSegments(tmp.dir);
+    try testing.expectEqual(@as(u64, 0), totals.dropped);
+    try testing.expectEqual(@as(u64, events), try accountedEvents(tmp.dir));
+}
+
+test "stop while producers still emit before segment 0 keeps every event counted" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var rec: Recorder = undefined;
+    try rec.inner.start(testing.allocator, .{
+        .folder = tmp.dir,
+        .io = testing.io,
+        .instance = 0x5402,
+        .segment_bytes = 4096,
+        .fail_prealloc_from_index = 0,
+    });
+    const per_thread: u64 = 2000;
+    const Producer = struct {
+        fn run(r: *Recorder) void {
+            for (0..per_thread) |_| r.emit(1, 1, "0123456789abcdef0123456789abcdef");
+        }
+    };
+    var threads: [2]std.Thread = undefined;
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Producer.run, .{&rec});
+    rec.inner.stop();
+    for (threads) |t| t.join();
+
+    try testing.expectEqual(2 * per_thread, rec.stats().startup_dropped);
 }
 
 test "a failed seal at stop is counted, and its events stay readable in the open file" {
@@ -1140,9 +1238,242 @@ test "a failed seal at stop is counted, and its events stay readable in the open
     try testing.expectEqual(@as(usize, 2), res.frames.items.len);
 }
 
+/// Writes one sealed segment holding one committed frame, the way a finished run leaves its last segment.
+fn writeSealedSegment(dir: std.Io.Dir, instance: u64, index: u64, payload: []const u8) !void {
+    const seg = try segment.Segment.create(testing.allocator, dir, testing.io, instance, index, 4096, 0, false);
+    const offset = format.segment_header_bytes;
+    const written = try format.encodeFrame(seg.memory[offset..], .{
+        .payload_len = @intCast(payload.len),
+        .kind = 1,
+        .flags = 0,
+        .thread = 1,
+        .reservation_index = 0,
+        .seq = index + 1,
+        .mono_ns = 0,
+        .wall_ms = 0,
+    }, payload);
+    seg.cursorPtr().store(format.packCursor(.{ .offset = offset + written, .count = 1 }), .release);
+    try seg.seal(testing.allocator);
+}
+
+test "200 instances that each left one sealed segment are evicted in batches, and the summary stays small" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const payload = "0123456789abcdef0123456789abcdef";
+    const instances: u64 = 200;
+    for (0..instances) |i| try writeSealedSegment(tmp.dir, 0x1000 + i, 0, payload);
+
+    const rec = try Recorder.start(testing.allocator, .{
+        .folder = tmp.dir,
+        .io = testing.io,
+        .instance = 0xFFFF,
+        .segment_bytes = 4096,
+        .max_session_bytes = 3 * 4096,
+        .sync_interval_ms = 5000,
+    });
+    try waitForTicks(rec, 1);
+    try tickAndWait(rec);
+    const over_cap = rec.inner.over_cap.load(.acquire);
+    rec.stop();
+
+    try testing.expect(!over_cap);
+    var summary = try gaps.Summary.load(testing.allocator, tmp.dir, testing.io);
+    defer summary.deinit(testing.allocator);
+    try testing.expect(summary.segments > instances - 10);
+    try testing.expectEqual(@as(usize, 0), summary.instances.items.len);
+    const summary_size = (try tmp.dir.statFile(testing.io, gaps.file_name, .{})).size;
+    try testing.expect(summary_size < gaps.reserve_bytes);
+    try testing.expectEqual(instances, try accountedEvents(tmp.dir));
+}
+
+test "an unreadable summary is replaced by a fresh one that counts it, and eviction goes on" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const payload = "0123456789abcdef0123456789abcdef";
+    const frames_per_segment = (cap_test_segment_bytes - format.segment_header_bytes) / format.frameBytes(payload.len);
+    const events = 10 * frames_per_segment;
+    {
+        var file = try tmp.dir.createFile(testing.io, gaps.file_name, .{
+            .truncate = true,
+            .exclusive = false,
+            .permissions = .fromMode(0o600),
+        });
+        defer file.close(testing.io);
+        try file.writeStreamingAll(testing.io, "{\"version\":1,\"segm");
+    }
+
+    const rec = try Recorder.start(testing.allocator, .{
+        .folder = tmp.dir,
+        .io = testing.io,
+        .instance = 0x5701,
+        .segment_bytes = cap_test_segment_bytes,
+        .max_session_bytes = cap_test_max_segments * cap_test_segment_bytes,
+        .sync_interval_ms = 5000,
+    });
+    try waitForTicks(rec, 1);
+    for (0..events) |i| {
+        if (i % 10 == 0) try tickAndWait(rec);
+        rec.emit(1, 1, payload);
+    }
+    try tickAndWait(rec);
+    const over_cap = rec.inner.over_cap.load(.acquire);
+    rec.stop();
+
+    try testing.expect(!over_cap);
+    var summary = try gaps.Summary.load(testing.allocator, tmp.dir, testing.io);
+    defer summary.deinit(testing.allocator);
+    try testing.expectEqual(@as(u64, 1), summary.unreadable_summaries);
+    try testing.expect(summary.segments > 0);
+    try testing.expectEqual(@as(u64, events), try accountedEvents(tmp.dir));
+}
+
+test "a failed eviction pass fails closed until a later pass finds the folder under the cap" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const payload = "0123456789abcdef0123456789abcdef";
+
+    const rec = try Recorder.start(testing.allocator, .{
+        .folder = tmp.dir,
+        .io = testing.io,
+        .instance = 0x5a01,
+        .segment_bytes = cap_test_segment_bytes,
+        .max_session_bytes = cap_test_max_segments * cap_test_segment_bytes,
+        .sync_interval_ms = 5000,
+        .fault_once_for_test = .evict,
+    });
+    try waitForTicks(rec, 1);
+    const failed_closed = rec.inner.over_cap.load(.acquire);
+    const failures = rec.stats().evict_failures;
+    for (0..30) |_| rec.emit(1, 1, payload);
+    try tickAndWait(rec);
+    const cleared = !rec.inner.over_cap.load(.acquire);
+    for (0..30) |_| rec.emit(1, 1, payload);
+    rec.stop();
+
+    try testing.expect(failed_closed);
+    try testing.expectEqual(@as(u64, 1), failures);
+    try testing.expect(cleared);
+    try testing.expectEqual(@as(u64, 60), try accountedEvents(tmp.dir));
+}
+
+test "a summary that cannot be read fails the pass closed, and a later pass clears the flag" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const payload = "0123456789abcdef0123456789abcdef";
+
+    const rec = try Recorder.start(testing.allocator, .{
+        .folder = tmp.dir,
+        .io = testing.io,
+        .instance = 0x5a02,
+        .segment_bytes = cap_test_segment_bytes,
+        .max_session_bytes = cap_test_max_segments * cap_test_segment_bytes,
+        .sync_interval_ms = 5000,
+    });
+    try waitForTicks(rec, 1);
+    // A directory where the summary goes: the next pass cannot read it.
+    try tmp.dir.createDir(testing.io, gaps.file_name, .default_dir);
+    try tickAndWait(rec);
+    const failed_closed = rec.inner.over_cap.load(.acquire);
+    const failures = rec.stats().evict_failures;
+    try tmp.dir.deleteDir(testing.io, gaps.file_name);
+    try tickAndWait(rec);
+    const cleared = !rec.inner.over_cap.load(.acquire);
+    for (0..30) |_| rec.emit(1, 1, payload);
+    rec.stop();
+
+    try testing.expect(failed_closed);
+    try testing.expect(failures >= 1);
+    try testing.expect(cleared);
+    try testing.expectEqual(@as(u64, 30), try accountedEvents(tmp.dir));
+}
+
+test "a summary from a newer format is refused at start, and its bytes stay as they were" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const newer = "{\"version\":2,\"segments\":7,\"layout\":\"columnar\"}";
+    {
+        var file = try tmp.dir.createFile(testing.io, gaps.file_name, .{
+            .truncate = true,
+            .exclusive = false,
+            .permissions = .fromMode(0o600),
+        });
+        defer file.close(testing.io);
+        try file.writeStreamingAll(testing.io, newer);
+    }
+
+    const result = Recorder.start(testing.allocator, .{
+        .folder = tmp.dir,
+        .io = testing.io,
+        .instance = 0x5801,
+        .segment_bytes = cap_test_segment_bytes,
+        .max_session_bytes = cap_test_max_segments * cap_test_segment_bytes,
+        .sync_interval_ms = 5000,
+    });
+    if (result) |rec| {
+        rec.stop();
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try testing.expectEqual(error.SummaryFormatNewer, err);
+    }
+
+    const bytes = try readFileBytes(testing.allocator, tmp.dir, testing.io, gaps.file_name);
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualStrings(newer, bytes);
+    var it = tmp.dir.iterate();
+    var entries: usize = 0;
+    while (try it.next(testing.io)) |_| entries += 1;
+    try testing.expectEqual(@as(usize, 1), entries);
+}
+
+test "stale .open files of dead instances do not wedge the cap" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const payload = "0123456789abcdef0123456789abcdef";
+
+    // Three runs that stopped with their seal failing. Each leaves its current segment as an `.open` file with two events.
+    for (0..3) |k| {
+        const dead = try Recorder.start(testing.allocator, .{
+            .folder = tmp.dir,
+            .io = testing.io,
+            .instance = 0x7000 + k,
+            .segment_bytes = cap_test_segment_bytes,
+            .max_session_bytes = cap_test_max_segments * cap_test_segment_bytes,
+            .sync_interval_ms = 5000,
+            .fail_seal_for_test = true,
+        });
+        try waitForTicks(dead, 1);
+        dead.emit(1, 1, payload);
+        dead.emit(1, 1, payload);
+        dead.stop();
+    }
+
+    const frames_per_segment = (cap_test_segment_bytes - format.segment_header_bytes) / format.frameBytes(payload.len);
+    const events = 10 * frames_per_segment;
+    const live = try Recorder.start(testing.allocator, .{
+        .folder = tmp.dir,
+        .io = testing.io,
+        .instance = 0x7100,
+        .segment_bytes = cap_test_segment_bytes,
+        .max_session_bytes = cap_test_max_segments * cap_test_segment_bytes,
+        .sync_interval_ms = 5000,
+    });
+    try waitForTicks(live, 1);
+    for (0..events) |i| {
+        if (i % 10 == 0) try tickAndWait(live);
+        live.emit(1, 1, payload);
+    }
+    try tickAndWait(live);
+    const over_cap = live.inner.over_cap.load(.acquire);
+    live.stop();
+
+    try testing.expect(!over_cap);
+    try testing.expectEqual(@as(u64, 6 + events), try accountedEvents(tmp.dir));
+}
+
 test {
     _ = @import("format.zig");
     _ = @import("reader.zig");
     _ = @import("segment.zig");
     _ = @import("writer.zig");
+    _ = @import("gaps.zig");
 }
