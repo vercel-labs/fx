@@ -1157,7 +1157,7 @@ pub const LoginPollDeps = struct {
         std.Io.Clock.Timestamp,
     ) anyerror!oauth.PollResult = realPollDeviceToken,
     sleep_ms: *const fn (?*anyopaque, u64) void = realSleepMs,
-    wait_for_enter: *const fn (?*anyopaque, u64) bool = if (host_target.is_wasm)
+    wait_for_enter: *const fn (?*anyopaque, u64) error{TerminalHungUp}!bool = if (host_target.is_wasm)
         unavailableWaitForEnter
     else
         realWaitForEnter,
@@ -1285,13 +1285,13 @@ fn waitBetweenPolls(
     prompt: *BrowserOpenPrompt,
     deps: LoginPollDeps,
     interval_ms: u64,
-) error{Cancelled}!void {
+) error{ Cancelled, TerminalHungUp }!void {
     var remaining_ms = interval_ms;
     while (remaining_ms > 0) {
         if (pollCancelled(deps)) return error.Cancelled;
         const slice_ms = @min(remaining_ms, poll_wait_slice_ms);
         if (prompt.enabled and !prompt.opened) {
-            if (deps.wait_for_enter(deps.ctx, slice_ms)) {
+            if (try deps.wait_for_enter(deps.ctx, slice_ms)) {
                 prompt.opened = true;
                 _ = deps.url_opener.open(alloc, prompt.url) catch false;
             }
@@ -1368,34 +1368,24 @@ fn realSleepMs(_: ?*anyopaque, ms: u64) void {
     io_mod.sleep(ms *| std.time.ns_per_ms);
 }
 
-fn unavailableWaitForEnter(_: ?*anyopaque, _: u64) bool {
+fn unavailableWaitForEnter(_: ?*anyopaque, _: u64) error{TerminalHungUp}!bool {
     return false;
 }
 
-fn realWaitForEnter(_: ?*anyopaque, timeout_ms: u64) bool {
-    var fds = [_]std.posix.pollfd{.{
-        .fd = std.posix.STDIN_FILENO,
-        .events = std.posix.POLL.IN,
-        .revents = 0,
-    }};
-    const timeout: i32 = @intCast(@min(timeout_ms, @as(u64, @intCast(std.math.maxInt(i32)))));
-    const ready = std.posix.poll(&fds, timeout) catch return false;
-    if (ready == 0 or (fds[0].revents & std.posix.POLL.IN) == 0) return false;
-    discardStdinLine();
-    return true;
+fn realWaitForEnter(_: ?*anyopaque, timeout_ms: u64) error{TerminalHungUp}!bool {
+    return waitForEnterFrom(
+        std.posix.STDIN_FILENO,
+        timeout_ms,
+        std.posix.poll,
+        std.posix.read,
+        ui_terminal.terminalGone,
+        ui_terminal.terminalInputGone,
+        io_mod.sleep,
+    );
 }
 
-fn discardStdinLine() void {
-    var buf: [256]u8 = undefined;
-    while (true) {
-        const n = std.posix.read(std.posix.STDIN_FILENO, &buf) catch return;
-        if (n == 0) return;
-        if (std.mem.findScalar(u8, buf[0..n], '\n') != null) return;
-    }
-}
-
-/// Waits up to `timeout_ms` for Enter on `fd`. Test seam for the poll, the read,
-/// the hang-up checks, and the wait.
+/// Waits up to `timeout_ms` for Enter on `fd`. The poll, read, hang-up checks,
+/// and sleep are parameters, so a test can script them and count the calls.
 fn waitForEnterFrom(
     fd: std.posix.fd_t,
     timeout_ms: u64,
@@ -1405,17 +1395,31 @@ fn waitForEnterFrom(
     comptime inputGoneFn: anytype,
     comptime sleepFn: anytype,
 ) error{TerminalHungUp}!bool {
-    _ = goneFn;
-    _ = inputGoneFn;
-    _ = sleepFn;
     var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
     const timeout: i32 = @intCast(@min(timeout_ms, @as(u64, @intCast(std.math.maxInt(i32)))));
-    const ready = pollFn(&fds, timeout) catch return false;
-    if (ready == 0 or (fds[0].revents & std.posix.POLL.IN) == 0) return false;
+    const slice_ns = timeout_ms * std.time.ns_per_ms;
+    const ready = pollFn(&fds, timeout) catch {
+        sleepFn(slice_ns);
+        return false;
+    };
+    if (ready == 0) return false;
+    if ((fds[0].revents & std.posix.POLL.IN) == 0) {
+        // A hang-up with no input: a live terminal waits out its slice, so the wait cannot spin.
+        if (inputGoneFn(fd)) return error.TerminalHungUp;
+        sleepFn(slice_ns);
+        return false;
+    }
     var chunk: [512]u8 = undefined;
     while (true) {
-        const n = readFn(fd, &chunk) catch return true;
-        if (n == 0) return true;
+        const n = readFn(fd, &chunk) catch |err| {
+            if (goneFn(fd, err)) return error.TerminalHungUp;
+            sleepFn(slice_ns);
+            return false;
+        };
+        if (n == 0) {
+            if (inputGoneFn(fd)) return error.TerminalHungUp;
+            return true;
+        }
         if (std.mem.findScalar(u8, chunk[0..n], '\n') != null) return true;
     }
 }
@@ -2118,7 +2122,7 @@ const LoginPollTestState = struct {
         self.now_ms += @intCast(ms);
     }
 
-    fn testWaitForEnter(raw: ?*anyopaque, timeout_ms: u64) bool {
+    fn testWaitForEnter(raw: ?*anyopaque, timeout_ms: u64) error{TerminalHungUp}!bool {
         const self = testState(raw);
         self.wait_calls.append(self.alloc, timeout_ms) catch |err| {
             self.record_error = err;
