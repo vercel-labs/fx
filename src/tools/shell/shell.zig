@@ -2043,7 +2043,7 @@ fn cloneTerminalFailure(
     if (result == .success) return runtimeFailure(ctx, error.InvalidTerminalResult);
     var out: std.Io.Writer.Allocating = .init(ctx.allocator);
     errdefer out.deinit();
-    std.json.Stringify.value(result, .{}, &out.writer) catch
+    std.json.Stringify.value(result, .{ .emit_null_optional_fields = false }, &out.writer) catch
         return error.OutOfMemory;
     return .{ .failure = try out.toOwnedSlice() };
 }
