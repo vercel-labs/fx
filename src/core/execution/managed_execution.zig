@@ -722,12 +722,12 @@ const Entry = struct {
             self.finalizeReplayLocked();
             self.error_name = @errorName(err);
             if (err == error.TimeoutExpired) self.host_note = timeoutNote(self.placement, self.timeout_ms);
+            self.state = state_for_worker_error(err, self.state == .stopping);
             debug_trace.logf(
                 "core",
-                "managed execution became lost boundary=worker_route execution_id={s} err={s}",
-                .{ self.execution_id, @errorName(err) },
+                "managed execution worker failed boundary=worker_route execution_id={s} err={s} state={s}",
+                .{ self.execution_id, @errorName(err), @tagName(self.state) },
             );
-            self.state = state_for_worker_error(err);
             self.barrier.output_drained = true;
             self.mutex.unlock(zio);
             self.worker_done.set(zio);
@@ -2228,26 +2228,87 @@ fn statusFromResult(
     return .finished;
 }
 
-fn state_for_worker_error(err: anyerror) contract.State {
-    return if (err == error.TimeoutExpired)
-        .{ .stopped = null }
-    else
-        .lost;
+/// `CancelledBeforeExecution` comes only before the script reaches a shell,
+/// so when a requested stop caused it, the command surely ended. A plain
+/// `Cancelled` can come after the command started, so its end is unknown.
+fn state_for_worker_error(err: anyerror, stop_requested: bool) contract.State {
+    if (err == error.TimeoutExpired) return .{ .stopped = null };
+    if (err == error.CancelledBeforeExecution and stop_requested) return .{ .stopped = null };
+    return .lost;
 }
 
 test "worker errors do not turn ambiguous cancellation into success" {
     try std.testing.expectEqual(
         contract.State.lost,
-        state_for_worker_error(error.Cancelled),
+        state_for_worker_error(error.Cancelled, true),
     );
     try std.testing.expectEqual(
         contract.State{ .stopped = null },
-        state_for_worker_error(error.TimeoutExpired),
+        state_for_worker_error(error.TimeoutExpired, false),
     );
     try std.testing.expectEqual(
         contract.State.lost,
-        state_for_worker_error(error.Unexpected),
+        state_for_worker_error(error.Unexpected, true),
     );
+    try std.testing.expectEqual(
+        contract.State{ .stopped = null },
+        state_for_worker_error(error.CancelledBeforeExecution, true),
+    );
+    try std.testing.expectEqual(
+        contract.State.lost,
+        state_for_worker_error(error.CancelledBeforeExecution, false),
+    );
+}
+
+test "a force stop that lands before its command starts reports it stopped" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+    var input = StartCapturedInput{
+        .execution_id = "stop-before-start",
+        // `trap` keeps it on the shell route, as in
+        // `tests/e2e/tui-terminal-tool.test.ts` "force stop settles a
+        // stubborn captured command and permits later work".
+        .command = "trap '' TERM; printf ran",
+        .cwd = "/tmp",
+        .environment = .legacy,
+        .authority = undefined,
+        .max_output_bytes = 4096,
+        .timeout_ms = 10_000,
+        .command_artifact_dir = null,
+        .yield_time_ms = 0,
+    };
+    input.authority = testAuthority(input);
+    // Admit without opening the start gate, so the worker reaches its first
+    // cancel point only after the stop is requested: the order a slow
+    // supervisor start gives on macOS.
+    const entry = (try runtime.admitCaptured(input)).entry;
+    const zio = io_mod.getIo();
+    entry.mutex.lockUncancelable(zio);
+    entry.published_running = true;
+    entry.mutex.unlock(zio);
+
+    const GateOpener = struct {
+        fn run(gated: *Entry) void {
+            // Opens the gate after at most 5 s even without a stop, so the
+            // test fails on its checks instead of hanging.
+            var polls: u32 = 0;
+            while (!gated.cancel.load(.seq_cst) and polls < 5_000) : (polls += 1) {
+                io_mod.sleep(std.time.ns_per_ms);
+            }
+            gated.start_gate.set(io_mod.getIo());
+        }
+    };
+    const opener = try std.Thread.spawn(.{}, GateOpener.run, .{entry});
+    var stopped = try runtime.stop_with_ceiling(alloc, input.execution_id, true, 5_000);
+    defer stopped.deinit(alloc);
+    opener.join();
+    try runtime.commitDelivery(stopped.snapshot.execution_id, stopped.reservation_id);
+
+    try std.testing.expectEqualStrings("CancelledBeforeExecution", stopped.snapshot.error_name.?);
+    try std.testing.expectEqual(SnapshotState{ .stopped = null }, stopped.snapshot.state);
+    try std.testing.expectEqual(@as(usize, 0), stopped.snapshot.output_delta.len);
 }
 
 fn stop_wait_expired(started_ms: i64, now_ms: i64, settle_timeout_ms: i64) bool {
