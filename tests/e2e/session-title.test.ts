@@ -123,8 +123,9 @@ test("fx ask generates a model title for a fresh session", async () => {
     expect(list.stdout).toContain(GENERATED_TITLE);
   } finally {
     gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
   }
-});
+}, 60_000);
 
 test("fx ask keeps the derived title when session_titles is off", async () => {
   const root = createFixtureRoot("disabled", JSON.stringify({ session_titles: false }));

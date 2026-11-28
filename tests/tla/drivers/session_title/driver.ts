@@ -733,7 +733,7 @@ async function stress(count: number, out: string): Promise<number> {
     const arrived = arrivals.get(String(i)) ?? 0;
     const mine = sends.get(String(i)) ?? [];
     if (arrived === 0 && mine.length === 0) problems.push(`process ${i} sent no title request`);
-    else if (mine.length < arrived) problems.push(`process ${i} sent ${arrived} title request(s) that were never answered`);
+    else if (mine.length < arrived) problems.push(`process ${i} sent ${arrived - mine.length} title request(s) that were never answered`);
     if (mine.length > 2) problems.push(`process ${i} sent ${mine.length} title requests`);
     if (mine.length === 2 && mine[0]!.ok) problems.push(`process ${i} sent again after an accepted title`);
   }
