@@ -126,7 +126,7 @@ class PublishQueueTests(unittest.TestCase):
         # CI runs on main can end out of order, so with one waiting run a
         # newer commit's dev publish could be replaced by an older one's, and
         # the forward-only check would then hold the dev tag until the next
-        # run. npm-dev needs no approval, so dev runs never pile up behind one.
+        # run.
         workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
         block = re.search(r"^concurrency:\n((?:  .*\n)+)", workflow, re.MULTILINE)
         self.assertIsNotNone(block)
