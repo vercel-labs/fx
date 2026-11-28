@@ -446,7 +446,15 @@ fn fuzzStableTarget(_: void, smith: *std.testing.Smith) anyerror!void {
     // What parses is a stable target whose artifact path is the trimmed text,
     // made only of digits and dots after an optional leading `v`.
     const stable = target.stable;
-    try std.testing.expect(isValidVersion(stable.version));
+    // Checked apart from isValidVersion, so a broken range check still fails
+    // here: three parts, each a whole number that fits a u32.
+    var parts = std.mem.splitScalar(u8, stable.version, '.');
+    var count: usize = 0;
+    while (parts.next()) |part| : (count += 1) {
+        try std.testing.expect(part.len > 0);
+        _ = try std.fmt.parseUnsigned(u32, part, 10);
+    }
+    try std.testing.expectEqual(@as(usize, 3), count);
     try std.testing.expectEqualStrings(std.mem.trim(u8, bytes, " \t\r\n"), stable.artifact_ref);
     try std.testing.expectEqualStrings(normalizeVersion(stable.artifact_ref), stable.version);
     for (stable.artifact_ref, 0..) |byte, i| {
