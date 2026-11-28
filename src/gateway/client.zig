@@ -682,6 +682,9 @@ const max_gateway_json_bytes: usize = 16 * 1024 * 1024;
 /// std's zstd decoder asserts that its buffer holds a window and one block.
 const zstd_decompress_buffer_bytes: usize = std.compress.zstd.default_window_len + std.compress.zstd.block_size_max;
 
+/// The zstd decoder peeks up to 2048 bytes of FSE tables from its input, so 64 bytes fails with InputBufferUndersize. Matches decodeGatewayJsonBody.
+const zstd_transfer_buffer_bytes: usize = 64 * 1024;
+
 fn decodeGatewayJsonBody(
     alloc: std.mem.Allocator,
     encoding: std.http.ContentEncoding,
@@ -3017,9 +3020,12 @@ fn fetchOnRequest(req: *std.http.Client.Request, options: std.http.Client.FetchO
     };
     defer if (options.decompress_buffer == null) client_alloc.free(decompress_buffer);
 
-    var transfer_buffer: [64]u8 = undefined;
+    var small_transfer_buffer: [64]u8 = undefined;
+    const zstd_transfer_buffer: ?[]u8 = if (response.head.content_encoding == .zstd) try client_alloc.alloc(u8, zstd_transfer_buffer_bytes) else null;
+    defer if (zstd_transfer_buffer) |buffer| client_alloc.free(buffer);
+    const transfer_buffer: []u8 = zstd_transfer_buffer orelse &small_transfer_buffer;
     var decompress: std.http.Decompress = undefined;
-    const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
+    const reader = response.readerDecompressing(transfer_buffer, &decompress, decompress_buffer);
     const body_len = reader.streamRemaining(response_writer) catch |err| switch (err) {
         error.ReadFailed => {
             if (decompressError(response.head.content_encoding, &decompress)) |decoded| return decoded;
@@ -11649,6 +11655,60 @@ test "fetchOnRequest decodes a zstd answer into the caller's writer" {
     const fetched = try result;
     try std.testing.expectEqual(std.http.Status.ok, fetched.status);
     try std.testing.expectEqualStrings("{\"data\":[]}", out.written());
+}
+
+/// The model count in `zstd_models_multiblock`, which decodes to more than one zstd block.
+const zstd_models_multiblock_count: usize = 3000;
+
+/// `writeZstdModelsMultiblockJson` as zstd 1.5.7 frames it (`zstd -q -c`). Its two
+/// compressed blocks code their sequences with FSE tables, which need more input than 64 bytes.
+const zstd_models_multiblock = @embedFile("fixtures/zstd_models_multiblock.zst");
+
+fn writeZstdModelsMultiblockJson(writer: *std.Io.Writer) !void {
+    try writer.writeAll("{\"object\":\"list\",\"data\":[");
+    for (0..zstd_models_multiblock_count) |index| {
+        if (index > 0) try writer.writeByte(',');
+        try writer.print("{{\"id\":\"fx/model-{d}\",\"object\":\"model\",\"created\":{d},\"owned_by\":\"fx\"}}", .{
+            index % 97,
+            1700000000 + (index % 31) * 86400,
+        });
+    }
+    try writer.writeAll("]}");
+}
+
+test "fetchOnRequest decodes a multi-block zstd answer with FSE tables" {
+    const alloc = std.testing.allocator;
+    const answer = std.fmt.comptimePrint(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: zstd\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+        .{zstd_models_multiblock.len},
+    ) ++ zstd_models_multiblock;
+    var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+    const url = try server.url(alloc, "/v1/models");
+    defer alloc.free(url);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    const options: std.http.Client.FetchOptions = .{
+        .location = .{ .url = url },
+        .method = .GET,
+        .headers = .{ .accept_encoding = .omit },
+        .redirect_behavior = .unhandled,
+        .response_writer = &out.writer,
+    };
+    var opened = try openRequestOnJob(fetchMethod(options), try fetchUri(options), fetchRequestOptions(options));
+    defer opened.deinit();
+    opened.request.accept_encoding[@backingInt(std.http.ContentEncoding.zstd)] = true;
+    const result = fetchOnRequest(&opened.request, options, false);
+    try server.finish();
+    const fetched = try result;
+    try std.testing.expectEqual(std.http.Status.ok, fetched.status);
+
+    var expected: std.Io.Writer.Allocating = .init(alloc);
+    defer expected.deinit();
+    try writeZstdModelsMultiblockJson(&expected.writer);
+    // A body longer than one zstd block proves the answer has more than one block.
+    try std.testing.expect(expected.written().len > std.compress.zstd.block_size_max);
+    try std.testing.expectEqual(expected.written().len, out.written().len);
+    try std.testing.expect(std.mem.eql(u8, expected.written(), out.written()));
 }
 
 fn readLoopbackGatewayRequest(zio: std.Io, stream: std.Io.net.Stream, fixture: *LoopbackGatewayFixture) !void {
