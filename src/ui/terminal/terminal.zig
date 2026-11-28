@@ -97,11 +97,18 @@ fn fdIsTerminal(fd: std.posix.fd_t) bool {
 /// revoked, or no longer has fx's process group in the foreground
 /// (`tests/tla/terminal_hangup/TerminalHangup.tla` `GoneIsQuiet`).
 pub fn terminalGone(fd: std.posix.fd_t, err: anyerror) bool {
-    if (comptime builtin.target.os.tag == .wasi) return false;
     if (err != error.InputOutput) return false;
+    return goneCheck(fd, true);
+}
+
+/// Whether `fd` hung up, as `terminalGone` decides, for input that ended or
+/// polled a hang-up with no read error. Such input is not an EIO, so a
+/// descriptor that is not a terminal is not gone from it alone.
+fn goneCheck(fd: std.posix.fd_t, eio_failure: bool) bool {
+    if (comptime builtin.target.os.tag == .wasi) return false;
     // A descriptor that cannot be stat'ed is closed or revoked, so no terminal is left to hang up.
     const mode = fdMode(fd) orelse return true;
-    var seen: Gathered = .{ .character_device = isCharacterDeviceMode(mode) };
+    var seen: Gathered = .{ .character_device = isCharacterDeviceMode(mode), .eio_failure = eio_failure };
     while (true) {
         switch (goneStep(seen)) {
             .gone => return true,
@@ -139,12 +146,15 @@ fn foreignForeground(fd: std.posix.fd_t) bool {
 /// Whether terminal `fd` hung up when a read hit EOF (`0`) or `poll` reported
 /// `POLLHUP`/`POLLERR`/`POLLNVAL` (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
 pub fn terminalInputGone(fd: std.posix.fd_t) bool {
-    return terminalGone(fd, error.InputOutput);
+    return goneCheck(fd, false);
 }
 
 /// The observations `terminalGone` has gathered so far. A null field is not gathered yet.
 const Gathered = struct {
     character_device: bool,
+    /// Whether the failure was a read or write that returned EIO. Only then does the
+    /// terminal check decide, since a descriptor that never was a terminal does not fail that way.
+    eio_failure: bool = true,
     null_device: ?bool = null,
     hangup_at_first_poll: ?bool = null,
     foreign_foreground: ?bool = null,
@@ -173,11 +183,45 @@ fn goneStep(seen: Gathered) GoneStep {
     if (hangup_first) return .gone;
     const foreign = seen.foreign_foreground orelse return .need_foreground;
     if (foreign) return .gone;
-    // macOS 15 polls a revoked terminal as readable only, so the poll flags miss it; a descriptor that is no longer a terminal is gone.
-    const still = seen.still_terminal orelse return .need_still_terminal;
-    if (!still) return .gone;
+    if (seen.eio_failure) {
+        // macOS 15 polls a revoked terminal as readable only, so the poll flags miss it; a descriptor that is no longer a terminal is gone.
+        const still = seen.still_terminal orelse return .need_still_terminal;
+        if (!still) return .gone;
+    }
     const hangup_second = seen.hangup_at_second_poll orelse return .check_again;
     return if (hangup_second) .gone else .not_gone;
+}
+
+test "input that ends on a character device that is not a terminal skips the terminal check" {
+    try std.testing.expectEqual(GoneStep.check_again, goneStep(.{
+        .character_device = true,
+        .eio_failure = false,
+        .null_device = false,
+        .hangup_at_first_poll = false,
+        .foreign_foreground = false,
+    }));
+}
+
+test "input that ends on a character device that is not a terminal and polls no hang-up is not gone" {
+    try std.testing.expectEqual(GoneStep.not_gone, goneStep(.{
+        .character_device = true,
+        .eio_failure = false,
+        .null_device = false,
+        .hangup_at_first_poll = false,
+        .foreign_foreground = false,
+        .hangup_at_second_poll = false,
+    }));
+}
+
+test "input that ends on a terminal that hangs up at the second poll is gone" {
+    try std.testing.expectEqual(GoneStep.gone, goneStep(.{
+        .character_device = true,
+        .eio_failure = false,
+        .null_device = false,
+        .hangup_at_first_poll = false,
+        .foreign_foreground = false,
+        .hangup_at_second_poll = true,
+    }));
 }
 
 test "only the character device file type counts as a character device" {
