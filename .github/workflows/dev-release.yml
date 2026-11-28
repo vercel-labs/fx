@@ -244,9 +244,11 @@ jobs:
 
       # releases.fx.sh has served dev.json more than 5 minutes past its
       # 60-second cache age, so the commit the channel names comes from this
-      # workflow's own runs: the newest publish that pointed the channel at its
-      # commit. A scheduled run builds its own github.sha. dev.json is read only
-      # when those runs show no such publish.
+      # workflow's own runs: the newest publish, in any attempt, that pointed
+      # the channel at its commit. A scheduled run builds its own github.sha.
+      # When GitHub cannot answer, the channel is left empty, so only main's
+      # newest commit may replace it. dev.json is read only when the runs show
+      # no such publish.
       - name: Find the commit the dev channel names
         id: channel
         env:
@@ -254,14 +256,21 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -uo pipefail
+          unknown() {
+            echo "::warning::$1; only main's newest commit may replace the dev channel"
+            echo "sha=" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
           channel_sha=""
           latest=""
-          runs=$(gh api "repos/${REPO}/actions/workflows/dev-release.yml/runs?event=schedule&per_page=30" --jq '.workflow_runs[] | "\(.id) \(.head_sha)"') || runs=""
+          runs=$(timeout 60 gh api "repos/${REPO}/actions/workflows/dev-release.yml/runs?event=schedule&per_page=30" --jq '.workflow_runs[] | "\(.id) \(.head_sha)"') ||
+            unknown "could not list this workflow's runs"
           while read -r id sha; do
             if [ -z "$id" ]; then
               continue
             fi
-            pointed_at=$(gh api "repos/${REPO}/actions/runs/${id}/jobs?per_page=100" --jq '.jobs[] | select(.name == "publish") | .steps[] | select(.name == "Point dev channel at this commit" and .conclusion == "success") | .completed_at') || continue
+            pointed_at=$(timeout 60 gh api --paginate "repos/${REPO}/actions/runs/${id}/jobs?filter=all&per_page=100" --jq '.jobs[] | select(.name == "publish") | .steps[] | select(.name == "Point dev channel at this commit" and .conclusion == "success") | .completed_at' | sort | tail -n 1) ||
+              unknown "could not read the jobs of run ${id}"
             if [ -n "$pointed_at" ] && [[ "$pointed_at" > "$latest" ]]; then
               latest=$pointed_at
               channel_sha=$sha

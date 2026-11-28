@@ -74,10 +74,13 @@ if os.environ.get("FAKE_GH_FAIL"):
     raise SystemExit(1)
 if args[0] != "api" or "--jq" not in args:
     raise SystemExit(f"unexpected gh arguments: {args}")
-path = args[1]
+path = [arg for arg in args[1:] if not arg.startswith("--")][0]
 answers = json.loads(pathlib.Path(os.environ["FAKE_GH_DIR"], "answers.json").read_text())
 if path not in answers:
     raise SystemExit(f"unexpected gh api path: {path}")
+if answers[path] == "fail":
+    print("gh: HTTP 502", file=sys.stderr)
+    raise SystemExit(1)
 jq_filter = args[args.index("--jq") + 1]
 result = subprocess.run(["jq", "-r", jq_filter], input=json.dumps(answers[path]), text=True, capture_output=True)
 sys.stdout.write(result.stdout)
@@ -319,16 +322,24 @@ class DevReleaseStepTests(unittest.TestCase):
         self.assertIn("needed=true", self.outputs())
         self.assertEqual(self.calls("curl"), 0)
 
-    def runs_answer(self, runs: dict[str, tuple[str, str | None, str]]) -> None:
-        """runs: id -> (head sha, completed_at of its channel step or None, its conclusion)."""
-        answers = {RUNS_PATH: {"workflow_runs": [{"id": int(run_id), "head_sha": sha} for run_id, (sha, _, _) in runs.items()]}}
-        for run_id, (_, completed_at, conclusion) in runs.items():
-            steps = [{"name": "Download artifacts", "conclusion": "success", "completed_at": "2026-11-28T10:00:00Z"}]
-            if completed_at is not None:
-                steps.append({"name": "Point dev channel at this commit", "conclusion": conclusion, "completed_at": completed_at})
-            answers[f"repos/vercel-labs/fx/actions/runs/{run_id}/jobs?per_page=100"] = {
-                "jobs": [{"name": "Plan", "steps": []}, {"name": "publish", "steps": steps}],
-            }
+    def runs_answer(self, runs: dict[str, tuple[str, list[tuple[str, str]] | str]]) -> None:
+        """runs: id -> (head sha, the channel step of each attempt's publish
+        as (completed_at, conclusion), or "fail" for a jobs call that fails)."""
+        answers: dict[str, object] = {
+            RUNS_PATH: {"workflow_runs": [{"id": int(run_id), "head_sha": sha} for run_id, (sha, _) in runs.items()]},
+        }
+        for run_id, (_, attempts) in runs.items():
+            path = f"repos/vercel-labs/fx/actions/runs/{run_id}/jobs?filter=all&per_page=100"
+            if attempts == "fail":
+                answers[path] = "fail"
+                continue
+            jobs = [{"name": "Plan", "steps": []}]
+            for completed_at, conclusion in attempts:
+                jobs.append({"name": "publish", "steps": [
+                    {"name": "Download artifacts", "conclusion": "success", "completed_at": "2026-11-28T10:00:00Z"},
+                    {"name": "Point dev channel at this commit", "conclusion": conclusion, "completed_at": completed_at},
+                ]})
+            answers[path] = {"jobs": jobs}
         (self.root / "answers.json").write_text(json.dumps(answers), encoding="utf-8")
 
     def channel(self, dev_json: list[str], **env: str) -> subprocess.CompletedProcess[str]:
@@ -338,34 +349,56 @@ class DevReleaseStepTests(unittest.TestCase):
         # GitHub lists the newest run first. Run 803 started later but pointed
         # the channel earlier than run 802, and run 799 pointed it before both.
         self.runs_answer({
-            THIS_RUN: (BUILD_SHA, None, "skipped"),
-            "803": ("3" * 40, "2026-11-28T12:00:00Z", "success"),
-            "802": (OLD_SHA, "2026-11-28T12:05:00Z", "success"),
-            "801": ("4" * 40, "2026-11-28T13:00:00Z", "skipped"),
-            "800": ("5" * 40, None, "skipped"),
-            "799": ("6" * 40, "2026-11-28T11:00:00Z", "success"),
+            THIS_RUN: (BUILD_SHA, []),
+            "803": ("3" * 40, [("2026-11-28T12:00:00Z", "success")]),
+            "802": (OLD_SHA, [("2026-11-28T12:05:00Z", "success")]),
+            "801": ("4" * 40, [("2026-11-28T13:00:00Z", "skipped")]),
+            "800": ("5" * 40, []),
+            "799": ("6" * 40, [("2026-11-28T11:00:00Z", "success")]),
         })
         result = self.channel([BUILD_SHA])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"sha={OLD_SHA}", self.outputs())
         self.assertEqual(self.calls("curl"), 0)
 
+    def test_channel_counts_an_earlier_attempt_of_a_rerun(self) -> None:
+        # Attempt 1 of run 802 pointed the channel; its rerun failed before that step.
+        self.runs_answer({
+            "803": ("3" * 40, [("2026-11-28T12:00:00Z", "success")]),
+            "802": (OLD_SHA, [("2026-11-28T12:05:00Z", "success"), ("2026-11-28T12:30:00Z", "skipped")]),
+        })
+        result = self.channel([BUILD_SHA])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"sha={OLD_SHA}", self.outputs())
+
+    def test_channel_is_empty_when_one_runs_jobs_cannot_be_read(self) -> None:
+        # The run whose jobs fail may be the newest publish, so any older one
+        # could move the channel backward; an empty channel lets only main's
+        # newest commit replace it.
+        self.runs_answer({
+            "803": ("3" * 40, "fail"),
+            "802": (OLD_SHA, [("2026-11-28T12:05:00Z", "success")]),
+        })
+        result = self.channel([BUILD_SHA])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("sha=\n", self.outputs())
+        self.assertIn("::warning::", result.stdout)
+        self.assertEqual(self.calls("curl"), 0)
+
     def test_channel_falls_back_to_dev_json_without_a_publish_in_history(self) -> None:
-        self.runs_answer({THIS_RUN: (BUILD_SHA, None, "skipped"), "800": ("5" * 40, None, "skipped")})
+        self.runs_answer({THIS_RUN: (BUILD_SHA, []), "800": ("5" * 40, [])})
         result = self.channel([OLD_SHA])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"sha={OLD_SHA}", self.outputs())
         self.assertIn("::warning::", result.stdout)
 
-    def test_channel_falls_back_to_dev_json_when_github_fails(self) -> None:
+    def test_channel_is_empty_when_the_runs_cannot_be_listed(self) -> None:
+        # dev.json can be minutes stale, so it is not read when GitHub fails.
         result = self.channel([OLD_SHA], FAKE_GH_FAIL="1")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f"sha={OLD_SHA}", self.outputs())
-
-    def test_channel_is_empty_when_nothing_can_be_read(self) -> None:
-        result = self.channel(["fail"], FAKE_GH_FAIL="1")
-        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("sha=\n", self.outputs())
+        self.assertIn("::warning::", result.stdout)
+        self.assertEqual(self.calls("curl"), 0)
 
 
 if __name__ == "__main__":
