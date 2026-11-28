@@ -212,6 +212,9 @@ test "isMethodName accepts the documented method names and rejects others" {
         "_sh.fx/session/steer/",
         "_sh.fx/session/2steer",
         "_sh.fx/a/b/c",
+        "",
+        "_sh.fx/s\u{e9}ssion/steer",
+        "_sh.fx/session/steer\n",
     }) |name| try std.testing.expect(!isMethodName(name));
 }
 
@@ -227,6 +230,9 @@ test "isKeyName accepts the documented key names and rejects others" {
         "sh.fx/a/b",
         "fx/steering",
         "sh.fx/2steering",
+        "",
+        "sh.fx/st\u{e9}ering",
+        "sh.fx/steering\n",
     }) |name| try std.testing.expect(!isKeyName(name));
 }
 
@@ -286,6 +292,20 @@ test "the capability maps in sh-fx.schema.json check sh.fx keys and leave other 
     }
     const capability = field(defs, "Capability") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("object", stringField(capability, "type") orelse "");
+}
+
+test "closesOtherKeys is true only when additionalProperties is false" {
+    const cases = [_]struct { json: []const u8, closes: bool }{
+        .{ .json = "{}", .closes = false },
+        .{ .json = "{\"additionalProperties\": true}", .closes = false },
+        .{ .json = "{\"additionalProperties\": false}", .closes = true },
+        .{ .json = "{\"additionalProperties\": {\"type\": \"string\"}}", .closes = false },
+    };
+    for (cases) |case| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, case.json, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(case.closes, closesOtherKeys(parsed.value));
+    }
 }
 
 /// Fails on the first key of a `_meta` object under `value` that is not an sh.fx key name.
@@ -359,4 +379,35 @@ test "every sh.fx name in sh-fx.md follows the naming rules" {
         }
     }
     try std.testing.expect(names > 0);
+}
+
+test "specSpanKind sorts the backticked spans of sh-fx.md" {
+    try std.testing.expectEqual(SpecSpanKind.method, specSpanKind("_sh.fx/session/steer"));
+    try std.testing.expectEqual(SpecSpanKind.method, specSpanKind("_sh.fx/session/steer/"));
+    try std.testing.expectEqual(SpecSpanKind.key, specSpanKind("sh.fx/steering"));
+    try std.testing.expectEqual(SpecSpanKind.key, specSpanKind("sh.fx/steering/"));
+    try std.testing.expectEqual(SpecSpanKind.skip, specSpanKind("sh.fx/"));
+    try std.testing.expectEqual(SpecSpanKind.skip, specSpanKind("_sh.fx/"));
+    try std.testing.expectEqual(SpecSpanKind.skip, specSpanKind("sh.fx/<name>"));
+    try std.testing.expectEqual(SpecSpanKind.other, specSpanKind("session"));
+}
+
+test "the backticked name scan skips fenced code blocks but checks prose after them" {
+    const backtick_in_fence =
+        "Use `sh.fx/steering` here.\n" ++
+        "```json\n" ++
+        "{ \"sh.fx/example\": \"a`b\" }\n" ++
+        "```\n" ++
+        "Then `_sh.fx/Bad` breaks the rules.\n";
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        checkBacktickedNames(std.testing.allocator, backtick_in_fence),
+    );
+
+    const bad_name_in_fence =
+        "```\n" ++
+        "`_sh.fx/Bad`\n" ++
+        "```\n" ++
+        "Use `sh.fx/steering` here.\n";
+    try std.testing.expectEqual(@as(usize, 1), try checkBacktickedNames(std.testing.allocator, bad_name_in_fence));
 }
