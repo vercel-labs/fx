@@ -278,4 +278,11 @@ StatusTruthful ==
         IF Known(s)
         THEN a.kind = "ok" /\ a.status = StatusOf(s) /\ a.state = StateOf(s)
         ELSE a.kind = "unknown"
+
+\* A running turn is held by a connection that has its session open: a turn
+\* whose last connection closed is stopped.
+NoRunningUnheld == \A s \in Sessions : ~Held(s) => st[s] = "idle"
+
+\* A deleted session has no running turn.
+NoRunningDeleted == \A s \in Sessions : deleted[s] => st[s] = "idle"
 =============================================================================
