@@ -1401,7 +1401,7 @@ fn waitForEnterFrom(
 ) error{TerminalHungUp}!bool {
     var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
     const timeout: i32 = @intCast(@min(timeout_ms, @as(u64, @intCast(std.math.maxInt(i32)))));
-    const slice_ns = timeout_ms * std.time.ns_per_ms;
+    const slice_ns = timeout_ms *| std.time.ns_per_ms;
     const ready = pollFn(&fds, timeout) catch {
         sleepFn(slice_ns);
         return false;
