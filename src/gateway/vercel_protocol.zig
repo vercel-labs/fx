@@ -397,9 +397,9 @@ fn buildGatewayRequestBodyValidated(
         // Each turn decided its update once, from saved data, so every
         // request prints it the same way; a value the model does not list is
         // left out, as the turn-start decision leaves it out
-        // (`model_capabilities.listsEffort`).
-        if (options.effort_updates) |updates| if (message.effort_update) |*update| {
-            if (model_capabilities.listsEffort(updates.listed.slice(), update.*)) {
+        // (`model_capabilities.EffortUpdates.sends`).
+        if (options.effort_updates) |*updates| if (message.effort_update) |*update| {
+            if (updates.sends(update.*)) {
                 try writeEffortUpdate(&out.writer, update);
                 try out.writer.writeByte(',');
             }

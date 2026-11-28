@@ -13,8 +13,10 @@
 //! A wait for a sign-in also resends now and then on
 //! its own, since a login can work again without the user (SignInPoll). A
 //! reply the content filter blocks is resent at once a few times before the
-//! request needs the user (FilterBounded). Comments below name the model
-//! property that pins each rule.
+//! request needs the user (FilterBounded). A send whose effort update
+//! messages the provider refuses goes again at once without them, once per
+//! request (DropsUpdatesOnce). Comments below name the model property that
+//! pins each rule.
 //!
 //! Outside code imports only this file, and this file imports only `std`.
 //! `scripts/check-recovery-boundary.sh` enforces both in CI.
@@ -88,6 +90,10 @@ pub const Failure = struct {
     /// The server's Retry-After, for `rate_limited` and `server`. Zero counts
     /// as absent.
     retry_after_ms: ?u32 = null,
+    /// With `rejected`: the server refused the effort update messages this
+    /// send carried, as a provider the AI Gateway falls back to that takes
+    /// none does. Sending again without them is then a real option.
+    updates_refused: bool = false,
 
     pub const Kind = enum(u8) {
         /// No path to the gateway; nothing was sent.
@@ -132,6 +138,9 @@ pub const Plan = struct {
 pub const Send = packed struct {
     compact_first: bool = false,
     no_fast: bool = false,
+    /// Leave out the request's effort update messages and name the turn's
+    /// own effort instead.
+    no_effort_updates: bool = false,
 };
 
 pub const Finish = enum { succeeded, cancelled, failed };
@@ -202,6 +211,9 @@ pub const State = struct {
     wait_until_ms: u64 = 0,
     // The rest is never saved.
     fast: bool = false,
+    /// The rest of this request goes without its effort update messages. A
+    /// new process builds the request again, with them.
+    no_effort_updates: bool = false,
     flowing: bool = false,
     /// When the latest resend went out.
     sent_ms: u64 = 0,
@@ -231,7 +243,7 @@ const Flags = packed struct(u8) {
     unused: u5 = 0,
 };
 
-const RetryLabel = enum { after_failure, compacting, resuming, after_sign_in, after_user, after_content_filter };
+const RetryLabel = enum { after_failure, compacting, resuming, after_sign_in, after_user, after_content_filter, without_effort_updates };
 
 // Policy.
 
@@ -374,7 +386,10 @@ fn onFailed(state: *State, failure: Failure, now_ms: u64) Plan {
         else
             waitAfter(state, failure, now_ms),
         .too_long => if (state.flags.compacted) askUser(state, .too_long, now_ms) else compactAndSend(state, now_ms),
-        .rejected => askUser(state, .rejected, now_ms),
+        .rejected => if (failure.updates_refused and !state.no_effort_updates)
+            resendWithoutEffortUpdates(state, now_ms)
+        else
+            askUser(state, .rejected, now_ms),
         // The user signed in while a resend with the old login was on the
         // wire: resend at once with theirs.
         .sign_in => if (signed_in)
@@ -486,6 +501,7 @@ fn sendNow(state: *State, now_ms: u64, extra: Send) Plan {
     const send: Send = .{
         .compact_first = extra.compact_first,
         .no_fast = state.flags.no_fast,
+        .no_effort_updates = state.no_effort_updates,
     };
     return .{
         .save = encode(state, now_ms),
@@ -501,7 +517,7 @@ fn sendPlanned(state: *State, now_ms: u64) Plan {
     state.phase = .sending;
     state.flowing = false;
     state.sent_ms = now_ms;
-    return .{ .save = encode(state, now_ms), .send = .{ .no_fast = state.flags.no_fast } };
+    return .{ .save = encode(state, now_ms), .send = .{ .no_fast = state.flags.no_fast, .no_effort_updates = state.no_effort_updates } };
 }
 
 /// A transient failure waits before the next send, unless a budgeted host
@@ -625,7 +641,7 @@ fn poll(state: *State, now_ms: u64) Plan {
     state.attempt +|= 1;
     return .{
         .save = encode(state, now_ms),
-        .send = .{ .no_fast = state.flags.no_fast },
+        .send = .{ .no_fast = state.flags.no_fast, .no_effort_updates = state.no_effort_updates },
         .status = show(state, signInStatus(state, now_ms)),
     };
 }
@@ -643,6 +659,19 @@ fn resendAfterContentFilter(state: *State, now_ms: u64) Plan {
     if (state.streak > content_filter_resends) return askUser(state, .content_filter, now_ms);
     state.cause = .content_filter;
     state.retry_label = .after_content_filter;
+    return sendNow(state, now_ms, .{});
+}
+
+/// A provider the AI Gateway falls back to, when the model's own provider
+/// fails, can refuse a request's effort update messages, while the request
+/// without them is one it answers. So the module sends it again at once
+/// without them, and every later send of this request goes without them too.
+/// A second refusal needs the user, as any rejected request does
+/// (`tests/tla/recovery/Recovery.tla` DropsUpdatesOnce).
+fn resendWithoutEffortUpdates(state: *State, now_ms: u64) Plan {
+    state.no_effort_updates = true;
+    state.cause = .rejected;
+    state.retry_label = .without_effort_updates;
     return sendNow(state, now_ms, .{});
 }
 
@@ -728,6 +757,8 @@ fn retryingStatus(state: *const State) Status {
         .after_sign_in => textOf("Signed in · retrying · attempt {d}", .{state.attempt}),
         .after_user => textOf("Retrying · attempt {d}", .{state.attempt}),
         // 46 columns, so it needs no short form.
+        // 34 columns, so it needs no short form.
+        .without_effort_updates => constText("Retrying without the effort change"),
         .after_content_filter => textOf("Blocked by the content filter · retrying ({d}/{d})", .{
             state.streak,
             content_filter_resends,
@@ -1760,6 +1791,66 @@ fn blockTimes(state: *State, blocks: usize, now_ms: u64) Plan {
     var plan: Plan = .{};
     for (0..blocks) |index| plan = fail(state, .content_filter, now_ms + 500 * index);
     return plan;
+}
+
+fn refuseUpdates(state: *State, now_ms: u64) Plan {
+    return step(state, .{ .failed = .{ .kind = .rejected, .updates_refused = true } }, now_ms);
+}
+
+test "a refused effort update sends the request again at once without it" {
+    var state: State = .{};
+    _ = startNew(&state, 10_000, false);
+    const plan = refuseUpdates(&state, 11_000);
+    try testing.expect(plan.save != null);
+    try testing.expectEqual(Send{ .no_effort_updates = true }, plan.send.?);
+    try testing.expectEqualStrings("Retrying without the effort change", plan.status.?.text.slice());
+    try testing.expectEqual(@as(u16, 2), state.attempt);
+    // The status line hands back to the thinking row as for any resend, and
+    // the answer finishes the request.
+    _ = step(&state, .responding, 11_500);
+    try testing.expectEqual(Finish.succeeded, step(&state, .succeeded, 12_000).finish.?);
+}
+
+test "every later send of the request goes without its effort updates" {
+    var state: State = .{};
+    _ = startNew(&state, 10_000, false);
+    _ = refuseUpdates(&state, 11_000);
+    // The resend fails on the way, and the one after the wait still leaves
+    // the updates out.
+    try testing.expect(fail(&state, .server, 12_000).send == null);
+    const retry = tickUntilSend(&state, 12_000);
+    try testing.expect(retry.plan.send.?.no_effort_updates);
+    // A rejected request that the user sends again leaves them out too.
+    try testing.expect(fail(&state, .rejected, retry.at_ms + 100).send == null);
+    try testing.expect(step(&state, .user_continue, retry.at_ms + 200).send.?.no_effort_updates);
+}
+
+test "a second refusal of effort updates needs the user, as any rejected request does" {
+    var state: State = .{};
+    _ = startNew(&state, 10_000, false);
+    _ = refuseUpdates(&state, 11_000);
+    const again = refuseUpdates(&state, 12_000);
+    try testing.expect(again.send == null);
+    try testing.expectEqual(Status.Kind.need_user, again.status.?.kind);
+    try testing.expectEqual(@as(?Status.Need, .rejected), again.status.?.need);
+}
+
+test "a rejected request whose effort updates no one refused asks the user, and a relaunch sends them again" {
+    var state: State = .{};
+    _ = startNew(&state, 10_000, false);
+    const rejected = fail(&state, .rejected, 11_000);
+    try testing.expect(rejected.send == null);
+    try testing.expectEqual(@as(?Status.Need, .rejected), rejected.status.?.need);
+
+    // The flag is not saved: a new process builds the request again, with
+    // its updates, and a refusal there drops them once more.
+    var dropped: State = .{};
+    _ = startNew(&dropped, 10_000, false);
+    const record = refuseUpdates(&dropped, 11_000).save.?;
+    var resumed: State = .{};
+    const relaunch = step(&resumed, .{ .start = .{ .resume_from = record } }, 20_000);
+    try testing.expect(!relaunch.send.?.no_effort_updates);
+    try testing.expect(refuseUpdates(&resumed, 21_000).send.?.no_effort_updates);
 }
 
 test "a blocked reply is resent at once three times, then the request needs the user" {

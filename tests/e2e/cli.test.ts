@@ -6581,6 +6581,94 @@ describe("cli: ask success", () => {
   }
 
   test(
+    "fx ask on GPT-6 sends a request again once without its effort update when the Gateway's fallback refuses it, and the next turn sends the update again (D105)",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-ask-effort-update-refused-"));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const model = "openai/gpt-6.1-sol";
+      // The 400 the AI Gateway returns when OpenAI fails and its fallback,
+      // which takes no effort update messages, answers instead.
+      const refusal = {
+        error: {
+          message: "Configuration updates are only supported by GPT-6 and later models",
+          type: "AI_UnsupportedFunctionalityError",
+          param: {
+            error: "Configuration updates are only supported by GPT-6 and later models",
+            statusCode: 400,
+            name: "AI_UnsupportedFunctionalityError",
+            message: "Configuration updates are only supported by GPT-6 and later models",
+            functionality: "Message-level reasoningEffortUpdate",
+            type: "AI_UnsupportedFunctionalityError",
+          },
+        },
+        providerMetadata: { gateway: { routing: { originalModelId: model, resolvedProvider: "openai", fallbacksAvailable: ["bedrock"] } } },
+      };
+      let outage = false;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (outage && body.includes("reasoningEffortUpdate")) return Response.json(refusal, { status: 400 });
+        return fakeGatewayFinalText("turn done");
+      }, {
+        models: [{
+          id: model,
+          type: "language",
+          tags: ["reasoning", "tool-use"],
+          context_window: 400_000,
+          max_tokens: 64_000,
+          reasoning_options: [{ type: "effort", values: ["low", "medium", "high", "xhigh"] }],
+        }],
+      });
+      try {
+        mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+        mkdirSync(workspace);
+        writeFileSync(join(home, ".fx", "settings.json"), `${JSON.stringify({ model, auto_upgrade: false })}\n`);
+        const env = {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-effort-update-refused-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_AUTO_UPGRADE: "0",
+        };
+        const ask = async (args: string[]) => {
+          const result = await runFx(["ask", "--json", "--auto", ...args], { cwd: realpathSync(workspace), env, timeoutMs: 60_000 });
+          return { code: result.code, json: result.code === 0 ? JSON.parse(result.stdout) : null, stderr: result.stderr };
+        };
+        const first = await ask(["--effort", "high", "TURN 1 start."]);
+        expect(first.code).toBe(0);
+        const sessionId: string = first.json.session_id;
+        outage = true;
+        const second = await ask(["--resume", sessionId, "--effort", "low", "TURN 2 lower."]);
+        // The status the recovery module shows for the request it sends again.
+        expect(second.stderr).toBe("[notice] Retrying without the effort change\n");
+        expect(second.code).toBe(0);
+        outage = false;
+        const third = await ask(["--resume", sessionId, "--effort", "low", "TURN 3 again."]);
+        expect(third.code).toBe(0);
+
+        const bodies = gateway.requests.map((request) => JSON.parse(request.body) as { prompt: unknown[]; reasoning?: string });
+        const updates = bodies.map((body) => body.prompt.filter((message) => JSON.stringify(message).includes("reasoningEffortUpdate")));
+        const update = { role: "system", content: "", providerOptions: { openai: { reasoningEffortUpdate: "low" } } };
+        // Turn 2's request goes out with the anchor and its update, is
+        // refused, and goes again once with the turn's own effort and no
+        // update. Turn 3 sends the anchor and turn 2's saved update again.
+        expect(bodies.map((body) => body.reasoning)).toEqual(["high", "high", "low", "high"]);
+        expect(updates).toEqual([[], [update], [], [update]]);
+        const fourth = bodies[3]!.prompt;
+        const at = fourth.findIndex((message) => JSON.stringify(message).includes("reasoningEffortUpdate"));
+        expect(JSON.stringify(fourth[at + 1])).toContain("TURN 2 lower.");
+        // The request sent again has the same messages, without the update.
+        expect(bodies[2]!.prompt).toEqual(bodies[1]!.prompt.filter((message) => !JSON.stringify(message).includes("reasoningEffortUpdate")));
+      } finally {
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    120_000,
+  );
+
+  test(
     "fx ask requests compressed model catalog and decodes gzip responses",
     async () => {
       const root = mkdtempSync(join(tmpdir(), "fx-e2e-ask-gzip-catalog-"));

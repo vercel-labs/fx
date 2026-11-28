@@ -374,8 +374,8 @@ pub const RequestRecovery = struct {
     }
 
     /// Reports a failed send. Returns the send the module asks for at once,
-    /// which only compaction and a sign-in failure the user already answered
-    /// do. Any other kind makes the module wait or ask the user; the caller
+    /// which only compaction, a sign-in failure the user already answered, a
+    /// blocked reply, and a refusal of the send's effort updates do. Any other kind makes the module wait or ask the user; the caller
     /// then calls `waitForSend`.
     pub fn failed(self: *RequestRecovery, failure: Failure) !?Send {
         // An answer given before this failure answers nothing, except a
@@ -710,12 +710,13 @@ pub const RequestRecovery = struct {
             self.responded = false;
         }
         if (plan.send != null or plan.status != null or plan.finish != null) {
-            debug_trace.eventf("recovery", "step", self.trace_ctx, "event={s} now_ms={d} attempt={d} send={s} no_fast={} status={s} finish={s}", .{
+            debug_trace.eventf("recovery", "step", self.trace_ctx, "event={s} now_ms={d} attempt={d} send={s} no_fast={} no_effort_updates={} status={s} finish={s}", .{
                 @tagName(value),
                 now_ms,
                 self.attempts,
                 if (plan.send != null) "true" else "false",
                 self.send.no_fast,
+                self.send.no_effort_updates,
                 if (plan.status) |status| @tagName(status.kind) else "none",
                 if (plan.finish) |finish| @tagName(finish) else "none",
             });

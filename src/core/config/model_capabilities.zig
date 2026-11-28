@@ -49,6 +49,11 @@ pub const EffortUpdates = struct {
     /// The efforts the model lists. A saved update to any other is left out,
     /// as the provider rejects it.
     listed: ReasoningEffortOptions,
+
+    /// Whether a request writes the saved `update` as an update message.
+    pub fn sends(self: *const EffortUpdates, update: types.ReasoningEffort) bool {
+        return listsEffort(self.listed.slice(), update);
+    }
 };
 
 pub const ReasoningEffortOptions = struct {

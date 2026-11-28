@@ -5298,6 +5298,27 @@ fn hasAssistantStep(messages: []const ChatMessage) bool {
     return false;
 }
 
+/// The effort update messages a request writes, as the request writer picks
+/// them (`model_capabilities.EffortUpdates.sends`): how many, and their
+/// efforts for the trace, in `arena`.
+fn sentEffortUpdates(
+    arena: Allocator,
+    options: model_capabilities.ResolvedProviderOptions,
+    messages: []const ChatMessage,
+) Allocator.Error!struct { count: usize, labels: []const u8 } {
+    const updates = options.effort_updates orelse return .{ .count = 0, .labels = "" };
+    var labels: std.ArrayList(u8) = .empty;
+    var count: usize = 0;
+    for (messages) |message| {
+        const update = message.effort_update orelse continue;
+        if (!updates.sends(update)) continue;
+        if (count > 0) try labels.append(arena, ',');
+        try labels.appendSlice(arena, update.label());
+        count += 1;
+    }
+    return .{ .count = count, .labels = labels.items };
+}
+
 fn projectEmptyHistoryReplay(
     arena: Allocator,
     provider: agent_stream_provider.Provider,
@@ -9371,11 +9392,14 @@ fn processQueuedPromptLoop(
             // another model after a wait (`applyContinuedSelection`), and that
             // model gets its own effort (D105). A resend after a reply cut
             // while it reasoned names its lower effort itself, so that effort
-            // applies; the next step names the anchor again.
+            // applies; the next step names the anchor again. So does a
+            // request the recovery module sends again without its updates
+            // after a provider refused them.
             const takes_effort_updates = deps.agent_stream_provider.effortUpdates(gateway_model);
-            if (effort_anchor) |anchor| if (resend_effort == null and takes_effort_updates) {
+            if (effort_anchor) |anchor| if (resend_effort == null and takes_effort_updates and !request_recovery.send.no_effort_updates) {
                 provider_opts = model_capabilities.withEffortUpdates(request_capabilities, provider_opts, anchor);
             };
+            const sent_effort_updates = try sentEffortUpdates(arena, provider_opts, request_messages);
             const tool_choice: types.ToolChoice = if (recovery_strategy == .reconcile_tool)
                 .none
             else if (configured_first_tool_choice_pending and vision_mode != .required)
@@ -10371,6 +10395,36 @@ fn processQueuedPromptLoop(
                         continue;
                     }
                 }
+            };
+
+            // When the model's own provider fails, the AI Gateway sends the
+            // request on to a fallback, and a fallback that takes no effort
+            // update messages refuses the whole request. The recovery module
+            // sends it again at once without them, naming the turn's own
+            // effort; the turn keeps the update it saved, and the next request
+            // sends it again. A send without updates that fails is an
+            // ordinary failure (`tests/tla/recovery/Recovery.tla`
+            // DropsUpdatesOnce).
+            if (response_failure) |failure| if (sent_effort_updates.count > 0 and failure.kind == .invalid_request and
+                !config.cancel_flag.load(.seq_cst) and
+                gateway_error_format.refusesEffortUpdates(arena, failure.detail orelse ""))
+            {
+                const send = try request_recovery.failed(.{ .kind = .rejected, .updates_refused = true });
+                if (send) |next| if (next.no_effort_updates) {
+                    debug_trace.logf("recovery", "effort updates dropped count={d} efforts={s} model={s} reason=the gateway's fallback refused them (HTTP 400 AI_UnsupportedFunctionalityError); the request goes again once with effort={s}", .{
+                        sent_effort_updates.count,
+                        sent_effort_updates.labels,
+                        gateway_model,
+                        step_effort.label(),
+                    });
+                    stream_result.deinit(arena);
+                    stream_result_set = false;
+                    // A refused request reached no model.
+                    recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
+                    reset_stream_for_next_attempt = true;
+                    continue;
+                };
+                debug_trace.logf("recovery", "effort update refusal kept count={d} reason=the recovery module sends no request without them", .{sent_effort_updates.count});
             };
 
             // fx refreshed the login after a 401, or took the one another fx
