@@ -11,8 +11,10 @@ import { join } from "node:path";
 
 const driver = join(import.meta.dir, "driver.ts");
 
-/// A fake fx acp that answers each request and, after session/new, sends the
-/// idle state 50 ms after the response, as sh-fx.md says it does.
+/// A fake fx acp that answers each request. After session/new it sends the
+/// idle state 50 ms after the response, as sh-fx.md says it does. It sends no
+/// list change: d3's client lists nothing until its last step, and sh-fx.md
+/// sends a list change only to a client that listed the folder.
 const MOCK_FX = [
   "#!/bin/sh",
   "# A spec-compliant fx acp for driver.test.ts: idle comes after the session/new response.",
@@ -28,10 +30,8 @@ const MOCK_FX = [
   "      ;;",
   "    *'\"method\":\"session/prompt\"'*)",
   "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"_sh.fx/session/state_update\",\"params\":{\"sessionId\":\"sess_1\",\"update\":{\"state\":\"running\"}}}\\n'",
-  "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"_sh.fx/session/list_changed\",\"params\":{\"cwd\":\"/tmp\"}}\\n'",
   "      curl -fsS -X POST \"$FX_GATEWAY_CHAT_URL\" -d '{}' > /dev/null",
   "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"_sh.fx/session/state_update\",\"params\":{\"sessionId\":\"sess_1\",\"update\":{\"state\":\"idle\",\"stopReason\":\"end_turn\"}}}\\n'",
-  "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"_sh.fx/session/list_changed\",\"params\":{\"cwd\":\"/tmp\"}}\\n'",
   "      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"stopReason\":\"end_turn\"}}\\n' \"$id\" ;;",
   "    *'\"method\":\"session/close\"'*)",
   "      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}\\n' \"$id\" ;;",
@@ -62,11 +62,12 @@ async function runDriver(args: string[], fxBin: string): Promise<{ exit: number;
   return { exit: await proc.exited, output: stdout + stderr };
 }
 
-test("driver.ts --model rules does not reject a server that sends idle after its session/new response", async () => {
+test("driver.ts --model rules accepts a server that sends idle after its session/new response", async () => {
   const mock = mockFx();
   try {
     const run = await runDriver(["--model", "rules", "--only", "d3-close-then-status"], mock.bin);
-    expect(run.output).not.toContain("first divergence at step 2");
+    expect(run.output).toContain("d3-close-then-status: ACCEPTED");
+    expect(run.exit).toBe(0);
   } finally {
     rmSync(mock.dir, { recursive: true, force: true });
   }
