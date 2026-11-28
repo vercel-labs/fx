@@ -405,6 +405,12 @@ fn proseOutsideFences(allocator: std.mem.Allocator, doc: []const u8) ![]u8 {
 fn checkBacktickedNames(allocator: std.mem.Allocator, doc: []const u8) !usize {
     const prose = try proseOutsideFences(allocator, doc);
     defer allocator.free(prose);
+    // An unmatched backtick would flip which spans count as code for the rest of the file and skip
+    // names without a word, so it fails the scan instead.
+    if (std.mem.count(u8, prose, "`") % 2 != 0) {
+        std.debug.print("sh-fx.md has an unmatched backtick outside its fenced blocks\n", .{});
+        return error.TestUnexpectedResult;
+    }
     var names: usize = 0;
     var spans = std.mem.splitScalar(u8, prose, '`');
     var inside = false;
@@ -458,4 +464,24 @@ test "the backticked name scan skips fenced code blocks but checks prose after t
         "```\n" ++
         "Use `sh.fx/steering` here.\n";
     try std.testing.expectEqual(@as(usize, 1), try checkBacktickedNames(std.testing.allocator, bad_name_in_fence));
+}
+
+test "the backticked name scan fails on an unmatched backtick instead of skipping names" {
+    const stray_backtick =
+        "A stray ` here.\n" ++
+        "Then `_sh.fx/Bad` breaks the rules.\n";
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        checkBacktickedNames(std.testing.allocator, stray_backtick),
+    );
+
+    const indented_fence =
+        "   ```\n" ++
+        "{ \"a\": \"`\" }\n" ++
+        "   ```\n" ++
+        "Then `_sh.fx/Bad` breaks the rules.\n";
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        checkBacktickedNames(std.testing.allocator, indented_fence),
+    );
 }
