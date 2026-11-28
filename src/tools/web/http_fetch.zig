@@ -352,6 +352,18 @@ const resolve_poll_ms: i64 = 2;
 var test_resolve_poll_ms: ?i64 = null;
 /// Waits `resolveWithDeadlineUsing` began while its lookup still ran.
 var test_resolve_waits_while_running: std.atomic.Value(u32) = .init(0);
+/// Taken by new lookup jobs in place of `std.heap.c_allocator`, so a test's
+/// allocator checks that a job frees itself and its result.
+var test_resolve_job_allocator: ?Allocator = null;
+/// How long a test waits for a walked-away lookup job to free itself.
+const test_resolve_wait_limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } };
+
+fn resolveJobAllocator() Allocator {
+    if (builtin.is_test) {
+        if (test_resolve_job_allocator) |alloc| return alloc;
+    }
+    return std.heap.c_allocator;
+}
 
 fn resolvePollMs() i64 {
     if (builtin.is_test) {
@@ -369,6 +381,8 @@ const ResolveJob = struct {
     lookup_fn: LookupFn,
     lookup_ctx: ?*anyopaque,
     on_destroy: ?*std.Io.Event = null,
+    /// Owns the job, its host copy, and its result.
+    alloc: Allocator,
     /// Set by `publishOrFree` before its publish, to wake `resolveWithDeadlineUsing`.
     finished: std.Io.Event = .unset,
     result: anyerror![]IpAddress = error.Timeout,
@@ -380,7 +394,7 @@ const ResolveJob = struct {
         lookup_ctx: ?*anyopaque,
         on_destroy: ?*std.Io.Event,
     ) !*ResolveJob {
-        const gpa = std.heap.c_allocator;
+        const gpa = resolveJobAllocator();
         const job = try gpa.create(ResolveJob);
         errdefer gpa.destroy(job);
         const host_copy = try gpa.dupe(u8, host_name.bytes);
@@ -391,6 +405,7 @@ const ResolveJob = struct {
             .lookup_fn = lookup_fn,
             .lookup_ctx = lookup_ctx,
             .on_destroy = on_destroy,
+            .alloc = gpa,
         };
         // Detached thread: std.Io cannot cancel an uninterruptible or
         // EINTR-retrying getaddrinfo, so the caller must walk away without
@@ -406,7 +421,7 @@ const ResolveJob = struct {
             self.publishOrFree();
             return;
         };
-        self.result = self.lookup_fn(self.lookup_ctx, std.heap.c_allocator, host_name, self.port);
+        self.result = self.lookup_fn(self.lookup_ctx, self.alloc, host_name, self.port);
         self.publishOrFree();
     }
 
@@ -422,9 +437,10 @@ const ResolveJob = struct {
 
     fn destroy(self: *ResolveJob) void {
         const done_signal = self.on_destroy;
-        if (self.result) |addrs| std.heap.c_allocator.free(addrs) else |_| {}
-        std.heap.c_allocator.free(self.host_copy);
-        std.heap.c_allocator.destroy(self);
+        const alloc = self.alloc;
+        if (self.result) |addrs| alloc.free(addrs) else |_| {}
+        alloc.free(self.host_copy);
+        alloc.destroy(self);
         if (done_signal) |ev| ev.set(io_mod.getIo());
     }
 };
@@ -4320,7 +4336,9 @@ test "web_fetch ResolveJob walks away on cancel and late lookup frees its own re
     caller_arena.deinit();
 
     fake.release.set(io_mod.getIo());
-    destroyed.waitUncancelable(io_mod.getIo());
+    // A timeout leaves the check below to fail.
+    destroyed.waitTimeout(io_mod.getIo(), test_resolve_wait_limit) catch {};
+    try std.testing.expect(destroyed.isSet());
 }
 
 test "web_fetch resolve returns when the lookup ends, not at the next poll" {
@@ -4379,6 +4397,15 @@ test "web_fetch resolve in a cancelled task walks away at once, and the lookup f
             return out;
         }
     };
+    const Guard = struct {
+        fn run(lookup: *HeldLookup, cancel_returned: *std.Io.Event) void {
+            // Holds the lookup until the cancel returned. A plain thread is never
+            // cancelled, and a cancel that waits for the job times out here and
+            // still releases it, so the elapsed check fails instead of hanging.
+            cancel_returned.waitTimeout(io_mod.getIo(), test_resolve_wait_limit) catch {};
+            lookup.release.set(io_mod.getIo());
+        }
+    };
     const poll_ms = 500;
     // Ends the wait of code that ignores the cancel, with `Timeout`, so the
     // test fails instead of hanging.
@@ -4392,14 +4419,19 @@ test "web_fetch resolve in a cancelled task walks away at once, and the lookup f
     const zio = io_mod.getIo();
     test_resolve_poll_ms = poll_ms;
     defer test_resolve_poll_ms = null;
+    test_resolve_job_allocator = std.testing.allocator;
+    defer test_resolve_job_allocator = null;
     test_resolve_waits_while_running.store(0, .monotonic);
     var held = HeldLookup{};
     var destroyed: std.Io.Event = .unset;
-    // The lookup thread owns the job after the walk-away, and frees it only
-    // once released.
+    var cancel_returned: std.Io.Event = .unset;
+    const guard = try std.Thread.spawn(.{}, Guard.run, .{ &held, &cancel_returned });
     defer {
-        held.release.set(zio);
-        destroyed.waitUncancelable(zio);
+        cancel_returned.set(zio);
+        guard.join();
+        // Keeps `held` and `destroyed` alive while the lookup thread may still
+        // use them; a missed free only times out here, and its check failed.
+        destroyed.waitTimeout(zio, test_resolve_wait_limit) catch {};
     }
 
     var task = try zio.concurrent(Task.run, .{ &held, &destroyed });
@@ -4410,6 +4442,13 @@ test "web_fetch resolve in a cancelled task walks away at once, and the lookup f
     // The cancel ends the wait itself, not the next poll.
     try std.testing.expect(elapsed_ms < poll_ms);
     try std.testing.expect(!destroyed.isSet());
+
+    // The lookup thread owns the job after the walk-away and frees it once
+    // released; the testing allocator checks the job and its result.
+    cancel_returned.set(zio);
+    // A timeout leaves the check below to fail.
+    destroyed.waitTimeout(zio, test_resolve_wait_limit) catch {};
+    try std.testing.expect(destroyed.isSet());
 }
 
 test "web_fetch resolve wakes at once when the lookup fails" {
@@ -4494,7 +4533,9 @@ test "web_fetch ResolveJob enforces deadline without cancel and resolveDefault r
         &destroyed,
     ));
     slow.release.set(io_mod.getIo());
-    destroyed.waitUncancelable(io_mod.getIo());
+    // A timeout leaves the check below to fail.
+    destroyed.waitTimeout(io_mod.getIo(), test_resolve_wait_limit) catch {};
+    try std.testing.expect(destroyed.isSet());
 
     var ctx: u8 = 0;
     cancel_flag.store(true, .seq_cst);
