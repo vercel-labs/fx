@@ -23,8 +23,11 @@ on:
       - .github/actions/setup-pgso/**
       - .github/workflows/pgso-linux-x86_64.yml
 
+# A called workflow evaluates this group with its caller's github context, so
+# github.workflow keeps the Release workflow's call apart from a manual
+# dispatch on the same branch, which would otherwise cancel it.
 concurrency:
-  group: pgso-linux-x86_64-${{ github.ref }}
+  group: pgso-linux-x86_64-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
