@@ -1251,6 +1251,35 @@ test "sh.fx/cwd has a schema type: the session folder, a non-empty string" {
     try std.testing.expect(min_length == .integer and min_length.integer == 1);
 }
 
+test "both capability maps list sh.fx/follow as a capability object" {
+    const parsed = try parseSpecFile(fx_schema);
+    defer parsed.deinit();
+    const defs = try requireField(parsed.value, fx_schema.path, "$defs");
+
+    for ([_][]const u8{ "AgentCapabilitiesMeta", "ClientCapabilitiesMeta" }) |type_name| {
+        const def = try requireField(defs, fx_schema.path, type_name);
+        const properties = try requireField(def, fx_schema.path, "properties");
+        const follow = field(properties, "sh.fx/follow") orelse {
+            std.debug.print("{s} does not list sh.fx/follow\n", .{type_name});
+            return error.TestUnexpectedResult;
+        };
+        try std.testing.expectEqualStrings("#/$defs/Capability", try requireStringField(follow, fx_schema.path, "$ref"));
+    }
+}
+
+test "sh-fx.md defines sh.fx/follow in the following section and says which client gets sh.fx/cwd" {
+    const phrases = [_][]const u8{
+        "the following section defines `sh.fx/follow`",
+        "A client that lists `sh.fx/follow` gets the session's folder",
+    };
+    for (phrases) |phrase| {
+        if (std.mem.find(u8, fx_spec.bytes, phrase) == null) {
+            std.debug.print("sh-fx.md does not say: {s}\n", .{phrase});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
 test "checkRefs accepts a $ref to a type that exists and counts it" {
     const fx = try parseSpecFile(fx_schema);
     defer fx.deinit();
