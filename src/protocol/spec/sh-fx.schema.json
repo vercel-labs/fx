@@ -108,6 +108,11 @@
       "type": "string",
       "enum": ["after_position", "full"]
     },
+    "Cwd": {
+      "description": "The value of sh.fx/cwd in the `_meta` of a `session/load` or `session/resume` response: the folder of the session, as a non-empty path.",
+      "type": "string",
+      "minLength": 1
+    },
     "SessionState": {
       "description": "The value of sh.fx/state in the `_meta` of a `session/status` response and of a `session/list` row, and the `state` of a session state update: what the session is doing.",
       "type": "string",

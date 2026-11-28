@@ -206,7 +206,7 @@ To catch up, the client sends the position in the `_meta` of `session/load` as `
 | `"after_position"` | fx replayed the turns saved after the position |
 | `"full"` | fx didn't know the position and replayed the whole session |
 
-The client keeps the messages it holds when the answer's `sh.fx/replay` is `"after_position"`, and drops them when it is `"full"`. So the value must match what fx sent: after a `"full"` replay, a kept copy gives the client every turn twice, and after an `"after_position"` replay, a dropped copy misses the turns before the position. A `sh.fx/replayFrom` that is not an object with a `position` string fails with `-32602`.
+The client keeps the messages it holds when the answer's `sh.fx/replay` is `"after_position"`, and drops them when it is `"full"`. So the value must match what fx sent: after a `"full"` replay, a kept copy gives the client every turn twice, and after an `"after_position"` replay, a dropped copy misses the turns before the position. A `sh.fx/replayFrom` that is not an object with a non-empty `position` string fails with `-32602`.
 
 For example, a client that comes back after a lost connection sends:
 
@@ -402,6 +402,7 @@ The keys and capabilities move with the method names, under the same rules: for 
 | `LogPosition` | A position in a session's log: `sh.fx/position`, and the `position` in `sh.fx/replayFrom` |
 | `ReplayFrom` | The value of `sh.fx/replayFrom` |
 | `Replay` | The value of `sh.fx/replay`: `after_position` or `full` |
+| `Cwd` | The value of `sh.fx/cwd` in the `_meta` of a `session/load` or `session/resume` response: the session's folder |
 | `SessionState` | The value of `sh.fx/state`: `running`, `requires_action`, or `idle` |
 | `SessionStateUpdate` | The `update` of `_sh.fx/session/state_update`, a part of ACP's `StateUpdate` |
 | `SessionStateUpdateParams` | The params of `_sh.fx/session/state_update` |
