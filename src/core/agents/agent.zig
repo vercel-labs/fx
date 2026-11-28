@@ -132,3 +132,66 @@ pub const Agent = struct {
     /// fx's tools narrowed to `profile`, in its arena, or null for all of them.
     profile_tools: ?tool_set.ToolSet = null,
 };
+
+test "SessionUsageTracker serializes observe, snapshot, and restore across two threads" {
+    _ = io_mod.getIo();
+    const step_count: usize = 2000;
+    const step: types.StepUsage = .{
+        .tokens = .{ .input_tokens = 3, .output_tokens = 2, .cache_read_tokens = 1 },
+        .gateway_cost_usd = 0.001,
+    };
+
+    var tracker: SessionUsageTracker = .{};
+    var done = std.atomic.Value(bool).init(false);
+    const worker = try std.Thread.spawn(.{}, struct {
+        fn run(t: *SessionUsageTracker, finished: *std.atomic.Value(bool)) void {
+            defer finished.store(true, .release);
+            for (0..step_count) |_| {
+                t.observe(step);
+            }
+        }
+    }.run, .{ &tracker, &done });
+
+    while (!done.load(.acquire)) {
+        const snap = tracker.snapshot();
+        try std.testing.expect(snap.step_count <= step_count);
+        try std.testing.expectEqual(snap.step_count * 3, snap.input_tokens);
+        try std.testing.expectEqual(snap.step_count * 2, snap.output_tokens);
+        try std.testing.expectEqual(snap.step_count, snap.cache_read_tokens);
+    }
+    worker.join();
+
+    const final = tracker.snapshot();
+    try std.testing.expectEqual(@as(u64, step_count), final.step_count);
+    try std.testing.expectEqual(@as(u64, step_count * 3), final.input_tokens);
+    try std.testing.expectEqual(@as(u64, step_count * 2), final.output_tokens);
+    try std.testing.expectEqual(@as(u64, step_count), final.cache_read_tokens);
+    try std.testing.expectEqual(types.SessionCostStatus.known, final.cost_status);
+    try std.testing.expectApproxEqAbs(@as(f64, @as(f64, @floatFromInt(step_count)) * 0.001), final.cost_usd, 1e-9);
+
+    // Exercise restore concurrently with snapshot and observe so TSan covers every lock path.
+    var restore_tracker: SessionUsageTracker = .{};
+    const seed_a: types.SessionUsage = .{ .input_tokens = 11, .output_tokens = 7, .step_count = 1, .cost_status = .known, .cost_usd = 0.25 };
+    const seed_b: types.SessionUsage = .{ .totals_unknown = true, .cost_status = .unknown };
+    var restore_done = std.atomic.Value(bool).init(false);
+    const restore_worker = try std.Thread.spawn(.{}, struct {
+        fn run(t: *SessionUsageTracker, a: types.SessionUsage, b: types.SessionUsage, finished: *std.atomic.Value(bool)) void {
+            defer finished.store(true, .release);
+            for (0..500) |i| {
+                t.restore(if (i % 2 == 0) a else b);
+            }
+        }
+    }.run, .{ &restore_tracker, seed_a, seed_b, &restore_done });
+
+    while (!restore_done.load(.acquire)) {
+        const snap = restore_tracker.snapshot();
+        try std.testing.expect(
+            snap.step_count == 0 or
+                (snap.step_count == 1 and snap.input_tokens == 11 and snap.cost_status == .known) or
+                (snap.totals_unknown and snap.cost_status == .unknown),
+        );
+    }
+    restore_worker.join();
+    restore_tracker.restore(final);
+    try std.testing.expectEqual(@as(u64, step_count), restore_tracker.snapshot().step_count);
+}

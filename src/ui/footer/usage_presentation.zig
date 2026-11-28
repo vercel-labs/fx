@@ -544,8 +544,8 @@ const session_header_wide = [_]Cell{
 const session_header_narrow = [_]Cell{
     .{ .text = "This session", .width = 12, .left = true },
     .{ .text = "in", .width = 7 },
-    .{ .text = "out", .width = 7 },
-    .{ .text = "cost", .width = 14 },
+    .{ .text = "out", .width = 8 },
+    .{ .text = "cost", .width = 13 },
 };
 
 fn composeSessionHeader(alloc: Allocator, limit: usize) !std.ArrayList(u8) {
@@ -588,8 +588,8 @@ fn composeSessionRow(alloc: Allocator, p: Projection, limit: usize) !std.ArrayLi
     const cells = [_]Cell{
         .{ .text = "total", .width = 12, .left = true },
         .{ .text = in_text, .width = 7 },
-        .{ .text = out_text, .width = 7 },
-        .{ .text = cost_text, .width = 14 },
+        .{ .text = out_text, .width = 8 },
+        .{ .text = cost_text, .width = 13 },
     };
     return composeCells(alloc, &cells, .data, "", limit);
 }
@@ -2601,4 +2601,51 @@ test "This session section renders at the top with tokens and gateway cost or co
         try testing.expect(std.mem.find(u8, corrupt_screen.row(3), "cost unknown") != null);
         try testing.expect(std.mem.find(u8, corrupt_screen.row(3), "500") == null);
     }
+}
+
+test "narrow 40-column This session row keeps a space between every value" {
+    var unavailable = try testSnapshot(.{ .unavailable = .no_gateway_sign_in }, false, &.{});
+    defer unavailable.deinit();
+
+    var unknown_screen = try draw(.{
+        .active = true,
+        .snapshot = &unavailable,
+        .session_usage = .{
+            .step_count = 0,
+            .cost_status = .unknown,
+            .totals_unknown = true,
+        },
+    }, 40, 40);
+    defer unknown_screen.deinit();
+    try testing.expectEqualStrings("total       unknown unknown cost unknown", unknown_screen.row(3));
+    try testing.expect(unknown_screen.widest() <= 40);
+
+    var large_known = try draw(.{
+        .active = true,
+        .snapshot = &unavailable,
+        .session_usage = .{
+            .input_tokens = 100_000_000_000_000_000,
+            .output_tokens = 100_000_000_000_000_000,
+            .step_count = 2,
+            .cost_status = .known,
+            .cost_usd = 999_999.99,
+        },
+    }, 40, 40);
+    defer large_known.deinit();
+    try testing.expectEqualStrings("total       100000T 100000T  $999,999.99", large_known.row(3));
+    try testing.expect(large_known.widest() <= 40);
+
+    var large_unknown_cost = try draw(.{
+        .active = true,
+        .snapshot = &unavailable,
+        .session_usage = .{
+            .input_tokens = 100_000_000_000_000_000,
+            .output_tokens = 100_000_000_000_000_000,
+            .step_count = 2,
+            .cost_status = .unknown,
+        },
+    }, 40, 40);
+    defer large_unknown_cost.deinit();
+    try testing.expectEqualStrings("total       100000T 100000T cost unknown", large_unknown_cost.row(3));
+    try testing.expect(large_unknown_cost.widest() <= 40);
 }
