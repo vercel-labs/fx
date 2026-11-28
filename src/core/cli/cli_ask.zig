@@ -1993,7 +1993,12 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         null;
     if (token_pass_source) |source| {
         if (token_pass_check.name(alloc, source, ctx.api_key, ctx.account_id, ctx.gateway_team)) |named| {
-            token_pass_run = .{ .named = named, .home = io_mod.homeDir() };
+            token_pass_run = .{
+                .named = named,
+                .home = io_mod.homeDir(),
+                // A run that saves nothing (`--no-save`) leaves the saved answer as it was.
+                .use = if (options.save_session) .read_and_save else .read_only,
+            };
             token_pass_run.?.begin(
                 alloc,
                 cfg.provider_set.select(.gateway).credits orelse gateway_provider.unavailable_credits_provider,
