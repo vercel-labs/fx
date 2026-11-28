@@ -4367,6 +4367,89 @@ test "web_fetch resolve returns when the lookup ends, not at the next poll" {
     try std.testing.expectEqual(@as(usize, 1), addresses.len);
 }
 
+test "web_fetch resolve in a cancelled task walks away at once, and the lookup frees its job later" {
+    const HeldLookup = struct {
+        release: std.Io.Event = .unset,
+
+        fn run(raw: ?*anyopaque, alloc: Allocator, _: std.Io.net.HostName, port: u16) anyerror![]IpAddress {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.release.waitUncancelable(io_mod.getIo());
+            const out = try alloc.alloc(IpAddress, 1);
+            out[0] = .{ .ip4 = .loopback(port) };
+            return out;
+        }
+    };
+    const poll_ms = 500;
+    // Ends the wait of code that ignores the cancel, with `Timeout`, so the
+    // test fails instead of hanging.
+    const deadline_ms = 2_000;
+    const Task = struct {
+        fn run(lookup: *HeldLookup, destroyed: *std.Io.Event) anyerror![]IpAddress {
+            const host_name = try std.Io.net.HostName.init("example.com");
+            return resolveWithDeadlineUsing(std.testing.allocator, host_name, 443, .{ .deadline_ms = monotonicMillis() + deadline_ms }, .{}, HeldLookup.run, lookup, destroyed);
+        }
+    };
+    const zio = io_mod.getIo();
+    test_resolve_poll_ms = poll_ms;
+    defer test_resolve_poll_ms = null;
+    test_resolve_waits_while_running.store(0, .monotonic);
+    var held = HeldLookup{};
+    var destroyed: std.Io.Event = .unset;
+    // The lookup thread owns the job after the walk-away, and frees it only
+    // once released.
+    defer {
+        held.release.set(zio);
+        destroyed.waitUncancelable(zio);
+    }
+
+    var task = try zio.concurrent(Task.run, .{ &held, &destroyed });
+    while (test_resolve_waits_while_running.load(.monotonic) == 0) try std.Thread.yield();
+    const started = std.Io.Clock.Timestamp.now(zio, .awake);
+    try std.testing.expectError(error.Canceled, task.cancel(zio));
+    const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds();
+    // The cancel ends the wait itself, not the next poll.
+    try std.testing.expect(elapsed_ms < poll_ms);
+    try std.testing.expect(!destroyed.isSet());
+}
+
+test "web_fetch resolve wakes at once when the lookup fails" {
+    const FailingLookup = struct {
+        release: std.Io.Event = .unset,
+
+        fn run(raw: ?*anyopaque, _: Allocator, _: std.Io.net.HostName, _: u16) anyerror![]IpAddress {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.release.waitUncancelable(io_mod.getIo());
+            return error.UnknownHostName;
+        }
+    };
+    const Releaser = struct {
+        fn run(lookup: *FailingLookup) void {
+            while (test_resolve_waits_while_running.load(.monotonic) == 0) {
+                // A failed yield only checks the count once more.
+                std.Thread.yield() catch {};
+            }
+            lookup.release.set(io_mod.getIo());
+        }
+    };
+    const poll_ms = 10_000;
+    const zio = io_mod.getIo();
+    test_resolve_poll_ms = poll_ms;
+    defer test_resolve_poll_ms = null;
+    test_resolve_waits_while_running.store(0, .monotonic);
+    var failing = FailingLookup{};
+    const releaser = try std.Thread.spawn(.{}, Releaser.run, .{&failing});
+    defer releaser.join();
+
+    const host_name = try std.Io.net.HostName.init("example.com");
+    const started = std.Io.Clock.Timestamp.now(zio, .awake);
+    try std.testing.expectError(error.UnknownHostName, resolveWithDeadlineUsing(std.testing.allocator, host_name, 443, .{ .deadline_ms = monotonicMillis() + 30_000 }, .{}, FailingLookup.run, &failing, null));
+    const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds();
+    // Fails a job that wakes its waiter only for a lookup that succeeded: the
+    // wait then runs out the 10 s poll.
+    try std.testing.expect(elapsed_ms < poll_ms / 2);
+    try std.testing.expect(test_resolve_waits_while_running.load(.monotonic) <= 3);
+}
+
 test "web_fetch ResolveJob frees result when lookup finishes just as cancel arrives" {
     const InstantLookup = struct {
         fn run(_: ?*anyopaque, alloc: Allocator, _: std.Io.net.HostName, port: u16) anyerror![]IpAddress {
