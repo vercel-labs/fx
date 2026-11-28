@@ -517,9 +517,11 @@ test "connects on worker threads all succeed while another thread sends SIGIO" {
     try acceptor.start();
     var threads: [workers]std.Thread = undefined;
     var signals: usize = 0;
-    // Every worker joins once when this block ends, so a failed sleep below
-    // cannot leave one running.
+    // The acceptor's thread runs until this block ends: the workers join first,
+    // then it stops once, on every path, before an assertion fails or the
+    // server is freed.
     {
+        defer acceptor.stop();
         var started: usize = 0;
         defer for (threads[0..started]) |t| t.join();
         for (&threads) |*t| {
@@ -532,7 +534,6 @@ test "connects on worker threads all succeed while another thread sends SIGIO" {
             try io.sleep(.fromMicroseconds(50), .awake);
         }
     }
-    acceptor.stop();
 
     try testing.expect(signals > 0);
     const first_error = shared.first_error.load(.monotonic);
