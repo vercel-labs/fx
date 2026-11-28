@@ -15,6 +15,15 @@ import threading
 import time
 
 
+OWNER_EXIT_GRACE_S = 3.0
+OWNER_TERM_WAIT_S = 0.5
+OWNER_KILL_WAIT_S = 0.2
+OWNER_POLL_INTERVAL_S = 0.05
+OWNER_KILL_POLL_INTERVAL_S = 0.02
+PROC_TIMEOUT_S = 60.0
+PROC_DRAIN_WAIT_S = 2.0
+
+
 def summarize(values):
     ordered = sorted(values)
     n = len(ordered)
@@ -36,7 +45,7 @@ def summarize(values):
 
 def owner_pids_for(fx_home):
     target = str(fx_home)
-    ps = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True)
+    ps = subprocess.run(["ps", "-ww", "-eo", "pid=,args="], capture_output=True, text=True)
     if ps.returncode != 0:
         return []
     pids = []
@@ -57,12 +66,12 @@ def owner_pids_for(fx_home):
     return pids
 
 
-def wait_or_stop_owner(fx_home, grace_s=3.0):
+def wait_or_stop_owner(fx_home, grace_s=OWNER_EXIT_GRACE_S):
     deadline = time.monotonic() + grace_s
     while time.monotonic() < deadline:
         if not owner_pids_for(fx_home):
             return
-        time.sleep(0.05)
+        time.sleep(OWNER_POLL_INTERVAL_S)
 
     pids = owner_pids_for(fx_home)
     if not pids:
@@ -73,11 +82,11 @@ def wait_or_stop_owner(fx_home, grace_s=3.0):
         except (ProcessLookupError, PermissionError):
             pass
 
-    term_deadline = time.monotonic() + 0.5
+    term_deadline = time.monotonic() + OWNER_TERM_WAIT_S
     while time.monotonic() < term_deadline:
         if not owner_pids_for(fx_home):
             return
-        time.sleep(0.05)
+        time.sleep(OWNER_POLL_INTERVAL_S)
 
     for pid in owner_pids_for(fx_home):
         try:
@@ -85,14 +94,24 @@ def wait_or_stop_owner(fx_home, grace_s=3.0):
         except (ProcessLookupError, PermissionError):
             pass
 
-    kill_deadline = time.monotonic() + 0.2
+    kill_deadline = time.monotonic() + OWNER_KILL_WAIT_S
     while time.monotonic() < kill_deadline:
         if not owner_pids_for(fx_home):
             return
-        time.sleep(0.02)
+        time.sleep(OWNER_KILL_POLL_INTERVAL_S)
 
 
-def run_one(binary, server_count, fixture_path, runtime_bin, keep_trace=False):
+def kill_process_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+
+
+def run_one(binary, server_count, fixture_path, runtime_bin, keep_trace=False, timeout_s=PROC_TIMEOUT_S):
     # Use a short path under /tmp because Unix domain socket paths are limited to 103 bytes on macOS.
     root = Path(tempfile.mkdtemp(prefix="fx-mcp-ready-", dir="/tmp"))
     fx_home = root / "home" / ".fx"
@@ -208,10 +227,13 @@ def run_one(binary, server_count, fixture_path, runtime_bin, keep_trace=False):
             start_new_session=True,
         )
         try:
-            out, err = proc.communicate(timeout=60)
+            out, err = proc.communicate(timeout=timeout_s)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
+            kill_process_group(proc)
+            try:
+                proc.communicate(timeout=PROC_DRAIN_WAIT_S)
+            except subprocess.TimeoutExpired:
+                proc.wait(timeout=PROC_DRAIN_WAIT_S)
             raise
         t_exit = time.monotonic()
 
@@ -251,8 +273,11 @@ def run_one(binary, server_count, fixture_path, runtime_bin, keep_trace=False):
         return res
     finally:
         if proc is not None and proc.poll() is None:
-            proc.kill()
-            proc.wait()
+            kill_process_group(proc)
+            try:
+                proc.wait(timeout=PROC_DRAIN_WAIT_S)
+            except subprocess.TimeoutExpired:
+                pass
         if server is not None:
             server.shutdown()
             server.server_close()
