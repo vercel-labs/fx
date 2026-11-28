@@ -183,6 +183,25 @@ pub const Runtime = struct {
         return true;
     }
 
+    pub fn closeUsageMenuClearingQuery(self: *Runtime, alloc: Allocator, reason: []const u8) bool {
+        if (!self.usage_menu.active) return false;
+        debug_trace.logf("input", "usage menu closed and its query cleared reason={s} query_bytes={d} pasted_blocks={d} image_tokens={d} draft_restored={}", .{
+            reason,
+            self.edit_state.input.items.len,
+            self.entities.pasted_blocks.items.len,
+            self.entities.image_tokens.items.len,
+            self.usage_draft != null,
+        });
+        self.usage_menu.close();
+        self.inputResetState().clearCurrent(alloc);
+        pasted_blocks.clearBlocks(alloc, &self.entities.pasted_blocks);
+        if (self.usage_draft) |*draft| {
+            draft.restore(alloc, self.composerStashView());
+            self.usage_draft = null;
+        }
+        return true;
+    }
+
     pub fn hasActiveMenu(self: *const Runtime) bool {
         return self.help_menu.active or
             self.settings_menu.active or

@@ -1068,3 +1068,30 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   await session.sendKeys("C-u");
   await quit(current);
 }, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the open help menu instead of becoming its query", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let attempts = 0;
+  const current = await launch({
+    respond: (body) => {
+      if (!body.includes("first question")) return fakeGatewayFinalText("ANSWER");
+      attempts += 1;
+      // A dropped stream, which fx resends, then a reply no retry can fix.
+      if (attempts === 1) return held.then(() => new Response("", { headers: { "content-type": "text/event-stream" } }));
+      return new Response(`data: ${"[".repeat(300)}${"]".repeat(300)}\n\n`, { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  const { session } = current;
+  await session.sendText("first question");
+  await session.waitForText("Thinking", 10_000);
+  await session.sendText("/help");
+  await session.waitForPane((pane) => pane.includes("Commands ") && /^┃ *$/m.test(pane), 5_000);
+  release();
+  await session.waitForPane((pane) => /^┃ first question$/m.test(pane) && !pane.includes("Commands "), 20_000);
+  expect(attempts).toBe(2);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await session.sendKeys("C-u");
+  await quit(current);
+  expect(readFileSync(current.trace, "utf8")).toContain("menu closed and its query cleared reason=failed_prompt_restored menu=help query_bytes=0");
+}, TIMEOUT);

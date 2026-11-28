@@ -278,7 +278,7 @@ pub const Page = struct {
 pub const Target = union(enum) {
     /// The newest updated root session in the workspace, from any host.
     last,
-    /// The root session this host opened last in the workspace (`-c`).
+    /// The root session this host last worked in, in the workspace (`-c`, D104).
     last_opened: schema.Host,
 };
 

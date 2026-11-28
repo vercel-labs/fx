@@ -903,7 +903,7 @@ pub fn Handlers(comptime App: type) type {
             }, true);
         }
 
-        fn commandShowUsage(ctx: *anyopaque) !void {
+        pub fn commandShowUsage(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime !@hasField(App, "usage_dashboard")) {
                 try app.writeDomainNotice(.{
@@ -913,21 +913,21 @@ pub fn Handlers(comptime App: type) type {
                 }, true);
                 return;
             }
+            const had_active_usage = app.input_runtime.usage_menu.active;
+            if (had_active_usage) {
+                app.shell.render_requests.request(.footer);
+                return;
+            }
             if (comptime @hasField(App, "skills")) app.skills.closeMenu();
             if (comptime @hasField(App, "model_cache")) app.model_cache.closeMenu();
             closeHelpMenuIfPresent(app);
             app.input_runtime.settings_menu.close();
             closeInlineCommandMenusIfPresent(app);
-            const had_active_usage = app.input_runtime.usage_menu.active;
-            if (!had_active_usage) {
-                if (comptime @hasDecl(@TypeOf(app.input_runtime), "stashUsageDraft")) {
-                    app.input_runtime.stashUsageDraft();
-                }
+            if (comptime @hasDecl(@TypeOf(app.input_runtime), "stashUsageDraft")) {
+                app.input_runtime.stashUsageDraft();
             }
-            errdefer if (!had_active_usage) {
-                if (comptime @hasDecl(@TypeOf(app.input_runtime), "restoreUsageDraft")) {
-                    _ = app.input_runtime.restoreUsageDraft(app.alloc);
-                }
+            errdefer if (comptime @hasDecl(@TypeOf(app.input_runtime), "restoreUsageDraft")) {
+                _ = app.input_runtime.restoreUsageDraft(app.alloc);
             };
             var label_buf: usage_host.LabelBuffer = undefined;
             if (usage_host.credential(&app.auth, &label_buf)) |credential| {
@@ -968,14 +968,17 @@ pub fn Handlers(comptime App: type) type {
             return true;
         }
 
-        pub fn closeUsageMenu(app: *App) void {
-            app.input_runtime.usage_menu.close();
+        pub fn closeUsageMenu(app: *App, reason: []const u8) void {
+            const closed = if (comptime @hasDecl(@TypeOf(app.input_runtime), "closeUsageMenuClearingQuery"))
+                app.input_runtime.closeUsageMenuClearingQuery(app.alloc, reason)
+            else blk: {
+                const was_active = app.input_runtime.usage_menu.active;
+                app.input_runtime.usage_menu.close();
+                break :blk was_active;
+            };
+            if (!closed) return;
             if (comptime @hasField(App, "usage_dashboard")) app.usage_dashboard.close();
-            if (comptime @hasDecl(@TypeOf(app.input_runtime), "restoreUsageDraft")) {
-                if (app.input_runtime.restoreUsageDraft(app.alloc)) {
-                    app.shell.render_requests.request(.footer);
-                }
-            }
+            app.shell.render_requests.request(.footer);
         }
 
         fn installUsageSnapshot(app: *App) !void {
@@ -1311,7 +1314,7 @@ pub fn Handlers(comptime App: type) type {
             const InputRuntime = @TypeOf(app.input_runtime);
             if (comptime @hasField(InputRuntime, "statusline_menu")) app.input_runtime.statusline_menu.close();
             if (comptime @hasField(InputRuntime, "info_panel")) app.input_runtime.info_panel.close();
-            if (comptime @hasField(InputRuntime, "usage_menu")) closeUsageMenu(app);
+            if (comptime @hasField(InputRuntime, "usage_menu")) closeUsageMenu(app, "command_menu_opened");
             if (comptime @hasField(InputRuntime, "workspace_menu")) app.input_runtime.workspace_menu.close();
             if (comptime @hasDecl(InputRuntime, "cancelEffortMenu")) _ = app.input_runtime.cancelEffortMenu(app.alloc, "command_menu_opened");
         }
@@ -2040,6 +2043,7 @@ pub fn settingsCatalogSnapshot(app: anytype) settings_catalog.Snapshot {
     if (comptime @hasField(App, "statusline_context")) snapshot.statusline_context = app.statusline_context;
     if (comptime @hasField(App, "statusline_session")) snapshot.statusline_session = app.statusline_session;
     if (comptime @hasField(App, "session_title_generation")) snapshot.session_titles = app.session_title_generation;
+    if (comptime @hasField(App, "rex_session_rename_enabled")) snapshot.rex_session_rename = app.rex_session_rename_enabled;
     if (comptime @hasField(App, "workspace_identity")) snapshot.statusline_workspace = app.workspace_identity.enabled;
     if (comptime @hasField(App, "prompt_history")) snapshot.prompt_history = app.prompt_history.enabled;
     if (comptime @hasDecl(App, "notificationPreferences")) {
@@ -2178,6 +2182,24 @@ pub fn applySettingsCatalogChange(app: anytype, change: settings_catalog.Change)
         .permission_mode => try session_commands.Commands(@TypeOf(app.*)).handlePermissions(app, agents.screenAgentOf(app), change.value),
         .sound_level => try handleNotificationsCommand(app, change.value),
         .prompt_history => try session_commands.Commands(@TypeOf(app.*)).handleHistory(app, change.value),
+        .rex_session_rename => {
+            const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
+            const ChangeApp = @TypeOf(app.*);
+            const current = if (comptime @hasField(ChangeApp, "rex_session_rename_enabled"))
+                app.rex_session_rename_enabled
+            else
+                true;
+            const runtime_changed = enabled != current;
+            if (comptime @hasField(ChangeApp, "rex_session_rename_enabled")) {
+                if (runtime_changed) app.rex_session_rename_enabled = enabled;
+            }
+            try persistUserPreferences(
+                app,
+                "Rex session names",
+                .{ .rex_session_rename = enabled },
+                runtime_changed,
+            );
+        },
     }
 }
 

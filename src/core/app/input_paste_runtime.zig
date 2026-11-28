@@ -127,7 +127,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
             };
         }
 
-        pub fn composerTarget(app: *App, agent: *AppAgent, max_input_len: usize) PasteCaptureTarget {
+        fn composerTarget(app: *App, agent: *AppAgent, max_input_len: usize) PasteCaptureTarget {
             return captureTargetForOwner(app, agent, .composer, max_input_len);
         }
 
@@ -219,16 +219,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 return failPaste(app, capture.owner, err);
             };
 
-            // Never let all-control-byte decoded composer text reach
-            // finalizePastedBlock, which checks the clipboard for an empty buffer that carried no bytes.
-            if (capture.owner == .composer and
-                app.input_runtime.paste.overflow_bytes == 0 and
-                app.input_runtime.paste.buffer.items.len == 0)
-            {
-                try rejectUnsupportedPaste(app, .footer);
-                return;
-            }
-
             debug_trace.logf(
                 "input",
                 "paste end owner={s} bytes={d}",
@@ -282,6 +272,17 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .tone = .@"error",
                 .body = "Pasted text contains unsupported bytes and was not added to the draft.",
             }, true);
+        }
+
+        /// True when every payload byte of the paste was one the owner's filter dropped.
+        fn onlyDroppedBytes(app: *const App) bool {
+            return app.input_runtime.paste.buffer.items.len == 0 and app.input_runtime.paste.carried_bytes > 0;
+        }
+
+        /// Drops a paste whose bytes the owner's filter all removed, and says so.
+        fn rejectFilteredPaste(app: *App, owner: paste_framing.Owner, render_reason: render_request.Reason) !void {
+            paste_framing.traceUnsupportedBytes(owner, app.input_runtime.paste.carried_bytes);
+            try rejectUnsupportedPaste(app, render_reason);
         }
 
         /// Resets the paste after `owner` failed to take it and returns `err`.
@@ -351,6 +352,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .decision_prompt => app.input_runtime.paste.resetWithTrace(.decision_prompt_active),
                 .question_freeform => {
                     if (comptime agents.hasAgentField(App, "question_prompt")) {
+                        if (onlyDroppedBytes(app)) return rejectFilteredPaste(app, .question_freeform, .modal);
                         const outcome = agent.question_prompt.insertFreeformSlice(
                             app.alloc,
                             app.input_runtime.paste.buffer.items,
@@ -388,6 +390,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 },
                 .approval_amendment => {
                     if (comptime agents.hasAgentField(App, "approval_prompt")) {
+                        if (onlyDroppedBytes(app)) return rejectFilteredPaste(app, .approval_amendment, .modal);
                         const outcome = agent.approval_prompt.decision.insertAmendmentSlice(
                             app.alloc,
                             app.input_runtime.paste.buffer.items,
@@ -428,6 +431,9 @@ pub fn PasteEditRuntime(comptime App: type) type {
                             return err;
                         };
                         if (!accepted) {
+                            if (onlyDroppedBytes(app)) {
+                                paste_framing.traceUnsupportedBytes(.auth_code, app.input_runtime.paste.carried_bytes);
+                            }
                             app.input_runtime.paste.resetSecretWithTrace(.session_reset);
                             try app.writeDomainNotice(.{
                                 .topic = "auth",
@@ -452,6 +458,9 @@ pub fn PasteEditRuntime(comptime App: type) type {
         pub fn catalogMenuOwnsComposer(app: *App) bool {
             const input = &app.input_runtime;
             if (input.effort_menu.active or input.help_menu.active or input.settings_menu.active) return true;
+            if (comptime @hasField(@TypeOf(app.input_runtime), "usage_menu")) {
+                if (input.usage_menu.active) return true;
+            }
             if (comptime @hasField(App, "model_cache")) {
                 if (app.model_cache.menu.active) return true;
             }
@@ -482,6 +491,12 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 debug_trace.logf("input", "composer paste empty action=none reason=menu_borrows_composer", .{});
                 return;
             }
+            // Input after the end marker in the same delivery means the marker came
+            // from pasted text, not from a terminal's Cmd+V.
+            if (app.input_runtime.paste.unsafe_suffix_bytes > 0) {
+                debug_trace.logf("input", "composer paste empty action=none reason=same_delivery_as_end_marker", .{});
+                return;
+            }
             debug_trace.logf("input", "composer paste empty action=clipboard_image", .{});
             try image_commands.Commands(App).attachClipboard(app);
         }
@@ -489,12 +504,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
         pub fn finalizePastedBlock(app: *App, agent: *AppAgent, max_input_len: usize) !void {
             if (app.input_runtime.paste.buffer.items.len == 0) {
                 if (app.input_runtime.paste.carried_bytes == 0) return checkClipboardOnEmptyPaste(app);
-                debug_trace.logf(
-                    "input",
-                    "composer paste dropped bytes={d} reason=unsupported_bytes",
-                    .{app.input_runtime.paste.carried_bytes},
-                );
-                return rejectUnsupportedPaste(app, .footer);
+                return rejectFilteredPaste(app, .composer, .footer);
             }
 
             // Inline image paths create pending attachments, not pasted-text blocks.
