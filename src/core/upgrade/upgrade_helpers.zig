@@ -671,6 +671,7 @@ const OneAnswerServer = struct {
     }
 
     fn deinit(self: *OneAnswerServer) void {
+        // A server thread that does not stop in time fails no assertion; the test already has its result.
         self.serving.stop(&self.server, 5_000) catch {};
         self.server.deinit(io_mod.getIo());
     }
