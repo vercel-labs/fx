@@ -69,7 +69,7 @@ const Finish = struct {
 
 /// Whether a paste owned by `owner` keeps `byte`. Other bytes are dropped
 /// silently, so every paste path shares one rule for control bytes.
-pub fn acceptsPastedByte(owner: Owner, byte: u8) bool {
+fn acceptsPastedByte(owner: Owner, byte: u8) bool {
     const is_printable = byte >= 32 and byte != 127;
     return switch (owner) {
         .composer => byte == '\r' or byte == '\n' or byte == '\t' or is_printable,
@@ -83,6 +83,8 @@ pub fn acceptsPastedByte(owner: Owner, byte: u8) bool {
 pub const State = struct {
     owner: Owner = .none,
     boundary: BoundaryState = .capturing,
+    /// Bytes that followed the end marker in the delivery that ended the paste.
+    /// Kept through `beginHandling` so the empty-paste check can read them.
     unsafe_suffix_bytes: usize = 0,
     end_match_len: usize = 0,
     end_candidate_buffer_len: usize = 0,
@@ -187,18 +189,18 @@ pub const State = struct {
         return self.buffer.items.len +| self.overflow_bytes;
     }
 
-    /// Ends framing while retaining captured bytes for synchronous handling.
+    /// Ends framing while retaining captured bytes and the suffix count for
+    /// synchronous handling.
     pub fn beginHandling(self: *State) void {
         self.owner = .none;
         self.boundary = .capturing;
-        self.unsafe_suffix_bytes = 0;
         self.end_match_len = 0;
         self.end_candidate_buffer_len = 0;
         self.end_candidate_overflow_bytes = 0;
     }
 
     /// Stops retaining payload bytes while preserving end-marker detection.
-    pub fn continueDiscarding(self: *State) void {
+    fn continueDiscarding(self: *State) void {
         self.owner = .decision_prompt;
         self.decision_bytes = 0;
     }
@@ -369,6 +371,16 @@ fn ownerLabel(owner: Owner) []const u8 {
         .approval_amendment => "approval amendment",
         .auth_code => "authorization code",
     };
+}
+
+/// Traces a paste whose payload bytes the owner's filter all dropped. Only the
+/// count is logged, never the bytes.
+pub fn traceUnsupportedBytes(owner: Owner, carried_bytes: usize) void {
+    debug_trace.logf(
+        "input",
+        "{s} paste dropped bytes={d} reason=unsupported_bytes",
+        .{ ownerLabel(owner), carried_bytes },
+    );
 }
 
 test "authorization code paste zeroes retained capacity after handling and reset" {
@@ -561,6 +573,49 @@ test "carried bytes count bytes a filter drops and reset when a paste opens" {
     state.finishHandled();
     state.begin(.composer, std.math.maxInt(usize));
     try std.testing.expectEqual(@as(usize, 0), state.carried_bytes);
+}
+
+test "paste framing counts a lone escape as one dropped byte" {
+    var state: State = .{};
+    defer state.deinit(std.testing.allocator);
+    state.begin(.composer, std.math.maxInt(usize));
+    for ("\x1b" ++ paste_end_marker) |byte| {
+        try state.consumeByte(std.testing.allocator, byte);
+    }
+
+    try std.testing.expectEqualStrings("", state.buffer.items);
+    try std.testing.expectEqual(@as(usize, 1), state.carried_bytes);
+    try std.testing.expectEqual(Settlement{ .finish = .{ .dropped_suffix_bytes = 0 } }, state.settleDeliveryEpoch());
+}
+
+test "paste framing begin clears a stale carried count without a finish" {
+    var state: State = .{};
+    defer state.deinit(std.testing.allocator);
+    state.begin(.composer, std.math.maxInt(usize));
+    for ("x\x01\x02") |byte| {
+        try state.consumeByte(std.testing.allocator, byte);
+    }
+    try std.testing.expectEqual(@as(usize, 3), state.carried_bytes);
+
+    state.begin(.composer, std.math.maxInt(usize));
+    try std.testing.expectEqual(@as(usize, 0), state.carried_bytes);
+    try std.testing.expectEqualStrings("", state.buffer.items);
+}
+
+test "paste framing leaves carried bytes unchanged by a same-epoch suffix" {
+    var state: State = .{};
+    defer state.deinit(std.testing.allocator);
+    state.begin(.composer, std.math.maxInt(usize));
+    for ("x" ++ paste_end_marker ++ "\x01" ++ paste_end_marker) |byte| {
+        try state.consumeByte(std.testing.allocator, byte);
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), state.carried_bytes);
+    try std.testing.expectEqualStrings("x", state.buffer.items);
+    try std.testing.expectEqual(
+        Settlement{ .finish = .{ .dropped_suffix_bytes = 1 + paste_end_marker.len } },
+        state.settleDeliveryEpoch(),
+    );
 }
 
 test "end candidate stays paste owned until delivery epoch settlement" {
@@ -776,15 +831,29 @@ const fuzz_prompt_limit_bytes = 64;
 
 fn expectKeptBytesAccepted(owner: Owner, state: *const State) !void {
     try std.testing.expect(state.buffer.items.len <= state.buffer_limit);
+    try std.testing.expect(state.carried_bytes >= state.buffer.items.len);
     for (state.buffer.items) |byte| {
         try std.testing.expect(acceptsPastedByte(owner, byte));
     }
+}
+
+/// An empty paste, one that is only its end marker, carries no bytes.
+fn expectEmptyPasteCarriesNothing(alloc: Allocator, owner: Owner, buffer_limit: usize) !void {
+    var empty: State = .{};
+    defer empty.deinit(alloc);
+    empty.begin(owner, buffer_limit);
+    for (paste_end_marker) |byte| {
+        try empty.consumeByte(alloc, byte);
+    }
+    try std.testing.expectEqual(@as(usize, 0), empty.carried_bytes);
+    try std.testing.expectEqual(@as(usize, 0), empty.buffer.items.len);
 }
 
 // Each path gets its own State: ingestDecodedSlice asserts that no byte of a
 // paste is still waiting on an end marker.
 fn expectOwnerLawsOnInput(owner: Owner, buffer_limit: usize, input: []const u8) !void {
     const alloc = std.testing.allocator;
+    try expectEmptyPasteCarriesNothing(alloc, owner, buffer_limit);
 
     var consumed: State = .{};
     defer consumed.deinit(alloc);

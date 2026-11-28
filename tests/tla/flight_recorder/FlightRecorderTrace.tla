@@ -54,6 +54,8 @@ InvariantsHoldNext ==
     /\ DeleteRemovesAll'
     /\ EvictOnlySealed'
     /\ OneSwitchPerSegment'
+    /\ CapNeverWedged'
+    /\ NoDoubleCount'
 
 AllowBgStep(o) ==
     \/ /\ o.nextReady
