@@ -355,8 +355,22 @@ var test_resolve_waits_while_running: std.atomic.Value(u32) = .init(0);
 /// Taken by new lookup jobs in place of `std.heap.c_allocator`, so a test's
 /// allocator checks that a job frees itself and its result.
 var test_resolve_job_allocator: ?Allocator = null;
-/// How long a test waits for a walked-away lookup job to free itself.
-const test_resolve_wait_limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } };
+/// How long a test waits for a lookup job's waiter, or for a walked-away job
+/// to free itself, before it fails.
+const test_resolve_wait_limit_ms: i64 = 3_000;
+const test_resolve_wait_limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(test_resolve_wait_limit_ms), .clock = .awake } };
+
+/// Yields until `resolveWithDeadlineUsing` began a wait, for at most
+/// `test_resolve_wait_limit_ms`. Returns whether it began one.
+fn resolveWaitBeganForTest() bool {
+    const give_up_ms = monotonicMillis() + test_resolve_wait_limit_ms;
+    while (test_resolve_waits_while_running.load(.monotonic) == 0) {
+        if (monotonicMillis() >= give_up_ms) return false;
+        // A failed yield only checks the count once more.
+        std.Thread.yield() catch {};
+    }
+    return true;
+}
 
 fn resolveJobAllocator() Allocator {
     if (builtin.is_test) {
@@ -4435,10 +4449,14 @@ test "web_fetch resolve in a cancelled task walks away at once, and the lookup f
     }
 
     var task = try zio.concurrent(Task.run, .{ &held, &destroyed });
-    while (test_resolve_waits_while_running.load(.monotonic) == 0) try std.Thread.yield();
+    const wait_began = resolveWaitBeganForTest();
     const started = std.Io.Clock.Timestamp.now(zio, .awake);
-    try std.testing.expectError(error.Canceled, task.cancel(zio));
+    // Awaited before any check, so a failed check leaves no task running.
+    const result = task.cancel(zio);
+    defer if (result) |addresses| std.testing.allocator.free(addresses) else |_| {};
     const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds();
+    try std.testing.expect(wait_began);
+    try std.testing.expectError(error.Canceled, result);
     // The cancel ends the wait itself, not the next poll.
     try std.testing.expect(elapsed_ms < poll_ms);
     try std.testing.expect(!destroyed.isSet());
@@ -4463,10 +4481,9 @@ test "web_fetch resolve wakes at once when the lookup fails" {
     };
     const Releaser = struct {
         fn run(lookup: *FailingLookup) void {
-            while (test_resolve_waits_while_running.load(.monotonic) == 0) {
-                // A failed yield only checks the count once more.
-                std.Thread.yield() catch {};
-            }
+            // Releases even when no wait began, so the join below ends; the
+            // count check then fails.
+            _ = resolveWaitBeganForTest();
             lookup.release.set(io_mod.getIo());
         }
     };
@@ -4486,7 +4503,9 @@ test "web_fetch resolve wakes at once when the lookup fails" {
     // Fails a job that wakes its waiter only for a lookup that succeeded: the
     // wait then runs out the 10 s poll.
     try std.testing.expect(elapsed_ms < poll_ms / 2);
-    try std.testing.expect(test_resolve_waits_while_running.load(.monotonic) <= 3);
+    const waits = test_resolve_waits_while_running.load(.monotonic);
+    try std.testing.expect(waits >= 1);
+    try std.testing.expect(waits <= 3);
 }
 
 test "web_fetch ResolveJob frees result when lookup finishes just as cancel arrives" {
