@@ -10519,7 +10519,13 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
               "-j",
               "DROP",
             ];
-            execFileSync("sudo", ["-n", "iptables", "-I", ...args]);
+            try {
+              execFileSync("sudo", ["-n", "iptables", "-I", ...args]);
+            } catch (error) {
+              socketFailure ??= error instanceof Error ? error : new Error(String(error));
+              socket.destroy();
+              return;
+            }
             iptablesRuleArgs = args;
             socket.write(
               "HTTP/1.1 200 OK\r\n" +
@@ -10586,16 +10592,23 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         expect(trace).toContain("socket_err=ConnectionTimedOut");
         bodyPassed = true;
       } finally {
-        const ruleRemoval = iptablesRuleArgs
-          ? spawnSync("sudo", ["-n", "iptables", "-D", ...iptablesRuleArgs], { encoding: "utf8" })
+        const ruleArgs = iptablesRuleArgs;
+        const ruleRemoval = ruleArgs
+          ? spawnSync("sudo", ["-n", "iptables", "-D", ...ruleArgs], { encoding: "utf8" })
           : undefined;
         for (const socket of sockets) socket.destroy();
         if (server.listening) {
           await new Promise<void>((resolve) => server.close(() => resolve()));
         }
         rmSync(root.root, { recursive: true, force: true });
-        if (ruleRemoval && ruleRemoval.status !== 0) {
-          const message = `could not remove the loopback DROP rule: ${ruleRemoval.stderr || ruleRemoval.error}`;
+        if (ruleArgs && ruleRemoval && ruleRemoval.status !== 0) {
+          const cause =
+            ruleRemoval.stderr?.trim() ||
+            ruleRemoval.error?.message ||
+            (ruleRemoval.signal ? `killed by ${ruleRemoval.signal}` : `exit status ${ruleRemoval.status}`);
+          const message =
+            `could not remove the loopback DROP rule: ${cause}. ` +
+            `Remove it with: sudo iptables -D ${ruleArgs.join(" ")}`;
           // A throw here would replace the body's own failure, so only report it then.
           if (bodyPassed) throw new Error(message);
           console.error(message);
