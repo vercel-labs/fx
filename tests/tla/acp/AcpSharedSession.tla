@@ -197,6 +197,9 @@ NoOrphanRequest ==
     \A c \in Conns :
         (shown[c] # 0 /\ (shown[c] # perm.id \/ perm.decided)) => PendingCancel(c, shown[c])
 
+\* No permission request waits while no client has the session open.
+NoWaitingWithoutOpenClient == ~(Waiting /\ \A c \in Conns : ~open[c])
+
 \* A client that has the session open and has read every request fx sent it
 \* shows the request that waits.
 RequestReachesAll ==

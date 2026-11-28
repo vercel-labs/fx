@@ -429,6 +429,38 @@ fn expectMetaObjectKeys(meta: std.json.Value) !void {
     }
 }
 
+fn expectArrayHasString(items: []const std.json.Value, wanted: []const u8) !void {
+    for (items) |item| {
+        if (item == .string and std.mem.eql(u8, item.string, wanted)) return;
+    }
+    std.debug.print("no string \"{s}\" in the array\n", .{wanted});
+    return error.TestUnexpectedResult;
+}
+
+test "SessionClient.clientInfo is ACP's Implementation, so a title of null is valid" {
+    const parsed = try parseSpecFile(fx_schema);
+    defer parsed.deinit();
+    const defs = try requireField(parsed.value, fx_schema.path, "$defs");
+    const session_client = try requireField(defs, fx_schema.path, "SessionClient");
+    const properties = try requireField(session_client, fx_schema.path, "properties");
+    const client_info = try requireField(properties, fx_schema.path, "clientInfo");
+    try std.testing.expectEqualStrings(
+        "acp/v1/schema.json#/$defs/Implementation",
+        try requireStringField(client_info, fx_schema.path, "$ref"),
+    );
+
+    const acp = try parseSpecFile(acp_schema);
+    defer acp.deinit();
+    const implementation = try requireField(try requireField(acp.value, acp_schema.path, "$defs"), acp_schema.path, "Implementation");
+    const required = try requireField(implementation, acp_schema.path, "required");
+    try std.testing.expect(required == .array);
+    try expectArrayHasString(required.array.items, "name");
+    try expectArrayHasString(required.array.items, "version");
+    const title_type = try requireField(try requireField(try requireField(implementation, acp_schema.path, "properties"), acp_schema.path, "title"), acp_schema.path, "type");
+    try std.testing.expect(title_type == .array);
+    try expectArrayHasString(title_type.array.items, "null");
+}
+
 test "every JSON example in sh-fx.md parses as a JSON object with sh.fx _meta keys" {
     const fence = "```json\n";
     var examples: usize = 0;
