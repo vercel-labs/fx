@@ -8332,7 +8332,6 @@ test.skipIf(!tmuxAvailable())(
     // typed during the command is steering that waits behind it, so it sits in
     // the queue (the `┋` row) until the test releases the command.
     const releaseFifo = join(root, "release-queued-tool");
-    execFileSync("mkfifo", [releaseFifo]);
     const command = `read -r _ < ${JSON.stringify(releaseFifo)}; printf QUEUE_TOOL_DONE`;
     const gateway = startDynamicFakeGateway(async (body) => {
       if (body.includes("QUEUE_TOOL_DONE")) {
@@ -8351,6 +8350,7 @@ test.skipIf(!tmuxAvailable())(
     const relaunched = () => existsSync(argvLogPath) && readFileSync(argvLogPath, "utf8").includes("\t--upgrade-relaunch");
 
     try {
+      execFileSync("mkfifo", [releaseFifo]);
       writeFileSync(stderrPath, "");
       active = await TmuxSession.create({
         cmd: shellQuote(installedFx),
@@ -9329,7 +9329,6 @@ test.skipIf(!tmuxAvailable())(
     mkdirSync(home);
     mkdirSync(workspace);
     mkdirSync(installDir);
-    execFileSync("mkfifo", [releaseFifo]);
     const workspaceRoot = realpathSync(workspace);
     const installedFx = join(installDir, "fx");
     copyFileSync(FX_BIN, installedFx);
@@ -9344,6 +9343,7 @@ test.skipIf(!tmuxAvailable())(
     let active: TmuxSession | null = null;
 
     try {
+      execFileSync("mkfifo", [releaseFifo]);
       writeFileSync(stderrPath, "");
       active = await TmuxSession.create({
         cmd: shellQuote(installedFx),

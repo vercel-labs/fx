@@ -664,10 +664,10 @@ test("fx ask finishes and leaves a FIFO alone when one sits at its start capture
   // block fx for good.
   const held = join(fixture.root, "start-capture-held");
   const release = join(fixture.root, "start-capture-release");
-  const mkfifo = Bun.spawnSync(["mkfifo", held]);
-  expect(mkfifo.exitCode).toBe(0);
   const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("FIFO_LEFT_ALONE"));
   try {
+    const mkfifo = Bun.spawnSync(["mkfifo", held]);
+    expect(mkfifo.exitCode).toBe(0);
     const result = await runFx(["ask", "--json", "--auto", "Say done."], {
       cwd: fixture.workspace,
       env: { ...env(fixture, gateway), FX_TEST_WORKSPACE_CAPTURE_START_HELD: held, FX_TEST_WORKSPACE_CAPTURE_START_RELEASE: release },

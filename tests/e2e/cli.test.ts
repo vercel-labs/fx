@@ -7720,10 +7720,10 @@ describe("cli: MCP profile", () => {
     const home = join(root, "home");
     const profilePath = join(home, ".fx", "mcp.json");
     mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-    // Opening a fifo for reading waits for a writer, and nothing writes here.
-    expect(spawnSync("mkfifo", [profilePath]).status).toBe(0);
     const env = { HOME: home, ...NO_GATEWAY_AUTH };
     try {
+      // Opening a fifo for reading waits for a writer, and nothing writes here.
+      expect(spawnSync("mkfifo", [profilePath]).status).toBe(0);
       const status = await runFx(["status", "--json"], { cwd: root, env });
       expect(status.code).toBe(0);
       expect(JSON.parse(status.stdout.trim()).mcp.inspection_error).toBe("DurablePathUnsafe");
@@ -7774,9 +7774,9 @@ describe("cli: MCP profile", () => {
       const home = join(root, "home");
       const profilePath = join(home, ".fx", "mcp.json");
       mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-      item.make(profilePath);
       const gateway = startFakeGateway([]);
       try {
+        item.make(profilePath);
         const env = { HOME: home, ...NO_GATEWAY_AUTH };
         if (item.list) {
           const list = await runFx(["mcp", "list"], { cwd: root, env });
