@@ -1394,6 +1394,32 @@ fn discardStdinLine() void {
     }
 }
 
+/// Waits up to `timeout_ms` for Enter on `fd`. Test seam for the poll, the read,
+/// the hang-up checks, and the wait.
+fn waitForEnterFrom(
+    fd: std.posix.fd_t,
+    timeout_ms: u64,
+    comptime pollFn: anytype,
+    comptime readFn: anytype,
+    comptime goneFn: anytype,
+    comptime inputGoneFn: anytype,
+    comptime sleepFn: anytype,
+) error{TerminalHungUp}!bool {
+    _ = goneFn;
+    _ = inputGoneFn;
+    _ = sleepFn;
+    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    const timeout: i32 = @intCast(@min(timeout_ms, @as(u64, @intCast(std.math.maxInt(i32)))));
+    const ready = pollFn(&fds, timeout) catch return false;
+    if (ready == 0 or (fds[0].revents & std.posix.POLL.IN) == 0) return false;
+    var chunk: [512]u8 = undefined;
+    while (true) {
+        const n = readFn(fd, &chunk) catch return true;
+        if (n == 0) return true;
+        if (std.mem.findScalar(u8, chunk[0..n], '\n') != null) return true;
+    }
+}
+
 /// Lists the account's teams through `transport`, which bounds the request
 /// with a deadline and the caller's cancel flag.
 fn fetchTeams(
@@ -2962,6 +2988,126 @@ test "login browser opener respects environment tty and platform gates" {
     try std.testing.expect(!browserOpenEnabled(false, false, host.nativeForOs(.macos)));
     try std.testing.expect(!browserOpenEnabled(false, true, host.nativeForOs(.linux)));
     try std.testing.expect(browserOpenEnabled(false, true, host.nativeForOs(.macos)));
+}
+
+/// Scripted stdin for `waitForEnterFrom`: each call counts, and a test sets what it answers.
+const FakeEnterInput = struct {
+    var ready: usize = 0;
+    var revents: i16 = 0;
+    var read_error = false;
+    var read_bytes: []const u8 = "";
+    var gone = false;
+    var reads: usize = 0;
+    var sleeps: usize = 0;
+
+    fn reset() void {
+        ready = 0;
+        revents = 0;
+        read_error = false;
+        read_bytes = "";
+        gone = false;
+        reads = 0;
+        sleeps = 0;
+    }
+
+    fn poll(fds: []std.posix.pollfd, _: i32) std.posix.PollError!usize {
+        fds[0].revents = revents;
+        return ready;
+    }
+
+    fn read(_: std.posix.fd_t, buffer: []u8) std.posix.ReadError!usize {
+        reads += 1;
+        if (read_error) return error.InputOutput;
+        const n = @min(read_bytes.len, buffer.len);
+        @memcpy(buffer[0..n], read_bytes[0..n]);
+        return n;
+    }
+
+    fn isGone(_: std.posix.fd_t, _: anyerror) bool {
+        return gone;
+    }
+
+    fn inputGone(_: std.posix.fd_t) bool {
+        return gone;
+    }
+
+    fn sleep(_: u64) void {
+        sleeps += 1;
+    }
+
+    fn waitForEnter(timeout_ms: u64) error{TerminalHungUp}!bool {
+        return waitForEnterFrom(std.posix.STDIN_FILENO, timeout_ms, poll, read, isGone, inputGone, sleep);
+    }
+};
+
+test "a gone terminal that reads EIO ends the wait for Enter with TerminalHungUp, without a browser" {
+    FakeEnterInput.reset();
+    FakeEnterInput.ready = 1;
+    FakeEnterInput.revents = std.posix.POLL.IN;
+    FakeEnterInput.read_error = true;
+    FakeEnterInput.gone = true;
+    try std.testing.expectError(error.TerminalHungUp, FakeEnterInput.waitForEnter(100));
+    try std.testing.expectEqual(@as(usize, 0), FakeEnterInput.sleeps);
+}
+
+test "a live terminal that reads EIO waits out its slice and reports no Enter" {
+    FakeEnterInput.reset();
+    FakeEnterInput.ready = 1;
+    FakeEnterInput.revents = std.posix.POLL.IN;
+    FakeEnterInput.read_error = true;
+    try std.testing.expectEqual(false, try FakeEnterInput.waitForEnter(100));
+    try std.testing.expectEqual(@as(usize, 1), FakeEnterInput.sleeps);
+}
+
+test "a hang-up on a gone terminal with no input ends the wait with TerminalHungUp, without reading" {
+    FakeEnterInput.reset();
+    FakeEnterInput.ready = 1;
+    FakeEnterInput.revents = std.posix.POLL.HUP;
+    FakeEnterInput.gone = true;
+    try std.testing.expectError(error.TerminalHungUp, FakeEnterInput.waitForEnter(100));
+    try std.testing.expectEqual(@as(usize, 0), FakeEnterInput.reads);
+    try std.testing.expectEqual(@as(usize, 0), FakeEnterInput.sleeps);
+}
+
+test "a hang-up on a live terminal with no input waits out its slice instead of spinning" {
+    FakeEnterInput.reset();
+    FakeEnterInput.ready = 1;
+    FakeEnterInput.revents = std.posix.POLL.HUP;
+    try std.testing.expectEqual(false, try FakeEnterInput.waitForEnter(100));
+    try std.testing.expectEqual(@as(usize, 0), FakeEnterInput.reads);
+    try std.testing.expectEqual(@as(usize, 1), FakeEnterInput.sleeps);
+}
+
+test "a typed line is Enter" {
+    FakeEnterInput.reset();
+    FakeEnterInput.ready = 1;
+    FakeEnterInput.revents = std.posix.POLL.IN;
+    FakeEnterInput.read_bytes = "ok\n";
+    try std.testing.expectEqual(true, try FakeEnterInput.waitForEnter(100));
+    try std.testing.expectEqual(@as(usize, 0), FakeEnterInput.sleeps);
+}
+
+test "a wait that times out reads nothing and sleeps nothing more" {
+    FakeEnterInput.reset();
+    FakeEnterInput.ready = 0;
+    try std.testing.expectEqual(false, try FakeEnterInput.waitForEnter(100));
+    try std.testing.expectEqual(@as(usize, 0), FakeEnterInput.reads);
+    try std.testing.expectEqual(@as(usize, 0), FakeEnterInput.sleeps);
+}
+
+test "end of input on a gone terminal ends the wait with TerminalHungUp" {
+    FakeEnterInput.reset();
+    FakeEnterInput.ready = 1;
+    FakeEnterInput.revents = std.posix.POLL.IN;
+    FakeEnterInput.gone = true;
+    try std.testing.expectError(error.TerminalHungUp, FakeEnterInput.waitForEnter(100));
+}
+
+test "end of input on a live terminal still counts as Enter, as before" {
+    FakeEnterInput.reset();
+    FakeEnterInput.ready = 1;
+    FakeEnterInput.revents = std.posix.POLL.IN;
+    try std.testing.expectEqual(true, try FakeEnterInput.waitForEnter(100));
 }
 
 test "login team picker readLineFromFile and readTeamPickerKeyFromFd return TerminalHungUp on a closed TestPty" {
