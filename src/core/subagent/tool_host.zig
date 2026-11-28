@@ -14002,17 +14002,39 @@ test "statusOf propagates OutOfMemory instead of WriteFailed on writer OOM" {
     var parent: child_state.TestParent = undefined;
     try parent.init(alloc);
     defer parent.deinit();
-    var fixture = MailboxFixture{};
+    var fixture = MailboxFixture{ .hold = true };
     defer fixture.deinit();
     const runtime = try mailboxRuntime(alloc, &fixture, &parent);
     defer runtime.deinit();
 
-    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "alpha", .message = "one" } }, "call-1", null);
-    try waitUntilQuiet(runtime);
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "worker_00", .message = "work" } }, "call-1", null);
+    try waitForRuns(&fixture, 1);
+    defer {
+        fixture.release.set(io_mod.getIo());
+        // Cleanup-only wait in defer; test failures before this point already returned.
+        waitUntilQuiet(runtime) catch {};
+    }
+
+    const alpha_id = blk: {
+        var lock = runtime.managed.state_store.acquireLock();
+        defer lock.release();
+        var reg = try runtime.managed.state_store.load(arena);
+        break :blk try arena.dupe(u8, reg.findPersistent("worker_00").?.id);
+    };
+    runtime.managed.noteCall(alpha_id, "tc-1", "read_file", io_mod.milliTimestamp() - 5 * std.time.ms_per_s);
+
+    // Append enough user-closed names (~9 KiB output) so statusOf's out.writer
+    // must grow past the arena's initial chunk on the backing allocator.
+    const pad: [64]u8 = @splat('c');
+    for (0..64) |idx| {
+        const closed_name = try std.fmt.allocPrint(alloc, "closed_{d:0>2}_{s}", .{ idx, &pad });
+        try runtime.user_closed.append(alloc, closed_name);
+    }
 
     var saw_oom = false;
+    var succeeded = false;
     var fail_index: usize = 0;
-    while (fail_index < 64) : (fail_index += 1) {
+    while (fail_index < 256) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
         const result = runtime.statusOf(failing.allocator(), null) catch |err| switch (err) {
             error.OutOfMemory => {
@@ -14022,6 +14044,60 @@ test "statusOf propagates OutOfMemory instead of WriteFailed on writer OOM" {
             else => return err,
         };
         defer alloc.free(result.body);
+        try expectBodyHas(result.body, ", in read_file for ");
+        succeeded = true;
+        break;
+    }
+    try std.testing.expect(saw_oom);
+    try std.testing.expect(succeeded);
+}
+
+test "batch close propagates OutOfMemory when closeManyAgent hits OOM before any close succeeds" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    const long_purpose: [160]u8 = @splat('p');
+    for (0..25) |idx| {
+        const name = try std.fmt.allocPrint(arena, "agent_{d:0>2}", .{idx});
+        _ = try callTool(runtime, arena, .{
+            .message = .{
+                .agent = name,
+                .message = "work",
+                .instructions = &long_purpose,
+            },
+        }, name, null);
+    }
+    try waitUntilQuiet(runtime);
+
+    // Earlier "missing" entries grow out.writer's buffer (>256 B), while each
+    // state_store.load allocates a large registry chunk. When FBA has enough room
+    // left for recordBatchCloseError + encodeManaged but not for the next
+    // state_store.load, removing closeManyWith's OutOfMemory check writes
+    // "The close of m failed, so it is still open." instead of returning OOM.
+    var backing: [131072]u8 = undefined;
+    const names = [_][]const u8{ "m1", "m2", "m3", "m4", "m5", "m" };
+    var saw_oom = false;
+    var cap: usize = 4096;
+    while (cap <= backing.len) : (cap += 256) {
+        var fba = std.heap.FixedBufferAllocator.init(backing[0..cap]);
+        const result = runtime.closeManyWith(fba.allocator(), &names, Runtime.callCloseChild) catch |err| switch (err) {
+            error.OutOfMemory => {
+                saw_oom = true;
+                continue;
+            },
+            else => return err,
+        };
+        defer fba.allocator().free(result.body);
+        try std.testing.expect(std.mem.find(u8, result.body, "failed, so it is still open.") == null);
         break;
     }
     try std.testing.expect(saw_oom);
