@@ -2136,9 +2136,11 @@ pub const Runtime = struct {
     menu_index_ready: bool = false,
     catalog_mutex: std.Io.Mutex = .init,
     active_catalog: ?*CatalogGeneration = null,
-    /// Replaced generations that running turns still lease. Each one goes
-    /// when its last lease ends, so the list never holds more generations
-    /// than there are running turns.
+    /// Replaced generations that something still leased when they were
+    /// replaced: a running turn, or the refresh task that built their
+    /// replacement. `reapRetiredCatalogs` frees the ones no lease holds any
+    /// more on each poll and each adoption, so between reaps the list holds
+    /// no more generations than there were leases.
     retired_catalogs: std.ArrayList(*CatalogGeneration) = .empty,
     next_refresh_generation: u64 = 0,
     fresh_through_generation: u64 = 0,
@@ -3837,6 +3839,46 @@ test "skill catalog lease keeps one retired generation alive until release" {
     lease_owned = false;
     runtime.reapRetiredCatalogs();
     try std.testing.expectEqual(@as(usize, 0), runtime.retired_catalogs.items.len);
+}
+
+test "replaced skill catalogs go one at a time as the turns that lease them end" {
+    const alloc = std.testing.allocator;
+    var runtime = Runtime{};
+    defer runtime.deinit(alloc);
+    try replaceWithOneSkillForTest(&runtime, alloc, "first");
+    var first_turn = runtime.acquireCatalog();
+    var first_turn_owned = true;
+    defer if (first_turn_owned) first_turn.deinit();
+    try replaceWithOneSkillForTest(&runtime, alloc, "second");
+    var second_turn = runtime.acquireCatalog();
+    var second_turn_owned = true;
+    defer if (second_turn_owned) second_turn.deinit();
+    try replaceWithOneSkillForTest(&runtime, alloc, "third");
+    try std.testing.expectEqual(@as(usize, 2), runtime.retired_catalogs.items.len);
+
+    first_turn.deinit();
+    first_turn_owned = false;
+    runtime.reapRetiredCatalogs();
+    try std.testing.expectEqual(@as(usize, 1), runtime.retired_catalogs.items.len);
+    try std.testing.expectEqualStrings("second", runtime.retired_catalogs.items[0].catalog.skills[0].name);
+    try std.testing.expectEqualStrings("second", second_turn.items[0].name);
+
+    second_turn.deinit();
+    second_turn_owned = false;
+    runtime.reapRetiredCatalogs();
+    try std.testing.expectEqual(@as(usize, 0), runtime.retired_catalogs.items.len);
+    try std.testing.expectEqualStrings("third", runtime.items[0].name);
+}
+
+fn replaceWithOneSkillForTest(runtime: *Runtime, alloc: Allocator, name: []const u8) !void {
+    const skills = try alloc.alloc(Skill, 1);
+    skills[0] = .{
+        .name = try alloc.dupe(u8, name),
+        .description = try alloc.dupe(u8, name),
+        .path = try alloc.dupe(u8, "/skills/one"),
+        .source = .global_fx,
+    };
+    try runtime.replaceLoaded(alloc, try alloc.dupe(u8, "/skills"), skills, &.{});
 }
 
 test "skill refresh publishes one generation and coalesces one latest request" {

@@ -814,17 +814,9 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       }, async (session, { home, requests }) => {
         const mainAsked = (needle: string) =>
           requests.some((request) => isMainRequest(request.body) && userTexts(request.body).some((text) => text.includes(needle)));
-        const waitFor = async (what: string, done: () => boolean) => {
-          const deadline = Date.now() + 20_000;
-          while (!done()) {
-            if (Date.now() > deadline) throw new Error(`fx never reached: ${what}`);
-            await Bun.sleep(25);
-          }
-        };
-
         // The oldest subagent's turn holds the launch catalog.
         await session.sendText("SWITCH_USER start the oldest");
-        await waitFor("the oldest subagent's request", () => asked.has("OLDEST_TASK"));
+        await until("the oldest subagent's request", () => asked.has("OLDEST_TASK"), 20_000);
         await session.waitForText("MAIN_ONE", 30_000);
         await session.waitForComposer(15_000);
 
@@ -832,7 +824,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         // oldest subagent still holds, and the next two subagents hold the new one.
         writeHostSwitchSkill(home, "beta");
         await session.sendText("SECOND_PROMPT start two more");
-        await waitFor("the newer subagents' requests", () => asked.has("OLDER_TASK") && asked.has("QUICK_TASK"));
+        await until("the newer subagents' requests", () => asked.has("OLDER_TASK") && asked.has("QUICK_TASK"), 20_000);
         await session.waitForText("MAIN_TWO", 30_000);
         await session.waitForComposer(15_000);
 
@@ -840,8 +832,8 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         writeHostSwitchSkill(home, "gamma");
         await session.sendText("THIRD_PROMPT after the second skill change");
         quick.release();
-        await waitFor("the third prompt's request", () => mainAsked("THIRD_PROMPT"));
-        await waitFor("the quick subagent's report", () => mainAsked("QUICK_TASK_DONE"));
+        await until("the third prompt's request", () => mainAsked("THIRD_PROMPT"), 20_000);
+        await until("the quick subagent's report", () => mainAsked("QUICK_TASK_DONE"), 20_000);
         slow.release();
       }, (home) => writeHostSwitchSkill(home, "alpha"));
       slow.release();
