@@ -33,7 +33,6 @@ const records = @import("records.zig");
 const settings = @import("settings.zig");
 const trace = @import("trace.zig");
 const model_provider = @import("../config/model_provider.zig");
-const model_capabilities = @import("../config/model_capabilities.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const types = @import("../shared/types.zig");
 
@@ -536,6 +535,30 @@ test "a kept turn's reasoning counts as bound only when its model's provider bin
     var no_policy = caller;
     no_policy.binds_reasoning_of = null;
     try std.testing.expect(boundReasoningModel(no_policy, &.{bound_answer}) == null);
+}
+
+test "a finished turn counts as bound when only one of its tool steps holds bound reasoning" {
+    const Policy = struct {
+        fn bindsReasoning(reply_model: []const u8) bool {
+            return std.mem.startsWith(u8, reply_model, "anthropic/");
+        }
+    };
+    const caller: ModelCaller = .{
+        .context = undefined,
+        .vtable = undefined,
+        .model = "google/gemini-3-pro",
+        .provider = .gateway,
+        .credential_source = null,
+        .binds_reasoning_of = Policy.bindsReasoning,
+    };
+    const claude: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" }, .parts_json = "[]" };
+    const gemini: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "google/gemini-3-pro" }, .parts_json = "[]" };
+    var steps = [_]types.ToolExecutionStep{ .{ .provider_replay = gemini }, .{ .provider_replay = claude } };
+    // The answer's own replay does not bind, so only the second tool step
+    // makes the turn bound.
+    const bound_step: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("q") }, .assistant = @constCast("a"), .provider_replay = gemini, .execution = .{ .tool_steps = &steps } } };
+
+    try std.testing.expectEqualStrings("anthropic/claude-fable-5.2", boundReasoningModel(caller, &.{bound_step}) orelse "none");
 }
 
 test "a question's result gives the user's answers, not the questions" {

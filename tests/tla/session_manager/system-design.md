@@ -960,8 +960,9 @@ Settled on 2026-09-28:
   current session first, which leaves ACP without a session when the next
   one fails to open. `Wiring.tla` gains `next`, the session being
   switched to.
-- **D42 Decision:** a resume rewrites the session's index entry, stamped as
-  opened by the resuming host, instead of appending only an `opened` line.
+- **D42 Decision:** a resume rewrites the session's index entry instead of
+  appending only an `opened` line. Since D104 the entry credits the resuming
+  host only once it works in the session.
   **Why:** found while porting ACP's load `cwd`: a resume from another
   workspace records `set workspace` in the log, but `list` kept the old
   workspace until the session closed, so `session/list` and `fx sessions`
@@ -2301,14 +2302,23 @@ cached prompt prefix):
   `fx sessions` and ACP `session/list`, nor its place in them. A close
   that interrupts a running turn counts, since the turn ran until then.
   - **Write:** the session moves `updated_ms` only for a batch that holds
-    an activity line, and every index write gives the host using the
-    session that time as its `opened` entry. `-c` (`.last_opened`) then
-    picks the session the host last worked in, not the one it last opened.
+    an activity line. An index write gives the host using the session that
+    time as its `opened` entry only when that host worked in it through the
+    handle: it created the session with its first turn or a fork, or wrote
+    an activity line. An import's own lines are no host's work; a host that
+    works through the import handle after its publish is credited. Each
+    turn's start writes the entry at once, one index line per turn, so the
+    credit survives a crash before the close even when another window
+    worked meanwhile. Opening a session, even another host's newer one, and
+    leaving it without a turn changes no `opened` entry. `-c`
+    (`.last_opened`) then picks the session the host last worked in, not the
+    one it last opened.
   - **Read:** a resume, `peek`, and a rebuild find the newest activity line
     in the same backward scan that finds the newest snapshot; when only
     lines such as `closed` follow the snapshot, the scan goes on past it to
-    the last turn. A session with no turn, such as a fork at turn 0, uses
-    its `created_ms`.
+    the last turn. A session with no turn, such as a fork at turn 0 or a
+    converted v1 session that never had one, uses its `created_ms`, in the
+    open session's state and in the index as well.
   - **Formats:** the log, the snapshot, and the index keep their fields.
     An index entry an older fx wrote keeps its time until the session's
     next index write or a rebuild, and `opened` entries only grow, so an

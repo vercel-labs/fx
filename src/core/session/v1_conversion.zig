@@ -710,7 +710,8 @@ pub const Member = struct {
     workspace: []const u8,
     created_ms: u64,
     /// The time v1's listing shows (`session_discovery.zig`), which the
-    /// converted log's newest line keeps (D20).
+    /// converted log's last settings lines keep (D20). The converted session
+    /// lists at its last turn's time, or its created time with no turn (D104).
     listed_ms: u64,
     language: types.ConversationLanguage,
     preferences: session_codec.DurableSessionPreferences,

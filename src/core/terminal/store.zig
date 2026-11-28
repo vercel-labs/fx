@@ -8014,10 +8014,14 @@ test "profile quota serializes concurrent commitments at fixed limits" {
         );
         var first_attempt = ConcurrentAppend{ .session = &first };
         var second_attempt = ConcurrentAppend{ .session = &second };
-        const first_thread = try std.Thread.spawn(.{}, ConcurrentAppend.run, .{&first_attempt});
-        const second_thread = try std.Thread.spawn(.{}, ConcurrentAppend.run, .{&second_attempt});
-        first_thread.join();
-        second_thread.join();
+        // Both threads join once when this block ends, so a failing assertion
+        // below cannot join one twice.
+        {
+            const first_thread = try std.Thread.spawn(.{}, ConcurrentAppend.run, .{&first_attempt});
+            defer first_thread.join();
+            const second_thread = try std.Thread.spawn(.{}, ConcurrentAppend.run, .{&second_attempt});
+            defer second_thread.join();
+        }
         const failures = @as(usize, @intFromBool(first_attempt.result != null)) +
             @as(usize, @intFromBool(second_attempt.result != null));
         try std.testing.expectEqual(@as(usize, 1), failures);
@@ -8047,10 +8051,14 @@ test "profile quota serializes concurrent commitments at fixed limits" {
         defer second.deinit();
         var first_attempt = ConcurrentResize{ .session = &first };
         var second_attempt = ConcurrentResize{ .session = &second };
-        const first_thread = try std.Thread.spawn(.{}, ConcurrentResize.run, .{&first_attempt});
-        const second_thread = try std.Thread.spawn(.{}, ConcurrentResize.run, .{&second_attempt});
-        first_thread.join();
-        second_thread.join();
+        // Both threads join once when this block ends, so a failing assertion
+        // below cannot join one twice.
+        {
+            const first_thread = try std.Thread.spawn(.{}, ConcurrentResize.run, .{&first_attempt});
+            defer first_thread.join();
+            const second_thread = try std.Thread.spawn(.{}, ConcurrentResize.run, .{&second_attempt});
+            defer second_thread.join();
+        }
         const failures = @as(usize, @intFromBool(first_attempt.result != null)) +
             @as(usize, @intFromBool(second_attempt.result != null));
         try std.testing.expectEqual(@as(usize, 1), failures);
