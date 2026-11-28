@@ -33,7 +33,6 @@ const records = @import("records.zig");
 const settings = @import("settings.zig");
 const trace = @import("trace.zig");
 const model_provider = @import("../config/model_provider.zig");
-const model_capabilities = @import("../config/model_capabilities.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const types = @import("../shared/types.zig");
 
