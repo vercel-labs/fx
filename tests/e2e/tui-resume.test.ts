@@ -6269,6 +6269,40 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 5,
 );
 
+test("manual upgrade keeps the running build and names it when the stable release is older", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-upgrade-older-")));
+  const installedFx = join(root, "fx");
+  const home = join(root, "home");
+  mkdirSync(home);
+  copyFileSync(FX_BIN, installedFx);
+  chmodSync(installedFx, 0o755);
+  const before = readFileSync(installedFx);
+  const release = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      if (new URL(request.url).pathname === "/latest.txt") return new Response("v0.0.1\n");
+      return new Response("not found", { status: 404 });
+    },
+  });
+
+  try {
+    const version = (await runFx(["--version"])).stdout.trim().split(/[\s-]/)[0];
+    const upgrade = Bun.spawn([installedFx, "upgrade"], {
+      env: fxChildEnv({ HOME: home, FX_TEST_UPGRADE_BASE_URL: `http://127.0.0.1:${release.port}` }),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(await upgrade.exited).toBe(0);
+    // The older release is refused, and the line names the running version.
+    expect(await new Response(upgrade.stdout).text()).toBe(`fx is already up to date (v${version})\n`);
+    expect(readFileSync(installedFx).equals(before)).toBe(true);
+  } finally {
+    release.stop(true);
+    rmSync(root, { recursive: true, force: true });
+  }
+}, UPGRADE_TIMEOUT);
+
 test("manual upgrade output links stable notes and dev changes", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-upgrade-links-")));
   const argvLogPath = join(root, "upgrade-argv.log");
