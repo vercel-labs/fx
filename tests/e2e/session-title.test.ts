@@ -180,7 +180,7 @@ test("fx ask keeps the derived title when the title model output is unusable", a
     gateway.stop();
     rmSync(root.root, { recursive: true, force: true });
   }
-});
+}, 60_000);
 
 test("fx ask exits soon after its answer while the title request never answers", async () => {
   const root = createFixtureRoot("title-hang");

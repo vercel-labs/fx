@@ -722,11 +722,18 @@ async function stress(count: number, out: string): Promise<number> {
   issuer.stop();
   const problems: string[] = [];
   if (refreshes > 0) problems.push(`title requests refreshed the shared login ${refreshes} times`);
+  const arrivals = new Map<string, number>();
+  for (const req of gateway.titleRequests) {
+    const key = /stress prompt (\d+)/.exec(req.body)?.[1] ?? "?";
+    arrivals.set(key, (arrivals.get(key) ?? 0) + 1);
+  }
   for (const { i, exit } of results) {
     if (exit !== 0) problems.push(`process ${i} exited ${exit}`);
     if (readTrace(tracePaths[i]!).includes("reason=exit_no_wait")) problems.push(`process ${i} dropped its title on exit`);
+    const arrived = arrivals.get(String(i)) ?? 0;
     const mine = sends.get(String(i)) ?? [];
-    if (mine.length === 0) problems.push(`process ${i} sent no title request`);
+    if (arrived === 0 && mine.length === 0) problems.push(`process ${i} sent no title request`);
+    else if (mine.length < arrived) problems.push(`process ${i} sent ${arrived} title request(s) that were never answered`);
     if (mine.length > 2) problems.push(`process ${i} sent ${mine.length} title requests`);
     if (mine.length === 2 && mine[0]!.ok) problems.push(`process ${i} sent again after an accepted title`);
   }
@@ -739,7 +746,7 @@ async function stress(count: number, out: string): Promise<number> {
     wallSeconds,
     rotations: version - 1 - refreshes,
     issuerRefreshes: refreshes,
-    titleRequests: [...sends.values()].reduce((sum, list) => sum + list.length, 0),
+    titleRequests: Math.max(gateway.titleRequests.length, [...sends.values()].reduce((sum, list) => sum + list.length, 0)),
     replays: [...sends.values()].filter((list) => list.length === 2).length,
     titled,
     peakRssBytes: rss.length ? Math.max(...rss) : null,
