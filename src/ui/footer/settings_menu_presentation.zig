@@ -496,4 +496,7 @@ test "settings menu renders category tabs and a flat full list through the VT" {
     text.clearRetainingCapacity();
     try grid.rowTextTrimmed(16, &text);
     try std.testing.expect(std.mem.find(u8, text.items, "Prompt history") != null);
+    text.clearRetainingCapacity();
+    try grid.rowTextTrimmed(16, &text);
+    try std.testing.expect(std.mem.find(u8, text.items, "Rex session names") != null);
 }

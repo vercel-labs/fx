@@ -848,4 +848,97 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
     },
     TIMEOUT,
   );
+
+  test(
+    "B1828 E1: Ctrl+C keeps /usage selection when opening detail with Enter",
+    async () => {
+      const { env } = start("fx-tui-usage-ctrlc-sel-", {
+        report: () => [
+          { model: "anthropic/claude-opus-4-6", request_count: 4, input_tokens: 40, output_tokens: 8, total_cost: 2 },
+          { model: "openai/gpt-5", request_count: 2, input_tokens: 10, output_tokens: 5, total_cost: 0.5 },
+        ],
+      });
+      session = await TmuxSession.create({
+        env: { ...env, AI_GATEWAY_API_KEY: "e2e-usage-key" },
+      });
+      await session.waitForComposer(TIMEOUT);
+
+      await session.sendText("/usage");
+      await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
+      await session.sendLiteralText("gpt");
+      await session.waitForText("Usage 1  today  7d  [month]", TIMEOUT);
+      await session.sendHexBytes(["03"]);
+      await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
+      await session.sendKeys("Enter");
+      const detail = await session.waitForText("Usage: openai/gpt-5", 5_000);
+      expect(detail).toContain("model 2 of 2");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "B1828 E2: failed turn while /usage is open closes /usage and restores prompt",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-tui-usage-restore-"));
+      const home = join(root, "home");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ session_titles: false }));
+      const clock = join(root, "clock");
+      writeUsageClock(clock, USAGE_NOW_MS);
+      const fake = usageFake({ report: (from) => rows(from) });
+
+      let releaseFail!: () => void;
+      const failGate = new Promise<void>((r) => {
+        releaseFail = r;
+      });
+      let requestSeen!: () => void;
+      const seenGate = new Promise<void>((r) => {
+        requestSeen = r;
+      });
+
+      const gateway = startDynamicFakeGateway(
+        async () => {
+          requestSeen();
+          await failGate;
+          const body =
+            'data: {"type":"error","error":{"code":"invalid_request_error","message":"bad input"}}\n\n' +
+            'data: {"type":"finish","finishReason":{"unified":"error","raw":"provider_error"},"usage":{"inputTokens":{"total":1},"outputTokens":{"total":1}}}\n\n' +
+            "data: [DONE]\n\n";
+          return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+        },
+        { usage: fake.handler },
+      );
+      stop = () => {
+        releaseFail();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      };
+      const env = {
+        ...usageEnv(gateway.baseUrl, clock),
+        HOME: realpathSync(home),
+        AI_GATEWAY_API_KEY: "e2e-usage-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_AUTO_UPGRADE: "0",
+      };
+
+      session = await TmuxSession.create({ env });
+      await session.waitForComposer(TIMEOUT);
+
+      await session.sendText("restore my failed prompt");
+      await seenGate;
+
+      await session.sendText("/usage");
+      await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
+
+      releaseFail();
+      const restored = await session.waitForPane(
+        (pane) => !pane.includes("tab period") && pane.includes("restore my failed prompt"),
+        5_000,
+      );
+      expect(restored).toContain("restore my failed prompt");
+    },
+    TIMEOUT,
+  );
 });

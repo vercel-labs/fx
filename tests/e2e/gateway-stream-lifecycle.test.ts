@@ -7345,6 +7345,40 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     );
   }, 60_000);
 
+  test("a silent shell loop running short CPU-bound children reports still active in quiet_notice", async () => {
+    let sessionId = "";
+    const command = [
+      "python3 -c 'import time; end = time.monotonic() + 0.9\nwhile time.monotonic() < end: sum(range(50000))'",
+      "while :; do python3 -c 'sum(range(2000000))'; done",
+    ].join("; ");
+    await runQuietFixture(
+      "shell-quiet-child-cpu-still-active",
+      ["ask", "--json", "--yolo", "--no-save", "Run the silent child CPU loop fixture."],
+      [
+        () =>
+          fakeShellRun(
+            "shell_child_cpu_run",
+            command,
+            { profile: "clean", yield_time_ms: 2_000 },
+          ),
+        (body) => {
+          const result = shellResult(body, "shell_child_cpu_run");
+          sessionId = result.session_id ?? "";
+          expect(result.state).toBe("running");
+          expect(result.quiet_ms!).toBeGreaterThanOrEqual(QUIET_LIMIT_MS);
+          expect(result.quiet_notice).toContain("still active");
+          expect(result.quiet_notice).toContain("using CPU");
+          return shellStop("shell_child_cpu_stop", sessionId);
+        },
+        (body) => {
+          expect(shellResult(body, "shell_child_cpu_stop").state).toBe("stopped");
+          return fakeGatewayFinalText("Child CPU quiet command checked.");
+        },
+      ],
+      "Child CPU quiet command checked.",
+    );
+  }, 60_000);
+
   test("a silent CPU-busy direct read-only command reports still active in quiet_notice", async () => {
     const directLimitMs = 400;
     let sessionId = "";
@@ -10543,7 +10577,13 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
               "-j",
               "DROP",
             ];
-            execFileSync("sudo", ["-n", "iptables", "-I", ...args]);
+            try {
+              execFileSync("sudo", ["-n", "iptables", "-I", ...args]);
+            } catch (error) {
+              socketFailure ??= error instanceof Error ? error : new Error(String(error));
+              socket.destroy();
+              return;
+            }
             iptablesRuleArgs = args;
             socket.write(
               "HTTP/1.1 200 OK\r\n" +
@@ -10610,16 +10650,23 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         expect(trace).toContain("socket_err=ConnectionTimedOut");
         bodyPassed = true;
       } finally {
-        const ruleRemoval = iptablesRuleArgs
-          ? spawnSync("sudo", ["-n", "iptables", "-D", ...iptablesRuleArgs], { encoding: "utf8" })
+        const ruleArgs = iptablesRuleArgs;
+        const ruleRemoval = ruleArgs
+          ? spawnSync("sudo", ["-n", "iptables", "-D", ...ruleArgs], { encoding: "utf8" })
           : undefined;
         for (const socket of sockets) socket.destroy();
         if (server.listening) {
           await new Promise<void>((resolve) => server.close(() => resolve()));
         }
         rmSync(root.root, { recursive: true, force: true });
-        if (ruleRemoval && ruleRemoval.status !== 0) {
-          const message = `could not remove the loopback DROP rule: ${ruleRemoval.stderr || ruleRemoval.error}`;
+        if (ruleArgs && ruleRemoval && ruleRemoval.status !== 0) {
+          const cause =
+            ruleRemoval.stderr?.trim() ||
+            ruleRemoval.error?.message ||
+            (ruleRemoval.signal ? `killed by ${ruleRemoval.signal}` : `exit status ${ruleRemoval.status}`);
+          const message =
+            `could not remove the loopback DROP rule: ${cause}. ` +
+            `Remove it with: sudo iptables -D ${ruleArgs.join(" ")}`;
           // A throw here would replace the body's own failure, so only report it then.
           if (bodyPassed) throw new Error(message);
           console.error(message);
