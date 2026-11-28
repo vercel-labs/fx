@@ -793,6 +793,39 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
+// Whether the profile saves Rex session names as off.
+function rexSessionRenameOff(fixture: Fixture): boolean {
+  const path = join(fixture.home, ".fx", "settings.json");
+  if (!existsSync(path)) return false;
+  return (JSON.parse(readFileSync(path, "utf8")) as { rex_session_rename?: boolean }).rex_session_rename === false;
+}
+
+test.skipIf(!tmuxAvailable())(
+  "the settings menu's Rex session names row asks ConfigChange: a refusing hook keeps it on, and the hook gets its source and key",
+  async () => {
+    const fixture = makeFixture();
+    const input = join(fixture.workspace, "rex-hook-input.json");
+    writeProjectHooks(fixture, configChangeHooks("rex-no", `cat > '${input}'; echo no rex names >&2; exit 2`));
+    await trust(fixture, "rex-no");
+    const { session } = await launch(fixture, [fakeGatewayFinalText("unused")]);
+    await session.waitForText("full access ·", TIMEOUT);
+
+    await session.sendText("/settings");
+    await session.waitForText("←→ change", TIMEOUT);
+    await session.sendLiteral("rex session");
+    await session.waitForPane((pane) => pane.includes("Rex session names") && !pane.includes("Status line context"), TIMEOUT);
+    await session.sendKeys("Left");
+    await session.sendKeys("Escape");
+    await session.waitForText("A hook refused this setting change: no rex names", TIMEOUT);
+    expect(rexSessionRenameOff(fixture)).toBe(false);
+    const hookInput = JSON.parse(readFileSync(input, "utf8")) as { source?: string; key?: string; new_value?: string };
+    expect(hookInput.source).toBe("settings");
+    expect(hookInput.key).toBe("rex_session_rename");
+    expect(hookInput.new_value).toBe("off");
+  },
+  TEST_TIMEOUT,
+);
+
 // The catalog of this file with MODEL offering fast mode, so /fast can turn it on.
 const fastCatalog = catalog.map((model) => ({ ...model, fast_options: [{ type: "toggle" }] }));
 

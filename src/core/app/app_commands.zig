@@ -2195,6 +2195,7 @@ pub fn settingsCatalogSnapshot(app: anytype) settings_catalog.Snapshot {
     if (comptime @hasField(App, "statusline_context")) snapshot.statusline_context = app.statusline_context;
     if (comptime @hasField(App, "statusline_session")) snapshot.statusline_session = app.statusline_session;
     if (comptime @hasField(App, "session_title_generation")) snapshot.session_titles = app.session_title_generation;
+    if (comptime @hasField(App, "rex_session_rename_enabled")) snapshot.rex_session_rename = app.rex_session_rename_enabled;
     if (comptime @hasField(App, "workspace_identity")) snapshot.statusline_workspace = app.workspace_identity.enabled;
     if (comptime @hasField(App, "prompt_history")) snapshot.prompt_history = app.prompt_history.enabled;
     if (comptime @hasDecl(App, "notificationPreferences")) {
@@ -2295,7 +2296,25 @@ pub fn applySettingsCatalogChange(app: anytype, change: settings_catalog.Change)
         .permission_mode => try session_commands.Commands(@TypeOf(app.*)).handlePermissions(app, agents.screenAgentOf(app), change.value),
         .sound_level => try handleNotificationsCommand(app, change.value),
         .prompt_history => try session_commands.Commands(@TypeOf(app.*)).handleHistory(app, change.value),
+        .rex_session_rename => {
+            const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
+            if (enabled != rexSessionRenameEnabled(app) and try holdOnOffSetting(app, change.setting, enabled)) return;
+            try applyRexSessionRenameNow(app, enabled);
+        },
     }
+}
+
+fn rexSessionRenameEnabled(app: anytype) bool {
+    if (comptime @hasField(@TypeOf(app.*), "rex_session_rename_enabled")) return app.rex_session_rename_enabled;
+    return true;
+}
+
+fn applyRexSessionRenameNow(app: anytype, enabled: bool) !void {
+    const runtime_changed = enabled != rexSessionRenameEnabled(app);
+    if (comptime @hasField(@TypeOf(app.*), "rex_session_rename_enabled")) {
+        if (runtime_changed) app.rex_session_rename_enabled = enabled;
+    }
+    try persistUserPreferences(app, "Rex session names", .{ .rex_session_rename = enabled }, runtime_changed);
 }
 
 fn onOffValue(value: []const u8) !bool {
@@ -2393,6 +2412,7 @@ fn applySettingFromGate(app: anytype, change: app_hook_gate_runtime.SettingChang
         .collapse_tool_calls => try applyCollapseToolCallsNow(app, try onOffValue(change.value)),
         .slash_menu_categories => try applySlashMenuCategoriesNow(app, try onOffValue(change.value)),
         .session_titles => try applySessionTitlesNow(app, try onOffValue(change.value)),
+        .rex_session_rename => try applyRexSessionRenameNow(app, try onOffValue(change.value)),
         .fast_mode => try applyFastSettingNow(app, try onOffValue(change.value)),
         .ultrafast_mode => try applyUltrafastSettingNow(app, try onOffValue(change.value)),
         .prompt_history => try session_commands.Commands(@TypeOf(app.*)).applyHistoryNow(app, try onOffValue(change.value)),
