@@ -430,6 +430,7 @@ const AcpContext = struct {
     /// The MCP host this turn's tools and approvals use.
     fn mcpHost(self: *const AcpContext) ?*mcp_host.Host {
         if (comptime host_target.is_wasm) return null;
+        if (!self.state.cfg.allowsAcpMcp()) return null;
         if (self.captured_mcp_host) |captured| return captured.host;
         const session = if (self.state.active_session) |*active| active else return null;
         return session.mcp_host;
@@ -1184,6 +1185,7 @@ const AcpElicitationResponderContext = struct {
     }
 
     fn responder(self: *AcpElicitationResponderContext) ?tool_mcp_runtime.InputResponder {
+        if (!self.acp.state.cfg.allowsAcpMcp()) return null;
         const capabilities = self.acp.state.client_elicitation;
         if (!capabilities.any()) return null;
         return .{
@@ -1676,7 +1678,7 @@ pub fn handlePromptWithInputId(
     // The toolbox menu lists the configured MCP servers, by name. The host's
     // own tools stay in the tools fx sends: a durable session reruns them by
     // their name after a crash, which a call through toolbox wouldn't carry.
-    if (comptime !host_target.is_wasm) if (session.mcp_host) |h| {
+    if (comptime !host_target.is_wasm) if (state.cfg.allowsAcpMcp()) if (session.mcp_host) |h| {
         const toolbox_arena = dynamic_tool_arena.allocator();
         agent_config.toolbox_mcp_servers = try h.catalog.serverNames(toolbox_arena);
     };
@@ -1960,7 +1962,8 @@ fn initialDynamicTools(
     const host_tools = ctx.state.host_tools.dynamic_tools;
     if (comptime host_target.is_wasm) return host_tools;
     const session = if (ctx.state.active_session) |*active| active else return host_tools;
-    const loaded = if (session.mcp_host) |h| try h.catalog.snapshotAlwaysLoadedTools(
+    const session_mcp_host = if (ctx.state.cfg.allowsAcpMcp()) session.mcp_host else null;
+    const loaded = if (session_mcp_host) |h| try h.catalog.snapshotAlwaysLoadedTools(
         arena,
         permissions.mcpRules(ctx.captured_permission_mode orelse session.permission_mode, session.permission_rules),
         ctx.state.context_limits,
