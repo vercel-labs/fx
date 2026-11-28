@@ -2375,11 +2375,12 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
             request: { action: "message", agent: "writer", message: "SWITCH_RUN_TASK", profile: "writer" },
           });
         }
-        if (body.includes("I wait for your approval to run") && !body.includes("main_stop")) {
+        if (body.includes('"main_stop"') && !body.includes("SWITCH_MAIN_STOPPED")) {
+          return text("main_stopped", "SWITCH_MAIN_STOPPED");
+        }
+        if (body.includes("I wait for your approval to run") && !body.includes('"main_stop"')) {
           return toolCall("main_stop", "subagent", { action: "stop", agent: "writer" });
         }
-        const reportTurn = body.includes(REPORT_HEADER);
-        if (body.includes("main_stop") && !reportTurn) return text("main_stopped", "SWITCH_MAIN_STOPPED");
         return text("main_done", "SWITCH_MAIN_DONE");
       }, async (session, { workspace }) => {
         await session.sendText("SWITCH_USER");
@@ -2642,6 +2643,54 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       expect(waiting).not.toContain("payer: working");
       expect(answered).toContain("payer: idle");
       expect(answered).not.toContain("waiting for");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/trace says a prompt went on when Enter retried its sign-in after the issuer recovered",
+    async () => {
+      let failing = true;
+      const issuer = startFakeIssuer({
+        refresh: (count) => failing ? new Response("unavailable", { status: 500 }) : `issued-token-${count}`,
+      });
+      const traceDir = mkdtempSync(join(tmpdir(), "fx-sign-in-trace-"));
+      try {
+        await withFx((body) => text("main", latestUserText(body).includes("RETRIED") ? "SWITCH_RETRY_DONE" : "SWITCH_MAIN_DONE"), async (session, { home }) => {
+          await session.sendText("SWITCH_USER first");
+          await session.waitForText("SWITCH_MAIN_DONE", 30_000);
+          await session.waitForComposer(15_000);
+
+          writeFxLogin(home, issuer.issuerUrl, "seeded-token", { expiresAtMs: Date.now() - 120_000 });
+          const mark = traceText().length;
+          await session.sendText("SWITCH_USER RETRIED after the failure");
+          await until("the prompt waits", () => traceText().slice(mark).includes("pending_prompt_awaiting_auth"), 30_000);
+          await session.waitForText("credential refresh failed", 15_000);
+
+          // The issuer answers again; Enter on the empty composer retries.
+          failing = false;
+          await session.sendKeys("Enter");
+          await session.waitForText("SWITCH_RETRY_DONE", 30_000);
+          await session.waitForComposer(15_000);
+
+          const before = new Set(traceReportNames(traceDir));
+          await session.sendText("/trace");
+          const report = await waitForNewTraceReport(traceDir, before);
+          const details = report.all("sign_in_event").map((record) => `${String(record.event)} ${String(record.detail ?? "")}`);
+          expect(details.some((d) => d.startsWith("prompt ") && d.includes("outcome=waits_for_sign_in screen=main"))).toBe(true);
+          expect(details.some((d) => d.startsWith("prompt ") && d.includes("outcome=resumed screen=main") && d.includes("trigger=retry"))).toBe(true);
+          expect(details.some((d) => d.startsWith("refresh ") && d.includes("outcome=rotated"))).toBe(true);
+          expect(report.text).not.toContain("seeded-token");
+        }, (home) => writeFxLogin(home, issuer.issuerUrl, "seeded-token"), false, {
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+          AI_GATEWAY_API_KEY: undefined as unknown as string,
+          TMPDIR: traceDir,
+        });
+      } finally {
+        issuer.stop();
+        rmSync(traceDir, { recursive: true, force: true });
+      }
     },
     TIMEOUT,
   );
@@ -4988,7 +5037,6 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
     const gates = { cut: held(), again: held(), againSteps: () => againSteps };
     const fifoDir = options.earlyReport ? mkdtempSync(join(tmpdir(), "fx-fifo-early-")) : "";
     const fifoPath = fifoDir ? join(fifoDir, "hold.fifo") : "";
-    if (fifoPath) Bun.spawnSync(["mkfifo", fifoPath]);
     const fineGatewayDone = held();
     // With `trace`, fx writes its trace log, which `run` reads as its last argument.
     let tracePath = "";
@@ -5003,6 +5051,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       yield_time_ms: "1000",
     });
     try {
+      if (fifoPath) expect(Bun.spawnSync(["mkfifo", fifoPath]).exitCode).toBe(0);
       await withFx(async (body) => {
         if (!isMainRequest(body)) {
           const latest = latestUserText(body);
