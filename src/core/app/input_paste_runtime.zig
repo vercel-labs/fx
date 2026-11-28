@@ -517,7 +517,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
                     max_input_len,
                     .preserve,
                 )) {
-                    .inserted => maybeOpenPastedSkillMenu(app, start, start + text.len),
+                    .inserted => maybeOpenPastedSkillMenu(app, agent, start, start + text.len),
                     .inactive => unreachable,
                     .limit_exceeded => try input_limit_feedback.report(App, app, .composer, text.len),
                 }
@@ -668,6 +668,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
                         app.input_runtime.input_limit_rejection = input_limit_rejection.clear();
                         maybeOpenPastedSkillMenu(
                             app,
+                            agent,
                             start,
                             start + stage.replacement.items.len,
                         );
@@ -752,6 +753,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
             app.input_runtime.input_limit_rejection = input_limit_rejection.clear();
             maybeOpenPastedSkillMenu(
                 app,
+                agent,
                 structured_start,
                 structured_start + stage.replacement.items.len,
             );
@@ -770,15 +772,22 @@ pub fn PasteEditRuntime(comptime App: type) type {
             }, true);
         }
 
-        fn maybeOpenPastedSkillMenu(app: *App, start: usize, end: usize) void {
+        fn maybeOpenPastedSkillMenu(app: *App, agent: *AppAgent, start: usize, end: usize) void {
             if (comptime !@hasField(App, "skills")) return;
             if (app.skills.menu.active) return;
-            // A pasted `$name` is part of the open `/effort` or `/usage` menu's query.
-            if (comptime @hasField(@TypeOf(app.input_runtime), "effort_menu")) {
-                if (app.input_runtime.effort_menu.active) return;
+            // A pasted `$name` is part of an open catalog menu's search query.
+            if (modelPickerBorrowsComposer(app)) return;
+            if (comptime @hasField(@TypeOf(app.input_runtime), "help_menu")) {
+                if (app.input_runtime.help_menu.active) return;
             }
-            if (comptime @hasField(@TypeOf(app.input_runtime), "usage_menu")) {
-                if (app.input_runtime.usage_menu.active) return;
+            if (comptime @hasField(@TypeOf(app.input_runtime), "settings_menu")) {
+                if (app.input_runtime.settings_menu.active) return;
+            }
+            if (comptime @hasField(App, "instances")) {
+                if (app.instances.agents_menu.open) return;
+            }
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                if (agent.session_persistence.session_picker.active) return;
             }
 
             const input = app.input_runtime.edit_state.input.items;

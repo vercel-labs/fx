@@ -3342,6 +3342,32 @@ test "worker bridge model picker callback stays out of the borrowed composer" {
     try std.testing.expect(app.input_runtime.model_picker_draft != null);
 }
 
+test "B1829 T5: workerBridgeOpenModelPicker closes /usage, clears query, and restores usage_draft into model_picker_draft" {
+    const current_model = "anthropic/claude-opus-4.8";
+    const completions = [_][]const u8{
+        "provider/model-0",
+        current_model,
+    };
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    app.model_completion_values = &completions;
+    try app.selected_model.appendSlice(app.alloc, current_model);
+
+    try app.input_runtime.textReplacementState().replace(app.alloc, "keep my draft");
+    app.input_runtime.stashUsageDraft();
+    app.input_runtime.usage_menu.active = true;
+    try app.input_runtime.textReplacementState().replace(app.alloc, "op");
+    const deps = Bindings(FakeApp).workerEventHandlers((&app).agent());
+
+    try deps.open_model_picker(deps.ctx);
+
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expect(app.input_runtime.usage_draft == null);
+    try std.testing.expect(app.input_runtime.card_model_picker_draft != null);
+    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.card_model_picker_draft.?.edit.input.items);
+    try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
+}
+
 test "workerBridgeAppendText enqueues text without producer-owned gap mutation" {
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
