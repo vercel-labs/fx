@@ -62,6 +62,16 @@ const fixtureServer = (extra: Record<string, unknown> = {}) => ({
   ...extra,
 });
 
+const lineWith = (pane: string, text: string) => pane.split("\n").find((line) => line.includes(text)) ?? "";
+
+// fx's working marker blinks on the line that says `text`: lit, then its two
+// columns blank with the words in place, then lit again.
+async function markerBlinks(session: TmuxSession, text: string) {
+  await session.waitForPane((pane) => lineWith(pane, text).includes(`• ${text}`), 5_000);
+  await session.waitForPane((pane) => lineWith(pane, text).includes(`  ${text}`) && !lineWith(pane, text).includes("•"), 5_000);
+  await session.waitForPane((pane) => lineWith(pane, text).includes(`• ${text}`), 5_000);
+}
+
 describe("fx mcp", () => {
   test("add writes each file and keeps every key it doesn't know", async () => {
     // Raw text, so the number's spelling reaches fx as written.
@@ -1343,6 +1353,135 @@ describe("/mcp in the shell", () => {
     await tui.waitForText("MCP servers  2", 10_000);
     expect(JSON.parse(readFileSync(root.profilePath, "utf8")).mcpServers.web).toBeUndefined();
     expect(await tui.captureFullScrollback()).not.toContain("Removed web");
+  }, 90_000);
+
+  test.skipIf(!tmuxAvailable())("/mcp blinks fx's working marker on the row of a server that connects or lists its first tools, and drops it once its tools are in", async () => {
+    // An HTTP server that answers initialize, then tools/list, only when the test lets it.
+    let answerInitialize = () => {};
+    const initializeHeld = new Promise<void>((resolve) => (answerInitialize = resolve));
+    let answerToolsList = () => {};
+    const toolsListHeld = new Promise<void>((resolve) => (answerToolsList = resolve));
+    const slow = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        if (request.method === "DELETE") return new Response(null, { status: 204 });
+        if (request.method !== "POST") return new Response(null, { status: 405 });
+        const message = (await request.json()) as { id?: unknown; method?: string };
+        if (message.method === "server/discover") return new Response(null, { status: 404 });
+        if (message.method?.startsWith("notifications/")) return new Response(null, { status: 202 });
+        if (message.method === "initialize") {
+          await initializeHeld;
+          return Response.json({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "slow", version: "1" } } });
+        }
+        if (message.method === "tools/list") {
+          await toolsListHeld;
+          return Response.json({ jsonrpc: "2.0", id: message.id, result: { tools: [{ name: "echo_slow", description: "Echo.", inputSchema: { type: "object", properties: {} } }] } });
+        }
+        return Response.json({ jsonrpc: "2.0", id: message.id ?? null, error: { code: -32601, message: "Method not found" } });
+      },
+    });
+    try {
+      const root = createRoot({ mcpServers: { slow: { type: "http", url: `http://127.0.0.1:${slow.port}/mcp`, startup_timeout_ms: 60_000 } } });
+      gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+      tui = await TmuxSession.create({
+        isolated: true,
+        cwd: root.workspace,
+        width: 100,
+        height: 36,
+        env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+      });
+      await tui.waitForComposer(15_000);
+      const blinks = (text: string) => markerBlinks(tui!, text);
+
+      await tui.sendText("/mcp");
+      await tui.waitForText("MCP servers  1", 10_000);
+      await tui.waitForText(/› slow +• connecting/, 10_000);
+      await blinks("connecting");
+
+      // Connected, it still waits for its first tools, and says so on its row.
+      answerInitialize();
+      await tui.waitForText(/› slow +• ready, 0 tools/, 10_000);
+      await blinks("ready, 0 tools");
+
+      // Its screen blinks it on the status and on the tools it waits for.
+      await tui.sendKeys("Enter");
+      await tui.waitForText("Loading tools…", 10_000);
+      await blinks("Loading tools…");
+      await tui.waitForText(/status +• ready/, 5_000);
+
+      answerToolsList();
+      await tui.waitForText("Tools 1", 15_000);
+      await tui.waitForText(/status +ready/, 5_000);
+      const menuLines = (pane: string) => pane.split("\n").filter((line) => /slow|status|Tools|Loading/.test(line));
+      expect(menuLines(await tui.capturePane()).join("\n")).not.toContain("•");
+      await tui.sendKeys("Escape");
+      await tui.waitForText(/› slow +ready, 1 tool/, 5_000);
+      expect(menuLines(await tui.capturePane()).join("\n")).not.toContain("•");
+    } finally {
+      answerInitialize();
+      answerToolsList();
+      slow.stop(true);
+    }
+  }, 90_000);
+
+  test.skipIf(!tmuxAvailable())("/mcp blinks the working marker on a shared stdio server that waits for its first tools", async () => {
+    // Stdio servers run in the profile's shared owner by default, so the
+    // session hears the server's state over the owner's wire. This server
+    // answers initialize, then tools/list, only once the test writes its gate.
+    const root = createRoot();
+    const initializeGate = join(root.home, "initialize-go");
+    const toolsListGate = join(root.home, "tools-list-go");
+    const script = join(root.home, "gated-stdio.mjs");
+    writeFileSync(
+      script,
+      `import { existsSync } from "node:fs";
+import { createInterface } from "node:readline";
+const gate = async (path) => { while (!existsSync(path)) await new Promise((resolve) => setTimeout(resolve, 20)); };
+const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+for await (const line of createInterface({ input: process.stdin })) {
+  if (!line.trim()) continue;
+  const message = JSON.parse(line);
+  if (message.method === "initialize") {
+    await gate(${JSON.stringify(initializeGate)});
+    send({ id: message.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "gated", version: "1" } } });
+  } else if (message.method === "tools/list") {
+    await gate(${JSON.stringify(toolsListGate)});
+    send({ id: message.id, result: { tools: [{ name: "echo_gated", description: "Echo.", inputSchema: { type: "object", properties: {} } }] } });
+  } else if (message.id !== undefined) {
+    send({ id: message.id, error: { code: -32601, message: "Method not found" } });
+  }
+}
+`,
+    );
+    writeFileSync(root.profilePath, JSON.stringify({ mcpServers: { gated: { command: process.execPath, args: [script], startup_timeout_ms: 60_000 } } }));
+    gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    try {
+      tui = await TmuxSession.create({
+        isolated: true,
+        cwd: root.workspace,
+        width: 100,
+        height: 36,
+        env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+      });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("/mcp");
+      await tui.waitForText("MCP servers  1", 10_000);
+      await tui.waitForText(/› gated +• connecting/, 10_000);
+      await markerBlinks(tui, "connecting");
+
+      // Started, it still waits for its first tools, and says so on its row.
+      writeFileSync(initializeGate, "go");
+      await tui.waitForText(/› gated +• ready, 0 tools/, 10_000);
+      await markerBlinks(tui, "ready, 0 tools");
+
+      writeFileSync(toolsListGate, "go");
+      await tui.waitForText(/› gated +ready, 1 tool/, 15_000);
+      expect(lineWith(await tui.capturePane(), "gated")).not.toContain("•");
+    } finally {
+      // The server waits on its gates; open them so it can end with fx.
+      writeFileSync(initializeGate, "go");
+      writeFileSync(toolsListGate, "go");
+    }
   }, 90_000);
 
   test.skipIf(!tmuxAvailable())("/mcp names HOME and writes nothing when HOME is not absolute", async () => {

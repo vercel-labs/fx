@@ -726,6 +726,10 @@ const App = struct {
         return self.screen_owner orelse &self.main_agent;
     }
 
+    pub fn anyMenuOrPickerActive(self: *const Self, agent: *const agents.Agent) bool {
+        return RenderAppRuntime.anyMenuOrPickerActive(self, agent);
+    }
+
     pub fn init(
         alloc: Allocator,
         launch: *cli_surface.InteractiveLaunch,
@@ -2070,6 +2074,10 @@ const App = struct {
 
     pub fn request_context_compaction(self: *App, agent: *agents.Agent) !void {
         try InputSubmitRuntime.request_context_compaction(self, agent);
+    }
+
+    pub fn submitUserPrompt(self: *App, text: []const u8) !void {
+        try InputSubmitRuntime.submitUserPrompt(self, text);
     }
 
     pub fn enqueueContextCompaction(self: *App, agent: *agents.Agent, operation_id: @import("core/output/compaction_activity.zig").OperationId) !bool {
@@ -5856,6 +5864,7 @@ test {
     _ = @import("core/mcp_host/login_words.zig");
     _ = @import("core/mcp/tool_lookup.zig");
     _ = @import("core/recovery/recovery.zig");
+    _ = @import("core/flight_recorder/flight_recorder.zig");
     _ = @import("core/workspace_trust/workspace_trust.zig");
     _ = @import("core/app/app_trust_runtime.zig");
     _ = @import("core/app/personal_shortcut_runtime.zig");
@@ -5950,6 +5959,8 @@ test {
     _ = @import("core/slash_commands/command_specs.zig");
     _ = @import("core/config/config_runtime.zig");
     _ = @import("core/config/settings_store.zig");
+    _ = @import("core/config/settings_schema.zig");
+    _ = @import("core/cli/cli_config.zig");
     _ = @import("core/session/session_title_generation.zig");
     _ = @import("ui/footer/agents_menu_presentation.zig");
     _ = @import("ui/footer/compact_command_menu_presentation.zig");
@@ -6015,6 +6026,7 @@ test {
     _ = @import("core/github/github_publish.zig");
     _ = @import("core/github/github_workflows.zig");
     _ = @import("core/hosts/host.zig");
+    _ = @import("core/hosts/native.zig");
     _ = @import("core/hooks/common.zig");
     _ = @import("core/hooks/definitions.zig");
     _ = @import("core/hooks/prompt.zig");
