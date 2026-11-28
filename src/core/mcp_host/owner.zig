@@ -1242,6 +1242,7 @@ fn statusMessage(owner: *Owner, engine_value: *engine.Engine, a: Allocator, key:
         }) else null,
         .stray_line = if (status.stray_line) |line| a.dupe(u8, line) catch null else null,
         .list_refusal = if (status.list_refusal) |words| a.dupe(u8, words) catch null else null,
+        .tools_pending = status.tools_pending,
     } };
 }
 

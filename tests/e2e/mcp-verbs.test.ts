@@ -62,6 +62,16 @@ const fixtureServer = (extra: Record<string, unknown> = {}) => ({
   ...extra,
 });
 
+const lineWith = (pane: string, text: string) => pane.split("\n").find((line) => line.includes(text)) ?? "";
+
+// fx's working marker blinks on the line that says `text`: lit, then its two
+// columns blank with the words in place, then lit again.
+async function markerBlinks(session: TmuxSession, text: string) {
+  await session.waitForPane((pane) => lineWith(pane, text).includes(`• ${text}`), 5_000);
+  await session.waitForPane((pane) => lineWith(pane, text).includes(`  ${text}`) && !lineWith(pane, text).includes("•"), 5_000);
+  await session.waitForPane((pane) => lineWith(pane, text).includes(`• ${text}`), 5_000);
+}
+
 describe("fx mcp", () => {
   test("add writes each file and keeps every key it doesn't know", async () => {
     // Raw text, so the number's spelling reaches fx as written.
@@ -1381,13 +1391,7 @@ describe("/mcp in the shell", () => {
         env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
       });
       await tui.waitForComposer(15_000);
-      const lineWith = (pane: string, text: string) => pane.split("\n").find((line) => line.includes(text)) ?? "";
-      // The marker blinks: lit, then its two columns blank with the words in place.
-      const blinks = async (text: string) => {
-        await tui!.waitForPane((pane) => lineWith(pane, text).includes(`• ${text}`), 5_000);
-        await tui!.waitForPane((pane) => lineWith(pane, text).includes(`  ${text}`) && !lineWith(pane, text).includes("•"), 5_000);
-        await tui!.waitForPane((pane) => lineWith(pane, text).includes(`• ${text}`), 5_000);
-      };
+      const blinks = (text: string) => markerBlinks(tui!, text);
 
       await tui.sendText("/mcp");
       await tui.waitForText("MCP servers  1", 10_000);
@@ -1417,6 +1421,66 @@ describe("/mcp in the shell", () => {
       answerInitialize();
       answerToolsList();
       slow.stop(true);
+    }
+  }, 90_000);
+
+  test.skipIf(!tmuxAvailable())("/mcp blinks the working marker on a shared stdio server that waits for its first tools", async () => {
+    // Stdio servers run in the profile's shared owner by default, so the
+    // session hears the server's state over the owner's wire. This server
+    // answers initialize, then tools/list, only once the test writes its gate.
+    const root = createRoot();
+    const initializeGate = join(root.home, "initialize-go");
+    const toolsListGate = join(root.home, "tools-list-go");
+    const script = join(root.home, "gated-stdio.mjs");
+    writeFileSync(
+      script,
+      `import { existsSync } from "node:fs";
+import { createInterface } from "node:readline";
+const gate = async (path) => { while (!existsSync(path)) await new Promise((resolve) => setTimeout(resolve, 20)); };
+const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+for await (const line of createInterface({ input: process.stdin })) {
+  if (!line.trim()) continue;
+  const message = JSON.parse(line);
+  if (message.method === "initialize") {
+    await gate(${JSON.stringify(initializeGate)});
+    send({ id: message.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "gated", version: "1" } } });
+  } else if (message.method === "tools/list") {
+    await gate(${JSON.stringify(toolsListGate)});
+    send({ id: message.id, result: { tools: [{ name: "echo_gated", description: "Echo.", inputSchema: { type: "object", properties: {} } }] } });
+  } else if (message.id !== undefined) {
+    send({ id: message.id, error: { code: -32601, message: "Method not found" } });
+  }
+}
+`,
+    );
+    writeFileSync(root.profilePath, JSON.stringify({ mcpServers: { gated: { command: process.execPath, args: [script], startup_timeout_ms: 60_000 } } }));
+    gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    try {
+      tui = await TmuxSession.create({
+        isolated: true,
+        cwd: root.workspace,
+        width: 100,
+        height: 36,
+        env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+      });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("/mcp");
+      await tui.waitForText("MCP servers  1", 10_000);
+      await tui.waitForText(/› gated +• connecting/, 10_000);
+      await markerBlinks(tui, "connecting");
+
+      // Started, it still waits for its first tools, and says so on its row.
+      writeFileSync(initializeGate, "go");
+      await tui.waitForText(/› gated +• ready, 0 tools/, 10_000);
+      await markerBlinks(tui, "ready, 0 tools");
+
+      writeFileSync(toolsListGate, "go");
+      await tui.waitForText(/› gated +ready, 1 tool/, 15_000);
+      expect(lineWith(await tui.capturePane(), "gated")).not.toContain("•");
+    } finally {
+      // The server waits on its gates; open them so it can end with fx.
+      writeFileSync(initializeGate, "go");
+      writeFileSync(toolsListGate, "go");
     }
   }, 90_000);
 

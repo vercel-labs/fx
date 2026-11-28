@@ -10484,7 +10484,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
               "-j",
               "DROP",
             ];
-            execFileSync("sudo", ["iptables", "-I", ...args]);
+            execFileSync("sudo", ["-n", "iptables", "-I", ...args]);
             iptablesRuleArgs = args;
             socket.write(
               "HTTP/1.1 200 OK\r\n" +
@@ -10504,6 +10504,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         });
       });
 
+      let bodyPassed = false;
       try {
         await new Promise<void>((resolve, reject) => {
           server.once("error", reject);
@@ -10548,15 +10549,22 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         expect(requests).toBe(2);
         expect(requestSockets.size).toBe(2);
         expect(trace).toContain("socket_err=ConnectionTimedOut");
+        bodyPassed = true;
       } finally {
-        if (iptablesRuleArgs) {
-          spawnSync("sudo", ["iptables", "-D", ...iptablesRuleArgs]);
-        }
+        const ruleRemoval = iptablesRuleArgs
+          ? spawnSync("sudo", ["-n", "iptables", "-D", ...iptablesRuleArgs], { encoding: "utf8" })
+          : undefined;
         for (const socket of sockets) socket.destroy();
         if (server.listening) {
           await new Promise<void>((resolve) => server.close(() => resolve()));
         }
         rmSync(root.root, { recursive: true, force: true });
+        if (ruleRemoval && ruleRemoval.status !== 0) {
+          const message = `could not remove the loopback DROP rule: ${ruleRemoval.stderr || ruleRemoval.error}`;
+          // A throw here would replace the body's own failure, so only report it then.
+          if (bodyPassed) throw new Error(message);
+          console.error(message);
+        }
       }
     },
     150_000,
@@ -18005,3 +18013,71 @@ test("fx ask --json reports unsupported tty shell as a failed tool result and co
     rmSync(root.root, { recursive: true, force: true });
   }
 });
+
+test("subagent close with agents closes two subagents in one call and a later message starts a new one", async () => {
+  const root = createFixtureRoot("subagent-batch-close");
+  let alphaRuns = 0;
+  let waitCount = 0;
+  const gateway = startDynamicFakeGateway((body) => {
+    const latest = latestUserText(body);
+    if (latest.includes("RUN_ALPHA_ONE") && !latest.includes("Start alpha and beta")) {
+      alphaRuns += 1;
+      return fakeGatewayFinalText("ALPHA_ONE_DONE");
+    }
+    if (latest.includes("RUN_BETA_ONE") && !latest.includes("Start alpha and beta")) {
+      return fakeGatewayFinalText("BETA_ONE_DONE");
+    }
+    if (latest.includes("RUN_ALPHA_TWO") && !latest.includes("Start alpha and beta")) {
+      alphaRuns += 1;
+      const promptText = gatewayRequest(body).prompt.map((m) => contentText(m.content)).join("\n");
+      expect(promptText).not.toContain("RUN_ALPHA_ONE");
+      expect(promptText).not.toContain("ALPHA_ONE_DONE");
+      return fakeGatewayFinalText("ALPHA_TWO_DONE");
+    }
+    if (body.includes("ALPHA_TWO_DONE")) {
+      return fakeGatewayFinalText("BATCH_CLOSE_AND_REOPEN_OK");
+    }
+    if (hasToolResultAnywhere(body, "reopen-alpha")) {
+      return fakeGatewayToolCall(`wait-${++waitCount}`, "subagent", { action: "wait" });
+    }
+    if (hasToolResultAnywhere(body, "batch-close")) {
+      const closeOut = toolResultOutput(body, "batch-close");
+      expect(closeOut).toContain("Closed alpha.");
+      expect(closeOut).toContain("Closed beta.");
+      expect(closeOut).toContain("A later message to a closed name starts a new one.");
+      return fakeGatewayToolCall("reopen-alpha", "subagent", {
+        action: "message",
+        agent: "alpha",
+        message: "RUN_ALPHA_TWO",
+      });
+    }
+    if (body.includes("ALPHA_ONE_DONE") && body.includes("BETA_ONE_DONE")) {
+      return fakeGatewayToolCall("batch-close", "subagent", {
+        action: "close",
+        agents: ["alpha", "beta"],
+      });
+    }
+    if (hasToolResultAnywhere(body, "open-alpha") && hasToolResultAnywhere(body, "open-beta")) {
+      return fakeGatewayToolCall(`wait-${++waitCount}`, "subagent", { action: "wait" });
+    }
+    return fakeGatewaySse([
+      { type: "tool-call", toolCallId: "open-alpha", toolName: "subagent", input: { action: "message", agent: "alpha", message: "RUN_ALPHA_ONE" } },
+      { type: "tool-call", toolCallId: "open-beta", toolName: "subagent", input: { action: "message", agent: "beta", message: "RUN_BETA_ONE" } },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool_use" } },
+    ]);
+  });
+
+  try {
+    const result = await runFx(["ask", "--json", "--full-access", "Start alpha and beta, close both, then reopen alpha."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+      timeoutMs: 30_000,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    expect(parseAskJson(result.stdout).output).toContain("BATCH_CLOSE_AND_REOPEN_OK");
+    expect(alphaRuns).toBe(2);
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45_000);
