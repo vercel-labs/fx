@@ -11,6 +11,7 @@ const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const model_provider = @import("../config/model_provider.zig");
 const credential_authority = @import("../auth/credential_authority.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
+const request_deadlines = @import("../../gateway/request_deadlines.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -159,10 +160,49 @@ pub const NetworkFailureEvidence = struct {
     delivery: DeliveryCertainty.State,
 };
 
+/// A wait that a custom connection's own bound ended, and the bound that
+/// applied. `connection` is the connection's name in settings and is borrowed
+/// only until the attempt's failure is handled.
+pub const ExpiredWait = struct {
+    wait: request_deadlines.Wait,
+    connection: []const u8,
+    bound_ms: u64,
+};
+
 pub const AttemptEvidence = struct {
     provider_admitted: bool = false,
     network_failure: ?NetworkFailureEvidence = null,
+    expired_wait: ?ExpiredWait = null,
 };
+
+/// The failure text that names the connection, its setting, and the bound.
+/// Null for a wait that has no such text yet, and when the text does not fit
+/// a diagnostic, so the caller falls back to the error's own name.
+pub fn expiredWaitDiagnostic(expired: ExpiredWait) ?types.ModelFailureDiagnostic {
+    if (expired.wait != .awaiting_head) return null;
+    var bound_buf: [32]u8 = undefined;
+    const bound = if (expired.bound_ms % 1000 == 0)
+        std.fmt.bufPrint(&bound_buf, "{d} s", .{expired.bound_ms / 1000}) catch return null
+    else
+        std.fmt.bufPrint(&bound_buf, "{d} ms", .{expired.bound_ms}) catch return null;
+    var text_buf: [types.ModelFailureDiagnostic.max_bytes]u8 = undefined;
+    const text = std.fmt.bufPrint(
+        &text_buf,
+        "{s} did not send a first response within {s}; raise {s} for this connection in settings",
+        .{ expired.connection, bound, expired.wait.setting() },
+    ) catch return null;
+    return types.ModelFailureDiagnostic.init(text);
+}
+
+test "a connection whose first response ran out is named with its setting and bound" {
+    const default_bound = expiredWaitDiagnostic(.{ .wait = .awaiting_head, .connection = "local", .bound_ms = 120_000 }) orelse return error.TestExpectedNamedWait;
+    try std.testing.expectEqualStrings("local did not send a first response within 120 s; raise timeouts.first_response_ms for this connection in settings", default_bound.view());
+
+    const user_bound = expiredWaitDiagnostic(.{ .wait = .awaiting_head, .connection = "ollama", .bound_ms = 500 }) orelse return error.TestExpectedNamedWait;
+    try std.testing.expectEqualStrings("ollama did not send a first response within 500 ms; raise timeouts.first_response_ms for this connection in settings", user_bound.view());
+
+    try std.testing.expect(expiredWaitDiagnostic(.{ .wait = .connecting, .connection = "local", .bound_ms = 30_000 }) == null);
+}
 
 /// Gives a cooperative single-threaded host a chance to publish UI and runtime
 /// state while provider transport remains pending.

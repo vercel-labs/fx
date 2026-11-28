@@ -9863,7 +9863,8 @@ fn processQueuedPromptLoop(
                 else
                     false;
                 // Its name says nothing; /trace has the errno (`os_errors.zig`).
-                const failure_diagnostic = types.ModelFailureDiagnostic.init(if (unnamed_os_error) "OS error, see /trace" else @errorName(err));
+                const named_wait = if (gateway_attempt_evidence.expired_wait) |expired| agent_stream_provider.expiredWaitDiagnostic(expired) else null;
+                const failure_diagnostic = named_wait orelse types.ModelFailureDiagnostic.init(if (unnamed_os_error) "OS error, see /trace" else @errorName(err));
                 const failure_tool_evidence = settledAttemptToolEvidence(
                     deps.tool_registry,
                     preserved_tool_evidence,
