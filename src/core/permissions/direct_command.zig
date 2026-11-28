@@ -264,6 +264,8 @@ fn runDirectReadOnly(
     var children = try scratch.alloc(std.process.Child, plan.stages.len);
     var child_count: usize = 0;
     var group_id: ?std.posix.pid_t = null;
+    var process_notified = false;
+    defer notifyProcessExited(&process_notified, execution_cfg);
     var pre_worker_cleanup_pending = true;
     errdefer if (pre_worker_cleanup_pending) {
         cleanupChildren(children[0..child_count], group_id);
@@ -297,6 +299,12 @@ fn runDirectReadOnly(
         children[child_count] = child;
         if (child_count == 0 and builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) {
             group_id = child.id;
+            if (child.id) |pid| {
+                if (execution_cfg.on_process_started) |cb| {
+                    cb(execution_cfg.process_observer_ctx, pid, true);
+                    process_notified = true;
+                }
+            }
         }
         if (test_controls.after_spawn) |after_spawn| {
             after_spawn(test_controls.context.?, child_count, &children[child_count]);
@@ -359,6 +367,7 @@ fn runDirectReadOnly(
             for (workers[started_workers..]) |*worker| worker.closeUnstarted();
             for (workers[0..started_workers]) |*worker| worker.thread.?.join();
             waitChildren(children[0..child_count]);
+            notifyProcessExited(&process_notified, execution_cfg);
             const failure = shared.failure() orelse err;
             debug_trace.logf(
                 "core",
@@ -410,6 +419,7 @@ fn runDirectReadOnly(
         };
         if (index + 1 == child_count) final_term = term;
     }
+    notifyProcessExited(&process_notified, execution_cfg);
 
     if (shared.failure()) |failure| {
         if (shared.cause == .timed_out) {
@@ -812,6 +822,12 @@ fn cleanupChildren(children: []std.process.Child, group_id: ?std.posix.pid_t) vo
     signalGroup(group_id, true);
     for (children) |*child| closeChildPipes(child);
     waitChildren(children);
+}
+
+fn notifyProcessExited(process_notified: *bool, cfg: command_runner.Config) void {
+    if (!process_notified.*) return;
+    process_notified.* = false;
+    if (cfg.on_process_exited) |cb| cb(cfg.process_observer_ctx);
 }
 
 fn waitChildren(children: []std.process.Child) void {
@@ -1888,4 +1904,189 @@ test "direct executor flushes partial callback output before timeout" {
         }, std.testing.allocator, injectedPlan("/tmp", &stages)),
     );
     try std.testing.expectEqualStrings("PARTIAL", capture.stdout[0..capture.stdout_len]);
+}
+
+test "direct executor notifies process start and exit around child collection on success, failure, and cancel" {
+    if (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
+
+    const ProcessObserverProbe = struct {
+        started_count: usize = 0,
+        exited_count: usize = 0,
+        started_pid: ?std.posix.pid_t = null,
+        started_include_root: ?bool = null,
+        spawned_pid: ?std.posix.pid_t = null,
+        started_before_after_spawn: bool = false,
+        exited_before_after_spawn: bool = false,
+        child_reaped_before_exit_cb: bool = false,
+        cancel_on_spawn: ?*std.atomic.Value(bool) = null,
+
+        fn onStarted(raw_ctx: ?*anyopaque, pid: std.posix.pid_t, include_root: bool) void {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            self.started_count += 1;
+            self.started_pid = pid;
+            self.started_include_root = include_root;
+        }
+
+        fn onExited(raw_ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            self.exited_count += 1;
+            if (self.started_pid) |pid| {
+                var status: c_int = 0;
+                const rc = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+                if (rc == -1 and std.posix.errno(rc) == .CHILD) {
+                    self.child_reaped_before_exit_cb = true;
+                }
+            }
+        }
+
+        fn afterSpawn(raw_ctx: ?*anyopaque, stage_index: usize, child: *const std.process.Child) void {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            if (stage_index != 0) return;
+            self.spawned_pid = child.id;
+            self.started_before_after_spawn = self.started_count == 1;
+            self.exited_before_after_spawn = self.exited_count > 0;
+            if (self.cancel_on_spawn) |flag| flag.store(true, .seq_cst);
+        }
+
+        fn assertVerified(self: *const @This()) !void {
+            try std.testing.expectEqual(@as(usize, 1), self.started_count);
+            try std.testing.expectEqual(@as(usize, 1), self.exited_count);
+            try std.testing.expect(self.started_before_after_spawn);
+            try std.testing.expect(!self.exited_before_after_spawn);
+            try std.testing.expect(self.spawned_pid != null);
+            try std.testing.expectEqual(self.spawned_pid, self.started_pid);
+            try std.testing.expectEqual(@as(?bool, true), self.started_include_root);
+            try std.testing.expect(self.child_reaped_before_exit_cb);
+        }
+    };
+
+    // 1. Success path.
+    {
+        var probe = ProcessObserverProbe{};
+        const argv = [_][]const u8{ "/bin/sh", "-c", "printf ok" };
+        const stages = [_]command_effect.DirectStage{.{
+            .executable = "/bin/sh",
+            .argv = &argv,
+            .environment_profile = .basic_read_only,
+        }};
+        const result = try executeDirectReadOnlyWithLimitAndTestControls(.{
+            .max_command_output_bytes = 1024,
+            .process_observer_ctx = &probe,
+            .on_process_started = ProcessObserverProbe.onStarted,
+            .on_process_exited = ProcessObserverProbe.onExited,
+        }, std.testing.allocator, injectedPlan("/tmp", &stages), direct_output_limit_bytes, .{
+            .context = &probe,
+            .after_spawn = ProcessObserverProbe.afterSpawn,
+        });
+        defer std.testing.allocator.free(result.output);
+        try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
+        try probe.assertVerified();
+    }
+
+    // 2. Non-zero exit path.
+    {
+        var probe = ProcessObserverProbe{};
+        const argv = [_][]const u8{ "/bin/sh", "-c", "exit 7" };
+        const stages = [_]command_effect.DirectStage{.{
+            .executable = "/bin/sh",
+            .argv = &argv,
+            .environment_profile = .basic_read_only,
+        }};
+        const result = try executeDirectReadOnlyWithLimitAndTestControls(.{
+            .max_command_output_bytes = 1024,
+            .process_observer_ctx = &probe,
+            .on_process_started = ProcessObserverProbe.onStarted,
+            .on_process_exited = ProcessObserverProbe.onExited,
+        }, std.testing.allocator, injectedPlan("/tmp", &stages), direct_output_limit_bytes, .{
+            .context = &probe,
+            .after_spawn = ProcessObserverProbe.afterSpawn,
+        });
+        defer std.testing.allocator.free(result.output);
+        try std.testing.expectEqual(@as(?i64, 7), result.command_result.?.exit_code);
+        try probe.assertVerified();
+    }
+
+    // 3. Stage-2 spawn failure path after stage-0 already started.
+    {
+        var probe = ProcessObserverProbe{};
+        const sleep_argv = [_][]const u8{ "/bin/sleep", "10" };
+        const missing_argv = [_][]const u8{"/definitely/missing/fx-direct-command"};
+        const stages = [_]command_effect.DirectStage{
+            .{
+                .executable = "/bin/sleep",
+                .argv = &sleep_argv,
+                .environment_profile = .basic_read_only,
+            },
+            .{
+                .executable = "/definitely/missing/fx-direct-command",
+                .argv = &missing_argv,
+                .environment_profile = .basic_read_only,
+            },
+        };
+        try std.testing.expectError(
+            error.DirectExecutableUnavailable,
+            executeDirectReadOnlyWithLimitAndTestControls(.{
+                .max_command_output_bytes = 1024,
+                .process_observer_ctx = &probe,
+                .on_process_started = ProcessObserverProbe.onStarted,
+                .on_process_exited = ProcessObserverProbe.onExited,
+            }, std.testing.allocator, injectedPlan("/tmp", &stages), direct_output_limit_bytes, .{
+                .context = &probe,
+                .after_spawn = ProcessObserverProbe.afterSpawn,
+            }),
+        );
+        try probe.assertVerified();
+    }
+
+    // 4. Cancellation path (cancel_flag flips deterministically right after stage-0 spawn).
+    {
+        var cancel = std.atomic.Value(bool).init(false);
+        var probe = ProcessObserverProbe{ .cancel_on_spawn = &cancel };
+        const argv = [_][]const u8{ "/bin/sleep", "10" };
+        const stages = [_]command_effect.DirectStage{.{
+            .executable = "/bin/sleep",
+            .argv = &argv,
+            .environment_profile = .basic_read_only,
+        }};
+        try std.testing.expectError(
+            error.Cancelled,
+            executeDirectReadOnlyWithLimitAndTestControls(.{
+                .max_command_output_bytes = 1024,
+                .cancel_flag = &cancel,
+                .process_observer_ctx = &probe,
+                .on_process_started = ProcessObserverProbe.onStarted,
+                .on_process_exited = ProcessObserverProbe.onExited,
+            }, std.testing.allocator, injectedPlan("/tmp", &stages), direct_output_limit_bytes, .{
+                .context = &probe,
+                .after_spawn = ProcessObserverProbe.afterSpawn,
+            }),
+        );
+        try probe.assertVerified();
+    }
+
+    // 5. Timeout path.
+    {
+        var probe = ProcessObserverProbe{};
+        const argv = [_][]const u8{ "/bin/sleep", "10" };
+        const stages = [_]command_effect.DirectStage{.{
+            .executable = "/bin/sleep",
+            .argv = &argv,
+            .environment_profile = .basic_read_only,
+        }};
+        try std.testing.expectError(
+            error.TimeoutExpired,
+            executeDirectReadOnlyWithLimitAndTestControls(.{
+                .max_command_output_bytes = 1024,
+                .timeout_ms = 25,
+                .timeout_started_ms = io_mod.milliTimestamp(),
+                .process_observer_ctx = &probe,
+                .on_process_started = ProcessObserverProbe.onStarted,
+                .on_process_exited = ProcessObserverProbe.onExited,
+            }, std.testing.allocator, injectedPlan("/tmp", &stages), direct_output_limit_bytes, .{
+                .context = &probe,
+                .after_spawn = ProcessObserverProbe.afterSpawn,
+            }),
+        );
+        try probe.assertVerified();
+    }
 }
