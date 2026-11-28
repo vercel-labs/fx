@@ -111,6 +111,14 @@ const MUTANTS: Mutant[] = [
     expect: "ListFresh",
     base: "folders",
   },
+  {
+    id: "last-close-keeps-turn",
+    note: "the last connection to close leaves a running turn running, which sh-fx.md forbids",
+    from: `    /\\ IF StopsOnLastClose(c, s)`,
+    to: `    /\\ IF FALSE`,
+    expect: "NoRunningUnheld",
+    base: "clients",
+  },
 ];
 
 const SPEC_FILES = ["AcpSessionState.tla", "MCAcpSessionState.tla", "MCAcpSessionState.cfg", "MCAcpSessionStateLists.cfg"];
