@@ -4,8 +4,9 @@
 //! `<held>.<n>` once it holds the session open, then waits until
 //! `<release>` or `<release>.<n>` exists, or the open is cancelled, for at
 //! most a minute. A test then knows the row shows its loading state, and
-//! when Esc lands with the session's lock held (`tests/e2e/tui-resume.test.ts`,
-//! "Enter on a slow session shows Opening… on its row"). Only tests set the
+//! when Esc lands with the session's lock held (`tests/e2e/tui-resume-open.test.ts`,
+//! "Enter on a slow session shows Opening… on its row, a second Enter opens
+//! nothing extra, and keys stay responsive"). Only tests set the
 //! controls, so test builds and the libfx artifacts leave them out.
 const std = @import("std");
 const builtin = @import("builtin");

@@ -18,6 +18,10 @@
 #                           abandoned open still runs in, so that
 #                           open's result loses its owner          NoUseAfterFree
 #
+# current.cfg, design-a.cfg, and each mutant check only TypeOK and the rule
+# they must break, so the verdict does not depend on which TLC worker finds a
+# violation first.
+#
 # The simulate-*.cfg configs run random behaviors without and with failed
 # opens; SIM_RUNS sets how many (default 20000).
 #
