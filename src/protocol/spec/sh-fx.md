@@ -216,6 +216,7 @@ A client that follows sessions lists `sh.fx/follow` and `sh.fx/logPosition` in `
   "id": 1,
   "method": "initialize",
   "params": {
+    "protocolVersion": 1,
     "clientCapabilities": {
       "_meta": { "sh.fx/follow": {}, "sh.fx/logPosition": {} }
     }
