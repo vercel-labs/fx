@@ -814,10 +814,6 @@ fn executeWorkspaceToolCallInner(
     authority: command_admission.ToolExecutionAuthority,
     classification_complete: bool,
 ) !ToolExecutionResult {
-    // Only fx-term.wasm's shell runs here; libfx's WebAssembly core builds without fx's tools.
-    if (!builtin_tools_built) {
-        return semanticFailure(try tool_dispatch.unsupportedToolOutput(arena, ctx.tool_registry, call.name));
-    }
     if (!classification_complete) {
         if (try checkToolAvailability(ctx, arena, call)) |reason| {
             return semanticFailure(reason);
