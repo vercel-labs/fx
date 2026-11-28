@@ -1426,6 +1426,34 @@ describe("mod updates that change where a provider sends prompts", () => {
   }, 60000);
 });
 
+describe("mod assets past the listed cap", () => {
+  test("a mod with 257 skills lists 256 and counts the one past them in the screen and in fx mod show --json", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const files: Record<string, string> = {};
+      for (let i = 0; i < 257; i++) {
+        const name = `s${String(i).padStart(3, "0")}`;
+        files[`skills/${name}/SKILL.md`] = skillMd(name, "Many skills");
+      }
+      const folder = makeModFolder(f, "many", { name: "many", version: "1.0.0", description: "Many skills" }, files);
+
+      const preview = await fxMod(f, ["add", folder]);
+      expect(preview.code).toBe(1);
+      expect(preview.stderr).toContain("  skills       257\n");
+      expect(preview.stderr).toContain("    and 225 more\n");
+
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+      const shown = await fxMod(f, ["show", "many", "--json"]);
+      expect(shown.code, shown.stderr).toBe(0);
+      const body = JSON.parse(shown.stdout);
+      expect(body.skills).toHaveLength(256);
+      expect(body.skills_more_count).toBe(1);
+    } finally {
+      f.close();
+    }
+  }, 120000);
+});
+
 /** The pids whose parent is `pid`. */
 function childPids(pid: number): number[] {
   const out = spawnSync("pgrep", ["-P", String(pid)], { encoding: "utf8" }).stdout ?? "";

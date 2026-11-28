@@ -973,22 +973,38 @@ fn readModDetails(arena: Allocator, root: []const u8, name: []const u8, link_pat
     return .{ .description = decoded.description, .providers = views, .assets = assets };
 }
 
+/// The listed entries of one asset kind, sorted by name, and how many valid
+/// entries the mod has past the `max_scanned_assets` that are listed.
+fn ScannedAssets(comptime T: type) type {
+    return struct {
+        items: []const T = &.{},
+        more: usize = 0,
+    };
+}
+
 noinline fn scanModAssets(arena: Allocator, mod_dir_path: []const u8) output_contracts.ModAssetsView {
     const io = io_mod.getIo();
     var mod_dir = std.Io.Dir.cwd().openDir(io, mod_dir_path, .{}) catch return .{};
     defer mod_dir.close(io);
 
+    const skill_list = scanModSkills(arena, io, mod_dir);
+    const profile_list = scanModProfiles(arena, io, mod_dir);
+    const theme_list = scanModThemes(arena, io, mod_dir);
     return .{
-        .skills = scanModSkills(arena, io, mod_dir),
-        .profiles = scanModProfiles(arena, io, mod_dir),
-        .themes = scanModThemes(arena, io, mod_dir),
+        .skills = skill_list.items,
+        .skills_more = skill_list.more,
+        .profiles = profile_list.items,
+        .profiles_more = profile_list.more,
+        .themes = theme_list.items,
+        .themes_more = theme_list.more,
     };
 }
 
-fn scanModSkills(arena: Allocator, io: std.Io, mod_dir: std.Io.Dir) []const []const u8 {
-    var dir = mod_dir.openDir(io, "skills", .{ .iterate = true, .follow_symlinks = false }) catch return &.{};
+fn scanModSkills(arena: Allocator, io: std.Io, mod_dir: std.Io.Dir) ScannedAssets([]const u8) {
+    var dir = mod_dir.openDir(io, "skills", .{ .iterate = true, .follow_symlinks = false }) catch return .{};
     defer dir.close(io);
     var list: std.ArrayList([]const u8) = .empty;
+    var more: usize = 0;
     var it = dir.iterate();
     while (it.next(io) catch null) |item| {
         if (item.kind != .directory or item.name.len == 0 or item.name[0] == '.') continue;
@@ -996,22 +1012,29 @@ fn scanModSkills(arena: Allocator, io: std.Io, mod_dir: std.Io.Dir) []const []co
         defer sub.close(io);
         const st = sub.statFile(io, "SKILL.md", .{ .follow_symlinks = false }) catch continue;
         if (st.kind != .file) continue;
-        if (list.items.len >= max_scanned_assets) break;
+        if (list.items.len >= max_scanned_assets) {
+            more += 1;
+            continue;
+        }
         list.append(arena, arena.dupe(u8, item.name) catch continue) catch break;
     }
     sort_utils.sort([]const u8, list.items, {}, nameLessThan);
-    return list.items;
+    return .{ .items = list.items, .more = more };
 }
 
-fn scanModProfiles(arena: Allocator, io: std.Io, mod_dir: std.Io.Dir) []const output_contracts.ModProfileView {
-    var dir = mod_dir.openDir(io, "agents", .{ .iterate = true, .follow_symlinks = false }) catch return &.{};
+fn scanModProfiles(arena: Allocator, io: std.Io, mod_dir: std.Io.Dir) ScannedAssets(output_contracts.ModProfileView) {
+    var dir = mod_dir.openDir(io, "agents", .{ .iterate = true, .follow_symlinks = false }) catch return .{};
     defer dir.close(io);
     var list: std.ArrayList(output_contracts.ModProfileView) = .empty;
+    var more: usize = 0;
     var it = dir.iterate();
     while (it.next(io) catch null) |item| {
         if (item.kind != .directory or !profiles.validName(item.name)) continue;
         if (std.mem.eql(u8, item.name, profiles.main_name)) continue;
-        if (list.items.len >= max_scanned_assets) break;
+        if (list.items.len >= max_scanned_assets) {
+            more += 1;
+            continue;
+        }
         const ignores_perm = agentSetsPermissionMode(arena, io, dir, item.name);
         list.append(arena, .{
             .name = arena.dupe(u8, item.name) catch continue,
@@ -1023,7 +1046,7 @@ fn scanModProfiles(arena: Allocator, io: std.Io, mod_dir: std.Io.Dir) []const ou
             return std.mem.lessThan(u8, a.name, b.name);
         }
     }.lessThan);
-    return list.items;
+    return .{ .items = list.items, .more = more };
 }
 
 fn agentSetsPermissionMode(arena: Allocator, io: std.Io, agents_dir: std.Io.Dir, name: []const u8) bool {
@@ -1040,10 +1063,11 @@ fn agentSetsPermissionMode(arena: Allocator, io: std.Io, agents_dir: std.Io.Dir,
     return root == .object and root.object.get("permission_mode") != null;
 }
 
-fn scanModThemes(arena: Allocator, io: std.Io, mod_dir: std.Io.Dir) []const []const u8 {
-    var dir = mod_dir.openDir(io, "themes", .{ .iterate = true, .follow_symlinks = false }) catch return &.{};
+fn scanModThemes(arena: Allocator, io: std.Io, mod_dir: std.Io.Dir) ScannedAssets([]const u8) {
+    var dir = mod_dir.openDir(io, "themes", .{ .iterate = true, .follow_symlinks = false }) catch return .{};
     defer dir.close(io);
     var list: std.ArrayList([]const u8) = .empty;
+    var more: usize = 0;
     var it = dir.iterate();
     while (it.next(io) catch null) |item| {
         if (item.kind != .file) continue;
@@ -1052,11 +1076,14 @@ fn scanModThemes(arena: Allocator, io: std.Io, mod_dir: std.Io.Dir) []const []co
         if (!std.mem.endsWith(u8, item.name, ".json")) continue;
         const stem = item.name[0 .. item.name.len - ".json".len];
         if (!shared_theme.validThemeName(stem)) continue;
-        if (list.items.len >= max_scanned_assets) break;
+        if (list.items.len >= max_scanned_assets) {
+            more += 1;
+            continue;
+        }
         list.append(arena, arena.dupe(u8, stem) catch continue) catch break;
     }
     sort_utils.sort([]const u8, list.items, {}, nameLessThan);
-    return list.items;
+    return .{ .items = list.items, .more = more };
 }
 
 fn nameLessThan(_: void, a: []const u8, b: []const u8) bool {
@@ -1697,4 +1724,40 @@ test "scanModAssets ignores linked profile.json and links to named pipes without
     try std.testing.expect(!assets.profiles[1].permission_mode_ignored);
     try std.testing.expectEqualStrings("real", assets.profiles[2].name);
     try std.testing.expect(assets.profiles[2].permission_mode_ignored);
+}
+
+test "scanModAssets lists the first 256 skills and counts every valid skill past them" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try tmp.dir.createDirPath(io, "mod");
+    for (0..max_scanned_assets + 4) |i| {
+        const skill_dir = try arena.print("mod/skills/s{d:0>3}", .{i});
+        try tmp.dir.createDirPath(io, skill_dir);
+        const skill_file = try arena.print("{s}/SKILL.md", .{skill_dir});
+        try tmp.dir.writeFile(io, .{ .sub_path = skill_file, .data = "---\nname: skill\n---\n" });
+    }
+    // A folder without SKILL.md is not a skill, so it is not counted.
+    try tmp.dir.createDirPath(io, "mod/skills/not-a-skill");
+    const mod_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "mod");
+    defer alloc.free(mod_path);
+
+    const assets = scanModAssets(arena, mod_path);
+    try std.testing.expectEqual(max_scanned_assets, assets.skills.len);
+    try std.testing.expectEqual(@as(usize, 4), assets.skills_more);
+
+    const text = try (output_contracts.ModInstallPreviewSnapshot{
+        .name = "pack",
+        .version = "1.0.0",
+        .source = mod_path,
+        .assets = assets,
+    }).renderText(alloc);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "  skills       260\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "    and 228 more\n") != null);
 }
