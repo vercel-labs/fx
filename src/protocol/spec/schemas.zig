@@ -373,18 +373,24 @@ test "closesOtherKeys is true only when additionalProperties is false" {
     }
 }
 
+/// What the `$ref` check got wrong: the reference that names no type. It points into the parsed JSON.
+const RefFailure = struct {
+    ref: []const u8 = "",
+};
+
 /// Checks that each `$ref` under `value` names a type of sh-fx.schema.json or of ACP's schema, and
-/// counts the references in `refs`.
-fn checkRefs(
+/// counts the references in `refs`. It prints nothing: `checkRefs` says why a check failed.
+fn scanRefs(
     value: std.json.Value,
     fx_defs: std.json.Value,
     acp_defs: std.json.Value,
     refs: *usize,
-) error{TestUnexpectedResult}!void {
+    failure: *RefFailure,
+) error{NoSuchType}!void {
     switch (value) {
         .object => |object| for (object.keys(), object.values()) |key, child| {
             if (!std.mem.eql(u8, key, "$ref")) {
-                try checkRefs(child, fx_defs, acp_defs, refs);
+                try scanRefs(child, fx_defs, acp_defs, refs, failure);
                 continue;
             }
             const ref = if (child == .string) child.string else "";
@@ -393,14 +399,29 @@ fn checkRefs(
             else
                 localDef(fx_defs, ref);
             if (found == null) {
-                std.debug.print("sh-fx.schema.json refers to \"{s}\", which names no type\n", .{ref});
-                return error.TestUnexpectedResult;
+                failure.ref = ref;
+                return error.NoSuchType;
             }
             refs.* += 1;
         },
-        .array => |array| for (array.items) |child| try checkRefs(child, fx_defs, acp_defs, refs),
+        .array => |array| for (array.items) |child| try scanRefs(child, fx_defs, acp_defs, refs, failure),
         else => {},
     }
+}
+
+/// Checks that each `$ref` under `value` names a type of sh-fx.schema.json or of ACP's schema, and
+/// counts the references in `refs`.
+fn checkRefs(
+    value: std.json.Value,
+    fx_defs: std.json.Value,
+    acp_defs: std.json.Value,
+    refs: *usize,
+) error{TestUnexpectedResult}!void {
+    var failure: RefFailure = .{};
+    scanRefs(value, fx_defs, acp_defs, refs, &failure) catch {
+        std.debug.print("sh-fx.schema.json refers to \"{s}\", which names no type\n", .{failure.ref});
+        return error.TestUnexpectedResult;
+    };
 }
 
 test "every $ref in sh-fx.schema.json names a type that exists" {
@@ -1308,12 +1329,14 @@ test "the Schema section lists each type of sh-fx.schema.json once" {
 }
 
 /// Returns the quoted values in the first column of the table in `doc` whose header row starts
-/// with `header`, without their backticks and quotes.
-fn tableValues(doc: []const u8, comptime header: []const u8, out: [][]const u8) ![]const []const u8 {
-    const start = std.mem.find(u8, doc, "\n" ++ header) orelse {
-        std.debug.print("sh-fx.md has no table that starts with {s}\n", .{header});
-        return error.TestUnexpectedResult;
-    };
+/// with `header`, without their backticks and quotes. It prints nothing: `tableValues` says why a read failed.
+fn scanTableValues(
+    doc: []const u8,
+    comptime header: []const u8,
+    out: [][]const u8,
+    failure: *TableFailure,
+) error{ NoTable, MalformedRow, TableTooLong }![]const []const u8 {
+    const start = std.mem.find(u8, doc, "\n" ++ header) orelse return error.NoTable;
     var lines = std.mem.splitScalar(u8, doc[start + 1 ..], '\n');
     _ = lines.next(); // The header row.
     _ = lines.next(); // The `| --- |` row.
@@ -1323,14 +1346,30 @@ fn tableValues(doc: []const u8, comptime header: []const u8, out: [][]const u8) 
         var parts = std.mem.splitScalar(u8, line, '|');
         _ = parts.next();
         const cell = codeCell(std.mem.trim(u8, parts.next() orelse "", " ")) orelse "";
-        if (cell.len < 3 or cell[0] != '"' or cell[cell.len - 1] != '"' or count == out.len) {
-            std.debug.print("the table under {s} has a malformed row: {s}\n", .{ header, line });
-            return error.TestUnexpectedResult;
+        if (cell.len < 3 or cell[0] != '"' or cell[cell.len - 1] != '"') {
+            failure.line = line;
+            return error.MalformedRow;
+        }
+        if (count == out.len) {
+            failure.line = line;
+            return error.TableTooLong;
         }
         out[count] = cell[1 .. cell.len - 1];
         count += 1;
     }
     return out[0..count];
+}
+
+/// Returns the values that `scanTableValues` reads, and prints why a read failed.
+fn tableValues(doc: []const u8, comptime header: []const u8, out: [][]const u8) ![]const []const u8 {
+    var failure: TableFailure = .{};
+    return scanTableValues(doc, header, out, &failure) catch |err| {
+        switch (err) {
+            error.NoTable => std.debug.print("sh-fx.md has no table that starts with {s}\n", .{header}),
+            error.MalformedRow, error.TableTooLong => std.debug.print("the table under {s} has a malformed row: {s}\n", .{ header, failure.line }),
+        }
+        return error.TestUnexpectedResult;
+    };
 }
 
 test "the steering tables give the values of the schema's delivery types" {
