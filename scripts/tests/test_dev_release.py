@@ -58,9 +58,12 @@ if answer == "fail":
 print(json.dumps({"version": "0.0.0", "commit": answer}))
 '''
 
-# A fake gh for `gh api <path> --jq <filter>`: it answers each path with the
-# JSON file $FAKE_GH_DIR names for it, through the real jq, or fails when
-# $FAKE_GH_FAIL is set.
+# A fake gh for `gh api [--paginate] <path> --jq <filter>`: it answers each
+# path from $FAKE_GH_DIR/answers.json through the real jq, page by page, or
+# fails when $FAKE_GH_FAIL is set. An answer {"pages": [...]} has more than one
+# page, and only --paginate reads past the first. A jobs call must paginate.
+# Like a real CLI may, it reads all of its stdin, so a call inside a
+# `while read` loop must not take the loop's input.
 FAKE_GH = r'''#!/usr/bin/env python3
 import json
 import os
@@ -69,6 +72,7 @@ import subprocess
 import sys
 
 args = sys.argv[1:]
+sys.stdin.read()
 if os.environ.get("FAKE_GH_FAIL"):
     print("gh: HTTP 502", file=sys.stderr)
     raise SystemExit(1)
@@ -81,19 +85,18 @@ if path not in answers:
 if answers[path] == "fail":
     print("gh: HTTP 502", file=sys.stderr)
     raise SystemExit(1)
+paginate = "--paginate" in args
+if "/jobs" in path and not paginate:
+    raise SystemExit(f"a jobs call must use --paginate: {args}")
+answer = answers[path]
+pages = answer["pages"] if isinstance(answer, dict) and "pages" in answer else [answer]
 jq_filter = args[args.index("--jq") + 1]
-result = subprocess.run(["jq", "-r", jq_filter], input=json.dumps(answers[path]), text=True, capture_output=True)
-sys.stdout.write(result.stdout)
-raise SystemExit(result.returncode)
-'''
-
-FAKE_SLEEP = r'''#!/usr/bin/env python3
-import os
-import pathlib
-
-path = pathlib.Path(os.environ["FAKE_SLEEP_CALLS"])
-count = int(path.read_text()) if path.exists() else 0
-path.write_text(str(count + 1))
+for page in pages if paginate else pages[:1]:
+    result = subprocess.run(["jq", "-r", jq_filter], input=json.dumps(page), text=True, capture_output=True)
+    sys.stdout.write(result.stdout)
+    if result.returncode != 0:
+        sys.stderr.write(result.stderr)
+        raise SystemExit(result.returncode)
 '''
 
 
@@ -267,7 +270,7 @@ class DevReleaseStepTests(unittest.TestCase):
         self.root = pathlib.Path(temp.name)
         tools = self.root / "tools"
         tools.mkdir()
-        for name, body in (("curl", FAKE_CURL), ("sleep", FAKE_SLEEP), ("gh", FAKE_GH)):
+        for name, body in (("curl", FAKE_CURL), ("gh", FAKE_GH)):
             (tools / name).write_text(body, encoding="utf-8")
             (tools / name).chmod(0o755)
         self.output = self.root / "github_output"
@@ -277,7 +280,6 @@ class DevReleaseStepTests(unittest.TestCase):
             "GITHUB_OUTPUT": str(self.output),
             "FAKE_DEV_JSON_ANSWERS": str(self.root / "answers"),
             "FAKE_CURL_CALLS": str(self.root / "curl_calls"),
-            "FAKE_SLEEP_CALLS": str(self.root / "sleep_calls"),
             "FAKE_GH_DIR": str(self.root),
         }
 
@@ -286,6 +288,7 @@ class DevReleaseStepTests(unittest.TestCase):
         return subprocess.run(
             ["bash", "-c", step_script(self.jobs[job], step)],
             env={**self.env, **env},
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=60,
@@ -322,7 +325,7 @@ class DevReleaseStepTests(unittest.TestCase):
         self.assertIn("needed=true", self.outputs())
         self.assertEqual(self.calls("curl"), 0)
 
-    def runs_answer(self, runs: dict[str, tuple[str, list[tuple[str, str]] | str]]) -> None:
+    def runs_answer(self, runs: dict[str, tuple[str, list[tuple[str | None, str]] | str]]) -> None:
         """runs: id -> (head sha, the channel step of each attempt's publish
         as (completed_at, conclusion), or "fail" for a jobs call that fails)."""
         answers: dict[str, object] = {
@@ -384,6 +387,56 @@ class DevReleaseStepTests(unittest.TestCase):
         self.assertIn("sha=\n", self.outputs())
         self.assertIn("::warning::", result.stdout)
         self.assertEqual(self.calls("curl"), 0)
+
+    def write_answers(self, answers: dict[str, object]) -> None:
+        (self.root / "answers.json").write_text(json.dumps(answers), encoding="utf-8")
+
+    def test_channel_reads_every_page_of_a_runs_jobs(self) -> None:
+        jobs_path = "repos/vercel-labs/fx/actions/runs/{}/jobs?filter=all&per_page=100"
+        point = "Point dev channel at this commit"
+        self.write_answers({
+            RUNS_PATH: {"workflow_runs": [{"id": 803, "head_sha": "3" * 40}, {"id": 802, "head_sha": OLD_SHA}]},
+            jobs_path.format(803): {"jobs": [
+                {"name": "publish", "steps": [{"name": point, "conclusion": "success", "completed_at": "2026-11-28T12:00:00Z"}]},
+            ]},
+            jobs_path.format(802): {"pages": [
+                {"jobs": [{"name": "Plan", "steps": []}]},
+                {"jobs": [{"name": "publish", "steps": [
+                    {"name": point, "conclusion": "success", "completed_at": "2026-11-28T12:05:00Z"},
+                ]}]},
+            ]},
+        })
+        result = self.channel([BUILD_SHA])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"sha={OLD_SHA}", self.outputs())
+
+    def test_channel_skips_a_queued_publish_and_a_missing_time(self) -> None:
+        # A publish job that has not started has no steps, and a step with no
+        # completed_at would print "null", which sorts after every timestamp.
+        jobs_path = "repos/vercel-labs/fx/actions/runs/{}/jobs?filter=all&per_page=100"
+        point = "Point dev channel at this commit"
+        self.write_answers({
+            RUNS_PATH: {"workflow_runs": [
+                {"id": 804, "head_sha": "4" * 40}, {"id": 803, "head_sha": "3" * 40}, {"id": 802, "head_sha": OLD_SHA},
+            ]},
+            jobs_path.format(804): {"jobs": [{"name": "publish", "status": "queued"}]},
+            jobs_path.format(803): {"jobs": [
+                {"name": "publish", "steps": [{"name": point, "conclusion": "success", "completed_at": None}]},
+            ]},
+            jobs_path.format(802): {"jobs": [
+                {"name": "publish", "steps": [{"name": point, "conclusion": "success", "completed_at": "2026-11-28T12:05:00Z"}]},
+            ]},
+        })
+        result = self.channel([BUILD_SHA])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"sha={OLD_SHA}", self.outputs())
+
+    def test_channel_falls_back_to_dev_json_without_scheduled_runs(self) -> None:
+        self.write_answers({RUNS_PATH: {"workflow_runs": []}})
+        result = self.channel([OLD_SHA])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"sha={OLD_SHA}", self.outputs())
+        self.assertEqual(self.calls("curl"), 1)
 
     def test_channel_falls_back_to_dev_json_without_a_publish_in_history(self) -> None:
         self.runs_answer({THIS_RUN: (BUILD_SHA, []), "800": ("5" * 40, [])})
