@@ -7679,7 +7679,7 @@ fn decodeSubagentStarted(a: Allocator, data: []const u8) error{OutOfMemory}!?[]c
 
 /// The item right after the `tool_result` of a `read_tool_result` call that
 /// reopened a saved tool call, `{"call_id":…,"kind":"read","target":…}`, so a
-/// resume names the saved call as the live row did (D104). The result piece
+/// resume names the saved call as the live row did (D105). The result piece
 /// keeps its bytes: older fx versions reject an unknown field in a piece but
 /// skip an unknown item.
 const opened_record_type = "opened_record";
@@ -7991,7 +7991,7 @@ test "v2 conversation pieces stay bounded under fuzzed bytes" {
             // A cancelled wait (D102), with names and with names to refuse.
             "{\"call_id\":\"call-wait\",\"subagents\":\"lander, scout\"}",
             "{\"call_id\":\"call-wait\",\"subagents\":\"lander\\u001b[2J\"}",
-            // A reopened record (D104), and one with a kind this fx doesn't know.
+            // A reopened record (D105), and one with a kind this fx doesn't know.
             "{\"call_id\":\"call-open\",\"kind\":\"read\",\"target\":\"src/client.rs\"}",
             "{\"call_id\":\"call-open\",\"kind\":\"teleport\",\"target\":\"\\u001b[2J\"}",
         }) ++ @import("fuzz_corpus").session_conversation_piece.*),
@@ -8020,7 +8020,7 @@ fn fuzzConversationPiece(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expect(wait.call_id.len > 0 and wait.call_id.len <= session_event.max_conversation_identity_bytes);
         if (wait.subagents) |names| try std.testing.expect(validCancelledWaitNames(names));
     }
-    // A reopened record (D104) names one call and a bounded, valid target.
+    // A reopened record (D105) names one call and a bounded, valid target.
     if (try decodeOpenedRecord(arena_state.allocator(), buffer[0..len])) |opened| {
         try std.testing.expect(opened.call_id.len > 0 and opened.call_id.len <= session_event.max_conversation_identity_bytes);
         try std.testing.expect(types.OpenedRecord.validTarget(opened.record.target));
@@ -13231,7 +13231,7 @@ test "replay reads a subagent start a newer fx wrote and leaves out one it can't
     try testing.expect(try decodeSubagentStarted(a, "not json") == null);
 }
 
-test "a reopened record keeps what its saved call did on resume, in an item older fx skips (D104)" {
+test "a reopened record keeps what its saved call did on resume, in an item older fx skips (D105)" {
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -13284,7 +13284,7 @@ test "a reopened record keeps what its saved call did on resume, in an item olde
     try testing.expect(restored[1].opened_record == null);
 }
 
-test "replay reads a reopened record a newer fx wrote and leaves out one it can't read (D104)" {
+test "replay reads a reopened record a newer fx wrote and leaves out one it can't read (D105)" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();

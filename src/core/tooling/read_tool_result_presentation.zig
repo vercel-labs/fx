@@ -450,7 +450,7 @@ pub fn displayTarget(
 }
 
 /// The argument that names a saved call of each tool a reopened record's row
-/// can name, and what the call did (D104).
+/// can name, and what the call did (D105).
 const NamingArgument = struct { tool: []const u8, kind: types.OpenedRecord.Kind, field: []const u8 };
 
 const naming_arguments = [_]NamingArgument{

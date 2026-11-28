@@ -2125,7 +2125,7 @@ test "a snapshot copy of a tool detail keeps its subagent start mark" {
     }
 }
 
-test "a snapshot copy of a tool detail keeps what a reopened record's saved call did (D104)" {
+test "a snapshot copy of a tool detail keeps what a reopened record's saved call did (D105)" {
     const alloc = std.testing.allocator;
     var copy = try cloneToolDetailForSnapshot(alloc, .{
         .entry_id = 4,

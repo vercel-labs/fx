@@ -1482,7 +1482,7 @@ pub const ConversationTurnBuilder = struct {
     }
 
     /// Gives the `read_tool_result` result of `call_id`, already appended in
-    /// this turn, what the saved call it reopened did (D104). Copies
+    /// this turn, what the saved call it reopened did (D105). Copies
     /// `record`. False, keeping nothing, when the turn has no such result or
     /// it already has one.
     pub fn attachOpenedRecord(self: *ConversationTurnBuilder, call_id: []const u8, record: types.OpenedRecord) !bool {

@@ -143,7 +143,7 @@ pub const ConversationToolResult = struct {
     /// saves it as a `subagent_started` item right after it (D101).
     subagent_started: bool = false,
     /// Never in the piece either: a v2 session saves it as an
-    /// `opened_record` item right after it (D104).
+    /// `opened_record` item right after it (D105).
     opened_record: ?types.OpenedRecord = null,
 
     pub fn jsonStringify(self: ConversationToolResult, writer: *std.json.Stringify) !void {

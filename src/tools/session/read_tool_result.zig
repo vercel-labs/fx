@@ -207,7 +207,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
 const max_record_head_bytes = 8 * 1024;
 
 /// Reports what the saved call a record holds did, read from the record's
-/// head, so the call's row can say it live and after a resume (D104). The
+/// head, so the call's row can say it live and after a resume (D105). The
 /// result the model reads does not change. A head that names no call, or
 /// one fx cannot read, leaves the row without a name.
 fn reportOpenedRecord(
@@ -552,7 +552,7 @@ test "read_tool_result requests sent as JSON text decode and label alike" {
             "{\"handle\":\"t5\",\"x\":1,\"x\":2}",
             "{\"h\\u0061ndle\":\"result-\\u0078\",\"query\":\"e\"}",
             "{\"handle\":\"" ++ text_utils.repeat("\\u0078", 1030) ++ "\"}",
-            // Heads of saved records a call reopens (D104).
+            // Heads of saved records a call reopens (D105).
             "T51 grep_files: ws.ping src\nCall ID: c\n\nArguments:\n{\"pattern\":\"ws.ping\",\"path\":\"src\"}\n\nResult:\nx",
             "T9 toolbox: web_fetch\nCall ID: c\n\nArguments:\n{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://example.com\"}}\n\nResult:\n",
         }) ++ @import("fuzz_corpus").read_tool_result_request_text.*),
@@ -560,7 +560,7 @@ test "read_tool_result requests sent as JSON text decode and label alike" {
 }
 
 /// The same bytes read as the head of a saved record a call reopens
-/// (D104): a call it names is one the head holds, named by a target within
+/// (D105): a call it names is one the head holds, named by a target within
 /// the limit a saved session keeps.
 fn expectBoundedOpenedRecord(head: []const u8) !void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -931,7 +931,7 @@ fn runForTest(ctx: tool_dispatch.DispatchContext, args: []const u8) !struct { te
     };
 }
 
-test "a reopened tool call record reports what the saved call did, and the model reads the same text (D104)" {
+test "a reopened tool call record reports what the saved call did, and the model reads the same text (D105)" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

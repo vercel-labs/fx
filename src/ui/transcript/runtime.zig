@@ -3366,7 +3366,7 @@ test "a subagent message's start mark reaches its detail live and on resume" {
     try std.testing.expect(runtime.toolDetailForEntry(runtime.toolActivityRecord(id).?.entry_id).?.subagent_started);
 }
 
-test "what a reopened record's saved call did reaches its detail live and on resume (D104)" {
+test "what a reopened record's saved call did reaches its detail live and on resume (D105)" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{};
     defer runtime.deinit(alloc);

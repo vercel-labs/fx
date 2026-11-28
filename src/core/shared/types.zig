@@ -1330,13 +1330,13 @@ pub const PersistedToolResult = struct {
     /// saves as an item of its own beside the result (D101).
     subagent_started: bool = false,
     /// What the saved call a `read_tool_result` call reopened did, which a v2
-    /// session saves as an item of its own beside the result (D104). Owned.
+    /// session saves as an item of its own beside the result (D105). Owned.
     opened_record: ?OpenedRecord = null,
 };
 
 /// What the saved tool call a `read_tool_result` call reopened by its record
 /// ID did, read from the record's head when the call ran, so its row can say
-/// it the same way live and after a resume (D104). The model never sees it.
+/// it the same way live and after a resume (D105). The model never sees it.
 pub const OpenedRecord = struct {
     kind: Kind,
     /// The one argument that names the saved call, such as the path it read
@@ -1554,7 +1554,7 @@ pub const ToolResultMemory = struct {
     /// A `subagent` message that made a new subagent, so its row reads
     /// "Started" rather than "Messaged". The model never sees it.
     subagent_started: bool = false,
-    /// What the saved call a `read_tool_result` call reopened did (D104).
+    /// What the saved call a `read_tool_result` call reopened did (D105).
     opened_record: ?OpenedRecord = null,
     /// Where an admitted shell command ran, when admission placed it.
     /// Live memory only; saved sessions never write it (R3.5).

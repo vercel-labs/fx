@@ -100,7 +100,7 @@ pub const ToolDetailRecord = struct {
     /// live and its session saved (D101).
     subagent_started: bool = false,
     /// What the saved call a `read_tool_result` call reopened did, as core
-    /// read it from the record live and its session saved (D104). Owned.
+    /// read it from the record live and its session saved (D105). Owned.
     opened_record: ?types.OpenedRecord = null,
     /// Where an admitted shell command ran, from admission's placement
     /// (`ToolLifecycleEvent.authoritative_started.command_placement` and

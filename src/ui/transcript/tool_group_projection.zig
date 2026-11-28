@@ -3443,7 +3443,7 @@ fn reopenedRecordNoun(kind: read_tool_result_presentation.OpenedRecordId.Kind) [
     };
 }
 
-/// What a saved call did, from the record a later call reopened (D104), in
+/// What a saved call did, from the record a later call reopened (D105), in
 /// the short forms its own row uses: "read of client.rs", "search for
 /// "ws.ping"", or "run of git log". Null when the target names nothing a row
 /// can show, such as a path with no file name. Terminal-safe.
@@ -3819,7 +3819,7 @@ test "a cancelled look into saved output names what it read as its running row d
 }
 
 /// A `read_tool_result` call that reopens a record, with what core read of
-/// the saved call when it completed (D104).
+/// the saved call when it completed (D105).
 fn reopenForTest(entry_id: u32, arguments: []const u8, outcome: ?types.ToolOutcomeKind, saved: ?types.OpenedRecord) ToolDetailRecord {
     return .{ .entry_id = entry_id, .tool_name = @constCast("read_tool_result"), .activity_kind = .read, .arguments_json = @constCast(arguments), .outcome = outcome, .opened_record = saved };
 }
