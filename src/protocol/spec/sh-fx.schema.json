@@ -35,7 +35,8 @@
         "sh.fx/follow": { "$ref": "#/$defs/Capability" },
         "sh.fx/logPosition": { "$ref": "#/$defs/Capability" },
         "sh.fx/sessionState": { "$ref": "#/$defs/Capability" },
-        "sh.fx/listChanges": { "$ref": "#/$defs/Capability" }
+        "sh.fx/listChanges": { "$ref": "#/$defs/Capability" },
+        "sh.fx/sessionClients": { "$ref": "#/$defs/Capability" }
       },
       "patternProperties": {
         "^sh\\.fx/": { "$ref": "#/$defs/Capability" }
@@ -53,7 +54,8 @@
         "sh.fx/follow": { "$ref": "#/$defs/Capability" },
         "sh.fx/logPosition": { "$ref": "#/$defs/Capability" },
         "sh.fx/sessionState": { "$ref": "#/$defs/Capability" },
-        "sh.fx/listChanges": { "$ref": "#/$defs/Capability" }
+        "sh.fx/listChanges": { "$ref": "#/$defs/Capability" },
+        "sh.fx/sessionClients": { "$ref": "#/$defs/Capability" }
       },
       "patternProperties": {
         "^sh\\.fx/": { "$ref": "#/$defs/Capability" }
@@ -109,6 +111,36 @@
       "description": "The value of sh.fx/replay in the `_meta` of a `session/load` response: whether fx replayed the turns after the position, or the whole session because it didn't know the position.",
       "type": "string",
       "enum": ["after_position", "full"]
+    },
+    "ClientId": {
+      "description": "The id that fx gives a connection when it connects: sh.fx/clientId in the `_meta` of the `initialize` response, sh.fx/client in the `_meta` of a `user_message_chunk` from another client, and the `clientId` of a session client. Opaque.",
+      "type": "string",
+      "minLength": 1
+    },
+    "SessionClient": {
+      "description": "One client that has the session open: its id, and the `clientInfo` it sent at `initialize`, which follows ACP's `Implementation`.",
+      "type": "object",
+      "properties": {
+        "clientId": { "$ref": "#/$defs/ClientId" },
+        "clientInfo": {
+          "type": "object",
+          "properties": {
+            "name": { "type": "string" },
+            "title": { "type": "string" },
+            "version": { "type": "string" }
+          }
+        }
+      },
+      "required": ["clientId"]
+    },
+    "ClientsUpdateParams": {
+      "description": "The params of the `_sh.fx/session/clients_update` notification: every client that has the session open.",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "clients": { "type": "array", "items": { "$ref": "#/$defs/SessionClient" } }
+      },
+      "required": ["sessionId", "clients"]
     },
     "Cwd": {
       "description": "The value of sh.fx/cwd in the `_meta` of a `session/load` or `session/resume` response to a client that lists sh.fx/follow: the folder of the session, as a non-empty path.",
