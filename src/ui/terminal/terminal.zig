@@ -64,16 +64,44 @@ fn linuxDeviceNumber(major: u32, minor: u32) u64 {
     return (@as(u64, major) << 32) | minor;
 }
 
+/// The file mode (`st_mode`) of an open descriptor, from a raw stat. Zig's
+/// `File.stat` panics on a revoked descriptor's EBADF in Debug, so this reports
+/// a failed stat as null instead.
+fn fdMode(fd: std.posix.fd_t) ?u32 {
+    if (comptime builtin.target.os.tag == .linux) {
+        var buf = std.mem.zeroes(std.os.linux.Statx);
+        const flags = std.os.linux.AT.EMPTY_PATH;
+        if (std.os.linux.errno(std.os.linux.statx(fd, "", flags, std.os.linux.STATX.BASIC_STATS, &buf)) != .SUCCESS) return null;
+        return @as(u32, buf.mode);
+    }
+    var st = std.mem.zeroes(std.c.Stat);
+    if (std.c.fstat(fd, &st) != 0) return null;
+    return @as(u32, st.mode);
+}
+
+const file_type_mask: u32 = 0o170000;
+const character_device_type: u32 = 0o020000;
+
+/// Whether a file mode (`st_mode`) is a character device, the file type that
+/// terminals and /dev/null share.
+fn isCharacterDeviceMode(mode: u32) bool {
+    return mode & file_type_mask == character_device_type;
+}
+
+/// Whether `fd` is a terminal now. A descriptor that stopped being one fails isatty.
+fn fdIsTerminal(fd: std.posix.fd_t) bool {
+    return std.c.isatty(fd) != 0;
+}
+
 /// Whether `err` on terminal `fd` happened because the terminal hung up, was
 /// revoked, or no longer has fx's process group in the foreground
 /// (`tests/tla/terminal_hangup/TerminalHangup.tla` `GoneIsQuiet`).
 pub fn terminalGone(fd: std.posix.fd_t, err: anyerror) bool {
     if (comptime builtin.target.os.tag == .wasi) return false;
     if (err != error.InputOutput) return false;
-    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
-    // A descriptor that cannot be stat'ed is closed, so no terminal is left to hang up.
-    const stat = file.stat(io_mod.getIo()) catch return true;
-    var seen: Gathered = .{ .character_device = stat.kind == .character_device };
+    // A descriptor that cannot be stat'ed is closed or revoked, so no terminal is left to hang up.
+    const mode = fdMode(fd) orelse return true;
+    var seen: Gathered = .{ .character_device = isCharacterDeviceMode(mode) };
     while (true) {
         switch (goneStep(seen)) {
             .gone => return true,
@@ -81,8 +109,7 @@ pub fn terminalGone(fd: std.posix.fd_t, err: anyerror) bool {
             .need_null_device => seen.null_device = isNullDevice(fd),
             .need_first_poll => seen.hangup_at_first_poll = pollGoneFlags(fd) catch return false,
             .need_foreground => seen.foreign_foreground = foreignForeground(fd),
-            // A failed isatty proves nothing, so the descriptor counts as a terminal still.
-            .need_still_terminal => seen.still_terminal = file.isTty(io_mod.getIo()) catch true,
+            .need_still_terminal => seen.still_terminal = fdIsTerminal(fd),
             .check_again => {
                 // Error path only: teardown can raise EIO before POLLHUP/POLLNVAL appears (`tests/tla/terminal_hangup/TerminalHangup.tla` `GoneIsQuiet`).
                 io_mod.sleep(@as(u64, @intCast(hangup_sign_wait_ms)) * std.time.ns_per_ms);
@@ -151,6 +178,13 @@ fn goneStep(seen: Gathered) GoneStep {
     if (!still) return .gone;
     const hangup_second = seen.hangup_at_second_poll orelse return .check_again;
     return if (hangup_second) .gone else .not_gone;
+}
+
+test "only the character device file type counts as a character device" {
+    try std.testing.expect(isCharacterDeviceMode(0o020666));
+    try std.testing.expect(!isCharacterDeviceMode(0o100644));
+    try std.testing.expect(!isCharacterDeviceMode(0o040755));
+    try std.testing.expect(!isCharacterDeviceMode(0o010600));
 }
 
 test "a file, pipe, or other non-device is not gone, without any poll" {
