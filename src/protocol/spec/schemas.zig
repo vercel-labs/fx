@@ -505,7 +505,7 @@ fn tableRowCells(comptime cells_per_row: usize, line: []const u8) ?[cells_per_ro
     return cells;
 }
 
-/// What a table check got wrong. For `error.MalformedTableRow`, `line` is the row, so the test that
+/// What a table check got wrong. For every row error, `line` is the row that failed, so the test that
 /// calls the check can show it. The checks print nothing themselves.
 const TableFailure = struct {
     line: []const u8 = "",
@@ -566,7 +566,10 @@ fn checkNamesTable(
             failure.line = row.line;
             return error.MalformedTableRow;
         }
-        try checkNameRow(old.?, new.?, row.cells[1], agent_methods, client_methods, olds[0..index], news[0..index]);
+        checkNameRow(old.?, new.?, row.cells[1], agent_methods, client_methods, olds[0..index], news[0..index]) catch |err| {
+            failure.line = row.line;
+            return err;
+        };
         olds[index] = old.?;
         news[index] = new.?;
     }
@@ -593,6 +596,13 @@ fn expectNamesTableError(expected: anyerror, table: []const u8) !void {
 fn printTableFailure(name: []const u8, max_rows_name: []const u8, max_rows: usize, err: anyerror, failure: TableFailure) void {
     switch (err) {
         error.MalformedTableRow => std.debug.print("sh-fx.md has a malformed row in its {s}: {s}\n", .{ name, failure.line }),
+        error.UnknownDirection => std.debug.print("sh-fx.md {s} row has an unknown direction, which must be client to fx or fx to client, then request or notification: {s}\n", .{ name, failure.line }),
+        error.BlankOldName => std.debug.print("sh-fx.md {s} row has an old name that is blank inside its backticks: {s}\n", .{ name, failure.line }),
+        error.OldNameIsShFxName => std.debug.print("sh-fx.md {s} row renames a name that is already an sh.fx name: {s}\n", .{ name, failure.line }),
+        error.NewNameNotValid => std.debug.print("sh-fx.md {s} row's new name is neither an sh.fx method name nor a standard ACP method sent the same way: {s}\n", .{ name, failure.line }),
+        error.SameStandardName => std.debug.print("sh-fx.md {s} row renames a standard ACP method to itself: {s}\n", .{ name, failure.line }),
+        error.RepeatedOldName => std.debug.print("sh-fx.md {s} row repeats the old name of an earlier row: {s}\n", .{ name, failure.line }),
+        error.RepeatedNewName => std.debug.print("sh-fx.md {s} row repeats the new name of an earlier row: {s}\n", .{ name, failure.line }),
         error.TableTooLong => std.debug.print("sh-fx.md {s} has more than {d} rows; raise {s} in schemas.zig to hold more\n", .{ name, max_rows, max_rows_name }),
         error.TableHasNoRows => std.debug.print("sh-fx.md {s} has no rows\n", .{name}),
         error.RemovedKeyNamesNewName, error.NotAnShFxKey, error.RepeatedKeyRow => std.debug.print("sh-fx.md {s} row fails {s}: {s}\n", .{ name, @errorName(err), failure.line }),
@@ -658,16 +668,61 @@ test "a names table with no rows fails" {
     try expectNamesTableError(error.TableHasNoRows, "");
 }
 
-test "a names table rejects a repeated name" {
-    try expectNamesTableError(error.TestUnexpectedResult,
+test "a names table rejects a repeated old name" {
+    try expectNamesTableError(error.RepeatedOldName,
         \\| `libfx/steer` | client to fx, request | `_sh.fx/session/steer` | Adds text |
         \\| `libfx/steer` | client to fx, request | `_sh.fx/session/other` | Adds text |
         \\
     );
 }
 
+test "a names table rejects a repeated new name" {
+    try expectNamesTableError(error.RepeatedNewName,
+        \\| `libfx/steer` | client to fx, request | `_sh.fx/session/steer` | Adds text |
+        \\| `libfx/other` | client to fx, request | `_sh.fx/session/steer` | Adds text |
+        \\
+    );
+}
+
 test "a names table rejects an unknown direction" {
-    try expectNamesTableError(error.TestUnexpectedResult, "| `libfx/steer` | client to server, request | `_sh.fx/session/steer` | Adds text |");
+    try expectNamesTableError(error.UnknownDirection, "| `libfx/steer` | client to server, request | `_sh.fx/session/steer` | Adds text |");
+}
+
+test "a names table rejects an old name that is already an sh.fx name" {
+    try expectNamesTableError(error.OldNameIsShFxName, "| `_sh.fx/session/old` | client to fx, request | `_sh.fx/session/new` | Adds text |");
+}
+
+test "a names table rejects an invalid new name" {
+    try expectNamesTableError(error.NewNameNotValid, "| `libfx/steer` | client to fx, request | `_sh.fx/session/Steer` | Adds text |");
+}
+
+test "a names table rejects an agent method as the new name of a fx to client row" {
+    try expectNamesTableError(error.NewNameNotValid, "| `libfx/journal_flush` | fx to client, request | `session/delete` | Waits for the host |");
+}
+
+test "a names table rejects a client method as the new name of a client to fx row" {
+    try expectNamesTableError(error.NewNameNotValid, "| `libfx/steer` | client to fx, request | `session/update` | Adds text |");
+}
+
+test "a names table rejects a blank old name" {
+    try expectNamesTableError(error.BlankOldName, "| `  ` | client to fx, request | `_sh.fx/session/steer` | Adds text |");
+}
+
+test "a names table rejects a standard ACP method renamed to itself" {
+    try expectNamesTableError(error.SameStandardName, "| `session/delete` | client to fx, request | `session/delete` | Deletes a session |");
+}
+
+test "a names table rejects a code cell that is empty, unquoted, or has text outside its backticks" {
+    for ([_][]const u8{
+        "| `` | client to fx, request | `_sh.fx/session/steer` | Adds text |",
+        "| libfx/steer | client to fx, request | `_sh.fx/session/steer` | Adds text |",
+        "| x`libfx/steer` | client to fx, request | `_sh.fx/session/steer` | Adds text |",
+        "| `libfx/steer` x | client to fx, request | `_sh.fx/session/steer` | Adds text |",
+    }) |line| try expectNamesTableError(error.MalformedTableRow, line);
+}
+
+test "a names table rejects an empty What it does cell" {
+    try expectNamesTableError(error.MalformedTableRow, "| `libfx/steer` | client to fx, request | `_sh.fx/session/steer` |   |");
 }
 
 test "a names table of exactly the row cap passes and one more row fails" {
@@ -677,9 +732,10 @@ test "a names table of exactly the row cap passes and one more row fails" {
     try expectNamesTableError(error.TableTooLong, comptime namesTableWithRows(max_names_table_rows + 1));
 }
 
-/// Checks one row of the names table: a known direction, an old name that is not already an sh.fx
-/// name, a new name that is an sh.fx method or a standard ACP method sent the same way, and names
-/// that no earlier row used.
+/// Checks one row of the names table: a known direction, an old name that is not blank and not already
+/// an sh.fx name, a new name that is an sh.fx method or a standard ACP method sent the same way, a
+/// standard method that is not renamed to itself, and names that no earlier row used. It returns the
+/// error for the first cause it finds and prints nothing: `printTableFailure` says why.
 fn checkNameRow(
     old: []const u8,
     new: []const u8,
@@ -688,23 +744,28 @@ fn checkNameRow(
     client_methods: std.json.Value,
     seen_olds: []const []const u8,
     seen_news: []const []const u8,
-) !void {
+) error{
+    UnknownDirection,
+    BlankOldName,
+    OldNameIsShFxName,
+    NewNameNotValid,
+    SameStandardName,
+    RepeatedOldName,
+    RepeatedNewName,
+}!void {
     const to_fx = std.mem.cutPrefix(u8, direction, "client to fx, ");
     const kind = to_fx orelse std.mem.cutPrefix(u8, direction, "fx to client, ") orelse "";
-    if (!std.mem.eql(u8, kind, "request") and !std.mem.eql(u8, kind, "notification")) {
-        std.debug.print("{s} has the unknown direction \"{s}\"\n", .{ old, direction });
-        return error.TestUnexpectedResult;
-    }
+    if (!std.mem.eql(u8, kind, "request") and !std.mem.eql(u8, kind, "notification")) return error.UnknownDirection;
+    if (std.mem.trim(u8, old, " ").len == 0) return error.BlankOldName;
+    if (isMethodName(old)) return error.OldNameIsShFxName;
     const standard = hasStringValue(if (to_fx != null) agent_methods else client_methods, new);
-    if (isMethodName(old) or !(isMethodName(new) or standard)) {
-        std.debug.print("{s} maps to {s}, which is not a valid new name\n", .{ old, new });
-        return error.TestUnexpectedResult;
+    if (!isMethodName(new) and !standard) return error.NewNameNotValid;
+    if (standard and std.mem.eql(u8, old, new)) return error.SameStandardName;
+    for (seen_olds) |seen_old| {
+        if (std.mem.eql(u8, seen_old, old)) return error.RepeatedOldName;
     }
-    for (seen_olds, seen_news) |seen_old, seen_new| {
-        if (std.mem.eql(u8, seen_old, old) or std.mem.eql(u8, seen_new, new)) {
-            std.debug.print("{s} or {s} appears twice in the names table\n", .{ old, new });
-            return error.TestUnexpectedResult;
-        }
+    for (seen_news) |seen_new| {
+        if (std.mem.eql(u8, seen_new, new)) return error.RepeatedNewName;
     }
 }
 
