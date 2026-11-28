@@ -164,6 +164,10 @@ jobs:
       group: dev-release-publish
       cancel-in-progress: false
       queue: max
+    # The channel step reads this workflow's runs.
+    permissions:
+      actions: read
+      contents: read
     env:
       RELEASE_SHA: ${{ github.sha }}
       BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
@@ -238,19 +242,50 @@ jobs:
             fi
           done
 
+      # releases.fx.sh has served dev.json more than 5 minutes past its
+      # 60-second cache age, so the commit the channel names comes from this
+      # workflow's own runs: the newest publish that pointed the channel at its
+      # commit. A scheduled run builds its own github.sha. dev.json is read only
+      # when those runs show no such publish.
+      - name: Find the commit the dev channel names
+        id: channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          channel_sha=""
+          latest=""
+          runs=$(gh api "repos/${REPO}/actions/workflows/dev-release.yml/runs?event=schedule&per_page=30" --jq '.workflow_runs[] | "\(.id) \(.head_sha)"') || runs=""
+          while read -r id sha; do
+            if [ -z "$id" ] || [ "$id" = "$RUN_ID" ]; then
+              continue
+            fi
+            pointed_at=$(gh api "repos/${REPO}/actions/runs/${id}/jobs?per_page=100" --jq '.jobs[] | select(.name == "publish") | .steps[] | select(.name == "Point dev channel at this commit" and .conclusion == "success") | .completed_at') || continue
+            if [ -n "$pointed_at" ] && [[ "$pointed_at" > "$latest" ]]; then
+              latest=$pointed_at
+              channel_sha=$sha
+            fi
+          done <<< "$runs"
+          if [ -z "$channel_sha" ]; then
+            echo "::warning::no recent run pointed the dev channel; reading dev.json"
+            channel_sha=$(curl -fsS --max-time 30 https://releases.fx.sh/dev.json | jq -r '.commit // empty') || channel_sha=""
+          fi
+          echo "The dev channel names ${channel_sha:-no readable commit}."
+          echo "sha=${channel_sha}" >> "$GITHUB_OUTPUT"
+
       - name: Decide whether the dev channel moves
         id: forward
+        env:
+          CHANNEL_SHA: ${{ steps.channel.outputs.sha }}
         run: |
           set -euo pipefail
-          # dev.json is read through the CDN, which caches it for 60 seconds.
-          # Publishes go one at a time, and each waits until the CDN serves
-          # its write, so the read sees the previous publish's write.
-          CURRENT_SHA=$(curl -fsS --max-time 30 https://releases.fx.sh/dev.json | jq -r '.commit // empty') || CURRENT_SHA=""
-          if [ -z "$CURRENT_SHA" ]; then
-            echo "::warning::could not read a commit from dev.json; only main's newest commit may replace it"
+          if [ -z "$CHANNEL_SHA" ]; then
+            echo "::warning::could not find the commit the dev channel names; only main's newest commit may replace it"
           fi
           MAIN_SHA=$(timeout 60 git ls-remote origin refs/heads/main | cut -f1) || MAIN_SHA=""
-          bash scripts/dev-channel-forward.sh "$CURRENT_SHA" "$RELEASE_SHA" "$MAIN_SHA"
+          bash scripts/dev-channel-forward.sh "$CHANNEL_SHA" "$RELEASE_SHA" "$MAIN_SHA"
 
       - name: Point dev channel at this commit
         id: point-dev
@@ -278,39 +313,9 @@ jobs:
             exit 1
           fi
           echo "updated=true" >> "$GITHUB_OUTPUT"
-          echo "written_at=$(date +%s)" >> "$GITHUB_OUTPUT"
 
-      # The next publish reads dev.json through the CDN to decide whether the
-      # channel moves, so hold the publish slot until the CDN serves this write.
-      # Each CDN location keeps its own copy for up to 60 seconds, and the one
-      # this runner reads can refresh before the one the next runner reads, so
-      # also hold until every copy older than the write has expired.
-      - name: Wait until releases.fx.sh serves this commit
-        if: steps.point-dev.outputs.updated == 'true'
-        env:
-          WRITTEN_AT: ${{ steps.point-dev.outputs.written_at }}
-        run: |
-          set -uo pipefail
-          attempts=30
-          hold_seconds=65
-          for attempt in $(seq 1 "$attempts"); do
-            SERVED_SHA=$(curl -fsS --max-time 30 https://releases.fx.sh/dev.json | jq -r '.commit // empty') || SERVED_SHA=""
-            if [ "$SERVED_SHA" = "$RELEASE_SHA" ]; then
-              echo "releases.fx.sh serves ${RELEASE_SHA} after ${attempt} reads"
-              held=$(( $(date +%s) - WRITTEN_AT ))
-              if [ "$held" -lt "$hold_seconds" ]; then
-                sleep "$(( hold_seconds - held ))"
-              fi
-              exit 0
-            fi
-            [ "$attempt" -lt "$attempts" ] && sleep 10
-          done
-          echo "::error::after ${attempts} reads, releases.fx.sh still names ${SERVED_SHA:-no readable commit}, not ${RELEASE_SHA}"
-          exit 1
-
-      # The channel already moved, so deploy even when the wait above failed.
       - name: Deploy fx-web
-        if: ${{ !cancelled() && steps.point-dev.outputs.updated == 'true' && env.FX_WEB_DEPLOY_HOOK_URL != '' }}
+        if: steps.point-dev.outputs.updated == 'true' && env.FX_WEB_DEPLOY_HOOK_URL != ''
         run: |
           curl --fail --silent --show-error \
             --retry 3 --retry-all-errors --max-time 30 \

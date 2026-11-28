@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import re
@@ -13,9 +14,10 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 DEV_RELEASE_PATH = REPO_ROOT / ".github" / "workflows" / "dev-release.yml"
 CI_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 PLAN_STEP = "Decide whether this commit needs a dev build"
-WAIT_STEP = "Wait until releases.fx.sh serves this commit"
+CHANNEL_STEP = "Find the commit the dev channel names"
+RUNS_PATH = "repos/vercel-labs/fx/actions/workflows/dev-release.yml/runs?event=schedule&per_page=30"
+THIS_RUN = "900"
 BUILD_SHA = "1111111111111111111111111111111111111111"
-WRITTEN_AT = 1_700_000_000
 OLD_SHA = "2222222222222222222222222222222222222222"
 
 # The jobs a dev build waits for. The rest of CI (the durable-session model
@@ -56,28 +58,39 @@ if answer == "fail":
 print(json.dumps({"version": "0.0.0", "commit": answer}))
 '''
 
-# A fake clock: sleep counts its calls and moves the clock on by its
-# argument, and date +%s prints the clock.
+# A fake gh for `gh api <path> --jq <filter>`: it answers each path with the
+# JSON file $FAKE_GH_DIR names for it, through the real jq, or fails when
+# $FAKE_GH_FAIL is set.
+FAKE_GH = r'''#!/usr/bin/env python3
+import json
+import os
+import pathlib
+import subprocess
+import sys
+
+args = sys.argv[1:]
+if os.environ.get("FAKE_GH_FAIL"):
+    print("gh: HTTP 502", file=sys.stderr)
+    raise SystemExit(1)
+if args[0] != "api" or "--jq" not in args:
+    raise SystemExit(f"unexpected gh arguments: {args}")
+path = args[1]
+answers = json.loads(pathlib.Path(os.environ["FAKE_GH_DIR"], "answers.json").read_text())
+if path not in answers:
+    raise SystemExit(f"unexpected gh api path: {path}")
+jq_filter = args[args.index("--jq") + 1]
+result = subprocess.run(["jq", "-r", jq_filter], input=json.dumps(answers[path]), text=True, capture_output=True)
+sys.stdout.write(result.stdout)
+raise SystemExit(result.returncode)
+'''
+
 FAKE_SLEEP = r'''#!/usr/bin/env python3
 import os
 import pathlib
-import sys
 
 path = pathlib.Path(os.environ["FAKE_SLEEP_CALLS"])
 count = int(path.read_text()) if path.exists() else 0
 path.write_text(str(count + 1))
-clock = pathlib.Path(os.environ["FAKE_CLOCK"])
-clock.write_text(str(int(clock.read_text()) + int(sys.argv[1])))
-'''
-
-FAKE_DATE = r'''#!/usr/bin/env python3
-import os
-import pathlib
-import sys
-
-if sys.argv[1:] != ["+%s"]:
-    raise SystemExit(f"unexpected date arguments: {sys.argv[1:]}")
-print(pathlib.Path(os.environ["FAKE_CLOCK"]).read_text())
 '''
 
 
@@ -128,7 +141,8 @@ class DevReleaseScheduleTests(unittest.TestCase):
 
     def test_runs_twice_an_hour_instead_of_after_ci(self) -> None:
         triggers = top_level_block(self.workflow, "on")
-        self.assertNotIn("workflow_run", self.workflow)
+        self.assertNotIn("workflow_run", triggers)
+        self.assertNotIn("github.event.workflow_run", self.workflow)
         cron = re.search(r'- cron: "([^"]+)"', triggers)
         self.assertIsNotNone(cron, "Dev Release must run on a schedule")
         minute, *rest = cron.group(1).split()
@@ -173,16 +187,18 @@ class DevReleaseScheduleTests(unittest.TestCase):
         for name in ("build", "web", "publish"):
             self.assertNotRegex(self.jobs[name], r"ref: \$\{\{ (?!github\.sha)", name)
 
-    def test_point_dev_records_when_it_wrote_dev_json(self) -> None:
-        point = step_script(self.jobs["publish"], "Point dev channel at this commit")
-        self.assertIn('echo "written_at=$(date +%s)" >> "$GITHUB_OUTPUT"', point)
-        self.assertIn("WRITTEN_AT: ${{ steps.point-dev.outputs.written_at }}", self.jobs["publish"])
-
-    def test_fx_web_deploys_even_when_the_cdn_wait_fails(self) -> None:
-        deploy = re.search(r"- name: Deploy fx-web\n\s+if: (.*)", self.jobs["publish"])
-        self.assertIsNotNone(deploy)
-        self.assertIn("!cancelled()", deploy.group(1))
-        self.assertIn("steps.point-dev.outputs.updated == 'true'", deploy.group(1))
+    def test_publish_reads_the_channel_from_this_workflows_history(self) -> None:
+        # releases.fx.sh served dev.json 335 s past its 60 s cache age, so the
+        # forward-only rule must not take the channel's commit from the CDN.
+        publish = self.jobs["publish"]
+        permissions = job_key(publish, "permissions")
+        self.assertIn("actions: read", permissions)
+        self.assertIn("contents: read", permissions)
+        decide = step_script(publish, "Decide whether the dev channel moves")
+        self.assertIn('"$CHANNEL_SHA"', decide)
+        self.assertNotIn("releases.fx.sh", decide)
+        self.assertIn("CHANNEL_SHA: ${{ steps.channel.outputs.sha }}", publish)
+        self.assertLess(publish.index(CHANNEL_STEP), publish.index("Decide whether the dev channel moves"))
 
     def test_publish_downloads_only_its_own_artifacts(self) -> None:
         own = artifact_names(self.workflow, "actions/upload-artifact@v4")
@@ -248,7 +264,7 @@ class DevReleaseStepTests(unittest.TestCase):
         self.root = pathlib.Path(temp.name)
         tools = self.root / "tools"
         tools.mkdir()
-        for name, body in (("curl", FAKE_CURL), ("sleep", FAKE_SLEEP), ("date", FAKE_DATE)):
+        for name, body in (("curl", FAKE_CURL), ("sleep", FAKE_SLEEP), ("gh", FAKE_GH)):
             (tools / name).write_text(body, encoding="utf-8")
             (tools / name).chmod(0o755)
         self.output = self.root / "github_output"
@@ -259,9 +275,8 @@ class DevReleaseStepTests(unittest.TestCase):
             "FAKE_DEV_JSON_ANSWERS": str(self.root / "answers"),
             "FAKE_CURL_CALLS": str(self.root / "curl_calls"),
             "FAKE_SLEEP_CALLS": str(self.root / "sleep_calls"),
-            "FAKE_CLOCK": str(self.root / "clock"),
+            "FAKE_GH_DIR": str(self.root),
         }
-        (self.root / "clock").write_text(str(WRITTEN_AT))
 
     def run_step(self, job: str, step: str, answers: list[str], **env: str) -> subprocess.CompletedProcess[str]:
         (self.root / "answers").write_text("\n".join(answers), encoding="utf-8")
@@ -304,37 +319,51 @@ class DevReleaseStepTests(unittest.TestCase):
         self.assertIn("needed=true", self.outputs())
         self.assertEqual(self.calls("curl"), 0)
 
-    def wait(self, answers: list[str], written_at: int = WRITTEN_AT) -> subprocess.CompletedProcess[str]:
-        return self.run_step("publish", WAIT_STEP, answers, RELEASE_SHA=BUILD_SHA, WRITTEN_AT=str(written_at))
+    def runs_answer(self, runs: dict[str, tuple[str, str | None, str]]) -> None:
+        """runs: id -> (head sha, completed_at of its channel step or None, its conclusion)."""
+        answers = {RUNS_PATH: {"workflow_runs": [{"id": int(run_id), "head_sha": sha} for run_id, (sha, _, _) in runs.items()]}}
+        for run_id, (_, completed_at, conclusion) in runs.items():
+            steps = [{"name": "Download artifacts", "conclusion": "success", "completed_at": "2026-11-28T10:00:00Z"}]
+            if completed_at is not None:
+                steps.append({"name": "Point dev channel at this commit", "conclusion": conclusion, "completed_at": completed_at})
+            answers[f"repos/vercel-labs/fx/actions/runs/{run_id}/jobs?per_page=100"] = {
+                "jobs": [{"name": "Plan", "steps": []}, {"name": "publish", "steps": steps}],
+            }
+        (self.root / "answers.json").write_text(json.dumps(answers), encoding="utf-8")
 
-    def clock(self) -> int:
-        return int((self.root / "clock").read_text())
+    def channel(self, dev_json: list[str], **env: str) -> subprocess.CompletedProcess[str]:
+        return self.run_step("publish", CHANNEL_STEP, dev_json, REPO="vercel-labs/fx", RUN_ID=THIS_RUN, **env)
 
-    def test_wait_holds_the_slot_until_every_cdn_copy_has_expired(self) -> None:
-        # The CDN location this runner reads can refresh before the one the
-        # next publish reads, so a served copy alone is not enough.
-        result = self.wait([BUILD_SHA])
+    def test_channel_is_the_newest_publish_that_pointed_it(self) -> None:
+        # Run 803 started later but pointed the channel earlier than run 802.
+        self.runs_answer({
+            THIS_RUN: (BUILD_SHA, None, "skipped"),
+            "803": ("3" * 40, "2026-11-28T12:00:00Z", "success"),
+            "802": (OLD_SHA, "2026-11-28T12:05:00Z", "success"),
+            "801": ("4" * 40, "2026-11-28T13:00:00Z", "skipped"),
+            "800": ("5" * 40, None, "skipped"),
+        })
+        result = self.channel([BUILD_SHA])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.calls("curl"), 1)
-        self.assertGreaterEqual(self.clock() - WRITTEN_AT, 65)
+        self.assertIn(f"sha={OLD_SHA}", self.outputs())
+        self.assertEqual(self.calls("curl"), 0)
 
-    def test_wait_counts_the_reads_toward_the_hold(self) -> None:
-        result = self.wait([OLD_SHA, "fail", BUILD_SHA])
+    def test_channel_falls_back_to_dev_json_without_a_publish_in_history(self) -> None:
+        self.runs_answer({THIS_RUN: (BUILD_SHA, None, "skipped"), "800": ("5" * 40, None, "skipped")})
+        result = self.channel([OLD_SHA])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.calls("curl"), 3)
-        self.assertEqual(self.clock() - WRITTEN_AT, 65)
+        self.assertIn(f"sha={OLD_SHA}", self.outputs())
+        self.assertIn("::warning::", result.stdout)
 
-    def test_wait_ends_at_once_when_the_write_is_old_enough(self) -> None:
-        result = self.wait([BUILD_SHA], written_at=WRITTEN_AT - 100)
+    def test_channel_falls_back_to_dev_json_when_github_fails(self) -> None:
+        result = self.channel([OLD_SHA], FAKE_GH_FAIL="1")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.calls("curl"), 1)
-        self.assertEqual(self.calls("sleep"), 0)
+        self.assertIn(f"sha={OLD_SHA}", self.outputs())
 
-    def test_wait_fails_at_its_deadline(self) -> None:
-        result = self.wait([OLD_SHA])
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("still names", result.stdout + result.stderr)
-        self.assertGreater(self.calls("curl"), 1)
+    def test_channel_is_empty_when_nothing_can_be_read(self) -> None:
+        result = self.channel(["fail"], FAKE_GH_FAIL="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("sha=\n", self.outputs())
 
 
 if __name__ == "__main__":
