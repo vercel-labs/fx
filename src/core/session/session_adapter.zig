@@ -1629,7 +1629,7 @@ pub const Target = union(enum) {
     id: []const u8,
     /// The newest updated root session in the workspace.
     last,
-    /// The session this host last opened in the workspace (`fx -c`).
+    /// The session this host last worked in, in the workspace (`fx -c`, D104).
     last_opened,
 };
 
@@ -5231,7 +5231,8 @@ pub const LeftOut = struct {
 const Conversion = struct {
     store: *Store,
     alloc: Allocator,
-    /// The host the publish stamps as having opened it (`publishImport`).
+    /// The host the converted session records as its creator. An import is
+    /// no host's work, so its publish stamps no host's open time (D104).
     host: Host,
     started: i128,
     noticed: bool = false,

@@ -2159,6 +2159,50 @@ test.skipIf(!tmuxAvailable())("-c stays on the session the app worked in after i
   }
 }, TIMEOUT * 6);
 
+test.skipIf(!tmuxAvailable())("-c follows a window killed in its second turn after another window worked in between (D104)", async () => {
+  const fixture = createFixture("fx-v2-continue-two-windows-");
+  let held = false;
+  let heldSeen: () => void = () => {};
+  const secondTurnHeld = new Promise<void>((resolve) => { heldSeen = resolve; });
+  // Window A's second prompt is held the first time, so fx dies mid-turn.
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (body.includes("Window A second.")) {
+      if (held) return fakeGatewayFinalText("A_SECOND");
+      held = true;
+      heldSeen();
+      return new Promise<Response>(() => {});
+    }
+    if (body.includes("Window B first.")) return fakeGatewayFinalText("B_FIRST");
+    if (body.includes("Window A first.")) return fakeGatewayFinalText("A_FIRST");
+    return fakeGatewayFinalText("UNEXPECTED_REQUEST");
+  });
+  let windowA: { session: TmuxSession; stderrPath: string } | null = null;
+  try {
+    windowA = await startApp(fixture, gateway, []);
+    await windowA.session.sendText("Window A first.");
+    await windowA.session.waitForReplyAndTurnEnd("A_FIRST", TIMEOUT);
+    const windowB = await startApp(fixture, gateway, []);
+    await windowB.session.sendText("Window B first.");
+    await windowB.session.waitForReplyAndTurnEnd("B_FIRST", TIMEOUT);
+    await quitApp(windowB);
+
+    await windowA.session.sendText("Window A second.");
+    await secondTurnHeld;
+    Bun.spawnSync(["kill", "-9", String(windowA.session.processPid())]);
+    await windowA.session.kill();
+    windowA = null;
+
+    const continued = await startApp(fixture, gateway, ["-c"]);
+    const scrollback = await scrollbackContains(continued.session, "A_FIRST");
+    expect(scrollback).not.toContain("B_FIRST");
+    await continued.session.kill();
+  } finally {
+    await windowA?.session.kill();
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 6);
+
 /// The env that traces one launch's session wiring to `trace`.
 function wiringTrace(trace: string) {
   return { FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "wiring" };
