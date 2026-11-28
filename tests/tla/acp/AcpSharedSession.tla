@@ -62,6 +62,12 @@ Clients(set) == [kind |-> "clients", n |-> 0, who |-> set]
 
 Waiting == perm.id # 0 /\ ~perm.decided
 
+\* No client has the session open.
+NoOpen == \A c \in Conns : ~open[c]
+
+\* The close of the last client that has the session open, during a turn.
+LastDuringTurn(c) == turn # None /\ \A d \in Conns \ {c} : ~open[d]
+
 Init ==
     /\ open = [c \in Conns |-> FALSE]
     /\ turn = None
@@ -94,18 +100,23 @@ Open(c) ==
 
 \* A client closes the session. Its response comes after every message fx
 \* wrote before it, so the client acts on the close once it has read them.
-\* fx drops the request it can no longer answer, and the turn goes on.
+\* fx drops the request it can no longer answer. When the last client with the
+\* session open closes during a turn, the turn stops and any request is decided,
+\* as AcpFollow's Close does; the turn goes on otherwise.
 Close(c) ==
     /\ open[c] /\ chan[c] = <<>>
-    /\ LET now == [open EXCEPT ![c] = FALSE] IN
-       /\ open' = now
-       /\ chan' = [d \in Conns |-> chan[d] \o RosterOut(d, now)]
-    /\ sentTo' = sentTo \ {c}
+    /\ LET now == [open EXCEPT ![c] = FALSE]
+           stops == LastDuringTurn(c)
+       IN /\ open' = now
+          /\ chan' = [d \in Conns |-> chan[d] \o RosterOut(d, now)]
+          /\ turn' = IF stops THEN None ELSE turn
+          /\ perm' = IF stops THEN [perm EXCEPT !.decided = TRUE] ELSE perm
+          /\ sentTo' = IF stops THEN {} ELSE sentTo \ {c}
     /\ shown' = [shown EXCEPT ![c] = 0]
     /\ due' = [due EXCEPT ![c] = {}]
     /\ got' = [got EXCEPT ![c] = {}]
     /\ roster' = [roster EXCEPT ![c] = NoRoster]
-    /\ UNCHANGED <<turn, perm, applied, prompts, sentBy, cancelIgnored>>
+    /\ UNCHANGED <<applied, prompts, sentBy, cancelIgnored>>
 
 \* A client's prompt starts a turn, and goes to the other clients.
 Prompt(c) ==
@@ -118,12 +129,12 @@ Prompt(c) ==
     /\ turn' = c
     /\ UNCHANGED <<open, perm, applied, sentTo, shown, got, roster, cancelIgnored>>
 
-\* The turn asks for a permission.
+\* The turn asks for a permission. With no client open, fx denies it at once.
 Ask ==
     /\ turn # None /\ ~Waiting /\ perm.id < MaxAsks
     /\ LET p == perm.id + 1
            to == IF Rules THEN {d \in Conns : open[d]} ELSE {d \in {turn} : open[d]}
-       IN /\ perm' = [id |-> p, decided |-> FALSE]
+       IN /\ perm' = [id |-> p, decided |-> NoOpen]
           /\ sentTo' = to
           /\ chan' = [d \in Conns |-> IF d \in to THEN Append(chan[d], Req(p)) ELSE chan[d]]
     /\ applied' = 0
