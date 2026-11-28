@@ -249,6 +249,10 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_RECOVERY_RETRY_BUDGET_MS": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_REPORT_DELIVERY_HELD": {
       "job": "test",
       "stability": "internal"
@@ -385,6 +389,10 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_UPGRADE_IDLE_QUIET_MS": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_USAGE_CLOCK_FILE": {
       "job": "test",
       "stability": "internal"
@@ -503,6 +511,7 @@
     "--version": "Detects a version request before any command parser runs.",
     "-v": "Short form of --version.",
     "--json": "Picks the error format when a command's own parser has rejected its arguments.",
+    "--stream-events": "Picks the stream-events error format when fx ask's own parser has rejected its arguments.",
     "--resume": "The fixed resume grammar: --resume takes an optional last or ID operand.",
     "--continue": "The fixed resume grammar.",
     "-c": "The fixed resume grammar.",
@@ -570,6 +579,7 @@
   },
   "hand_parsed_files": {
     "src/builtins/skills.zig": "Reads a pasted npx skills add command line, another program's flags.",
+    "src/core/flight_recorder/lab.zig": "Reads the flags of flight-recorder-lab, a test-only program for tests/tla/drivers/flight_recorder/ that is not part of fx.",
     "src/core/shell_command/command_classification.zig": "Classifies shell commands the agent runs, another program's flags.",
     "src/core/shell_command/command_effect.zig": "Reads the flags of git and other commands the agent runs.",
     "src/core/shell_command/command_lex.zig": "Reads the flags of timeout, env, and other wrapper commands the agent runs.",

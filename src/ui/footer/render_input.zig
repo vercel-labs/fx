@@ -154,9 +154,10 @@ pub const ForkMenuProjection = struct {
 pub const EffortMenuProjection = struct {
     active: bool = false,
     model: []const u8 = "",
-    /// `default`, then the model's levels.
+    /// The levels that match the query: `default`, then the model's levels.
     levels: []const types.ReasoningEffort = &.{},
-    current: usize = 0,
+    /// The level in use, or null when the query leaves it out.
+    current: ?usize = null,
     selected: usize = 0,
     window_start: usize = 0,
 };
@@ -298,6 +299,7 @@ pub const usageCodexHasPeriods = usage_presentation.codexHasPeriods;
 
 pub fn usageMenuProjection(
     menu: *const usage_menu.State,
+    query: []const u8,
 ) UsageMenuProjection {
     return .{
         .active = menu.active,
@@ -305,6 +307,7 @@ pub fn usageMenuProjection(
         .selected_model = menu.selected_model,
         .model_window_start = menu.model_window_start,
         .detail = menu.detail,
+        .query = query,
         .snapshot = if (menu.snapshot) |*snapshot| snapshot else null,
     };
 }
@@ -355,7 +358,6 @@ pub fn infoPanelProjection(panel: *const info_panel.State, cols: u16, terminal_r
 pub const CompactCommandMenuProjection = union(enum) {
     statusline: StatuslineMenuProjection,
     info_panel: InfoPanelProjection,
-    usage: UsageMenuProjection,
     workspace: WorkspaceMenuProjection,
 };
 
@@ -524,7 +526,6 @@ pub const RenderContext = struct {
 pub fn activeCompactCommandMenu(ctx: RenderContext) ?CompactCommandMenuProjection {
     if (ctx.statusline_menu.active) return .{ .statusline = ctx.statusline_menu };
     if (ctx.info_panel.active) return .{ .info_panel = ctx.info_panel };
-    if (ctx.usage_menu.active) return .{ .usage = ctx.usage_menu };
     if (ctx.workspace_menu.active) return .{ .workspace = ctx.workspace_menu };
     return null;
 }
