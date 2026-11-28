@@ -531,8 +531,8 @@ fn checkNamesTable(
 fn checkNamesTableAgainstAcp(table: []const u8, failure: *TableFailure) !usize {
     const meta = try parseSpecFile(acp_meta);
     defer meta.deinit();
-    const agent_methods = field(meta.value, "agentMethods") orelse return error.TestUnexpectedResult;
-    const client_methods = field(meta.value, "clientMethods") orelse return error.TestUnexpectedResult;
+    const agent_methods = try requireField(meta.value, acp_meta.path, "agentMethods");
+    const client_methods = try requireField(meta.value, acp_meta.path, "clientMethods");
     return checkNamesTable(table, agent_methods, client_methods, failure);
 }
 
