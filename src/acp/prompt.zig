@@ -1640,6 +1640,8 @@ pub fn handlePromptWithInputId(
 
     var sign_in = try TurnSignIn.capture(alloc, state, session);
     defer sign_in.deinit(alloc);
+    const first_grants = try copySessionGrants(alloc, state, session);
+    defer types.freePermissionGrantSlice(alloc, first_grants);
     var job: worker_runtime.QueuedPrompt = .{
         .turn_id = if (recovery_checkpoint) |checkpoint| checkpoint.turn_id else 0,
         .input_id = unused_v2_input_id,
@@ -1653,7 +1655,7 @@ pub fn handlePromptWithInputId(
         .history = context_history,
         .unversioned_history_count = session.session_rt.unversionedHistoryEnd(),
         .root_user_intent_context = root_user_intent_context,
-        .grants = session.session_grants,
+        .grants = first_grants,
         .context_snapshot = context_snapshot,
         .attached_files = .{
             .targets = prompt_input.targets,
@@ -1738,7 +1740,9 @@ pub fn handlePromptWithInputId(
         }
     };
     try endJournalTurn(alloc, state.alloc, session);
-    if (try runReportTurns(state, session, alloc, &ctx, &deps, agent_config, job, usage_total)) |outcome| {
+    var report_base = job;
+    report_base.grants = &.{};
+    if (try runReportTurns(state, session, alloc, &ctx, &deps, agent_config, report_base, usage_total)) |outcome| {
         prompt_input.retainImageSnapshots();
         return outcome;
     }
@@ -3669,6 +3673,34 @@ fn handBackUnplacedSteersLocked(alloc: Allocator, backing: Allocator, session: *
     if (ids.len > 0) debug_trace.logf("acp", "handed back unplaced libfx steers count={d}", .{ids.len});
 }
 
+fn copySessionGrants(
+    alloc: Allocator,
+    state: *server.ServerState,
+    session: *const server.ActiveSessionState,
+) Allocator.Error![]types.PermissionGrant {
+    state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+    defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+    return types.dupePermissionGrantSlice(alloc, session.session_grants);
+}
+
+const AcpUnansweredApprovalCheck = struct {
+    ctx: *AcpContext,
+    root_user_intent_context: []const u8,
+    advertised_dynamic_tool_names: []const []const u8,
+
+    fn check(raw: *anyopaque, arena: Allocator, agent: []const u8, call: ToolCall) anyerror!?[]const u8 {
+        const self: *AcpUnansweredApprovalCheck = @ptrCast(@alignCast(raw));
+        var tool_ctx = try self.ctx.toolContext(arena);
+        const session = if (self.ctx.state.active_session) |*active| active else unreachable;
+        const grants_copy = try copySessionGrants(arena, self.ctx.state, session);
+        tool_ctx.session_grants = grants_copy;
+        tool_ctx.permission_grants = grants_copy;
+        tool_ctx.advertised_dynamic_tool_names = self.advertised_dynamic_tool_names;
+        tool_ctx.root_user_intent_context = self.root_user_intent_context;
+        return tool_runtime.checkSubagentApprovalCall(tool_ctx, arena, agent, call);
+    }
+};
+
 /// Ends a journaled turn in the journal as it ended in the session. One that
 /// failed left no history entry, so its progress is cleared: resuming is for
 /// turns a stopped process left open. Inputs it took and never placed are
@@ -3679,18 +3711,6 @@ fn handBackUnplacedSteersLocked(alloc: Allocator, backing: Allocator, session: *
 /// started this way is the child's, never the user's, so its root context
 /// stays the user's own request. Returns the prompt's outcome when a turn
 /// ends it early. Each turn's usage is added to `usage_total` when it ends.
-const AcpUnansweredApprovalCheck = struct {
-    ctx: *AcpContext,
-    root_user_intent_context: []const u8,
-
-    fn check(raw: *anyopaque, arena: Allocator, agent: []const u8, call: ToolCall) anyerror!?[]const u8 {
-        const self: *AcpUnansweredApprovalCheck = @ptrCast(@alignCast(raw));
-        var tool_ctx = try self.ctx.toolContext(arena);
-        tool_ctx.root_user_intent_context = self.root_user_intent_context;
-        return tool_runtime.checkSubagentApprovalCall(tool_ctx, arena, agent, call);
-    }
-};
-
 fn runReportTurns(
     state: *server.ServerState,
     session: *server.ActiveSessionState,
@@ -3702,6 +3722,11 @@ fn runReportTurns(
     usage_total: *types.Usage,
 ) !?TerminalOutcome {
     const tree = state.subagent_host orelse return null;
+    const advertised_dynamic_tool_names = try alloc.alloc([]const u8, agent_config.initial_dynamic_tools.len);
+    defer alloc.free(advertised_dynamic_tool_names);
+    for (agent_config.initial_dynamic_tools, advertised_dynamic_tool_names) |tool, *name| {
+        name.* = tool.name;
+    }
     while (true) {
         switch (tree.awaitMailOrQuiet(&state.worker, &session.cancel_flag, true)) {
             .quiet, .stopped => return null,
@@ -3712,6 +3737,7 @@ fn runReportTurns(
                 var check = AcpUnansweredApprovalCheck{
                     .ctx = ctx,
                     .root_user_intent_context = base.root_user_intent_context,
+                    .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
                 };
                 const resolved = tree.askUnansweredApprovals(&session.cancel_flag, .{
                     .context = &check,
@@ -3763,8 +3789,11 @@ fn runReportTurns(
         // current one, as a turn the user starts does.
         var sign_in = try TurnSignIn.capture(alloc, state, session);
         defer sign_in.deinit(alloc);
+        const report_grants = try copySessionGrants(alloc, state, session);
+        defer types.freePermissionGrantSlice(alloc, report_grants);
         var job = base;
         sign_in.apply(&job);
+        job.grants = report_grants;
         job.turn_id = 0;
         job.prompt = next.prompt;
         job.author = next.author;
