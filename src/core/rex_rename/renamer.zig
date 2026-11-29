@@ -63,10 +63,11 @@ pub const Renamer = struct {
     /// any task starts. Safe to use from the task's thread.
     alloc: std.mem.Allocator = undefined,
     has_alloc: bool = false,
-    /// The label fx asked for last. Only the task reads and writes it, and
-    /// tasks run one after another.
-    last_wanted_buf: [plan.max_label_bytes]u8 = undefined,
-    last_wanted_len: ?usize = null,
+    /// The label fx last set with a rename that worked. A failed or skipped
+    /// rename leaves it unchanged. Only the task reads and writes it,
+    /// and tasks run one after another.
+    last_applied_buf: [plan.max_label_bytes]u8 = undefined,
+    last_applied_len: ?usize = null,
     /// The last outcome, for tests.
     last_outcome: ?Outcome = null,
     /// A title arrived before the first frame. Main thread only.
@@ -126,7 +127,7 @@ pub const Renamer = struct {
     }
 
     /// Waits until the queued titles are applied. For tests.
-    pub fn finishForTest(self: *Renamer) void {
+    fn finishForTest(self: *Renamer) void {
         self.awaitTask();
     }
 
@@ -143,7 +144,10 @@ pub const Renamer = struct {
             destroyPending(self.alloc, pending);
             return false;
         }
-        if (self.pending) |old| destroyPending(self.alloc, old);
+        if (self.pending) |old| {
+            debug_trace.logf(trace_scope, "rename request dropped reason=replaced", .{});
+            destroyPending(self.alloc, old);
+        }
         self.pending = pending;
         return result.start_task;
     }
@@ -214,26 +218,40 @@ pub const Renamer = struct {
         const current = answers.sessionLabel(a, view, &current_buf) orelse return .label_unreadable;
 
         const wanted = pending.label();
-        const decision = plan.decide(current, wanted, self.lastWanted());
-        self.rememberWanted(wanted);
-        switch (decision) {
-            .already_named => return .already_named,
+        switch (plan.decide(current, wanted, self.lastApplied())) {
+            // Neither records the label: a person may have chosen it.
             .named_by_someone_else => return .named_by_someone_else,
+            .already_named => return .already_named,
             .rename => {},
         }
         var rename_buf: [max_rename_output_bytes]u8 = undefined;
-        _ = cli.capture(&.{ "session", "rename", "--", pending.block, wanted }, &rename_buf) orelse return .rename_failed;
+        if (cli.capture(&.{ "session", "rename", "--", pending.block, wanted }, &rename_buf) == null) {
+            // Rex can apply the label before the call fails, as with a rex
+            // that exits non-zero after renaming or a call the deadline
+            // ends late. A label that matches is fx's own.
+            if (labelIs(&cli, a, pending.block, view_buf, wanted)) self.rememberApplied(wanted);
+            return .rename_failed;
+        }
+        self.rememberApplied(wanted);
         return .renamed;
     }
 
-    fn lastWanted(self: *const Renamer) ?[]const u8 {
-        const len = self.last_wanted_len orelse return null;
-        return self.last_wanted_buf[0..len];
+    /// True when Rex reports `label` for the session that holds `block`.
+    fn labelIs(cli: *const rex_cli.Cli, scratch: std.mem.Allocator, block: []const u8, view_buf: []u8, label: []const u8) bool {
+        const view = cli.capture(&.{ "session", "inspect", "--json", "--", block }, view_buf) orelse return false;
+        var current_buf: [plan.max_label_bytes]u8 = undefined;
+        const current = answers.sessionLabel(scratch, view, &current_buf) orelse return false;
+        return std.mem.eql(u8, current, label);
     }
 
-    fn rememberWanted(self: *Renamer, wanted: []const u8) void {
-        @memcpy(self.last_wanted_buf[0..wanted.len], wanted);
-        self.last_wanted_len = wanted.len;
+    fn lastApplied(self: *const Renamer) ?[]const u8 {
+        const len = self.last_applied_len orelse return null;
+        return self.last_applied_buf[0..len];
+    }
+
+    fn rememberApplied(self: *Renamer, label: []const u8) void {
+        @memcpy(self.last_applied_buf[0..label.len], label);
+        self.last_applied_len = label.len;
     }
 };
 
@@ -285,7 +303,7 @@ const fake_rex =
     \\case "$1 $2" in
     \\"skill status") cat "$d/status.json" ;;
     \\"session inspect") [ "$4" = "--" ] && [ "$5" = "block:fx-test" ] || exit 4; printf '{"label":"%s","windows":[{"label":"w"}]}' "$(cat "$d/label")" ;;
-    \\"session rename") [ "$3" = "--" ] && [ "$4" = "block:fx-test" ] || exit 4; printf '%s' "$5" > "$d/label" ;;
+    \\"session rename") [ "$3" = "--" ] && [ "$4" = "block:fx-test" ] || exit 4; [ -e "$d/fail-rename" ] && exit 1; printf '%s' "$5" > "$d/label"; [ -e "$d/fail-after-rename" ] && exit 1; true ;;
     \\*) exit 3 ;;
     \\esac
     \\
@@ -382,6 +400,67 @@ test "fx leaves a session that a person named" {
     lab.ask("Second title", true);
     try testing.expectEqual(Outcome.named_by_someone_else, lab.renamer.last_outcome.?);
     try testing.expectEqualStrings("release work", try lab.label());
+}
+
+test "a failed rename leaves fx free to rename on the next title" {
+    const lab = try Lab.create();
+    defer lab.destroy();
+
+    lab.ask("First title", true);
+    try testing.expectEqualStrings("First title", try lab.label());
+
+    try lab.write("fail-rename", "");
+    lab.ask("Second title", true);
+    try testing.expectEqual(Outcome.rename_failed, lab.renamer.last_outcome.?);
+    try testing.expectEqualStrings("First title", try lab.label());
+
+    try lab.rex_dir.dir.deleteFile(io_mod.getIo(), "fail-rename");
+    lab.ask("Third title", true);
+    try testing.expectEqual(Outcome.renamed, lab.renamer.last_outcome.?);
+    try testing.expectEqualStrings("Third title", try lab.label());
+}
+
+test "a rename that Rex applied before the call failed still counts as fx's own" {
+    const lab = try Lab.create();
+    defer lab.destroy();
+
+    lab.ask("First title", true);
+    try lab.write("fail-after-rename", "");
+    lab.ask("Second title", true);
+    try testing.expectEqual(Outcome.rename_failed, lab.renamer.last_outcome.?);
+    try testing.expectEqualStrings("Second title", try lab.label());
+
+    try lab.rex_dir.dir.deleteFile(io_mod.getIo(), "fail-after-rename");
+    lab.ask("Third title", true);
+    try testing.expectEqual(Outcome.renamed, lab.renamer.last_outcome.?);
+    try testing.expectEqualStrings("Third title", try lab.label());
+}
+
+test "a title fx did not apply never makes a later name fx's own" {
+    const lab = try Lab.create();
+    defer lab.destroy();
+
+    try lab.write("label", "my project");
+    lab.ask("Target", true);
+    try testing.expectEqual(Outcome.named_by_someone_else, lab.renamer.last_outcome.?);
+
+    // The person later names the session the same as the skipped title.
+    try lab.write("label", "Target");
+    lab.ask("Hijacked", true);
+    try testing.expectEqual(Outcome.named_by_someone_else, lab.renamer.last_outcome.?);
+    try testing.expectEqualStrings("Target", try lab.label());
+}
+
+test "a session a person named the same as the chat's title keeps that name" {
+    const lab = try Lab.create();
+    defer lab.destroy();
+
+    try lab.write("label", "Target");
+    lab.ask("Target", true);
+    try testing.expectEqual(Outcome.already_named, lab.renamer.last_outcome.?);
+    lab.ask("Next title", true);
+    try testing.expectEqual(Outcome.named_by_someone_else, lab.renamer.last_outcome.?);
+    try testing.expectEqualStrings("Target", try lab.label());
 }
 
 test "fx does not rename when Rex's option or fx's setting is off" {

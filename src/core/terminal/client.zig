@@ -2049,9 +2049,10 @@ fn readableOrAtEnd(fd: std.posix.fd_t, timeout_ms: i32) !bool {
     return ready > 0;
 }
 
-test "readableOrAtEnd rejects an fd past the select set on macOS" {
+test "readableOrAtEnd rejects an fd outside the select set on macOS" {
     if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     try std.testing.expectError(error.TestFdOutsideSelectRange, readableOrAtEnd(1024, 0));
+    try std.testing.expectError(error.TestFdOutsideSelectRange, readableOrAtEnd(-1, 0));
 }
 
 /// A process a test started, with the identity it had, so the test ends it by
