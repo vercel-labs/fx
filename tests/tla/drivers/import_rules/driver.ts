@@ -404,8 +404,11 @@ function plants(tree: string, graph: Graph): Plant[] {
     verdict: "ACCEPTED",
     count: "same",
     plant: (copy) => {
+      const path = join(copy, NEW_CROSSING[0]);
+      const before = readFileSync(path);
       addNewCrossingOverLines(copy);
       removeImport(copy, NEW_CROSSING);
+      if (!readFileSync(path).equals(before)) throw new ToolError(`removeImport did not give back ${NEW_CROSSING[0]} byte for byte`);
     },
   });
   return list;
