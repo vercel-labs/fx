@@ -141,8 +141,14 @@ function optionalArgument(args: string[], name: string): string | undefined {
 function run(args: string[]): void {
   const shardCount = integerArgument(args, "--shard-count");
   const shardIndex = integerArgument(args, "--shard-index");
+  const weightsPath = optionalArgument(args, "--weights");
   let manifest: unknown = JSON.parse(
-    readFileSync(join(import.meta.dir, "ci-shard-weights.json"), "utf8"),
+    readFileSync(
+      weightsPath !== undefined
+        ? resolve(import.meta.dir, weightsPath)
+        : join(import.meta.dir, "ci-shard-weights.json"),
+      "utf8",
+    ),
   );
   let discovered = readdirSync(import.meta.dir, { withFileTypes: true })
     .filter((entry) => entry.isFile() && entry.name.endsWith(".test.ts"))
@@ -152,7 +158,7 @@ function run(args: string[]): void {
     const list = JSON.parse(readFileSync(resolve(import.meta.dir, listPath), "utf8"));
     const restricted = restrictToFiles(discovered, manifest, list);
     discovered = restricted.files;
-    manifest = restricted.manifest;
+    if (weightsPath === undefined) manifest = restricted.manifest;
   }
   const plan = buildShardPlan(discovered, manifest, shardCount);
   const selected = selectShard(plan, shardIndex);
