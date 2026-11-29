@@ -1,6 +1,6 @@
 # Context: how fx menus match typed text
 
-Line numbers refer to `c690991c16`: PR #2787's head `8522791c69` with its `model_score.zig` import change on top. `git show c690991c16:<path>` shows each file as cited.
+Line numbers refer to `origin/main` at `d4abfbd90`, which includes the Models menu matcher from #1477. `git show d4abfbd90:<path>` shows each file as cited. The `src/core/subagent/` references, `session_commands.zig:1550` and `model_cache_runtime.zig:410` refer to `c690991c16`, after `fuzzyModelScore` moved into `src/core/subagent/model_score.zig`.
 
 ## Surfaces
 
