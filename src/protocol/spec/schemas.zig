@@ -1335,21 +1335,6 @@ fn scanSchemaSection(
     return count;
 }
 
-/// Returns how many types the Schema section lists, and prints why the check failed.
-fn checkSchemaSection(table: []const u8, defs: std.json.Value) !usize {
-    var listed: [64][]const u8 = undefined;
-    var failure: SchemaFailure = .{};
-    return scanSchemaSection(table, defs, &listed, &failure) catch |err| {
-        switch (err) {
-            error.UnknownType => std.debug.print("the Schema section lists \"{s}\", which sh-fx.schema.json doesn't define\n", .{failure.name}),
-            error.DuplicateType => std.debug.print("the Schema section lists {s} twice\n", .{failure.name}),
-            error.TooManyTypes => std.debug.print("the Schema section lists more than {d} types\n", .{listed.len}),
-            error.MissingTypes => std.debug.print("the Schema section lists {d} of the {d} types in sh-fx.schema.json\n", .{ failure.listed, failure.types }),
-        }
-        return error.TestUnexpectedResult;
-    };
-}
-
 test "the Schema section lists each type of sh-fx.schema.json once" {
     const table = section(fx_spec.bytes, "Schema") orelse {
         std.debug.print("sh-fx.md has no \"Schema\" section\n", .{});
@@ -1358,7 +1343,17 @@ test "the Schema section lists each type of sh-fx.schema.json once" {
     const parsed = try parseSpecFile(fx_schema);
     defer parsed.deinit();
     const defs = field(parsed.value, "$defs") orelse return error.TestUnexpectedResult;
-    _ = try checkSchemaSection(table, defs);
+    var listed: [64][]const u8 = undefined;
+    var failure: SchemaFailure = .{};
+    _ = scanSchemaSection(table, defs, &listed, &failure) catch |err| {
+        switch (err) {
+            error.UnknownType => std.debug.print("the Schema section lists \"{s}\", which sh-fx.schema.json doesn't define\n", .{failure.name}),
+            error.DuplicateType => std.debug.print("the Schema section lists {s} twice\n", .{failure.name}),
+            error.TooManyTypes => std.debug.print("the Schema section lists more than {d} types\n", .{listed.len}),
+            error.MissingTypes => std.debug.print("the Schema section lists {d} of the {d} types in sh-fx.schema.json\n", .{ failure.listed, failure.types }),
+        }
+        return error.TestUnexpectedResult;
+    };
 }
 
 test "scanSchemaSection reads a type row indented with a tab" {
