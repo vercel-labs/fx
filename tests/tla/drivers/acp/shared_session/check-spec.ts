@@ -79,7 +79,7 @@ const MUTANTS: Mutant[] = [
   {
     id: "clients-not-to-joiner",
     note: "a client that opens the session doesn't get the list of clients",
-    from: `IF d = c THEN chan[d] \\o ask \\o RosterOut(d, now)`,
+    from: `IF d = c THEN chan[d] \\o RosterOut(d, now) \\o ask`,
     to: `IF d = c THEN chan[d] \\o ask`,
     expect: "RosterCurrent",
   },
@@ -107,8 +107,8 @@ const MUTANTS: Mutant[] = [
   {
     id: "joiner-gets-others-old-prompts",
     note: "a client that opens the session gets the prompts other clients sent before it opened",
-    from: `IF d = c THEN chan[d] \\o ask \\o RosterOut(d, now)`,
-    to: `IF d = c THEN chan[d] \\o LET olds == SelectSeq([i \\in 1..prompts |-> i], LAMBDA i : sentBy[i] # c) IN [j \\in 1..Len(olds) |-> Echo(olds[j])] \\o ask \\o RosterOut(d, now)`,
+    from: `IF d = c THEN chan[d] \\o RosterOut(d, now) \\o ask`,
+    to: `IF d = c THEN chan[d] \\o LET olds == SelectSeq([i \\in 1..prompts |-> i], LAMBDA i : sentBy[i] # c) IN [j \\in 1..Len(olds) |-> Echo(olds[j])] \\o RosterOut(d, now) \\o ask`,
     expect: "EchoOnlyWhileOpen",
   },
   {

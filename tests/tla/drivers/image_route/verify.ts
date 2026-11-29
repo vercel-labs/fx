@@ -22,7 +22,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { binary } from "../lib/context.ts";
-import { outDir, writeJson } from "../lib/tlc.ts";
+import { outDir, summaryCountsOf, writeJson } from "../lib/tlc.ts";
 import { binaryToSpec, checkObservations, doctoredObservations } from "./binary-to-spec.ts";
 import { codeToSpec } from "./code-to-spec.ts";
 import { MODEL_DIR, PINNED_TLC_VERSION, buildHarness, checkTlc, pinnedToolchain, specFiles } from "./lib.ts";
@@ -51,7 +51,7 @@ try {
 
   let at = performance.now();
   const model = await checkTlc(join(out, "model"), "ImageRoute", "MCImageRoute.cfg", specFiles(), ["-dump", "dot,actionlabels", join(out, "model", "graph")]);
-  report.model = { verdict: model.verdict, property: model.property, distinctStates: model.distinctStates, depth: model.depth, durationMs: model.durationMs, tlcVersion: model.tlcVersion, generated: Number(/^(\d+) states generated, \d+ distinct states found/m.exec(model.output)?.[1] ?? NaN) };
+  report.model = { verdict: model.verdict, property: model.property, distinctStates: model.distinctStates, depth: model.depth, durationMs: model.durationMs, tlcVersion: model.tlcVersion, generated: summaryCountsOf(model.output)?.generated ?? NaN };
   const versionOk = model.tlcVersion === PINNED_TLC_VERSION;
   stage("model check", model.verdict === "pass" && versionOk,
     `${model.verdict}${model.property ? ` (${model.property})` : ""}, ${model.distinctStates} distinct of ${(report.model as { generated: number }).generated} generated states, depth ${model.depth}, ${model.durationMs} ms, ${model.tlcVersion}`);

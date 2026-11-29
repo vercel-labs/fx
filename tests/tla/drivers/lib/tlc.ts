@@ -124,9 +124,22 @@ export async function runTlc(
 /// progress line during the run too, and a count of a thousand or more has
 /// commas, so the last match is read with its commas removed.
 export function distinctStatesOf(output: string): number | null {
-  const counts = [...output.matchAll(/([\d,]+) distinct states found/g)];
+  const counts = [...output.matchAll(/(\d+(?:,\d+)*) distinct states found/g)];
   const last = counts.at(-1)?.[1];
-  return last ? Number(last.replaceAll(",", "")) : null;
+  return last === undefined ? null : Number(last.replaceAll(",", ""));
+}
+
+const SUMMARY = /(\d+(?:,\d+)*) states generated, (\d+(?:,\d+)*) distinct states found, (\d+(?:,\d+)*) states left on queue/g;
+
+/// The counts in a TLC run's final summary, "N states generated, M distinct
+/// states found, K states left on queue." A progress line puts its rates
+/// between the counts, so it does not match. The last summary is read, with
+/// its commas removed.
+export function summaryCountsOf(output: string): { generated: number; distinct: number; left: number } | null {
+  const match = [...output.matchAll(SUMMARY)].at(-1);
+  if (!match) return null;
+  const count = (index: number) => Number(match[index]!.replaceAll(",", ""));
+  return { generated: count(1), distinct: count(2), left: count(3) };
 }
 
 export function writeJson(path: string, value: unknown) {

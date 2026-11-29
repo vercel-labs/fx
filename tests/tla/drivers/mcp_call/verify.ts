@@ -21,7 +21,7 @@
 // traces, default 300), FX_TLA_OUT (where the report goes).
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { REPO_ROOT, outDir, writeJson } from "../lib/tlc.ts";
+import { REPO_ROOT, outDir, summaryCountsOf, writeJson } from "../lib/tlc.ts";
 import { codeToSpec } from "./code-to-spec.ts";
 import { CORE_SOURCE, MODEL_DIR, PINNED_TLC_VERSION, buildHarness, checkTlc, pinnedToolchain, specFiles } from "./lib.ts";
 import { codeMutations, specMutations } from "./mutations.ts";
@@ -45,8 +45,8 @@ function stage(name: string, ok: boolean, summary: string) {
 
 /// TLC's final counts: "N states generated, M distinct states found, 0 states left on queue."
 function finalCounts(output: string) {
-  const match = /^(\d+) states generated, (\d+) distinct states found, (\d+) states left on queue\.$/m.exec(output);
-  return { generated: Number(match?.[1] ?? NaN), distinct: Number(match?.[2] ?? NaN), left: Number(match?.[3] ?? NaN) };
+  const counts = summaryCountsOf(output);
+  return { generated: counts?.generated ?? NaN, distinct: counts?.distinct ?? NaN, left: counts?.left ?? NaN };
 }
 
 try {

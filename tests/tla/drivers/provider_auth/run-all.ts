@@ -159,7 +159,7 @@ const results = [];
 let failures = 0;
 for (const pr of prs) {
   for (const check of byPr[pr]!()) {
-    const verdicts: Record<string, { verdict: Verdict; states?: string; log: string }> = {};
+    const verdicts: Record<string, { verdict: Verdict; states: number | null; log: string }> = {};
     for (const property of PROPERTIES) {
       const { verdict, run, states } = await checkModel(report, `${pr}-${check.name}`, check.setup, property);
       verdicts[property] = { verdict, states, log: join(run.dir, "tlc.log") };

@@ -4,7 +4,7 @@
 // seeded random source, TLA+ value printing, and TLC runs on the pinned jar.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { REPO_ROOT, TLA_ROOT, runTlc, tlcToolchain, type TlcRun } from "../lib/tlc.ts";
+import { REPO_ROOT, TLA_ROOT, runTlc, summaryCountsOf, tlcToolchain, type TlcRun } from "../lib/tlc.ts";
 
 export const SPEC_DIR = join(TLA_ROOT, "transcript_window", "spec");
 export const MODEL_DIR = join(TLA_ROOT, "transcript_window");
@@ -274,7 +274,8 @@ export async function checkTlc(
     const listed = configNames(cfgText).PROPERTY ?? [];
     property = listed.length === 1 ? listed[0]! : "temporal";
   }
-  const totals = [...run.output.matchAll(/(\d+) states generated, (\d+) distinct states found, 0 states left on queue/g)].at(-1);
+  const summary = summaryCountsOf(run.output);
+  const totals = summary?.left === 0 ? summary : null;
   const passed = run.exitCode === 0 && /Model checking completed\. No error has been found\./.test(run.output);
   const verdict = passed ? "pass" : property ? "violated" : "error";
   return {
@@ -282,8 +283,8 @@ export async function checkTlc(
     verdict,
     property,
     tlcVersion,
-    generated: totals ? Number(totals[1]) : null,
-    distinct: totals ? Number(totals[2]) : null,
+    generated: totals?.generated ?? null,
+    distinct: totals?.distinct ?? null,
   };
 }
 
