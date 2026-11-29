@@ -3553,17 +3553,11 @@ pub fn Runtime(comptime App: type) type {
             return false;
         }
 
+        /// A detail screen goes back to the table and keeps the query. The
+        /// table closes on one press, clears the query, and gives back the
+        /// draft `/usage` set aside, as help, settings, and `/model` do.
         fn cancelUsageMenu(app: *App) bool {
             if (!usageMenuActive(app)) return false;
-            const query = app.input_runtime.edit_state.input.items;
-            if (query.len > 0) {
-                const prev_name = app.input_runtime.usage_menu.selectedModelName(query);
-                debug_trace.logf("input", "usage search cleared bytes={d} reason=esc", .{query.len});
-                app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-                app.input_runtime.usage_menu.preserveSelectionAfterQueryClear(prev_name);
-                return true;
-            }
             if (app.input_runtime.usage_menu.closeDetail()) return true;
             app_commands.Handlers(App).closeUsageMenu(app, "esc");
             return true;
@@ -8717,7 +8711,7 @@ test "app_input_runtime Ghostty Escape release leaves the usage dashboard open" 
     try std.testing.expect(app.input_runtime.usage_menu.active);
 }
 
-test "app_input_runtime usage dashboard accepts search typing, refreshes on ctrl+r, and clears query before detail on Esc" {
+test "app_input_runtime usage dashboard accepts search typing, refreshes on ctrl+r, and on Esc leaves detail before it closes and clears the query" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -8738,16 +8732,57 @@ test "app_input_runtime usage dashboard accepts search typing, refreshes on ctrl
     try std.testing.expect(!app.agent().session_persistence.session_picker.active);
 
     try feedRoutingBytes(&app, "\x1b[27;1:1u");
-    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
-    try std.testing.expect(app.input_runtime.usage_menu.active);
-    try std.testing.expect(app.input_runtime.usage_menu.detail);
-
-    try feedRoutingBytes(&app, "\x1b[27;1:1u");
+    try std.testing.expectEqualStrings("rop", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.input_runtime.usage_menu.active);
     try std.testing.expect(!app.input_runtime.usage_menu.detail);
 
     try feedRoutingBytes(&app, "\x1b[27;1:1u");
     try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+}
+
+test "FXC-1930: one Esc closes /usage with a typed query, clears the query, and gives back the stashed draft" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+
+    try feedRoutingBytes(&app, "keep my prompt");
+    app.input_runtime.stashUsageDraft();
+    app.input_runtime.usage_menu.active = true;
+    try feedRoutingBytes(&app, "op");
+    try std.testing.expectEqualStrings("op", app.input_runtime.edit_state.input.items);
+
+    try feedRoutingBytes(&app, "\x1b[27;1:1u");
+
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expectEqualStrings("keep my prompt", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.input_runtime.usage_draft == null);
+}
+
+test "FXC-1930: Esc on a /usage detail with a query goes back to the filtered table, and the next Esc closes" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+
+    app.input_runtime.usage_menu.open(
+        try makeUsageTestSnapshot(alloc, &.{ "anthropic/claude-opus-4-6", "openai/gpt-5" }),
+        1,
+    );
+    try feedRoutingBytes(&app, "gpt");
+    try std.testing.expect(app.input_runtime.usage_menu.openDetail(app.input_runtime.edit_state.input.items));
+
+    try feedRoutingBytes(&app, "\x1b[27;1:1u");
+    try std.testing.expect(app.input_runtime.usage_menu.active);
+    try std.testing.expect(!app.input_runtime.usage_menu.detail);
+    try std.testing.expectEqualStrings("gpt", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings(
+        "openai/gpt-5",
+        app.input_runtime.usage_menu.selectedModelName(app.input_runtime.edit_state.input.items).?,
+    );
+
+    try feedRoutingBytes(&app, "\x1b[27;1:1u");
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 }
 
 fn makeUsageTestSnapshot(alloc: std.mem.Allocator, names: []const []const u8) !usage.Snapshot {
