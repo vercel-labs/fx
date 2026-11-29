@@ -1520,7 +1520,11 @@ pub fn makeDirRecursive(path: []const u8) !void {
             error.PathAlreadyExists => {},
             else => {
                 if (std.Io.Dir.path.dirname(path)) |parent| try makeDirRecursive(parent);
-                try std.Io.Dir.createDirAbsolute(zio, path, .default_dir);
+                // Another thread or process may have created it since the first attempt.
+                std.Io.Dir.createDirAbsolute(zio, path, .default_dir) catch |retry_err| switch (retry_err) {
+                    error.PathAlreadyExists => {},
+                    else => return retry_err,
+                };
             },
         };
     } else {
@@ -1528,6 +1532,62 @@ pub fn makeDirRecursive(path: []const u8) !void {
             error.PathAlreadyExists => {},
             else => return err,
         };
+    }
+}
+
+const folder_race_threads = 8;
+const folder_race_rounds = 200;
+
+const FolderRacer = struct {
+    path: []const u8,
+    go: *const std.atomic.Value(bool),
+    err: ?anyerror = null,
+
+    fn run(self: *FolderRacer) void {
+        while (!self.go.load(.acquire)) std.atomic.spinLoopHint();
+        makeDirRecursive(self.path) catch |err| {
+            self.err = err;
+        };
+    }
+};
+
+/// Runs `makeDirRecursive(path)` on several threads at once. Every thread is
+/// joined before this returns, and the first error any thread got is returned.
+fn makeDirRecursiveRace(path: []const u8) !void {
+    var go = std.atomic.Value(bool).init(false);
+    var racers: [folder_race_threads]FolderRacer = undefined;
+    var threads: [folder_race_threads]std.Thread = undefined;
+    var started: usize = 0;
+    defer {
+        go.store(true, .release);
+        for (threads[0..started]) |thread| thread.join();
+    }
+    for (&racers, &threads) |*racer, *thread| {
+        racer.* = .{ .path = path, .go = &go };
+        thread.* = try std.Thread.spawn(.{}, FolderRacer.run, .{racer});
+        started += 1;
+    }
+    go.store(true, .release);
+    for (threads[0..started]) |thread| thread.join();
+    started = 0;
+    for (racers) |racer| {
+        if (racer.err) |err| return err;
+    }
+}
+
+test "makeDirRecursive: threads that create one deep folder at once all succeed" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    for (0..folder_race_rounds) |round| {
+        const deep = try alloc.print("{s}/round-{d}/a/b/c/d", .{ root, round });
+        defer alloc.free(deep);
+        try makeDirRecursiveRace(deep);
+        var dir = try std.Io.Dir.openDirAbsolute(getIo(), deep, .{});
+        dir.close(getIo());
     }
 }
 
