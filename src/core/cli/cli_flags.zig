@@ -280,6 +280,13 @@ pub const Nearest = struct {
     }
 };
 
+/// The known key closest to `name` within two edits, if any.
+pub fn closest(name: []const u8, known: []const []const u8) ?[]const u8 {
+    var nearest: Nearest = .{ .word = name };
+    for (known) |candidate| nearest.offer(candidate);
+    return nearest.best;
+}
+
 test "Nearest keeps the first closest candidate within its edit limit" {
     var nearest: Nearest = .{ .word = "modle" };
     for ([_][]const u8{ "mode", "model", "modules", "theme" }) |candidate| nearest.offer(candidate);

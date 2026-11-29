@@ -836,7 +836,7 @@ fn savedProvider(entries: []const settings_entries.Entry) model_provider.Provide
 }
 
 fn unknownSetting(key: settings_keys.UnknownKey, file: []const u8) output_contracts.ConfigUnknownSetting {
-    return .{ .key = key, .file = file, .suggestion = settings_messages.closest(key.name, key.known) };
+    return .{ .key = key, .file = file, .suggestion = cli_flags.closest(key.name, key.known) };
 }
 
 /// Why a settings file couldn't be loaded, in words, as in
