@@ -6,12 +6,14 @@ import os
 import pathlib
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
 MODULE_PATH = pathlib.Path(__file__).with_name("shell_command_overhead.py")
-BENCH_WORKFLOW = pathlib.Path(__file__).resolve().parents[1] / ".github" / "workflows" / "bench.yml"
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+BENCH_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "bench.yml"
 SPEC = importlib.util.spec_from_file_location("shell_command_overhead", MODULE_PATH)
 assert SPEC is not None and SPEC.loader is not None
 shell_command_overhead = importlib.util.module_from_spec(SPEC)
@@ -108,8 +110,52 @@ def need_step_script() -> str:
     return "\n".join(script) + "\n"
 
 
+def shell_job_problems(workflow: str) -> list[str]:
+    """Lists what is wrong with the Shell command overhead job's checkout
+    depth and step gates; an empty list means the job is right."""
+    start = workflow.index("  shell-command-overhead:\n")
+    end = workflow.index("\n  libfx-ttft:\n", start)
+    steps = workflow[start:end].split("\n      - ")[1:]
+    problems = []
+    checkout = steps[0]
+    # The step diffs the merge commit against its first parent, which a
+    # depth-1 checkout leaves out.
+    if "uses: actions/checkout@v4" not in checkout:
+        problems.append("the first step is not the checkout")
+    if not re.search(r"^          fetch-depth: 2$", checkout, re.MULTILINE):
+        problems.append("the checkout does not set fetch-depth: 2")
+    if "id: need" not in steps[1]:
+        problems.append("the second step is not the need step")
+    later = steps[2:]
+    if len(later) <= 5:
+        problems.append("the job lost its benchmark steps")
+    for step in later:
+        name = step.splitlines()[0]
+        gate = re.search(r"^        if: (.+)$", step, re.MULTILINE)
+        if gate is None or "steps.need.outputs.run == 'true'" not in gate.group(1):
+            problems.append(f"{name} does not wait for the need step")
+    return problems
+
+
+def isolated_env(**extra: str) -> dict[str, str]:
+    """An environment for git that keeps out the user's and the system's git
+    config and every GIT_* variable, such as a hook's GIT_DIR, as the other
+    git-based tests in this repository do."""
+    return {
+        "PATH": os.environ["PATH"],
+        "HOME": tempfile.gettempdir(),
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+        **extra,
+    }
+
+
 def git(repo: pathlib.Path, *args: str) -> None:
-    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, env=isolated_env())
 
 
 class ShellBenchmarkFilterTests(unittest.TestCase):
@@ -123,8 +169,6 @@ class ShellBenchmarkFilterTests(unittest.TestCase):
         self.base = self.root / "base"
         self.base.mkdir()
         git(self.base, "init", "-q", "-b", "main")
-        git(self.base, "config", "user.email", "test@example.com")
-        git(self.base, "config", "user.name", "test")
         git(self.base, "config", "core.quotePath", "true")
         for path in ("src/core/execution/run.zig", "docs/guide.md", "build.zig"):
             (self.base / path).parent.mkdir(parents=True, exist_ok=True)
@@ -150,13 +194,12 @@ class ShellBenchmarkFilterTests(unittest.TestCase):
         summary.write_text("", encoding="utf-8")
         runner_temp = self.root / "runner-temp"
         runner_temp.mkdir(exist_ok=True)
-        env = {
-            **os.environ,
-            "GITHUB_EVENT_NAME": event,
-            "GITHUB_OUTPUT": str(output),
-            "GITHUB_STEP_SUMMARY": str(summary),
-            "RUNNER_TEMP": str(runner_temp),
-        }
+        env = isolated_env(
+            GITHUB_EVENT_NAME=event,
+            GITHUB_OUTPUT=str(output),
+            GITHUB_STEP_SUMMARY=str(summary),
+            RUNNER_TEMP=str(runner_temp),
+        )
         result = subprocess.run(
             ["bash", "-eo", "pipefail", str(self.script)],
             cwd=self.base,
@@ -233,24 +276,14 @@ class ShellBenchmarkFilterTests(unittest.TestCase):
                 self.assert_decision(self.write("docs/guide.md"), run=True, event=event)
 
     def test_the_job_fetches_the_base_and_gates_every_later_step(self) -> None:
+        self.assertEqual([], shell_job_problems(BENCH_WORKFLOW.read_text(encoding="utf-8")))
+
+    def test_the_job_check_sees_a_commented_out_fetch_depth(self) -> None:
         workflow = BENCH_WORKFLOW.read_text(encoding="utf-8")
         start = workflow.index("  shell-command-overhead:\n")
-        end = workflow.index("\n  libfx-ttft:\n", start)
-        steps = workflow[start:end].split("\n      - ")[1:]
-        checkout = steps[0]
-        # The step diffs the merge commit against its first parent, which a
-        # depth-1 checkout leaves out.
-        self.assertIn("uses: actions/checkout@v4", checkout)
-        self.assertIn("fetch-depth: 2", checkout)
-        self.assertIn("id: need", steps[1])
-        later = steps[2:]
-        self.assertGreater(len(later), 5)
-        for step in later:
-            name = step.splitlines()[0]
-            with self.subTest(name):
-                gate = re.search(r"^        if: (.+)$", step, re.MULTILINE)
-                self.assertIsNotNone(gate)
-                self.assertIn("steps.need.outputs.run == 'true'", gate.group(1))
+        depth = workflow.index("fetch-depth: 2", start)
+        broken = workflow[:depth] + "# fetch-depth: 2" + workflow[depth + len("fetch-depth: 2") :]
+        self.assertIn("the checkout does not set fetch-depth: 2", shell_job_problems(broken))
 
     def test_a_git_failure_stops_the_step_without_a_decision(self) -> None:
         clone = self.root / "shallow"
@@ -258,18 +291,18 @@ class ShellBenchmarkFilterTests(unittest.TestCase):
             ["git", "clone", "-q", "--depth", "1", f"file://{self.base}", str(clone)],
             check=True,
             capture_output=True,
+            env=isolated_env(),
         )
         output = self.root / "shallow-output"
         output.write_text("", encoding="utf-8")
         runner_temp = self.root / "runner-temp"
         runner_temp.mkdir(exist_ok=True)
-        env = {
-            **os.environ,
-            "GITHUB_EVENT_NAME": "pull_request",
-            "GITHUB_OUTPUT": str(output),
-            "GITHUB_STEP_SUMMARY": str(self.root / "shallow-summary"),
-            "RUNNER_TEMP": str(runner_temp),
-        }
+        env = isolated_env(
+            GITHUB_EVENT_NAME="pull_request",
+            GITHUB_OUTPUT=str(output),
+            GITHUB_STEP_SUMMARY=str(self.root / "shallow-summary"),
+            RUNNER_TEMP=str(runner_temp),
+        )
         result = subprocess.run(
             ["bash", "-eo", "pipefail", str(self.script)],
             cwd=clone,
@@ -279,6 +312,44 @@ class ShellBenchmarkFilterTests(unittest.TestCase):
         )
         self.assertNotEqual(0, result.returncode)
         self.assertEqual("", output.read_text(encoding="utf-8"))
+
+
+class ShellBenchmarkFilterIsolationTests(unittest.TestCase):
+    """The filter tests run git, so the user's git config and a git hook's
+    environment must not reach them."""
+
+    def test_filter_tests_ignore_git_config_and_hook_environment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            hostile = root / "gitconfig"
+            hostile.write_text("[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = false\n", encoding="utf-8")
+            outer = root / "outer"
+            outer.mkdir()
+            subprocess.run(["git", "init", "-q", str(outer)], check=True, capture_output=True)
+            config = outer / ".git" / "config"
+            before = config.read_text(encoding="utf-8")
+            env = {
+                **os.environ,
+                "GIT_CONFIG_GLOBAL": str(hostile),
+                "GIT_DIR": str(outer / ".git"),
+                "GIT_WORK_TREE": str(outer),
+            }
+            prefix = "benchmarks.shell_command_overhead_test.ShellBenchmarkFilterTests."
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "unittest",
+                    prefix + "test_an_empty_change_skips_the_benchmark",
+                    prefix + "test_a_git_failure_stops_the_step_without_a_decision",
+                ],
+                cwd=REPO_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(0, result.returncode, result.stderr[-2000:])
+            self.assertEqual(before, config.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

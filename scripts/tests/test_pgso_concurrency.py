@@ -26,7 +26,9 @@ def concurrency(workflow: str) -> tuple[str, str]:
 
 def top_level_triggers(workflow: str) -> dict[str, str]:
     """Returns each trigger under `on:` with the text indented below it."""
-    block = re.search(r"^on:\n((?:(?:  .*)?\n)+?)(?=\S)", workflow, re.MULTILINE)
+    # The block ends at the next top-level key; a comment at column 0 can sit
+    # inside it.
+    block = re.search(r"^on:\n(.*?)(?=^[A-Za-z_])", workflow, re.MULTILINE | re.DOTALL)
     if block is None:
         raise AssertionError("the workflow has no on: block")
     triggers: dict[str, str] = {}
@@ -97,6 +99,10 @@ class PgsoConcurrencyTests(unittest.TestCase):
                     triggers["schedule"],
                     r'^    - cron: "\d{1,2} \d{1,2} \* \* \*"\n$',
                 )
+
+    def test_trigger_reader_reads_past_a_comment_in_the_on_block(self) -> None:
+        workflow = "on:\n  workflow_dispatch:\n# extra trigger\n  pull_request:\n    paths: [x]\n\njobs:\n"
+        self.assertEqual({"workflow_dispatch", "pull_request"}, set(top_level_triggers(workflow)))
 
     def test_each_platform_keeps_its_own_group(self) -> None:
         context = {"workflow": "Release", "ref": "refs/heads/main"}
