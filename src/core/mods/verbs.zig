@@ -4,7 +4,6 @@
 const std = @import("std");
 const builtin_commands = @import("../../builtins/commands.zig");
 const cli_flags = @import("../slash_commands/cli_flags.zig");
-const settings_messages = @import("../cli/settings_messages.zig");
 const configured_provider = @import("../config/configured_provider.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
@@ -136,7 +135,7 @@ pub noinline fn parse(arena: Allocator, surface: Surface, args: []const []const 
     const verb = parseVerbToken(args[0]) orelse {
         const old = args[0];
         const command = surface.progWithArticle();
-        if (settings_messages.closest(old, &verb_names)) |near| {
+        if (cli_flags.closest(old, &verb_names)) |near| {
             return usage(arena, null, "'{f}' isn't {s} command; did you mean {s}?", .{ text_utils.terminalSafe(old), command, near });
         }
         return usage(arena, null, "'{f}' isn't {s} command.", .{ text_utils.terminalSafe(old), command });
