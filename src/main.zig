@@ -10720,6 +10720,108 @@ test "wait card: Ctrl+C over the card's model picker gives back a draft that rea
     try std.testing.expect(app.wait_card_lender == payer);
 }
 
+test "Ctrl+X over main's card model picker gives the draft back before the agent list sets it aside" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    _ = try addTestChildAgent(&app, "other");
+    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+    // Main's own card "Change model" sets the draft aside and lends the
+    // composer to the picker (`workerBridgeOpenModelPicker`).
+    app.input_runtime.stashModelPickerDraft();
+    try app.input_runtime.textReplacementState().replace(alloc, "/model ");
+
+    try sendTerminalBytes(&app, "\x18");
+
+    try std.testing.expect(App.AgentsAppRuntime.menuActive(&app));
+    try std.testing.expect(app.input_runtime.card_model_picker_draft == null);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("keep my draft", app.instances.agents_menu.draft.?.edit.input.items);
+
+    // Ctrl+X again closes the list, and the draft is back.
+    try sendTerminalBytes(&app, "\x18");
+    try std.testing.expect(!App.AgentsAppRuntime.menuActive(&app));
+    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
+}
+
+test "wait card: Ctrl+X over the card's model picker gives the draft back and clears the picker's target" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    const payer = try addTestChildAgent(&app, "payer-id");
+    payer.name = try alloc.dupe(u8, "payer");
+    defer for ([_]*agents.Agent{ &app.main_agent, &payer.agent }) |agent| {
+        agent.approval_prompt.deinit(alloc);
+        agent.question_prompt.deinit(alloc);
+    };
+    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+    testLiveWait(&app, payer, testWaitStatus(.quota, "Out of credits \u{b7} press Esc to end this turn"));
+    try app.openModelPickerFor(&payer.agent);
+
+    try sendTerminalBytes(&app, "\x18");
+    // The next tick settles the picker's target.
+    App.AgentsAppRuntime.settleModelChoiceTarget(&app);
+
+    try std.testing.expect(App.AgentsAppRuntime.menuActive(&app));
+    try std.testing.expect(app.model_choice_target == null);
+    try std.testing.expect(app.input_runtime.card_model_picker_draft == null);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("keep my draft", app.instances.agents_menu.draft.?.edit.input.items);
+
+    try sendTerminalBytes(&app, "\x18");
+    try std.testing.expect(!App.AgentsAppRuntime.menuActive(&app));
+    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
+}
+
+test "a failed prompt of the agent the agent list opened on stays with it while the list previews another agent" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    defer app.main_screen.draft.deinit(alloc);
+    const runtime = App.AgentsAppRuntime;
+    const other = try addTestChildAgent(&app, "other");
+
+    // The list opens on main and previews the other agent, which puts that
+    // agent on screen; the composer stays the list's search box.
+    try runtime.openMenu(&app);
+    try std.testing.expect(try runtime.moveMenu(&app, 1, 10));
+    try std.testing.expect(app.agent_on_screen == other);
+    try app.input_runtime.edit_state.setText(alloc, "oth");
+
+    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("main failed prompt") });
+    try App.tickAgentInContext({}, &app, &app.main_agent);
+
+    // The list stays open on the agent it previews, its search stays, and
+    // main keeps its prompt in its own draft.
+    try std.testing.expect(runtime.menuActive(&app));
+    try std.testing.expect(app.agent_on_screen == other);
+    try std.testing.expectEqualStrings("oth", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("main failed prompt", app.main_screen.draft.edit.input.items);
+
+    // Esc goes back to main, with its prompt in the composer.
+    try std.testing.expect(try runtime.backMenu(&app));
+    try std.testing.expect(app.agent_on_screen == null);
+    try std.testing.expectEqualStrings("main failed prompt", app.input_runtime.edit_state.input.items);
+}
+
 test "the agent list holds the composer as its search, so a typed $ opens no skill list under it" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
