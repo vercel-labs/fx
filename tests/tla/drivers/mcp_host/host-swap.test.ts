@@ -5,9 +5,9 @@
 // merged in time order with what the harness did (the `/mcp` verbs). Checked against
 // HostSwap.tla through HostSwapTrace.tla.
 import { afterAll, expect, test } from "bun:test";
-import { rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { artifacts, targetHelpers } from "../lib/context";
+import { targetHelpers } from "../lib/context";
 import { outDir } from "../lib/tlc";
 import { BUN, FIXTURE, fixture, merge, save, serverEvents, stdioServer, waitFor, writeProfile, type Fixture, type ServerEvent } from "./driver";
 import { Shell } from "./shell";
@@ -15,14 +15,13 @@ import { checkTrace, type TraceRecord } from "./trace";
 
 const TOOL = "mcp_s_hold";
 
-// This file's own output folder, so that removing it cannot take the folder the other files of a run share. It stays
-// when FX_TLA_OUT names where output goes. Without it, it goes, and so does the shared folder when this file was the
-// only one to use it.
+// This file's own output folder, so that removing it cannot take the folder the other files of a run share
+// (`artifacts`, made once when `lib/context` loads: a file that runs after this one still writes into it). It stays when
+// FX_TLA_OUT names where output goes, and goes without it.
 const swapOut = outDir("host-swap");
 afterAll(() => {
   if (process.env.FX_TLA_OUT) return;
   rmSync(swapOut, { recursive: true, force: true });
-  try { rmdirSync(artifacts); } catch { /* another file's output is in it */ }
 });
 const log = (f: Fixture, ev: string, name?: string) => serverEvents(f).filter((e) => e.ev === ev && (name === undefined || e.name === name));
 
