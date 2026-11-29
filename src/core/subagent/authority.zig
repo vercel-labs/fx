@@ -9,6 +9,7 @@ const types = @import("../shared/types.zig");
 const profiles = @import("../profiles/profiles.zig");
 const started_with_mod = @import("../profiles/started_with.zig");
 const tool_placement = @import("../config/tool_placement.zig");
+const tool_admission = @import("../tooling/tool_admission.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -630,11 +631,7 @@ pub fn decideToolAuthority(
         return .unavailable;
     }
     if (live.permission_mode == .yolo) return .allow;
-    const permission_name = if (target_kind == .command_cwd and
-        std.mem.eql(u8, tool_name, "shell"))
-        "terminal"
-    else
-        tool_name;
+    const permission_name = tool_admission.permissionNameForTool(tool_name, target_kind);
     return switch (try permissions.ruleDecisionFor(
         alloc,
         live.rules,
@@ -941,6 +938,80 @@ test "a session approval lets an asked action run, and never a tool the child la
         ToolAuthorityDecision.deny,
         try decideToolAuthority(alloc, denied, "/tmp/workspace", "write_file", target, .path_create_parent),
     );
+}
+
+test "FXC-2119: decideToolAuthority maps shell run to run_command and shell interact/stop to terminal" {
+    const alloc = std.testing.allocator;
+    const workspace = "/tmp/workspace";
+    const run_target = "/tmp/workspace::echo hello";
+    const cases = [_]struct {
+        label: []const u8,
+        rules: [2]types.PermissionRule,
+        expected_run: ToolAuthorityDecision,
+        expected_terminal: ToolAuthorityDecision,
+    }{
+        .{
+            .label = "allow terminal, deny run_command",
+            .rules = .{
+                .{ .permission = @constCast("terminal"), .pattern = @constCast("*"), .action = .allow },
+                .{ .permission = @constCast("run_command"), .pattern = @constCast("*"), .action = .deny },
+            },
+            .expected_run = .deny,
+            .expected_terminal = .allow,
+        },
+        .{
+            .label = "deny terminal, allow run_command",
+            .rules = .{
+                .{ .permission = @constCast("terminal"), .pattern = @constCast("*"), .action = .deny },
+                .{ .permission = @constCast("run_command"), .pattern = @constCast("*"), .action = .allow },
+            },
+            .expected_run = .allow,
+            .expected_terminal = .deny,
+        },
+        .{
+            .label = "ask terminal, allow run_command",
+            .rules = .{
+                .{ .permission = @constCast("terminal"), .pattern = @constCast("*"), .action = .ask },
+                .{ .permission = @constCast("run_command"), .pattern = @constCast("*"), .action = .allow },
+            },
+            .expected_run = .allow,
+            .expected_terminal = .ask,
+        },
+        .{
+            .label = "allow terminal, ask run_command",
+            .rules = .{
+                .{ .permission = @constCast("terminal"), .pattern = @constCast("*"), .action = .allow },
+                .{ .permission = @constCast("run_command"), .pattern = @constCast("*"), .action = .ask },
+            },
+            .expected_run = .ask,
+            .expected_terminal = .allow,
+        },
+    };
+    for (cases) |case| {
+        var rules = case.rules;
+        const live = LiveAuthority{
+            .generation = 1,
+            .root_id = "root",
+            .tools = &.{"shell"},
+            .integrations = &.{},
+            .rules = .{ .rules = &rules },
+            .grants = &.{},
+            .permission_mode = .ask,
+        };
+        try std.testing.expectEqual(
+            case.expected_run,
+            try decideToolAuthority(alloc, live, workspace, "shell", run_target, .command_cwd),
+        );
+        // shell interact and shell stop both arrive with target_kind = .none
+        try std.testing.expectEqual(
+            case.expected_terminal,
+            try decideToolAuthority(alloc, live, workspace, "shell", "", .none),
+        );
+        try std.testing.expectEqual(
+            case.expected_terminal,
+            try decideToolAuthority(alloc, live, workspace, "shell", "", .none),
+        );
+    }
 }
 
 test "narrowing an MCP view to a profile's servers leaves it whole when an allocation fails" {
