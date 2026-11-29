@@ -137,6 +137,9 @@ jobs:
       - name: Check the import rules along their model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/import_rules/check.sh --ci --base HEAD^1
 
+      - name: Walk planted changes through the import rules driver
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/import_rules/driver.ts --self-check
+
       - name: Check CLI shape
         run: python3 -m scripts.check_cli_shape
 
