@@ -544,8 +544,9 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
     def test_e_labeled_event_and_ci_macos_label_check_stay_intact(self) -> None:
         lines = self._workflow_lines()
         self.assertIn("    types: [opened, synchronize, reopened, labeled]", lines)
-        self.assertIn("ci:macos", lines[46])
-        self.assertIn("MACOS_REQUESTED:", lines[46])
+        requested = [line for line in lines if "MACOS_REQUESTED:" in line]
+        self.assertEqual(1, len(requested))
+        self.assertIn("ci:macos", requested[0])
 
 
 if __name__ == "__main__":
