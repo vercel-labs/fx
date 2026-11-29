@@ -139,6 +139,18 @@ pub const Runtime = struct {
         return true;
     }
 
+    /// Gives back the draft a Ctrl+P model picker flow set aside, dropping
+    /// the flow's query and stage. False when no flow holds a draft.
+    pub fn restoreShortcutModelPickerDraft(self: *Runtime, alloc: Allocator) bool {
+        if (self.model_picker_draft) |*draft| {
+            self.inputResetState().clearCurrent(alloc);
+            draft.restore(alloc, self.composerStashView());
+            self.model_picker_draft = null;
+            return true;
+        }
+        return false;
+    }
+
     /// Sets the person's draft aside so the model picker a card's "Change
     /// model" opens can use the composer as its query box.
     pub fn stashModelPickerDraft(self: *Runtime) void {

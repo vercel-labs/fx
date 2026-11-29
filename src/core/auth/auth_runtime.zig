@@ -2326,7 +2326,7 @@ pub const StatusSnapshot = struct {
             .gemini_api_key => "Gemini API key is unavailable. Set GEMINI_API_KEY; no other credential was selected.",
             .google_subscription => "Google AI Pro or Ultra plan is not signed in; no other credential was selected.",
             .host_managed => automatic_help,
-            .configured => "The configured provider credential is unavailable. Check its auth environment variable in settings.json; no other provider was selected.",
+            .configured => "The configured provider credential is unavailable. Check the connection's auth in ~/.fx/settings.json; no other provider was selected.",
         };
     }
 

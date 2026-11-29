@@ -23,7 +23,7 @@
 (* follow a prefix it was never written after. A crash before the commit   *)
 (* saves nothing, so the resumed session sends what it sent before.        *)
 (*                                                                         *)
-(* Each turn asks for one of Efforts (D105). Every request names the       *)
+(* Each turn asks for one of Efforts (D106). Every request names the       *)
 (* session's first effort, the anchor; a block keeps it and fx's own       *)
 (* summary starts it again. A turn decides once, when it starts, whether   *)
 (* to send an update right before its message, and saves that decision;   *)
@@ -405,7 +405,7 @@ NoDroppedReasoning ==
       Canon(SubSeq(ctx, 1, i - 1), model) = bound[ctx[i].n]
 
 \* A finished turn's saved update never changes, so every later request
-\* sends that turn with the bytes it went out with (D105).
+\* sends that turn with the bytes it went out with (D106).
 FinishedUpdatesStay ==
   [][\A t \in 1..MaxTurns : (t < nextTurn /\ t # open) => updateOf'[t] = updateOf[t]]_vars
 

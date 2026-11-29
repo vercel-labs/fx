@@ -271,6 +271,22 @@ var test_cancel_watcher_waiting: ?*std.Io.Event = null;
 var test_open_poll_ms: ?i64 = null;
 /// Waits `waitForOpen` began while its open still ran.
 var test_open_waits_while_running: std.atomic.Value(u32) = .init(0);
+/// How long a test waits for a wait it expects to begin or end before it fails.
+const test_open_wait_limit_ms: i64 = 3_000;
+const test_open_wait_limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(test_open_wait_limit_ms), .clock = .awake } };
+
+/// Yields until `OpenJob.waitForOpen` began a wait, for at most
+/// `test_open_wait_limit_ms`. Returns whether it began one.
+fn openWaitBeganForTest() bool {
+    const zio = io_mod.getIo();
+    const started = std.Io.Clock.Timestamp.now(zio, .awake);
+    while (test_open_waits_while_running.load(.monotonic) == 0) {
+        if (started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds() >= test_open_wait_limit_ms) return false;
+        // A failed yield only checks the count once more.
+        std.Thread.yield() catch {};
+    }
+    return true;
+}
 
 pub const StreamResult = struct {
     status: std.http.Status,
@@ -3353,10 +3369,13 @@ test "gateway cancel watcher wakes when done is set without finishing its poll" 
     var watcher_waiting: std.Io.Event = .unset;
     test_cancel_watcher_waiting = &watcher_waiting;
     const thread = try spawn_gateway_cancel_watcher(&done, &cancel, null, null, stream);
-    watcher_waiting.waitUncancelable(zio);
+    // A plain test thread is never cancelled, and a timeout leaves the check
+    // below to fail after the watcher is stopped.
+    watcher_waiting.waitTimeout(zio, test_open_wait_limit) catch {};
     const started_ms = io_mod.milliTimestamp();
     done.set(zio);
     thread.join();
+    try std.testing.expect(watcher_waiting.isSet());
     try std.testing.expect(io_mod.milliTimestamp() - started_ms < 1000);
 }
 
@@ -9787,9 +9806,14 @@ const LoopbackGatewayFixture = struct {
         return self.waitForSignal(&self.accept_started, timeout_ms);
     }
 
+    /// Waits until the fixture reached its stage, for at most
+    /// `test_open_wait_limit_ms`. Returns false when the request ended, the
+    /// fixture stopped, or the limit passed first.
     fn waitForStageOrDone(self: *@This(), request_done: *std.atomic.Value(bool)) bool {
-        while (!self.reached_stage.load(.seq_cst)) {
+        var waited_ms: i64 = 0;
+        while (!self.reached_stage.load(.seq_cst)) : (waited_ms += 1) {
             if (request_done.load(.seq_cst) or self.stopping.load(.seq_cst)) return false;
+            if (waited_ms >= test_open_wait_limit_ms) return false;
             sleepBlocking(1);
         }
         return true;
@@ -12919,8 +12943,17 @@ const StuckLookupOpen = struct {
         return client.request(method, uri, options);
     }
 
-    fn waitEntered(self: *StuckLookupOpen) void {
-        while (!self.entered.load(.seq_cst)) io_mod.sleep(std.time.ns_per_ms);
+    /// Waits until the open entered the lookup, for at most
+    /// `test_open_wait_limit_ms`. Returns whether it did.
+    fn waitEntered(self: *StuckLookupOpen) bool {
+        const zio = io_mod.getIo();
+        const started = std.Io.Clock.Timestamp.now(zio, .awake);
+        while (!self.entered.load(.seq_cst)) {
+            if (started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds() >= test_open_wait_limit_ms) return false;
+            // A failed yield only checks once more.
+            std.Thread.yield() catch {};
+        }
+        return true;
     }
 
     /// Waits until the job that runs the open cancelled it.
@@ -12971,7 +13004,9 @@ fn escFromStuckPooledOpen(pool: *http_pool.HttpPool, url: []const u8, stuck: *St
     var cancel_flag = std.atomic.Value(bool).init(false);
     const Esc = struct {
         fn run(lookup: *StuckLookupOpen, flag: *std.atomic.Value(bool)) void {
-            lookup.waitEntered();
+            // Acts even when the lookup never started, so the join ends; the
+            // test's entered check then fails.
+            _ = lookup.waitEntered();
             flag.store(true, .seq_cst);
         }
     };
@@ -12983,6 +13018,7 @@ fn escFromStuckPooledOpen(pool: *http_pool.HttpPool, url: []const u8, stuck: *St
     const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds();
     esc.join();
 
+    try std.testing.expect(stuck.entered.load(.seq_cst));
     try std.testing.expectError(error.Cancelled, result);
     try std.testing.expect(elapsed_ms < 500);
     // The lookup is still stuck, and its job still owns the open.
@@ -12997,6 +13033,9 @@ test "Esc walks away from a pooled open stuck in its lookup, and its job stops t
     const pool = &fixture.pool;
 
     var stuck: StuckLookupOpen = .{};
+    // A failed check still ends the stuck lookup, so the pool's deinit does
+    // not wait on its job forever.
+    errdefer stuck.release.store(true, .seq_cst);
     try escFromStuckPooledOpen(pool, fixture.url, &stuck);
     // The job cancels the open; the lookup sits that out, and the open ends
     // once it returns instead of connecting.
@@ -13013,6 +13052,9 @@ test "a pooled open that connects after the request walked away goes back to the
     const pool = &fixture.pool;
 
     var stuck: StuckLookupOpen = .{ .connect_after_cancel = true };
+    // A failed check still ends the stuck lookup, so the pool's deinit does
+    // not wait on its job forever.
+    errdefer stuck.release.store(true, .seq_cst);
     try escFromStuckPooledOpen(pool, fixture.url, &stuck);
     try stuck.waitCancelled();
     stuck.release.store(true, .seq_cst);
@@ -13153,7 +13195,9 @@ test "waitForOpen returns when the open finishes, not at the next poll" {
     var stuck: StuckLookupOpen = .{};
     const Release = struct {
         fn run(lookup: *StuckLookupOpen) void {
-            lookup.waitEntered();
+            // Acts even when the lookup never started, so the join ends; the
+            // test's entered check then fails.
+            _ = lookup.waitEntered();
             // Holds the open 50 ms. A loop that sleeps the old fixed 2 ms wakes about
             // 25 times in it; a wait the finished open wakes begins once.
             io_mod.sleep(50 * std.time.ns_per_ms);
@@ -13169,10 +13213,68 @@ test "waitForOpen returns when the open finishes, not at the next poll" {
     var opened = try openGatewayRequestBounded(pool, try std.Uri.parse(fixture.url), .{}, stuck.override(), &epoch, &cancel_flag, &reused);
     defer opened.deinit();
     const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds();
+    try std.testing.expect(stuck.entered.load(.seq_cst));
     // Fails a wait that sleeps out the whole 60 s poll.
     try std.testing.expect(elapsed_ms < 5_000);
     // Fails the old loop, which slept a fixed 2 ms and never read the poll hook.
     try std.testing.expect(test_open_waits_while_running.load(.monotonic) <= 3);
+    try waitForOpenJobs(pool);
+}
+
+test "waitForOpen in a cancelled task walks away at once, and the job's thread frees it later" {
+    const Guard = struct {
+        fn run(lookup: *StuckLookupOpen, cancel_returned: *std.Io.Event) void {
+            // Holds the lookup until the cancel returned. A plain thread is never
+            // cancelled, and a cancel that waits for the open times out here and
+            // still releases it, so the elapsed check fails instead of hanging.
+            cancel_returned.waitTimeout(io_mod.getIo(), test_open_wait_limit) catch {};
+            lookup.release.store(true, .seq_cst);
+        }
+    };
+    const poll_ms = 500;
+    const Task = struct {
+        fn run(pool: *http_pool.HttpPool, url: []const u8, lookup: *StuckLookupOpen) anyerror!OpenedRequest {
+            var cancel_flag = std.atomic.Value(bool).init(false);
+            // Ends the wait of code that ignores the cancel, so the test fails
+            // instead of hanging.
+            var epoch = ConnectionSetupEpoch.init(.{ .timeout_ms = 2_000 });
+            var reused = false;
+            return openGatewayRequestBounded(pool, try std.Uri.parse(url), .{}, lookup.override(), &epoch, &cancel_flag, &reused);
+        }
+    };
+    const zio = io_mod.getIo();
+    test_open_poll_ms = poll_ms;
+    defer test_open_poll_ms = null;
+    test_open_waits_while_running.store(0, .monotonic);
+    var fixture: PooledOpenFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const pool = &fixture.pool;
+    var stuck: StuckLookupOpen = .{};
+    var cancel_returned: std.Io.Event = .unset;
+    const guard = try std.Thread.spawn(.{}, Guard.run, .{ &stuck, &cancel_returned });
+    defer {
+        cancel_returned.set(zio);
+        guard.join();
+    }
+
+    var task = try zio.concurrent(Task.run, .{ pool, fixture.url, &stuck });
+    const wait_began = openWaitBeganForTest();
+    const started = std.Io.Clock.Timestamp.now(zio, .awake);
+    // Awaited before any check, so a failed check leaves no task running.
+    var result = task.cancel(zio);
+    defer if (result) |*opened| opened.deinit() else |_| {};
+    const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds();
+    try std.testing.expect(wait_began);
+    try std.testing.expectError(error.Canceled, result);
+    // The cancel ends the wait itself, not the next poll.
+    try std.testing.expect(elapsed_ms < poll_ms);
+    try std.testing.expectEqual(@as(u32, 1), pool.open_jobs.load(.acquire));
+
+    // The job's thread owns the job after the walk-away and frees it once the
+    // lookup ends; the testing allocator, which the pool's client uses,
+    // checks that it did.
+    cancel_returned.set(zio);
     try waitForOpenJobs(pool);
 }
 
@@ -13188,7 +13290,9 @@ test "two hundred Esc presses during stuck lookups leave no job or connection be
 
     const Esc = struct {
         fn run(lookup: *StuckLookupOpen, flag: *std.atomic.Value(bool)) void {
-            lookup.waitEntered();
+            // Acts even when the lookup never started, so the join ends; the
+            // test's entered check then fails.
+            _ = lookup.waitEntered();
             flag.store(true, .seq_cst);
             lookup.release.store(true, .seq_cst);
         }
@@ -13201,6 +13305,7 @@ test "two hundred Esc presses during stuck lookups leave no job or connection be
         var reused = false;
         const result = openGatewayRequestBounded(&pool, try std.Uri.parse(url), .{}, stuck.override(), &epoch, &cancel_flag, &reused);
         esc.join();
+        try std.testing.expect(stuck.entered.load(.seq_cst));
         // Esc and the late open race: the request either walked away or
         // closed what it was handed. Either way it ends cancelled.
         try std.testing.expectError(error.Cancelled, result);
@@ -13288,7 +13393,9 @@ const UnpooledOpenFixture = struct {
 /// Sets the cancel flag once the stuck lookup has started.
 const EscDuringLookup = struct {
     fn run(lookup: *StuckLookupOpen, flag: *std.atomic.Value(bool)) void {
-        lookup.waitEntered();
+        // Acts even when the lookup never started, so the join ends; the
+        // test's entered check then fails.
+        _ = lookup.waitEntered();
         flag.store(true, .seq_cst);
     }
 };
@@ -13309,6 +13416,7 @@ fn escFromStuckUnpooledOpen(fixture: *UnpooledOpenFixture, stuck: *StuckLookupOp
     const elapsed_ms = elapsedMsSince(started);
     esc.join();
 
+    try std.testing.expect(stuck.entered.load(.seq_cst));
     try std.testing.expectError(error.Cancelled, result);
     try std.testing.expect(elapsed_ms < 500);
     // The lookup is still stuck, and its job still owns the open and the
@@ -13428,6 +13536,7 @@ test "Esc during a stuck lookup ends an unpooled gateway request at once" {
     const elapsed_ms = elapsedMsSince(started);
     esc.join();
 
+    try std.testing.expect(stuck.entered.load(.seq_cst));
     try std.testing.expectError(error.Cancelled, result);
     try std.testing.expect(elapsed_ms < 500);
     try stuck.waitCancelled();
@@ -13494,6 +13603,7 @@ test "Esc walks away from a provider POST stuck in its lookup" {
     const elapsed_ms = elapsedMsSince(started);
     esc.join();
 
+    try std.testing.expect(stuck.entered.load(.seq_cst));
     try std.testing.expectError(error.Cancelled, result);
     try std.testing.expect(elapsed_ms < 500);
     try std.testing.expectEqual(@as(u32, 1), own_client_open_jobs.load(.acquire));
@@ -13600,7 +13710,9 @@ test "two hundred Esc presses during stuck unpooled lookups leave no job, client
 
     const Esc = struct {
         fn run(lookup: *StuckLookupOpen, flag: *std.atomic.Value(bool)) void {
-            lookup.waitEntered();
+            // Acts even when the lookup never started, so the join ends; the
+            // test's entered check then fails.
+            _ = lookup.waitEntered();
             flag.store(true, .seq_cst);
             lookup.release.store(true, .seq_cst);
         }
@@ -13614,6 +13726,7 @@ test "two hundred Esc presses during stuck unpooled lookups leave no job, client
         var reused = false;
         const result = openGatewayRequestBounded(null, try std.Uri.parse(fixture.url), .{}, stuck.override(), &epoch, &cancel_flag, &reused);
         esc.join();
+        try std.testing.expect(stuck.entered.load(.seq_cst));
         // Esc and the late open race: the request walked away, or closed what
         // it was handed. Either way it ends cancelled, and whatever the open
         // made is closed.

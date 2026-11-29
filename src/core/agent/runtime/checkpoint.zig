@@ -19,7 +19,7 @@ const version: u16 = 2;
 const naming_version: u16 = 3;
 /// Version 4 has version 3's layout, and its history holds a turn at
 /// execution schema 11 or later (`session_codec.executionUsesNotesSchema`:
-/// D93, D94, D103, D105), so an fx that reads only up to version 3 reports a
+/// D93, D94, D103, D106), so an fx that reads only up to version 3 reports a
 /// newer checkpoint instead of an invalid one.
 const notes_version: u16 = 4;
 /// Version 1 embedded inline image bytes as base64 inside a JSON-only payload.

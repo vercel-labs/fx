@@ -310,7 +310,8 @@ manager:
   `context_note` (D93), `runtime_context` (D94), `toolbox_menu` and
   `toolbox_noted` (D103), `model_call` (D96),
   `mcp_bridge_call` (D99), `cancelled_command` (D100), `subagent_started`
-  (D101), `cancelled_wait` (D102), `turn_effort` (D105), `turn_end` (files
+  (D101), `cancelled_wait` (D102), `opened_record` (D105), `turn_effort`
+  (D106), `turn_end` (files
   and turn summary), `interruption` (reason detail, partial text, command
   refs, origin), `recovery`, `model_recovery` (a model request's recovery
   status, for reading the log), `workspace_capture` (D98) and `continues`.
@@ -2247,6 +2248,20 @@ as it was sent):
   fx's strict reader rejects with the whole session; or the names of the
   turn's last completed wait, which miss a subagent that started or ended
   after it.
+- **D103 Decision:** `forkPoints` (D58) leaves out a turn whose user part
+  a subagent wrote (`author` is `child`): the turn that a subagent's
+  report or message opened. The `/fork` menu then lists only the prompts
+  that the user or a parent agent sent. The turn numbers of the other
+  prompts do not change, so a fork before a later prompt still holds the
+  report's turn. The log saves the author as an `author` item after the
+  user part (`{"by":"child"}`), and a resume reads it back, so the live
+  menu and the resumed menu list the same prompts.
+  **Why:** a report or message is agent output, not a prompt the user
+  wrote, and picking it would put that output back in the input box as
+  if the user had typed it. **Alternative:** filter in the menu by the
+  report and message headers, which would also hide a prompt that the
+  user pasted with such a header, and which a resume could read
+  differently.
 
 Settled for the toolbox menu (2026-11-27, so a resume does not rewrite a
 cached prompt prefix):
@@ -2330,9 +2345,43 @@ cached prompt prefix):
   which adds a snapshot field, an older-snapshot path in verify, and a
   change to `ResumeSnapshot.tla`, for a time one backward scan finds.
 
+Settled for reopened records (2026-11-28, so a resumed row names a saved call
+as the live row did):
+- **D105 Decision:** when a `read_tool_result` call reopens a tool call
+  record that compaction saved (`T<n>`), by its ID, a search of it, or a
+  later page, the turn saves an `opened_record` item right after the call's
+  `tool_result`: `{"call_id":…,"kind":"read","target":"src/client.rs"}`, what
+  the saved call did and the one argument that names it. A resume then reads
+  the call's row as live, `Reopened earlier read of client.rs`.
+  - **Write:** the tool reads the head of the same record, at most 8 KiB, to
+    find the saved call's tool and arguments, and reports the kind and target
+    beside its result; the result the model reads keeps its bytes. The item
+    goes out in the same batch as the `tool_result` it follows, so it takes
+    the session's lock with it (`tests/tla/session/SessionWrite.tla`). Every
+    host saves it. A head with no whole arguments, a call no row names, or a
+    target over 1 KiB saves no item.
+  - **Reading:** the replay gives the item to the turn's `read_tool_result`
+    result of that call. An item it can't read, with a kind it does not
+    know, or one that names no such result of the turn, is left out with a
+    trace line, and the row reads `Reopened an earlier tool call`.
+  - **Older sessions:** a session saved before D105 has no item, so its rows
+    read `Reopened an earlier tool call`; fx reads no record on resume.
+  - **Not in the journal or checkpoints:** their codec rejects a key it
+    does not know, as for D102.
+  - **Older fx:** an fx from before D105 leaves the item out (D17).
+
+  **Why:** the result the model reads holds the record's first line only
+  when the read starts at its first byte, and that line joins every argument
+  into one, so neither a resume nor a later page could name the saved call.
+  **Alternative:** a new field in the `tool_result` piece, which an older
+  fx's strict reader rejects with the whole session; reading the record
+  again on resume, which reads the disk for every reopened record before
+  the transcript shows; or the record's first line alone, which reads `run
+  git log /repo` for a shell call and `ws.ping src` for a search.
+
 Settled for reasoning effort on GPT-6 (2026-11-27, so a changed effort does
 not drop the cached prompt):
-- **D105 Decision:** for a model that takes an effort change as a message
+- **D106 Decision:** for a model that takes an effort change as a message
   (GPT-6 and later, `src/gateway/vercel_model_policy.zig` effortUpdates),
   every request names the session's first effort as its own `reasoning`, and
   a later change goes as an update message right before that turn's user
@@ -2383,7 +2432,7 @@ not drop the cached prompt):
     at the anchor's effort, not the one it asked for (the model's `stale`
     case; `tests/e2e/provider-compaction.test.ts` "a GPT-6 block that keeps
     the running turn's steps leaves the rest of that turn at the anchor,
-    and the next turn decides again (D105)"). The next turn decides
+    and the next turn decides again (D106)"). The next turn decides
     against the block and the kept turns and runs as asked. FXC-1610
     tracks sending the update after the kept steps, which needs a live
     provider check.
@@ -2406,7 +2455,7 @@ not drop the cached prompt):
     least effort. Other models name the turn's effort, as before, and so
     does each request a turn sends to another model: a subagent's request
     that goes on on Claude after a wait gets its own effort and no update.
-  - **Older fx:** an fx from before D105 leaves the `turn_effort` item out
+  - **Older fx:** an fx from before D106 leaves the `turn_effort` item out
     (D17) and names each turn's effort, as it did. It rejects execution
     JSON at schema version 14 (`session_codec.zig`
     parseExecutionMemoryWith), as an fx from before D93, D94 or D103

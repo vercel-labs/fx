@@ -5361,7 +5361,7 @@ fn isResumedRequest(job: QueuedPrompt) bool {
 
 /// The history this turn's requests send: a resumed request leaves out the
 /// resumes a later one replaced. The projection, the turn's effort decision
-/// and the request's effort anchor all read this one (D105).
+/// and the request's effort anchor all read this one (D106).
 fn sentHistory(job: QueuedPrompt) []const HistoryTurn {
     return if (isResumedRequest(job)) session_runtime.withoutSupersededResumes(job.history) else job.history;
 }
@@ -7437,7 +7437,7 @@ fn processQueuedPromptInner(
     }
     // Every save of the turn carries the effort it asked for and the update
     // it decided to send, the prompt's first one included, for a model that
-    // takes effort changes as messages (D105). The turn decides once, here,
+    // takes effort changes as messages (D106). The turn decides once, here,
     // with the same listed efforts the request writer checks. A recovered
     // turn keeps what its first attempt saved.
     if (deps.agent_stream_provider.effortUpdates(job.model)) {
@@ -8906,7 +8906,7 @@ fn processQueuedPromptLoop(
     finalization.captured_runtime_context = runtime_context.captured;
     debug_trace.logf("context", "runtime context saved_copy={} known_update={}", .{ runtime_context.frozen != null, runtime_context.known_update != null });
     // Every request names the session's first effort, and a later change
-    // rides as an update before its turn's message (D105).
+    // rides as an update before its turn's message (D106).
     // It reads the history the turn's decision read (`sentHistory`).
     var effort_anchor: ?types.ReasoningEffort = if (finalization.turn_effort) |asked|
         (try effort_anchor_state.sessionAnchor(arena, sentHistory(initial_job))) orelse asked
@@ -9446,7 +9446,7 @@ fn processQueuedPromptLoop(
             // The anchor and the saved updates go only to a model that takes
             // effort changes as messages: a subagent's request can go on on
             // another model after a wait (`applyContinuedSelection`), and that
-            // model gets its own effort (D105). A resend after a reply cut
+            // model gets its own effort (D106). A resend after a reply cut
             // while it reasoned names its lower effort itself, so that effort
             // applies; the next step names the anchor again. So does a
             // request the recovery module sends again without its updates
@@ -9725,10 +9725,10 @@ fn processQueuedPromptLoop(
                         // The block does not keep the effort the turns it
                         // replaced had set, so a turn with none of its own
                         // steps after it decides again against the new
-                        // history (D105). One whose steps the block kept
+                        // history (D106). One whose steps the block kept
                         // keeps the bytes it sent them with, and runs at the
                         // anchor when its update came from a removed turn,
-                        // which D105 accepts. A changed decision changes the turn's
+                        // which D106 accepts. A changed decision changes the turn's
                         // saved effort piece, so its next save rewrites the
                         // open turn whole (`session_adapter.zig`
                         // streamedPrefix).
@@ -10137,16 +10137,17 @@ fn processQueuedPromptLoop(
             stream_result_set = true;
             noteSettledCall(deps, finalization, &held_live_call, stream_ctx.raw_text.items.len > 0, settledCallRecord(job.provider.label(), gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag));
             const first_failure = streamFailure(stream_result);
+            const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
             const auth_replay = auth_transition.decideAuthReplay(.{
                 .authentication_rejected = first_failure != null and first_failure.?.kind == .unauthorized,
-                .refreshable = if (job.credential_source) |source| credentials.sourceRefreshable(source) else false,
+                .refreshable = renews_on_replay or (if (job.credential_source) |source| credentials.sourceRefreshable(source) else false),
                 .delivery_safe = stream_ctx.interruption_source_or("").len == 0 and
                     !stream_ctx.saw_tool_start and
                     streamCompletion(stream_result).tool_calls.len == 0,
                 .already_replayed = auth_retry_used,
             });
             if (auth_replay == .refresh_and_replay) {
-                if (try renewRejectedCredentialForJob(
+                const renewed = renews_on_replay or try renewRejectedCredentialForJob(
                     deps,
                     std.heap.c_allocator,
                     &job,
@@ -10155,7 +10156,8 @@ fn processQueuedPromptLoop(
                     &owned_refreshed_api_key,
                     &google_sign_in_required,
                     step_ctx,
-                )) {
+                );
+                if (renewed) {
                     auth_retry_used = true;
                     var replay_delivery = runtime_gateway_step.DeliveryCertainty.init();
                     var replay_evidence: runtime_gateway_step.AttemptEvidence = .{};

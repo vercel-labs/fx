@@ -91,6 +91,11 @@ pub fn recordFile(buffer: *RecordFileBuffer, text: []const u8) ?[]const u8 {
     return records.fileName(buffer, records.parseId(text) orelse return null);
 }
 
+/// The tool call a saved `T<n>` record holds, from the first bytes of its
+/// file, or null for any other record or a head cut short.
+pub const RecordedToolCall = summarize.RecordedToolCall;
+pub const recordedToolCall = summarize.recordedToolCall;
+
 /// Searches every saved turn, tool call and earlier compaction, and older
 /// conversation archives, for 1 to `max_search_phrases` phrases. Caller owns
 /// the text.
@@ -163,7 +168,7 @@ pub const Request = struct {
     /// a resume after the compaction sends it too (D103).
     toolbox_menu: ?ToolboxMenu = null,
     /// The effort the conversation's requests named, for a model that takes
-    /// effort changes as messages. A provider block keeps it (D105).
+    /// effort changes as messages. A provider block keeps it (D106).
     reasoning_anchor: ?[]const u8 = null,
 };
 
@@ -504,19 +509,24 @@ fn questionAnswers(arena: Allocator, output: []const u8) Allocator.Error![]const
     return try types.questionAnswers(arena, output) orelse &.{};
 }
 
+/// A caller whose provider binds the reasoning of Anthropic models only. It
+/// sends nothing.
+const AnthropicBinds = struct {
+    fn bindsReasoning(_: *anyopaque, reply_model: []const u8) bool {
+        return std.mem.startsWith(u8, reply_model, "anthropic/");
+    }
+    const vtable: ModelCaller.VTable = .{ .capabilities = undefined, .send = undefined, .binds_reasoning = bindsReasoning };
+    const no_policy: ModelCaller.VTable = .{ .capabilities = undefined, .send = undefined };
+};
+
 test "a kept turn's reasoning counts as bound only when its model's provider binds it" {
-    const Policy = struct {
-        fn bindsReasoning(reply_model: []const u8) bool {
-            return std.mem.startsWith(u8, reply_model, "anthropic/");
-        }
-    };
+    var unused: u8 = 0;
     const caller: ModelCaller = .{
-        .context = undefined,
-        .vtable = undefined,
+        .context = &unused,
+        .vtable = &AnthropicBinds.vtable,
         .model = "google/gemini-3-pro",
         .provider = .gateway,
         .credential_source = null,
-        .binds_reasoning_of = Policy.bindsReasoning,
     };
     const claude: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" }, .parts_json = "[]" };
     const gemini: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "google/gemini-3-pro" }, .parts_json = "[]" };
@@ -533,23 +543,18 @@ test "a kept turn's reasoning counts as bound only when its model's provider bin
     try std.testing.expectEqualStrings("anthropic/claude-fable-5.2", boundReasoningModel(caller, &.{ unbound, bound_step }).?);
     // A caller with no policy counts no other model's reasoning as bound.
     var no_policy = caller;
-    no_policy.binds_reasoning_of = null;
+    no_policy.vtable = &AnthropicBinds.no_policy;
     try std.testing.expect(boundReasoningModel(no_policy, &.{bound_answer}) == null);
 }
 
 test "a finished turn counts as bound when only one of its tool steps holds bound reasoning" {
-    const Policy = struct {
-        fn bindsReasoning(reply_model: []const u8) bool {
-            return std.mem.startsWith(u8, reply_model, "anthropic/");
-        }
-    };
+    var unused: u8 = 0;
     const caller: ModelCaller = .{
-        .context = undefined,
-        .vtable = undefined,
+        .context = &unused,
+        .vtable = &AnthropicBinds.vtable,
         .model = "google/gemini-3-pro",
         .provider = .gateway,
         .credential_source = null,
-        .binds_reasoning_of = Policy.bindsReasoning,
     };
     const claude: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" }, .parts_json = "[]" };
     const gemini: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "google/gemini-3-pro" }, .parts_json = "[]" };

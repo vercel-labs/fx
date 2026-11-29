@@ -24,7 +24,7 @@
 #                                  updates also drops an earlier message           NoDroppedReasoning
 #
 # provider-compaction-effort.cfg is the design with effort changes between
-# turns (D105): each turn saves the update it decided, and a turn whose first
+# turns (D106): each turn saves the update it decided, and a turn whose first
 # request compacts with none of its steps kept decides again. Update messages
 # bind no reasoning (measured live, round 12), so a compaction request that a
 # fallback refuses for its updates goes once more without them.

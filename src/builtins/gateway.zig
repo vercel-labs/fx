@@ -153,7 +153,6 @@ pub const agent_stream_provider = agent_stream_provider_contract.Provider{
     .build_request_fn = buildAgentRequestForProvider,
     .project_replay_fn = vercel_protocol.selectReplayParts,
     .provider_compaction_fn = vercel_model_policy.providerCompaction,
-    .binds_reasoning_fn = vercel_model_policy.bindsReasoning,
     .holds_compaction_block_fn = vercel_protocol.holdsCompactionBlock,
     .effort_updates_fn = vercel_model_policy.effortUpdates,
 };
@@ -206,7 +205,7 @@ pub fn buildAgentRequest(
     provider_options.cache_markers = vercel_model_policy.cacheMarkers(request.model);
     provider_options.single_system_message = vercel_model_policy.singleSystemMessage(request.model);
     // An effort update is an OpenAI message: no other model gets one, even
-    // when the caller left the anchor's options on (D105).
+    // when the caller left the anchor's options on (D106).
     if (!vercel_model_policy.effortUpdates(request.model)) provider_options.effort_updates = null;
 
     if (request.verified_images) |images| {
@@ -385,13 +384,14 @@ fn finalizeAgentRequestBody(
     return identified;
 }
 
-test "the Gateway stream says which replies bind their reasoning, as it says which compact" {
-    const binds = agent_stream_provider.binds_reasoning_fn.?;
+test "the Gateway stream says which replies bind their reasoning from the policy that says which compact" {
+    // One policy answers both, so the two cannot disagree.
+    try std.testing.expect(agent_stream_provider.binds_reasoning_fn == null);
     for ([_][]const u8{ "anthropic/claude-opus-5.1", "openai/gpt-6.1-sol", "google/gemini-3-pro", "anthropic/claude-sonnet-4.5", "xai/grok-4" }) |model| {
-        try std.testing.expectEqual(agent_stream_provider.providerCompaction(model) != null, binds(model));
+        try std.testing.expectEqual(vercel_model_policy.bindsReasoning(model), agent_stream_provider.bindsReasoning(model));
     }
-    try std.testing.expect(binds("anthropic/claude-opus-5.1"));
-    try std.testing.expect(!binds("google/gemini-3-pro"));
+    try std.testing.expect(agent_stream_provider.bindsReasoning("anthropic/claude-opus-5.1"));
+    try std.testing.expect(!agent_stream_provider.bindsReasoning("google/gemini-3-pro"));
 }
 
 test "configured credentials cannot authorize the Gateway transport" {
@@ -443,7 +443,7 @@ test "agent request builder keeps default reasoning silent and emits output limi
     try std.testing.expect(parsed.value.object.get("providerOptions") == null);
 }
 
-test "agent request builder sends effort updates only to a model that takes them (D105)" {
+test "agent request builder sends effort updates only to a model that takes them (D106)" {
     const alloc = std.testing.allocator;
     const effort = shared_types.ReasoningEffort.literal;
     const listed = [_]shared_types.ReasoningEffort{ effort("low"), effort("high") };

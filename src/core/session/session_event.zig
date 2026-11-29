@@ -62,7 +62,7 @@ pub const ConversationRuntimeContext = struct {
     messages: []const []const u8,
 };
 
-/// A turn effort's item data (D105), `{"effort":"low","update":"low"}`: the
+/// A turn effort's item data (D106), `{"effort":"low","update":"low"}`: the
 /// reasoning effort the turn asked for, and the update it sent before its
 /// message, left out for none. Saved for a model that takes effort changes as
 /// messages.
@@ -172,11 +172,14 @@ pub const ConversationToolResult = struct {
     /// Never in the piece, which an older fx reads strictly: a v2 session
     /// saves it as a `subagent_started` item right after it (D101).
     subagent_started: bool = false,
+    /// Never in the piece either: a v2 session saves it as an
+    /// `opened_record` item right after it (D105).
+    opened_record: ?types.OpenedRecord = null,
 
     pub fn jsonStringify(self: ConversationToolResult, writer: *std.json.Stringify) !void {
         try writer.beginObject();
         inline for (@typeInfo(ConversationToolResult).@"struct".field_names) |field_name| {
-            const written = if (comptime std.mem.eql(u8, field_name, "subagent_started"))
+            const written = if (comptime std.mem.eql(u8, field_name, "subagent_started") or std.mem.eql(u8, field_name, "opened_record"))
                 false
             else
                 !std.mem.eql(u8, field_name, "review_feedback") or self.review_feedback;
@@ -297,7 +300,7 @@ pub const ConversationEvent = union(enum) {
     toolbox_noted: types.ToolboxNoted,
     /// The effort a turn asked for, right after its user message. Only a v2
     /// session saves one, as its `turn_effort` item, which an older fx leaves
-    /// out (D17, D105).
+    /// out (D17, D106).
     turn_effort: ConversationTurnEffort,
     /// A settled model call, for Ctrl+O and never for the model. Only a v2
     /// session saves one, as its `model_call` item, which an older fx leaves
@@ -656,7 +659,7 @@ pub fn decodeConversationFrameLeaky(
         return error.InvalidConversationFrame;
     // Every caller reads a v1 log, which never holds a context note, runtime
     // context, toolbox record or turn effort; only a v2 session saves them
-    // (D93, D94, D103, D105).
+    // (D93, D94, D103, D106).
     switch (value.event) {
         .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => return error.InvalidConversationFrame,
         else => {},
@@ -785,7 +788,7 @@ pub fn appendExecutionConversationEvents(
     execution: types.ExecutionMemory,
 ) !void {
     // Right after the user message, where every save of the turn has them,
-    // so a streamed turn keeps the same prefix (D94, D103, D105). The effort
+    // so a streamed turn keeps the same prefix (D94, D103, D106). The effort
     // comes first: the save before the first request has it, but no runtime
     // context yet. The toolbox records follow: the turn has them before its
     // first step captures the runtime context.
@@ -854,6 +857,7 @@ pub fn appendExecutionConversationEvents(
                 .command_process_presentation = result.command_process_presentation,
                 .terminal_action_presentation = result.terminal_action_presentation,
                 .subagent_started = result.subagent_started,
+                .opened_record = result.opened_record,
             } });
         }
         const completed_steps = step_index + 1;

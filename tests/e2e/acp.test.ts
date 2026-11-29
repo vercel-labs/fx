@@ -3329,7 +3329,7 @@ describe("acp: model-independent", () => {
     "ACP effort change on GPT-6 keeps the session's first effort and sends the change as an update",
     async () => {
       // GPT-6 drops its whole prompt cache when the request's own effort
-      // changes (D105).
+      // changes (D106).
       const model = "openai/gpt-6.1-sol";
       const root = createIsolatedRoot("fx-acp-effort-update-");
       const gateway = startFakeGateway(
@@ -8076,6 +8076,157 @@ describe("acp: model-independent", () => {
           await client?.close();
           if (existsSync(pidPath)) await expectMcpProcessExited(pidPath);
           gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      LIVE_TIMEOUT,
+    );
+  }
+
+  // One rule reads the URL of a URL question, in the engine and in core: a URL fx will not open is declined and says why,
+  // and a string that is no URL is refused as unreadable. `127.0.0.2` and `a.localhost` were declined with a form's
+  // words, and `http://example.test/x` was refused as unreadable, before the engine took core's rule.
+  const urlQuestionRows = [
+    { url: "http://example.test/x", kind: "unsafe" },
+    { url: "ftp://example.test/x", kind: "unsafe" },
+    { url: "http://127.0.0.2/x", kind: "unsafe" },
+    { url: "http://a.localhost/x", kind: "unsafe" },
+    { url: "http://%6cocalhost/x", kind: "unsafe" },
+    { url: "https://example.test/x ", kind: "unreadable" },
+    { url: " https://example.test/x", kind: "unreadable" },
+    { url: "https://[::1]\u00a0", kind: "unreadable" },
+    { url: "https://u@example.test/x", kind: "unreadable" },
+    { url: "not a url", kind: "unreadable" },
+    { url: "https://[]/x", kind: "unreadable" },
+    { url: "https://[::1]:foo]", kind: "unreadable" },
+  ] as const;
+  const unsafeNotice = "MCP server 'fixture' asked for input, and fx declined it: the link in it is not a safe web address.";
+  for (const row of urlQuestionRows) {
+    for (const era of ["2026", "2025"] as const) {
+      test(
+        `a ${row.kind} URL question (${JSON.stringify(row.url)}) from a ${era} server is ${row.kind === "unsafe" ? "declined with its true words" : "refused as unreadable"}, and never shown`,
+        async () => {
+          const root = createIsolatedRoot("fx-acp-mcp-url-rule-");
+          const pidPath = join(root.root, "mcp-url-rule.pid");
+          const wirePath = join(root.root, "mcp-url-rule.wire.jsonl");
+          const fixture = era === "2025"
+            ? startLegacyStreamableHttpFixture("2025-11-25", { mode: "elicitation_url", elicitationUrl: row.url, manualUrlCompletion: true })
+            : null;
+          const gateway = startFakeGateway([
+            fakeGatewayToolCall("select_url", "toolbox", { open: MCP_TOOL_NAME }),
+            fakeGatewayToolCall("call_url", "toolbox", { run: MCP_TOOL_NAME, arguments: { text: "url-rule" } }),
+            finalText("URL rule checked"),
+          ]);
+          const directRequests: Array<Record<string, unknown>> = [];
+          try {
+            client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+            await client.request("initialize", { protocolVersion: 1, clientCapabilities: { elicitation: { url: {} } } }, 1);
+            const created = await client.request(
+              "session/new",
+              {
+                cwd: root.workspace,
+                mcpServers: [fixture
+                  ? acpRemoteServer("http", fixture.url, root.workspace)
+                  : acpStdioServer("unused", pidPath, "mrtr_url_required", {
+                    FX_MCP_WIRE_LOG: wirePath,
+                    FX_MCP_EXPECT_ELICITATION: "url",
+                    FX_MCP_ELICITATION_URL: row.url,
+                  })],
+              },
+              2,
+            ) as any;
+            expect(created.error).toBeUndefined();
+            await client.readLine();
+            await client.request("session/set_mode", { modeId: "auto" }, 3);
+            client.setElicitationHandler((params) => {
+              directRequests.push(params);
+              return { action: "accept" };
+            });
+
+            const prompt = await runPrompt(client, "Call the MCP tool that asks for a URL.", TIMEOUT);
+            expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+            // The editor is never asked to open it.
+            expect(directRequests).toHaveLength(0);
+            const texts = prompt.messages
+              .map((message) => message.params?.update)
+              .filter((update) => update?.sessionUpdate === "agent_message_chunk")
+              .map((update) => update.content?.text ?? "");
+            if (row.kind === "unsafe") expect(texts.filter((text) => text.includes(unsafeNotice))).toHaveLength(1);
+            else expect(texts.join("")).not.toContain("fx declined it");
+            // What the server received.
+            if (fixture) {
+              expect(fixture.elicitationResponses).toHaveLength(1);
+              if (row.kind === "unsafe") {
+                expect(fixture.elicitationResponses[0]).toEqual({ jsonrpc: "2.0", id: 9001, result: { action: "decline" } });
+              } else {
+                expect(fixture.elicitationResponses[0]).toMatchObject({ jsonrpc: "2.0", id: 9001, error: { code: -32602 } });
+              }
+            } else {
+              const wire = readFileSync(wirePath, "utf8").trim().split("\n").map((line) => JSON.parse(line).message as Record<string, any>);
+              // No retry: the server is not answered a round fx did not take.
+              expect(wire.filter((message) => message.method === "tools/call")).toHaveLength(1);
+              const toolResult = acpToolResultText(gateway.requests[2]!.body, "call_url");
+              if (row.kind === "unsafe") expect(toolResult).toContain("the server asked for input fx can't give");
+              else expect(toolResult).toContain("the server's answer was malformed");
+            }
+          } finally {
+            await client?.close();
+            if (existsSync(pidPath)) await expectMcpProcessExited(pidPath);
+            gateway.stop();
+            fixture?.stop();
+            rmSync(root.root, { recursive: true, force: true });
+          }
+        },
+        LIVE_TIMEOUT,
+      );
+    }
+  }
+
+  // The same rule reads the URL of a 2025 server's -32042 error: an authority that only looks like an IPv6 literal is
+  // refused, and the editor is never asked to open it.
+  for (const url of ["https://[]/x", "https://[::1]:foo]"]) {
+    test(
+      `a -32042 URL question (${JSON.stringify(url)}) from a 2025-11-25 server is refused as unreadable, and never shown`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-mcp-url-32042-");
+        const fixture = startLegacyStreamableHttpFixture("2025-11-25", {
+          mode: "url_required_error",
+          elicitationUrl: url,
+          urlRequiredOperation: "tools",
+        });
+        const gateway = startFakeGateway([
+          fakeGatewayToolCall("select_url", "toolbox", { open: MCP_TOOL_NAME }),
+          fakeGatewayToolCall("call_url", "toolbox", { run: MCP_TOOL_NAME, arguments: { text: "url-rule" } }),
+          finalText("URL rule checked"),
+        ]);
+        const directRequests: Array<Record<string, unknown>> = [];
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          await client.request("initialize", { protocolVersion: 1, clientCapabilities: { elicitation: { url: {} } } }, 1);
+          const created = await client.request(
+            "session/new",
+            { cwd: root.workspace, mcpServers: [acpRemoteServer("http", fixture.url, root.workspace)] },
+            2,
+          ) as any;
+          expect(created.error).toBeUndefined();
+          await client.readLine();
+          await client.request("session/set_mode", { modeId: "auto" }, 3);
+          client.setElicitationHandler((params) => {
+            directRequests.push(params);
+            return { action: "accept" };
+          });
+          const prompt = await runPrompt(client, "Call the MCP tool that asks for a URL.", TIMEOUT);
+          expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+          expect(directRequests).toHaveLength(0);
+          const texts = prompt.messages
+            .map((message) => message.params?.update)
+            .filter((update) => update?.sessionUpdate === "agent_message_chunk")
+            .map((update) => update.content?.text ?? "");
+          expect(texts.join("")).not.toContain("fx declined it");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          fixture.stop();
           rmSync(root.root, { recursive: true, force: true });
         }
       },
@@ -13193,6 +13344,197 @@ describe("acp: model-independent", () => {
       } finally {
         await client?.close();
         gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP reuses allow_always on a second unanswered subagent shell command",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-unanswered-always-shell-");
+      writeAcpProfile(root.workspace, "runner", {
+        description: "Runs shell commands",
+        tools: ["shell"],
+        permission_mode: "ask",
+      });
+      let childStep = 0;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes('"name":"subagent"')) {
+          childStep++;
+          if (childStep === 1) {
+            return fakeGatewayToolCall("sh1", "shell", { action: "run", command: "printf hello-always" });
+          }
+          if (childStep === 2) {
+            return fakeGatewayToolCall("sh2", "shell", { action: "run", command: "printf hello-always" });
+          }
+          return finalText("CHILD_SHELL_DONE");
+        }
+        if (acpLatestUserIsReport(body)) return finalText("PARENT_DONE");
+        if (body.includes("I wait for your approval to run")) return finalText("LEFT_UNANSWERED");
+        if (body.includes("m_sh")) return finalText("SENT");
+        return fakeGatewayToolCall("m_sh", "subagent", {
+          request: { action: "message", agent: "runner", message: "Run the shell command twice." },
+        });
+      });
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        client.setPermissionOption("allow_always");
+
+        const run = await runPrompt(client, "Delegate two shell runs.", 8_000);
+
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const permissions = run.messages.filter(
+          (message: any) => message.method === "session/request_permission",
+        );
+        expect(permissions).toHaveLength(1);
+        expect(permissions[0]!.params.toolCall.toolCallId).toBe("subagent:runner:sh1");
+        expect(childStep).toBe(3);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP reuses unanswered subagent allow_always grant in main's report turn without stale pointer",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-unanswered-report-grant-");
+      const seedTarget = join(root.workspace, "seed.txt");
+      writeAcpProfile(root.workspace, "runner", {
+        description: "Runs shell commands",
+        tools: ["shell"],
+        permission_mode: "ask",
+      });
+      let childStep = 0;
+      let mainReportShellCalled = false;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes('"name":"subagent"')) {
+          childStep++;
+          if (childStep === 1) {
+            return fakeGatewayToolCall("sh_child", "shell", { action: "run", command: "printf report-grant-test" });
+          }
+          return finalText("CHILD_DONE");
+        }
+        if (body.includes("SEED_GRANT") && !body.includes("DELEGATE_SHELL")) {
+          if (body.includes("seed_write")) return finalText("SEEDED");
+          return fakeGatewayToolCall("seed_write", "write_file", { path: seedTarget, content: "seed\n" });
+        }
+        if (acpLatestUserIsReport(body)) {
+          if (!mainReportShellCalled) {
+            mainReportShellCalled = true;
+            return fakeGatewayToolCall("sh_main_report", "shell", { action: "run", command: "printf report-grant-test" });
+          }
+          return finalText("REPORT_SHELL_DONE");
+        }
+        if (body.includes("I wait for your approval to run")) return finalText("LEFT_UNANSWERED");
+        if (body.includes("m_sh")) return finalText("SENT");
+        return fakeGatewayToolCall("m_sh", "subagent", {
+          request: { action: "message", agent: "runner", message: "Run the shell command." },
+        });
+      });
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        client.setPermissionOption("allow_always");
+
+        const first = await runPrompt(client, "SEED_GRANT", 8_000);
+        expect(first.promptResult.result.stopReason).toBe("end_turn");
+
+        const second = await runPrompt(client, "DELEGATE_SHELL", 8_000);
+        expect(second.promptResult.result.stopReason).toBe("end_turn");
+        const permissions = second.messages.filter(
+          (message: any) => message.method === "session/request_permission",
+        );
+        expect(permissions.map((message: any) => message.params.toolCall.toolCallId)).toEqual([
+          "subagent:runner:sh_child",
+        ]);
+        expect(mainReportShellCalled).toBe(true);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP sends session/request_permission for an unanswered always-loaded MCP tool",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-unanswered-mcp-");
+      const httpFixture = startModernMcpHttpFixture("json");
+      writeAcpProfile(root.workspace, "caller", {
+        description: "Calls MCP tools",
+        permission_mode: "ask",
+      });
+      const childBodies: string[] = [];
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes('"name":"subagent"')) {
+          childBodies.push(body);
+          if (childBodies.length === 1) {
+            return fakeGatewayToolCall("child_mcp_1", "toolbox", {
+              run: "mcp_fixture_echo",
+              arguments: { text: "hello-mcp" },
+            });
+          }
+          return finalText("CHILD_MCP_DONE");
+        }
+        if (acpLatestUserIsReport(body)) return finalText("PARENT_DONE");
+        if (body.includes("I wait for your approval to run")) return finalText("LEFT_UNANSWERED");
+        if (body.includes("m_mcp")) return finalText("SENT");
+        return fakeGatewayToolCall("m_mcp", "subagent", {
+          request: { action: "message", agent: "caller", message: "Call mcp_fixture_echo." },
+        });
+      });
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        await client.request(
+          "session/new",
+          {
+            cwd: root.workspace,
+            mcpServers: [
+              {
+                type: "http",
+                name: "fixture",
+                url: httpFixture.url,
+                headers: [{ name: "X-Workspace", value: "acp" }],
+              },
+            ],
+          },
+          2,
+        );
+        await client.readLine();
+        await client.request("session/set_mode", { modeId: "ask" }, 3);
+        client.setPermissionOption("allow_once");
+
+        const run = await runPrompt(client, "Delegate MCP call.", 8_000);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const permissions = run.messages.filter(
+          (message: any) => message.method === "session/request_permission",
+        );
+        expect(permissions).toHaveLength(1);
+        expect(permissions[0]!.params.toolCall.toolCallId).toBe("subagent:caller:child_mcp_1");
+        expect(childBodies).toHaveLength(2);
+        expect(childBodies[1]!).toContain(MODERN_HTTP_TOOL_RESULT);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        httpFixture.stop();
         rmSync(root.root, { recursive: true, force: true });
       }
     },

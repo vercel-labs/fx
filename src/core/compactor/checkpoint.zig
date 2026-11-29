@@ -209,7 +209,7 @@ pub const ProviderBlock = struct {
     runtime_context: []const []const u8 = &.{},
     /// The effort the compaction request named, for a model that takes
     /// effort changes as messages. Later requests name it too, so the block's
-    /// reasoning stays valid (D105). An older block has none.
+    /// reasoning stays valid (D106). An older block has none.
     reasoning_anchor: ?[]const u8 = null,
 
     /// Leaves out an absent anchor, so a block without one keeps the bytes an
@@ -728,7 +728,7 @@ test "payload checkpoints round trip and render each turn in order, then the ent
     try testing.expect(std.mem.find(u8, text, "\"turn_count\"") == null);
 }
 
-test "a provider block keeps the request effort it was written at, and an older block reads without one (D105)" {
+test "a provider block keeps the request effort it was written at, and an older block reads without one (D106)" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

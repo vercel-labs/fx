@@ -599,7 +599,7 @@ pub fn namesImages(user: session.UserTurn, stored: ?*const StoredImages) bool {
 
 /// Whether `execution` is written as schema 11, 12, 13 or 14, with context
 /// notes (D93), a saved runtime context (D94), a toolbox record (D103) or a
-/// saved turn effort (D105), which an fx from before them rejects. A journal
+/// saved turn effort (D106), which an fx from before them rejects. A journal
 /// event, checkpoint, or snapshot that holds one says so
 /// in its own version, so an older reader reports a newer format instead of
 /// a corrupt one. Matches the choice in `writeExecutionMemoryJsonFrom`.
@@ -1873,7 +1873,7 @@ fn writeExecutionMemoryJsonFrom(
     std.debug.assert(from.tool_steps <= execution.tool_steps.len and from.files <= execution.files.len and from.steering <= execution.steering.len);
     // Version 11 adds `context_notes` (D93), version 12 `runtime_context`
     // (D94), version 13 `toolbox_menu` and `toolbox_noted` (D103) and
-    // version 14 `turn_effort` and `effort_update` (D105). Only an execution
+    // version 14 `turn_effort` and `effort_update` (D106). Only an execution
     // that has them uses them, so one without keeps version 10 and its exact
     // bytes; an older fx rejects each version as it rejects every newer
     // version.
@@ -1955,7 +1955,7 @@ fn executionHasToolbox(execution: session.ExecutionMemory) bool {
 }
 
 /// Whether `execution` holds a saved turn effort, which needs schema version
-/// 14 (D105).
+/// 14 (D106).
 fn executionHasEffort(execution: session.ExecutionMemory) bool {
     return execution.turn_effort != null or execution.effort_update != null;
 }
@@ -2700,7 +2700,7 @@ fn parseExecutionMemoryWith(alloc: Allocator, value: std.json.Value, sources: Im
 }
 
 /// A saved turn effort or update is one effort label, `auto` included, or
-/// null for none (D105).
+/// null for none (D106).
 fn parseOptionalTurnEffort(value: std.json.Value) !?types.ReasoningEffort {
     if (value == .null) return null;
     if (value != .string) return error.InvalidSessionFormat;
@@ -3144,7 +3144,7 @@ fn parseToolResultWith(
             try exactObject(value, &(v4_keys.* ++ [_][]const u8{"tool_image_handle"}))
         else
             try exactObject(value, v4_keys), .extended = true },
-        // Versions 11 (D93), 12 (D94), 13 (D103) and 14 (D105) changed only
+        // Versions 11 (D93), 12 (D94), 13 (D103) and 14 (D106) changed only
         // the execution's keys.
         10, 11, 12, 13, 14 => blk: {
             const keys = v4_keys.* ++ [_][]const u8{"review_feedback"};
@@ -5256,7 +5256,7 @@ test "execution memory codec writes the toolbox menu and noted hash only for a t
     }
 }
 
-test "execution memory codec writes a turn's effort only when the turn saved one (D105)" {
+test "execution memory codec writes a turn's effort only when the turn saved one (D106)" {
     const alloc = std.testing.allocator;
     var captured = [_][]u8{@constCast("Runtime context: permission mode is ask.")};
     const effort = types.ReasoningEffort.literal;
@@ -5359,7 +5359,7 @@ test "execution memory codec writes a turn's effort only when the turn saved one
     }
 }
 
-test "a turn with toolbox records and an effort round-trips at version 14; toolbox alone stays 13 (D103, D105)" {
+test "a turn with toolbox records and an effort round-trips at version 14; toolbox alone stays 13 (D103, D106)" {
     const alloc = std.testing.allocator;
     const effort = types.ReasoningEffort.literal;
     const menu: types.SavedToolboxMenu = .{ .text = @constCast("lead\n- review"), .entries_hash = std.math.maxInt(u64) };
@@ -5419,7 +5419,7 @@ test "a turn with toolbox records and an effort round-trips at version 14; toolb
     }
 }
 
-test "a turn at version 14 reads its tool results back, with or without toolbox records (D105)" {
+test "a turn at version 14 reads its tool results back, with or without toolbox records (D106)" {
     // Version 14 kept the tool result keys of version 13, so a saved turn
     // with an effort and a tool step must resume.
     const alloc = std.testing.allocator;

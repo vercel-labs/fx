@@ -3501,7 +3501,7 @@ fn expectRefusalEndedTurn(hooks: *const FakeAgentRuntimeDeps) !void {
     try std.testing.expect(std.mem.find(u8, hooks.http_detail.?, "Configuration updates are only supported") != null);
 }
 
-test "a GPT-6 request whose effort update the Gateway's fallback refuses goes again once without it, and the next turn sends it again (D105)" {
+test "a GPT-6 request whose effort update the Gateway's fallback refuses goes again once without it, and the next turn sends it again (D106)" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
         .{ .status = .bad_request, .err_body = effort_update_refusal },
@@ -3541,7 +3541,7 @@ test "a GPT-6 request whose effort update the Gateway's fallback refuses goes ag
     try expectBodyContains(&next_gateway, 0, effort_update_low);
 }
 
-test "a GPT-6 request with no effort update that gets the same refusal is not sent again without updates (D105)" {
+test "a GPT-6 request with no effort update that gets the same refusal is not sent again without updates (D106)" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
         .{ .status = .bad_request, .err_body = effort_update_refusal },
@@ -3562,7 +3562,7 @@ test "a GPT-6 request with no effort update that gets the same refusal is not se
     try expectRefusalEndedTurn(&hooks);
 }
 
-test "a GPT-6 request sent again without its effort updates that fails again is not sent a third time (D105)" {
+test "a GPT-6 request sent again without its effort updates that fails again is not sent a third time (D106)" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
         .{ .status = .bad_request, .err_body = effort_update_refusal },
@@ -3683,7 +3683,7 @@ fn runSwitchedSubagentTurn(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, 
     try std.testing.expectEqualStrings(to, gateway.request_models.items[1]);
 }
 
-test "a GPT-6 subagent turn that goes on on Claude sends Claude its own effort and no update (D105)" {
+test "a GPT-6 subagent turn that goes on on Claude sends Claude its own effort and no update (D106)" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
         .{ .status = .forbidden, .err_body = out_of_credits_body },
@@ -3703,7 +3703,7 @@ test "a GPT-6 subagent turn that goes on on Claude sends Claude its own effort a
     try expectBodyNotContains(&gateway, 1, "reasoningEffortUpdate");
 }
 
-test "a Claude subagent turn that goes on on GPT-6 sends its own effort, as before (D105)" {
+test "a Claude subagent turn that goes on on GPT-6 sends its own effort, as before (D106)" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
         .{ .status = .forbidden, .err_body = out_of_credits_body },
@@ -3723,7 +3723,7 @@ test "a Claude subagent turn that goes on on GPT-6 sends its own effort, as befo
     try expectSavedEffort(&hooks, null, null);
 }
 
-test "a GPT-6 subagent turn that goes on on another GPT-6 model keeps the anchor and its update (D105)" {
+test "a GPT-6 subagent turn that goes on on another GPT-6 model keeps the anchor and its update (D106)" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
         .{ .status = .forbidden, .err_body = out_of_credits_body },
@@ -3745,7 +3745,7 @@ test "a GPT-6 subagent turn that goes on on another GPT-6 model keeps the anchor
     try expectSavedEffort(&hooks, "low", "low");
 }
 
-test "a resumed GPT-6 request names the anchor its decision read, without the resume it replaces (D105)" {
+test "a resumed GPT-6 request names the anchor its decision read, without the resume it replaces (D106)" {
     const alloc = std.testing.allocator;
     const model = "openai/gpt-6.1-sol";
     const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 400_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) } }};
@@ -3784,7 +3784,7 @@ test "a resumed GPT-6 request names the anchor its decision read, without the re
     try expectSavedEffort(&hooks, "high", null);
 }
 
-test "a recovered GPT-6 turn sends the update its first attempt saved, not the effort set since (D105)" {
+test "a recovered GPT-6 turn sends the update its first attempt saved, not the effort set since (D106)" {
     const alloc = std.testing.allocator;
     const model = "openai/gpt-6.1-sol";
     const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 400_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) } }};
@@ -3833,7 +3833,7 @@ test "a recovered GPT-6 turn sends the update its first attempt saved, not the e
     try expectSavedEffort(&restored_hooks, "low", "low");
 }
 
-test "a GPT-6 turn whose first request compacts decides its effort again against the new history (D105)" {
+test "a GPT-6 turn whose first request compacts decides its effort again against the new history (D106)" {
     const alloc = std.testing.allocator;
     const model = "openai/gpt-6.1-sol";
     const effort = types.ReasoningEffort.literal;
@@ -11959,6 +11959,63 @@ test "processQueuedPrompt does not retry a second fx login 401" {
     try std.testing.expectEqualStrings("still-stale", gateway.request_api_keys.items[0]);
     try std.testing.expectEqualStrings("fresh-after-401", gateway.request_api_keys.items[1]);
     try std.testing.expectEqual(@as(usize, 2), hooks.credential_refresh_modes.items.len);
+    try std.testing.expectEqual(std.http.Status.unauthorized, hooks.http_status.?);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+}
+
+test "processQueuedPrompt replays a marked 401 once without calling refresh_gateway_credential" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{
+            .status = .unauthorized,
+            .err_body = "{\"error\":{\"message\":\"expired\"}}",
+            .renews_credential_on_replay = true,
+        },
+        .{ .content = "Done." },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.credential_source = .configured;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try std.testing.expectEqualSlices(u8, gateway.request_bodies.items[0], gateway.request_bodies.items[1]);
+    try std.testing.expectEqual(@as(usize, 0), hooks.credential_refresh_modes.items.len);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+}
+
+test "processQueuedPrompt fails on a second marked 401 without calling refresh_gateway_credential" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{
+            .status = .unauthorized,
+            .err_body = "{\"error\":{\"message\":\"expired\"}}",
+            .renews_credential_on_replay = true,
+        },
+        .{
+            .status = .unauthorized,
+            .err_body = "{\"error\":{\"message\":\"still unauthorized\"}}",
+            .renews_credential_on_replay = true,
+        },
+        .{ .content = "must not be requested" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.credential_source = .configured;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 0), hooks.credential_refresh_modes.items.len);
     try std.testing.expectEqual(std.http.Status.unauthorized, hooks.http_status.?);
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
 }
