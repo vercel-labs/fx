@@ -781,6 +781,7 @@ pub fn composeFooterFrame(
                 try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
             }
         } else if (input.picker_kind == .sessions and ctx.session_menu.active) {
+            frame.loading_marker_visible = input.picker_rows > 0 and ctx.session_menu.showsOpening();
             var menu_row_index: u16 = 0;
             while (menu_row_index < input.picker_rows) : (menu_row_index += 1) {
                 var menu_row = try resume_menu_presentation.composeSessionMenuRow(
@@ -1040,7 +1041,7 @@ pub fn composeFooterFrame(
     else if (input.show_picker and input.picker_kind == .fork and ctx.fork_menu.question != null)
         try input_presentation.composeVariantHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, &fork_menu_presentation.question_hint_variants)
     else if (input.show_picker and input.picker_kind == .fork)
-        try input_presentation.composeForkMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending)
+        try input_presentation.composeVariantHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, &fork_menu_presentation.list_hint_variants)
     else if (input.show_picker and input.picker_kind == .agents)
         try input_presentation.composeVariantHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, agents_menu_presentation.hintVariants(ctx.agents_menu))
     else if (input.show_picker and input.picker_kind == .models)

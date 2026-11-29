@@ -2429,6 +2429,10 @@ fn promptPermissionOutcome(
         if (response.decision == .always) .interactive_always else .interactive_once,
         shell_epoch,
     );
+    // A reload call starts its own startup files, so no earlier epoch binds it.
+    if (!shellCallRequestsReload(arena, call)) {
+        outcome = withShellGrantEpoch(outcome, shell_epoch);
+    }
     outcome.auto_review_result = auto_review_result;
     return outcome;
 }
@@ -3206,10 +3210,11 @@ fn shellPathForFailureMessage(arena: Allocator, call: ToolCall) !?[]const u8 {
 /// resolve their `path` argument, command tools resolve `cwd`; each prefers
 /// its own key so a stray extra key cannot misname the argument that failed.
 fn targetPathForFailureMessage(arena: Allocator, call: ToolCall) !?[]const u8 {
-    const args = tool_args.parseToolArgsObject(arena, call.arguments_json) catch |err| switch (err) {
+    const raw = tool_args.parseToolArgsObject(arena, call.arguments_json) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
+    const args = (try tool_args.unwrapRequest(arena, raw)) orelse raw;
     const is_file_tool = permissions.allowsExternalPath(call.name);
     const primary_key: []const u8 = if (is_file_tool) "path" else "cwd";
     const secondary_key: []const u8 = if (is_file_tool) "cwd" else "path";
@@ -3492,6 +3497,30 @@ test "permission target resolution failures encode ampersand in model paths" {
 
     const sym_loop = (try permissionTargetResolutionFailureMessage(arena, file_call, error.SymLinkLoop)).?;
     try std.testing.expectEqualStrings("Cannot resolve path \"/nonexistent_dir/R&amp;D/x\": SymLinkLoop", sym_loop);
+}
+
+test "permission target resolution failure unwraps nested request paths and encodes control bytes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const nested_cmd_call: ToolCall = .{
+        .id = "nested_shell_esc",
+        .name = "shell",
+        .arguments_json = "{\"request\":{\"action\":\"run\",\"command\":\"ls\",\"cwd\":\"/nonexistent_eb47_dir/x\\u001b]0;rd\\u0007\\n\"}}",
+    };
+
+    const not_found = (try permissionTargetResolutionFailureMessage(arena, nested_cmd_call, error.FileNotFound)).?;
+    try std.testing.expect(std.mem.findScalar(u8, not_found, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, not_found, 0x07) == null);
+    try std.testing.expect(std.mem.findScalar(u8, not_found, '\n') == null);
+    try std.testing.expectEqualStrings("Path not found: /nonexistent_eb47_dir/x&#x1b;]0;rd&#x07;&#x0a;", not_found);
+
+    const sym_loop = (try permissionTargetResolutionFailureMessage(arena, nested_cmd_call, error.SymLinkLoop)).?;
+    try std.testing.expectEqualStrings(
+        "Cannot resolve path \"/nonexistent_eb47_dir/x&#x1b;]0;rd&#x07;&#x0a;\": SymLinkLoop",
+        sym_loop,
+    );
 }
 
 test "permission target resolution and outcome report unsupported tty shell to the model" {
@@ -5078,6 +5107,96 @@ test "an always shell answer given after a refresh while the question was open i
     try std.testing.expectEqual(ToolPermissionDecision.always, outcome.decision);
     const stored = try permissions.suggestedSessionGrants(arena, "/tmp/workspace", "run_command", target, .command_cwd, outcome.human_approval.shell_epoch);
     try std.testing.expectEqual(false, permissions.sessionGrantAllowed(stored, "run_command", target));
+}
+
+test "a shell answer keeps the epoch the question was shown under" {
+    shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var recording = RecordingPrompter{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.disabled(),
+    );
+    input.permission_prompter = recording.prompter();
+    const call: ToolCall = .{
+        .id = "once-answer-keeps-epoch",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf approved > marker.txt\"}",
+    };
+
+    const outcome = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+    try std.testing.expectEqual(@as(usize, 1), recording.calls);
+    const authority = outcome.execution_authority orelse return error.TestExpectedAuthority;
+    try std.testing.expectEqual(
+        @as(?u64, shell_snapshot.processOwner().approvalEpoch()),
+        authority.run_command.shell_allowed.grant_epoch,
+    );
+}
+
+test "a fresh always answer after a refresh is kept, not replaced by the old once answer" {
+    shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var asked = RefreshWhileAsked{ .decision = .once, .later = .always };
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.disabled(),
+    );
+    input.permission_prompter = asked.prompter();
+    const call: ToolCall = .{
+        .id = "always-after-once-refresh",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf approved > marker.txt\"}",
+    };
+
+    const outcome = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+    const rechecked = try revalidateLiveActionPermissionOutcome(input, arena, call, .ask, &.{}, .ordinary, outcome.human_approval);
+    try std.testing.expectEqual(@as(usize, 2), asked.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.always, rechecked.decision);
+    try std.testing.expect(rechecked.human_approval.kind == .always);
+    try std.testing.expectEqual(shell_snapshot.processOwner().approvalEpoch(), rechecked.human_approval.shell_epoch);
+}
+
+test "a fresh once answer after a refresh is kept, not replaced by the old always answer" {
+    shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var asked = RefreshWhileAsked{ .decision = .always, .later = .once };
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.disabled(),
+    );
+    input.permission_prompter = asked.prompter();
+    const call: ToolCall = .{
+        .id = "once-after-always-refresh",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf approved > marker.txt\"}",
+    };
+
+    const outcome = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.always, outcome.decision);
+    const rechecked = try revalidateLiveActionPermissionOutcome(input, arena, call, .ask, &.{}, .ordinary, outcome.human_approval);
+    try std.testing.expectEqual(@as(usize, 2), asked.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.once, rechecked.decision);
+    try std.testing.expect(rechecked.human_approval.kind == .once);
+    try std.testing.expectEqual(shell_snapshot.processOwner().approvalEpoch(), rechecked.human_approval.shell_epoch);
 }
 
 const test_review_tool_calls = [_]ToolCall{
