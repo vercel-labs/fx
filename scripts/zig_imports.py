@@ -20,10 +20,13 @@ where <last line> is the line where the call ends, and <target> is the file
 the call imports, as the import graph reader resolves an edge, or the module
 name for a module with no file, such as std.
 
-A folder is given relative to the current folder; a file may be given either
-way. The list exits 2 and names the path when a path does not exist, is a
-symlink or a .zig name that is not a regular file, or holds an import path
-with a quote, a backslash, or a control character, which a line cannot show.
+Each path is relative to the current folder and stays in it, and each of its
+components is checked before anything under it is read. The list exits 2 and
+names the path when a path is empty, does not exist, leaves the current
+folder, has a symlink in it, or is not a regular file or folder, when a folder
+holds a symlink or a .zig name that is not a regular file, or when a file
+holds an import path with a quote, a backslash, or a control character, which
+a line cannot show.
 
 Usage:
   python3 scripts/zig_imports.py [--edges] <path>...
@@ -32,9 +35,7 @@ Usage:
 from __future__ import annotations
 
 import json
-import os
 import pathlib
-import posixpath
 import stat
 import sys
 from collections.abc import Sequence
@@ -44,22 +45,15 @@ import import_graph as reader
 
 
 def files_at(path: str) -> list[str]:
-    """The .zig files at or under `path`: the file itself, or each .zig file
-    in the folder. Raises reader.TreeError for what the reader refuses."""
-    normal = posixpath.normpath(path)
-    try:
-        mode = os.lstat(normal).st_mode
-    except FileNotFoundError:
-        raise reader.TreeError(f"{path}: no such file or folder") from None
-    except OSError as error:
-        raise reader.TreeError(f"{path}: {error.strerror}") from None
+    """The .zig files at or under `path`, a file or folder in the current
+    folder: the file itself, or each .zig file in the folder. Raises
+    reader.TreeError for what the reader refuses."""
+    resolved, mode = reader.checked_path(pathlib.Path(), path)
     if stat.S_ISREG(mode):
-        return [normal]
-    if not stat.S_ISDIR(mode):
-        raise reader.TreeError(f"not a regular file or folder (a symlink, pipe, or device): {path}")
-    if posixpath.isabs(normal) or normal == ".." or normal.startswith("../"):
-        raise reader.TreeError(f"{path}: a folder must be inside the current folder")
-    return reader.zig_files(pathlib.Path(), normal)
+        return [resolved]
+    if stat.S_ISDIR(mode):
+        return reader.zig_files(pathlib.Path(), resolved)
+    raise reader.TreeError(f"not a regular file or folder (a symlink, pipe, or device): {resolved}")
 
 
 def shown_whole(path: str) -> bool:
