@@ -86,14 +86,15 @@ Init ==
 \* The list of clients goes to every client that has the session open.
 RosterOut(c, now) == IF Rules /\ now[c] THEN <<Clients({d \in Conns : now[d]})>> ELSE <<>>
 
-\* A client opens the session (session/new, load, or resume). A waiting
-\* request goes to it first, then the list of clients.
+\* A client opens the session (session/new, load, or resume). It gets the
+\* list of clients, then a request that waits: for a load or resume, fx sends
+\* the list before its response and the request after it.
 Open(c) ==
     /\ ~open[c]
     /\ LET now == [open EXCEPT ![c] = TRUE]
            ask == IF Rules /\ Waiting THEN <<Req(perm.id)>> ELSE <<>>
        IN /\ open' = now
-          /\ chan' = [d \in Conns |-> IF d = c THEN chan[d] \o ask \o RosterOut(d, now)
+          /\ chan' = [d \in Conns |-> IF d = c THEN chan[d] \o RosterOut(d, now) \o ask
                                       ELSE chan[d] \o RosterOut(d, now)]
           /\ sentTo' = IF Rules /\ Waiting THEN sentTo \cup {c} ELSE sentTo
     /\ UNCHANGED <<turn, perm, applied, shown, prompts, sentBy, due, got, roster, cancelIgnored>>
