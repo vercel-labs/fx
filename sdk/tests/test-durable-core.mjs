@@ -1783,6 +1783,105 @@ test("a failed image write rejects a steer before it is sent", async () => {
   await agent.close();
 });
 
+if (durabilityKind === "memory") {
+  test("a steer joins the running turn when the log read in flight as it is stored fails", async () => {
+    const steerText = "keep it short";
+    const steerId = "steer-during-failed-read";
+    // Each log read the turn made, in order.
+    const reads = [];
+    // The next read waits until `failHeldRead` is called, then fails.
+    let holdNextRead = false;
+    let failHeldRead;
+    const failing = new Promise((resolve) => { failHeldRead = resolve; });
+    const base = memory();
+    const durability = {
+      ...base,
+      create() {
+        const backend = base.create();
+        return {
+          ...backend,
+          async session(id) {
+            const log = await backend.session(id);
+            return {
+              ...log,
+              async readSince(cursor) {
+                const read = { failed: false, foundSteer: false };
+                reads.push(read);
+                if (holdNextRead) {
+                  holdNextRead = false;
+                  await failing;
+                  read.failed = true;
+                  throw new Error("the log is unreachable");
+                }
+                const entries = await log.readSince(cursor);
+                read.foundSteer = entries.some(({ entry }) => entry.k === "input" && entry.messageId === steerId);
+                return entries;
+              },
+            };
+          },
+        };
+      },
+    };
+    // The steers the running turn took, as fx's engine takes them.
+    const steers = [];
+    const create = createDurableAgentFactory({
+      harness: () => ({
+        async open(args) {
+          const engine = await scriptedHarness()().open(args);
+          return {
+            ...engine,
+            prompt(input, options) {
+              const turn = engine.prompt(input, options);
+              return {
+                ...turn,
+                async steer(text, id) {
+                  steers.push(text);
+                  await args.store.append({ idempotencyKey: `steer:${id}`, data: encoder.encode("{}"), marks: [{ accepted: id }, { placed: id }] });
+                },
+              };
+            },
+          };
+        },
+      }),
+      defaultDurability: async () => memory(),
+    });
+    const agent = create({ durability });
+    const session = agent.session();
+    const mark = prompted.length;
+    const held = holdStep("steady-0");
+    const turn = session.prompt("steady", { messageId: "steady" });
+    const failAfterTurnReader = async () => { failHeldRead(); };
+    let readers;
+    try {
+      await held.holding;
+      readers = globalThis[Symbol.for("libfx.runningSteerReaders")].get(JSON.stringify([base.create().store, session.id]));
+      assert.equal(readers?.size, 1, "the running turn has one steer reader");
+      // A read through the turn's own reader ends every read in flight, so
+      // the next read is the one the steer starts.
+      const [turnReader] = readers;
+      await turnReader();
+      // steer() calls this right after the turn's reader, which has asked
+      // for one more read by then; the read in flight then fails.
+      readers.add(failAfterTurnReader);
+      holdNextRead = true;
+      const readsBefore = reads.length;
+      await session.steer(steerText, { messageId: steerId });
+      assert.deepEqual(steers, [steerText], "the steer missed the running turn");
+      const readsSinceSteer = reads.slice(readsBefore);
+      assert.equal(readsSinceSteer[0]?.failed, true, "the read the steer started failed");
+      assert.ok(readsSinceSteer.slice(1).some((read) => read.foundSteer), "a read after the failed one applied the steer");
+      held.release();
+      assert.equal((await turn.result).stopReason, "end_turn");
+      await untilIdle(agent);
+      assert.deepEqual(prompted.slice(mark), ["steady"], "the steer ran as no turn of its own");
+    } finally {
+      readers?.delete(failAfterTurnReader);
+      held.release();
+      await agent.close();
+    }
+  });
+}
+
 test("a retried image prompt the log already holds is answered without writing its images again", async () => {
   const fault = {};
   const { agent, seen } = recordingAgent(faultyImages(await durabilityFor(), fault));
