@@ -180,7 +180,7 @@ Spec == Init /\ [][Next]_vars
 \* --- what must hold ---------------------------------------------------
 
 \* Never two tasks alive: the task owns the pending title and the last
-\* label it asked for without a lock.
+\* label fx set, without a lock.
 AtMostOneTask == \A i, j \in Tasks : (Alive(i) /\ Alive(j)) => i = j
 
 \* A waiting title always has a taker: a task that will call take again, or

@@ -200,7 +200,7 @@ pub fn Runtime(comptime App: type) type {
                         .codex => credentials.missing_chatgpt_interactive_credential_message,
                         .grok => credentials.missing_grok_interactive_credential_message,
                         .google => "Google authentication is unavailable.",
-                        .configured => "Configured provider authentication is unavailable. Check settings.json and its environment variable.",
+                        .configured => "Configured provider authentication is unavailable. Check the connection's auth in ~/.fx/settings.json.",
                     },
                 }, true),
                 .failed => |failure| {
@@ -230,7 +230,7 @@ pub fn Runtime(comptime App: type) type {
                     .topic = "auth",
                     .tone = .warning,
                     .body = if (provider == .configured)
-                        "Configured provider authentication is unavailable. Check settings.json and its environment variable."
+                        "Configured provider authentication is unavailable. Check the connection's auth in ~/.fx/settings.json."
                     else if (provider == .google)
                         "Google authentication is unavailable."
                     else if (provider == .grok)
@@ -1786,6 +1786,7 @@ pub fn Runtime(comptime App: type) type {
                     pending.phase = .awaiting_auth;
                     agent.submission.retry_after_auth = app.auth.signInEntryActive();
                     debug_trace.logf("provider", "pending prompt retained after preparation failure", .{});
+                    sign_in_trace.recordPromptWaitsForSignIn(agent, pending.draft.turn_id);
                 }
             }
         }
@@ -2927,6 +2928,30 @@ test "provider preparation waits for prompt adoption and protects admitted promp
     app.agent().submission.pending.?.phase = .awaiting_auth;
     try std.testing.expect(!Runtime(FakeApp).pendingPromptBlocksPreparation(&app, (&app).agent()));
     try std.testing.expect(!Runtime(FakeApp).pendingPromptNeedsAdoption(&app, (&app).agent()));
+}
+
+test "a prompt held after a failed preparation says in /trace that it waits for a sign-in" {
+    var app: TestApp = .{};
+    defer app.deinit();
+    sign_in_trace.reset();
+    defer sign_in_trace.reset();
+    app.agent().submission.pending = .{ .draft = .{ .turn_id = 7, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} } };
+    app.agent().submission.pending.?.phase = .adopted;
+
+    Runtime(TestApp).holdPromptAfterPreparationFailure(&app, (&app).agent());
+
+    try std.testing.expectEqual(.awaiting_auth, app.agent().submission.pending.?.phase);
+    var events: [1]sign_in_trace.Event = undefined;
+    try std.testing.expectEqual(@as(usize, 1), sign_in_trace.snapshot(&events));
+    try std.testing.expectEqualStrings("prompt", events[0].name());
+    try std.testing.expect(events[0].failed);
+    try std.testing.expectEqualStrings("outcome=waits_for_sign_in screen=main turn_id=7", events[0].detail());
+
+    // A prompt that is not held, such as one already queued, records nothing.
+    sign_in_trace.reset();
+    app.agent().submission.pending.?.phase = .queued;
+    Runtime(TestApp).holdPromptAfterPreparationFailure(&app, (&app).agent());
+    try std.testing.expectEqual(@as(usize, 0), sign_in_trace.snapshot(&events));
 }
 
 test "provider switch state machine no-ops rejects busy work and prepares only idle changes" {

@@ -312,7 +312,7 @@ fn countSegmentFiles(io: std.Io, dir: std.Io.Dir) !u64 {
     var count: u64 = 0;
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
-        if (!fr.segment.mayBeRegularFile(entry.kind)) continue;
+        if (fr.segment.regularFileStat(dir, io, entry.name, entry.kind) == null) continue;
         if (std.mem.endsWith(u8, entry.name, ".seg") or std.mem.endsWith(u8, entry.name, ".open")) {
             count += 1;
         }
@@ -342,18 +342,18 @@ fn runRead(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) !void {
     // The summary counts every evicted segment once. The segment files it names are skipped, even if they remain.
     var summary = try fr.gaps.Summary.loadOrFresh(gpa, dir, io);
     defer summary.deinit(gpa);
-    total_torn += summary.totals.torn;
-    total_missing += summary.totals.missing;
-    total_dropped += summary.totals.dropped;
+    total_torn +|= summary.totals.torn;
+    total_missing +|= summary.totals.missing;
+    total_dropped +|= summary.totals.dropped;
     const total_gap_events = summary.totals.events;
     // A summary entry counted as unreadable claims no counts, so it is reported apart from the totals.
     const total_unreadable_gaps = summary.unreadable;
 
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
-        if (!fr.segment.mayBeRegularFile(entry.kind)) continue;
         const parsed = fr.segment.parseSegmentName(entry.name) orelse continue;
         if (summary.skips(parsed.instance, parsed.index)) continue;
+        if (fr.segment.regularFileStat(dir, io, entry.name, entry.kind) == null) continue;
 
         const bytes = try fr.segment.readFileBounded(gpa, dir, io, entry.name, fr.segment.max_file_bytes);
         defer gpa.free(bytes);
@@ -370,12 +370,12 @@ fn runRead(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) !void {
             continue;
         }
 
-        total_frames += res.frames.items.len;
-        total_torn += res.torn.items.len;
-        total_holes += res.holes.items.len;
-        total_missing += res.missing;
-        total_overflowed += res.overflowed;
-        total_dropped += res.dropped;
+        total_frames +|= res.frames.items.len;
+        total_torn +|= res.torn.items.len;
+        total_holes +|= res.holes.items.len;
+        total_missing +|= res.missing;
+        total_overflowed +|= res.overflowed;
+        total_dropped +|= res.dropped;
 
         for (res.frames.items) |frame| {
             if (frame.payload.len < min_payload_bytes) continue;

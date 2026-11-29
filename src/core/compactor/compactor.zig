@@ -91,6 +91,11 @@ pub fn recordFile(buffer: *RecordFileBuffer, text: []const u8) ?[]const u8 {
     return records.fileName(buffer, records.parseId(text) orelse return null);
 }
 
+/// The tool call a saved `T<n>` record holds, from the first bytes of its
+/// file, or null for any other record or a head cut short.
+pub const RecordedToolCall = summarize.RecordedToolCall;
+pub const recordedToolCall = summarize.recordedToolCall;
+
 /// Searches every saved turn, tool call and earlier compaction, and older
 /// conversation archives, for 1 to `max_search_phrases` phrases. Caller owns
 /// the text.
@@ -162,6 +167,13 @@ pub const Request = struct {
     /// The toolbox menu the conversation sends. The checkpoint keeps it, so
     /// a resume after the compaction sends it too (D103).
     toolbox_menu: ?ToolboxMenu = null,
+    /// Compacts every turn into fx's own summary, whatever the size, and asks
+    /// for no provider block: the repair of a session saved with raw turns
+    /// after fx's summary whose reasoning a provider binds
+    /// (`keptReasoningToRefold`, `tests/tla/compaction/ProviderCompaction.tla`
+    /// Refold). The caller sends no conversation, since the conversation
+    /// still holds that reasoning.
+    fold_every_turn: bool = false,
 };
 
 /// Owns everything it points to except the turns it shares with
@@ -197,14 +209,11 @@ pub fn compact(alloc: Allocator, request: Request) !?Result {
     errdefer arena.deinit();
     const out = arena.allocator();
 
-    const chosen = try window.choose(
-        out,
-        request.history,
-        request.active,
-        request.size,
-        .{ .provider = caller.provider, .model = caller.model },
-        trace_ctx,
-    ) orelse {
+    const route: model_provider.ProviderSelection = .{ .provider = caller.provider, .model = caller.model };
+    const chosen = (if (request.fold_every_turn)
+        try window.chooseEverything(out, request.history, request.active, request.size, route)
+    else
+        try window.choose(out, request.history, request.active, request.size, route, trace_ctx)) orelse {
         arena.deinit();
         alloc.destroy(arena);
         return null;
@@ -229,7 +238,7 @@ pub fn compact(alloc: Allocator, request: Request) !?Result {
     var earlier = try earlierFrom(out, request.records, chosen.earlier);
     var turns = try turnsFrom(out, chosen.older, request.append_messages);
     if (turns.len == 0) return error.NothingToCompact;
-    if (caller.bindsReasoning()) {
+    if (caller.bindsReasoning() and !request.fold_every_turn) {
         if (caller.compactsWithProvider()) {
             const provider_window = try window.atTurnStart(out, request.history, request.active, chosen);
             const provider_turns = try turnsFrom(out, provider_window.older, request.append_messages);
@@ -299,14 +308,37 @@ pub fn compact(alloc: Allocator, request: Request) !?Result {
     };
 }
 
+/// The model whose reasoning a raw turn kept right after fx's own summary
+/// still binds, or null. A session fx saved before its summary kept no such
+/// turn holds them; the request after the summary sends that reasoning after
+/// a summary the model never read, and the provider refuses it. Turns written
+/// after the summary are not kept ones (`CompactedSummaryHistoryTurn.kept_turns`).
+/// `binds` answers `modelBindsReasoning(model)` for the route.
+pub fn keptReasoningToRefold(arena: Allocator, history: []const types.HistoryTurn, binds: anytype) !?[]const u8 {
+    var index = history.len;
+    while (index > 0) {
+        index -= 1;
+        const entry = switch (history[index]) {
+            .compacted_summary => |entry| entry,
+            .assistant, .interrupted => continue,
+        };
+        if (!checkpoint.replacesPriorContext(entry.summary)) continue;
+        if ((try checkpoint.providerBlock(arena, entry.summary)) != null) return null;
+        const kept = history[index + 1 ..][0..@min(entry.kept_turns, history.len - index - 1)];
+        return boundReasoningModel(binds, kept);
+    }
+    return null;
+}
+
 /// The first model among `turns`' replies whose provider binds their
-/// reasoning, or null when no reply's reasoning is bound.
-fn boundReasoningModel(caller: ModelCaller, turns: []const types.HistoryTurn) ?[]const u8 {
+/// reasoning, or null when no reply's reasoning is bound. `binds` answers
+/// `modelBindsReasoning(model)`.
+fn boundReasoningModel(binds: anytype, turns: []const types.HistoryTurn) ?[]const u8 {
     for (turns) |turn| {
         const execution = switch (turn) {
             .assistant => |entry| blk: {
                 if (entry.provider_replay) |replay| {
-                    if (caller.modelBindsReasoning(replay.source.model)) return replay.source.model;
+                    if (binds.modelBindsReasoning(replay.source.model)) return replay.source.model;
                 }
                 break :blk entry.execution;
             },
@@ -315,7 +347,7 @@ fn boundReasoningModel(caller: ModelCaller, turns: []const types.HistoryTurn) ?[
         };
         for (execution.tool_steps) |step| {
             const replay = step.provider_replay orelse continue;
-            if (caller.modelBindsReasoning(replay.source.model)) return replay.source.model;
+            if (binds.modelBindsReasoning(replay.source.model)) return replay.source.model;
         }
     }
     return null;
@@ -500,19 +532,24 @@ fn questionAnswers(arena: Allocator, output: []const u8) Allocator.Error![]const
     return try types.questionAnswers(arena, output) orelse &.{};
 }
 
+/// A caller whose provider binds the reasoning of Anthropic models only. It
+/// sends nothing.
+const AnthropicBinds = struct {
+    fn bindsReasoning(_: *anyopaque, reply_model: []const u8) bool {
+        return std.mem.startsWith(u8, reply_model, "anthropic/");
+    }
+    const vtable: ModelCaller.VTable = .{ .capabilities = undefined, .send = undefined, .binds_reasoning = bindsReasoning };
+    const no_policy: ModelCaller.VTable = .{ .capabilities = undefined, .send = undefined };
+};
+
 test "a kept turn's reasoning counts as bound only when its model's provider binds it" {
-    const Policy = struct {
-        fn bindsReasoning(reply_model: []const u8) bool {
-            return std.mem.startsWith(u8, reply_model, "anthropic/");
-        }
-    };
+    var unused: u8 = 0;
     const caller: ModelCaller = .{
-        .context = undefined,
-        .vtable = undefined,
+        .context = &unused,
+        .vtable = &AnthropicBinds.vtable,
         .model = "google/gemini-3-pro",
         .provider = .gateway,
         .credential_source = null,
-        .binds_reasoning_of = Policy.bindsReasoning,
     };
     const claude: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" }, .parts_json = "[]" };
     const gemini: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "google/gemini-3-pro" }, .parts_json = "[]" };
@@ -529,23 +566,18 @@ test "a kept turn's reasoning counts as bound only when its model's provider bin
     try std.testing.expectEqualStrings("anthropic/claude-fable-5.2", boundReasoningModel(caller, &.{ unbound, bound_step }).?);
     // A caller with no policy counts no other model's reasoning as bound.
     var no_policy = caller;
-    no_policy.binds_reasoning_of = null;
+    no_policy.vtable = &AnthropicBinds.no_policy;
     try std.testing.expect(boundReasoningModel(no_policy, &.{bound_answer}) == null);
 }
 
 test "a finished turn counts as bound when only one of its tool steps holds bound reasoning" {
-    const Policy = struct {
-        fn bindsReasoning(reply_model: []const u8) bool {
-            return std.mem.startsWith(u8, reply_model, "anthropic/");
-        }
-    };
+    var unused: u8 = 0;
     const caller: ModelCaller = .{
-        .context = undefined,
-        .vtable = undefined,
+        .context = &unused,
+        .vtable = &AnthropicBinds.vtable,
         .model = "google/gemini-3-pro",
         .provider = .gateway,
         .credential_source = null,
-        .binds_reasoning_of = Policy.bindsReasoning,
     };
     const claude: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" }, .parts_json = "[]" };
     const gemini: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "google/gemini-3-pro" }, .parts_json = "[]" };
@@ -555,6 +587,42 @@ test "a finished turn counts as bound when only one of its tool steps holds boun
     const bound_step: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("q") }, .assistant = @constCast("a"), .provider_replay = gemini, .execution = .{ .tool_steps = &steps } } };
 
     try std.testing.expectEqualStrings("anthropic/claude-fable-5.2", boundReasoningModel(caller, &.{bound_step}) orelse "none");
+}
+
+test "turns fx's own summary kept with reasoning a provider binds are found, and turns written after it are not" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const AnthropicOnly = struct {
+        pub fn modelBindsReasoning(_: @This(), reply_model: []const u8) bool {
+            return std.mem.startsWith(u8, reply_model, "anthropic/");
+        }
+    };
+    const binds: AnthropicOnly = .{};
+    const claude: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "anthropic/claude-sonnet-4.6" }, .parts_json = "[]" };
+    const gemini: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "google/gemini-3-pro" }, .parts_json = "[]" };
+    const signed: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("q") }, .assistant = @constCast("a"), .provider_replay = claude } };
+    const unbound: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("q") }, .assistant = @constCast("a"), .provider_replay = gemini } };
+    const fx_summary = "fx-compactor-v1\n{\"earlier\":\"e\"}";
+    const block = "fx-compactor-v1\n{\"entries\":[],\"used\":[],\"earlier\":\"\",\"turns\":[],\"provider\":{\"provider\":\"gateway\",\"model\":\"anthropic/claude-sonnet-4.6\",\"text\":\"sum\",\"parts_json\":\"[]\",\"kept_turns\":2}}";
+    const summary = struct {
+        fn turn(text: []const u8, kept: usize) types.HistoryTurn {
+            return .{ .compacted_summary = .{ .summary = @constCast(text), .removed_turn_count = 1, .compaction_count = 1, .kept_turns = kept } };
+        }
+    }.turn;
+
+    // Two kept turns Claude signed: found.
+    try std.testing.expectEqualStrings("anthropic/claude-sonnet-4.6", (try keptReasoningToRefold(arena, &.{ summary(fx_summary, 2), unbound, signed, signed }, binds)).?);
+    // Turns written after the summary are not kept ones, even when signed.
+    try std.testing.expect(try keptReasoningToRefold(arena, &.{ summary(fx_summary, 1), unbound, signed }, binds) == null);
+    try std.testing.expect(try keptReasoningToRefold(arena, &.{ summary(fx_summary, 0), signed }, binds) == null);
+    // Kept turns no provider binds, a provider's block, and no summary at
+    // all need nothing.
+    try std.testing.expect(try keptReasoningToRefold(arena, &.{ summary(fx_summary, 2), unbound, unbound }, binds) == null);
+    try std.testing.expect(try keptReasoningToRefold(arena, &.{ summary(block, 2), signed, signed }, binds) == null);
+    try std.testing.expect(try keptReasoningToRefold(arena, &.{ signed, signed }, binds) == null);
+    // A count past the history's end reads what is there.
+    try std.testing.expectEqualStrings("anthropic/claude-sonnet-4.6", (try keptReasoningToRefold(arena, &.{ summary(fx_summary, 9), signed }, binds)).?);
 }
 
 test "a question's result gives the user's answers, not the questions" {

@@ -65,7 +65,7 @@ Only files that end in `.test.ts` at the root of `tests/e2e/` are E2E tests. CI 
 
 Every root `tests/e2e/*.test.ts` file needs these entries in the same change, and removing a file means removing them:
 
-1. A positive integer weight in `tests/e2e/ci-shard-weights.json`. CI splits the files into four shards by weight.
+1. A positive integer weight in `tests/e2e/ci-shard-weights.json`: the file's run time on CI in seconds, rounded. CI splits the files into eight shards by weight.
 2. Exactly one classification in `scripts/pgso/corpus.json`: a training scenario, a verification scenario, or an intentional exclusion with its reason. The repository `AGENTS.md` explains how to choose.
 3. An entry in `tests/e2e/macos-platform-tests.json` when the file branches on `process.platform` or `platform()` being `darwin` or `linux`.
 
@@ -93,6 +93,7 @@ Every TLA+ spec, its TLC checker, the Bun drivers that walk code along a spec, a
 - When a change alters behavior that a spec models, update the spec in the same change and run its checker. CI runs the `sdk/`, `mcp/`, `mcp_host/`, `managed_execution/`, `transcript_window/`, `subagent/`, and `acp/` models, the session-write and live sessions models in `session/`, and their drivers on `main` and on pull requests that change the code they cover (`scripts/detect-ci-need.sh`), the `mcp_call/` model on `main` and on pull requests labeled `ci:tla-mcp-call`, the `recovery/`, `agent_runtime/`, `compaction_progress/`, `acp_eof/`, `web_fetch_dns/`, `terminal_hangup/`, `cli_hangup/`, and `tui_close/` models and their drivers on every pull request (`tui_close/` runs its `design-a`, `design-b`, `mutant-a-early-uninstall`, and `mutant-a-minimal-handler` configs, and its driver drives fx in tmux), the `TerminalLifecycle` design config of `terminal/` on every pull request (it has one terminal; `TerminalLifecycle-full` with two, the `ShellSnapshot` config and the planted mutants stay local), and the `session_title/` model, without its driver, on every pull request; run the others yourself.
 - A new model, checker, or driver gets a row in `tests/tla/README.md`.
 - CI runs the `configured_provider/` model and its drivers only on pull requests labeled `ci:tla-configured-provider` and on a dispatch of `tla-configured-provider.yml`.
+- CI runs the `mods/` model and its driver on `main`, on pull requests labeled `ci:tla-mods`, and on a dispatch of `tla-mods.yml`.
 
 ## Cite tests and specs from `src/`
 

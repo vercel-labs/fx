@@ -20,7 +20,7 @@ on:
         type: string
         default: ""
       pgso_candidate_artifact:
-        description: Qualified PR merge PGSO artifact ID
+        description: Qualified candidate PGSO artifact ID, from a dispatched branch run
         type: string
         default: ""
   push:
@@ -135,26 +135,57 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      # A pull request runs this benchmark only when it changes the shell
+      # tool, the command runner, the fx mcp call bridge the MCP run counts,
+      # the benchmark, or the build. Every push to main runs it.
+      - name: Decide whether this change needs the benchmark
+        id: need
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The pull request merge commit's first parent is the base branch.
+          # --no-renames lists a moved file's old path too, and -z prints every
+          # path unquoted. git writes to a file first, so a git failure stops
+          # the step instead of hiding behind a pipe.
+          names="$RUNNER_TEMP/changed-files"
+          git diff --name-only --no-renames -z HEAD^1 HEAD > "$names"
+          changed="$(tr '\0' '\n' < "$names")"
+          pattern='^(src/tools/shell/|src/core/execution/|src/core/shell_command/|src/core/tooling/|src/core/mcp_host/mcp_call|benchmarks/shell_command_overhead|\.github/workflows/bench\.yml$|build\.zig$|build\.zig\.zon$)'
+          if grep -Eq "$pattern" <<<"$changed"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "No shell tool change; this benchmark runs on main after the merge." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Setup Zig
+        if: steps.need.outputs.run == 'true'
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
           cache-key: bench-ReleaseSafe
 
       - name: Build (ReleaseSafe)
+        if: steps.need.outputs.run == 'true'
         run: zig build -Doptimize=ReleaseSafe
 
       - name: Run shell command overhead benchmark
+        if: steps.need.outputs.run == 'true'
         run: python3 benchmarks/shell_command_overhead.py --binary ./zig-out/bin/fx --output ${{ runner.temp }}/shell-command-overhead --calls 100 --timeout 480
 
       # The 60 ms per-call median budget is provisional, set from local macOS
       # runs. Linux runners use bash as the login shell, so this job measures bash.
       - name: Enforce shell command overhead budget
+        if: steps.need.outputs.run == 'true'
         run: jq -e '.completed == true and .rc_loads == 1 and .per_call_ms.median <= 60 and .total_ms <= (.rc_delay_ms + 100*60 + 1000)' ${{ runner.temp }}/shell-command-overhead/measurements.json
 
       - name: Upload shell command overhead evidence
-        if: always()
+        if: always() && steps.need.outputs.run == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: shell-command-overhead-${{ github.sha }}
@@ -166,13 +197,15 @@ jobs:
           if-no-files-found: warn
 
       - name: Run shell command overhead benchmark (with MCP)
+        if: steps.need.outputs.run == 'true'
         run: python3 benchmarks/shell_command_overhead.py --binary ./zig-out/bin/fx --output ${{ runner.temp }}/shell-command-overhead-with-mcp --calls 100 --timeout 480 --with-mcp
 
       - name: Enforce shell command overhead budget (with MCP)
+        if: steps.need.outputs.run == 'true'
         run: jq -e '.completed == true and .rc_loads == 1 and .per_call_ms.median <= 60 and .total_ms <= (.rc_delay_ms + 100*60 + 1000) and .bridge_registrations == (.calls + 1) and .mcp_owner_starts == 0' ${{ runner.temp }}/shell-command-overhead-with-mcp/measurements.json
 
       - name: Upload shell command overhead evidence (with MCP)
-        if: always()
+        if: always() && steps.need.outputs.run == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: shell-command-overhead-with-mcp-${{ github.sha }}

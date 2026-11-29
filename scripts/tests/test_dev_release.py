@@ -25,6 +25,8 @@ OLD_SHA = "2222222222222222222222222222222222222222"
 # checks) still runs on every push to main, but a dev build does not wait.
 DEV_GATE_JOBS = {
     "zig_mode",
+    "checks",
+    "drivers",
     "build",
     "sdk-wasm",
     "sdk-napi",
@@ -36,6 +38,11 @@ DEV_GATE_JOBS = {
     "e2e",
 }
 
+# How the steps that read dev.json must call curl: fail on an HTTP error
+# (-f), print no progress but print errors (-sS), and give up after 30 s.
+REQUIRED_CURL_ARGS = ("-fsS", "--max-time", "30")
+DEV_JSON_URL = "https://releases.fx.sh/dev.json"
+
 # A fake curl for the steps that read dev.json. It answers each call with the
 # next line of $FAKE_DEV_JSON_ANSWERS and repeats the last line after that.
 # "fail" makes the call fail like a network error.
@@ -45,8 +52,12 @@ import os
 import pathlib
 import sys
 
-if not any(arg.endswith("/dev.json") for arg in sys.argv[1:]):
-    raise SystemExit(f"unexpected curl arguments: {sys.argv[1:]}")
+# curl keeps the last of a repeated option and has --no-<name> and short
+# forms, so only the exact call counts.
+expected = [*json.loads(os.environ["FAKE_CURL_REQUIRED_ARGS"]), os.environ["FAKE_CURL_URL"]]
+if sys.argv[1:] != expected:
+    print(f"fake curl refuses {sys.argv[1:]}: the step must call curl {' '.join(expected)}", file=sys.stderr)
+    raise SystemExit(2)
 answers = pathlib.Path(os.environ["FAKE_DEV_JSON_ANSWERS"]).read_text().split()
 calls_path = pathlib.Path(os.environ["FAKE_CURL_CALLS"])
 calls = int(calls_path.read_text()) if calls_path.exists() else 0
@@ -280,13 +291,17 @@ class DevReleaseStepTests(unittest.TestCase):
             "GITHUB_OUTPUT": str(self.output),
             "FAKE_DEV_JSON_ANSWERS": str(self.root / "answers"),
             "FAKE_CURL_CALLS": str(self.root / "curl_calls"),
+            "FAKE_CURL_REQUIRED_ARGS": json.dumps(REQUIRED_CURL_ARGS),
+            "FAKE_CURL_URL": DEV_JSON_URL,
             "FAKE_GH_DIR": str(self.root),
         }
 
-    def run_step(self, job: str, step: str, answers: list[str], **env: str) -> subprocess.CompletedProcess[str]:
+    def run_step(
+        self, job: str, step: str, answers: list[str], script: str | None = None, **env: str,
+    ) -> subprocess.CompletedProcess[str]:
         (self.root / "answers").write_text("\n".join(answers), encoding="utf-8")
         return subprocess.run(
-            ["bash", "-c", step_script(self.jobs[job], step)],
+            ["bash", "-c", step_script(self.jobs[job], step) if script is None else script],
             env={**self.env, **env},
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -430,6 +445,29 @@ class DevReleaseStepTests(unittest.TestCase):
         result = self.channel([BUILD_SHA])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"sha={OLD_SHA}", self.outputs())
+
+    def test_each_dev_json_read_fails_without_the_required_curl_flags(self) -> None:
+        call = " ".join(("curl", *REQUIRED_CURL_ARGS, DEV_JSON_URL))
+        edits = {
+            "no -f": call.replace("-fsS", "-sS"),
+            "no -S": call.replace("-fsS", "-fs"),
+            "no deadline": call.replace(" --max-time 30", ""),
+            "longer deadline": call.replace("--max-time 30", "--max-time 300"),
+            "later deadline": call.replace(DEV_JSON_URL, f"--max-time 600 {DEV_JSON_URL}"),
+            "short deadline option": call.replace(DEV_JSON_URL, f"-m 600 {DEV_JSON_URL}"),
+            "no-fail": call.replace(DEV_JSON_URL, f"--no-fail {DEV_JSON_URL}"),
+        }
+        for job, step in (("plan", PLAN_STEP), ("publish", CHANNEL_STEP)):
+            script = step_script(self.jobs[job], step)
+            self.assertIn(call, script, f"{step} must call {call}")
+            for edit, wrong in edits.items():
+                with self.subTest(step=step, edit=edit):
+                    self.write_answers({RUNS_PATH: {"workflow_runs": []}})
+                    result = self.run_step(
+                        job, step, [OLD_SHA], script=script.replace(call, wrong),
+                        EVENT_NAME="schedule", BUILD_SHA=BUILD_SHA, REPO="vercel-labs/fx",
+                    )
+                    self.assertIn("fake curl refuses", result.stderr, result.stdout + result.stderr)
 
     def test_channel_falls_back_to_dev_json_without_scheduled_runs(self) -> None:
         self.write_answers({RUNS_PATH: {"workflow_runs": []}})

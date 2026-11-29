@@ -28,7 +28,7 @@ pub fn provider(context: *Context) stream_provider.Provider {
 }
 
 /// Fixed Google catalog; needs no host fetch.
-pub const model_catalog_provider = google_gemini_models.model_catalog_provider;
+pub const model_catalog_provider = google_gemini_models.fixed_model_catalog_provider;
 
 fn buildRequest(_: ?*anyopaque, alloc: Allocator, request: stream_provider.RequestData) anyerror![]u8 {
     return google_gemini.buildRequest(alloc, request);
