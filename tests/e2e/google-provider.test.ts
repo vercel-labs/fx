@@ -255,7 +255,7 @@ describe("Google provider (Gemini API key)", () => {
     expect(f.requests).toHaveLength(1);
     expect(f.requests[0]!.body.model).toBe("gemini-3.8-flash");
     expect(f.requests[0]!.body.generation_config?.thinking_level).toBeUndefined();
-  });
+  }, TIMEOUT);
 
   test("streams text to stdout with required /v1beta/interactions headers and body shape", async () => {
     const f = createGeminiFixture(() => textTurnResponse("Hello from fake Gemini!"));
