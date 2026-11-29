@@ -264,15 +264,17 @@ fn statusStart(width: u16) usize {
 }
 
 /// The width of the status column. It is 22, wide enough for every status but a refused tool list, whose words
-/// are longer: a view with such a row widens the column, for every row, to the longest of those, as far as the
-/// source column after it still fits. Under 64 columns there is no source column, and the status takes the rest.
+/// are longer: a view with such a row widens the column, for every row, to the longest of those, with the loading
+/// marker before them, as far as the source column after it still fits. Under 64 columns there is no source column,
+/// and the status takes the rest.
 fn statusWidth(arena: Allocator, rows: []const menu.Row, width: u16) !usize {
     const start = statusStart(width);
     if (width < 64) return @as(usize, width) -| start;
     var want: usize = 22;
     for (rows) |r| {
         if (r.status.tools_error == null) continue;
-        want = @max(want, (try verbs.runStatusText(arena, r.status)).len);
+        const marker_width = if (loads(r)) row_text.loading_marker_width else 0;
+        want = @max(want, marker_width + (try verbs.runStatusText(arena, r.status)).len);
     }
     // The source column keeps its 7 columns and the 2 before them.
     const room = @as(usize, width) -| start -| (2 + 7);
@@ -959,6 +961,17 @@ test "a server's screen says what fx left out of its tool list, between its stat
         \\
         \\
     ));
+    // A name written with an escape has its own words on the same line.
+    var escaped = gh;
+    escaped.dropped = .{};
+    escaped.dropped.add(.escaped_name, 2);
+    const escaped_rows = [_]menu.Row{.{ .status = escaped, .target = "https://h/mcp" }};
+    var e: Projection = .{ .rows = &escaped_rows, .tools = .{ .ready = &tools } };
+    menu.open(&e.state);
+    _ = menu.press(&e.state, .{ .rows = &escaped_rows }, .enter);
+    const escaped_text = try render(e, 88);
+    defer testing.allocator.free(escaped_text);
+    try testing.expect(std.mem.find(u8, escaped_text, "  left out  2 tools: a name is written with an escape\n") != null);
     // A server that left nothing out has no such line, and its facts are where they were.
     var quiet = gh;
     quiet.dropped = .{};
@@ -1284,6 +1297,40 @@ test "a ready server whose first tools are on their way blinks the marker until 
     defer testing.allocator.free(listed);
     try testing.expect(std.mem.find(u8, listed, "› listing                 ready, 1 tool           profile\n") != null);
     try testing.expect(!p.showsLoading());
+}
+
+test "a loading row with a refused list keeps its whole words where the column has room for them and the marker" {
+    var retry = testStatus("refuse", .ready);
+    retry.tools_error = "the server answered the list with HTTP 503, which is temporary";
+    retry.tools_unavailable = 503;
+    retry.tools_pending = true;
+    var plain = testStatus("plain", .ready);
+    plain.tools = 1;
+    const rows = [_]menu.Row{ .{ .status = plain }, .{ .status = retry } };
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+
+    // Wide, the column grows by the marker too, and the source column stays in line.
+    const wide = try render(p, 120);
+    defer testing.allocator.free(wide);
+    const refuse = rowOfServer(wide, "refuse") orelse return error.TestExpectedRow;
+    if (std.mem.find(u8, refuse, "• ready, tool list unavailable (HTTP 503)") == null)
+        return testing.expectEqualStrings("• ready, tool list unavailable (HTTP 503)", refuse);
+    const plain_line = rowOfServer(wide, "plain") orelse return error.TestExpectedRow;
+    try testing.expectEqual(
+        try std.unicode.utf8CountCodepoints(plain_line[0..std.mem.find(u8, plain_line, "profile").?]),
+        try std.unicode.utf8CountCodepoints(refuse[0..(std.mem.find(u8, refuse, "profile") orelse return error.TestExpectedSource)]),
+    );
+
+    // Where the column has no room for all of it, the fewer words still say it whole, behind the marker.
+    for ([_]u16{ 64, 25, 20 }) |width| {
+        const text = try render(p, width);
+        defer testing.allocator.free(text);
+        const line = rowOfServer(text, "refuse") orelse return error.TestExpectedRow;
+        try testing.expect(std.mem.find(u8, line, "•") != null);
+        try testing.expect(try std.unicode.utf8CountCodepoints(line) <= width);
+        if (width == 64) try testing.expect(std.mem.find(u8, line, "• tool list unavailable (HTTP 503)") != null);
+    }
 }
 
 test "the working marker keeps a loading row inside 20 and 25 columns" {

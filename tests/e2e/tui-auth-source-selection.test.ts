@@ -1588,7 +1588,7 @@ for (const gatewayState of ["absent", "rejected"] as const) {
       await session.sendText("/logout");
       await session.waitForText("Signed out of Codex.", TIMEOUT);
       await openProviderPicker(session);
-      expect(await session.capturePane()).toContain("grok · current");
+      expect(await session.capturePane()).toContain("grok   · current");
       await session.sendKeys("Escape");
       await session.sendKeys("C-u");
       await session.sendText("Use the remaining subscription.");
@@ -1702,9 +1702,9 @@ tmuxTest("provider recovery stays signed out when no replacement is connected", 
   await session.waitForText("Signed out of Codex.", TIMEOUT);
   await openProviderPicker(session);
   const pane = await session.capturePane();
-  expect(pane).not.toContain("codex · current");
+  expect(pane).not.toContain("codex  · current");
   expect(pane).not.toContain("vercel · current");
-  expect(pane).not.toContain("grok · current");
+  expect(pane).not.toContain("grok   · current");
   expect(existsSync(join(home, ".fx", "chatgpt-auth.json"))).toBe(false);
   expect(gateway.requests).toHaveLength(0);
   expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -4325,9 +4325,13 @@ tmuxTest(
     expect(restoredCodex.models.codex).toBe("gpt-5.6-sol");
     expect(chatgptOauth.requests.filter((request) => request.path === "/oauth/authorize"))
       .toHaveLength(authorizeRequestsBeforeRoundTrip);
+    const gatewaySwitches = await scrollbackCount(session, "Switched to Vercel AI Gateway");
     await session.sendText("/logout codex");
     await session.waitForText("Signed out of Codex.", TIMEOUT);
     expect(existsSync(authPath)).toBe(false);
+    // The fallback to the Gateway loads its catalog after the sign-out notice,
+    // and the Status panel shows the provider of the moment it opened.
+    await waitForNewScrollbackText(session, "Switched to Vercel AI Gateway", gatewaySwitches);
     await readStatusPanel(session, TIMEOUT, (panel) => panel.fields.Model === gatewayModelBefore);
     expect(JSON.parse(readFileSync(settingsPath, "utf8")).provider).toBe("gateway");
     chatgptOauth.setModels([
@@ -4946,6 +4950,28 @@ function collapsedText(text: string): string {
   return text.replace(/\s+/g, " ");
 }
 
+/** How many times `text` shows in the session's whole scrollback. A failed
+ * capture reads as empty, which would count 0 and let a later wait take an
+ * old line for a new one, so it fails the test instead. */
+async function scrollbackCount(target: TmuxSession, text: string): Promise<number> {
+  const scrollback = await target.captureFullScrollback();
+  if (scrollback === "") throw new Error(`could not read the scrollback to count ${JSON.stringify(text)}`);
+  return scrollback.split(text).length - 1;
+}
+
+/** Waits until `text` shows more than `seen` times in the scrollback. Count
+ * `seen` before the action that writes `text` again: a line an earlier action
+ * left on screen would satisfy `waitForText` before fx runs this one. */
+async function waitForNewScrollbackText(target: TmuxSession, text: string, seen: number): Promise<void> {
+  const deadline = Date.now() + TIMEOUT;
+  while ((await scrollbackCount(target, text)) <= seen) {
+    if (Date.now() > deadline) {
+      throw new Error(`Timed out waiting for another ${JSON.stringify(text)} after ${seen}:\n${await target.capturePane()}`);
+    }
+    await Bun.sleep(25);
+  }
+}
+
 async function openProviderPicker(pickerSession: TmuxSession): Promise<void> {
   await pickerSession.sendText("/provider");
   await pickerSession.waitForPane(
@@ -5028,7 +5054,7 @@ profileStoredKeyTmuxTest(
       (pane) => pane.includes("saved · saved by fx · current"),
       TIMEOUT,
     );
-    expect(keyColumn).toContain("env · AI_GATEWAY_API_KEY");
+    expect(keyColumn).toContain("env   · AI_GATEWAY_API_KEY");
     await session.sendKeys("Escape");
     await session.sendKeys("C-u");
     await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "stored API key (profile file)");
@@ -5249,8 +5275,12 @@ tmuxTest(
 
     // Acquiring a fresh login needs a signed-out state first; the remembered
     // seeded login would otherwise resolve straight into the team column.
+    const revokedAtFirstLogout = completedRevocations(oauth).length;
     await session.sendText("/logout");
     await session.waitForText("Signed out of fx.", TIMEOUT);
+    // The issuer revocation runs after the local sign-out, off the input loop,
+    // so it finishes before the login's requests are counted.
+    await waitForRevocations(oauth, revokedAtFirstLogout + 2);
     const oauthBase = oauth.requests.length;
     await session.sendText("/login");
     await session.waitForPane(
@@ -5302,8 +5332,9 @@ tmuxTest(
     expect(gateway.requests[3].headers.get("authorization")).toBe(`Bearer ${ACQUIRED_LOGIN_TOKEN}`);
 
     const revokedBefore = completedRevocations(oauth).length;
+    const signOuts = await scrollbackCount(session, "Signed out of fx.");
     await session.sendText("/logout");
-    await session.waitForText("Signed out of fx.", TIMEOUT);
+    await waitForNewScrollbackText(session, "Signed out of fx.", signOuts);
     expect(existsSync(authPath)).toBe(false);
     // The issuer revocation runs after the local sign-out, off the input loop.
     await waitForRevocations(oauth, revokedBefore + 2);
@@ -7088,11 +7119,12 @@ tmuxTest(
       const tokenCallsAfterLogin = grok.tokenCalls();
       await selectEnvKeyCredential(session);
       await session.waitForText("Switched to Vercel AI Gateway", TIMEOUT);
+      const grokSwitches = await scrollbackCount(session, "Switched to Grok subscription with grok-4.20.");
       await openProviderPicker(session);
       await session.sendKeys("Down");
       await session.sendKeys("Down");
       await session.sendKeys("Enter");
-      await session.waitForText("Switched to Grok subscription with grok-4.20.", TIMEOUT);
+      await waitForNewScrollbackText(session, "Switched to Grok subscription with grok-4.20.", grokSwitches);
       await session.sendText("/model");
       const grokCatalog = await session.waitForPane(
         (pane) => pane.includes("Models") && pane.includes("grok-4.20"),
@@ -11189,6 +11221,105 @@ tmuxTest(
     } finally {
       releaseCredits();
     }
+  },
+  60_000,
+);
+
+tmuxTest(
+  "Google Gemini API key setup in /provider switches provider, keeps 0600 key out of screen, and /logout google removes it",
+  async () => {
+    const TEST_GEMINI_KEY = "AIza-e2e-gemini-secret-key-1234";
+    home = mkdtempSync(join(tmpdir(), "fx-tui-google-api-key-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    gateway = startFakeGateway([]);
+
+    session = await startFx(home, stderrPath, gateway);
+    await session.waitForComposer(TIMEOUT);
+
+    await session.sendText("/provider");
+    const providerList = await session.waitForPane(
+      (pane) =>
+        pane.includes("vercel") &&
+        pane.includes("codex") &&
+        pane.includes("grok") &&
+        pane.includes("google · Google (AI Pro or Ultra plan, or Gemini API key)"),
+      TIMEOUT,
+    );
+    expect(providerList).toContain("Google (AI Pro or Ultra plan, or Gemini API key)");
+
+    await session.sendKeys("Down");
+    await session.sendKeys("Down");
+    await session.sendKeys("Down");
+    await session.sendKeys("Enter");
+    const methodList = await session.waitForPane(
+      (pane) =>
+        pane.includes("plan    · Sign in with Google (AI Pro or Ultra)") &&
+        pane.includes("api-key · Gemini API key"),
+      TIMEOUT,
+    );
+    expect(methodList.indexOf("plan    · Sign in with Google (AI Pro or Ultra)")).toBeLessThan(
+      methodList.indexOf("api-key · Gemini API key"),
+    );
+
+    await session.sendKeys("Down");
+    await session.sendKeys("Enter");
+    const pasteStage = await session.waitForPane(
+      (pane) => pane.includes("Paste or type a key") && pane.includes("enter saves"),
+      TIMEOUT,
+    );
+    expect(pasteStage).toContain("enter saves");
+
+    await session.sendLiteralText(TEST_GEMINI_KEY);
+    const maskedStage = await session.waitForPane(
+      (pane) => pane.includes("•".repeat(Math.min(TEST_GEMINI_KEY.length, 32))),
+      TIMEOUT,
+    );
+    expect(maskedStage).not.toContain(TEST_GEMINI_KEY);
+
+    await session.sendKeys("Enter");
+    await session.waitForPane(
+      (pane) =>
+        pane.includes("Gemini API key saved.") &&
+        pane.includes("Switched to Google with gemini-4-hydrogen."),
+      TIMEOUT,
+    );
+
+    const keyPath = join(home, ".fx", "gemini-api-key");
+    expect(existsSync(keyPath)).toBe(true);
+    expect(readFileSync(keyPath, "utf8")).toBe(TEST_GEMINI_KEY);
+    expect(statSync(keyPath).mode & 0o777).toBe(0o600);
+
+    await session.sendText("/provider");
+    const connectedList = await session.waitForPane(
+      (pane) => pane.includes("google · Gemini API key · current"),
+      TIMEOUT,
+    );
+    expect(connectedList).toContain("google · Gemini API key · current");
+    await session.sendKeys("Escape");
+    await session.sendKeys("C-u");
+    await session.waitForPane((pane) => !pane.includes("google · Gemini API key"), TIMEOUT);
+
+    await session.sendText("/model");
+    const modelPicker = await session.waitForPane(
+      (pane) =>
+        pane.includes("Gemini 4 Hydrogen") &&
+        pane.includes("Gemini 4 Neon") &&
+        pane.includes("Gemini 4 Carbon") &&
+        pane.includes("Gemini 3.5 Flash-Lite"),
+      TIMEOUT,
+    );
+    expect(modelPicker).toContain("Google catalog: authenticated with Gemini API key.");
+    await session.sendKeys("Escape");
+    await session.waitForPane((pane) => !pane.includes("esc close"), TIMEOUT);
+
+    const scrollback = await session.captureFullScrollback();
+    expect(scrollback).not.toContain(TEST_GEMINI_KEY);
+
+    await session.sendText("/logout google");
+    await session.waitForText("Signed out of Google.", TIMEOUT);
+    expect(existsSync(keyPath)).toBe(false);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
   60_000,
 );

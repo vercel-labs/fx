@@ -3,6 +3,7 @@ const testing_allocator = @import("testing_allocator.zig");
 const text_utils = @import("text_utils.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const recovery = @import("../recovery/recovery.zig");
+const quiet_notice = @import("../execution/quiet_notice.zig");
 const json_decode = @import("json_decode.zig");
 
 pub const Layout = struct {
@@ -121,6 +122,8 @@ pub const CredentialSource = enum {
     stored_key,
     chatgpt_subscription,
     grok_subscription,
+    gemini_api_key,
+    google_subscription,
     host_managed,
     configured,
 };
@@ -1328,7 +1331,41 @@ pub const PersistedToolResult = struct {
     /// A `subagent` message that made a new subagent, which a v2 session
     /// saves as an item of its own beside the result (D101).
     subagent_started: bool = false,
+    /// What the saved call a `read_tool_result` call reopened did, which a v2
+    /// session saves as an item of its own beside the result (D105). Owned.
+    opened_record: ?OpenedRecord = null,
 };
+
+/// What the saved tool call a `read_tool_result` call reopened by its record
+/// ID did, read from the record's head when the call ran, so its row can say
+/// it the same way live and after a resume (D105). The model never sees it.
+pub const OpenedRecord = struct {
+    kind: Kind,
+    /// The one argument that names the saved call, such as the path it read
+    /// or the command it ran, as the call sent it.
+    target: []const u8,
+
+    pub const Kind = enum { read, search, run, fetch, edit, write, mcp };
+
+    /// The most bytes of a target fx saves; a call named by more gets no
+    /// record name.
+    pub const max_target_bytes = 1024;
+
+    /// Whether fx saves `target`, and reads it back on resume.
+    pub fn validTarget(target: []const u8) bool {
+        return target.len > 0 and target.len <= max_target_bytes and std.unicode.utf8ValidateSlice(target);
+    }
+};
+
+/// The caller owns the copy; free it with `freeOpenedRecord`.
+pub fn dupeOpenedRecord(alloc: std.mem.Allocator, record: ?OpenedRecord) !?OpenedRecord {
+    const value = record orelse return null;
+    return .{ .kind = value.kind, .target = try alloc.dupe(u8, value.target) };
+}
+
+pub fn freeOpenedRecord(alloc: std.mem.Allocator, record: ?OpenedRecord) void {
+    if (record) |value| alloc.free(value.target);
+}
 
 pub const CommandOutputReplayDescriptor = struct {
     handle: []const u8,
@@ -1437,6 +1474,10 @@ pub const deferred_tool_result_output = "Not executed";
 pub const context_deferred_tool_result_output = "Scoped project instructions were added before execution. Review them and reissue this tool call if it is still appropriate.";
 pub const context_deferred_tool_status_label = "Reading project instructions before continuing:";
 pub const scoped_instructions_pending_tool_result_output = "Not executed: new scoped project instructions apply to this path. Reissue this tool call so fx can load them before execution.";
+pub const target_changed_tool_result_output = "Not executed: the target of this call changed after this step was prepared. Reissue the call to run it on the current target.";
+pub const target_unavailable_tool_result_output = "Not executed: the target of this call was deleted or can no longer be resolved after this step was prepared. Reissue the call if you still want to run it.";
+pub const file_mutation_target_changed_tool_result_output = "Not executed: the file target of this mutation changed after this step was prepared. Reissue the call to prepare and run it on the current target.";
+pub const non_file_mutation_tool_result_output = "Not executed: this tool does not use built-in file-mutation target verification.";
 
 pub fn isContextDeferredToolResult(result: PersistedToolResult) bool {
     return result.status == .failure and
@@ -1447,7 +1488,11 @@ pub fn isDeferredToolResult(result: PersistedToolResult) bool {
     return result.status == .failure and
         (std.mem.eql(u8, result.output, deferred_tool_result_output) or
             std.mem.eql(u8, result.output, context_deferred_tool_result_output) or
-            std.mem.eql(u8, result.output, scoped_instructions_pending_tool_result_output));
+            std.mem.eql(u8, result.output, scoped_instructions_pending_tool_result_output) or
+            std.mem.eql(u8, result.output, target_changed_tool_result_output) or
+            std.mem.eql(u8, result.output, target_unavailable_tool_result_output) or
+            std.mem.eql(u8, result.output, file_mutation_target_changed_tool_result_output) or
+            std.mem.eql(u8, result.output, non_file_mutation_tool_result_output));
 }
 
 test "persisted deferred tool result classifier is exact" {
@@ -1491,6 +1536,45 @@ test "persisted deferred tool result classifier is exact" {
     result.status = .success;
     result.output = @constCast(scoped_instructions_pending_tool_result_output);
     try std.testing.expect(!isDeferredToolResult(result));
+
+    result.status = .failure;
+    for ([_][]const u8{
+        target_changed_tool_result_output,
+        target_unavailable_tool_result_output,
+        file_mutation_target_changed_tool_result_output,
+        non_file_mutation_tool_result_output,
+    }) |output| {
+        result.output = @constCast(output);
+        try std.testing.expect(isDeferredToolResult(result));
+        try std.testing.expect(!isContextDeferredToolResult(result));
+    }
+
+    result.status = .success;
+    result.output = @constCast(target_changed_tool_result_output);
+    try std.testing.expect(!isDeferredToolResult(result));
+}
+
+test "mid-step target freshness reasons stay true for both internal and external changes" {
+    try std.testing.expectEqualStrings(
+        "Not executed: the target of this call changed after this step was prepared. Reissue the call to run it on the current target.",
+        target_changed_tool_result_output,
+    );
+    try std.testing.expectEqualStrings(
+        "Not executed: the target of this call was deleted or can no longer be resolved after this step was prepared. Reissue the call if you still want to run it.",
+        target_unavailable_tool_result_output,
+    );
+    try std.testing.expectEqualStrings(
+        "Not executed: the file target of this mutation changed after this step was prepared. Reissue the call to prepare and run it on the current target.",
+        file_mutation_target_changed_tool_result_output,
+    );
+    for ([_][]const u8{
+        target_changed_tool_result_output,
+        target_unavailable_tool_result_output,
+        file_mutation_target_changed_tool_result_output,
+    }) |output| {
+        try std.testing.expect(std.mem.startsWith(u8, output, "Not executed: "));
+        try std.testing.expect(std.mem.find(u8, output, "an earlier call in this step") == null);
+    }
 }
 
 pub const ToolResultMemory = struct {
@@ -1519,6 +1603,8 @@ pub const ToolResultMemory = struct {
     /// A `subagent` message that made a new subagent, so its row reads
     /// "Started" rather than "Messaged". The model never sees it.
     subagent_started: bool = false,
+    /// What the saved call a `read_tool_result` call reopened did (D105).
+    opened_record: ?OpenedRecord = null,
     /// Where an admitted shell command ran, when admission placed it.
     /// Live memory only; saved sessions never write it (R3.5).
     command_placement: ?CommandPlacement = null,
@@ -1530,6 +1616,7 @@ pub const ToolResultMemory = struct {
 pub const QuietCrossing = struct {
     command: []const u8,
     quiet_ms: u64,
+    activity: quiet_notice.Activity = .{},
 };
 
 pub const ToolExecutionStep = struct {
@@ -1884,9 +1971,11 @@ pub fn dupeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
         null;
     errdefer if (command_output_replay) |replay| freeCommandOutputReplay(alloc, replay);
     const quiet_crossing: ?QuietCrossing = if (memory.quiet_crossing) |crossing|
-        .{ .command = try alloc.dupe(u8, crossing.command), .quiet_ms = crossing.quiet_ms }
+        .{ .command = try alloc.dupe(u8, crossing.command), .quiet_ms = crossing.quiet_ms, .activity = crossing.activity }
     else
         null;
+    errdefer if (quiet_crossing) |crossing| alloc.free(crossing.command);
+    const opened_record = try dupeOpenedRecord(alloc, memory.opened_record);
     return .{
         .review_feedback = memory.review_feedback,
         .tool_images = tool_images,
@@ -1903,6 +1992,7 @@ pub fn dupeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
         .terminal_action_presentation = memory.terminal_action_presentation,
         .quiet_crossing = quiet_crossing,
         .subagent_started = memory.subagent_started,
+        .opened_record = opened_record,
         .command_placement = memory.command_placement,
     };
 }
@@ -1917,6 +2007,7 @@ pub fn freeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
     if (memory.committed_file_presentation) |presentation| freeCommittedFilePresentation(alloc, presentation);
     if (memory.command_output_replay) |replay| freeCommandOutputReplay(alloc, replay);
     if (memory.quiet_crossing) |crossing| alloc.free(crossing.command);
+    freeOpenedRecord(alloc, memory.opened_record);
 }
 
 test "dupeToolResultMemory copies survive teardown of every source allocation" {
@@ -4028,6 +4119,8 @@ fn dupePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolResult
     errdefer if (command_output_replay) |replay| freeCommandOutputReplay(alloc, replay);
     const tool_image_handle = if (result.tool_image_handle) |handle| try alloc.dupe(u8, handle) else null;
     errdefer if (tool_image_handle) |handle| alloc.free(handle);
+    const opened_record = try dupeOpenedRecord(alloc, result.opened_record);
+    errdefer freeOpenedRecord(alloc, opened_record);
     const tool_images = try dupeToolImages(alloc, result.tool_images);
     return .{
         .tool_images = tool_images,
@@ -4050,6 +4143,7 @@ fn dupePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolResult
         .command_process_presentation = result.command_process_presentation,
         .terminal_action_presentation = result.terminal_action_presentation,
         .subagent_started = result.subagent_started,
+        .opened_record = opened_record,
     };
 }
 
@@ -4066,6 +4160,7 @@ pub fn freePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolRe
         freeCommittedFilePresentation(alloc, presentation);
     }
     if (result.command_output_replay) |replay| freeCommandOutputReplay(alloc, replay);
+    freeOpenedRecord(alloc, result.opened_record);
 }
 
 pub fn dupeCommandOutputReplay(

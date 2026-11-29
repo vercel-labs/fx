@@ -61,9 +61,34 @@ fn field(value: std.json.Value, name: []const u8) ?std.json.Value {
     return value.object.get(name);
 }
 
-fn stringField(value: std.json.Value, name: []const u8) ?[]const u8 {
-    const found = field(value, name) orelse return null;
-    return if (found == .string) found.string else null;
+/// Returns the field `field_name` of `value`, which is parsed from `file_name`. A missing field
+/// prints both names before the test fails, so the failure says what to fix.
+fn requireField(value: std.json.Value, file_name: []const u8, field_name: []const u8) !std.json.Value {
+    return field(value, field_name) orelse {
+        std.debug.print("{s} is missing field {s}\n", .{ file_name, field_name });
+        return error.TestUnexpectedResult;
+    };
+}
+
+/// Like `requireField`, and also fails when the field is not a string.
+fn requireStringField(value: std.json.Value, file_name: []const u8, field_name: []const u8) ![]const u8 {
+    const found = try requireField(value, file_name, field_name);
+    if (found != .string) {
+        std.debug.print("{s} field {s} is not a string\n", .{ file_name, field_name });
+        return error.TestUnexpectedResult;
+    }
+    return found.string;
+}
+
+test "requireField and requireStringField fail on a missing field, a non-object, and a non-string" {
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"text\": \"x\", \"count\": 1}", .{});
+    defer parsed.deinit();
+    try std.testing.expect((try requireField(parsed.value, "test.json", "count")) == .integer);
+    try std.testing.expectEqualStrings("x", try requireStringField(parsed.value, "test.json", "text"));
+    try std.testing.expectError(error.TestUnexpectedResult, requireField(parsed.value, "test.json", "missing"));
+    try std.testing.expectError(error.TestUnexpectedResult, requireField(.null, "test.json", "text"));
+    try std.testing.expectError(error.TestUnexpectedResult, requireStringField(parsed.value, "test.json", "count"));
+    try std.testing.expectError(error.TestUnexpectedResult, requireStringField(parsed.value, "test.json", "missing"));
 }
 
 /// Reports whether `values` is an object with `want` among its string values. ACP's `meta.json`
@@ -142,17 +167,18 @@ test "ACP's method lists are version 1 and the unstable list includes every stab
     const unstable = try parseSpecFile(acp_meta_unstable);
     defer unstable.deinit();
 
-    for ([_]std.json.Value{ stable.value, unstable.value }) |meta| {
-        const version = field(meta, "version") orelse return error.TestUnexpectedResult;
-        try std.testing.expect(version == .integer and version.integer == 1);
-    }
-    try std.testing.expect(hasStringValue(field(stable.value, "agentMethods") orelse .null, "session/prompt"));
-    try std.testing.expect(hasStringValue(field(stable.value, "clientMethods") orelse .null, "session/update"));
+    const stable_version = try requireField(stable.value, acp_meta.path, "version");
+    try std.testing.expect(stable_version == .integer and stable_version.integer == 1);
+    const unstable_version = try requireField(unstable.value, acp_meta_unstable.path, "version");
+    try std.testing.expect(unstable_version == .integer and unstable_version.integer == 1);
+    try std.testing.expect(hasStringValue(try requireField(stable.value, acp_meta.path, "agentMethods"), "session/prompt"));
+    try std.testing.expect(hasStringValue(try requireField(stable.value, acp_meta.path, "clientMethods"), "session/update"));
 
     for ([_][]const u8{ "agentMethods", "clientMethods", "protocolMethods" }) |list| {
-        const stable_list = field(stable.value, list) orelse return error.TestUnexpectedResult;
-        const unstable_list = field(unstable.value, list) orelse return error.TestUnexpectedResult;
+        const stable_list = try requireField(stable.value, acp_meta.path, list);
+        const unstable_list = try requireField(unstable.value, acp_meta_unstable.path, list);
         try std.testing.expect(stable_list == .object);
+        try std.testing.expect(unstable_list == .object);
         for (stable_list.object.values()) |method| {
             try std.testing.expect(method == .string);
             if (!hasStringValue(unstable_list, method.string)) {
@@ -169,8 +195,8 @@ test "the unstable ACP schema includes every stable type" {
     const unstable = try parseSpecFile(acp_schema_unstable);
     defer unstable.deinit();
 
-    const stable_defs = field(stable.value, "$defs") orelse return error.TestUnexpectedResult;
-    const unstable_defs = field(unstable.value, "$defs") orelse return error.TestUnexpectedResult;
+    const stable_defs = try requireField(stable.value, acp_schema.path, "$defs");
+    const unstable_defs = try requireField(unstable.value, acp_schema_unstable.path, "$defs");
     try std.testing.expect(stable_defs == .object and unstable_defs == .object);
     try std.testing.expect(stable_defs.object.count() > 0);
     for (stable_defs.object.keys()) |name| {
@@ -187,11 +213,11 @@ test "sh-fx.schema.json uses the JSON Schema draft of ACP's schema" {
     const fx = try parseSpecFile(fx_schema);
     defer fx.deinit();
 
-    const acp_draft = stringField(acp.value, "$schema") orelse return error.TestUnexpectedResult;
-    const fx_draft = stringField(fx.value, "$schema") orelse return error.TestUnexpectedResult;
+    const acp_draft = try requireStringField(acp.value, acp_schema.path, "$schema");
+    const fx_draft = try requireStringField(fx.value, fx_schema.path, "$schema");
     try std.testing.expectEqualStrings(acp_draft, fx_draft);
 
-    const fx_defs = field(fx.value, "$defs") orelse return error.TestUnexpectedResult;
+    const fx_defs = try requireField(fx.value, fx_schema.path, "$defs");
     try std.testing.expect(fx_defs == .object);
 }
 
@@ -212,6 +238,9 @@ test "isMethodName accepts the documented method names and rejects others" {
         "_sh.fx/session/steer/",
         "_sh.fx/session/2steer",
         "_sh.fx/a/b/c",
+        "",
+        "_sh.fx/s\u{e9}ssion/steer",
+        "_sh.fx/session/steer\n",
     }) |name| try std.testing.expect(!isMethodName(name));
 }
 
@@ -227,13 +256,16 @@ test "isKeyName accepts the documented key names and rejects others" {
         "sh.fx/a/b",
         "fx/steering",
         "sh.fx/2steering",
+        "",
+        "sh.fx/st\u{e9}ering",
+        "sh.fx/steering\n",
     }) |name| try std.testing.expect(!isKeyName(name));
 }
 
 test "the name patterns in sh-fx.schema.json equal this file's pattern constants" {
     const parsed = try parseSpecFile(fx_schema);
     defer parsed.deinit();
-    const defs = field(parsed.value, "$defs") orelse return error.TestUnexpectedResult;
+    const defs = try requireField(parsed.value, fx_schema.path, "$defs");
 
     for ([_]struct { type_name: []const u8, pattern: []const u8 }{
         .{ .type_name = "MethodName", .pattern = method_name_pattern },
@@ -244,48 +276,130 @@ test "the name patterns in sh-fx.schema.json equal this file's pattern constants
             std.debug.print("sh-fx.schema.json has no {s} type\n", .{expected.type_name});
             return error.TestUnexpectedResult;
         };
-        try std.testing.expectEqualStrings("string", stringField(def, "type") orelse "");
-        try std.testing.expectEqualStrings(expected.pattern, stringField(def, "pattern") orelse "");
+        try std.testing.expectEqualStrings("string", try requireStringField(def, fx_schema.path, "type"));
+        try std.testing.expectEqualStrings(expected.pattern, try requireStringField(def, fx_schema.path, "pattern"));
     }
+}
+
+/// Returns the type in `defs` that a local reference such as `#/$defs/Capability` names, or null.
+fn localDef(defs: std.json.Value, ref: []const u8) ?std.json.Value {
+    const name = std.mem.cutPrefix(u8, ref, "#/$defs/") orelse return null;
+    return field(defs, name);
 }
 
 /// Checks one entry of a capability map: a `$ref` to the `Capability` type.
 fn expectCapabilityValue(value: std.json.Value) !void {
     try std.testing.expect(value == .object);
-    try std.testing.expectEqualStrings("#/$defs/Capability", stringField(value, "$ref") orelse "");
+    try std.testing.expectEqualStrings("#/$defs/Capability", try requireStringField(value, fx_schema.path, "$ref"));
+}
+
+/// Reports whether a schema object closes its keys to every name it does not list: `additionalProperties`
+/// is `false`. An absent value, `true`, or a schema object leaves the other keys open.
+fn closesOtherKeys(schema: std.json.Value) bool {
+    const additional = field(schema, "additionalProperties") orelse return false;
+    return additional == .bool and !additional.bool;
 }
 
 test "the capability maps in sh-fx.schema.json check sh.fx keys and leave other keys open" {
     const parsed = try parseSpecFile(fx_schema);
     defer parsed.deinit();
-    const defs = field(parsed.value, "$defs") orelse return error.TestUnexpectedResult;
+    const defs = try requireField(parsed.value, fx_schema.path, "$defs");
 
     for ([_][]const u8{ "AgentCapabilitiesMeta", "ClientCapabilitiesMeta" }) |type_name| {
-        const def = field(defs, type_name) orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqualStrings("object", stringField(def, "type") orelse "");
-        const properties = field(def, "properties") orelse return error.TestUnexpectedResult;
+        const def = try requireField(defs, fx_schema.path, type_name);
+        try std.testing.expectEqualStrings("object", try requireStringField(def, fx_schema.path, "type"));
+        if (closesOtherKeys(def)) {
+            std.debug.print("{s} sets additionalProperties to false, which rejects other vendors' keys\n", .{type_name});
+            return error.TestUnexpectedResult;
+        }
+        const properties = try requireField(def, fx_schema.path, "properties");
         try std.testing.expect(properties == .object);
         for (properties.object.keys(), properties.object.values()) |name, value| {
             if (!isKeyName(name)) {
                 std.debug.print("{s} lists {s}, which is not an sh.fx capability name\n", .{ type_name, name });
                 return error.TestUnexpectedResult;
             }
-            try expectCapabilityValue(value);
+            const ref = try requireStringField(value, fx_schema.path, "$ref");
+            const target = localDef(defs, ref) orelse {
+                std.debug.print("{s} gives {s} the unknown type \"{s}\"\n", .{ type_name, name, ref });
+                return error.TestUnexpectedResult;
+            };
+            try std.testing.expectEqualStrings("object", try requireStringField(target, fx_schema.path, "type"));
         }
 
-        const property_names = field(def, "propertyNames") orelse return error.TestUnexpectedResult;
-        const if_pattern = stringField(field(property_names, "if") orelse .null, "pattern") orelse "";
-        const then_pattern = stringField(field(property_names, "then") orelse .null, "pattern") orelse "";
+        const property_names = try requireField(def, fx_schema.path, "propertyNames");
+        const if_pattern = try requireStringField(try requireField(property_names, fx_schema.path, "if"), fx_schema.path, "pattern");
+        const then_pattern = try requireStringField(try requireField(property_names, fx_schema.path, "then"), fx_schema.path, "pattern");
         try std.testing.expectEqualStrings("^sh\\.fx/", if_pattern);
         try std.testing.expectEqualStrings(key_name_pattern, then_pattern);
 
-        const pattern_properties = field(def, "patternProperties") orelse return error.TestUnexpectedResult;
+        const pattern_properties = try requireField(def, fx_schema.path, "patternProperties");
         try std.testing.expect(pattern_properties == .object and pattern_properties.object.count() == 1);
         try std.testing.expectEqualStrings("^sh\\.fx/", pattern_properties.object.keys()[0]);
         try expectCapabilityValue(pattern_properties.object.values()[0]);
     }
-    const capability = field(defs, "Capability") orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqualStrings("object", stringField(capability, "type") orelse "");
+    const capability = try requireField(defs, fx_schema.path, "Capability");
+    try std.testing.expectEqualStrings("object", try requireStringField(capability, fx_schema.path, "type"));
+    if (closesOtherKeys(capability)) {
+        std.debug.print("Capability sets additionalProperties to false, which rejects the optional fields a capability may grow\n", .{});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "closesOtherKeys is true only when additionalProperties is false" {
+    const cases = [_]struct { json: []const u8, closes: bool }{
+        .{ .json = "{}", .closes = false },
+        .{ .json = "{\"additionalProperties\": true}", .closes = false },
+        .{ .json = "{\"additionalProperties\": false}", .closes = true },
+        .{ .json = "{\"additionalProperties\": {\"type\": \"string\"}}", .closes = false },
+    };
+    for (cases) |case| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, case.json, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(case.closes, closesOtherKeys(parsed.value));
+    }
+}
+
+/// Checks that each `$ref` under `value` names a type of sh-fx.schema.json or of ACP's schema, and
+/// counts the references in `refs`.
+fn checkRefs(
+    value: std.json.Value,
+    fx_defs: std.json.Value,
+    acp_defs: std.json.Value,
+    refs: *usize,
+) error{TestUnexpectedResult}!void {
+    switch (value) {
+        .object => |object| for (object.keys(), object.values()) |key, child| {
+            if (!std.mem.eql(u8, key, "$ref")) {
+                try checkRefs(child, fx_defs, acp_defs, refs);
+                continue;
+            }
+            const ref = if (child == .string) child.string else "";
+            const found = if (std.mem.cutPrefix(u8, ref, "acp/v1/schema.json#/$defs/")) |name|
+                field(acp_defs, name)
+            else
+                localDef(fx_defs, ref);
+            if (found == null) {
+                std.debug.print("sh-fx.schema.json refers to \"{s}\", which names no type\n", .{ref});
+                return error.TestUnexpectedResult;
+            }
+            refs.* += 1;
+        },
+        .array => |array| for (array.items) |child| try checkRefs(child, fx_defs, acp_defs, refs),
+        else => {},
+    }
+}
+
+test "every $ref in sh-fx.schema.json names a type that exists" {
+    const fx = try parseSpecFile(fx_schema);
+    defer fx.deinit();
+    const acp = try parseSpecFile(acp_schema);
+    defer acp.deinit();
+    const fx_defs = field(fx.value, "$defs") orelse return error.TestUnexpectedResult;
+    const acp_defs = field(acp.value, "$defs") orelse return error.TestUnexpectedResult;
+    var refs: usize = 0;
+    try checkRefs(fx.value, fx_defs, acp_defs, &refs);
+    try std.testing.expect(refs > 0);
 }
 
 /// Fails on the first key of a `_meta` object under `value` that is not an sh.fx key name.
@@ -338,25 +452,850 @@ test "every JSON example in sh-fx.md parses as a JSON object with sh.fx _meta ke
     try std.testing.expect(examples > 0);
 }
 
-test "every sh.fx name in sh-fx.md follows the naming rules" {
-    var names: usize = 0;
-    var spans = std.mem.splitScalar(u8, fx_spec.bytes, '`');
-    var inside = false;
-    while (spans.next()) |span| : (inside = !inside) {
-        if (!inside) continue;
-        // Skip the bare prefixes and placeholder forms such as `sh.fx/<name>`.
-        if (std.mem.endsWith(u8, span, "/") or std.mem.findScalar(u8, span, '<') != null) continue;
-        const ok = if (std.mem.startsWith(u8, span, "_sh.fx/"))
-            isMethodName(span)
-        else if (std.mem.startsWith(u8, span, "sh.fx/"))
-            isKeyName(span)
-        else
+/// Returns the text of the `## ` section of `doc` titled `title`, up to the next `## ` heading.
+fn section(doc: []const u8, comptime title: []const u8) ?[]const u8 {
+    const heading = "\n## " ++ title ++ "\n";
+    const start = (std.mem.find(u8, doc, heading) orelse return null) + heading.len;
+    const end = if (std.mem.find(u8, doc[start..], "\n## ")) |offset| start + offset else doc.len;
+    return doc[start..end];
+}
+
+/// Returns the text inside one pair of backticks that wraps all of `cell`, or null. A span that is
+/// blank, or that starts or ends with a space or a tab, is null: Markdown would show it trimmed, so
+/// the name it shows would not be the name the table checks.
+fn codeCell(cell: []const u8) ?[]const u8 {
+    if (cell.len < 3 or cell[0] != '`' or cell[cell.len - 1] != '`') return null;
+    const inner = cell[1 .. cell.len - 1];
+    const blank = " \t";
+    if (std.mem.trim(u8, inner, blank).len != inner.len) return null;
+    return if (std.mem.findScalar(u8, inner, '`') == null) inner else null;
+}
+
+/// The most rows the names table in sh-fx.md may have. The test keeps them in fixed arrays.
+const max_names_table_rows: usize = 64;
+
+/// The cells in each row of the names table, not counting the empty text outside its bars.
+const names_table_cells: usize = 4;
+
+/// The most rows the keys table in sh-fx.md may have. The test keeps them in fixed arrays.
+const max_keys_table_rows: usize = 64;
+
+/// The cells in each row of the keys table, not counting the empty text outside its bars.
+const keys_table_cells: usize = 5;
+
+/// One row of a table in sh-fx.md: its whole line, for an error message, and its trimmed cells.
+fn TableRow(comptime cells_per_row: usize) type {
+    return struct {
+        line: []const u8,
+        cells: [cells_per_row][]const u8,
+    };
+}
+
+/// Returns the cells of one table row, trimmed of spaces and tabs, or null unless the line has an opening bar, a closing
+/// bar, exactly `cells_per_row` cells between them, and no empty cell.
+fn tableRowCells(comptime cells_per_row: usize, line: []const u8) ?[cells_per_row][]const u8 {
+    var parts = std.mem.splitScalar(u8, line, '|');
+    const opening = parts.next() orelse return null;
+    const blank = " \t";
+    if (std.mem.trim(u8, opening, blank).len != 0) return null;
+    var cells: [cells_per_row][]const u8 = undefined;
+    for (&cells) |*cell| {
+        const part = parts.next() orelse return null;
+        cell.* = std.mem.trim(u8, part, blank);
+        if (cell.*.len == 0) return null;
+    }
+    const closing = parts.next() orelse return null;
+    if (std.mem.trim(u8, closing, blank).len != 0) return null;
+    if (parts.next() != null) return null;
+    return cells;
+}
+
+/// What a table check got wrong. For every row error, `line` is the row that failed, so the test that
+/// calls the check can show it. The checks print nothing themselves.
+const TableFailure = struct {
+    line: []const u8 = "",
+};
+
+/// Splits the rows of a table in sh-fx.md into cells and returns how many rows it has. A line with a bar
+/// is checked as a row, except the header and the separator line. A line with no bar is text and is
+/// skipped, unless it directly follows a table line: GitHub Markdown reads it as a row, so it fails.
+/// An empty line ends the table.
+fn splitTable(
+    comptime cells_per_row: usize,
+    table: []const u8,
+    rows: []TableRow(cells_per_row),
+    failure: *TableFailure,
+) !usize {
+    var count: usize = 0;
+    var in_table = false;
+    var lines = std.mem.splitScalar(u8, table, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.trim(u8, line, " ").len == 0) {
+            in_table = false;
             continue;
+        }
+        if (std.mem.findScalar(u8, line, '|') == null) {
+            if (!in_table) continue;
+            failure.line = line;
+            return error.MalformedTableRow;
+        }
+        in_table = true;
+        if (std.mem.startsWith(u8, line, "| Today |") or std.mem.startsWith(u8, line, "| --- |")) continue;
+        if (count == rows.len) return error.TableTooLong;
+        const cells = tableRowCells(cells_per_row, line) orelse {
+            failure.line = line;
+            return error.MalformedTableRow;
+        };
+        rows[count] = .{ .line = line, .cells = cells };
+        count += 1;
+    }
+    if (count == 0) return error.TableHasNoRows;
+    return count;
+}
+
+/// Checks every row of the names table and returns how many rows it has.
+fn checkNamesTable(
+    table: []const u8,
+    agent_methods: std.json.Value,
+    client_methods: std.json.Value,
+    failure: *TableFailure,
+) !usize {
+    var rows: [max_names_table_rows]TableRow(names_table_cells) = undefined;
+    const count = try splitTable(names_table_cells, table, &rows, failure);
+    var olds: [max_names_table_rows][]const u8 = undefined;
+    var news: [max_names_table_rows][]const u8 = undefined;
+    for (rows[0..count], 0..) |row, index| {
+        const old = codeCell(row.cells[0]);
+        const new = codeCell(row.cells[2]);
+        if (old == null or new == null) {
+            failure.line = row.line;
+            return error.MalformedTableRow;
+        }
+        checkNameRow(old.?, new.?, row.cells[1], agent_methods, client_methods, olds[0..index], news[0..index]) catch |err| {
+            failure.line = row.line;
+            return err;
+        };
+        olds[index] = old.?;
+        news[index] = new.?;
+    }
+    return count;
+}
+
+/// Checks a names table against the method lists in ACP's `meta.json` and returns its row count.
+fn checkNamesTableAgainstAcp(table: []const u8, failure: *TableFailure) !usize {
+    const meta = try parseSpecFile(acp_meta);
+    defer meta.deinit();
+    const agent_methods = try requireField(meta.value, acp_meta.path, "agentMethods");
+    const client_methods = try requireField(meta.value, acp_meta.path, "clientMethods");
+    return checkNamesTable(table, agent_methods, client_methods, failure);
+}
+
+/// Expects `checkNamesTableAgainstAcp` to fail with `expected` on `table`.
+fn expectNamesTableError(expected: anyerror, table: []const u8) !void {
+    var failure: TableFailure = .{};
+    try std.testing.expectError(expected, checkNamesTableAgainstAcp(table, &failure));
+}
+
+/// Prints why a table check failed. The test that calls the check prints it, because the checks print
+/// nothing themselves. `max_rows` is the row cap of the table, held by the constant `max_rows_name`.
+fn printTableFailure(name: []const u8, max_rows_name: []const u8, max_rows: usize, err: anyerror, failure: TableFailure) void {
+    switch (err) {
+        error.MalformedTableRow => std.debug.print("sh-fx.md has a malformed row in its {s}: {s}\n", .{ name, failure.line }),
+        error.UnknownDirection => std.debug.print("sh-fx.md {s} row has an unknown direction, which must be client to fx or fx to client, then request or notification: {s}\n", .{ name, failure.line }),
+        error.OldNameIsShFxName => std.debug.print("sh-fx.md {s} row renames a name that is already an sh.fx name: {s}\n", .{ name, failure.line }),
+        error.TodayIsShFxKey => std.debug.print("sh-fx.md {s} row renames a key that is already an sh.fx key: {s}\n", .{ name, failure.line }),
+        error.NewNameNotValid => std.debug.print("sh-fx.md {s} row's new name is neither an sh.fx method name nor a standard ACP method sent the same way: {s}\n", .{ name, failure.line }),
+        error.SameStandardName => std.debug.print("sh-fx.md {s} row renames a standard ACP method to itself: {s}\n", .{ name, failure.line }),
+        error.RepeatedOldName => std.debug.print("sh-fx.md {s} row repeats the old name of an earlier row: {s}\n", .{ name, failure.line }),
+        error.RepeatedNewName => std.debug.print("sh-fx.md {s} row repeats the new name of an earlier row: {s}\n", .{ name, failure.line }),
+        error.TableTooLong => std.debug.print("sh-fx.md {s} has more than {d} rows; raise {s} in schemas.zig to hold more\n", .{ name, max_rows, max_rows_name }),
+        error.TableHasNoRows => std.debug.print("sh-fx.md {s} has no rows\n", .{name}),
+        error.RemovedKeyNamesNewName, error.NotAnShFxKey, error.RepeatedKeyRow => std.debug.print("sh-fx.md {s} row fails {s}: {s}\n", .{ name, @errorName(err), failure.line }),
+        else => {},
+    }
+}
+
+/// Returns a names table of `count` rows, each with its own names, for the row cap.
+fn namesTableWithRows(comptime count: usize) []const u8 {
+    @setEvalBranchQuota(100_000);
+    var table: []const u8 = "";
+    for (0..count) |index| {
+        table = table ++ std.fmt.comptimePrint(
+            "| `libfx/op{d}` | client to fx, request | `_sh.fx/session/op{d}` | Does one thing |\n",
+            .{ index, index },
+        );
+    }
+    return table;
+}
+
+test "the table of names in use today gives each name one valid new name" {
+    const table = section(fx_spec.bytes, "Names in use today") orelse {
+        std.debug.print("sh-fx.md has no \"Names in use today\" section\n", .{});
+        return error.TestUnexpectedResult;
+    };
+    var failure: TableFailure = .{};
+    _ = checkNamesTableAgainstAcp(table, &failure) catch |err| {
+        printTableFailure("names table", "max_names_table_rows", max_names_table_rows, err, failure);
+        return err;
+    };
+}
+
+test "a names table row has both outer bars and exactly four cells" {
+    try std.testing.expect(tableRowCells(names_table_cells, "| `libfx/steer` | client to fx, request | `_sh.fx/session/steer` | Adds text |") != null);
+    for ([_][]const u8{
+        "| `libfx/steer` | client to fx, request | `_sh.fx/session/steer` | Adds text | extra",
+        "| `libfx/steer` | client to fx, request | `_sh.fx/session/steer` | Adds | text",
+        "`libfx/steer` | client to fx, request | `_sh.fx/session/steer` | Adds text |",
+    }) |line| try std.testing.expect(tableRowCells(names_table_cells, line) == null);
+}
+
+test "a table row trims tabs as well as spaces, so a cell of only a tab is empty" {
+    try std.testing.expect(tableRowCells(names_table_cells, "| `libfx/steer` | \t | `_sh.fx/session/steer` | Adds text |") == null);
+    try std.testing.expect(tableRowCells(names_table_cells, "| `libfx/steer` | client to fx, request | `_sh.fx/session/steer` |\t|") == null);
+    const cells = tableRowCells(names_table_cells, "\t|\t`libfx/steer`\t| client to fx, request | `_sh.fx/session/steer` | Adds text\t|\t");
+    try std.testing.expect(cells != null);
+    try std.testing.expectEqualStrings("`libfx/steer`", cells.?[0]);
+    try std.testing.expectEqualStrings("Adds text", cells.?[3]);
+}
+
+test "a names table rejects a row without an opening bar" {
+    try expectNamesTableError(error.MalformedTableRow, "`libfx/steer` | client to fx, request | `_sh.fx/session/steer` | Adds text |");
+}
+
+test "a names table rejects a row without a closing bar" {
+    try expectNamesTableError(error.MalformedTableRow, "| `libfx/steer` | client to fx, request | `_sh.fx/session/steer` | Adds text");
+}
+
+test "a names table rejects a row with an extra cell" {
+    try expectNamesTableError(error.MalformedTableRow, "| `libfx/steer` | client to fx, request | `_sh.fx/session/steer` | Adds text | extra |");
+}
+
+test "a names table rejects a row with an empty cell" {
+    try expectNamesTableError(error.MalformedTableRow, "| `libfx/steer` | client to fx, request |  | Adds text |");
+}
+
+test "a names table rejects a line with no bar right after a row" {
+    try expectNamesTableError(error.MalformedTableRow, "| `libfx/steer` | client to fx, request | `_sh.fx/session/steer` | Adds text |\nAdds text.");
+}
+
+test "a names table with no rows fails" {
+    try expectNamesTableError(error.TableHasNoRows, "");
+}
+
+test "a names table rejects a repeated old name" {
+    try expectNamesTableError(error.RepeatedOldName,
+        \\| `libfx/steer` | client to fx, request | `_sh.fx/session/steer` | Adds text |
+        \\| `libfx/steer` | client to fx, request | `_sh.fx/session/other` | Adds text |
+        \\
+    );
+}
+
+test "a names table rejects a repeated new name" {
+    try expectNamesTableError(error.RepeatedNewName,
+        \\| `libfx/steer` | client to fx, request | `_sh.fx/session/steer` | Adds text |
+        \\| `libfx/other` | client to fx, request | `_sh.fx/session/steer` | Adds text |
+        \\
+    );
+}
+
+test "a names table rejects an unknown direction" {
+    try expectNamesTableError(error.UnknownDirection, "| `libfx/steer` | client to server, request | `_sh.fx/session/steer` | Adds text |");
+}
+
+test "a names table rejects an old name that is already an sh.fx name" {
+    try expectNamesTableError(error.OldNameIsShFxName, "| `_sh.fx/session/old` | client to fx, request | `_sh.fx/session/new` | Adds text |");
+}
+
+test "a names table rejects an invalid new name" {
+    try expectNamesTableError(error.NewNameNotValid, "| `libfx/steer` | client to fx, request | `_sh.fx/session/Steer` | Adds text |");
+}
+
+test "a names table rejects an agent method as the new name of a fx to client row" {
+    try expectNamesTableError(error.NewNameNotValid, "| `libfx/journal_flush` | fx to client, request | `session/delete` | Waits for the host |");
+}
+
+test "a names table rejects a client method as the new name of a client to fx row" {
+    try expectNamesTableError(error.NewNameNotValid, "| `libfx/steer` | client to fx, request | `session/update` | Adds text |");
+}
+
+test "a names table rejects a blank old name" {
+    try expectNamesTableError(error.MalformedTableRow, "| `  ` | client to fx, request | `_sh.fx/session/steer` | Adds text |");
+}
+
+test "a names table rejects a standard ACP method renamed to itself" {
+    try expectNamesTableError(error.SameStandardName, "| `session/delete` | client to fx, request | `session/delete` | Deletes a session |");
+}
+
+test "a names table rejects a code cell that is empty, unquoted, or has text outside its backticks" {
+    for ([_][]const u8{
+        "| `` | client to fx, request | `_sh.fx/session/steer` | Adds text |",
+        "| libfx/steer | client to fx, request | `_sh.fx/session/steer` | Adds text |",
+        "| x`libfx/steer` | client to fx, request | `_sh.fx/session/steer` | Adds text |",
+        "| `libfx/steer` x | client to fx, request | `_sh.fx/session/steer` | Adds text |",
+    }) |line| try expectNamesTableError(error.MalformedTableRow, line);
+}
+
+test "a names table rejects an empty What it does cell" {
+    try expectNamesTableError(error.MalformedTableRow, "| `libfx/steer` | client to fx, request | `_sh.fx/session/steer` |   |");
+}
+
+test "a names table of exactly the row cap passes and one more row fails" {
+    var failure: TableFailure = .{};
+    const rows = try checkNamesTableAgainstAcp(comptime namesTableWithRows(max_names_table_rows), &failure);
+    try std.testing.expectEqual(max_names_table_rows, rows);
+    try expectNamesTableError(error.TableTooLong, comptime namesTableWithRows(max_names_table_rows + 1));
+}
+
+/// Checks one row of the names table: a known direction, an old name that is not already an sh.fx name,
+/// a new name that is an sh.fx method or a standard ACP method sent the same way, a standard method that
+/// is not renamed to itself, and names that no earlier row used. It returns the
+/// error for the first cause it finds and prints nothing: `printTableFailure` says why.
+fn checkNameRow(
+    old: []const u8,
+    new: []const u8,
+    direction: []const u8,
+    agent_methods: std.json.Value,
+    client_methods: std.json.Value,
+    seen_olds: []const []const u8,
+    seen_news: []const []const u8,
+) error{
+    UnknownDirection,
+    OldNameIsShFxName,
+    NewNameNotValid,
+    SameStandardName,
+    RepeatedOldName,
+    RepeatedNewName,
+}!void {
+    const to_fx = std.mem.cutPrefix(u8, direction, "client to fx, ");
+    const kind = to_fx orelse std.mem.cutPrefix(u8, direction, "fx to client, ") orelse "";
+    if (!std.mem.eql(u8, kind, "request") and !std.mem.eql(u8, kind, "notification")) return error.UnknownDirection;
+    if (isMethodName(old)) return error.OldNameIsShFxName;
+    const standard = hasStringValue(if (to_fx != null) agent_methods else client_methods, new);
+    if (!isMethodName(new) and !standard) return error.NewNameNotValid;
+    if (standard and std.mem.eql(u8, old, new)) return error.SameStandardName;
+    for (seen_olds) |seen_old| {
+        if (std.mem.eql(u8, seen_old, old)) return error.RepeatedOldName;
+    }
+    for (seen_news) |seen_new| {
+        if (std.mem.eql(u8, seen_new, new)) return error.RepeatedNewName;
+    }
+}
+
+const KeyKind = enum { meta_key, capability, removed };
+
+fn keyKind(cell: []const u8) ?KeyKind {
+    if (std.mem.eql(u8, cell, "`_meta` key")) return .meta_key;
+    if (std.mem.eql(u8, cell, "capability")) return .capability;
+    if (std.mem.eql(u8, cell, "removed")) return .removed;
+    return null;
+}
+
+/// Checks every row of the keys table and returns how many rows it has.
+fn checkKeysTable(table: []const u8, failure: *TableFailure) !usize {
+    var rows: [max_keys_table_rows]TableRow(keys_table_cells) = undefined;
+    const count = try splitTable(keys_table_cells, table, &rows, failure);
+    const Seen = struct { today: []const u8, where: []const u8, new: []const u8, kind: KeyKind };
+    var seen: [max_keys_table_rows]Seen = undefined;
+    for (rows[0..count], 0..) |row, index| {
+        const cells = row.cells;
+        const today = codeCell(cells[0]);
+        const kind = keyKind(cells[3]);
+        if (today == null or kind == null) {
+            failure.line = row.line;
+            return error.MalformedTableRow;
+        }
+        if (isKeyName(today.?)) {
+            failure.line = row.line;
+            return error.TodayIsShFxKey;
+        }
+        const new: []const u8 = switch (kind.?) {
+            .removed => if (std.mem.eql(u8, cells[2], "-")) "-" else {
+                failure.line = row.line;
+                return error.RemovedKeyNamesNewName;
+            },
+            .meta_key, .capability => name: {
+                const name = codeCell(cells[2]) orelse "";
+                if (!isKeyName(name)) {
+                    failure.line = row.line;
+                    return error.NotAnShFxKey;
+                }
+                break :name name;
+            },
+        };
+        for (seen[0..index]) |earlier| {
+            const same_place = std.mem.eql(u8, earlier.today, today.?) and std.mem.eql(u8, earlier.where, cells[1]);
+            const same_name = kind.? != .removed and earlier.kind == kind.? and std.mem.eql(u8, earlier.new, new);
+            if (same_place or same_name) {
+                failure.line = row.line;
+                return error.RepeatedKeyRow;
+            }
+        }
+        seen[index] = .{ .today = today.?, .where = cells[1], .new = new, .kind = kind.? };
+    }
+    return count;
+}
+
+/// Expects `checkKeysTable` to fail with `expected` on `table`.
+fn expectKeysTableError(expected: anyerror, table: []const u8) !void {
+    var failure: TableFailure = .{};
+    try std.testing.expectError(expected, checkKeysTable(table, &failure));
+}
+
+/// Returns a keys table of `count` rows, each with its own names, for the row cap.
+fn keysTableWithRows(comptime count: usize) []const u8 {
+    @setEvalBranchQuota(100_000);
+    var table: []const u8 = "";
+    for (0..count) |index| {
+        table = table ++ std.fmt.comptimePrint(
+            "| `_meta.fx.op{d}` | `session/new` params | `sh.fx/op{d}` | `_meta` key | Does one thing |\n",
+            .{ index, index },
+        );
+    }
+    return table;
+}
+
+test "the table of keys in use today gives each key one valid new name" {
+    const table = section(fx_spec.bytes, "Keys in use today") orelse {
+        std.debug.print("sh-fx.md has no \"Keys in use today\" section\n", .{});
+        return error.TestUnexpectedResult;
+    };
+    var failure: TableFailure = .{};
+    _ = checkKeysTable(table, &failure) catch |err| {
+        printTableFailure("keys table", "max_keys_table_rows", max_keys_table_rows, err, failure);
+        return err;
+    };
+}
+
+test "a keys table of exactly the row cap passes and one more row fails" {
+    var failure: TableFailure = .{};
+    const rows = try checkKeysTable(comptime keysTableWithRows(max_keys_table_rows), &failure);
+    try std.testing.expectEqual(max_keys_table_rows, rows);
+    try expectKeysTableError(error.TableTooLong, comptime keysTableWithRows(max_keys_table_rows + 1));
+}
+
+test "a keys table rejects a row without an opening bar" {
+    try expectKeysTableError(error.MalformedTableRow, "`_meta.fx.steer` | `session/prompt` params | `sh.fx/steer` | `_meta` key | Makes a prompt a steer |");
+}
+
+test "a keys table rejects a row without a closing bar" {
+    try expectKeysTableError(error.MalformedTableRow, "| `_meta.fx.steer` | `session/prompt` params | `sh.fx/steer` | `_meta` key | Makes a prompt a steer");
+}
+
+test "a keys table rejects a row with an extra cell" {
+    try expectKeysTableError(error.MalformedTableRow, "| `_meta.fx.steer` | `session/prompt` params | `sh.fx/steer` | `_meta` key | Makes a prompt a steer | extra |");
+}
+
+test "a keys table rejects a row with an empty cell" {
+    try expectKeysTableError(error.MalformedTableRow, "| `_meta.fx.steer` | `session/prompt` params |  | `_meta` key | Makes a prompt a steer |");
+}
+
+test "a keys table rejects a row whose Where cell is only a tab" {
+    try expectKeysTableError(error.MalformedTableRow, "| `_meta.fx.steer` |\t| `sh.fx/steer` | `_meta` key | Makes a prompt a steer |");
+}
+
+test "a keys table rejects a key name that is not an sh.fx key" {
+    try expectKeysTableError(error.NotAnShFxKey, "| `_meta.fx.steer` | `session/prompt` params | `sh.fx/journal_seq` | `_meta` key | Makes a prompt a steer |");
+}
+
+test "a keys table rejects a kind that is not one of its three kinds" {
+    try expectKeysTableError(error.MalformedTableRow, "| `_meta.fx.steer` | `session/prompt` params | `sh.fx/steer` | method | Makes a prompt a steer |");
+}
+
+test "a keys table rejects a repeated row" {
+    try expectKeysTableError(error.RepeatedKeyRow,
+        \\| `_meta.fx.steer` | `session/prompt` params | `sh.fx/steer` | `_meta` key | Makes a prompt a steer |
+        \\| `_meta.fx.steer` | `session/prompt` params | `sh.fx/steer2` | `_meta` key | Makes a prompt a steer |
+        \\
+    );
+}
+
+test "a keys table rejects a removed key that names a new key" {
+    try expectKeysTableError(error.RemovedKeyNamesNewName, "| `_meta.fx.systemPrompt` | `session/new` params | `sh.fx/systemPrompt` | removed | A copy of systemPrompt |");
+}
+
+test "a keys table rejects two distinct rows of one kind with the same new name" {
+    try expectKeysTableError(error.RepeatedKeyRow,
+        \\| `_meta.fx.a` | `session/new` params | `sh.fx/shared` | `_meta` key | One thing |
+        \\| `_meta.fx.b` | `session/new` params | `sh.fx/shared` | `_meta` key | Another thing |
+        \\
+    );
+}
+
+test "a keys table accepts one name as a capability and as a _meta key" {
+    var failure: TableFailure = .{};
+    const rows = try checkKeysTable(
+        \\| `_meta.fx.hooksVersion` | `session/new` response | `sh.fx/hooks` | capability | That fx supports hooks |
+        \\| `_meta.fx.hooks` | `session/new` params | `sh.fx/hooks` | `_meta` key | The client's hook settings |
+        \\
+    , &failure);
+    try std.testing.expectEqual(@as(usize, 2), rows);
+}
+
+test "a keys table rejects a Today cell that is already an sh.fx key" {
+    try expectKeysTableError(error.TodayIsShFxKey, "| `sh.fx/hooks` | `session/new` params | `sh.fx/hooks` | `_meta` key | The client's hook settings |");
+}
+
+test "a keys table rejects a Today cell of only spaces" {
+    try expectKeysTableError(error.MalformedTableRow, "| `  ` | `session/new` params | `sh.fx/steer` | `_meta` key | Makes a prompt a steer |");
+}
+
+test "codeCell rejects a blank or padded span" {
+    try std.testing.expectEqualStrings("sh.fx/steering", codeCell("`sh.fx/steering`").?);
+    for ([_][]const u8{ "` `", "`\t`", "` sh.fx/steering `", "` sh.fx/steering`", "`sh.fx/steering\t`", "``" }) |cell| {
+        try std.testing.expect(codeCell(cell) == null);
+    }
+}
+
+test "a keys table rejects a new cell of only spaces" {
+    try expectKeysTableError(error.NotAnShFxKey, "| `_meta.fx.steer` | `session/prompt` params | `  ` | `_meta` key | Makes a prompt a steer |");
+}
+
+test "a keys table rejects a line with no bar right after a row" {
+    try expectKeysTableError(error.MalformedTableRow,
+        \\| `_meta.fx.steer` | `session/prompt` params | `sh.fx/steer` | `_meta` key | Makes a prompt a steer |
+        \\The steer row above also needs its bars.
+        \\
+    );
+}
+
+test "a keys table ends at its first empty line" {
+    var failure: TableFailure = .{};
+    const rows = try checkKeysTable(
+        \\| `_meta.fx.steer` | `session/prompt` params | `sh.fx/steer` | `_meta` key | Makes a prompt a steer |
+        \\
+        \\Prose after the table is not a row.
+        \\
+    , &failure);
+    try std.testing.expectEqual(@as(usize, 1), rows);
+}
+
+test "a keys table with no rows fails" {
+    try expectKeysTableError(error.TableHasNoRows, "");
+    try expectKeysTableError(error.TableHasNoRows, "| Today | Where | New | Kind | What it carries |\n| --- | --- | --- | --- | --- |\n");
+}
+
+/// What a backticked span of sh-fx.md is, before its name is checked.
+const SpecSpanKind = enum { skip, method, key, other };
+
+/// Sorts a backticked span of sh-fx.md. The bare prefixes and the `<placeholder>` forms are skipped.
+/// Any other span that starts with `_sh.fx/` or `sh.fx/` is a name to check, even when it ends in `/`.
+fn specSpanKind(span: []const u8) SpecSpanKind {
+    if (std.mem.eql(u8, span, "sh.fx/") or std.mem.eql(u8, span, "_sh.fx/")) return .skip;
+    if (std.mem.findScalar(u8, span, '<') != null) return .skip;
+    if (std.mem.startsWith(u8, span, "_sh.fx/")) return .method;
+    if (std.mem.startsWith(u8, span, "sh.fx/")) return .key;
+    return .other;
+}
+
+/// Returns the lines of `doc` outside its fenced code blocks, each followed by a newline. A line that
+/// starts with ``` opens or closes a block, and a block still open at the end is an error, since the
+/// lines after its opening would go unchecked. The caller frees the result.
+fn proseOutsideFences(allocator: std.mem.Allocator, doc: []const u8) ![]u8 {
+    var prose: std.ArrayList(u8) = .empty;
+    errdefer prose.deinit(allocator);
+    var in_fence = false;
+    var lines = std.mem.splitScalar(u8, doc, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "```")) {
+            in_fence = !in_fence;
+            continue;
+        }
+        if (in_fence) continue;
+        try prose.appendSlice(allocator, line);
+        try prose.append(allocator, '\n');
+    }
+    if (in_fence) return error.UnclosedFence;
+    return prose.toOwnedSlice(allocator);
+}
+
+/// Checks each sh.fx name in backticks outside the fenced code blocks of `doc`. Returns how many it checked.
+fn checkBacktickedNames(allocator: std.mem.Allocator, doc: []const u8) !usize {
+    const prose = proseOutsideFences(allocator, doc) catch |err| switch (err) {
+        error.UnclosedFence => {
+            std.debug.print("sh-fx.md has a fenced block that is never closed\n", .{});
+            return error.TestUnexpectedResult;
+        },
+        else => return err,
+    };
+    defer allocator.free(prose);
+    // An unmatched backtick would flip which spans count as code for the rest of the file and skip
+    // names without a word, so it fails the scan instead.
+    if (std.mem.count(u8, prose, "`") % 2 != 0) {
+        std.debug.print("sh-fx.md has an unmatched backtick outside its fenced blocks\n", .{});
+        return error.TestUnexpectedResult;
+    }
+    var names: usize = 0;
+    var spans = std.mem.splitScalar(u8, prose, '`');
+    var inside = false;
+    while (spans.next()) |raw_span| : (inside = !inside) {
+        if (!inside) continue;
+        // Markdown drops the space at each end of a code span, so the name is checked as it shows.
+        const span = std.mem.trim(u8, raw_span, " \t");
+        const ok = switch (specSpanKind(span)) {
+            .skip, .other => continue,
+            .method => isMethodName(span),
+            .key => isKeyName(span),
+        };
         names += 1;
         if (!ok) {
             std.debug.print("sh-fx.md names {s}, which breaks the naming rules\n", .{span});
             return error.TestUnexpectedResult;
         }
     }
+    return names;
+}
+
+test "every sh.fx name in sh-fx.md follows the naming rules" {
+    const names = try checkBacktickedNames(std.testing.allocator, fx_spec.bytes);
     try std.testing.expect(names > 0);
+}
+
+test "specSpanKind sorts the backticked spans of sh-fx.md" {
+    try std.testing.expectEqual(SpecSpanKind.method, specSpanKind("_sh.fx/session/steer"));
+    try std.testing.expectEqual(SpecSpanKind.method, specSpanKind("_sh.fx/session/steer/"));
+    try std.testing.expectEqual(SpecSpanKind.key, specSpanKind("sh.fx/steering"));
+    try std.testing.expectEqual(SpecSpanKind.key, specSpanKind("sh.fx/steering/"));
+    try std.testing.expectEqual(SpecSpanKind.skip, specSpanKind("sh.fx/"));
+    try std.testing.expectEqual(SpecSpanKind.skip, specSpanKind("_sh.fx/"));
+    try std.testing.expectEqual(SpecSpanKind.skip, specSpanKind("sh.fx/<name>"));
+    try std.testing.expectEqual(SpecSpanKind.other, specSpanKind("session"));
+}
+
+test "the backticked name scan skips fenced code blocks but checks prose after them" {
+    const backtick_in_fence =
+        "Use `sh.fx/steering` here.\n" ++
+        "```json\n" ++
+        "{ \"sh.fx/example\": \"a`b\" }\n" ++
+        "```\n" ++
+        "Then `_sh.fx/Bad` breaks the rules.\n";
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        checkBacktickedNames(std.testing.allocator, backtick_in_fence),
+    );
+
+    const bad_name_in_fence =
+        "```\n" ++
+        "`_sh.fx/Bad`\n" ++
+        "```\n" ++
+        "Use `sh.fx/steering` here.\n";
+    try std.testing.expectEqual(@as(usize, 1), try checkBacktickedNames(std.testing.allocator, bad_name_in_fence));
+}
+
+test "the backticked name scan fails on an unmatched backtick instead of skipping names" {
+    const stray_backtick =
+        "A stray ` here.\n" ++
+        "Then `_sh.fx/Bad` breaks the rules.\n";
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        checkBacktickedNames(std.testing.allocator, stray_backtick),
+    );
+
+    const indented_fence =
+        "   ```\n" ++
+        "{ \"a\": \"`\" }\n" ++
+        "   ```\n" ++
+        "Then `_sh.fx/Bad` breaks the rules.\n";
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        checkBacktickedNames(std.testing.allocator, indented_fence),
+    );
+}
+
+test "the backticked name scan checks names after a fenced block that holds one backtick" {
+    const one_backtick_in_fence =
+        "```json\n" ++
+        "{ \"a\": \"`\" }\n" ++
+        "```\n" ++
+        "Use `sh.fx/steering` and `_sh.fx/session/steer` here.\n";
+    try std.testing.expectEqual(@as(usize, 2), try checkBacktickedNames(std.testing.allocator, one_backtick_in_fence));
+}
+
+test "the backticked name scan checks a padded span as Markdown shows it, without its spaces" {
+    // Markdown drops the space at each end of a code span, so ` sh.fx/BadName ` shows sh.fx/BadName.
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        checkBacktickedNames(std.testing.allocator, "Then ` sh.fx/BadName ` breaks the rules.\n"),
+    );
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        checkBacktickedNames(std.testing.allocator, "Then `\t_sh.fx/session/Bad\t` breaks the rules.\n"),
+    );
+    try std.testing.expectEqual(
+        @as(usize, 2),
+        try checkBacktickedNames(std.testing.allocator, "Use ` sh.fx/steering ` and ` _sh.fx/session/steer ` here.\n"),
+    );
+}
+
+test "a fenced block that is never closed fails the backticked name scan" {
+    const unclosed_fence =
+        "Use `sh.fx/steering` here.\n" ++
+        "```text\n" ++
+        "never closed\n" ++
+        "Then `_sh.fx/Bad` and a stray ` here.\n";
+    try std.testing.expectError(error.UnclosedFence, proseOutsideFences(std.testing.allocator, unclosed_fence));
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        checkBacktickedNames(std.testing.allocator, unclosed_fence),
+    );
+}
+
+test "the Schema section lists each type of sh-fx.schema.json once" {
+    const table = section(fx_spec.bytes, "Schema") orelse {
+        std.debug.print("sh-fx.md has no \"Schema\" section\n", .{});
+        return error.TestUnexpectedResult;
+    };
+    const parsed = try parseSpecFile(fx_schema);
+    defer parsed.deinit();
+    const defs = field(parsed.value, "$defs") orelse return error.TestUnexpectedResult;
+
+    var listed: [64][]const u8 = undefined;
+    var count: usize = 0;
+    var lines = std.mem.splitScalar(u8, table, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "| `")) continue;
+        var parts = std.mem.splitScalar(u8, line, '|');
+        _ = parts.next();
+        const name = codeCell(std.mem.trim(u8, parts.next() orelse "", " ")) orelse "";
+        if (field(defs, name) == null or count == listed.len) {
+            std.debug.print("the Schema section lists \"{s}\", which sh-fx.schema.json doesn't define\n", .{name});
+            return error.TestUnexpectedResult;
+        }
+        for (listed[0..count]) |seen| {
+            if (std.mem.eql(u8, seen, name)) {
+                std.debug.print("the Schema section lists {s} twice\n", .{name});
+                return error.TestUnexpectedResult;
+            }
+        }
+        listed[count] = name;
+        count += 1;
+    }
+    if (count != defs.object.count()) {
+        std.debug.print("the Schema section lists {d} of the {d} types in sh-fx.schema.json\n", .{ count, defs.object.count() });
+        return error.TestUnexpectedResult;
+    }
+}
+
+/// Returns the quoted values in the first column of the table in `doc` whose header row starts
+/// with `header`, without their backticks and quotes.
+fn tableValues(doc: []const u8, comptime header: []const u8, out: [][]const u8) ![]const []const u8 {
+    const start = std.mem.find(u8, doc, "\n" ++ header) orelse {
+        std.debug.print("sh-fx.md has no table that starts with {s}\n", .{header});
+        return error.TestUnexpectedResult;
+    };
+    var lines = std.mem.splitScalar(u8, doc[start + 1 ..], '\n');
+    _ = lines.next(); // The header row.
+    _ = lines.next(); // The `| --- |` row.
+    var count: usize = 0;
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "|")) break;
+        var parts = std.mem.splitScalar(u8, line, '|');
+        _ = parts.next();
+        const cell = codeCell(std.mem.trim(u8, parts.next() orelse "", " ")) orelse "";
+        if (cell.len < 3 or cell[0] != '"' or cell[cell.len - 1] != '"' or count == out.len) {
+            std.debug.print("the table under {s} has a malformed row: {s}\n", .{ header, line });
+            return error.TestUnexpectedResult;
+        }
+        out[count] = cell[1 .. cell.len - 1];
+        count += 1;
+    }
+    return out[0..count];
+}
+
+test "the value tables in sh-fx.md give the values of the schema's enums" {
+    const parsed = try parseSpecFile(fx_schema);
+    defer parsed.deinit();
+    const defs = field(parsed.value, "$defs") orelse return error.TestUnexpectedResult;
+    const tables = .{
+        .{ "| `sh.fx/delivery` |", "PromptDelivery" },
+        .{ "| `sh.fx/steeringDelivery` |", "SteeringDelivery" },
+        .{ "| `sh.fx/replay` |", "Replay" },
+        .{ "| `sh.fx/state` |", "SessionState" },
+    };
+    inline for (tables) |table| {
+        var buffer: [16][]const u8 = undefined;
+        const values = try tableValues(fx_spec.bytes, table[0], &buffer);
+        const def = field(defs, table[1]) orelse return error.TestUnexpectedResult;
+        const want = field(def, "enum") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(want == .array);
+        if (want.array.items.len != values.len) {
+            std.debug.print("the table under {s} gives {d} values, and {s} has {d}\n", .{ table[0], values.len, table[1], want.array.items.len });
+            return error.TestUnexpectedResult;
+        }
+        for (want.array.items, values) |value, got| {
+            try std.testing.expect(value == .string);
+            try std.testing.expectEqualStrings(value.string, got);
+        }
+    }
+}
+
+test "checkRefs accepts a $ref to a type that exists and counts it" {
+    const fx = try parseSpecFile(fx_schema);
+    defer fx.deinit();
+    const acp = try parseSpecFile(acp_schema);
+    defer acp.deinit();
+    const fx_defs = field(fx.value, "$defs") orelse return error.TestUnexpectedResult;
+    const acp_defs = field(acp.value, "$defs") orelse return error.TestUnexpectedResult;
+    const doc = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"$ref\": \"#/$defs/Capability\"}", .{});
+    defer doc.deinit();
+    var refs: usize = 0;
+    try checkRefs(doc.value, fx_defs, acp_defs, &refs);
+    try std.testing.expectEqual(@as(usize, 1), refs);
+}
+
+test "checkRefs fails on a $ref to a type that does not exist" {
+    const fx = try parseSpecFile(fx_schema);
+    defer fx.deinit();
+    const acp = try parseSpecFile(acp_schema);
+    defer acp.deinit();
+    const fx_defs = field(fx.value, "$defs") orelse return error.TestUnexpectedResult;
+    const acp_defs = field(acp.value, "$defs") orelse return error.TestUnexpectedResult;
+    for ([_][]const u8{
+        "{\"$ref\": \"#/$defs/NoSuchType\"}",
+        "{\"$ref\": \"acp/v1/schema.json#/$defs/NoSuchType\"}",
+        "{\"properties\": {\"x\": {\"$ref\": \"#/$defs/NoSuchType\"}}}",
+    }) |bytes| {
+        const doc = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+        defer doc.deinit();
+        var refs: usize = 0;
+        try std.testing.expectError(error.TestUnexpectedResult, checkRefs(doc.value, fx_defs, acp_defs, &refs));
+        try std.testing.expectEqual(@as(usize, 0), refs);
+    }
+}
+
+test "tableValues reads the quoted first-column values of its table" {
+    const doc =
+        \\
+        \\| `sh.fx/delivery` | Meaning |
+        \\| --- | --- |
+        \\| `"steer"` | Adds the prompt's text |
+        \\| `"queue"` | Holds the prompt |
+        \\
+        \\Next paragraph.
+        \\
+    ;
+    var buffer: [4][]const u8 = undefined;
+    const values = try tableValues(doc, "| `sh.fx/delivery` |", &buffer);
+    try std.testing.expectEqual(@as(usize, 2), values.len);
+    try std.testing.expectEqualStrings("steer", values[0]);
+    try std.testing.expectEqualStrings("queue", values[1]);
+}
+
+test "tableValues fails when the document has no table with the header" {
+    var buffer: [4][]const u8 = undefined;
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        tableValues("\n| `sh.fx/other` | Meaning |\n| --- | --- |\n| `\"steer\"` | Adds |\n", "| `sh.fx/delivery` |", &buffer),
+    );
+}
+
+test "tableValues fails on a row whose value is not quoted" {
+    const doc = "\n| `sh.fx/delivery` | Meaning |\n| --- | --- |\n| `steer` | Adds |\n";
+    var buffer: [4][]const u8 = undefined;
+    try std.testing.expectError(error.TestUnexpectedResult, tableValues(doc, "| `sh.fx/delivery` |", &buffer));
+}
+
+test "tableValues fails when the table has more rows than its buffer" {
+    const doc = "\n| `sh.fx/delivery` | Meaning |\n| --- | --- |\n| `\"steer\"` | Adds |\n| `\"queue\"` | Holds |\n";
+    var buffer: [1][]const u8 = undefined;
+    try std.testing.expectError(error.TestUnexpectedResult, tableValues(doc, "| `sh.fx/delivery` |", &buffer));
 }

@@ -12,7 +12,6 @@ const composer_stash = @import("../input/composer_stash.zig");
 const core_input_runtime = @import("../input/runtime.zig");
 const ui_input_runtime = @import("../../ui/input/runtime.zig");
 const paste_framing = @import("../input/paste_framing.zig");
-const workspace_trust = @import("../workspace_trust/workspace_trust.zig");
 
 pub const ApplyOutcome = enum {
     not_ready,
@@ -150,7 +149,17 @@ pub fn Runtime(comptime App: type) type {
                 if (app.input_runtime.edit_state.input.items.len > 0) return "submit or clear the current prompt before updating";
             }
             if (comptime agents.hasAgentField(App, "pending_images")) {
-                if (agent.pending_images.items.len > 0) return "submit or clear pending images before updating";
+                if (pendingImagesAnyAgent(app) or agent.pending_images.items.len > 0) {
+                    return "submit or clear pending images before updating";
+                }
+            }
+            if (comptime @hasField(App, "input_runtime") and
+                @hasDecl(@FieldType(App, "input_runtime"), "hasStashedDraft"))
+            {
+                if (app.input_runtime.hasStashedDraft()) return "submit or clear the prompt on another screen before updating";
+            }
+            if (app_agents_runtime.Runtime(App).anyStashedDraft(app)) {
+                return "submit or clear the prompt on another screen before updating";
             }
             // The worker holds its queue while it yields, so a sent prompt
             // that has not started would wait there until fx exits.
@@ -176,6 +185,19 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(App, "child_agents")) {
                 for (app.child_agents.items) |child| {
                     if (child.agent.submission.pending != null) return true;
+                }
+            }
+            return false;
+        }
+
+        /// Images attached in any agent's composer (main, another instance, or a
+        /// subagent) that have not been submitted yet.
+        fn pendingImagesAnyAgent(app: *const App) bool {
+            if (comptime !agents.hasAgentField(App, "pending_images")) return false;
+            if (app.main_agent.pending_images.items.len > 0) return true;
+            if (comptime @hasField(App, "child_agents")) {
+                for (app.child_agents.items) |child| {
+                    if (child.agent.pending_images.items.len > 0) return true;
                 }
             }
             return false;
@@ -434,7 +456,7 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        pub fn anyDraftNonEmpty(app: *const App, agent: *const AppAgent) bool {
+        fn anyDraftNonEmpty(app: *const App, agent: *const AppAgent) bool {
             if (comptime @hasField(App, "input_runtime")) {
                 if (app.input_runtime.paste.active()) return true;
                 if (app.input_runtime.edit_state.input.items.len > 0) return true;
@@ -448,7 +470,7 @@ pub fn Runtime(comptime App: type) type {
                 if (app.terminal_input_runtime.hasDeferredSessionInput()) return true;
             }
             if (comptime agents.hasAgentField(App, "pending_images")) {
-                if (agent.pending_images.items.len > 0) return true;
+                if (pendingImagesAnyAgent(app) or agent.pending_images.items.len > 0) return true;
             }
             if (submissionPending(app)) return true;
             return app_agents_runtime.Runtime(App).anyStashedDraft(app);
@@ -711,6 +733,7 @@ const TestApp = struct {
     auto_upgrade_enabled: bool = true,
     upgrader: TestUpgrader = .{},
     main_agent: TestAgent = .{},
+    screen_owner: ?*TestAgent = null,
     child_agents: std.ArrayList(*TestChild) = .empty,
     main_screen: TestScreenSlot = .{},
     instances: struct {
@@ -721,7 +744,6 @@ const TestApp = struct {
     } = .{},
     input_runtime: core_input_runtime.Runtime = .{},
     terminal_input_runtime: TestTerminalInputRuntime = .{},
-    trust: struct { prompt: ?workspace_trust.prompt.Prompt = null } = .{},
     model_cache: struct { menu: struct { active: bool = false } = .{} } = .{},
     skills: struct {
         active: bool = false,
@@ -840,7 +862,7 @@ const TestApp = struct {
     }
 
     pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
-        return &self.main_agent;
+        return self.screen_owner orelse &self.main_agent;
     }
 };
 
@@ -2041,18 +2063,6 @@ test "app_upgrade_runtime auto-restart holds while any menu, picker, or catalog 
                 }
             }.f,
         },
-        .{
-            .open = struct {
-                fn f(a: *TestApp) void {
-                    a.trust.prompt = .{ .folder = "/tmp/workspace", .cover = .this_folder };
-                }
-            }.f,
-            .close = struct {
-                fn f(a: *TestApp) void {
-                    a.trust.prompt = null;
-                }
-            }.f,
-        },
     };
     for (cases) |case| {
         var app = TestApp{ .alloc = std.testing.allocator };
@@ -2125,4 +2135,84 @@ test "app_upgrade_runtime auto-restart holds while any stashed or off-screen dra
             }
         }.clear);
     }
+}
+
+test "app_upgrade_runtime auto-restart holds while main_agent has pending images and a child agent is on screen" {
+    const alloc = std.testing.allocator;
+    var app = TestApp{ .alloc = alloc };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    try app.main_agent.pending_images.append(alloc, 1);
+    var child = TestChild{};
+    try app.child_agents.append(alloc, &child);
+    app.screen_owner = &child.agent;
+
+    try expectAutoRestartHeldUntilCleared(&app, struct {
+        fn clear(a: *TestApp) void {
+            a.main_agent.pending_images.clearRetainingCapacity();
+        }
+    }.clear);
+}
+
+test "app_upgrade_runtime ctrl+g refuses while main_agent has pending images and a child agent is on screen" {
+    const alloc = std.testing.allocator;
+    var app = TestApp{ .alloc = alloc };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    try app.main_agent.pending_images.append(alloc, 1);
+    var child = TestChild{};
+    try app.child_agents.append(alloc, &child);
+    app.screen_owner = &child.agent;
+
+    var deps_state = TestDepsState{};
+    const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, agents.screenAgentOf(&app), deps_state.deps());
+    try std.testing.expectEqual(ApplyOutcome.unavailable, outcome);
+    try std.testing.expectEqualStrings("submit or clear pending images before updating", app.notices.items);
+    try std.testing.expectEqual(@as(usize, 0), deps_state.path_count);
+}
+
+test "app_upgrade_runtime ctrl+g refuses while another instance keeps an off-screen draft" {
+    const alloc = std.testing.allocator;
+    var app = TestApp{ .alloc = alloc };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    var child = TestChild{};
+    child.screen.draft = try captureStashText(alloc, "off-screen draft");
+    try app.child_agents.append(alloc, &child);
+
+    var deps_state = TestDepsState{};
+    const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, agents.screenAgentOf(&app), deps_state.deps());
+    try std.testing.expectEqual(ApplyOutcome.unavailable, outcome);
+    try std.testing.expectEqualStrings("submit or clear the prompt on another screen before updating", app.notices.items);
+    try std.testing.expectEqual(@as(usize, 0), deps_state.path_count);
+}
+
+test "app_upgrade_runtime ctrl+g refuses while input_runtime keeps a stashed draft" {
+    const alloc = std.testing.allocator;
+    var app = TestApp{ .alloc = alloc };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    app.input_runtime.usage_draft = try captureStashText(alloc, "usage stashed draft");
+
+    var deps_state = TestDepsState{};
+    const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, agents.screenAgentOf(&app), deps_state.deps());
+    try std.testing.expectEqual(ApplyOutcome.unavailable, outcome);
+    try std.testing.expectEqualStrings("submit or clear the prompt on another screen before updating", app.notices.items);
+    try std.testing.expectEqual(@as(usize, 0), deps_state.path_count);
+}
+
+test "app_upgrade_runtime ctrl+g refuses while a child agent has pending images" {
+    const alloc = std.testing.allocator;
+    var app = TestApp{ .alloc = alloc };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    var child = TestChild{};
+    try child.agent.pending_images.append(alloc, 1);
+    try app.child_agents.append(alloc, &child);
+
+    var deps_state = TestDepsState{};
+    const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, agents.screenAgentOf(&app), deps_state.deps());
+    try std.testing.expectEqual(ApplyOutcome.unavailable, outcome);
+    try std.testing.expectEqualStrings("submit or clear pending images before updating", app.notices.items);
+    try std.testing.expectEqual(@as(usize, 0), deps_state.path_count);
 }
