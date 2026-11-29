@@ -166,6 +166,31 @@ class BoundaryCheckTests(unittest.TestCase):
                 decoded = FORBIDDEN_ESCAPED[module].replace("\\x75", "u").replace("\\x2e", ".")
                 self.assert_refused(tree.check(module), message, f'src/core/{module}/plant.zig:1:@import("{decoded}")')
 
+    def test_an_agent_import_of_a_file_outside_src_is_read_on_its_own(self) -> None:
+        cases = {
+            "screen": ('const render = @import("../src/ui/render.zig");\n', 1),
+            "std": ('const std = @import("std");\n', 0),
+        }
+        for name, (holder, code) in cases.items():
+            with self.subTest(holder=name):
+                tree = self.tree(f"outside-src-{name}")
+                tree.write("tools/holder.zig", holder)
+                tree.write("src/core/agents/plant.zig", 'const holder = @import("../../../tools/holder.zig");\n')
+                result = tree.check("agents")
+                self.assertEqual(code, result.returncode, result.stderr)
+                if code:
+                    self.assertIn(
+                        "src/core/agents/plant.zig imports tools/holder.zig, which imports src/ui or main.zig", result.stderr
+                    )
+
+    def test_an_agent_import_of_a_file_outside_the_repository_stops_the_check(self) -> None:
+        tree = self.tree("outside-repository")
+        (self.root / "outside.zig").write_text('const std = @import("std");\n', encoding="utf-8")
+        tree.write("src/core/agents/plant.zig", 'const outside = @import("../../../../outside.zig");\n')
+        result = tree.check("agents")
+        self.assertEqual(2, result.returncode, result.stderr)
+        self.assertIn("outside.zig: names a file or folder outside the tree", result.stderr)
+
     def test_the_agents_check_reads_the_import_list_once(self) -> None:
         tree = self.tree("once")
         names = ("one", "two", "three")
