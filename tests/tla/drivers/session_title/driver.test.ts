@@ -20,6 +20,9 @@ const REFUSALS: ReadonlyArray<readonly [string, string[], string]> = [
   ["--only followed by a flag", ["--only", "--jobs", "4"], NEEDS],
   ["--only=<value>", ["--only=ask"], "--only=<value> is not supported"],
   ["a second --only", ["--only", "ask", "--only", "tui"], "--only may be given only once"],
+  ["--only with a value that is a regular expression", ["--only", "("], "names no surface"],
+  ["--only with a value that starts with a dash", ["--only", "-x"], "names no surface"],
+  ["--only with a name that is no surface, in a list", ["--only", "ask,nope"], "names no surface"],
 ];
 
 /// The report folders the driver wrote under `out`. context.ts makes an
