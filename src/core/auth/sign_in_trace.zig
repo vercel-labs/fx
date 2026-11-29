@@ -100,6 +100,13 @@ pub fn screenName(agent: anytype) []const u8 {
     return if (agent.role == .subagent) "subagent" else "main";
 }
 
+/// Records that the prompt of turn `turn_id` on `agent`'s screen now waits
+/// for a sign-in, whichever path held it: only Enter, a sign-in, or a
+/// change of source or team sends it on.
+pub fn recordPromptWaitsForSignIn(agent: anytype, turn_id: u64) void {
+    record(.prompt, true, "outcome=waits_for_sign_in screen={s} turn_id={d}", .{ screenName(agent), turn_id });
+}
+
 var mutex: std.Io.Mutex = .init;
 // Zero-initialized storage stays in .bss; unused slots are never read.
 var ring: Ring(ring_capacity) = std.mem.zeroes(Ring(ring_capacity));
