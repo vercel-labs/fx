@@ -346,7 +346,7 @@ pub fn Runtime(comptime App: type) type {
                             // Enter on the highlighted row. Only from the end
                             // of the text, so Right keeps moving the cursor
                             // while editing.
-                            if (!usageMenuActive(app) and
+                            if (!composerBorrowedForPicker(app) and
                                 !intent.extend_selection and
                                 app.input_runtime.edit_state.selectionRange() == null and
                                 !agent.stream.active and
@@ -1945,7 +1945,7 @@ pub fn Runtime(comptime App: type) type {
                 try routeComposerShortcutAction(app, agent, .delete_forward, max_input_len);
                 return;
             }
-            if (cancelUsageMenu(app)) {
+            if (cancelUsageMenu(app, "ctrl_d")) {
                 app.shell.render_requests.request(.footer);
                 return;
             }
@@ -3445,7 +3445,7 @@ pub fn Runtime(comptime App: type) type {
                     _ = disarmEscapeInterrupt(app, "approval_prompt");
                     return;
                 }
-                if (cancelCompactCommandMenu(app) or (try cancelMcpHostMenu(app)) or cancelUsageMenu(app) or cancelSettingsMenu(app) or cancelHelpMenu(app) or cancelModelMenu(app) or cancelSkillsMenu(app) or cancelSessionMenu(app, agent) or cancelForkMenu(app, agent) or cancelEffortMenu(app, "escape")) {
+                if (cancelCompactCommandMenu(app) or (try cancelMcpHostMenu(app)) or cancelUsageMenu(app, "esc") or cancelSettingsMenu(app) or cancelHelpMenu(app) or cancelModelMenu(app) or cancelSkillsMenu(app) or cancelSessionMenu(app, agent) or cancelForkMenu(app, agent) or cancelEffortMenu(app, "escape")) {
                     _ = disarmEscapeClear(app);
                     _ = disarmEscapeInterrupt(app, "menu");
                     app.shell.render_requests.request(.footer);
@@ -3499,7 +3499,7 @@ pub fn Runtime(comptime App: type) type {
                 _ = disarmEscapeClear(app);
                 return;
             }
-            if (cancelCompactCommandMenu(app) or (try cancelMcpHostMenu(app)) or cancelUsageMenu(app) or cancelSettingsMenu(app) or cancelHelpMenu(app) or cancelModelMenu(app) or cancelSkillsMenu(app) or cancelSessionMenu(app, agent) or cancelForkMenu(app, agent) or cancelEffortMenu(app, "escape")) {
+            if (cancelCompactCommandMenu(app) or (try cancelMcpHostMenu(app)) or cancelUsageMenu(app, "esc") or cancelSettingsMenu(app) or cancelHelpMenu(app) or cancelModelMenu(app) or cancelSkillsMenu(app) or cancelSessionMenu(app, agent) or cancelForkMenu(app, agent) or cancelEffortMenu(app, "escape")) {
                 _ = disarmEscapeClear(app);
                 app.shell.render_requests.request(.footer);
                 return;
@@ -3577,13 +3577,24 @@ pub fn Runtime(comptime App: type) type {
             return false;
         }
 
+        // `composerBorrowedAsQuery` omits the Ctrl+X agent list, which also
+        // borrows the composer as its search box (`agents_menu.draft`), so Right
+        // stays on cursor movement while the list is open.
+        fn composerBorrowedForPicker(app: *App) bool {
+            if (paste_rt.composerBorrowedAsQuery(app)) return true;
+            if (comptime @hasField(App, "instances")) {
+                if (app.instances.agents_menu.open) return true;
+            }
+            return false;
+        }
+
         /// A detail screen goes back to the table and keeps the query. The
         /// table closes on one press, clears the query, and gives back the
         /// draft `/usage` set aside, as help, settings, and `/model` do.
-        fn cancelUsageMenu(app: *App) bool {
+        fn cancelUsageMenu(app: *App, reason: []const u8) bool {
             if (!usageMenuActive(app)) return false;
             if (app.input_runtime.usage_menu.closeDetail()) return true;
-            app_commands.Handlers(App).closeUsageMenu(app, "esc");
+            app_commands.Handlers(App).closeUsageMenu(app, reason);
             return true;
         }
 
@@ -4171,6 +4182,12 @@ const RoutingFakeApp = struct {
     subagents: RoutingSubagents = .{},
     permission_engine: permissions.PermissionEngine = .{},
     upgrader: RoutingUpgradeStatus = .{},
+    instances: struct {
+        agents_menu: struct {
+            open: bool = false,
+            draft: ?composer_stash.State = null,
+        } = .{},
+    } = .{},
     main_agent: struct {
         pending_images: std.ArrayList(types.ImageAttachment) = .empty,
         effort: types.ReasoningEffort = .auto,
@@ -8987,6 +9004,141 @@ test "B1828 U2: Ctrl+C clears /usage search and keeps detail view on selected mo
         "openai/gpt-5",
         app.input_runtime.usage_menu.selectedModelName("").?,
     );
+}
+
+test "B1829 T2: Ctrl+D closing /usage traces reason=ctrl_d instead of reason=esc" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "usage-ctrl-d.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.input_runtime.usage_menu.active = true;
+
+    try Runtime(RoutingFakeApp).handleByte(&app, 4, 4096, 100);
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expect(!app.should_exit);
+    debug_trace.shutdown();
+
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "usage menu closed and its query cleared reason=ctrl_d") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "reason=esc") == null);
+}
+
+test "B1829 T3a: Right arrow under /effort and other composer-borrowing menus never submits provider picker" {
+    const alloc = std.testing.allocator;
+    const cases = [_]enum { effort, help, settings, model, model_draft, session }{
+        .effort,
+        .help,
+        .settings,
+        .model,
+        .model_draft,
+        .session,
+    };
+    for (cases) |which| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        switch (which) {
+            .effort => try app.input_runtime.effort_menu.open(alloc, "openai/gpt-5", .{}, .auto),
+            .help => app.input_runtime.help_menu.active = true,
+            .settings => app.input_runtime.settings_menu.active = true,
+            .model => app.model_cache.menu.active = true,
+            .model_draft => {
+                try feedRoutingBytes(&app, "keep");
+                app.input_runtime.model_picker_draft = composer_stash.State.capture(app.input_runtime.composerStashView());
+                app.model_cache.menu.active = true;
+            },
+            .session => app.agent().session_persistence.session_picker.active = true,
+        }
+        try app.input_runtime.textReplacementState().replace(alloc, "/provider codex");
+        try std.testing.expectEqual("/provider codex".len, app.input_runtime.edit_state.cursor);
+
+        try feedRoutingBytes(&app, "\x1b[C");
+        try std.testing.expectEqualStrings("/provider codex", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, app.input_runtime.picker.provider_picker_stage);
+    }
+}
+
+test "B1829 T3b: bracketed paste of $skill under composer-borrowing catalog menus does not open skills menu" {
+    const alloc = std.testing.allocator;
+    const skills = [_]skill_runtime.Skill{.{
+        .name = "demo",
+        .description = "demo",
+        .path = "/tmp/demo/SKILL.md",
+        .source = .workspace_shared,
+    }};
+    const cases = [_]enum { help, settings, model, model_draft, session }{
+        .help,
+        .settings,
+        .model,
+        .model_draft,
+        .session,
+    };
+    for (cases) |which| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.skills.items = @constCast(&skills);
+        switch (which) {
+            .help => app.input_runtime.help_menu.active = true,
+            .settings => app.input_runtime.settings_menu.active = true,
+            .model => app.model_cache.menu.active = true,
+            .model_draft => {
+                try feedRoutingBytes(&app, "keep");
+                app.input_runtime.model_picker_draft = composer_stash.State.capture(app.input_runtime.composerStashView());
+                app.model_cache.menu.active = true;
+            },
+            .session => app.agent().session_persistence.session_picker.active = true,
+        }
+
+        try input_paste_runtime.PasteEditRuntime(RoutingFakeApp).handlePastedBytes(&app, (&app).agent(), "$demo", 4096);
+        try std.testing.expect(!app.skills.menu.active);
+        try std.testing.expectEqualStrings("$demo", app.input_runtime.edit_state.input.items);
+    }
+}
+
+test "B1829 T3c: Right arrow under open agents menu stays in search" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.instances.agents_menu.open = true;
+    try app.input_runtime.textReplacementState().replace(alloc, "/provider codex");
+    try std.testing.expectEqual("/provider codex".len, app.input_runtime.edit_state.cursor);
+
+    try feedRoutingBytes(&app, "\x1b[C");
+    try std.testing.expectEqualStrings("/provider codex", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, app.input_runtime.picker.provider_picker_stage);
+}
+
+test "B1829 T4: Ctrl+C under /usage with search and pasted block clears pasted_blocks and keeps stashed draft" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+
+    try feedRoutingBytes(&app, "keep my prompt");
+    app.input_runtime.stashUsageDraft();
+    app.input_runtime.usage_menu.active = true;
+
+    const big_paste: [1024]u8 = @splat('a');
+    try feedRoutingBytes(&app, "\x1b[200~" ++ &big_paste ++ "\x1b[201~");
+    try feedRoutingBytes(&app, "gp");
+    try std.testing.expect(app.input_runtime.entities.pasted_blocks.items.len > 0);
+    try std.testing.expect(app.input_runtime.edit_state.input.items.len > 0);
+
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.pasted_blocks.items.len);
+    try std.testing.expect(app.input_runtime.usage_menu.active);
+    try std.testing.expect(app.input_runtime.usage_draft != null);
+    try std.testing.expectEqualStrings("keep my prompt", app.input_runtime.usage_draft.?.edit.input.items);
 }
 
 test "app_input_runtime usage dashboard preserves a stashed draft across search and clears search on Ctrl+C" {
