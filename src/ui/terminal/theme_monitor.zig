@@ -60,6 +60,8 @@ pub const Monitor = struct {
     theme_dirty: bool = false,
     notification_light: ?bool = null,
     settled_update: ?ThemeUpdate = null,
+    /// The settled update waits, and the trace said so once.
+    settled_hold_traced: bool = false,
     /// When fx next turns theme notifications (DEC mode 2031) on again.
     rearm: mode_rearm.Schedule = .{},
 
@@ -225,7 +227,16 @@ pub const Monitor = struct {
     pub fn takeSettledUpdate(self: *Monitor) ?ThemeUpdate {
         const update = self.settled_update;
         self.settled_update = null;
+        self.settled_hold_traced = false;
         return update;
+    }
+
+    /// Leaves a settled update for a later `takeSettledUpdate`, and traces
+    /// the first time it waits.
+    pub fn holdSettledUpdate(self: *Monitor, reason: []const u8) void {
+        if (self.settled_update == null or self.settled_hold_traced) return;
+        self.settled_hold_traced = true;
+        debug_trace.logf("theme", "theme_update_held reason={s}", .{reason});
     }
 
     pub fn takeDeferredByte(self: *Monitor) ?u8 {
@@ -251,6 +262,7 @@ pub const Monitor = struct {
         if (self.settled_update != null) {
             debug_trace.logf("theme", "theme_update_dropped reason=newer_notification", .{});
             self.settled_update = null;
+            self.settled_hold_traced = false;
         }
         self.notification_light = light;
         self.theme_dirty = true;

@@ -139,8 +139,9 @@ jobs:
           fetch-depth: 2
 
       # A pull request runs this benchmark only when it changes the shell
-      # tool, the command runner, the fx mcp call bridge the MCP run counts,
-      # the benchmark, or the build. Every push to main runs it.
+      # tool, the command runner, the tooling runtime, the fx mcp call bridge
+      # the MCP run counts, the benchmark, or the build. Every push to main
+      # runs it. benchmarks/shell_command_overhead_test.py runs this step.
       - name: Decide whether this change needs the benchmark
         id: need
         run: |

@@ -289,6 +289,14 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_SESSION_FINALIZE_HELD": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_SESSION_FINALIZE_RELEASE": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_SESSION_OPEN_HELD": {
       "job": "test",
       "stability": "internal"
