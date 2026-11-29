@@ -30,5 +30,13 @@
     "find": "    pub fn cancelQuestionTicket(self: *WorkerRuntime, ticket: QuestionTicket) bool {\n        if (ticket == 0) return false;",
     "replace": "    pub fn cancelQuestionTicket(self: *WorkerRuntime, ticket: QuestionTicket) bool {\n        if (ticket == 0) return false;\n        if (true) return self.cancelPendingQuestionBatch();",
     "expect": "NoForeignCancel"
+  },
+  {
+    "id": "cancel-shown-only",
+    "breaks": "requestTurnCancel and requestInteractiveCancel cancel only the shown question and leave waiting requests in the slot queue, so a waiting request promotes into the slot on a cancelled turn (worker_runtime.zig).",
+    "file": "src/core/agent/worker_runtime.zig",
+    "find": "    fn cancelQuestionWaitersLocked(self: *WorkerRuntime) void {\n        var current = self.question_waiters;\n        while (current) |waiter| : (current = waiter.next) {\n            waiter.cancelled = true;\n        }\n    }\n\n    fn questionTurnCancelled(self: *const WorkerRuntime, source: QuestionPromptSource) bool {\n        // Out-of-credits recovery (`route_recovery`) is exempted because Esc on\n        // that prompt does not set turn cancel and a recovery check may still run.\n        return source != .route_recovery and self.turn_cancel_requested.load(.seq_cst);\n    }",
+    "replace": "    fn cancelQuestionWaitersLocked(_: *WorkerRuntime) void {}\n\n    fn questionTurnCancelled(_: *const WorkerRuntime, _: QuestionPromptSource) bool {\n        return false;\n    }",
+    "expect": "NoQuestionOnCancelledTurn"
   }
 ]

@@ -6,10 +6,10 @@
 (* tests/tla/drivers/tool_bridge/ask-traces.ts runs event sequences        *)
 (* through the real bridge (`bridge.zig`), `runBridgeAsk` and              *)
 (* `QuestionWatch` (`tool_runtime.zig`), `requestMcpElicitationAnswerBlocking` *)
-(* and the worker's serialized question slot + tickets (`worker_runtime.zig`),*)
-(* and `managed_execution`, and writes each run as one sequence of states  *)
-(* into TraceData.tla. Each state is what the real code showed, with the   *)
-(* model's variables. TLC walks every trace.                               *)
+(* and the worker's serialized question slot + tickets + turn cancel       *)
+(* (`worker_runtime.zig`), and `managed_execution`, and writes each run as *)
+(* one sequence of states into TraceData.tla. Each state is what the real  *)
+(* code showed, with the model's variables. TLC walks every trace.         *)
 (*                                                                         *)
 (* ConformsToSpec holds when every recorded step is a step of AskWait's    *)
 (* Next, so each trace is a behavior of the model. The invariants and      *)
@@ -21,10 +21,10 @@
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TraceData
 
-VARIABLES prog, programs, ui, bash, req, lock, slot, crashed, asked, told,
-          trace, at
+VARIABLES prog, programs, ui, bash, cancelled, req, lock, slot, crashed, asked,
+          told, trace, at
 
-vars == <<prog, programs, ui, bash, req, lock, slot, crashed, asked, told>>
+vars == <<prog, programs, ui, bash, cancelled, req, lock, slot, crashed, asked, told>>
 
 MC == INSTANCE AskWait WITH AskReqs <- {1, 2}, ElicitReqs <- {3}, MaxPrograms <- 2,
                             Mutation <- "none"
@@ -34,6 +34,7 @@ Load(s) ==
     /\ programs = s.programs
     /\ ui = s.ui
     /\ bash = s.bash
+    /\ cancelled = s.cancelled
     /\ req = s.req
     /\ lock = s.lock
     /\ slot = s.slot
@@ -46,6 +47,7 @@ LoadNext(s) ==
     /\ programs' = s.programs
     /\ ui' = s.ui
     /\ bash' = s.bash
+    /\ cancelled' = s.cancelled
     /\ req' = s.req
     /\ lock' = s.lock
     /\ slot' = s.slot
@@ -78,6 +80,8 @@ AtMostOneAskInSlot == MC!AtMostOneAskInSlot
 OpenOnlyInFirstCall == MC!OpenOnlyInFirstCall
 NoQuestionWithoutUi == MC!NoQuestionWithoutUi
 NoForeignCancel == MC!NoForeignCancel
+NoQuestionOnCancelledTurn == MC!NoQuestionOnCancelledTurn
+NoShowAfterCancel == MC!NoShowAfterCancel
 NoYieldWhileOpen == MC!NoYieldWhileOpen
 
 \* At the end of a run, a question whose program is gone has ended.

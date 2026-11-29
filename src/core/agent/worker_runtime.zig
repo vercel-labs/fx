@@ -965,12 +965,26 @@ pub const WorkerRuntime = struct {
         self.markExplicitCancellationLocked();
     }
 
+    fn cancelQuestionWaitersLocked(self: *WorkerRuntime) void {
+        var current = self.question_waiters;
+        while (current) |waiter| : (current = waiter.next) {
+            waiter.cancelled = true;
+        }
+    }
+
+    fn questionTurnCancelled(self: *const WorkerRuntime, source: QuestionPromptSource) bool {
+        // Out-of-credits recovery (`route_recovery`) is exempted because Esc on
+        // that prompt does not set turn cancel and a recovery check may still run.
+        return source != .route_recovery and self.turn_cancel_requested.load(.seq_cst);
+    }
+
     fn markExplicitCancellationLocked(self: *WorkerRuntime) void {
         self.steering_cancel_turn_id = null;
         self.clearHandoffLocked();
         self.turn_cancel_requested.store(true, .seq_cst);
         self.worker_cancel_requested.store(true, .seq_cst);
         self.stopCompactionActivityLocked();
+        if (comptime !builtin.single_threaded) self.cancelQuestionWaitersLocked();
         self.worker_cond.broadcast(io_mod.getIo());
     }
 
@@ -1004,6 +1018,7 @@ pub const WorkerRuntime = struct {
         self.turn_cancel_requested.store(true, .seq_cst);
         self.worker_cancel_requested.store(true, .seq_cst);
         self.stopCompactionActivityLocked();
+        if (comptime !builtin.single_threaded) self.cancelQuestionWaitersLocked();
         self.worker_cond.broadcast(io_mod.getIo());
     }
 
@@ -1016,6 +1031,7 @@ pub const WorkerRuntime = struct {
         self.turn_cancel_requested.store(true, .seq_cst);
         self.worker_cancel_requested.store(true, .seq_cst);
         self.stopCompactionActivityLocked();
+        if (comptime !builtin.single_threaded) self.cancelQuestionWaitersLocked();
         _ = self.resolvePendingPermissionLocked(
             permission_request.OwnedPermissionResponse.init(
                 std.heap.c_allocator,
@@ -1023,6 +1039,7 @@ pub const WorkerRuntime = struct {
                 null,
             ),
         );
+        self.worker_cond.broadcast(io_mod.getIo());
     }
 
     pub fn isCancelRequested(self: *const WorkerRuntime) bool {
@@ -3672,16 +3689,24 @@ pub const WorkerRuntime = struct {
         }
     }
 
-    fn waitForQuestionSlotLocked(self: *WorkerRuntime, ticket: QuestionTicket) bool {
+    fn waitForQuestionSlotLocked(self: *WorkerRuntime, ticket: QuestionTicket, source: QuestionPromptSource) bool {
         var waiter = QuestionWaiter{ .ticket = ticket };
         if (self.pending_question_shared != null) {
             waiter.next = self.question_waiters;
             self.question_waiters = &waiter;
             defer self.removeQuestionWaiterLocked(&waiter);
-            while (self.pending_question_shared != null and !waiter.cancelled and !self.worker_stop_requested) {
+            while (self.pending_question_shared != null and
+                !waiter.cancelled and
+                !self.worker_stop_requested and
+                !self.questionTurnCancelled(source))
+            {
                 self.worker_cond.wait(io_mod.getIo(), &self.worker_mutex) catch break;
             }
-            if (waiter.cancelled or self.worker_stop_requested or self.pending_question_shared != null) {
+            if (waiter.cancelled or
+                self.worker_stop_requested or
+                self.questionTurnCancelled(source) or
+                self.pending_question_shared != null)
+            {
                 return false;
             }
         }
@@ -3702,8 +3727,9 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
 
+        if (self.questionTurnCancelled(source)) return null;
         if (comptime !builtin.single_threaded) {
-            if (!self.waitForQuestionSlotLocked(ticket)) return null;
+            if (!self.waitForQuestionSlotLocked(ticket, source)) return null;
         } else {
             std.debug.assert(self.pending_question_shared == null);
         }
@@ -11381,4 +11407,125 @@ test "cancelling one ticket leaves the other ticket's shown question open" {
     try std.testing.expect(runtime.cancelQuestionTicket(active_ticket));
     try expectAskReturns(thread, &state.returned, &runtime, null);
     try std.testing.expect(state.answers == null);
+}
+
+test "requestTurnCancel ends both shown and waiting questions without queueing another question" {
+    const alloc = std.testing.allocator;
+    const options = [_]types.QuestionOption{
+        .{ .label = "Yes", .description = null },
+        .{ .label = "No", .description = null },
+    };
+    const first_entries = [_]types.QuestionBatchEntry{.{ .question = "Shown?", .markdown = false, .options = &options }};
+    const second_entries = [_]types.QuestionBatchEntry{.{ .question = "Waiting?", .markdown = false, .options = &options }};
+
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+
+    var first_state = QuestionThreadState{};
+    const first_thread = try std.Thread.spawn(.{}, runMcpElicitationRequest, .{ &first_state, &runtime, &first_entries });
+    var first_snap = try waitForQuestionSnapshot(&runtime);
+    first_snap.deinit(alloc);
+
+    var initial_events = runtime.takeEvents();
+    freeEventList(alloc, &initial_events);
+
+    var second_state = QuestionThreadState{};
+    const second_thread = try std.Thread.spawn(.{}, runQuestionRequest, .{ &second_state, &runtime, &second_entries });
+    try waitForQuestionWaiters(&runtime);
+
+    runtime.requestTurnCancel();
+
+    const first_ended = testing_event.setInTime(&first_state.returned);
+    const second_ended = testing_event.setInTime(&second_state.returned);
+    if (!first_ended or !second_ended) {
+        runtime.requestStop();
+        _ = runtime.cancelPendingQuestionBatch();
+    }
+    first_thread.join();
+    second_thread.join();
+    defer freeAnswers(alloc, first_state.answers);
+    defer freeAnswers(alloc, second_state.answers);
+
+    try std.testing.expect(first_ended);
+    try std.testing.expect(second_ended);
+    try std.testing.expect(first_state.answers == null);
+    try std.testing.expect(second_state.answers == null);
+    try std.testing.expect(!runtime.hasQuestionWaiters());
+
+    const remaining = try runtime.snapshotPendingQuestionBatch(alloc);
+    defer if (remaining) |snap| snap.deinit(alloc);
+    try std.testing.expect(remaining == null);
+
+    var after_events = runtime.takeEvents();
+    defer freeEventList(alloc, &after_events);
+    for (after_events.items) |ev| {
+        try std.testing.expect(ev != .question_requested);
+    }
+}
+
+test "requestInteractiveCancel ends waiting questions and keeps the slot empty after the shown question ends" {
+    const alloc = std.testing.allocator;
+    const options = [_]types.QuestionOption{
+        .{ .label = "Yes", .description = null },
+        .{ .label = "No", .description = null },
+    };
+    const first_entries = [_]types.QuestionBatchEntry{.{ .question = "Shown?", .markdown = false, .options = &options }};
+    const second_entries = [_]types.QuestionBatchEntry{.{ .question = "Waiting?", .markdown = false, .options = &options }};
+
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+
+    var first_state = QuestionThreadState{};
+    const first_thread = try std.Thread.spawn(.{}, runMcpElicitationRequest, .{ &first_state, &runtime, &first_entries });
+    var first_snap = try waitForQuestionSnapshot(&runtime);
+    first_snap.deinit(alloc);
+
+    var initial_events = runtime.takeEvents();
+    freeEventList(alloc, &initial_events);
+
+    var second_state = QuestionThreadState{};
+    const second_thread = try std.Thread.spawn(.{}, runQuestionRequest, .{ &second_state, &runtime, &second_entries });
+    try waitForQuestionWaiters(&runtime);
+
+    runtime.requestInteractiveCancel();
+    try runtime.submitQuestionBatchAnswer(alloc, null, null);
+
+    const first_ended = testing_event.setInTime(&first_state.returned);
+    const second_ended = testing_event.setInTime(&second_state.returned);
+    if (!first_ended or !second_ended) {
+        runtime.requestStop();
+        _ = runtime.cancelPendingQuestionBatch();
+    }
+    first_thread.join();
+    second_thread.join();
+    defer freeAnswers(alloc, first_state.answers);
+    defer freeAnswers(alloc, second_state.answers);
+
+    try std.testing.expect(first_ended);
+    try std.testing.expect(second_ended);
+    try std.testing.expect(first_state.answers == null);
+    try std.testing.expect(second_state.answers == null);
+    try std.testing.expect(!runtime.hasQuestionWaiters());
+
+    const remaining = try runtime.snapshotPendingQuestionBatch(alloc);
+    defer if (remaining) |snap| snap.deinit(alloc);
+    try std.testing.expect(remaining == null);
+
+    var after_events = runtime.takeEvents();
+    defer freeEventList(alloc, &after_events);
+    for (after_events.items) |ev| {
+        try std.testing.expect(ev != .question_requested);
+    }
+
+    // Starting the next turn clears `turn_cancel_requested` so new questions still show.
+    try std.testing.expect(runtime.beginDirectProcessing(2));
+    defer runtime.finishProcessing();
+    var next_state = QuestionThreadState{};
+    const next_thread = try std.Thread.spawn(.{}, runQuestionRequest, .{ &next_state, &runtime, &first_entries });
+    var next_snap = try waitForQuestionSnapshot(&runtime);
+    defer next_snap.deinit(alloc);
+    try runtime.submitQuestionBatchAnswer(alloc, &.{"Yes"}, null);
+    try expectAskReturns(next_thread, &next_state.returned, &runtime, null);
+    defer freeAnswers(alloc, next_state.answers);
+    try std.testing.expectEqualStrings("Yes", next_state.answers.?[0]);
 }
