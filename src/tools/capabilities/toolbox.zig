@@ -269,7 +269,7 @@ fn nothingNamed(ctx: tool_dispatch.DispatchContext, noun: []const u8, name: []co
 /// A built-in or MCP tool's definition, or null when no tool has `name`.
 fn openTool(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.DispatchError!?tool_dispatch.ToolResult {
     const runner = ctx.toolbox_run orelse return null;
-    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer arena_state.deinit();
     const described = runner.describe(arena_state.allocator(), input.target) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -302,7 +302,7 @@ fn openServer(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_disp
             .{ input.target, page },
         ) };
     }
-    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var cancel = std.atomic.Value(bool).init(false);
@@ -345,7 +345,7 @@ fn smallServerTools(ctx: tool_dispatch.DispatchContext, server: []const u8) tool
         else => return null,
     };
     defer result.deinit(ctx.allocator);
-    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer arena_state.deinit();
     if (!try wholeWithArguments(arena_state.allocator(), result.model_output)) return null;
     if (result.notice) |notice| try tool_dispatch.reportContextNotice(ctx, notice);
@@ -386,7 +386,7 @@ fn openSkillOrNothing(ctx: tool_dispatch.DispatchContext, input: *const Input) t
 }
 
 fn openSkill(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer arena_state.deinit();
     const location = try skillLocation(ctx, arena_state.allocator(), input);
     var args: std.Io.Writer.Allocating = .init(ctx.allocator);
@@ -444,7 +444,7 @@ fn run(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.Di
         "{f} can't run here: this host runs no tools through toolbox.",
         .{model_context_encoding.scalar(input.target)},
     ) };
-    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer arena_state.deinit();
     const why = runner.explain(arena_state.allocator(), input.target) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -483,7 +483,7 @@ fn search(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch
         .success => |body| body,
         .failure, .rich => return found,
     };
-    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const matches = runner.searchBuiltins(arena, &prepared) catch |err| switch (err) {
