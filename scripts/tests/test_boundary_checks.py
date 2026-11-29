@@ -78,8 +78,6 @@ class Tree:
         target.write_text(text, encoding="utf-8")
 
     def check(self, module: str) -> subprocess.CompletedProcess[str]:
-        # Tracked, as CI sees them: the compactor's check reads only tracked files.
-        self.git("add", "-A")
         script = REPO_ROOT / "scripts" / MODULES[module][0]
         return subprocess.run(
             ["bash", str(script)], cwd=self.root, env=self.env, capture_output=True, text=True, timeout=60, check=False
