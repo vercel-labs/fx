@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from scripts import import_graph as reader
 from scripts.import_graph import graph, import_edges, import_targets, is_cli, module_of
@@ -290,6 +291,31 @@ class ImportGraphTests(unittest.TestCase):
         write_tree(self.root, {"outside/secret.txt": imports("../ui/x.zig"), "src/ui/x.zig": ""})
         os.symlink(self.root / "outside/secret.txt", self.root / "src/napi_core_main.zig")
         self.assert_refused("src/napi_core_main.zig")
+
+    def test_a_symlinked_src_is_refused_before_any_walk(self) -> None:
+        outside = self.root / "outside"
+        write_tree(outside, {"leaked.zig": "", "deeper/also.zig": ""})
+        os.symlink(self.root / "nowhere.zig", outside / "broken.zig")
+        repo = self.root / "repo"
+        repo.mkdir()
+        os.symlink(outside, repo / "src")
+        walked = []
+        real_walk = os.walk
+
+        def counting_walk(top, *args, **kwargs):
+            walked.append(top)
+            return real_walk(top, *args, **kwargs)
+
+        with mock.patch.object(reader.os, "walk", counting_walk), self.assertRaises(reader.TreeError) as refused:
+            reader.zig_files(repo)
+        self.assertEqual([], walked)
+        self.assertEqual("not a regular file or folder (a symlink, pipe, or device): src", str(refused.exception))
+        result = run_reader(str(repo), timeout=10)
+        self.assertEqual(2, result.returncode)
+        self.assertEqual("", result.stdout)
+        self.assertTrue(result.stderr.endswith(": not a regular file or folder (a symlink, pipe, or device): src\n"), result.stderr)
+        for name in ("leaked", "deeper", "also", "broken"):
+            self.assertNotIn(name, result.stderr)
 
     def test_a_symlinked_folder_is_refused(self) -> None:
         write_tree(self.root, {"outside/render.zig": "", "src/napi_core_main.zig": imports("linked/render.zig")})
