@@ -41,12 +41,25 @@ SECRET_NAMES = (
 LIBFX_PUBLISH_STEP_NAME = "      - name: Publish the verified archive with npm trusted publishing\n"
 
 
+# A step ends at the next step line, named or not (`- run:`, `- uses:`, or a
+# bare `-`), or at the next job header.
+WORKFLOW_STEP_END = re.compile(r"\n      -(?: |\n)|\n  [A-Za-z0-9_-]+:\n")
+
+
+def workflow_step(workflow: str, name_line: str) -> str:
+    """Return the text of the step that starts with `name_line`, up to the next
+    step or the end of its job."""
+    body = workflow.split(name_line, 1)[1]
+    end = WORKFLOW_STEP_END.search(body)
+    return body if end is None else body[: end.start()]
+
+
 def insert_after_libfx_publish_step(workflow: str, step: str) -> str:
     """Return the workflow with `step` added as the publish job's last step,
     right after the npm publish step, which ends that job."""
     job_start = workflow.index("\n  publish:\n")
     next_job = re.search(r"\n  [A-Za-z0-9_-]+:\n", workflow[job_start + 1 :])
-    job_end = job_start + 1 + next_job.start() + 1
+    job_end = len(workflow) if next_job is None else job_start + 1 + next_job.start() + 1
     return workflow[:job_end] + step + workflow[job_end:]
 
 
@@ -605,9 +618,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
 
     def test_validation_keeps_both_arm64_signatures(self) -> None:
         release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
-        step = release.split(
-            "      - name: Sign and notarize stable release candidate\n", 1
-        )[1].split("\n      - name:", 1)[0]
+        step = workflow_step(release, "      - name: Sign and notarize stable release candidate\n")
         run = step.split("        run: ", 1)[1]
         script = textwrap.dedent(run[2:]) if run.startswith("|\n") else run.strip()
         for validate in ("true", "false"):
@@ -660,6 +671,42 @@ class MacosSigningWorkflowTests(unittest.TestCase):
             npm_publish_job,
         )
 
+    def test_workflow_step_ends_at_the_next_step_or_job(self) -> None:
+        workflow = (
+            "jobs:\n"
+            "  one:\n"
+            "    steps:\n"
+            "      - name: First\n"
+            "        run: echo one\n"
+            "      - run: echo unnamed\n"
+            "      - name: Second\n"
+            "        run: echo two\n"
+            "      -\n"
+            "        run: echo bare\n"
+            "      - name: Third\n"
+            "        run: echo three\n"
+            "  two:\n"
+            "    steps:\n"
+            "      - name: Last\n"
+            "        run: echo last"
+        )
+        for name, expected in (
+            ("First", "        run: echo one"),
+            ("Second", "        run: echo two"),
+            ("Third", "        run: echo three"),
+            ("Last", "        run: echo last"),
+        ):
+            with self.subTest(step=name):
+                self.assertEqual(expected, workflow_step(workflow, f"      - name: {name}\n"))
+
+    def test_insert_after_libfx_publish_step_works_when_publish_is_the_last_job(self) -> None:
+        workflow = "jobs:\n  publish:\n    steps:\n      - name: Publish\n        run: echo publish\n"
+
+        self.assertEqual(
+            workflow + "      - run: echo done\n",
+            insert_after_libfx_publish_step(workflow, "      - run: echo done\n"),
+        )
+
     def test_libfx_publish_guard_lets_only_stable_publish_a_tag_other_than_dev(
         self,
     ) -> None:
@@ -694,8 +741,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         publish_job = re.split(
             r"\n  [A-Za-z0-9_-]+:\n", publish_libfx.split("\n  publish:\n", 1)[1], maxsplit=1
         )[0]
-        # A step ends at the next step line, named or not, such as `- run:` or `- uses:`.
-        publish_step = publish_job.split(LIBFX_PUBLISH_STEP_NAME, 1)[1].split("\n      - ", 1)[0]
+        publish_step = workflow_step(publish_job, LIBFX_PUBLISH_STEP_NAME)
         _, step_script = publish_step.split("        run: |\n", 1)
 
         # Step keys sit at indent 8 and the run script at indent 10, so this also
@@ -937,7 +983,7 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
                 workflow = workflow_path.read_text(encoding="utf-8")
                 aggregate = workflow.split("\n  aggregate:\n", 1)[1]
                 self.assertIn('--output-dir "$RUNNER_TEMP/fx-pgso-aggregate"', aggregate)
-                evidence = aggregate.split("      - name: Upload evidence\n", 1)[1]
+                evidence = workflow_step(aggregate, "      - name: Upload evidence\n")
                 self.assertIn("        id: upload\n", evidence)
                 self.assertIn("          path: ${{ runner.temp }}/fx-pgso-aggregate\n", evidence)
                 logs = workflow.split("      - name: Upload unit test logs\n", 1)[1].split(
@@ -950,9 +996,7 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
 
     def test_release_rejects_a_candidate_that_is_not_the_qualified_binary(self) -> None:
         package = self.release_job("package-linux")
-        step = package.split(
-            "      - name: Confirm the candidate is the qualified binary\n", 1
-        )[1].split("\n      - name:", 1)[0]
+        step = workflow_step(package, "      - name: Confirm the candidate is the qualified binary\n")
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
         qualified = hashlib.sha256(b"qualified").hexdigest()
         for shipped, expected_exit in ((b"qualified", 0), (b"rebuilt", 1)):
