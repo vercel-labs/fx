@@ -947,6 +947,25 @@ const boundary_tests = struct {
         try std.testing.expectEqualStrings("../fx/src/main.zig", crlf.import);
     }
 
+    test "boundary scanner skips an import text in a string, a comment, or a multiline string" {
+        const texts = [_][]const u8{
+            "const same = std.mem.eql(u8, \"@import(\", \"../fx/src/main.zig\");",
+            "// see @import(\"../fx/src/main.zig\")",
+            "const help =\n    \\\\@import(\"../fx/src/main.zig\")\n;",
+            "const quote = '\"'; const log = @import(\"log.zig\"); const text = \"@import(\";",
+        };
+        for (texts) |text| {
+            try std.testing.expectEqual(@as(?Violation, null), firstViolation(text));
+        }
+    }
+
+    test "boundary scanner finds a crossing import after closed literals" {
+        const after_literals = firstViolation(
+            "const quote = '\"'; const text = \"a \\\" // b\"; const x = @import(\"../fx/src/main.zig\");",
+        ) orelse return error.TestExpectedViolation;
+        try std.testing.expectEqualStrings("../fx/src/main.zig", after_literals.import);
+    }
+
     test "every file under src stays inside the boundary" {
         const io = std.testing.io;
         const gpa = std.testing.allocator;
