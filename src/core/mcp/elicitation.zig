@@ -1,4 +1,5 @@
 const std = @import("std");
+const mcp = @import("../../mcp/mcp.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const server_json_depth = @import("server_json_depth.zig");
 const json_number = @import("json_number.zig");
@@ -571,29 +572,19 @@ fn parseMode(wire: Wire, mode: ?std.json.Value) Mode {
     return .unknown;
 }
 
+/// The host to show for `url`, by the rule the engine shares (`mcp.elicitation_url`): `InvalidUrl` for a URL fx cannot
+/// read, `InsecureUrl` for one it will not open.
 fn classifyUrl(alloc: Allocator, url: []const u8, limits: Limits) Error![]u8 {
-    if (url.len == 0 or url.len > limits.max_string_bytes or
-        !std.mem.eql(u8, url, std.mem.trim(u8, url, " \t\r\n")))
-    {
-        return error.InvalidUrl;
+    if (url.len == 0 or url.len > limits.max_string_bytes) return error.InvalidUrl;
+    switch (mcp.elicitation_url.classify(url)) {
+        .unreadable => return error.InvalidUrl,
+        .unsafe => return error.InsecureUrl,
+        .ok => {},
     }
     const uri = std.Uri.parse(url) catch return error.InvalidUrl;
-    if (uri.host == null or uri.user != null or uri.password != null) return error.InvalidUrl;
-
     var host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
-    const host = uri.host.?.toRaw(&host_buffer) catch return error.InvalidUrl;
-    if (host.len == 0) return error.InvalidUrl;
-    if (!std.ascii.eqlIgnoreCase(uri.scheme, "https") and !isLoopbackHttp(uri, host)) {
-        return error.InsecureUrl;
-    }
+    const host = mcp.elicitation_url.hostOf(uri, &host_buffer) orelse return error.InvalidUrl;
     return alloc.dupe(u8, host);
-}
-
-fn isLoopbackHttp(uri: std.Uri, host: []const u8) bool {
-    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return false;
-    return std.ascii.eqlIgnoreCase(host, "localhost") or
-        std.mem.eql(u8, host, "127.0.0.1") or
-        std.mem.eql(u8, host, "[::1]");
 }
 
 pub const FormSchema = struct {
@@ -1804,6 +1795,35 @@ test "URL classification permits secure and loopback URLs only" {
     try std.testing.expectError(error.InvalidUrl, classifyUrl(alloc, "https://user@example.test", .{}));
 }
 
+test "core's URL errors follow the engine's verdict: unsafe is InsecureUrl, unreadable is InvalidUrl, and the host shown is the loopback one" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { url: []const u8, want: ?anyerror, host: []const u8 = "" }{
+        .{ .url = "https://example.test/x", .want = null, .host = "example.test" },
+        .{ .url = "http://localhost:1/x", .want = null, .host = "localhost" },
+        .{ .url = "http://127.0.0.1/x", .want = null, .host = "127.0.0.1" },
+        .{ .url = "http://[::1]/x", .want = null, .host = "[::1]" },
+        .{ .url = "http://127.0.0.2/x", .want = error.InsecureUrl },
+        .{ .url = "http://a.localhost/x", .want = error.InsecureUrl },
+        .{ .url = "http://example.test/x", .want = error.InsecureUrl },
+        .{ .url = "ftp://example.test/x", .want = error.InsecureUrl },
+        .{ .url = "https://u@example.test/x", .want = error.InvalidUrl },
+        .{ .url = "https://example.test/x ", .want = error.InvalidUrl },
+        .{ .url = " https://example.test/x", .want = error.InvalidUrl },
+        .{ .url = "not a url", .want = error.InvalidUrl },
+        .{ .url = "", .want = error.InvalidUrl },
+    };
+    for (cases) |case| {
+        if (case.want) |want| {
+            try std.testing.expectError(want, classifyUrl(alloc, case.url, .{}));
+        } else {
+            const host = try classifyUrl(alloc, case.url, .{});
+            defer alloc.free(host);
+            try std.testing.expectEqualStrings(case.host, host);
+        }
+    }
+    try std.testing.expectError(error.InvalidUrl, classifyUrl(alloc, "https://example.test/x", .{ .max_string_bytes = 8 }));
+}
+
 test "host classification warns for punycode and non-ASCII without I/O" {
     try std.testing.expectEqual(HostClassification.ordinary, classifyHost("example.test"));
     try std.testing.expectEqual(HostClassification.punycode, classifyHost("XN--e1awd7f.test"));
@@ -1989,6 +2009,9 @@ test "elicitation request and response parsers stay bounded under fuzzed bytes" 
             "{\"mode\":\"form\",\"requestedSchema\":{}}",
             "{\"action\":\"accept\",\"content\":{}}",
             "{\"mode\":\"url\",\"url\":\"https://example.test\"}",
+            "{\"mode\":\"url\",\"message\":\"m\",\"url\":\"http://127.0.0.2/x\"}",
+            "{\"mode\":\"url\",\"message\":\"m\",\"url\":\"https://example.test/x \"}",
+            "{\"mode\":\"url\",\"message\":\"m\",\"url\":\"ftp://example.test/x\"}",
             "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/elicitation/complete\",\"params\":{\"elicitationId\":\"id\"}}",
         }) ++ @import("fuzz_corpus").mcp_elicitation.*),
     });
