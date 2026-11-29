@@ -30,6 +30,14 @@
 (* model's fallback does (`src/core/compactor/compactor.zig`               *)
 (* boundReasoningModel).                                                   *)
 (*                                                                         *)
+(* RefoldSpec resumes sessions an older fx saved (TodayCommit): its        *)
+(* summary on a model in Unbound kept bound turns raw, and records how     *)
+(* many items it kept. A turn that starts on such a session writes fx's    *)
+(* summary again before its first request, keeping only the turn's first  *)
+(* message (Refold, `src/core/compactor/compactor.zig`                     *)
+(* keptReasoningToRefold). Items written after the old summary are not    *)
+(* kept ones.                                                              *)
+(*                                                                         *)
 (* NoDroppedReasoning: every step the current model reads with its         *)
 (* reasoning sits after exactly what that model read before it when it     *)
 (* wrote the reasoning, so no provider drops it.                           *)
@@ -232,6 +240,48 @@ Next ==
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Reply) /\ WF_vars(Commit)
 
+\* An older fx's commit of fx's own summary on a model in Unbound: it kept
+\* the kept items whatever they held. The summary records how many items it
+\* kept, as the session log does with the turns it held before it.
+TodayCommit ==
+  /\ pending.state = "failed" /\ pending.mode = "keep" /\ model \in Unbound
+  /\ ctx' = << Item("fx", compactions + 1, "none", << Len(pending.kept) >>) >> \o pending.kept
+  /\ pending' = None
+  /\ compactions' = compactions + 1
+  /\ last' = "TodayCommit"
+  /\ UNCHANGED <<model, bound, nextTurn, nextStep, open, steps>>
+
+\* The items the newest summary kept, when it says how many: every commit
+\* replaces the whole prefix, so the summary is the first item. An aborted
+\* turn can leave fewer items than it counted.
+KeptBySummary ==
+  IF Len(ctx) > 0 /\ ctx[1].k = "fx" /\ ctx[1].covers # <<>>
+  THEN SubSeq(ctx, 2, IF 1 + ctx[1].covers[1] < Len(ctx) THEN 1 + ctx[1].covers[1] ELSE Len(ctx))
+  ELSE <<>>
+
+NeedsRefold == open # 0 /\ steps = 0 /\ HoldsBound(KeptBySummary)
+
+\* A turn on such a session writes fx's summary again before its first
+\* request: no turn stays after it, only the running turn's first message.
+Refold ==
+  /\ Idle /\ NeedsRefold /\ compactions < MaxCompactions
+  /\ ctx' = << FxSummary(compactions + 1) >> \o
+            (IF Bug = "refold_keeps_bound" THEN SubSeq(ctx, 2, Len(ctx)) ELSE OpenMessage)
+  /\ compactions' = compactions + 1
+  /\ last' = "Refold"
+  /\ UNCHANGED <<model, bound, nextTurn, nextStep, open, steps, pending>>
+
+\* No other compaction starts on such a session before the refold: a model
+\* that binds compacts only at a turn's first request, where the refold
+\* comes first, and a summary between turns on a model in Unbound keeps no
+\* bound turn (FxKeeps), as the refold does.
+RefoldNext ==
+  \/ NewTurn \/ (AddStep /\ ~NeedsRefold) \/ EndTurn \/ Abort \/ SwitchModel
+  \/ (KeepCompaction \/ WholeCompaction) /\ ~HoldsBound(KeptBySummary)
+  \/ Reply \/ Commit \/ TodayCommit \/ Refold \/ Crash
+
+RefoldSpec == Init /\ [][RefoldNext]_vars /\ WF_vars(Reply) /\ WF_vars(Commit) /\ WF_vars(Refold)
+
 \* The behaviors tests/tla/drivers/compaction/provider.test.ts forces on a
 \* built fx. A compaction that keeps turns starts at a turn's first request
 \* and cuts right after a step, which the driver makes large. A whole-turn
@@ -266,6 +316,11 @@ NoDroppedReasoning ==
   \A i \in 1..Len(ctx) :
     (ctx[i].k = "step" /\ ctx[i].m = model /\ model \notin Unbound) =>
       Canon(SubSeq(ctx, 1, i - 1), model) = bound[ctx[i].n]
+
+\* Every request sends each step the model reads with its reasoning after
+\* exactly what it read before writing it. A session an older fx saved can
+\* break NoDroppedReasoning between requests; only what is sent counts.
+SentAfterRead == [][(last' = "AddStep") => NoDroppedReasoning]_vars
 
 \* No request sends a block to a model that did not write it.
 Readable ==

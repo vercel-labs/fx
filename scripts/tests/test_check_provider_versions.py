@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import shutil
@@ -10,17 +11,35 @@ import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "check-provider-versions.sh"
+# How the script must call curl: fail on an HTTP error (-f), print no
+# progress but print errors (-sS), and give up after 20 s.
+REQUIRED_CURL_ARGS = ("-fsS", "--max-time", "20")
+CODEX_URL = "https://registry.npmjs.org/@openai/codex/latest"
+GROK_URL = "https://x.ai/cli/stable"
+URLS = (CODEX_URL, GROK_URL)
 
-FAKE_CURL = """#!/bin/sh
-for arg in "$@"; do url="$arg"; done
-case "$url" in
-  https://registry.npmjs.org/@openai/codex/latest) answer="$FAKE_CODEX" ;;
-  https://x.ai/cli/stable) answer="$FAKE_GROK" ;;
-  *) echo "unexpected url $url" >&2; exit 2 ;;
-esac
-[ "$answer" = fail ] && exit 22
-printf '%s' "$answer"
-"""
+# curl keeps the last of a repeated option and has --no-<name> and short
+# forms, so only the exact call counts. Each URL's answer comes from
+# $FAKE_CURL_ANSWERS; "fail" fails like curl -f on an HTTP error.
+FAKE_CURL = r'''#!/usr/bin/env python3
+import json
+import os
+import sys
+
+required = json.loads(os.environ["FAKE_CURL_REQUIRED"])
+answers = json.loads(os.environ["FAKE_CURL_ANSWERS"])
+args = sys.argv[1:]
+if args[:-1] != required:
+    print(f"fake curl refuses {args}: the script must call curl {' '.join(required)} <url>", file=sys.stderr)
+    raise SystemExit(2)
+url = args[-1]
+if url not in answers:
+    print(f"unexpected url {url}", file=sys.stderr)
+    raise SystemExit(2)
+if answers[url] == "fail":
+    raise SystemExit(22)
+sys.stdout.write(answers[url])
+'''
 
 
 class CheckProviderVersionsTests(unittest.TestCase):
@@ -50,8 +69,8 @@ class CheckProviderVersionsTests(unittest.TestCase):
         env = dict(
             os.environ,
             PATH=f"{self.bin}:{os.environ['PATH']}",
-            FAKE_CODEX=codex,
-            FAKE_GROK=grok,
+            FAKE_CURL_ANSWERS=json.dumps({CODEX_URL: codex, GROK_URL: grok}),
+            FAKE_CURL_REQUIRED=json.dumps(REQUIRED_CURL_ARGS),
         )
         return subprocess.run(
             ["bash", str(self.root / "scripts" / SCRIPT_PATH.name)],
@@ -85,6 +104,29 @@ class CheckProviderVersionsTests(unittest.TestCase):
         result = self.run_check('{"version":"0.172.0"}', "1.0.92")
         self.assertEqual(1, result.returncode, result.stdout + result.stderr)
         self.assertIn("Could not read codex_client_version", result.stdout)
+
+    def test_each_fetch_fails_without_the_required_curl_flags(self) -> None:
+        script_path = self.root / "scripts" / SCRIPT_PATH.name
+        script = script_path.read_text()
+        for url in URLS:
+            call = " ".join(("curl", *REQUIRED_CURL_ARGS, url))
+            self.assertEqual(script.count(call), 1, f"the script must call {call} once")
+            edits = {
+                "no -f": call.replace("-fsS", "-sS"),
+                "no -S": call.replace("-fsS", "-fs"),
+                "no deadline": call.replace(" --max-time 20", ""),
+                "longer deadline": call.replace("--max-time 20", "--max-time 200"),
+                "later deadline": call.replace(url, f"--max-time 600 {url}"),
+                "short deadline option": call.replace(url, f"-m 600 {url}"),
+                "no-fail": call.replace(url, f"--no-fail {url}"),
+            }
+            for edit, wrong in edits.items():
+                with self.subTest(url=url, edit=edit):
+                    script_path.write_text(script.replace(call, wrong))
+                    result = self.run_check('{"version":"0.172.0"}', "1.0.92")
+                    self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+                    self.assertIn("fake curl refuses", result.stderr, result.stdout + result.stderr)
+        script_path.write_text(script)
 
     def test_upstream_text_reaches_the_log_short_and_printable(self) -> None:
         hostile = "1.0.92\x1b]8;;https://example.com\x07" + "x" * 200

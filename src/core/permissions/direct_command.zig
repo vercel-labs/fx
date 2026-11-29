@@ -251,7 +251,7 @@ fn runDirectReadOnly(
     if (execution_cfg.timeout_ms != null and execution_cfg.timeout_started_ms == null) {
         execution_cfg.timeout_started_ms = io_mod.milliTimestamp();
     }
-    try checkControl(execution_cfg);
+    try checkControl(execution_cfg, false);
 
     if (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) {
         return error.UnsupportedDirectPlatform;
@@ -273,7 +273,7 @@ fn runDirectReadOnly(
     const started_ms = io_mod.milliTimestamp();
 
     while (child_count < plan.stages.len) : (child_count += 1) {
-        try checkControl(execution_cfg);
+        try checkControl(execution_cfg, child_count > 0);
         const stage = plan.stages[child_count];
         var environment = try environmentForProfile(scratch, stage.environment_profile);
         defer environment.deinit();
@@ -787,9 +787,14 @@ fn allWorkersDone(workers: []const OutputWorker) bool {
     return true;
 }
 
-fn checkControl(cfg: command_runner.Config) !void {
+/// Before the first stage starts nothing has run, so a cancel is
+/// `CancelledBeforeExecution`, as on the shell route. Once a stage runs, what
+/// a cancel left done is unknown, so it is `Cancelled`.
+fn checkControl(cfg: command_runner.Config, stage_started: bool) !void {
     if (cfg.cancel_flag) |flag| {
-        if (flag.load(.seq_cst)) return error.Cancelled;
+        if (flag.load(.seq_cst)) {
+            return if (stage_started) error.Cancelled else error.CancelledBeforeExecution;
+        }
     }
     if (deadlineExpired(cfg)) return error.TimeoutExpired;
 }
@@ -1811,6 +1816,23 @@ test "direct executor fails closed for missing executable" {
         executeDirectReadOnly(.{
             .max_command_output_bytes = 1,
         }, std.testing.allocator, injectedPlan("/tmp", &missing_stages)),
+    );
+}
+
+test "a direct cancel before the first stage starts says nothing ran" {
+    const argv = [_][]const u8{ "/bin/sleep", "10" };
+    const stages = [_]command_effect.DirectStage{.{
+        .executable = "/bin/sleep",
+        .argv = &argv,
+        .environment_profile = .basic_read_only,
+    }};
+    var cancel = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(
+        error.CancelledBeforeExecution,
+        executeDirectReadOnly(.{
+            .max_command_output_bytes = 1,
+            .cancel_flag = &cancel,
+        }, std.testing.allocator, injectedPlan("/tmp", &stages)),
     );
 }
 

@@ -525,30 +525,35 @@ pub fn feedbackResult(delivery: types.SteeringDelivery) Result {
     };
 }
 
-pub fn encodeResultAlloc(alloc: Allocator, result: Result) ![]u8 {
+pub fn encodeResultAlloc(alloc: Allocator, result: Result) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try out.writer.print("{{\"ok\":{s},\"result\":", .{
+    // An allocating writer fails only when it cannot grow.
+    encodeResultWriter(&out.writer, result) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+fn encodeResultWriter(writer: *std.Io.Writer, result: Result) std.Io.Writer.Error!void {
+    try writer.print("{{\"ok\":{s},\"result\":", .{
         if (result.ok) "true" else "false",
     });
-    try writeOptionalString(&out.writer, result.result);
-    try out.writer.writeAll(",\"error_code\":");
+    try writeOptionalString(writer, result.result);
+    try writer.writeAll(",\"error_code\":");
     try writeOptionalString(
-        &out.writer,
+        writer,
         if (result.error_code) |code| code[0..@min(code.len, max_error_code_bytes)] else null,
     );
-    if (result.pending) try out.writer.writeAll(",\"pending\":true");
-    if (result.delivery) |delivery| try out.writer.print(",\"delivery\":\"{s}\"", .{@tagName(delivery)});
+    if (result.pending) try writer.writeAll(",\"pending\":true");
+    if (result.delivery) |delivery| try writer.print(",\"delivery\":\"{s}\"", .{@tagName(delivery)});
     if (result.subagents) |names| if (names.len > 0) {
-        try out.writer.writeAll(",\"subagents\":[");
+        try writer.writeAll(",\"subagents\":[");
         for (names, 0..) |name, index| {
-            if (index > 0) try out.writer.writeByte(',');
-            try std.json.Stringify.value(name, .{}, &out.writer);
+            if (index > 0) try writer.writeByte(',');
+            try std.json.Stringify.value(name, .{}, writer);
         }
-        try out.writer.writeByte(']');
+        try writer.writeByte(']');
     };
-    try out.writer.writeByte('}');
-    return out.toOwnedSlice();
+    try writer.writeByte('}');
 }
 
 fn writeOptionalString(writer: *std.Io.Writer, value: ?[]const u8) !void {
@@ -885,4 +890,28 @@ test "a subagent request's profile is checked and changes its fingerprint only w
     try std.testing.expectEqualStrings("reviewer", profiled.override().profile.?);
     try std.testing.expectEqualStrings("reviewer", named.override().profile.?);
     try std.testing.expect(!std.mem.eql(u8, &requestFingerprint(plain), &requestFingerprint(profiled)));
+}
+
+test "FXC-1882: encodeResultAlloc returns OutOfMemory instead of WriteFailed on writer OOM" {
+    const alloc = testing_allocator.no_resize;
+    var saw_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 16) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        if (encodeResultAlloc(failing.allocator(), .{
+            .ok = true,
+            .result = "done",
+            .error_code = "none",
+            .pending = true,
+            .delivery = .queued,
+            .subagents = &.{ "alpha", "beta" },
+        })) |encoded| {
+            alloc.free(encoded);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+        }
+    }
+    try std.testing.expect(saw_oom);
 }

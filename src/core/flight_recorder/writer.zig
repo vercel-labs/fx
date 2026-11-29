@@ -660,9 +660,14 @@ pub const Writer = struct {
                 idx += 1;
                 continue;
             }
-            self.sealOne(seg) catch {
+            self.sealOne(seg) catch |err| {
                 _ = self.seal_failures.fetchAdd(1, .monotonic);
-                idx += 1;
+                // A seal that failed after its rename has freed the segment, so it leaves the list and is not retried.
+                if (err == error.SealFolderSyncFailed) {
+                    _ = self.open_segments.orderedRemove(idx);
+                } else {
+                    idx += 1;
+                }
                 continue;
             };
             _ = self.open_segments.orderedRemove(idx);
@@ -692,9 +697,10 @@ pub const Writer = struct {
                 continue;
             }
             // A failed seal keeps the .open file, which readers treat as unfinished, and its frames stay readable.
-            self.sealOne(seg) catch {
+            self.sealOne(seg) catch |err| {
                 _ = self.seal_failures.fetchAdd(1, .monotonic);
-                seg.closeAndUnmap(self.gpa);
+                // A seal that failed after its rename has already freed the segment.
+                if (err != error.SealFolderSyncFailed) seg.closeAndUnmap(self.gpa);
             };
         }
         self.open_segments.deinit(self.gpa);
@@ -762,6 +768,9 @@ pub const Writer = struct {
     fn loadSummary(self: *Writer) !gaps.Summary {
         return gaps.Summary.load(self.gpa, self.folder, self.io) catch |err| {
             if (err != error.UnreadableSummary) return err;
+            // A rename cannot replace a directory, so an empty one named like the summary is removed first. rmdir
+            // removes only an empty directory: a file, a link, or a FIFO is refused, and so is a directory with files.
+            self.folder.deleteDir(self.io, gaps.file_name) catch {};
             const fresh: gaps.Summary = .{ .unreadable_summaries = 1 };
             try fresh.write(self.gpa, self.folder, self.io);
             return fresh;

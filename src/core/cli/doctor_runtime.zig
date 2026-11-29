@@ -6,17 +6,21 @@ const io_mod = @import("../shared/io.zig");
 const agent_steps = @import("../config/agent_steps.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const settings_keys = @import("../config/settings_keys.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const settings_messages = @import("settings_messages.zig");
 const host = @import("../hosts/host.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const mcp_health = @import("../mcp/health.zig");
 const session_adapter = @import("../session/session_adapter.zig");
 const types = @import("../shared/types.zig");
+const configured_provider = @import("../config/configured_provider.zig");
 const model_provider = @import("../config/model_provider.zig");
 const safe_git = @import("../shell_command/safe_git.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const app_runtime_setup = @import("../app/app_runtime_setup.zig");
+const hook_verbs = @import("hook_verbs.zig");
+const output_contracts = @import("../output/output_contracts.zig");
 
 const Allocator = std.mem.Allocator;
 const default_session_diagnostics_limit: usize = 64;
@@ -65,10 +69,14 @@ pub const Snapshot = struct {
     }
 };
 
+/// Reads the hooks of a workspace for doctor's hooks check. Tests stand in for it, so they never read a real profile.
+pub const HookSummaryFn = *const fn (Allocator, bool, []const u8, []const u8) anyerror!output_contracts.HooksSummary;
+
 const CollectOptions = struct {
     version: []const u8 = "",
     channel: []const u8 = "",
     skill_root_policy: skill_contract.RootPolicy = .{ .managed_root_source = null },
+    summarize_hooks: HookSummaryFn = hook_verbs.loadSummary,
 };
 
 /// The checks that read only this machine, except the saved sessions, which
@@ -121,7 +129,15 @@ pub fn collect(
         try appendConfigLoadFailureCheck(&checks, alloc, "config", "failed to load config", err);
         try appendMcpConfigCheck(&checks, alloc, mcp_config_diagnostic);
         try appendMcpIssueChecks(&checks, alloc, mcp_issues);
-        try appendAuthCheck(&checks, alloc, snapshot.auth, snapshot.provider);
+        try appendAuthCheck(&checks, alloc, snapshot.auth, snapshot.provider, null);
+        try appendCheckOwnedStaticFix(
+            &checks,
+            alloc,
+            "hooks",
+            .warn,
+            try alloc.dupe(u8, "not checked: the settings could not be read, so whether hooks run is unknown"),
+            profile_paths.displayText("fix ~/.fx/settings.json, then run fx doctor again"),
+        );
         try appendConfigLoadFailureCheck(&checks, alloc, "startup", "failed to resolve startup settings", err);
         snapshot.in_git_repository = try appendGitCheck(&checks, alloc, snapshot.workspace_root);
         try appendSkillChecks(&checks, alloc, snapshot.workspace_root, options.skill_root_policy);
@@ -145,7 +161,8 @@ pub fn collect(
     try appendEnvChecks(&checks, alloc, detailed.settings.permission_mode, detailed.settings.max_agent_steps, default_agent_step_limit);
     try appendMcpConfigCheck(&checks, alloc, mcp_config_diagnostic);
     try appendMcpIssueChecks(&checks, alloc, mcp_issues);
-    try appendAuthCheck(&checks, alloc, snapshot.auth, snapshot.provider);
+    try appendAuthCheck(&checks, alloc, snapshot.auth, snapshot.provider, if (detailed.settings.providers) |*providers| providers else null);
+    try appendHooksCheck(&checks, alloc, detailed.settings.experimental_hooks orelse false, snapshot.workspace_root, options.summarize_hooks);
     const selection = config_runtime.selectProviderModel(
         default_model,
         &detailed.settings,
@@ -169,6 +186,18 @@ fn appendConfigDiagnosticChecks(
     diagnostics: []const config_runtime.ConfigDiagnostic,
 ) !void {
     for (diagnostics) |diagnostic| {
+        if (diagnostic.cause == .mod_provider_problem) {
+            const detail = try alloc.dupe(u8, diagnostic.message orelse "mod provider problem");
+            try appendCheckOwnedFix(
+                checks,
+                alloc,
+                "config",
+                .warn,
+                detail,
+                try alloc.dupe(u8, "fix, disable, or remove that mod, then run fx doctor again"),
+            );
+            continue;
+        }
         const file = switch (diagnostic.layer) {
             .user => profile_paths.displayText("~/.fx/settings.json"),
             .project => ".fx.json",
@@ -309,6 +338,7 @@ fn causeRejectsLayer(cause: @FieldType(config_runtime.ConfigDiagnostic, "cause")
             .manual_backup_available,
             .private_state_permissions_tightened,
             .reserved_provider_id,
+            .mod_provider_problem,
             => return false,
         }
     }
@@ -325,7 +355,21 @@ pub fn loginCommand(provider: model_provider.ProviderId) []const u8 {
     };
 }
 
-fn appendAuthCheck(checks: *std.ArrayList(Check), alloc: Allocator, auth: auth_runtime.StatusSnapshot, provider: model_provider.ProviderId) !void {
+fn appendAuthCheck(
+    checks: *std.ArrayList(Check),
+    alloc: Allocator,
+    auth: auth_runtime.StatusSnapshot,
+    provider: model_provider.ProviderId,
+    providers: ?*const configured_provider.Registry,
+) !void {
+    if (provider == .configured) {
+        if (providers) |registry| {
+            if (registry.get(provider.label())) |definition| {
+                try appendConfiguredAuthCheck(checks, alloc, auth, provider, definition);
+                return;
+            }
+        }
+    }
     if (auth.missingHelp(.cli)) |help| {
         try checks.append(alloc, .{ .name = "auth", .status = .fail, .detail = help, .fix = loginCommand(provider) });
         return;
@@ -338,6 +382,76 @@ fn appendAuthCheck(checks: *std.ArrayList(Check), alloc: Allocator, auth: auth_r
         return;
     }
     try appendCheckOwned(checks, alloc, "auth", .ok, detail);
+}
+
+fn appendConfiguredAuthCheck(
+    checks: *std.ArrayList(Check),
+    alloc: Allocator,
+    auth: auth_runtime.StatusSnapshot,
+    provider: model_provider.ProviderId,
+    definition: *const configured_provider.Definition,
+) !void {
+    switch (definition.auth) {
+        .none => {
+            const detail = try alloc.print("connection {s} uses auth type none", .{definition.id});
+            try appendCheckOwned(checks, alloc, "auth", .ok, detail);
+        },
+        .bearer => |env| {
+            if (auth.missingHelp(.cli)) |help| {
+                try checks.append(alloc, .{ .name = "auth", .status = .fail, .detail = help, .fix = loginCommand(provider) });
+                return;
+            }
+            const detail = try alloc.print("connection {s} uses auth type bearer ({s})", .{ definition.id, env });
+            try appendCheckOwned(checks, alloc, "auth", .ok, detail);
+        },
+        .command => |argv| {
+            const max_program_display_bytes: usize = 128;
+            const max_resolved_display_bytes: usize = 256;
+            const program = argv[0];
+            const safe_program = text_utils.utf8PrefixByBytes(program, max_program_display_bytes);
+            if (try resolveCommandProgram(alloc, program)) |resolved| {
+                defer alloc.free(resolved);
+                const safe_resolved = text_utils.utf8PrefixByBytes(resolved, max_resolved_display_bytes);
+                const detail = if (std.Io.Dir.path.isAbsolute(program))
+                    try alloc.print("connection {s} uses auth type command ({f}, executable)", .{ definition.id, text_utils.terminalSafe(safe_program) })
+                else
+                    try alloc.print("connection {s} uses auth type command ({f}, resolved to {f})", .{ definition.id, text_utils.terminalSafe(safe_program), text_utils.terminalSafe(safe_resolved) });
+                try appendCheckOwned(checks, alloc, "auth", .ok, detail);
+            } else {
+                const detail = try alloc.print("connection {s} uses auth type command ({f}, not found or not executable)", .{ definition.id, text_utils.terminalSafe(safe_program) });
+                const fix = try alloc.print("check providers.{s}.auth.command in {s} or PATH", .{
+                    definition.id,
+                    profile_paths.displayText("~/.fx/settings.json"),
+                });
+                try appendCheckOwnedFix(checks, alloc, "auth", .fail, detail, fix);
+            }
+        },
+    }
+}
+
+fn resolveCommandProgram(alloc: Allocator, program: []const u8) !?[]u8 {
+    if (program.len == 0) return null;
+    if (std.Io.Dir.path.isAbsolute(program)) {
+        if (executableFile(program)) return try alloc.dupe(u8, program);
+        return null;
+    }
+    const path_env = io_mod.getenv("PATH") orelse return null;
+    var it = std.mem.splitScalar(u8, path_env, std.Io.Dir.path.delimiter);
+    while (it.next()) |dir| {
+        if (dir.len == 0 or !std.Io.Dir.path.isAbsolute(dir)) continue;
+        const candidate = try std.Io.Dir.path.join(alloc, &.{ dir, program });
+        if (executableFile(candidate)) return candidate;
+        alloc.free(candidate);
+    }
+    return null;
+}
+
+fn executableFile(path: []const u8) bool {
+    if (!std.Io.Dir.path.isAbsolute(path)) return false;
+    const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{}) catch return false;
+    if (stat.kind != .file) return false;
+    std.Io.Dir.accessAbsolute(io_mod.getIo(), path, .{ .execute = true }) catch return false;
+    return true;
 }
 
 fn appendResolvedStartupCheck(
@@ -709,6 +823,63 @@ fn appendCheckOwned(checks: *std.ArrayList(Check), alloc: Allocator, name: []con
     });
 }
 
+const hook_list_hint = "Run fx hook list for details.";
+
+/// The `hooks` check: ok when hooks are off, or when the hook files load with no problem and the
+/// trust file is not refused. Otherwise it warns and names each problem. It never fails doctor.
+fn appendHooksCheck(
+    checks: *std.ArrayList(Check),
+    alloc: Allocator,
+    enabled: bool,
+    workspace_root: []const u8,
+    summarize: HookSummaryFn,
+) !void {
+    if (!enabled) return appendCheck(checks, alloc, "hooks", .ok, "experimental.hooks is off, so no hook runs");
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const home = io_mod.homeDir() orelse {
+        return appendCheckOwnedStaticFix(checks, alloc, "hooks", .warn, try alloc.dupe(u8, "could not read the hook files: no home folder"), hook_list_hint);
+    };
+    const summary = summarize(arena, enabled, home, workspace_root) catch |err| {
+        debug_trace.logf("hooks", "doctor did not read the hooks: {s}", .{@errorName(err)});
+        const detail = try alloc.print("could not read the hook files: {s}", .{@errorName(err)});
+        return appendCheckOwnedStaticFix(checks, alloc, "hooks", .warn, detail, hook_list_hint);
+    };
+    if (!summary.trust_refused and summary.problems.len == 0) {
+        const detail = if (summary.count == 0)
+            try alloc.dupe(u8, "no hooks for this workspace")
+        else if (summary.changed == 0)
+            try alloc.print("{d} hook{s}: {d} trusted, {d} waiting for trust", .{
+                summary.count,
+                if (summary.count == 1) "" else "s",
+                summary.trusted,
+                summary.waiting,
+            })
+        else
+            try alloc.print("{d} hook{s}: {d} trusted, {d} waiting for trust, {d} changed since trusted", .{
+                summary.count,
+                if (summary.count == 1) "" else "s",
+                summary.trusted,
+                summary.waiting,
+                summary.changed,
+            });
+        return appendCheckOwned(checks, alloc, "hooks", .ok, detail);
+    }
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    if (summary.trust_refused) try out.writer.writeAll("the trust file was refused, so no hook runs");
+    for (summary.problems) |problem| {
+        if (out.written().len > 0) try out.writer.writeAll("; ");
+        if (problem.where.len == 0) {
+            try out.writer.print("{s}: {s}", .{ problem.file, problem.message });
+        } else {
+            try out.writer.print("{s} ({s}): {s}", .{ problem.file, problem.where, problem.message });
+        }
+    }
+    return appendCheckOwnedStaticFix(checks, alloc, "hooks", .warn, try out.toOwnedSlice(), hook_list_hint);
+}
+
 fn appendMcpConfigCheck(
     checks: *std.ArrayList(Check),
     alloc: Allocator,
@@ -952,6 +1123,64 @@ test "session count check preserves empty and latest details" {
     try std.testing.expectEqualStrings("2 saved session(s); latest=session-2", checks.items[1].detail);
 }
 
+/// Runs the hooks check, with hooks on, in a workspace whose `.fx/hooks.json` is `hooks_text`.
+/// The HOME folder is a temporary one, with no hook file of its own.
+fn runHooksCheck(alloc: Allocator, hooks_text: []const u8) !std.ArrayList(Check) {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace/.fx");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const hooks_file = try std.Io.Dir.path.join(alloc, &.{ workspace, ".fx", "hooks.json" });
+    defer alloc.free(hooks_file);
+    try io_mod.writeFileAtomic(alloc, hooks_file, hooks_text);
+
+    var checks: std.ArrayList(Check) = .empty;
+    errdefer {
+        for (checks.items) |*entry| entry.deinit(alloc);
+        checks.deinit(alloc);
+    }
+    try appendHooksCheck(&checks, alloc, true, workspace, hook_verbs.loadSummary);
+    return checks;
+}
+
+test "doctor's hooks check is ok with hooks that load and have no problem" {
+    const alloc = std.testing.allocator;
+    var checks = try runHooksCheck(
+        alloc,
+        "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"true\",\"id\":\"guard\"}]}]}}",
+    );
+    defer {
+        for (checks.items) |*entry| entry.deinit(alloc);
+        checks.deinit(alloc);
+    }
+    try std.testing.expectEqual(@as(usize, 1), checks.items.len);
+    try std.testing.expectEqualStrings("hooks", checks.items[0].name);
+    try std.testing.expectEqual(CheckStatus.ok, checks.items[0].status);
+    try std.testing.expectEqualStrings("1 hook: 0 trusted, 1 waiting for trust", checks.items[0].detail);
+}
+
+test "doctor's hooks check warns with each problem and its file, and gives the hint" {
+    const alloc = std.testing.allocator;
+    var checks = try runHooksCheck(alloc, "{\"hooks\":{\"Nope\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"true\"}]}]}}");
+    defer {
+        for (checks.items) |*entry| entry.deinit(alloc);
+        checks.deinit(alloc);
+    }
+    try std.testing.expectEqual(@as(usize, 1), checks.items.len);
+    try std.testing.expectEqual(CheckStatus.warn, checks.items[0].status);
+    try std.testing.expect(std.mem.find(u8, checks.items[0].detail, "(hooks.Nope): unknown event \"Nope\"") != null);
+    try std.testing.expectEqualStrings("Run fx hook list for details.", checks.items[0].fix.?);
+}
+
 test "doctor startup check fails when the provider has no model to run" {
     const alloc = std.testing.allocator;
     var checks: std.ArrayList(Check) = .empty;
@@ -1035,4 +1264,121 @@ test "each MCP config issue is a failure with a fix" {
         try std.testing.expectEqualStrings(issue.message, check.detail);
         try std.testing.expectEqualStrings("fix .mcp.json, then run fx doctor again", check.fix.?);
     }
+}
+
+test "doctor reports command auth program resolution without running it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "bin");
+    const bin_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "bin");
+    defer alloc.free(bin_dir);
+    const marker_path = try std.Io.Dir.path.join(alloc, &.{ bin_dir, "ran.marker" });
+    defer alloc.free(marker_path);
+
+    const script = try alloc.print("#!/bin/sh\ntouch \"{s}\"\n", .{marker_path});
+    defer alloc.free(script);
+    {
+        var file = try tmp.dir.createFile(std.testing.io, "bin/glm-helper", .{});
+        defer file.close(std.testing.io);
+        try file.writeStreamingAll(std.testing.io, script);
+        try file.setPermissions(std.testing.io, std.Io.File.Permissions.fromMode(0o755));
+    }
+    {
+        var file = try tmp.dir.createFile(std.testing.io, "bin/plain-file", .{});
+        defer file.close(std.testing.io);
+        try file.writeStreamingAll(std.testing.io, script);
+        try file.setPermissions(std.testing.io, std.Io.File.Permissions.fromMode(0o644));
+    }
+
+    const helper_abs = try std.Io.Dir.path.join(alloc, &.{ bin_dir, "glm-helper" });
+    defer alloc.free(helper_abs);
+    const plain_abs = try std.Io.Dir.path.join(alloc, &.{ bin_dir, "plain-file" });
+    defer alloc.free(plain_abs);
+    const missing_abs = try std.Io.Dir.path.join(alloc, &.{ bin_dir, "missing-helper" });
+    defer alloc.free(missing_abs);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("PATH", bin_dir);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const json = try alloc.print(
+        "{{\"abs_ok\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{{\"type\":\"command\",\"command\":[\"{s}\",\"--secret\"]}}}},\"abs_plain\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{{\"type\":\"command\",\"command\":[\"{s}\"]}}}},\"abs_missing\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{{\"type\":\"command\",\"command\":[\"{s}\"]}}}},\"path_ok\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{{\"type\":\"command\",\"command\":[\"glm-helper\"]}}}},\"path_missing\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{{\"type\":\"command\",\"command\":[\"no-such-helper\"]}}}},\"esc_name\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{{\"type\":\"command\",\"command\":[\"bad\\u001b[31mprog\"]}}}}}}",
+        .{ helper_abs, plain_abs, missing_abs },
+    );
+    defer alloc.free(json);
+    var registry = try configured_provider.Registry.parse_json(alloc, json);
+    defer registry.deinit(alloc);
+
+    const runCase = struct {
+        fn check(a: Allocator, reg: *const configured_provider.Registry, id: []const u8) !Check {
+            var checks: std.ArrayList(Check) = .empty;
+            errdefer {
+                for (checks.items) |*entry| entry.deinit(a);
+                checks.deinit(a);
+            }
+            const provider = (try model_provider.parse(id).?.bind(reg.*));
+            try appendAuthCheck(&checks, a, .{ .active_source = .configured }, provider, reg);
+            try std.testing.expectEqual(@as(usize, 1), checks.items.len);
+            const result = checks.items[0];
+            checks.deinit(a);
+            return result;
+        }
+    }.check;
+
+    var c_abs_ok = try runCase(alloc, &registry, "abs_ok");
+    defer c_abs_ok.deinit(alloc);
+    try std.testing.expectEqual(CheckStatus.ok, c_abs_ok.status);
+    try std.testing.expect(std.mem.find(u8, c_abs_ok.detail, "auth type command") != null);
+    try std.testing.expect(std.mem.find(u8, c_abs_ok.detail, helper_abs) != null);
+    try std.testing.expect(std.mem.find(u8, c_abs_ok.detail, "executable") != null);
+    try std.testing.expect(std.mem.find(u8, c_abs_ok.detail, "--secret") == null);
+
+    var c_abs_plain = try runCase(alloc, &registry, "abs_plain");
+    defer c_abs_plain.deinit(alloc);
+    try std.testing.expectEqual(CheckStatus.fail, c_abs_plain.status);
+    try std.testing.expect(std.mem.find(u8, c_abs_plain.detail, "not found or not executable") != null);
+
+    var c_abs_missing = try runCase(alloc, &registry, "abs_missing");
+    defer c_abs_missing.deinit(alloc);
+    try std.testing.expectEqual(CheckStatus.fail, c_abs_missing.status);
+    try std.testing.expect(std.mem.find(u8, c_abs_missing.detail, "not found or not executable") != null);
+    try std.testing.expect(std.mem.find(u8, c_abs_missing.fix.?, "providers.abs_missing.auth.command") != null);
+
+    var c_path_ok = try runCase(alloc, &registry, "path_ok");
+    defer c_path_ok.deinit(alloc);
+    try std.testing.expectEqual(CheckStatus.ok, c_path_ok.status);
+    try std.testing.expect(std.mem.find(u8, c_path_ok.detail, "auth type command (glm-helper, resolved to ") != null);
+    try std.testing.expect(std.mem.find(u8, c_path_ok.detail, helper_abs) != null);
+
+    var c_path_missing = try runCase(alloc, &registry, "path_missing");
+    defer c_path_missing.deinit(alloc);
+    try std.testing.expectEqual(CheckStatus.fail, c_path_missing.status);
+    try std.testing.expect(std.mem.find(u8, c_path_missing.detail, "no-such-helper, not found or not executable") != null);
+
+    var c_esc = try runCase(alloc, &registry, "esc_name");
+    defer c_esc.deinit(alloc);
+    try std.testing.expectEqual(CheckStatus.fail, c_esc.status);
+    try std.testing.expect(std.mem.findScalar(u8, c_esc.detail, 0x1b) == null);
+    try std.testing.expect(std.mem.find(u8, c_esc.detail, "bad\\x1b[31mprog") != null);
+
+    // Relative PATH entries must be ignored even when they contain an executable.
+    const cwd_path = try io_mod.realpathAlloc(alloc, ".");
+    defer alloc.free(cwd_path);
+    try std.testing.expect(std.mem.startsWith(u8, bin_dir, cwd_path));
+    try std.testing.expect(bin_dir.len > cwd_path.len + 1 and bin_dir[cwd_path.len] == std.Io.Dir.path.sep);
+    const rel_bin = bin_dir[cwd_path.len + 1 ..];
+    var rel_env = std.process.Environ.Map.init(alloc);
+    defer rel_env.deinit();
+    try rel_env.put("PATH", rel_bin);
+    io_mod.setEnvironMap(&rel_env);
+    var c_rel_path = try runCase(alloc, &registry, "path_ok");
+    defer c_rel_path.deinit(alloc);
+    try std.testing.expectEqual(CheckStatus.fail, c_rel_path.status);
+    try std.testing.expect(std.mem.find(u8, c_rel_path.detail, "not found or not executable") != null);
+
+    // Doctor never executed the helper script.
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "bin/ran.marker", .{}));
 }

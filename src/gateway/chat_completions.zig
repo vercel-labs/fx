@@ -10,6 +10,7 @@ const model_catalog_metadata = @import("../core/gateway/model_catalog_metadata.z
 const classifier = @import("../core/permissions/auto_classifier.zig");
 const gateway_step = @import("../core/agent/runtime/gateway_step.zig");
 const review_messages = @import("vercel_protocol.zig");
+const vercel_model_policy = @import("vercel_model_policy.zig");
 const io = @import("../core/shared/io.zig");
 const types = @import("../core/shared/types.zig");
 const model_provider = @import("../core/config/model_provider.zig");
@@ -30,7 +31,9 @@ pub fn bundle(definition: *const definitions.Definition) provider_set.Bundle {
         // is on only when the settings name one.
         .capabilities = .{ .vision_fallback = definition.vision_model != null, .vision_model = definition.vision_model, .declares_effort_levels = true },
         .title_model = definition.title_model,
-        .agent_stream = .{ .context = context, .stream_fn = stream, .build_request_fn = build, .project_replay_fn = replay_projection(definition.protocol) },
+        // Each protocol sends signed or encrypted reasoning back, so a model
+        // that binds it does here too.
+        .agent_stream = .{ .context = context, .stream_fn = stream, .build_request_fn = build, .project_replay_fn = replay_projection(definition.protocol), .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm },
         .model_catalog = model_catalog_provider(definition),
         .cli_model_catalog = .{ .context = context, .fetch_fn = fetch_cli_catalog },
         .permission_reviewer = .{ .context = context, .review_fn = review },
@@ -42,7 +45,13 @@ pub fn bundle(definition: *const definitions.Definition) provider_set.Bundle {
 /// outlive the provider.
 pub fn model_catalog_provider(definition: *const definitions.Definition) catalog.Provider {
     const context: *anyopaque = @ptrCast(@constCast(definition));
-    return .{ .context = context, .fetch_fn = fetch_catalog, .lookup_capabilities_fn = lookup_capabilities, .provider_id = bound_identity(definition) };
+    return .{
+        .context = context,
+        .fetch_fn = fetch_catalog,
+        .lookup_capabilities_fn = lookup_capabilities,
+        .provider_id = bound_identity(definition),
+        .fetch_starts_helper = definition.auth == .command and definition.fetch_models,
+    };
 }
 
 /// The models the definition declares, with no request of its own: for a
@@ -307,6 +316,15 @@ fn append_entry(alloc: Allocator, entries: *std.ArrayList(catalog.ModelCatalogEn
     errdefer entry.reasoning_efforts.deinit(alloc);
     try entry.reasoning_efforts.appendSlice(alloc, effort_options(metadata).slice());
     try entries.append(alloc, entry);
+}
+
+test "configured connections never claim an authoritative model catalog" {
+    const alloc = std.testing.allocator;
+    var registry = try definitions.Registry.parse_json(alloc,
+        \\{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:1234/v1","auth":{"type":"none"},"fetch_models":true}}
+    );
+    defer registry.deinit(alloc);
+    try std.testing.expect(!bundle(registry.get("local").?).capabilities.authoritative_model_catalog);
 }
 
 test "configured capability lookup matches catalog projection and preserves unknowns" {
