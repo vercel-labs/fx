@@ -9,7 +9,7 @@ Every place below filters a list by what the user types. Each keeps its base ord
 | # | Surface | Matcher today | Fields the engine gets (`name` / `text`) | Base order | Listing |
 | --- | --- | --- | --- | --- | --- |
 | 1 | Models menu (`/model` then Enter, Ctrl+P) and inline `/model <query>` suggestions | `matchModelQuery` (`src/core/app/model_cache_runtime.zig:374`), called by `modelMenuItemMatch` and `modelCompletions` | id, then the model's own name after the last `/` / none | Catalog order, after the provider tab | Ranked |
-| 2 | `/model <query>` with Enter and no suggestion list | `resolveModelQueryFromIds` (`src/core/session/session_commands.zig:1425`), scoring with `fuzzyModelScore` (`:1760`) | as row 1 | Catalog order | First ranked match |
+| 2 | `/model <query>` with Enter and no suggestion list | `resolveModelQueryFromIds` (`src/core/session/session_commands.zig:1550`), ranking with `fuzzy_match.Ranking` through `modelIdMatch` (`src/core/app/model_cache_runtime.zig:410`) | as row 1 | Catalog order | First ranked match |
 | 3 | `/` menu, commands | `completionCommandMatchRank` and `bestCompletionCommandMatch` (`src/core/slash_commands/command_specs.zig:520`, `:528`): exact, then prefix, then substring, case-sensitive, substring only past one character | command, aliases shown in completion / none | Registry order | Ranked; the matched alias is the one shown |
 | 4 | Skills: the `/skills` menu, the `$` menu, and the skills in the `/` menu | `skillMatchRank` (`src/core/skills/skill_runtime.zig:1380`): name prefix, then name substring, then description, source label, or path substring | name / description, source label, path | Source group, then catalog order (`SkillMenuView`, `:1330`) | Ranked |
 | 5 | `/resume` | `matchesQuery` (`src/core/session/session_catalog.zig:129`): title, workspace path, or preview substring | title / workspace path, preview | Most recent first, paged (`applySessionPickerCatalogPage`, `src/core/app/app_session_runtime.zig:683`) | Filtered |
@@ -29,7 +29,7 @@ Every column except the last two comes from the current code. Rows 1 and 2 add t
 | --- | --- | --- |
 | The `@` file picker | `src/core/workspace/file_index.zig:1-9` | It searches up to 100,000 paths per keystroke from pre-lowercased buffers, rejects impossible paths with a per-path ASCII bitmap, ranks by best alignment, returns highlight spans, and folds Unicode case. A per-item field API would be slower and would drop the spans. |
 | The agent's capability and skill search | `src/core/shared/lexical_relevance.zig`, `src/core/tooling/capability_retrieval.zig`, `src/tools/skills/skill_search.zig` | They rank natural-language requests by word relevance. Fuzzy hits would hand the agent the wrong tools. |
-| Subagent model overrides | `matchCatalogModel` (`src/core/subagent/model_contract.zig:30`) | It resolves only confident matches and relies on `fuzzyModelScore`'s fixed score bands (`:41-45`). `fuzzyModelScore` stays for it. |
+| Subagent model overrides | `matchCatalogModel` (`src/core/subagent/model_contract.zig:35`) | It resolves only confident matches and relies on `fuzzyModelScore`'s fixed score bands (`src/core/subagent/model_score.zig:8-58`). `fuzzyModelScore` stays for it. |
 | Ghost completions | `firstSlashCompletion` (`command_specs.zig:490`), `firstSkillNameCompletion` (`skill_runtime.zig:1399`) | They complete the text already typed, so they must stay prefix matches. |
 | Fixed argument completions | `argCompletionMatches` (`command_specs.zig:1031`) for `/permissions`, `/statusline`, `/sound`, `/workspace`, and `/allowlist` | They complete command syntax one word at a time. With the engine, `/allowlist local a` would also offer `local remove`. |
 
@@ -48,11 +48,11 @@ Every column except the last two comes from the current code. Rows 1 and 2 add t
 
 ## Existing code that makes the wrong design look easy
 
-1. A case-insensitive substring helper is one import away everywhere, so most surfaces grew their own variant. `command_specs.zig:476`, `model_contract.zig:72`, and `lexical_relevance.zig:157` each keep a private copy.
+1. A case-insensitive substring helper is one import away everywhere, so most surfaces grew their own variant. `command_specs.zig:476`, `model_contract.zig:77`, and `lexical_relevance.zig:157` each keep a private copy.
 2. Skills and models already rank their matches (`skill_runtime.zig:1378-1392`, `model_cache_runtime.zig:300-311`). Putting ordering in the engine looks natural, but every surface orders differently, and `/resume` pages by date with a continuation (`app_session_runtime.zig:683-742`), which a ranked order would break. D2 keeps order with the callers.
 3. The `/` menu's single-character rule (`command_specs.zig:523`) looks like noise control, but it means typing more can show more. D4 drops it.
 4. The merged Models matcher treats every non-ASCII byte as a separator (`isAlphanumeric` in `containsAlphanumericRun`, `model_cache_runtime.zig`). That is harmless for model ids, which are ASCII, but it would make a session title in another language unsearchable by words. R8 makes non-ASCII characters word characters.
-5. `fuzzyModelScore` already exists and is public, so reusing it for every surface looks cheap. Its lower bands match when any one word appears (`session_commands.zig:1802-1811`), which suits picking one model and floods a filtered list.
+5. `fuzzyModelScore` already exists and is public, so reusing it for every surface looks cheap. Its lower bands match when any one word appears (`src/core/subagent/model_score.zig:50-58`), which suits picking one model and floods a filtered list.
 
 ## Fakes the drivers use
 
