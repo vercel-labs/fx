@@ -30,6 +30,7 @@ import {
   type FakeGatewayOptions,
   fakeGatewayFinalText,
   fakeGatewaySerializedToolCall,
+  fakeGatewaySse,
   fakeGatewayToolCall,
   fakeShellRun,
   heldFakeGatewayFinalText,
@@ -1090,7 +1091,13 @@ for (const userHeavy of [false, true]) {
         if (body.includes("compaction-read-1")) return fakeGatewayFinalText("READ_SAVED_TURN_DONE");
         return fakeGatewayToolCall("compaction-read-1", "read_tool_result", { request: { handle: "M1", query: "Assistant reference 7000:" } });
       }
-      return fakeGatewayFinalText(phase === "seed" ? assistant : "CONTINUED_FROM_COMMITTED_MEMORY");
+      if (phase !== "seed") return fakeGatewayFinalText("CONTINUED_FROM_COMMITTED_MEMORY");
+      // No usage: the resumed fx scales its size estimates by the last usage
+      // the session saved, and 3 input tokens would hide the seed's size.
+      return fakeGatewaySse([
+        { type: "text-delta", id: "answer_1", delta: assistant },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
     }, { models: [{ id: model, type: "language", tags: ["tool-use"], context_window: userHeavy ? 256_000 : 128_000, max_tokens: 8192 }] });
     const compactEnv = { ...env(fixture, gateway), FX_MODEL: model, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models` };
     const run = (args: string[], stdin?: string) =>
