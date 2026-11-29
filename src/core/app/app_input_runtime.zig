@@ -180,8 +180,8 @@ test "chord unregistered command text is unknown and never routed" {
 
 /// What a keystroke means while the wait card holds the keys. The card's own
 /// keys arrive as question actions; every other control byte belongs to its
-/// own handler (Ctrl+O, Ctrl+P, Ctrl+X, Esc), and typed text is ignored so it
-/// never reaches the view's agent.
+/// own handler (Ctrl+O, Ctrl+P, Ctrl+X, Esc), and typed text and Ctrl+V are
+/// ignored so they never reach the view's agent.
 pub const WaitCardKey = union(enum) {
     choose: usize,
     run: void,
@@ -197,7 +197,8 @@ pub fn waitCardKey(byte: u8, action: ?question_prompt.Action) WaitCardKey {
         .select_ordinal => |index| return .{ .choose = index },
         else => {},
     };
-    if (byte < 0x20) return .pass_through;
+    // Ctrl+V would read the clipboard into the composer the card covers.
+    if (byte != ctrl_v_byte and byte < 0x20) return .pass_through;
     return .ignore;
 }
 
@@ -1670,7 +1671,7 @@ pub fn Runtime(comptime App: type) type {
                         try reloadUsageMenu(app, app.input_runtime.usage_menu.period);
                     }
                 },
-                22 => {
+                ctrl_v_byte => {
                     if (paste_rt.composerBorrowedAsQuery(app)) {
                         debug_trace.logf("input", "image attach skipped reason=menu_borrows_composer", .{});
                         return;
@@ -1989,7 +1990,7 @@ pub fn Runtime(comptime App: type) type {
                 };
             }
             return switch (byte) {
-                ' ', 22 => true,
+                ' ', ctrl_v_byte => true,
                 else => byte >= 32 and byte != 127,
             };
         }
@@ -3700,7 +3701,7 @@ pub fn Runtime(comptime App: type) type {
         }
     };
 }
-test "wait card: digits choose, Enter runs, Esc and Ctrl+C cancel, and control keys pass through" {
+test "wait card: digits choose, Enter runs, Esc and Ctrl+C cancel, Ctrl+V is ignored, and control keys pass through" {
     const Key = WaitCardKey;
     const question = question_prompt.Action;
     try std.testing.expectEqual(std.meta.Tag(Key).choose, std.meta.activeTag(waitCardKey('2', .{ .select_ordinal = 1 })));
@@ -3719,6 +3720,8 @@ test "wait card: digits choose, Enter runs, Esc and Ctrl+C cancel, and control k
     try std.testing.expectEqual(std.meta.Tag(Key).pass_through, std.meta.activeTag(waitCardKey(0x0f, null)));
     try std.testing.expectEqual(std.meta.Tag(Key).pass_through, std.meta.activeTag(waitCardKey(0x10, null)));
     try std.testing.expectEqual(std.meta.Tag(Key).pass_through, std.meta.activeTag(waitCardKey(0x18, null)));
+    // Ctrl+V would read the clipboard into the composer the card covers.
+    try std.testing.expectEqual(std.meta.Tag(Key).ignore, std.meta.activeTag(waitCardKey(ctrl_v_byte, null)));
     // Typed text never reaches the view's agent.
     try std.testing.expectEqual(std.meta.Tag(Key).ignore, std.meta.activeTag(waitCardKey('a', null)));
     try std.testing.expectEqual(std.meta.Tag(Key).ignore, std.meta.activeTag(waitCardKey(0xc3, null)));
