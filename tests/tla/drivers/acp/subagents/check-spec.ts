@@ -251,6 +251,23 @@ const MUTANTS: Mutant[] = [
     edits: [{ from: String.raw`childTurns' = IF waiting[k] > 0 THEN childTurns + 1 ELSE childTurns`, to: String.raw`childTurns' = childTurns` }],
     expect: "SteerRunsNext",
   },
+  {
+    id: "two-child-reload-announce-late",
+    note: "a reload of two children sends a child's work before its announcement when two children are replayed",
+    edits: [
+      {
+        from: String.raw`replay(k) == ToClient(<<Msg("announce", k, 0), Work(k)>>)`,
+        to: String.raw`replay(k) == IF Len(ordered) = 2 THEN ToClient(<<Work(k), Msg("announce", k, 0)>>) ELSE ToClient(<<Msg("announce", k, 0), Work(k)>>)`,
+      },
+    ],
+    expect: "AnnouncedFirst",
+  },
+  {
+    id: "stop-children-keeps-turns",
+    note: "stopping the parent restarts a child with a waiting message but counts no turn for it, so the message runs no next turn",
+    edits: [{ from: String.raw`childTurns' = childTurns + Cardinality({k \in running : waiting[k] > 0})`, to: String.raw`childTurns' = childTurns` }],
+    expect: "SteerRunsNext",
+  },
 ];
 
 const SPEC_FILES = ["AcpSubagents.tla", "MCAcpSubagents.tla", "MCAcpSubagents.cfg"];

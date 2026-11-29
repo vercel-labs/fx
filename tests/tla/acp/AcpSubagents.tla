@@ -381,4 +381,9 @@ ReplayComplete == "replay_missing" \notin flags
 \* A reload replays each child's history, not only its announcement.
 ReplayHasHistory ==
     [][Reload => \A k \in Kids : child[k] # "none" => \E i \in 1..Len(chan') : chan'[i] = Msg("work", k, 0)]_vars
+
+\* A reload sends each request that still waits after its response, and none
+\* before it, since the replay never reissues a request.
+ReloadRequestsAfterResponse ==
+    [][Reload => \A i \in 1..Len(chan') : chan'[i].kind = "req" => \E j \in 1..(i - 1) : chan'[j].kind = "loaded"]_vars
 =============================================================================

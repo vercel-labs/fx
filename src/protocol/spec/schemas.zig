@@ -1228,6 +1228,38 @@ test "the value tables in sh-fx.md give the values of the schema's enums" {
     }
 }
 
+test "sh-fx.md says a resume replays no history, and a load sends a child's state after its response" {
+    if (std.mem.find(u8, fx_spec.bytes, "`session/resume` replays no history") == null) {
+        std.debug.print("sh-fx.md does not say that session/resume replays no history\n", .{});
+        return error.TestUnexpectedResult;
+    }
+    if (std.mem.find(u8, fx_spec.bytes, "After the response, fx sends each child's current state and its capabilities") == null) {
+        std.debug.print("sh-fx.md does not say that a load sends a child's state after its response\n", .{});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "sh-fx.md says a running child's prompt needs sh.fx/delivery, as a prompt to any session does" {
+    if (std.mem.find(u8, fx_spec.bytes, "A prompt to a running child needs `sh.fx/delivery`") == null) {
+        std.debug.print("sh-fx.md does not say that a prompt to a running child needs sh.fx/delivery\n", .{});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "SubagentPrompt lists the deliveries a child accepts: steer and queue, at least one" {
+    const parsed = try parseSpecFile(fx_schema);
+    defer parsed.deinit();
+    const defs = try requireField(parsed.value, "sh-fx.schema.json", "$defs");
+    const subagent_prompt = try requireField(defs, "sh-fx.schema.json", "SubagentPrompt");
+    const min = try requireField(subagent_prompt, "sh-fx.schema.json", "minProperties");
+    try std.testing.expect(min == .integer and min.integer == 1);
+    const properties = try requireField(subagent_prompt, "sh-fx.schema.json", "properties");
+    for ([_][]const u8{ "steer", "queue" }) |name| {
+        const entry = try requireField(properties, "sh-fx.schema.json", name);
+        try std.testing.expectEqualStrings("#/$defs/Capability", try requireStringField(entry, "sh-fx.schema.json", "$ref"));
+    }
+}
+
 test "checkRefs accepts a $ref to a type that exists and counts it" {
     const fx = try parseSpecFile(fx_schema);
     defer fx.deinit();
