@@ -462,10 +462,7 @@ fn replyParseError(
 }
 
 fn argsContainJson(args: []const [:0]const u8) bool {
-    for (args) |arg| {
-        if (std.mem.eql(u8, arg, "--json")) return true;
-    }
-    return false;
+    return cli_flags.hasJsonFlag(.init(&builtin_commands.replay_options, args));
 }
 
 const ProcessOutput = struct {
@@ -962,6 +959,20 @@ test "run malformed tape returns bad tape stderr" {
     const exit_code = try runCaptured(alloc, &.{tape_arg}, &capture);
     try testing.expectEqual(@as(u8, 1), exit_code);
     try testing.expect(std.mem.startsWith(u8, capture.stderr.written(), "fx replay: bad tape"));
+}
+
+test "argsContainJson uses cli_flags and skips --golden values and operands after --" {
+    const alloc = testing.allocator;
+    try testing.expect(!argsContainJson(&.{ "bad.fxtape", "--golden", "--json" }));
+    try testing.expect(argsContainJson(&.{ "bad.fxtape", "--json" }));
+    try testing.expect(!argsContainJson(&.{ "bad.fxtape", "--", "--json" }));
+
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    const exit_code = try runCaptured(alloc, &.{ "--golden", "--json" }, &capture);
+    try testing.expectEqual(@as(u8, output_contracts.usage_exit_code), exit_code);
+    try testing.expectEqualStrings("", capture.stdout.written());
+    try testing.expect(std.mem.startsWith(u8, capture.stderr.written(), "fx replay: missing tape path"));
 }
 
 test "ProcessOutput classifies BrokenPipe and closed-pty EIO while preserving real file errors" {

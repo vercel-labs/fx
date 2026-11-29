@@ -5734,6 +5734,17 @@ describe("cli: replay failures", () => {
     },
     TIMEOUT,
   );
+
+  test(
+    "fx replay --golden --json treats --json as the golden path value and reports text error on stderr",
+    async () => {
+      const res = await runFx(["replay", "--golden", "--json"]);
+      expect(res.code).toBe(2);
+      expect(res.stdout).toBe("");
+      expect(res.stderr).toContain("fx replay: missing tape path");
+    },
+    TIMEOUT,
+  );
 });
 
 /// A tape, as `FX_RECORD` writes one, whose frames are the given stdout reads.
