@@ -7464,3 +7464,49 @@ test(
   },
   TIMEOUT,
 );
+
+test(
+  "down after main's failed prompt comes back on screen keeps the prompt when main was browsing history",
+  async () => {
+    const mainHeld = held();
+    let failAttempts = 0;
+    await withFx(
+      async (body) => {
+        if (latestUserText(body).includes("ONSCREEN_DOWN_PROMPT")) {
+          failAttempts += 1;
+          // A dropped stream, which fx resends, then a reply no retry can fix,
+          // so main's turn stops and gives the prompt back.
+          if (failAttempts === 1) {
+            await mainHeld.promise;
+            return new Response("", { headers: { "content-type": "text/event-stream" } });
+          }
+          return new Response(`data: ${"[".repeat(300)}${"]".repeat(300)}\n\n`, { headers: { "content-type": "text/event-stream" } });
+        }
+        return text("main_od_done", "ONSCREEN_DOWN_SETUP_DONE");
+      },
+      async (session) => {
+        await session.sendText("SWITCH_USER ONSCREEN_DOWN_SETUP");
+        await session.waitForText("ONSCREEN_DOWN_SETUP_DONE", 30_000);
+        await session.sendText("SWITCH_USER ONSCREEN_DOWN_PROMPT");
+        await until("main's first attempt", () => failAttempts === 1, 30_000);
+        // Main recalls its last prompt from an empty composer and clears it,
+        // so history browsing stays active behind the empty composer.
+        await session.sendKeys("Up");
+        await session.waitForPane((pane) => liveComposerLine(pane).includes("SWITCH_USER ONSCREEN_DOWN_PROMPT"), 10_000);
+        await session.sendKeys("C-u");
+        await session.waitForPane((pane) => isEmptyComposerLine(liveComposerLine(pane)), 10_000);
+        mainHeld.release();
+        await session.waitForPane((pane) => liveComposerLine(pane).includes("SWITCH_USER ONSCREEN_DOWN_PROMPT"), 30_000);
+        expect(failAttempts).toBe(2);
+        await session.sendKeys("Down");
+        // A key typed after Down shows only once fx has handled Down.
+        await session.sendLiteral("Z");
+        const pane = await session.waitForPane((current) => liveComposerLine(current).includes("Z"), 10_000);
+        // Down has no browsing from before the failure to step back into, so
+        // the prompt stays and only the Z follows it.
+        expect(liveComposerLine(pane).trim().replace(/^(?:┃|❯|>)\s*/, "")).toBe("SWITCH_USER ONSCREEN_DOWN_PROMPTZ");
+      },
+    );
+  },
+  TIMEOUT,
+);
