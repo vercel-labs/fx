@@ -9,6 +9,7 @@ const mcp_contract = @import("../mcp/mcp_contract.zig");
 const elicitation = @import("../mcp/elicitation.zig");
 const workspace_config = @import("../mcp/workspace_config.zig");
 const mcp_host = @import("../mcp_host/host.zig");
+const mcp_config = @import("../mcp_host/config.zig");
 const catalog_state = @import("../mcp/catalog_state.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
 const mcp_menu = @import("../mcp_host/menu.zig");
@@ -145,7 +146,8 @@ pub const State = struct {
     /// Set by process-exit teardown before it joins a pending reload, so the
     /// reload discards its candidate runtime without grace or session DELETEs.
     process_exiting: std.atomic.Value(bool) = .init(false),
-    held_for_trust: bool = false,
+    /// Whether the startup notice for held project MCP servers has been checked.
+    trust_line_checked: bool = false,
 
     /// Loads the host at startup with `load`, which reloads use too. The host's
     /// lifecycle is modeled in `tests/tla/mcp_host/HostLifecycle.tla`.
@@ -285,21 +287,10 @@ pub const State = struct {
         self.host_status_at_ms = 0;
     }
 
-    pub fn holdForTrust(self: *State) void {
-        self.held_for_trust = true;
-    }
-
-    pub fn releaseTrustHold(self: *State) void {
-        self.held_for_trust = false;
-        self.startHostServers();
-    }
-
     /// Starts every server in the background, so each is ready before it's
     /// needed. Nothing waits: the host's own thread connects them, and quitting
     /// still signals them all at once.
     pub fn startHostServers(self: *State) void {
-        // Servers wait for the folder access answer (`tests/tla/workspace_trust/WorkspaceTrust.tla` ConsentBeforeSession).
-        if (self.held_for_trust) return;
         const lease = self.leaseHost() orelse return;
         defer lease.deinit();
         self.host_started_ms = io_mod.milliTimestamp();
@@ -1171,7 +1162,327 @@ pub const State = struct {
         self.destroyHost();
         self.* = .{};
     }
+
+    /// Returns the one-time startup notice when the first loaded config holds
+    /// at least one project server for approval in a trustable folder; null on
+    /// every later check or in a special folder.
+    pub fn takeStartupTrustNotice(self: *State, alloc: Allocator, workspace_root: []const u8) Allocator.Error!?[]const u8 {
+        if (self.trust_line_checked) return null;
+        const lease = self.leaseHost() orelse {
+            if (self.host_load != null) self.trust_line_checked = true;
+            return null;
+        };
+        defer lease.deinit();
+        self.trust_line_checked = true;
+        const servers = lease.host.runtime.servers();
+        if (!needsTrustLine(servers)) return null;
+        var paths = try resolveTrustPaths(alloc);
+        defer paths.deinit(alloc);
+        if (trustRefusal(workspace_root, paths.home, paths.profile_root, servers) != null) return null;
+        return startup_trust_notice;
+    }
 };
+
+pub const startup_trust_notice = "This repo contains .mcp.json – it's ignored until you trust this folder. Run /trust.";
+
+pub const TrustRefusal = enum { special_folder, no_servers };
+
+pub fn trustRefusal(
+    workspace_root: []const u8,
+    home: ?[]const u8,
+    profile_root: ?[]const u8,
+    servers: []const mcp_config.Server,
+) ?TrustRefusal {
+    const ws = trimTrailingSlashes(workspace_root);
+    if (std.mem.eql(u8, ws, "/")) return .special_folder;
+    if (home) |h| {
+        if (isStrictParent(ws, trimTrailingSlashes(h))) return .special_folder;
+    }
+    if (profile_root) |p| {
+        if (isSameOrInside(trimTrailingSlashes(p), ws)) return .special_folder;
+    }
+    for (servers) |s| {
+        if (s.source == .workspace) return null;
+    }
+    return .no_servers;
+}
+
+fn trimTrailingSlashes(path: []const u8) []const u8 {
+    if (path.len == 0) return "";
+    const trimmed = std.mem.trimEnd(u8, path, "/");
+    return if (trimmed.len == 0) "/" else trimmed;
+}
+
+fn isSameOrInside(root: []const u8, candidate: []const u8) bool {
+    if (root.len == 0 or candidate.len == 0) return false;
+    if (std.mem.eql(u8, root, "/")) return candidate[0] == '/';
+    if (std.mem.eql(u8, root, candidate)) return true;
+    return candidate.len > root.len and
+        std.mem.startsWith(u8, candidate, root) and
+        candidate[root.len] == '/';
+}
+
+fn isStrictParent(parent: []const u8, child: []const u8) bool {
+    if (std.mem.eql(u8, parent, child)) return false;
+    return isSameOrInside(parent, child);
+}
+
+const TrustPaths = struct {
+    home: ?[]u8 = null,
+    profile_root: ?[]u8 = null,
+
+    fn deinit(self: TrustPaths, alloc: Allocator) void {
+        if (self.home) |h| alloc.free(h);
+        if (self.profile_root) |p| alloc.free(p);
+    }
+};
+
+fn realpathOrFallback(alloc: Allocator, path: []const u8) Allocator.Error![]u8 {
+    return io_mod.realpathAlloc(alloc, path) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => alloc.dupe(u8, path),
+    };
+}
+
+fn resolveTrustPaths(alloc: Allocator) Allocator.Error!TrustPaths {
+    const home = if (io_mod.homeDir()) |h| try realpathOrFallback(alloc, h) else null;
+    errdefer if (home) |h| alloc.free(h);
+
+    const raw_profile = (try profile_paths.activeRoot(alloc, home)) orelse {
+        return .{ .home = home, .profile_root = null };
+    };
+    defer alloc.free(raw_profile);
+
+    const profile_root = io_mod.realpathAlloc(alloc, raw_profile) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => blk: {
+            const real_parent = try realpathOrFallback(alloc, profile_paths.rootParent(home orelse ""));
+            defer alloc.free(real_parent);
+            break :blk try std.Io.Dir.path.join(alloc, &.{ real_parent, profile_paths.rootName() });
+        },
+    };
+    return .{ .home = home, .profile_root = profile_root };
+}
+
+pub fn needsTrustLine(servers: []const mcp_config.Server) bool {
+    for (servers) |s| {
+        if (s.source == .workspace and s.held == .waiting_for_approval) return true;
+    }
+    return false;
+}
+
+pub fn trustFolder(app: anytype) !void {
+    // Decide from the .mcp.json on disk now, as /mcp does, not the one read at startup.
+    _ = app.refreshMcpHostFromFiles(app.screenAgent());
+    const refusal = blk: {
+        const lease = app.mcp.leaseHost();
+        defer if (lease) |l| l.deinit();
+        const servers: []const mcp_config.Server = if (lease) |l| l.host.runtime.servers() else &.{};
+        var paths = try resolveTrustPaths(app.alloc);
+        defer paths.deinit(app.alloc);
+        break :blk trustRefusal(app.workspace_root, paths.home, paths.profile_root, servers);
+    };
+    if (refusal) |r| {
+        try writeTrustRefusal(app, r);
+        return;
+    }
+    try trustFolderWithAttempt(app, config_runtime.attemptProjectMcpMutation(app.alloc, app.workspace_root, .approve_all));
+}
+
+pub fn writeTrustRefusal(app: anytype, refusal: TrustRefusal) !void {
+    try app.writeDomainNotice(.{
+        .topic = "mcp",
+        .tone = .neutral,
+        .body = switch (refusal) {
+            .special_folder => "fx doesn't trust this folder as a whole. Approve one server with /mcp approve NAME.",
+            .no_servers => "This folder's .mcp.json has no servers to trust.",
+        },
+    }, true);
+}
+
+pub fn trustFolderWithAttempt(app: anytype, attempt_value: config_runtime.CommitAttempt) !void {
+    var attempt = attempt_value;
+    defer attempt.deinit(app.alloc);
+    switch (attempt) {
+        .failure => |f| {
+            debug_trace.logf("mcp", "MCP trust folder failed reason={s}", .{@errorName(f.err)});
+            const message = try app.alloc.print(
+                "Couldn't trust this folder: {s}. Check that {s} is writable, then run /trust again.",
+                .{ mcp_verbs.describe(f.err), profile_paths.displayText("~/.fx/settings.json") },
+            );
+            defer app.alloc.free(message);
+            try app.writeDomainNotice(.{ .topic = "mcp", .tone = .warning, .body = message }, true);
+            return;
+        },
+        .outcome => {},
+    }
+    app.mcp.host_reload_requested.store(true, .release);
+    if (comptime @hasDecl(@TypeOf(app.*), "applyMcpHostReload")) {
+        app.applyMcpHostReload(app.screenAgent());
+    }
+    try app.writeDomainNotice(.{
+        .topic = "mcp",
+        .tone = .neutral,
+        .body = "Trusted this folder. fx starts the servers in its .mcp.json now, and servers added later when fx next starts.",
+    }, true);
+}
+
+const fake_server = @import("../mcp_host/fake_server.zig");
+
+/// The fake MCP server, which also leaves `<server>.gone` once its stdin ends: a host stops its servers by
+/// closing their stdin.
+const swap_script = fake_server.script ++ "printf x >> \"$0.gone\"\n";
+
+/// How often a swap test looks again, in milliseconds.
+const swap_poll_ms = 10;
+/// How long a swap test lets a server start and report ready, in milliseconds.
+const swap_ready_limit_ms = 10_000;
+/// How long a swap test watches that a held host's server stays up, in milliseconds. A server that does not leave can
+/// only be seen by waiting; a bounded poll, not a wait for an event.
+const swap_watch_ms = 800;
+/// How long a stop that is already under way may take, in milliseconds: the fake server leaves when its stdin ends,
+/// and a loaded machine is slow. Past it, the test fails.
+const swap_stop_limit_ms = 30_000;
+
+fn swapHostConfigs(f: *const fake_server.Fixture) [1]mcp_contract.McpServerConfig {
+    return .{.{ .name = "fake", .command = f.server }};
+}
+
+/// A host whose server runs, so its stop can be seen.
+fn startedSwapHost(f: *fake_server.Fixture) !*mcp_host.Host {
+    try f.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "server", .data = swap_script, .flags = .{ .permissions = .executable_file } });
+    const configs = swapHostConfigs(f);
+    const h = try mcp_host.Host.create(std.testing.allocator, std.testing.io, &configs, &f.inherited, f.options(), .{});
+    errdefer h.destroy();
+    try h.runtime.prepare("fake");
+    var waited: usize = 0;
+    while (waited < swap_ready_limit_ms) : (waited += swap_poll_ms) {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const statuses = try h.runtime.statuses(arena.allocator());
+        if (statuses.len == 1 and statuses[0].state == .ready) return h;
+        io_mod.sleep(swap_poll_ms * std.time.ns_per_ms);
+    }
+    return error.TestServerNeverReady;
+}
+
+fn swapServerExited(f: *const fake_server.Fixture) bool {
+    const path = std.testing.allocator.print("{s}.gone", .{f.server}) catch return false;
+    defer std.testing.allocator.free(path);
+    var file = std.Io.Dir.openFileAbsolute(std.testing.io, path, .{}) catch return false;
+    file.close(std.testing.io);
+    return true;
+}
+
+/// Whether the server is still up after `swap_watch_ms`.
+fn swapServerStaysUp(f: *const fake_server.Fixture) bool {
+    var waited: usize = 0;
+    while (waited < swap_watch_ms) : (waited += swap_poll_ms) {
+        if (swapServerExited(f)) return false;
+        io_mod.sleep(swap_poll_ms * std.time.ns_per_ms);
+    }
+    return !swapServerExited(f);
+}
+
+/// Every retired host gone, before a swap test starts and after it ends; a test that finds one still stopping fails
+/// instead of waiting for it.
+fn awaitRetiredGone() !void {
+    try std.testing.expect(mcp_host.retiredGoneWithin(swap_stop_limit_ms));
+}
+
+/// A swap test's two hosts: `old` is the state's host from the start, and `next` is the test's until `swap`.
+const SwapTest = struct {
+    f: fake_server.Fixture,
+    state: State,
+    old: *mcp_host.Host,
+    next: *mcp_host.Host,
+    swapped: bool,
+
+    fn init(t: *SwapTest) !void {
+        try awaitRetiredGone();
+        try t.f.init();
+        errdefer t.f.deinit();
+        t.state = .{};
+        t.old = try startedSwapHost(&t.f);
+        errdefer t.old.destroy();
+        const configs = swapHostConfigs(&t.f);
+        t.next = try mcp_host.Host.create(std.testing.allocator, std.testing.io, &configs, &t.f.inherited, t.f.options(), .{});
+        t.state.host = t.old;
+        t.swapped = false;
+    }
+
+    /// Whichever way the test ends: `next` if it was never swapped in, the state's host, and every retired host's
+    /// server. A lease the test held is released before this, because a retired host stops at its last release. A server
+    /// still running at the limit panics: after an error log, the test runner would wait forever for that host's tasks on
+    /// the live server's pipes, and a run under `zig build test` would report nothing.
+    fn deinit(t: *SwapTest) void {
+        if (!t.swapped) t.next.destroy();
+        t.state.replaceHost(null);
+        if (!mcp_host.retiredGoneWithin(swap_stop_limit_ms)) {
+            std.debug.panic("a retired host's server was still up {d} ms after the test", .{swap_stop_limit_ms});
+        }
+        t.f.deinit();
+    }
+
+    /// The shell swaps hosts: from here `next` is the state's.
+    fn swap(t: *SwapTest) void {
+        t.swapped = true;
+        t.state.replaceHost(t.next);
+    }
+
+    /// The stop `replaceHost` or the last release started has finished. Nothing may use `old` from that stop on.
+    fn expectOldStopped(t: *SwapTest) !void {
+        try std.testing.expect(mcp_host.retiredGoneWithin(swap_stop_limit_ms));
+        try std.testing.expect(swapServerExited(&t.f));
+    }
+};
+
+test "a host swap with a lease held keeps the old host until the last release, and the new host takes new leases" {
+    var t: SwapTest = undefined;
+    try t.init();
+    defer t.deinit();
+    // Each lease is released before `t.deinit` ends the hosts, even when a check fails while it is held.
+    var lease: ?State.HostLease = null;
+    defer if (lease) |l| l.deinit();
+    var fresh: ?State.HostLease = null;
+    defer if (fresh) |l| l.deinit();
+
+    // An operation holds the old host's lease while the shell swaps hosts.
+    lease = t.state.leaseHost();
+    try std.testing.expect(lease.?.host == t.old);
+    t.swap();
+
+    // The old host's server runs on while the lease is held. This is read before anything touches `old`.
+    try std.testing.expect(swapServerStaysUp(&t.f));
+    try std.testing.expectEqual(@as(usize, 1), t.old.leases);
+    try std.testing.expect(t.old.retired);
+
+    // A lease taken now is the new host's, and the old host keeps its own count.
+    fresh = t.state.leaseHost();
+    try std.testing.expect(fresh.?.host == t.next);
+    fresh.?.deinit();
+    fresh = null;
+    try std.testing.expectEqual(@as(usize, 0), t.next.leases);
+    try std.testing.expectEqual(@as(usize, 1), t.old.leases);
+
+    // The last release starts the stop, on a thread of its own: wait for that one.
+    lease.?.deinit();
+    lease = null;
+    try t.expectOldStopped();
+}
+
+test "a host swap with no lease held stops the old host at once" {
+    var t: SwapTest = undefined;
+    try t.init();
+    defer t.deinit();
+    var fresh: ?State.HostLease = null;
+    defer if (fresh) |l| l.deinit();
+
+    t.swap();
+    try t.expectOldStopped();
+    fresh = t.state.leaseHost();
+    try std.testing.expect(fresh.?.host == t.next);
+}
 
 test "the /mcp completions describe an idle server with a saved login as the menu does: not started" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);

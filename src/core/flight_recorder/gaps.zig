@@ -8,6 +8,7 @@ const testing = std.testing;
 const format = @import("format.zig");
 const reader = @import("reader.zig");
 const segment = @import("segment.zig");
+const test_support = @import("test_support.zig");
 
 pub const file_name = "gaps.json";
 const tmp_file_name = "gaps.json.tmp";
@@ -15,8 +16,9 @@ pub const version: u16 = 1;
 /// The summary must fit beside the current and the next segment inside the 3-segment minimum, so a segment
 /// size below this is refused.
 pub const reserve_bytes: usize = 4096;
-/// One batch of an eviction pass names at most this many instances. Each entry is about 80 bytes of JSON, so the
-/// summary of a batch, plus its fixed fields, stays under `reserve_bytes`.
+/// One batch of an eviction pass names at most this many instances, and `parse` refuses a summary that names more.
+/// Each entry is about 80 bytes of JSON, so the summary of a batch, plus its fixed fields, stays under
+/// `reserve_bytes`.
 pub const max_instances: usize = 32;
 const max_read_bytes: usize = 64 * 1024;
 
@@ -62,27 +64,32 @@ pub const Summary = struct {
     }
 
     /// Counts one evicted segment. `counts` is null when the segment cannot be read: its counts are then unknown,
-    /// and the summary says so instead of claiming zero loss.
+    /// and the summary says so instead of claiming zero loss. The counts saturate: a summary loaded from disk may
+    /// hold values near the maximum, and a count that wraps would claim less loss than there was.
     pub fn addEvicted(self: *Summary, gpa: std.mem.Allocator, instance: u64, index: u64, counts: ?Counts) !void {
-        var found = false;
+        try self.raiseWatermark(gpa, instance, index);
+
+        self.segments +|= 1;
+        if (counts) |c| {
+            self.totals.events +|= c.events;
+            self.totals.frames +|= c.frames;
+            self.totals.dropped +|= c.dropped;
+            self.totals.missing +|= c.missing;
+            self.totals.torn +|= c.torn;
+        } else {
+            self.unreadable +|= 1;
+        }
+    }
+
+    /// Raises the watermark of `instance` to `index`, and adds the instance when it has none. A watermark never
+    /// moves down, so two entries for one instance merge into the larger one.
+    fn raiseWatermark(self: *Summary, gpa: std.mem.Allocator, instance: u64, index: u64) !void {
         for (self.instances.items) |*entry| {
             if (entry.id != instance) continue;
             entry.evicted_through = @max(entry.evicted_through, index);
-            found = true;
-            break;
+            return;
         }
-        if (!found) try self.instances.append(gpa, .{ .id = instance, .evicted_through = index });
-
-        self.segments += 1;
-        if (counts) |c| {
-            self.totals.events += c.events;
-            self.totals.frames += c.frames;
-            self.totals.dropped += c.dropped;
-            self.totals.missing += c.missing;
-            self.totals.torn += c.torn;
-        } else {
-            self.unreadable += 1;
-        }
+        try self.instances.append(gpa, .{ .id = instance, .evicted_through = index });
     }
 
     /// Loads the summary, or an empty one when the folder has none. A file that cannot be read or parsed fails
@@ -91,7 +98,7 @@ pub const Summary = struct {
     pub fn load(gpa: std.mem.Allocator, dir: std.Io.Dir, io: std.Io) !Summary {
         const bytes = segment.readFileBounded(gpa, dir, io, file_name, max_read_bytes) catch |err| switch (err) {
             error.FileNotFound => return .{},
-            error.FileTooLarge, error.UnexpectedEndOfFile => return error.UnreadableSummary,
+            error.FileTooLarge, error.UnexpectedEndOfFile, error.NotRegularFile => return error.UnreadableSummary,
             else => return err,
         };
         defer gpa.free(bytes);
@@ -107,12 +114,15 @@ pub const Summary = struct {
             error.OutOfMemory => return err,
             else => return error.UnreadableSummary,
         };
-        if (probe.version > version) return error.SummaryFormatNewer;
+        const named = probe.version orelse return error.UnreadableSummary;
+        if (try isNewer(named)) return error.SummaryFormatNewer;
         const json = std.json.parseFromSliceLeaky(Json, arena.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.UnreadableSummary,
         };
         if (json.version != version) return error.UnreadableSummary;
+        // The writer never lists more instances than one batch names, so a longer list is not one it wrote.
+        if (json.instances.len > max_instances) return error.UnreadableSummary;
 
         var summary: Summary = .{
             .segments = json.segments,
@@ -128,7 +138,7 @@ pub const Summary = struct {
         };
         errdefer summary.deinit(gpa);
         for (json.instances) |entry| {
-            try summary.instances.append(gpa, .{ .id = entry.instance, .evicted_through = entry.evicted_through });
+            try summary.raiseWatermark(gpa, entry.instance, entry.evicted_through);
         }
         return summary;
     }
@@ -173,12 +183,13 @@ pub const Summary = struct {
         defer gpa.free(bytes);
         if (bytes.len > reserve_bytes) return error.SummaryTooLarge;
 
-        var file = try dir.createFile(io, tmp_file_name, .{
-            .read = false,
-            .truncate = true,
-            .exclusive = false,
-            .permissions = .fromMode(0o600),
-        });
+        // Unlink removes whatever sits at the temporary name, a link or a FIFO included, without following it or waiting
+        // for a reader. A directory is refused, so the write fails here and nothing outside the entry is touched.
+        dir.deleteFile(io, tmp_file_name) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => |e| return e,
+        };
+        var file = try segment.createNewFile(dir, tmp_file_name, 0o600);
         var renamed = false;
         // A temporary file left behind is never read as the summary, and the next write replaces it, so a failed delete is harmless.
         defer if (!renamed) dir.deleteFile(io, tmp_file_name) catch {};
@@ -188,16 +199,45 @@ pub const Summary = struct {
         try file.sync(io);
         try dir.rename(tmp_file_name, dir, file_name, io);
         renamed = true;
-        try syncDir(dir, io);
+        try segment.syncDir(dir, io);
     }
 };
 
+/// A summary without a version has no format to read it by, so a missing version is unreadable. The version is read as
+/// a JSON value, so a whole positive number of any width is seen as a number: one above this build's version is newer,
+/// however large, and `Summary.load` refuses it without a rewrite (RULES.md R3.5). A negative number, a fraction, or a
+/// string is unreadable.
 const Probe = struct {
-    version: u16 = 0,
+    version: ?std.json.Value = null,
 };
 
+/// True when `named` is a whole number above this build's version. A positive integer too wide for i64 is a
+/// `number_string` of digits only, and it is above the version too. Anything else that is not a whole positive number
+/// is unreadable.
+fn isNewer(named: std.json.Value) !bool {
+    switch (named) {
+        .integer => |n| {
+            if (n < 0) return error.UnreadableSummary;
+            return n > version;
+        },
+        .number_string => |digits| {
+            if (!isDigits(digits)) return error.UnreadableSummary;
+            return true;
+        },
+        else => return error.UnreadableSummary,
+    }
+}
+
+fn isDigits(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for (text) |c| {
+        if (!std.ascii.isDigit(c)) return false;
+    }
+    return true;
+}
+
 const Json = struct {
-    version: u16 = version,
+    version: u16,
     segments: u64 = 0,
     unreadable: u64 = 0,
     unreadable_summaries: u64 = 0,
@@ -213,12 +253,6 @@ const InstanceJson = struct {
     instance: u64,
     evicted_through: u64,
 };
-
-fn syncDir(dir: std.Io.Dir, io: std.Io) !void {
-    var handle = try dir.openFile(io, ".", .{});
-    defer handle.close(io);
-    try handle.sync(io);
-}
 
 /// Counts a segment file the way a reader would. Null means the counts are unknown. An `.open` file whose header
 /// was never written holds no events, so it counts as zero rather than unknown.
@@ -238,7 +272,7 @@ pub fn countSegment(
     return countBytes(gpa, bytes);
 }
 
-pub fn countBytes(gpa: std.mem.Allocator, bytes: []const u8) ?Counts {
+fn countBytes(gpa: std.mem.Allocator, bytes: []const u8) ?Counts {
     var res = reader.read(gpa, bytes) catch return null;
     defer res.deinit(gpa);
     if (res.version_status == .newer) return null;
@@ -306,6 +340,184 @@ test "a newer summary is never read as zero counts, and a reader gets the error"
     file.close(testing.io);
 
     try testing.expectError(error.SummaryFormatNewer, Summary.loadOrFresh(testing.allocator, tmp.dir, testing.io));
+}
+
+test "a summary without a version is unreadable, and a newer one is refused" {
+    try testing.expectError(error.UnreadableSummary, Summary.parse(testing.allocator, "{}"));
+    try testing.expectError(error.UnreadableSummary, Summary.parse(testing.allocator, "{\"corrupt\":1,\"schema_version\":2}"));
+    try testing.expectError(error.SummaryFormatNewer, Summary.parse(testing.allocator, "{\"version\":2}"));
+    try testing.expectError(error.SummaryFormatNewer, Summary.parse(testing.allocator, "{\"version\":70000}"));
+}
+
+test "a version above u64 max is newer, and a version that is not a whole positive number is unreadable" {
+    try testing.expectError(error.SummaryFormatNewer, Summary.parse(testing.allocator, "{\"version\":18446744073709551616}"));
+    try testing.expectError(error.SummaryFormatNewer, Summary.parse(testing.allocator, "{\"version\":99999999999999999999999999}"));
+    try testing.expectError(error.UnreadableSummary, Summary.parse(testing.allocator, "{\"version\":-1}"));
+    try testing.expectError(error.UnreadableSummary, Summary.parse(testing.allocator, "{\"version\":-18446744073709551616}"));
+    try testing.expectError(error.UnreadableSummary, Summary.parse(testing.allocator, "{\"version\":1.5}"));
+    try testing.expectError(error.UnreadableSummary, Summary.parse(testing.allocator, "{\"version\":1e400}"));
+    try testing.expectError(error.UnreadableSummary, Summary.parse(testing.allocator, "{\"version\":\"2\"}"));
+    try testing.expectError(error.UnreadableSummary, Summary.parse(testing.allocator, "{\"version\":null}"));
+}
+
+test "counters loaded at their maximum saturate instead of overflowing" {
+    const max = std.math.maxInt(u64);
+    var summary = try Summary.parse(testing.allocator, "{\"version\":1,\"segments\":18446744073709551615,\"unreadable\":18446744073709551615}");
+    defer summary.deinit(testing.allocator);
+    try summary.addEvicted(testing.allocator, 7, 0, .{ .events = max, .frames = max, .dropped = max, .missing = max, .torn = max });
+    try summary.addEvicted(testing.allocator, 7, 1, null);
+    try testing.expectEqual(max, summary.segments);
+    try testing.expectEqual(max, summary.unreadable);
+    try testing.expectEqual(max, summary.totals.events);
+    try testing.expect(summary.skips(7, 1));
+}
+
+test "duplicate instance entries merge to the larger watermark" {
+    var summary = try Summary.parse(testing.allocator, "{\"version\":1,\"instances\":[{\"instance\":1,\"evicted_through\":0},{\"instance\":1,\"evicted_through\":5}]}");
+    defer summary.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), summary.instances.items.len);
+    try testing.expect(summary.skips(1, 3));
+    try testing.expect(!summary.skips(1, 6));
+}
+
+test "more instances than one batch names is unreadable" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try out.writer.writeAll("{\"version\":1,\"instances\":[");
+    for (0..max_instances + 1) |i| {
+        if (i > 0) try out.writer.writeByte(',');
+        try out.writer.print("{{\"instance\":{d},\"evicted_through\":0}}", .{i});
+    }
+    try out.writer.writeAll("]}");
+    try testing.expectError(error.UnreadableSummary, Summary.parse(testing.allocator, out.written()));
+}
+
+var fifo_load_outcome: test_support.Outcome = .{};
+
+fn loadIntoState(dir: std.Io.Dir, io: std.Io) void {
+    var summary = Summary.load(testing.allocator, dir, io) catch |err| {
+        fifo_load_outcome.finish(io, if (err == error.UnreadableSummary) 1 else 2);
+        return;
+    };
+    summary.deinit(testing.allocator);
+    fifo_load_outcome.finish(io, 3);
+}
+
+test "a gaps.json that is a FIFO is unreadable, and loading it never waits for a writer" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try test_support.makeFifo(tmp.dir, file_name);
+
+    const worker = try std.Thread.spawn(.{}, loadIntoState, .{ tmp.dir, testing.io });
+    worker.detach();
+    try testing.expectEqual(@as(u8, 1), try fifo_load_outcome.wait(testing.io, 5000));
+}
+
+test "a gaps.json that links outside the folder is unreadable, and the file it names is never read" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "folder", .default_dir);
+    var folder = try tmp.dir.openDir(testing.io, "folder", .{});
+    defer folder.close(testing.io);
+    try test_support.writeFile(tmp.dir, testing.io, "victim.json", "{\"version\":1,\"segments\":9}");
+    try folder.symLink(testing.io, "../victim.json", file_name, .{});
+
+    try testing.expectError(error.UnreadableSummary, Summary.load(testing.allocator, folder, testing.io));
+}
+
+test "a looping gaps.json is unreadable" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "folder", .default_dir);
+    var folder = try tmp.dir.openDir(testing.io, "folder", .{});
+    defer folder.close(testing.io);
+    try folder.symLink(testing.io, file_name, file_name, .{});
+
+    try testing.expectError(error.UnreadableSummary, Summary.load(testing.allocator, folder, testing.io));
+}
+
+test "a dangling gaps.json link is unreadable, not an absent summary" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "folder", .default_dir);
+    var folder = try tmp.dir.openDir(testing.io, "folder", .{});
+    defer folder.close(testing.io);
+    try folder.symLink(testing.io, "../missing.json", file_name, .{});
+
+    try testing.expectError(error.UnreadableSummary, Summary.load(testing.allocator, folder, testing.io));
+}
+
+test "a socket named gaps.json is unreadable" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "folder", .default_dir);
+    var folder = try tmp.dir.openDir(testing.io, "folder", .{});
+    defer folder.close(testing.io);
+    try test_support.makeSocket(folder, testing.io, file_name);
+
+    try testing.expectError(error.UnreadableSummary, Summary.load(testing.allocator, folder, testing.io));
+}
+
+var fifo_write_outcome: test_support.Outcome = .{};
+
+fn writeEmptyIntoOutcome(folder: std.Io.Dir, io: std.Io) void {
+    var summary: Summary = .{};
+    defer summary.deinit(testing.allocator);
+    summary.write(testing.allocator, folder, io) catch {
+        fifo_write_outcome.finish(io, 2);
+        return;
+    };
+    fifo_write_outcome.finish(io, 1);
+}
+
+test "a FIFO named gaps.json.tmp is removed, and the summary is written without waiting for a reader" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try test_support.makeFifo(tmp.dir, tmp_file_name);
+
+    const worker = try std.Thread.spawn(.{}, writeEmptyIntoOutcome, .{ tmp.dir, testing.io });
+    worker.detach();
+    try testing.expectEqual(@as(u8, 1), try fifo_write_outcome.wait(testing.io, 5000));
+
+    var summary = try Summary.load(testing.allocator, tmp.dir, testing.io);
+    defer summary.deinit(testing.allocator);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, tmp_file_name, .{ .follow_symlinks = false }));
+}
+
+test "a symlink named gaps.json.tmp never receives the summary, and the file it names is never changed" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "folder", .default_dir);
+    var folder = try tmp.dir.openDir(testing.io, "folder", .{});
+    defer folder.close(testing.io);
+    try test_support.writeFile(tmp.dir, testing.io, "victim.txt", "SECRET_VICTIM_DATA");
+    try folder.symLink(testing.io, "../victim.txt", tmp_file_name, .{});
+
+    var summary: Summary = .{};
+    defer summary.deinit(testing.allocator);
+    try summary.write(testing.allocator, folder, testing.io);
+
+    try test_support.expectFileBytes(tmp.dir, testing.io, "victim.txt", "SECRET_VICTIM_DATA");
+    try testing.expectEqual(std.Io.File.Kind.file, (try folder.statFile(testing.io, file_name, .{ .follow_symlinks = false })).kind);
+    try testing.expectError(error.FileNotFound, folder.statFile(testing.io, tmp_file_name, .{ .follow_symlinks = false }));
+}
+
+test "a directory named gaps.json.tmp fails the write, and the directory and the file outside stay as they were" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "folder", .default_dir);
+    var folder = try tmp.dir.openDir(testing.io, "folder", .{});
+    defer folder.close(testing.io);
+    try test_support.writeFile(tmp.dir, testing.io, "victim.txt", "SECRET_VICTIM_DATA");
+    try folder.createDir(testing.io, tmp_file_name, .default_dir);
+
+    var summary: Summary = .{};
+    defer summary.deinit(testing.allocator);
+    try testing.expect(std.meta.isError(summary.write(testing.allocator, folder, testing.io)));
+
+    try test_support.expectFileBytes(tmp.dir, testing.io, "victim.txt", "SECRET_VICTIM_DATA");
+    try testing.expectEqual(std.Io.File.Kind.directory, (try folder.statFile(testing.io, tmp_file_name, .{ .follow_symlinks = false })).kind);
+    try testing.expectError(error.FileNotFound, folder.statFile(testing.io, file_name, .{ .follow_symlinks = false }));
 }
 
 test "a failed rename leaves no temporary file behind and reports the error" {

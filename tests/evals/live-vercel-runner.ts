@@ -17,22 +17,28 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { fxChildEnv } from "./eval-helpers";
 
 const FX = resolve("zig-out/bin/fx");
 const API = "https://api.vercel.com";
 const PROJECT_PREFIX = "fx-live-";
+
+export function liveVercelChildEnv(token: string): Record<string, string | undefined> {
+  return fxChildEnv({ VERCEL_TOKEN: token, FX_SOUND: "0" });
+}
 
 function refuse(message: string): never {
   console.error(`refused: ${message}`);
   process.exit(2);
 }
 
-if (process.env.FX_RUNNER_LIVE !== "1") refuse("set FX_RUNNER_LIVE=1; this check creates real Vercel sandboxes");
-const teamSlug = process.env.FX_LIVE_TEAM_SLUG;
-if (!teamSlug) refuse("set FX_LIVE_TEAM_SLUG to the team slug; there is no default team");
-const projectName = process.env.FX_LIVE_PROJECT_NAME;
-if (!projectName) refuse("set FX_LIVE_PROJECT_NAME to a project whose name starts with fx-live-");
-if (!projectName.startsWith(PROJECT_PREFIX)) refuse(`the project name must start with ${PROJECT_PREFIX}; this check never runs against another project`);
+async function runLive(): Promise<void> {
+  if (process.env.FX_RUNNER_LIVE !== "1") refuse("set FX_RUNNER_LIVE=1; this check creates real Vercel sandboxes");
+  const teamSlug = process.env.FX_LIVE_TEAM_SLUG;
+  if (!teamSlug) refuse("set FX_LIVE_TEAM_SLUG to the team slug; there is no default team");
+  const projectName = process.env.FX_LIVE_PROJECT_NAME;
+  if (!projectName) refuse("set FX_LIVE_PROJECT_NAME to a project whose name starts with fx-live-");
+  if (!projectName.startsWith(PROJECT_PREFIX)) refuse(`the project name must start with ${PROJECT_PREFIX}; this check never runs against another project`);
 // The login rule of fx (src/core/runner/vercel/credentials.zig): a set VERCEL_TOKEN wins. Otherwise the
 // first auth.json that exists decides, and a file that exists but is broken gives no token.
 const LOGIN_FILE_MAX_BYTES = 64 * 1024;
@@ -142,10 +148,9 @@ const remoteName = `fx-${repoKey}`;
 const stateDir = join(home, "state", repoKey);
 mkdirSync(stateDir, { recursive: true });
 
-const childEnv: Record<string, string | undefined> = { ...process.env, VERCEL_TOKEN: token, FX_SOUND: "0" };
-delete childEnv.FX_TEST_VERCEL_API_URL;
+  const childEnv = liveVercelChildEnv(token);
 
-function runnerArgs(mode: "remote" | "isolated", vcpus: number, extra: string[], command: string): string[] {
+  function runnerArgs(mode: "remote" | "isolated", vcpus: number, extra: string[], command: string): string[] {
   return [
     "__fx_runner__", "run",
     "--contract", "1", "--mode", mode,
@@ -356,6 +361,11 @@ try {
   rmSync(home, { recursive: true, force: true });
 }
 
-const failed = results.filter((result) => result.status === "FAIL");
-console.log(`summary: ${results.length - failed.length} pass, ${failed.length} fail`);
-process.exit(failed.length === 0 ? 0 : 1);
+  const failed = results.filter((result) => result.status === "FAIL");
+  console.log(`summary: ${results.length - failed.length} pass, ${failed.length} fail`);
+  process.exit(failed.length === 0 ? 0 : 1);
+}
+
+if (import.meta.main) {
+  await runLive();
+}

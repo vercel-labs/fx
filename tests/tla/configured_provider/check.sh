@@ -54,6 +54,34 @@
 #   sends   a changed binding sends the history to the new one   HistoryStaysOnItsBinding
 #   strict  an edit outside the binding refuses the resume      UnchangedBindingResumes
 #
+# ConfiguredAuth.tla: the `command` auth type (`src/core/auth/command_token.zig`,
+# `command_auth.zig`, `command_helper.zig`, and
+# `src/gateway/configured_transport.zig`), where a helper program prints a
+# connection's token. configured-auth-design-a.cfg
+# runs the helper for every request; configured-auth-design-b.cfg and its
+# deep variant keep one token per connection and run at most one helper per
+# connection. Both must pass. The deep variant runs three token generations
+# with Exits = FALSE: shutdown is checked by design-b and the shutdown
+# mutants; turning it on in the deep variant makes TLC generate 1.7 times the
+# states (33.6 million against 20.1 million) and take 1.6 times as long. The two today configs are fx before the change:
+# the token comes from an environment variable (TokenFromHelper), and the
+# first 401 ends the request (RejectedOnlyAfterRefresh). The simulate configs
+# are random runs of design b with and without bad events.
+#
+#   no-single-flight  two helper runs at once for one connection    OneRunPerConnection
+#   refresh-loop      a 401 runs the helper again and again         RefreshCapped
+#   resend-same       a 401 resends the refused token               ResendHasNewToken
+#   send-expired      a token fx knows has expired is sent          NoExpiredTokenSent
+#   no-deadline       a helper that hangs is never stopped          RequestSettles
+#   orphan-helper     a cancel leaves the helper running            NoOrphanRun
+#   shared-cache      a request sends another connection's token    TokenStaysWithItsConnection
+#   silent-failure    a failed request does not say why             FailureSaysSo
+#   rejoin-no-run     a woken request whose token is gone waits      WaitingHasRun
+#                     with no run to answer it
+#
+# configured-auth-today-waiter is fx before the fix: a request a run woke fails
+# with "lost" when another request's 401 dropped the token first (NoLostDelivery).
+#
 # tests/tla/drivers/configured_provider/driver.ts runs the built fx along
 # these models.
 #
@@ -102,4 +130,24 @@ ConfiguredResume configured-resume -
 ConfiguredResume configured-resume-today ChangedBindingSaysSo
 ConfiguredResume configured-resume-mutation-sends HistoryStaysOnItsBinding
 ConfiguredResume configured-resume-mutation-strict UnchangedBindingResumes
+
+ConfiguredAuth configured-auth-design-a -
+ConfiguredAuth configured-auth-design-b -
+ConfiguredAuth configured-auth-design-b-deep -
+ConfiguredAuth configured-auth-today TokenFromHelper
+ConfiguredAuth configured-auth-today-revoked RejectedOnlyAfterRefresh
+ConfiguredAuth configured-auth-today-waiter NoLostDelivery
+ConfiguredAuth configured-auth-today-shutdown NoRunAfterShutdown
+ConfiguredAuth configured-auth-mutation-shutdown-keeps-run NoRunAfterShutdown
+ConfiguredAuth configured-auth-mutation-no-single-flight OneRunPerConnection
+ConfiguredAuth configured-auth-mutation-refresh-loop RefreshCapped
+ConfiguredAuth configured-auth-mutation-resend-same ResendHasNewToken
+ConfiguredAuth configured-auth-mutation-send-expired NoExpiredTokenSent
+ConfiguredAuth configured-auth-mutation-no-deadline temporal
+ConfiguredAuth configured-auth-mutation-orphan-helper NoOrphanRun
+ConfiguredAuth configured-auth-mutation-shared-cache TokenStaysWithItsConnection
+ConfiguredAuth configured-auth-mutation-silent-failure FailureSaysSo
+ConfiguredAuth configured-auth-mutation-rejoin-no-run WaitingHasRun
+ConfiguredAuth configured-auth-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
+ConfiguredAuth configured-auth-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 VERDICTS

@@ -10,7 +10,7 @@
 const std = @import("std");
 const wire = @import("wire.zig");
 const mrtr = @import("mrtr.zig");
-const discovery = @import("../auth/discovery.zig");
+const elicitation_url = @import("elicitation_url.zig");
 const core = @import("../core/elicitation.zig");
 
 pub const Mode = core.Mode;
@@ -70,8 +70,8 @@ pub const Error = error{Unreadable};
 /// slices point into `params`. Unreadable: no string `message`, a mode other
 /// than form or url, a form whose `requestedSchema` isn't a flat object of
 /// the spec's primitive properties, a `required` name with no property, more
-/// than `max_fields` properties, or a URL that isn't HTTPS or HTTP to a
-/// loopback host.
+/// than `max_fields` properties, or a URL that `elicitation_url.classify` calls
+/// unreadable. An unsafe URL is read: the host declines it and says why.
 pub fn parse(params: []const u8, form: *Form) Error!Request {
     form.count = 0;
     var f: [5]?[]const u8 = undefined;
@@ -87,7 +87,7 @@ pub fn parse(params: []const u8, form: *Form) Error!Request {
         return .{ .mode = .form, .message = message };
     }
     const url = wire.plainString(f[3] orelse return error.Unreadable) orelse return error.Unreadable;
-    if (discovery.parseUrl(url) == null or !discovery.secureOrLoopback(url)) return error.Unreadable;
+    if (elicitation_url.classify(url) == .unreadable) return error.Unreadable;
     if (f[4]) |id| if (id[0] != '"') return error.Unreadable;
     return .{ .mode = .url, .message = message, .url = url, .elicitation_id = f[4] };
 }
@@ -462,9 +462,9 @@ test "refuses what the client can't show" {
         ,
         \\{"message":"m","requestedSchema":{"type":"array","properties":{}}}
         ,
-        \\{"mode":"url","message":"m","url":"http://example.com/x"}
-        ,
         \\{"mode":"url","message":"m","url":"https://user@example.com/x"}
+        ,
+        \\{"mode":"url","message":"m","url":"https://example.com/x "}
         ,
         \\{"mode":"url","message":"m","url":"javascript:alert(1)"}
         ,
@@ -476,6 +476,22 @@ test "refuses what the client can't show" {
     _ = try parse(
         \\{"mode":"url","message":"m","url":"http://127.0.0.1:8080/x"}
     , &form);
+}
+
+test "an unsafe URL is read, so that the host declines it and says why; only an unreadable one is refused" {
+    var form: Form = .{};
+    for ([_][]const u8{ "http://example.com/x", "http://127.0.0.2/x", "http://a.localhost/x", "ftp://example.com/x", "http://127.1/x", "http://%6cocalhost/x" }) |url| {
+        var params: [128]u8 = undefined;
+        const text = try std.mem.print(&params, "{{\"mode\":\"url\",\"message\":\"m\",\"url\":\"{s}\"}}", .{url});
+        const request = try parse(text, &form);
+        try testing.expectEqual(Mode.url, request.mode);
+        try testing.expectEqualStrings(url, request.url);
+    }
+    for ([_][]const u8{ "https://example.com/x ", " https://example.com/x", "https://u@example.com/x", "not a url", "https://example.com\\n", "https://[::1]\xc2\xa0" }) |url| {
+        var params: [128]u8 = undefined;
+        const text = try std.mem.print(&params, "{{\"mode\":\"url\",\"message\":\"m\",\"url\":\"{s}\"}}", .{url});
+        try testing.expectError(error.Unreadable, parse(text, &form));
+    }
 }
 
 test "a Punycode or non-ASCII host is read like any other: the host warns about it" {

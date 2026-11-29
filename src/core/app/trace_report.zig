@@ -199,17 +199,20 @@
 //!   `rotated` or `saved_login_used` with `saved_expired` and `ms`,
 //!   `failed` with the `step` and `err` where it stopped and `ms`, or
 //!   `no_saved_login` with only the `step`, `lock` or `load`, that found no
-//!   login); `issuer`, its request to the issuer (`outcome`, `step`, `err`,
-//!   `ms`, `login_deleted`, whether fx deleted the saved login after the
-//!   request failed); or `prompt`, a prompt that stopped for its credential
-//!   or went on after a sign-in (`outcome`, `screen` `main` or `subagent`,
-//!   `turn_id`; for a failure `source`, `reason`, `retryable`, `err`, and
-//!   `notice` `shown` or `not_shown`; for `resumed`, `trigger`:
-//!   `auth_completion` after a sign-in, `submit` when Enter found the
-//!   credential current, or `retry` when Enter started a new refresh). A
-//!   `detail` holds only these names, counts, and durations, never a token
-//!   or an account. Sign-in events are recorded
-//!   even when `FX_TRACE` is off.
+//!   login); `issuer`, its request to the issuer (`outcome` `rotated` with
+//!   `ms`, or `failed` with the `step` and `err` where it stopped, `ms`, and
+//!   `login_deleted`, whether fx deleted the saved login after the request
+//!   failed); or `prompt`, a prompt that stopped for its credential or went
+//!   on after a sign-in (`outcome`, then `screen` `main` or `subagent`:
+//!   `credential_failed` with `source`, `reason`, `retryable`, `err`, and
+//!   `notice` `shown` or `not_shown`, but no `turn_id`; `waits_for_sign_in`
+//!   with `turn_id`, when fx holds the prompt for a sign-in after a failed
+//!   credential or a failed or cancelled provider or team preparation; or
+//!   `resumed` with `turn_id` and `trigger`: `auth_completion` after a
+//!   sign-in, `submit` when Enter found the credential current, or `retry`
+//!   when Enter started a new refresh). A `detail` holds only these names,
+//!   counts, and durations, never a token or an account. Sign-in events are
+//!   recorded even when `FX_TRACE` is off.
 //! - `tool_calls`: `retained`, `outcomes` {`succeeded`, `rejected`,
 //!   `command_failed`, `tool_failed`, `runtime_failed`}, `total_ms`, `session`
 //!   {`calls`, `outcomes`, `total_ms`}, `complete`, `web_search_retained`,
@@ -396,6 +399,7 @@ const tool_presentation = @import("../tooling/tool_presentation.zig");
 const types = @import("../shared/types.zig");
 const assistant_presentation = @import("../agent/assistant_presentation.zig");
 const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
+const question_resolution = @import("../../ui/render_engine/question_resolution.zig");
 const crash_panic = @import("crash_panic.zig");
 
 pub const format_version: u32 = 1;
@@ -2229,7 +2233,7 @@ fn writeToolPayload(r: *Records, comptime name: []const u8, body: []const u8, bo
     if (total_bytes == 0) return;
     // The ring cuts at a byte count; a character it cut in two is left out.
     const kept = if (total_bytes > body_len) withoutCutCharacter(body) else body;
-    const masked = try text_utils.maskSecretsCutShort(r.arena, std.mem.trim(u8, kept, " \t\r\n"));
+    const masked = try maskToolText(r.arena, std.mem.trim(u8, kept, " \t\r\n"));
     const trimmed = std.mem.trim(u8, masked, " \t\r\n");
     if (trimmed.len == 0) return;
     try r.text(name, trimmed);
@@ -2251,9 +2255,16 @@ fn withoutCutCharacter(text: []const u8) []const u8 {
     return text;
 }
 
+/// A tool payload with its secrets masked, also the part of one after a line
+/// break, real or JSON-escaped (`trace tool payloads mask a secret that a line
+/// break splits`).
+fn maskToolText(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    return text_utils.maskSecretsCutShort(arena, try text_utils.maskSecretTailsAfterBreaks(arena, text));
+}
+
 fn writeToolResultPreview(r: *Records, body: []const u8, total_bytes: u32) !void {
     if (total_bytes == 0) return;
-    const masked = try text_utils.maskSecretsCutShort(r.arena, std.mem.trim(u8, body, " \t\r\n"));
+    const masked = try maskToolText(r.arena, std.mem.trim(u8, body, " \t\r\n"));
     const trimmed = std.mem.trim(u8, masked, " \t\r\n");
     if (trimmed.len == 0) return;
     try r.text("result_preview", text_utils.utf8PrefixByBytes(firstUsefulPreviewLine(trimmed), result_preview_max_bytes));
@@ -2898,6 +2909,7 @@ fn writeTranscriptEntry(
         .assistant_table => "assistant_table",
         .assistant_code_block => "assistant_code_block",
         .assistant_thematic_rule => "assistant_thematic_rule",
+        .question_answers => "question_answers",
         .semantic_notice => "semantic_notice",
     };
     const text = try entryText(arena, entry);
@@ -2908,8 +2920,8 @@ fn writeTranscriptEntry(
         .raw_bytes => |e| if (e.class == .command_output)
             try commandOutputBody(arena, e.id, text, command_lines, secrets, masking)
         else
-            try timelineText(arena, text, secrets, null),
-        else => try timelineText(arena, text, secrets, null),
+            try entryBody(arena, e.id, text, secrets, masking),
+        else => try entryBody(arena, entry.id(), text, secrets, masking),
     };
     if (body.len == 0) return;
 
@@ -2919,6 +2931,11 @@ fn writeTranscriptEntry(
     try r.text("text", body);
     try r.end();
 }
+
+/// The width an answered question block is laid out at in a report. A
+/// Markdown rule or code block in a question fills the width, so it is not
+/// unbounded.
+const question_answers_cols: u16 = 80;
 
 /// The text one transcript entry holds, before it is masked.
 fn entryText(arena: std.mem.Allocator, entry: anytype) ![]const u8 {
@@ -2941,6 +2958,7 @@ fn entryText(arena: std.mem.Allocator, entry: anytype) ![]const u8 {
             try assistant_presentation.writeHorizontalRule(arena, &rule_text);
             break :blk rule_text.items;
         },
+        .question_answers => |e| try question_resolution.compose(arena, e.answers, question_answers_cols),
         .semantic_notice => |e| try transcript_blocks.renderSemanticNotice(
             arena,
             .{
@@ -2994,6 +3012,38 @@ fn commandOutputBody(
         return "[redacted]";
     };
     return body;
+}
+
+/// The body of an entry that is not command output. A line break in its text
+/// can split a key or token, and masking reads one line at a time, so the
+/// values also come from the text with those breaks taken out, and their
+/// pieces are masked in each line, as `commandOutputBody` masks wrapped rows
+/// (`trace transcript masks a secret that a line break splits`). The entry
+/// reads `[redacted]` when it holds more than `max_values` distinct secrets or
+/// the compare budget runs out while its lines are masked.
+fn entryBody(
+    arena: std.mem.Allocator,
+    id: u32,
+    text: []const u8,
+    secrets: *text_utils.SecretValues,
+    masking: *PieceMasking,
+) ![]const u8 {
+    const stripped = if (std.mem.findScalar(u8, text, 0x1b) == null) text else try stripAnsiEscapes(arena, text);
+    const joined = try text_utils.joinLinesInsideSecrets(arena, stripped);
+    if (joined.ptr == stripped.ptr) return timelineText(arena, text, secrets, null);
+    var own: text_utils.SecretValues = .{};
+    try own.collect(arena, joined);
+    if (own.values.items.len == 0) return timelineText(arena, text, secrets, null);
+    try secrets.collect(arena, joined);
+    if (own.overflow) {
+        masking.log(.own_values_overflow, "transcript entry {d} written as [redacted]: it holds more than {d} distinct secret values", .{ id, text_utils.SecretValues.max_values });
+        return "[redacted]";
+    }
+    return timelineText(arena, text, secrets, .{ .values = own.values.items, .masking = masking }) catch |err| {
+        if (err != error.SecretPieceBudgetSpent) return err;
+        masking.log(.budget_spent, "secret piece compare budget spent at transcript entry {d}: it reads [redacted]", .{id});
+        return "[redacted]";
+    };
 }
 
 /// The values that mask the pieces of a command output entry's rows, and the
@@ -4421,6 +4471,53 @@ test "trace transcript keeps semantic table, code block, and thematic rule conte
     const rule_entry = try trace.nth("transcript_entry", 2);
     try std.testing.expectEqualStrings("assistant_thematic_rule", try testString(rule_entry, "kind"));
     try std.testing.expectEqual(@as(usize, 60), std.mem.count(u8, try testString(rule_entry, "text"), "\xe2\x94\x80"));
+}
+
+test "trace transcript masks a secret that a line break splits" {
+    // The person typed a line break inside each secret, so no line holds one whole.
+    const api_head = "sk-ant-api03-" ++ text_utils.repeat("A", 40);
+    const api_tail = text_utils.repeat("B", 30) ++ "LEAKTAIL123";
+    var typed = ("Here is the key " ++ api_head ++ "\n" ++ api_tail ++ " thanks").*;
+    // The same secrets on a line of their own, after a line that ends in a word.
+    var own_line = ("Here is my key\n" ++ api_head ++ "\n" ++ api_tail ++ " thanks").*;
+    var entries = [_]TestTranscriptEntry{
+        .{ .user_turn = .{ .id = 1, .turn = .{ .text = &typed } } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "Authorization: Bearer HEADPART1234567890\nLEAKBEARERTAIL987 done" } },
+        .{ .user_turn = .{ .id = 3, .turn = .{ .text = &own_line } } },
+        .{ .raw_bytes = .{ .id = 4, .bytes = "Use this header\nBearer HEADPART1234567890\nLEAKBEARERTAIL987 done" } },
+        // A notice draws its body's later lines indented.
+        .{ .semantic_notice = .{
+            .id = 5,
+            .topic = "Key",
+            .tone = .information,
+            .body = "Saved key " ++ api_head ++ "\n" ++ api_tail ++ " ok",
+            .visibility = .compact_and_full,
+        } },
+    };
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var command_lines: CommandLines = .empty;
+    var secrets: text_utils.SecretValues = .{};
+    var masking: PieceMasking = .{};
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+    var trace = try w.trace();
+    defer trace.deinit();
+    const user = try testString(try trace.nth("transcript_entry", 0), "text");
+    try std.testing.expect(std.mem.find(u8, user, "LEAK") == null);
+    try std.testing.expect(std.mem.find(u8, user, "BBBB") == null);
+    try std.testing.expect(std.mem.find(u8, user, "Here is the key") != null);
+    try std.testing.expect(std.mem.find(u8, user, " thanks") != null);
+    const raw = try testString(try trace.nth("transcript_entry", 1), "text");
+    try std.testing.expect(std.mem.find(u8, raw, "LEAK") == null);
+    try std.testing.expect(std.mem.find(u8, raw, "HEADPART") == null);
+    try std.testing.expect(std.mem.find(u8, raw, " done") != null);
+    for ([_]usize{ 2, 3, 4 }) |index| {
+        const own = try testString(try trace.nth("transcript_entry", index), "text");
+        try std.testing.expect(std.mem.find(u8, own, "LEAK") == null);
+        try std.testing.expect(std.mem.find(u8, own, "BBBB") == null);
+        try std.testing.expect(std.mem.find(u8, own, "HEADPART") == null);
+    }
+    try std.testing.expect(std.mem.find(u8, try testString(try trace.nth("transcript_entry", 2), "text"), "Here is my key") != null);
 }
 
 test "trace transcript strips escapes, drops banner lines, masks secrets, and counts empty entries" {
@@ -5855,6 +5952,33 @@ test "trace successful tool calls keep only a short result preview" {
     try std.testing.expect(std.unicode.utf8ValidateSlice(preview));
     try std.testing.expectEqual(@as(i64, 400), try testInt(long_record, "result_bytes"));
     try expectAbsent(long_record, "args");
+}
+
+test "trace tool payloads mask a secret that a line break splits" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    // JSON text writes each line break as the two characters `\n`.
+    var asked: diagnostics.ToolCallMetric = .{ .started_at_ms = 3000, .duration_ms = 1, .outcome = .succeeded };
+    asked.setName("ask_user_question");
+    asked.setResult("[{\"question\":\"Paste it?\",\"answer\":\"sk-ant-api03-" ++ text_utils.repeat("A", 40) ++
+        "\\nLIVEQKEY6677 ok\"},{\"question\":\"Header?\",\"answer\":\"Authorization: Bearer HEADPART1234567890\\nLIVEQBEAR0011 end\"}]");
+    diagnostics.recordToolCall(asked);
+    var shell: diagnostics.ToolCallMetric = .{ .started_at_ms = 3001, .duration_ms = 1, .outcome = .succeeded };
+    shell.setName("shell");
+    shell.setArgs("{\"command\":\"curl -H 'Authorization: Bearer HEADPART1234567890\\nLIVEQARGS2233' x\"}");
+    shell.setResult("ok");
+    diagnostics.recordToolCall(shell);
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeToolCalls(&w.records, &.{}, null);
+    var trace = try w.trace();
+    defer trace.deinit();
+    try expectNotIn(w.out.written(), "LIVEQ");
+    try expectNotIn(w.out.written(), "HEADPART");
+    const preview = try testString(try trace.nth("tool_call", 0), "result_preview");
+    try std.testing.expect(std.mem.find(u8, preview, " ok") != null);
+    try std.testing.expect(std.mem.find(u8, preview, " end") != null);
 }
 
 test "trace tool payloads cut at the ring's bound keep whole characters" {

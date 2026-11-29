@@ -1518,6 +1518,86 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
       },
     );
   }, TIMEOUT * 4);
+
+  test("malformed .fx.json does not block a consented remote command or blame settings.json", async () => {
+    await withSetup({ teams: [teamWithSandbox(fakeTeam)] }, async (setup) => {
+      await withSandboxFixture(
+        shellCall({ command: "echo ok", runner: "remote" }),
+        async (fixture) => {
+          writeFileSync(join(fixture.workspace, ".fx.json"), "{not valid json\n");
+          const run = await acpRun(fixture, ["Run it."], answerCopy("Yes"));
+          const texts = toolTexts(fixture.gateway);
+          expect(texts).not.toContain("could not read settings");
+          expect(texts).toContain("ok");
+        },
+        undefined,
+        true,
+        setup,
+      );
+    });
+  }, TIMEOUT * 3);
+
+  test("fx ask --config refuses sandbox_team and sandbox_project with exit 2 and no gateway request", async () => {
+    await withSetup({}, async (setup) => {
+      await withSandboxFixture(
+        [],
+        async (fixture) => {
+          for (const override of ["sandbox_team=acme", "sandbox_project=web"]) {
+            const res = await runFx(
+              ["ask", "--config", override, "hi"],
+              {
+                cwd: fixture.workspace,
+                timeoutMs: TIMEOUT,
+                env: {
+                  HOME: fixture.home,
+                  AI_GATEWAY_API_KEY: "fake-gateway-key",
+                  FX_GATEWAY_BASE_URL: fixture.gateway.baseUrl,
+                  FX_GATEWAY_CHAT_URL: fixture.gateway.chatUrl,
+                  FX_MODEL: "openai/gpt-5",
+                },
+              },
+            );
+            expect(res.code).toBe(2);
+            expect(res.stderr).toContain("the sandbox destination is saved with fx config set, never for one run");
+          }
+          expect(fixture.gateway.requests).toHaveLength(0);
+        },
+        NO_REMOTE,
+        true,
+        setup,
+      );
+    });
+  }, TIMEOUT * 3);
+
+  test("Vercel CLI currentTeam of . or .. is refused without calling /v2/teams/. or running", async () => {
+    for (const badTeam of [".", ".."]) {
+      await withSetup(
+        {
+          teams: [teamWithSandbox(fakeTeam)],
+          user: { ...fakeUser, defaultTeamId: null },
+        },
+        async (setup) => {
+          await withSandboxFixture(
+            shellCall({ command: "echo should-not-run", runner: "remote" }),
+            async (fixture) => {
+              writeCliLoginAndTeam(fixture.home, { currentTeam: badTeam });
+              const run = await acpRun(fixture, ["Run it."], answerCopy("Yes"), {
+                env: { VERCEL_TOKEN: undefined, XDG_DATA_HOME: undefined },
+              });
+              expect(run.elicitations).toEqual([]);
+              expect(setup.api.log.filter((entry) => entry.path.startsWith("/v2/teams/."))).toEqual([]);
+              expect(setup.api.log.map((entry) => entry.route)).toEqual(["user"]);
+              expect(toolTexts(fixture.gateway)).toContain("fx did not run this command:");
+              expect(execEvents(fixture)).toEqual([]);
+            },
+            NO_REMOTE,
+            true,
+            setup,
+          );
+        },
+      );
+    }
+  }, TIMEOUT * 3);
 });
 
 describe("remote setup without a channel, and the login refusals (AC-7, AC-18, AC-30, E10)", () => {

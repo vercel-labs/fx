@@ -2104,6 +2104,7 @@ test "a refused form is told to the user in fx's reason, never in the form's wor
         .{ .err = error.InvalidInputRequired, .reason = "fx can't show the form: it is invalid, has a field type fx doesn't support, or asks for a secret" },
         .{ .err = error.InvalidAnswer, .reason = "the answers did not fit the form" },
         .{ .err = error.InsecureUrl, .reason = "the link in it is not a safe web address" },
+        .{ .err = error.InvalidUrl, .reason = "the link in it is not a safe web address" },
         .{ .err = error.UnsupportedMode, .reason = "it asks for input that fx can't take here" },
         .{ .err = error.McpInputRequired, .reason = "it asks for input that fx can't take here" },
         .{ .err = error.McpInputTimedOut, .reason = "no answer came in time" },
