@@ -362,7 +362,6 @@ fn loginProvider(alloc: Allocator, deps: RunDeps, args: LoginArgs) !?model_provi
 
 fn pickLoginProviderDefault(_: ?*anyopaque, alloc: Allocator) !LoginProviderChoice {
     if (builtin.is_test) return .no_terminal;
-    if (std.c.isatty(std.posix.STDIN_FILENO) == 0 or std.c.isatty(std.posix.STDOUT_FILENO) == 0) return .no_terminal;
     var slugs: [provider_picker_catalog.max_provider_options][]const u8 = undefined;
     const count = provider_picker_catalog.providerOptions(&slugs);
     const picked = login_flow.pickRow(alloc, "Select a provider to sign in to:\n", slugs[0..count], 0) catch |err| switch (err) {
