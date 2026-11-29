@@ -48,6 +48,9 @@ pub const Options = struct {
     timeouts: request.Timeouts = .{},
     /// Listen for tool list changes on 2026 servers.
     listen_tools: bool = true,
+    /// The host's reading of each tool that passes the structure check: a tool it refuses is left out and takes no name,
+    /// so a later tool of the name can be kept. With none, the engine keeps every such tool.
+    judge: ?tools.Judge = null,
     trace: ?*trace.Writer = null,
 };
 
@@ -97,6 +100,9 @@ pub const Status = struct {
     /// The HTTP status behind `list_refusal` when it says the server is temporarily unavailable (429, 503), else 0.
     /// A number, so it copies like one. Only an HTTP server has one, and the shared owner runs stdio servers only.
     list_unavailable: u16 = 0,
+    /// The first tool list of the server's process is on its way (`Server.listingFirstTools`): `tools` says 0 only
+    /// because none came yet.
+    tools_pending: bool = false,
     /// How many tools of the list the server serves fx left out, by reason (`Server.droppedTools`). Plain counts: it
     /// holds no words and copies like a number.
     dropped: tools.Dropped = .{},
@@ -233,6 +239,7 @@ pub const Engine = struct {
             .last_error = slot.last_error,
             .list_refusal = if (slot.server) |s| s.listRefusal() else null,
             .list_unavailable = if (slot.server) |s| s.listUnavailable() else 0,
+            .tools_pending = if (slot.server) |s| s.listingFirstTools() else false,
             .dropped = if (slot.server) |s| s.droppedTools() else .{},
             .exit = if (slot.server) |s| s.exitStatus() else null,
             .stray_line = if (slot.server) |s| s.strayLine() else null,
@@ -641,6 +648,7 @@ pub const Engine = struct {
             .era = e.options.era,
             .auth = slot.config.auth,
             .listen_tools = e.options.listen_tools,
+            .judge = e.options.judge,
             .timeouts = slot.config.timeouts orelse e.options.timeouts,
             .trace = tracer,
         });

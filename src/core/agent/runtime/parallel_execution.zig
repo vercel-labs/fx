@@ -4,6 +4,7 @@ const testing_allocator = @import("../../shared/testing_allocator.zig");
 const skill_contract = @import("../../skills/skill_contract.zig");
 const types = @import("../../shared/types.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
+const tool_projection = @import("../../tooling/tool_projection.zig");
 const io_mod = @import("../../shared/io.zig");
 
 const runtime_deps = @import("deps.zig");
@@ -47,17 +48,45 @@ fn isSubagentCall(registry: tool_dispatch.Registry, call: ToolCall) bool {
 
 /// The subagent a subagent call goes to: `none` for a call that names none,
 /// such as a wait, and `unknown` when its arguments can't be read.
-const SubagentTarget = union(enum) { none, named: []const u8, unknown };
+const SubagentTarget = union(enum) { none, named: []const u8, many: []const []const u8, unknown };
 
 fn subagentTarget(arena: Allocator, call: ToolCall) SubagentTarget {
     if (call.argument_integrity != .valid) return .unknown;
-    const Arguments = struct { request: ?struct { agent: ?[]const u8 = null } = null };
+    const Arguments = struct {
+        request: ?struct {
+            agent: ?[]const u8 = null,
+            agents: ?[]const []const u8 = null,
+        } = null,
+    };
     const parsed = json_decode.parseFromSliceLeaky(Arguments, arena, call.arguments_json, .{ .ignore_unknown_fields = true }) catch return .unknown;
     const request = parsed.request orelse return .unknown;
+    if (request.agent != null and request.agents != null) return .unknown;
+    if (request.agents) |agents| {
+        if (agents.len == 0) return .unknown;
+        for (agents) |name| {
+            if (name.len == 0) return .unknown;
+        }
+        return .{ .many = agents };
+    }
     // An empty name is no name. A status or a wait reads an empty `agent` as
     // none, and any other call with one is refused before it acts.
     const agent = request.agent orelse return .none;
     return if (agent.len == 0) .none else .{ .named = agent };
+}
+
+fn appendUniqueNames(
+    arena: Allocator,
+    seen: *std.ArrayList([]const u8),
+    names: []const []const u8,
+) bool {
+    for (names) |name| {
+        if (tool_projection.containsName(seen.items, name)) return false;
+    }
+    for (names) |name| {
+        if (tool_projection.containsName(seen.items, name)) continue;
+        seen.append(arena, name) catch return false;
+    }
+    return true;
 }
 
 /// Leading subagent calls that may run together. Calls to one subagent run
@@ -75,10 +104,8 @@ fn parallelSubagentPrefixLen(alloc: Allocator, registry: tool_dispatch.Registry,
         switch (subagentTarget(arena, calls[len])) {
             .none => {},
             .unknown => return if (len == 0) 1 else len,
-            .named => |name| {
-                for (named.items) |seen| if (std.mem.eql(u8, seen, name)) return len;
-                named.append(arena, name) catch return if (len == 0) 1 else len;
-            },
+            .named => |name| if (!appendUniqueNames(arena, &named, &.{name})) return if (len == 0) 1 else len,
+            .many => |names| if (!appendUniqueNames(arena, &named, names)) return if (len == 0) 1 else len,
         }
     }
     return len;
@@ -1112,6 +1139,9 @@ test "fuzzed subagent calls never run two calls to one subagent at once" {
             "\x03\x00\x07\x04\x0b\x0f",
             // Two waits that name an empty agent run together, as two that name none.
             "\x06\x06",
+            // Batch close with duplicate names: input 0x1b selects batch close,
+            // and 0x0a selects ["a2", "a2"] to hit the duplicate skip.
+            "\x1b\x0a",
         }) ++ @import("fuzz_corpus").subagent_parallel_groups.*),
     });
 }
@@ -1132,7 +1162,7 @@ fn fuzzSubagentGroups(_: void, smith: *std.testing.Smith) anyerror!void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var calls: std.ArrayList(ToolCall) = .empty;
-    const Target = union(enum) { none, named: []const u8, unknown, other };
+    const Target = union(enum) { none, named: []const u8, many: []const []const u8, unknown, other };
     var targets: std.ArrayList(Target) = .empty;
     var bytes: [64]u8 = undefined;
     const len: usize = @intCast(smith.slice(&bytes));
@@ -1147,7 +1177,21 @@ fn fuzzSubagentGroups(_: void, smith: *std.testing.Smith) anyerror!void {
             else => switch ((byte >> 2) & 3) {
                 0 => .{ toolCall(id, "subagent", "{\"request\":"), .unknown },
                 1 => .{ toolCall(id, "subagent", "{\"request\":{\"action\":\"message\",\"agent\":\"a\\u0031\",\"message\":\"m\"}}"), .{ .named = "a1" } },
-                2 => .{ toolCall(id, "subagent", "{\"request\":{\"action\":\"message\",\"agent\":\"parent\",\"message\":\"m\"}}"), .{ .named = "parent" } },
+                2 => if (byte & 16 == 0)
+                    .{ toolCall(id, "subagent", "{\"request\":{\"action\":\"message\",\"agent\":\"parent\",\"message\":\"m\"}}"), .{ .named = "parent" } }
+                else blk: {
+                    // Use the next input byte (or index-mixed bits) so all a0..a3
+                    // pairs and duplicates like input &.{ 0x1b, 0x0a } -> ["a2", "a2"]
+                    // are reachable without overlapping the case-selection bits.
+                    const name_bits = if (index + 1 < input.len) input[index + 1] else byte +% @as(u8, @truncate(index *% 5));
+                    const first = try arena.print("a{d}", .{name_bits & 3});
+                    const second = try arena.print("a{d}", .{(name_bits >> 2) & 3});
+                    const pair = try arena.dupe([]const u8, &.{ first, second });
+                    break :blk .{
+                        toolCall(id, "subagent", try arena.print("{{\"request\":{{\"action\":\"close\",\"agents\":[\"{s}\",\"{s}\"]}}}}", .{ first, second })),
+                        .{ .many = pair },
+                    };
+                },
                 else => .{ toolCall(id, "read_file", "{\"path\":\"README.md\"}"), .other },
             },
         };
@@ -1169,10 +1213,50 @@ fn fuzzSubagentGroups(_: void, smith: *std.testing.Smith) anyerror!void {
                 for (named.items) |seen| if (std.mem.eql(u8, seen, name)) break :group;
                 try named.append(arena, name);
             },
+            .many => |names| {
+                for (names) |name| {
+                    for (named.items) |seen| if (std.mem.eql(u8, seen, name)) break :group;
+                }
+                for (names) |name| {
+                    var dup = false;
+                    for (named.items) |seen| {
+                        if (std.mem.eql(u8, seen, name)) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) try named.append(arena, name);
+                }
+            },
         }
         expected = index + 1;
     }
     const group = leadingParallelGroup(std.testing.allocator, registry, calls.items);
     try std.testing.expectEqual(GroupKind.subagent, group.kind);
     try std.testing.expectEqual(expected, group.len);
+}
+
+test "a batch close prevents parallel execution with any call naming one of its agents" {
+    const builtin_tools = @import("../../../builtins/tools.zig");
+    const tools = [_]tool_dispatch.Tool{ builtin_tools.subagent, builtin_tools.read_file };
+    const registry = tool_dispatch.Registry{ .tools = &tools };
+
+    const close_ab = toolCall("c1", "subagent", "{\"request\":{\"action\":\"close\",\"agents\":[\"alpha\",\"beta\"]}}");
+    const msg_beta = toolCall("c2", "subagent", "{\"request\":{\"action\":\"message\",\"agent\":\"beta\",\"message\":\"hi\"}}");
+    const msg_gamma = toolCall("c3", "subagent", "{\"request\":{\"action\":\"message\",\"agent\":\"gamma\",\"message\":\"hi\"}}");
+
+    const overlap_after = [_]ToolCall{ close_ab, msg_beta };
+    const g1 = leadingParallelGroup(std.testing.allocator, registry, &overlap_after);
+    try std.testing.expectEqual(GroupKind.subagent, g1.kind);
+    try std.testing.expectEqual(@as(usize, 1), g1.len);
+
+    const overlap_before = [_]ToolCall{ msg_beta, close_ab };
+    const g2 = leadingParallelGroup(std.testing.allocator, registry, &overlap_before);
+    try std.testing.expectEqual(GroupKind.subagent, g2.kind);
+    try std.testing.expectEqual(@as(usize, 1), g2.len);
+
+    const disjoint = [_]ToolCall{ close_ab, msg_gamma };
+    const g3 = leadingParallelGroup(std.testing.allocator, registry, &disjoint);
+    try std.testing.expectEqual(GroupKind.subagent, g3.kind);
+    try std.testing.expectEqual(@as(usize, 2), g3.len);
 }

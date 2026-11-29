@@ -194,15 +194,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             return true;
         }
 
-        /// A held prompt now waits for a sign-in: only Enter, a sign-in, or a
-        /// change of source or team sends it on.
-        fn recordPromptWaitsForSignIn(agent: *const AppAgent, turn_id: anytype) void {
-            sign_in_trace.record(.prompt, true, "outcome=waits_for_sign_in screen={s} turn_id={d}", .{
-                sign_in_trace.screenName(agent),
-                turn_id,
-            });
-        }
-
         pub fn resumePromptAfterAuth(app: *App, agent: *AppAgent, max_prompt_history: usize) !void {
             if (!takePromptRetryAfterAuth(agent)) return;
             if (resumePendingPromptAfterAuth(app, agent, "auth_completion")) return;
@@ -274,9 +265,6 @@ pub fn SubmitRuntime(comptime App: type) type {
         /// belongs to the first instance, so it waits while another is shown.
         pub fn collectLaunchPromptFacts(app: *App, max_prompt_history: usize) !void {
             if (comptime !agents.hasAgentField(App, "submission")) return;
-            if (comptime @hasField(App, "trust")) {
-                if (app.trust.asking()) return;
-            }
             const agent = agents.screenAgentOf(app);
             const prompt = agent.submission.launch_prompt orelse return;
             if (app.shell.render_requests.hasReason(.first_frame)) return;
@@ -353,7 +341,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                                 "",
                                 .{},
                             );
-                            recordPromptWaitsForSignIn(agent, pending.draft.turn_id);
+                            sign_in_trace.recordPromptWaitsForSignIn(agent, pending.draft.turn_id);
                             return;
                         },
                     }
@@ -373,7 +361,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                             "",
                             .{},
                         );
-                        recordPromptWaitsForSignIn(agent, pending.draft.turn_id);
+                        sign_in_trace.recordPromptWaitsForSignIn(agent, pending.draft.turn_id);
                         return;
                     }
                 }
@@ -1040,6 +1028,28 @@ pub fn SubmitRuntime(comptime App: type) type {
             var command_end: usize = 1;
             while (command_end < text.len and !std.ascii.isWhitespace(text[command_end])) : (command_end += 1) {}
             return app.slashRegistry().lookup(text[0..command_end]);
+        }
+
+        /// Sends `text` as the user's next prompt, the way Enter sends plain
+        /// composer text: a turn that is already running queues it. The
+        /// composer has already cleared its draft, so a refused prompt gets a
+        /// notice rather than vanishing. Only `/sandbox setup` calls this.
+        pub fn submitUserPrompt(app: *App, text: []const u8) !void {
+            if (app.subagentOnScreen()) {
+                try app.writeDomainNotice(.{
+                    .topic = "subagent",
+                    .tone = .neutral,
+                    .body = "This command works on main's screen. Go back to main to run it.",
+                }, true);
+                return;
+            }
+            const admission = try enqueuePromptForSubmit(app, agents.screenAgentOf(app), text, &.{});
+            if (admission != .rejected) return;
+            try app.writeDomainNotice(.{
+                .topic = "",
+                .tone = .@"error",
+                .body = "Your message wasn't sent. Run the command again to retry.",
+            }, true);
         }
 
         /// Whether the composer holds exactly `/quit` (or an alias of it),

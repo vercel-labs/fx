@@ -180,6 +180,61 @@ pub const Registry = struct {
         return null;
     }
 
+    /// The first noted request waiting on `root_id`, matching the set `refuseNoted`
+    /// answers. The caller frees it.
+    pub fn firstNotedRequest(
+        self: *Registry,
+        alloc: Allocator,
+        root_id: []const u8,
+    ) Error!?PendingRequest {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (self.closed) return error.RegistryClosed;
+        const index = self.firstNotedIndexLocked(root_id) orelse return null;
+        return try dupePendingRequestLocked(alloc, &self.bindings.items[index]);
+    }
+
+    /// Snapshots the request ids of every currently noted request waiting on
+    /// `root_id`, so a caller can ask only approvals left unanswered by the
+    /// ended turn without stealing newly posted requests (`AskClient`).
+    pub fn notedRequestIds(
+        self: *Registry,
+        alloc: Allocator,
+        root_id: []const u8,
+    ) Error![][]u8 {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (self.closed) return error.RegistryClosed;
+        var ids: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (ids.items) |id| alloc.free(id);
+            ids.deinit(alloc);
+        }
+        for (self.bindings.items) |*binding| {
+            if (!binding.noted) continue;
+            if (!std.mem.eql(u8, binding.root_id, root_id)) continue;
+            try ids.append(alloc, try alloc.dupe(u8, binding.request_id));
+        }
+        return try ids.toOwnedSlice(alloc);
+    }
+
+    /// Returns a copy of the noted request `request_id` if it is still waiting
+    /// on `root_id`. The caller frees it.
+    pub fn pendingNotedById(
+        self: *Registry,
+        alloc: Allocator,
+        root_id: []const u8,
+        request_id: []const u8,
+    ) Error!?PendingRequest {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (self.closed) return error.RegistryClosed;
+        const index = self.find(request_id) orelse return null;
+        const binding = &self.bindings.items[index];
+        if (!binding.noted or !std.mem.eql(u8, binding.root_id, root_id)) return null;
+        return try dupePendingRequestLocked(alloc, binding);
+    }
+
     /// The first request waiting on `child_id`, as `firstPendingRequest`
     /// takes a caller's first by `root_id`. The caller frees it.
     pub fn firstPendingForChild(
@@ -192,31 +247,35 @@ pub const Registry = struct {
         if (self.closed) return error.RegistryClosed;
         for (self.bindings.items) |*binding| {
             if (!std.mem.eql(u8, binding.child_id, child_id)) continue;
-            const request_id = try alloc.dupe(u8, binding.request_id);
-            errdefer alloc.free(request_id);
-            const owned_child_id = try alloc.dupe(u8, binding.child_id);
-            errdefer alloc.free(owned_child_id);
-            const request = permission_request.OwnedPermissionRequest.dupe(
-                alloc,
-                binding.request.view(),
-            ) catch |err| return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                else => error.CommitFailed,
-            };
-            errdefer {
-                var owned = request;
-                owned.deinit(alloc);
-            }
-            var call = try dupeCall(alloc, binding.call);
-            errdefer freeCall(alloc, &call);
-            return .{
-                .request_id = request_id,
-                .child_id = owned_child_id,
-                .request = request,
-                .call = call,
-            };
+            return try dupePendingRequestLocked(alloc, binding);
         }
         return null;
+    }
+
+    fn dupePendingRequestLocked(alloc: Allocator, binding: *const Binding) Error!PendingRequest {
+        const request_id = try alloc.dupe(u8, binding.request_id);
+        errdefer alloc.free(request_id);
+        const child_id = try alloc.dupe(u8, binding.child_id);
+        errdefer alloc.free(child_id);
+        const request = permission_request.OwnedPermissionRequest.dupe(
+            alloc,
+            binding.request.view(),
+        ) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.CommitFailed,
+        };
+        errdefer {
+            var owned = request;
+            owned.deinit(alloc);
+        }
+        var call = try dupeCall(alloc, binding.call);
+        errdefer freeCall(alloc, &call);
+        return .{
+            .request_id = request_id,
+            .child_id = child_id,
+            .request = request,
+            .call = call,
+        };
     }
 
     pub fn registerTool(

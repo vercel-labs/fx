@@ -19,6 +19,12 @@ const vertical_navigation = @import("../input/vertical_navigation.zig");
 const InsertImageResult = enum { inserted, rejected, input_full };
 const ImageSourceLifetime = enum { retained, temporary };
 
+/// How Ctrl+V's clipboard image read began. `unsupported` means fx cannot
+/// read clipboard images here, so the caller pastes the clipboard text at
+/// once. `handled` means a read started, and the loop pastes the text when it
+/// finds no image, or a notice said why no read could start.
+pub const ClipboardImageResult = enum { handled, unsupported };
+
 fn writeInputFullNotice(app: anytype) !void {
     try app.writeDomainNotice(.{
         .topic = "images",
@@ -94,23 +100,35 @@ pub fn Commands(comptime App: type) type {
             }, true);
         }
 
-        /// `/paste` and Ctrl+V: starts reading the clipboard image and
-        /// returns at once. `finishClipboard` attaches the image when the
-        /// loop collects the read. Silent where fx cannot read clipboard
-        /// images.
+        /// `/paste` and an empty paste: starts reading the clipboard image
+        /// and returns at once. `finishClipboard` attaches the image when the
+        /// loop collects the read, or says the clipboard has none. Image
+        /// only: it never reads clipboard text. Silent where fx cannot read
+        /// clipboard images.
         pub fn attachClipboard(app: *App) !void {
-            if (comptime !@hasField(App, "clipboard_read")) return;
-            const started = app.clipboard_read.start(app.alloc, agents.screenAgentOf(app)) catch |err| {
+            _ = try startClipboardRead(app, .notice);
+        }
+
+        /// Ctrl+V: starts the same read, which pastes the clipboard text
+        /// instead of a notice when it finds no image.
+        pub fn attachClipboardImage(app: *App) !ClipboardImageResult {
+            return startClipboardRead(app, .paste_text);
+        }
+
+        fn startClipboardRead(app: *App, on_no_image: clipboard_read.NoImage) !ClipboardImageResult {
+            if (comptime !@hasField(App, "clipboard_read")) return .unsupported;
+            const started = app.clipboard_read.start(app.alloc, agents.screenAgentOf(app), on_no_image) catch |err| {
                 const line = try app.alloc.print("failed to paste clipboard image: {s}", .{@errorName(err)});
                 defer app.alloc.free(line);
                 try app.writeDomainNotice(.{ .topic = "images", .tone = .@"error", .body = line }, true);
-                return;
+                return .handled;
             };
             switch (started) {
                 .started => try app.writeDomainNotice(.{ .topic = "images", .tone = .neutral, .body = "reading clipboard" }, true),
                 .busy => try app.writeDomainNotice(.{ .topic = "images", .tone = .neutral, .body = "already reading clipboard" }, true),
-                .unsupported => {},
+                .unsupported => return .unsupported,
             }
+            return .handled;
         }
 
         /// Shows how a clipboard read ended, for the agent in context, which
@@ -281,6 +299,10 @@ const DraftComposer = struct {
     }
 };
 
+fn noClipboardImage(_: ?*anyopaque, _: std.mem.Allocator, _: image_attachments.CaptureBudget) anyerror!image_attachments.ClipboardImageAttachment {
+    return error.NoClipboardImage;
+}
+
 const FakeApp = struct {
     pub const input_byte_limit: usize = 4096;
 
@@ -299,7 +321,14 @@ const FakeApp = struct {
     notice_count: usize = 0,
     capture_error: ?anyerror = null,
     snapshot_dir: ?[]const u8 = null,
-    clipboard_read: clipboard_read.Runtime = .{},
+    // No test reaches the real clipboard: the read finds no image.
+    clipboard_read: clipboard_read.Runtime = .{ .loader = .{ .load = noClipboardImage } },
+    clipboard_text_reads: usize = 0,
+
+    pub fn readClipboardText(self: *FakeApp, _: std.mem.Allocator) !?[]u8 {
+        self.clipboard_text_reads += 1;
+        return null;
+    }
 
     fn deinit(self: *FakeApp) void {
         self.clipboard_read.deinit(self.alloc);
@@ -1086,10 +1115,8 @@ test "managePending reports empty lists populated lists and clear" {
 }
 
 test "attachClipboard is silent on unsupported platforms" {
-    if (@import("builtin").target.os.tag == .macos) return;
-
     const alloc = std.testing.allocator;
-    var app = FakeApp{ .alloc = alloc };
+    var app = FakeApp{ .alloc = alloc, .clipboard_read = .{ .loader = .{ .load = noClipboardImage, .supported = false } } };
     defer app.deinit();
 
     try Commands(FakeApp).attachClipboard(&app);
@@ -1285,4 +1312,20 @@ test "dropClipboard tells the user an image was not attached and only logs other
     try std.testing.expectEqualStrings("clipboard image not attached: the agent that asked has closed\n", app.text());
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(std.testing.io, source_dir, .{}));
+}
+
+test "attachClipboard never reads clipboard text" {
+    const alloc = std.testing.allocator;
+    var app = FakeApp{ .alloc = alloc };
+    defer app.deinit();
+
+    try Commands(FakeApp).attachClipboard(&app);
+    // The read finds no image: `/paste` says so and still reads no text.
+    var finished = try takeClipboardRead(&app);
+    defer finished.outcome.deinit(alloc);
+    try std.testing.expect(finished.on_no_image == .notice);
+    try Commands(FakeApp).finishClipboard(&app, &finished.outcome, null);
+
+    try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
+    try std.testing.expectEqualStrings("reading clipboard\nno image found on clipboard\n", app.text());
 }

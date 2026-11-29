@@ -39,6 +39,11 @@ pub fn build(b: *std.Build) void {
         "napi-surface",
         "Build a Node-API addon surface (core)",
     ) orelse .none;
+    const libfx_symbols = b.option(
+        bool,
+        "libfx-symbols",
+        "Keep function names in the WebAssembly surfaces and the Node-API addon, for size reports",
+    ) orelse false;
 
     const sanitize_thread = b.option(
         bool,
@@ -62,6 +67,13 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(bool, "libfx", false);
     build_options.addOption(bool, "trace_log", true);
     build_options.addOption(bool, "builtin_tools", true);
+    // Whether this build runs libfx's ACP kernel (fx-core.wasm and the
+    // Node addon). Its switches are then constants, so the branches it
+    // never takes are not compiled in. `fx acp` and fx-term.wasm run the
+    // full kernel; unit tests set the switches per config
+    // (src/core/cli/acp_runner.zig).
+    build_options.addOption(bool, "libfx_kernel", false);
+    build_options.addOption([]const u8, "google_oauth_client_secret", readGoogleOAuthClientSecret(b));
 
     const fuzz_corpora = readFuzzCorpora(b);
     const fuzz_corpus = addFuzzCorpusModule(b, fuzz_corpora);
@@ -192,10 +204,10 @@ pub fn build(b: *std.Build) void {
     });
 
     if (wasm_surface != .none) {
-        addWasmArtifact(b, wasm_surface, git_commit, app_version, update_channel);
+        addWasmArtifact(b, wasm_surface, git_commit, app_version, update_channel, libfx_symbols);
     }
     if (napi_surface != .none) {
-        addNapiArtifact(b, napi_surface, target, git_commit, app_version, update_channel);
+        addNapiArtifact(b, napi_surface, target, git_commit, app_version, update_channel, libfx_symbols);
     }
 
     // --- file_index search benchmark ---
@@ -219,6 +231,23 @@ pub fn build(b: *std.Build) void {
     const install_bench = b.addInstallArtifact(file_index_bench, .{});
     const bench_step = b.step("bench-file-index", "Build file_index search benchmark");
     bench_step.dependOn(&install_bench.step);
+
+    // --- flight recorder lab (test-only executable) ---
+    const flight_recorder_lab = b.addExecutable(.{
+        .name = "flight-recorder-lab",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/core/flight_recorder/lab.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    const install_flight_recorder_lab = b.addInstallArtifact(flight_recorder_lab, .{});
+    const flight_recorder_lab_step = b.step(
+        "flight-recorder-lab",
+        "Build the flight recorder test lab executable",
+    );
+    flight_recorder_lab_step.dependOn(&install_flight_recorder_lab.step);
 
     const run_bench = b.addRunArtifact(file_index_bench);
     run_bench.step.dependOn(&install_bench.step);
@@ -394,6 +423,7 @@ fn addWasmArtifact(
     git_commit: []const u8,
     app_version: []const u8,
     update_channel: UpdateChannel,
+    keep_symbols: bool,
 ) void {
     const wasm_target = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
@@ -421,6 +451,9 @@ fn addWasmArtifact(
     // turn tracing on there through `env:`.
     wasm_options.addOption(bool, "trace_log", surface == .term);
     wasm_options.addOption(bool, "builtin_tools", true);
+    wasm_options.addOption(bool, "libfx_kernel", surface == .core);
+    // libfx has no Google plan sign-in, so it never carries the secret.
+    wasm_options.addOption([]const u8, "google_oauth_client_secret", "");
 
     const wasm_root = switch (surface) {
         .core => "src/wasm_core_main.zig",
@@ -440,7 +473,7 @@ fn addWasmArtifact(
             .omit_frame_pointer = true,
             .unwind_tables = .none,
             .error_tracing = false,
-            .strip = true,
+            .strip = !keep_symbols,
         }),
     });
     if (surface == .core) wasm_exe.stack_size = 1024 * 1024;
@@ -460,6 +493,7 @@ fn addNapiArtifact(
     git_commit: []const u8,
     app_version: []const u8,
     update_channel: UpdateChannel,
+    keep_symbols: bool,
 ) void {
     const napi_options = b.addOptions();
     napi_options.addOption([]const u8, "git_commit", git_commit);
@@ -474,6 +508,8 @@ fn addNapiArtifact(
     napi_options.addOption(bool, "trace_log", false);
     // libfx agents run only the host's tools, so the addon leaves fx's out.
     napi_options.addOption(bool, "builtin_tools", false);
+    napi_options.addOption(bool, "libfx_kernel", true);
+    napi_options.addOption([]const u8, "google_oauth_client_secret", "");
 
     const root = switch (surface) {
         .core => "src/napi_core_main.zig",
@@ -498,7 +534,7 @@ fn addNapiArtifact(
             .omit_frame_pointer = false,
             .unwind_tables = .none,
             .error_tracing = false,
-            .strip = true,
+            .strip = !keep_symbols,
         }),
     });
     lib.root_module.addImport("build_options", napi_options.createModule());
@@ -620,6 +656,28 @@ fn sessionManagerModule(
     });
     module.addImport("build_options", options.createModule());
     return module;
+}
+
+/// fx's Google Desktop OAuth client secret, which stays out of the source:
+/// the `google-oauth-client-secret` option, else FX_GOOGLE_OAUTH_CLIENT_SECRET
+/// (release workflows set it), else the git-ignored
+/// `.google-oauth-client-secret` file for hand builds. Empty when none is
+/// set; plan sign-in then says the build has no Google client secret.
+fn readGoogleOAuthClientSecret(b: *std.Build) []const u8 {
+    const value = b.option(
+        []const u8,
+        "google-oauth-client-secret",
+        "fx's Google Desktop OAuth client secret, for Google AI Pro or Ultra plan sign-in",
+    ) orelse b.graph.environ_map.get("FX_GOOGLE_OAUTH_CLIENT_SECRET") orelse readGoogleOAuthClientSecretFile(b);
+    return std.mem.trim(u8, value, " \t\r\n");
+}
+
+fn readGoogleOAuthClientSecretFile(b: *std.Build) []const u8 {
+    const path = b.pathJoin(&.{ b.root.sub_path, ".google-oauth-client-secret" });
+    return b.root.root_dir.handle.readFileAlloc(b.graph.io, path, b.allocator, .limited(4096)) catch |err| switch (err) {
+        error.FileNotFound => "",
+        else => std.debug.panic("could not read .google-oauth-client-secret: {t}", .{err}),
+    };
 }
 
 fn readAppVersion(b: *std.Build) []const u8 {

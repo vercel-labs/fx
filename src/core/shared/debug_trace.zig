@@ -424,6 +424,10 @@ fn writeLine(line: []const u8) void {
 }
 
 fn appendLineToFile(zio: std.Io, path: []const u8, line: []const u8) void {
+    // The open and the write are cancelation points that drop the line on `error.Canceled` and use up the cancel
+    // meant for the calling task; blocked, the cancel waits for the task's next cancelation point.
+    const before = zio.swapCancelProtection(.blocked);
+    defer _ = zio.swapCancelProtection(before);
     var file = io_mod.openRegularFileForAppendAbsolute(path, .follow) catch return;
     defer file.close(zio);
     file.lock(zio, .exclusive) catch return;
@@ -881,4 +885,106 @@ test "trace append refuses a FIFO that replaces the log after startup" {
     // Returns at once; a blocking open here would stall every thread that logs.
     logf("test", "lost", .{});
     try std.testing.expect(isEnabled());
+}
+
+/// Waits for the test's cancel, which is the only thing that ends the wait, then takes that cancel again and writes
+/// a trace line with it pending. The line must leave it for the task's own check.
+fn logWhileCancelRequested(io: std.Io) error{Canceled}!void {
+    var never_set: std.Io.Event = .unset;
+    never_set.wait(io) catch |err| switch (err) {
+        error.Canceled => {
+            io.recancel();
+            logf("test", "written while a cancel is pending", .{});
+            return io.checkCancel();
+        },
+    };
+    unreachable; // nothing sets `never_set`
+}
+
+test "a trace line is written and does not take the cancel that its task is waiting for" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(alloc, tmp);
+    defer alloc.free(root);
+    const path = try tmpPath(alloc, root, "cancel-trace.log");
+    defer alloc.free(path);
+
+    resetForTest();
+    defer resetForTest();
+    try configureForTest(alloc, path);
+
+    var task = try io.concurrent(logWhileCancelRequested, .{io});
+    // A task that has not started yet meets the cancel at its first wait, so the order of the two needs no help.
+    const result = task.cancel(io);
+    try std.testing.expectError(error.Canceled, result);
+
+    const trace = try readFileForTest(alloc, path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "[test] written while a cancel is pending") != null);
+}
+
+/// The cancel protection that the task has after a trace line, when it had `before` ahead of it.
+fn protectionAfterLog(io: std.Io, before: std.Io.CancelProtection) std.Io.CancelProtection {
+    const original = io.swapCancelProtection(before);
+    defer _ = io.swapCancelProtection(original);
+    logf("test", "protection is {s}", .{@tagName(before)});
+    return io.swapCancelProtection(before);
+}
+
+test "a trace line leaves the task's cancel protection as it found it" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(alloc, tmp);
+    defer alloc.free(root);
+    const path = try tmpPath(alloc, root, "protection-trace.log");
+    defer alloc.free(path);
+
+    resetForTest();
+    defer resetForTest();
+    try configureForTest(alloc, path);
+
+    inline for (.{ std.Io.CancelProtection.unblocked, std.Io.CancelProtection.blocked }) |before| {
+        var task = try io.concurrent(protectionAfterLog, .{ io, before });
+        try std.testing.expectEqual(before, task.await(io));
+    }
+}
+
+const cancel_wait_limit_ms: i64 = 3000;
+const cancel_after_ms: i64 = 20;
+// A cancel that lands just as a trace write ends is still found by the task's next check, so a single round passes
+// on an unprotected logger now and then; five rounds make that pass negligible.
+const cancel_rounds = 5;
+
+fn logUntilCanceled(io: std.Io) error{ Canceled, NeverCanceled }!void {
+    const started_ms = io_mod.milliTimestamp();
+    while (io_mod.milliTimestamp() - started_ms < cancel_wait_limit_ms) {
+        logf("test", "still running", .{});
+        try io.checkCancel();
+    }
+    return error.NeverCanceled;
+}
+
+test "a cancel that arrives while a task writes trace lines reaches the task" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(alloc, tmp);
+    defer alloc.free(root);
+    const path = try tmpPath(alloc, root, "loop-trace.log");
+    defer alloc.free(path);
+
+    resetForTest();
+    defer resetForTest();
+    try configureForTest(alloc, path);
+
+    for (0..cancel_rounds) |_| {
+        var task = try io.concurrent(logUntilCanceled, .{io});
+        try io.sleep(.fromMilliseconds(cancel_after_ms), .awake);
+        try std.testing.expectError(error.Canceled, task.cancel(io));
+    }
 }

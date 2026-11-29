@@ -2129,7 +2129,7 @@ fn runBoundedChild(argv: []const []const u8, budget: CaptureBudget) !bool {
         .stderr = .ignore,
     });
     // SIGKILLs and reaps the child on every exit that has not reaped it yet.
-    defer child_wait.killAndReap(&child);
+    defer child_wait.killAndReap(&child, "clipboard image read");
     const pid = child.id orelse return error.ProcessNotFound;
     while (true) {
         var status: c_int = 0;

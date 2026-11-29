@@ -5,8 +5,10 @@
 //! or when shutdown sets the cancel flag, which kills osascript within one
 //! poll (`image_attachments.loadClipboardImageAttachment`). The loop takes
 //! the finished read in its fact collection with `take` and attaches the
-//! image to the agent that asked (`image_commands.zig`). One read runs at a
-//! time: `start` refuses a second until the first is taken.
+//! image to the agent that asked (`image_commands.zig`). A read that finds
+//! no image ends as its `NoImage` says: `/paste` shows a notice, and Ctrl+V
+//! pastes the clipboard text instead. One read runs at a time: `start`
+//! refuses a second until the first is taken.
 //!
 //! `tests/tla/clipboard_read/ClipboardRead.tla` models the read, and
 //! `tests/tla/drivers/clipboard_read/driver.ts` checks the built fx against it.
@@ -50,11 +52,17 @@ pub const Outcome = union(enum) {
     }
 };
 
+/// What the loop does when a read finds no image: `/paste` and an empty
+/// paste show a notice, and Ctrl+V pastes the clipboard text.
+pub const NoImage = enum { notice, paste_text };
+
 /// A read the loop took. `requester` is the agent that asked, compared by
 /// address only and never read, or null once that agent has closed
-/// (`Runtime.forget`). The caller owns `outcome`.
+/// (`Runtime.forget`). `on_no_image` is what the read was started with. The
+/// caller owns `outcome`.
 pub const Finished = struct {
     requester: ?*const anyopaque,
+    on_no_image: NoImage,
     outcome: Outcome,
 };
 
@@ -92,22 +100,24 @@ pub const Runtime = struct {
     /// Loop thread only.
     thread: ?std.Thread = null,
     requester: ?*const anyopaque = null,
+    /// Loop thread only.
+    on_no_image: NoImage = .notice,
     /// Tests only: the next worker spawn fails with this error.
     test_spawn_error: if (builtin.is_test) ?anyerror else void = if (builtin.is_test) null else {},
 
     /// Starts a read for `requester` and returns at once. `.busy` while a
     /// read is running or waiting to be taken.
-    pub fn start(self: *Runtime, alloc: Allocator, requester: *const anyopaque) !Start {
+    pub fn start(self: *Runtime, alloc: Allocator, requester: *const anyopaque, on_no_image: NoImage) !Start {
         if (comptime builtin.single_threaded) return .unsupported;
         if (!self.loader.supported) return .unsupported;
-        return self.startWithin(alloc, requester, .{
+        return self.startWithin(alloc, requester, on_no_image, .{
             .deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), self.timeout),
         });
     }
 
     /// `start` with the budget's deadline and test hook given; the runtime
     /// adds its cancel flag.
-    fn startWithin(self: *Runtime, alloc: Allocator, requester: *const anyopaque, budget: CaptureBudget) !Start {
+    fn startWithin(self: *Runtime, alloc: Allocator, requester: *const anyopaque, on_no_image: NoImage, budget: CaptureBudget) !Start {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         if (self.phase != .idle) {
@@ -128,7 +138,8 @@ pub const Runtime = struct {
             return err;
         };
         self.requester = requester;
-        debug_trace.logf("images", "event=clipboard_read_started", .{});
+        self.on_no_image = on_no_image;
+        debug_trace.logf("images", "event=clipboard_read_started on_no_image={s}", .{@tagName(on_no_image)});
         return .started;
     }
 
@@ -165,11 +176,14 @@ pub const Runtime = struct {
         self.thread = null;
         const requester = self.requester;
         self.requester = null;
-        debug_trace.logf("images", "event=clipboard_read_taken outcome={s} requester={s}", .{
+        const on_no_image = self.on_no_image;
+        self.on_no_image = .notice;
+        debug_trace.logf("images", "event=clipboard_read_taken outcome={s} requester={s} on_no_image={s}", .{
             @tagName(outcome),
             if (requester == null) "closed" else "open",
+            @tagName(on_no_image),
         });
-        return .{ .requester = requester, .outcome = outcome };
+        return .{ .requester = requester, .on_no_image = on_no_image, .outcome = outcome };
     }
 
     /// `agent` is closing: a read it started finishes without it, so a new
@@ -263,16 +277,16 @@ fn waitTake(runtime: *Runtime) !Finished {
 const agent_a: u8 = 'a';
 const agent_b: u8 = 'b';
 
-test "a clipboard read returns at once while the export blocks, refuses a second start, and is taken once" {
+test "a clipboard read returns at once while the export blocks, refuses a second start, and is taken once with what it was started for" {
     var scripted: ScriptedLoader = .{};
     var runtime: Runtime = .{ .loader = scripted.loader() };
     defer runtime.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(Start.started, try runtime.start(std.testing.allocator, &agent_a));
+    try std.testing.expectEqual(Start.started, try runtime.start(std.testing.allocator, &agent_a, .notice));
     try waitEntered(&scripted);
     // The export is still blocked: nothing to take, and a second paste is refused.
     try std.testing.expect(runtime.take() == null);
-    try std.testing.expectEqual(Start.busy, try runtime.start(std.testing.allocator, &agent_b));
+    try std.testing.expectEqual(Start.busy, try runtime.start(std.testing.allocator, &agent_b, .notice));
     try std.testing.expectEqual(@as(u32, 1), scripted.entered.load(.seq_cst));
 
     scripted.finish(.no_image);
@@ -280,22 +294,32 @@ test "a clipboard read returns at once while the export blocks, refuses a second
     defer finished.outcome.deinit(std.testing.allocator);
     try std.testing.expect(finished.outcome == .no_image);
     try std.testing.expectEqual(@as(?*const anyopaque, &agent_a), finished.requester);
+    try std.testing.expectEqual(NoImage.notice, finished.on_no_image);
     try std.testing.expect(runtime.take() == null);
     try std.testing.expect(runtime.thread == null);
 
-    // Taken, so the next paste reads again.
-    try std.testing.expectEqual(Start.started, try runtime.start(std.testing.allocator, &agent_b));
+    // Taken, so the next paste reads again, here for Ctrl+V.
+    try std.testing.expectEqual(Start.started, try runtime.start(std.testing.allocator, &agent_b, .paste_text));
     scripted.finish(.timed_out);
     var second = try waitTake(&runtime);
     defer second.outcome.deinit(std.testing.allocator);
     try std.testing.expect(second.outcome == .timed_out);
     try std.testing.expectEqual(@as(?*const anyopaque, &agent_b), second.requester);
+    try std.testing.expectEqual(NoImage.paste_text, second.on_no_image);
+
+    // A refused start does not change what the running read was started for.
+    try std.testing.expectEqual(Start.started, try runtime.start(std.testing.allocator, &agent_a, .paste_text));
+    try std.testing.expectEqual(Start.busy, try runtime.start(std.testing.allocator, &agent_b, .notice));
+    scripted.finish(.no_image);
+    var third = try waitTake(&runtime);
+    defer third.outcome.deinit(std.testing.allocator);
+    try std.testing.expectEqual(NoImage.paste_text, third.on_no_image);
 }
 
 test "shutdown cancels a blocked clipboard read and joins its worker" {
     var scripted: ScriptedLoader = .{};
     var runtime: Runtime = .{ .loader = scripted.loader() };
-    try std.testing.expectEqual(Start.started, try runtime.start(std.testing.allocator, &agent_a));
+    try std.testing.expectEqual(Start.started, try runtime.start(std.testing.allocator, &agent_a, .notice));
     try waitEntered(&scripted);
 
     runtime.deinit(std.testing.allocator);
@@ -320,7 +344,7 @@ test "a finished clipboard image nobody took is freed at shutdown" {
         }
     };
     var runtime: Runtime = .{ .loader = .{ .load = ImageLoader.load } };
-    try std.testing.expectEqual(Start.started, try runtime.start(std.testing.allocator, &agent_a));
+    try std.testing.expectEqual(Start.started, try runtime.start(std.testing.allocator, &agent_a, .notice));
     var waited_ms: usize = 0;
     while (true) : (waited_ms += 1) {
         runtime.mutex.lockUncancelable(std.testing.io);
@@ -343,7 +367,7 @@ test "a clipboard read started by an agent that closed is taken without it" {
     var runtime: Runtime = .{ .loader = scripted.loader() };
     defer runtime.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(Start.started, try runtime.start(std.testing.allocator, &agent_a));
+    try std.testing.expectEqual(Start.started, try runtime.start(std.testing.allocator, &agent_a, .notice));
     runtime.forget(&agent_b);
     try std.testing.expectEqual(@as(?*const anyopaque, &agent_a), runtime.requester);
     runtime.forget(&agent_a);
@@ -358,14 +382,14 @@ test "a failed worker spawn leaves no read running and the next paste starts one
     var runtime: Runtime = .{ .loader = scripted.loader(), .test_spawn_error = error.SystemResources };
     defer runtime.deinit(std.testing.allocator);
 
-    try std.testing.expectError(error.SystemResources, runtime.start(std.testing.allocator, &agent_a));
+    try std.testing.expectError(error.SystemResources, runtime.start(std.testing.allocator, &agent_a, .notice));
     try std.testing.expect(runtime.phase == .idle);
     try std.testing.expect(runtime.thread == null);
     try std.testing.expect(runtime.requester == null);
     try std.testing.expect(runtime.take() == null);
 
     runtime.test_spawn_error = null;
-    try std.testing.expectEqual(Start.started, try runtime.start(std.testing.allocator, &agent_a));
+    try std.testing.expectEqual(Start.started, try runtime.start(std.testing.allocator, &agent_a, .notice));
     scripted.finish(.no_image);
     var finished = try waitTake(&runtime);
     defer finished.outcome.deinit(std.testing.allocator);
@@ -375,7 +399,7 @@ test "a failed worker spawn leaves no read running and the next paste starts one
 test "a clipboard read is silent where clipboard images are unsupported" {
     var runtime: Runtime = .{ .loader = .{ .load = ScriptedLoader.load, .supported = false } };
     defer runtime.deinit(std.testing.allocator);
-    try std.testing.expectEqual(Start.unsupported, try runtime.start(std.testing.allocator, &agent_a));
+    try std.testing.expectEqual(Start.unsupported, try runtime.start(std.testing.allocator, &agent_a, .notice));
     try std.testing.expect(runtime.thread == null);
     try std.testing.expect(runtime.take() == null);
 }
@@ -400,7 +424,7 @@ test "a clipboard read times out at its deadline and not before" {
 
     // A deadline the real clock has reached times out at the first check.
     const passed = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
-    try std.testing.expectEqual(Start.started, try runtime.startWithin(std.testing.allocator, &agent_a, .{ .deadline = passed }));
+    try std.testing.expectEqual(Start.started, try runtime.startWithin(std.testing.allocator, &agent_a, .notice, .{ .deadline = passed }));
     var first = try waitTake(&runtime);
     defer first.outcome.deinit(std.testing.allocator);
     try std.testing.expect(first.outcome == .timed_out);
@@ -408,7 +432,7 @@ test "a clipboard read times out at its deadline and not before" {
     // On the test's clock every check before the deadline tick keeps the
     // read waiting, and the check at the deadline tick stops it.
     var clock: TickClock = .{ .deadline_tick = 50 };
-    try std.testing.expectEqual(Start.started, try runtime.startWithin(std.testing.allocator, &agent_a, .{
+    try std.testing.expectEqual(Start.started, try runtime.startWithin(std.testing.allocator, &agent_a, .notice, .{
         .test_hook = .{ .ctx = &clock, .check = TickClock.check },
     }));
     var second = try waitTake(&runtime);
@@ -422,8 +446,8 @@ test "1000 clipboard reads in a row are each started, finished, and taken once" 
     var runtime: Runtime = .{ .loader = scripted.loader() };
     defer runtime.deinit(std.testing.allocator);
     for (0..1000) |index| {
-        try std.testing.expectEqual(Start.started, try runtime.start(std.testing.allocator, &agent_a));
-        try std.testing.expectEqual(Start.busy, try runtime.start(std.testing.allocator, &agent_b));
+        try std.testing.expectEqual(Start.started, try runtime.start(std.testing.allocator, &agent_a, .notice));
+        try std.testing.expectEqual(Start.busy, try runtime.start(std.testing.allocator, &agent_b, .notice));
         scripted.finish(if (index % 2 == 0) .no_image else .failed);
         var finished = try waitTake(&runtime);
         defer finished.outcome.deinit(std.testing.allocator);
@@ -434,7 +458,7 @@ test "1000 clipboard reads in a row are each started, finished, and taken once" 
 
 /// Plays one sequence of loop steps against a runtime and checks its rules
 /// after each: one read at a time, each read taken once with its own
-/// outcome and requester, and nothing left once shut down.
+/// outcome, requester, and no-image mode, and nothing left once shut down.
 fn playSequence(next: anytype) !void {
     var scripted: ScriptedLoader = .{};
     var runtime: Runtime = .{ .loader = scripted.loader() };
@@ -442,6 +466,7 @@ fn playSequence(next: anytype) !void {
     const Expect = enum { idle, reading, done };
     var expect: Expect = .idle;
     var requester: ?*const anyopaque = null;
+    var on_no_image: NoImage = .notice;
     var verdict: ScriptedLoader.Verdict = .no_image;
     var steps: usize = 0;
     while (next.step()) |op| : (steps += 1) {
@@ -449,11 +474,13 @@ fn playSequence(next: anytype) !void {
         switch (op % 5) {
             0 => {
                 const who: *const anyopaque = if (next.flag()) &agent_a else &agent_b;
-                const started = try runtime.start(std.testing.allocator, who);
+                const asked: NoImage = if (next.flag()) .paste_text else .notice;
+                const started = try runtime.start(std.testing.allocator, who, asked);
                 if (expect == .idle) {
                     try std.testing.expectEqual(Start.started, started);
                     expect = .reading;
                     requester = who;
+                    on_no_image = asked;
                 } else try std.testing.expectEqual(Start.busy, started);
             },
             1 => if (expect == .reading) {
@@ -465,6 +492,7 @@ fn playSequence(next: anytype) !void {
                 var finished = try waitTake(&runtime);
                 defer finished.outcome.deinit(std.testing.allocator);
                 try std.testing.expectEqual(requester, finished.requester);
+                try std.testing.expectEqual(on_no_image, finished.on_no_image);
                 try std.testing.expectEqualStrings(@tagName(verdict), switch (finished.outcome) {
                     .failed => "failed",
                     else => @tagName(finished.outcome),
@@ -565,7 +593,7 @@ test "clipboard reads survive the worker finishing at any moment around take and
     var taken: usize = 0;
     for (0..500) |_| {
         var runtime: Runtime = .{ .loader = .{ .ctx = &jitter, .load = JitterLoader.load } };
-        try std.testing.expectEqual(Start.started, try runtime.start(std.testing.allocator, &agent_a));
+        try std.testing.expectEqual(Start.started, try runtime.start(std.testing.allocator, &agent_a, .notice));
         io_mod.sleep(prng.random().uintLessThan(u64, 300) * std.time.ns_per_us);
         if (prng.random().boolean()) {
             if (runtime.take()) |finished| {

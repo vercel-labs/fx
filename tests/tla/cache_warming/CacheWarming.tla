@@ -14,7 +14,8 @@
 (* or shutdown. It wakes at the planned time; a wake can come late after   *)
 (* the machine sleeps. The provider side is the entry's age: it is alive   *)
 (* while cacheAge < TTL, a request that starts on a live entry refreshes   *)
-(* it, and the provider may evict it early.                                *)
+(* it, and the provider may evict it early. A ping's answer can take up to *)
+(* SlowPing ticks, as on a large context; fx gives up on it at MaxPing.    *)
 (*                                                                         *)
 (* Bug plants one defect for the mutation configs:                         *)
 (*   ping_at_ttl        pings when the entry expires, not before           *)
@@ -31,10 +32,13 @@ CONSTANTS
     Cap,       \* pings stop this long after the real request that armed them
     MaxSend,   \* ticks a real request may stay on the wire
     MaxSleep,  \* the longest the machine sleeps at once
+    MaxPing,   \* ticks fx waits for a ping's answer before it counts as failed
+    SlowPing,  \* ticks the provider may take to answer a ping that reads the entry
     Bug
 
 ASSUME /\ TTL \in 10..40 /\ Cap \in TTL..(4 * TTL)
        /\ MaxSend \in 1..TTL /\ MaxSleep \in 2..(2 * TTL)
+       /\ MaxPing \in 1..(TTL \div 2) /\ SlowPing \in 1..(TTL \div 2)
 
 \* cache_warming.zig Timing: ping a tenth of the lifetime before expiry, and
 \* give up on a wake later than half the remaining margin.
@@ -62,11 +66,12 @@ VARIABLES
     evicted,    \* the provider evicted the entry since the planner's last touch
     stopped,    \* why the planner last stopped
     staleStop,  \* the planner stopped on the answer of a stale ping
-    writes      \* pings that started on an expired entry without an eviction
+    writes,     \* pings that started on an expired entry without an eviction
+    timedOut    \* fx gave up on a current ping the provider was still answering
 
 vars == <<awake, sending, sendAge, armed, touchAge, reqAge, pings, inflight,
           pingAge, pingStale, pingHit, cacheAge, slept, evicted, stopped,
-          staleStop, writes>>
+          staleStop, writes, timedOut>>
 
 Sat(n, max) == IF n > max THEN max ELSE n
 Alive == cacheAge < TTL
@@ -74,17 +79,17 @@ Alive == cacheAge < TTL
 TypeOK ==
     /\ awake \in BOOLEAN /\ sending \in BOOLEAN /\ sendAge \in 0..(TTL + 1)
     /\ armed \in BOOLEAN /\ touchAge \in 0..(TTL + 1) /\ reqAge \in 0..(Cap + TTL + 1)
-    /\ pings \in 0..(MaxPings + 2) /\ inflight \in BOOLEAN /\ pingAge \in 0..1
+    /\ pings \in 0..(MaxPings + 2) /\ inflight \in BOOLEAN /\ pingAge \in 0..MaxPing
     /\ pingStale \in BOOLEAN /\ pingHit \in BOOLEAN /\ cacheAge \in 0..TTL
     /\ slept \in BOOLEAN /\ evicted \in BOOLEAN /\ stopped \in Stops
-    /\ staleStop \in BOOLEAN /\ writes \in 0..1
+    /\ staleStop \in BOOLEAN /\ writes \in 0..1 /\ timedOut \in BOOLEAN
 
 Init ==
     /\ awake = TRUE /\ sending = FALSE /\ sendAge = 0
     /\ armed = FALSE /\ touchAge = 0 /\ reqAge = 0 /\ pings = 0
     /\ inflight = FALSE /\ pingAge = 0 /\ pingStale = FALSE /\ pingHit = FALSE
     /\ cacheAge = TTL /\ slept = FALSE /\ evicted = FALSE
-    /\ stopped = "none" /\ staleStop = FALSE /\ writes = 0
+    /\ stopped = "none" /\ staleStop = FALSE /\ writes = 0 /\ timedOut = FALSE
 
 \* After an arm or an answered ping, the planner plans its next ping. A ping
 \* that would start past Cap is never planned (cache_warming.zig next).
@@ -102,7 +107,7 @@ Send ==
     /\ pingStale' = (inflight \/ pingStale)
     /\ cacheAge' = 0 /\ evicted' = FALSE
     /\ UNCHANGED <<awake, touchAge, reqAge, pings, inflight, pingAge, pingHit,
-                   slept, staleStop, writes>>
+                   slept, staleStop, writes, timedOut>>
 
 \* It completes: the planner is armed with the request's start time.
 Complete ==
@@ -116,7 +121,7 @@ Complete ==
     /\ pingStale' = (inflight \/ pingStale)
     \* the touch is the request's start, so an eviction while it streamed stays
     /\ slept' = FALSE /\ staleStop' = FALSE
-    /\ UNCHANGED <<awake, sendAge, inflight, pingAge, pingHit, cacheAge, evicted, writes>>
+    /\ UNCHANGED <<awake, sendAge, inflight, pingAge, pingHit, cacheAge, evicted, writes, timedOut>>
 
 \* It fails: nothing is armed.
 Fail ==
@@ -124,7 +129,7 @@ Fail ==
     /\ sending' = FALSE
     /\ UNCHANGED <<awake, sendAge, armed, touchAge, reqAge, pings, inflight,
                    pingAge, pingStale, pingHit, cacheAge, slept, evicted,
-                   stopped, staleStop, writes>>
+                   stopped, staleStop, writes, timedOut>>
 
 \* The session is reset, cleared, restored, switches model, or warming is
 \* turned off: the armed request no longer matches the next one.
@@ -133,7 +138,7 @@ Reset ==
     /\ armed' = FALSE /\ stopped' = "disarmed"
     /\ pingStale' = (inflight \/ pingStale)
     /\ UNCHANGED <<awake, sending, sendAge, touchAge, reqAge, pings, inflight,
-                   pingAge, pingHit, cacheAge, slept, evicted, staleStop, writes>>
+                   pingAge, pingHit, cacheAge, slept, evicted, staleStop, writes, timedOut>>
 
 \* fx closes the session: the warmer cancels its ping and stops.
 Shutdown ==
@@ -142,7 +147,7 @@ Shutdown ==
     /\ inflight' = (Bug = "no_shutdown_cancel" /\ inflight)
     /\ stopped' = IF armed THEN "disarmed" ELSE stopped
     /\ UNCHANGED <<sendAge, touchAge, reqAge, pings, pingAge, pingStale,
-                   pingHit, cacheAge, slept, evicted, staleStop, writes>>
+                   pingHit, cacheAge, slept, evicted, staleStop, writes, timedOut>>
 
 \* --- the planner ------------------------------------------------------
 
@@ -166,11 +171,12 @@ Wake ==
             \* the ping touches the entry at its start
             /\ slept' = FALSE /\ evicted' = FALSE
             /\ UNCHANGED <<armed, stopped>>
-    /\ UNCHANGED <<awake, sending, sendAge, touchAge, reqAge, staleStop>>
+    /\ UNCHANGED <<awake, sending, sendAge, touchAge, reqAge, staleStop, timedOut>>
 
-\* The ping's answer. A stale answer changes nothing the planner holds.
+\* The ping's answer, which the provider gives within SlowPing. A stale
+\* answer changes nothing the planner holds.
 Answer(outcome) ==
-    /\ inflight
+    /\ inflight /\ pingAge <= SlowPing
     /\ outcome \in (IF pingHit THEN {"read", "failed"} ELSE {"missed", "failed"})
     /\ inflight' = FALSE
     /\ IF pingStale /\ Bug # "stale_finish"
@@ -186,7 +192,21 @@ Answer(outcome) ==
                  /\ staleStop' = (pingStale /\ armed)
                  /\ UNCHANGED touchAge
     /\ UNCHANGED <<awake, sending, sendAge, reqAge, pings, pingAge, pingStale,
-                   pingHit, cacheAge, slept, evicted, writes>>
+                   pingHit, cacheAge, slept, evicted, writes, timedOut>>
+
+\* fx stops waiting for a ping at MaxPing (max_ping_ms in cache_warmer.zig)
+\* and steps the planner as if the ping failed.
+PingTimeout ==
+    /\ inflight /\ pingAge = MaxPing
+    /\ inflight' = FALSE
+    /\ timedOut' = (timedOut \/ (~pingStale /\ pingAge <= SlowPing))
+    /\ IF pingStale /\ Bug # "stale_finish"
+       THEN UNCHANGED <<armed, stopped, staleStop>>
+       ELSE /\ armed' = FALSE
+            /\ stopped' = IF armed \/ pingStale THEN "failed" ELSE stopped
+            /\ staleStop' = (pingStale /\ armed)
+    /\ UNCHANGED <<awake, sending, sendAge, touchAge, reqAge, pings, pingAge,
+                   pingStale, pingHit, cacheAge, slept, evicted, writes>>
 
 \* --- the world --------------------------------------------------------
 
@@ -194,21 +214,21 @@ Answer(outcome) ==
 \* due: time does not pass them (the deadlines in cache_warmer.zig).
 Urgent ==
     \/ CanWake
-    \/ (inflight /\ pingAge = 1)
+    \/ (inflight /\ (pingAge = MaxPing \/ pingAge = SlowPing))
     \/ (sending /\ sendAge = MaxSend)
 
 Age(d) ==
     /\ touchAge' = Sat(touchAge + d, TTL + 1)
     /\ reqAge' = Sat(reqAge + d, Cap + TTL + 1)
     /\ sendAge' = IF sending THEN Sat(sendAge + d, TTL + 1) ELSE sendAge
-    /\ pingAge' = IF inflight THEN Sat(pingAge + d, 1) ELSE pingAge
+    /\ pingAge' = IF inflight THEN Sat(pingAge + d, MaxPing) ELSE pingAge
     /\ cacheAge' = Sat(cacheAge + d, TTL)
 
 Tick ==
     /\ awake /\ ~Urgent
     /\ Age(1)
     /\ UNCHANGED <<awake, sending, armed, pings, inflight, pingStale, pingHit,
-                   slept, evicted, stopped, staleStop, writes>>
+                   slept, evicted, stopped, staleStop, writes, timedOut>>
 
 \* The machine sleeps: no timer fires and nothing answers meanwhile.
 Sleep ==
@@ -216,7 +236,7 @@ Sleep ==
     /\ \E d \in 2..MaxSleep : Age(d)
     /\ slept' = TRUE
     /\ UNCHANGED <<awake, sending, armed, pings, inflight, pingStale, pingHit,
-                   evicted, stopped, staleStop, writes>>
+                   evicted, stopped, staleStop, writes, timedOut>>
 
 \* The provider drops the entry early.
 Evict ==
@@ -224,14 +244,14 @@ Evict ==
     /\ cacheAge' = TTL /\ evicted' = TRUE
     /\ UNCHANGED <<awake, sending, sendAge, armed, touchAge, reqAge, pings,
                    inflight, pingAge, pingStale, pingHit, slept, stopped,
-                   staleStop, writes>>
+                   staleStop, writes, timedOut>>
 
 \* A closed session stays closed.
 Closed == ~awake /\ UNCHANGED vars
 
 Next ==
     \/ Send \/ Complete \/ Fail \/ Reset \/ Shutdown
-    \/ Wake \/ \E o \in {"read", "missed", "failed"} : Answer(o)
+    \/ Wake \/ \E o \in {"read", "missed", "failed"} : Answer(o) \/ PingTimeout
     \/ Tick \/ Sleep \/ Evict \/ Closed
 
 Spec == Init /\ [][Next]_vars
@@ -260,5 +280,9 @@ NoPingAfterShutdown == ~awake => (~armed /\ ~inflight)
 
 \* A stale ping's failure never stops the warming of a newer request.
 NoStaleStop == ~staleStop
+
+\* fx never gives up on a ping the provider would still answer: a slow ping
+\* on a large context keeps warming going.
+NoDeadlineOnLivePing == ~timedOut
 
 =============================================================================
