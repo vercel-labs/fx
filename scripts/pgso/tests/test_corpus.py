@@ -91,7 +91,6 @@ VERIFICATION_E2E_TESTS = (
     "tui-slash-extra.test.ts",
     "tui-slash-menu.test.ts",
     "tui-status-session.test.ts",
-    "tui-workspace-trust.test.ts",
     "ultrafast-fake-gateway.test.ts",
     "web-fetch-permission-progress.test.ts",
     "web-search-permission-progress.test.ts",

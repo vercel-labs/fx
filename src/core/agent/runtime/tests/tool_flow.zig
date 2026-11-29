@@ -9443,6 +9443,7 @@ const FileRevalidationAdmission = struct {
     worker: *worker_runtime.WorkerRuntime,
     prompter: *FileRevalidationPrompter,
     tools: []const tool_dispatch.Tool,
+    auto_classifier: ?permission_auto_classifier.Classifier = null,
     initial_grant_scope: ?file_mutation_contract.FileApprovalScope = null,
 
     fn request(
@@ -9466,7 +9467,7 @@ const FileRevalidationAdmission = struct {
             .worker = self.worker,
             .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
             .mcp_runtime = .{},
-            .auto_classifier = permission_auto_classifier.Classifier.disabled(),
+            .auto_classifier = self.auto_classifier orelse permission_auto_classifier.Classifier.disabled(),
             .permission_prompter = self.prompter.prompter(),
             .permission_review_turn = review_turn,
         };
@@ -10209,4 +10210,219 @@ test "O3: one call answered once on a, reprompted always on b, survives another 
     const b_note = try std.Io.Dir.path.join(alloc, &.{ b_dir, "note.txt" });
     defer alloc.free(b_note);
     try std.testing.expect(permissions.sessionGrantAllowed(hooks.propagated_grants.items, "write_file", b_note));
+}
+
+test "B1850 O1: orchestrator always on ext_a retargeted to ext_b in auto must not persist ext_b grant" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.createDirPath(std.testing.io, "ext_a");
+    try tmp.dir.createDirPath(std.testing.io, "ext_b");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const ext_a = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "ext_a");
+    defer alloc.free(ext_a);
+    const ext_b = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "ext_b");
+    defer alloc.free(ext_b);
+    try tmp.dir.symLink(std.testing.io, ext_a, "workspace/link", .{ .is_directory = true });
+
+    const first_args = try alloc.print("{{\"path\":\"{s}/link/note.txt\",\"content\":\"hello\\n\"}}", .{workspace});
+    defer alloc.free(first_args);
+    const second_args = try alloc.print("{{\"path\":\"{s}/second.txt\",\"content\":\"again\\n\"}}", .{ext_b});
+    defer alloc.free(second_args);
+    const first_call = [_]ToolCall{toolCall("write_ext_1", "write_file", first_args)};
+    const second_call = [_]ToolCall{toolCall("write_ext_2", "write_file", second_args)};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &first_call },
+        .{ .tool_calls = &second_call },
+        .{ .content = "done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.exec_plans = &.{ .{ .result = .{ .model_output = "wrote" } }, .{ .result = .{ .model_output = "wrote2" } } };
+
+    var prompter = FileRevalidationPrompter{ .decisions = &.{ .always, .deny } };
+    var worker: worker_runtime.WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const write_tools = [_]tool_dispatch.Tool{builtin_tools.write_file};
+    var admission = FileRevalidationAdmission{
+        .workspace_root = workspace,
+        .worker = &worker,
+        .prompter = &prompter,
+        .tools = &write_tools,
+    };
+    hooks.permission_request_override = .{ .context = &admission, .request_fn = FileRevalidationAdmission.request };
+
+    const AuthorityProvider = struct {
+        calls: usize = 0,
+        tmp_dir: *std.testing.TmpDir,
+        ext_b: []const u8,
+        hooks_ptr: *FakeAgentRuntimeDeps,
+        const tools = [_][]const u8{"write_file"};
+
+        fn resolve(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            _: ToolCall,
+            _: []const u8,
+            _: []const u8,
+            _: tool_dispatch.PermissionTargetKind,
+        ) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.calls == 2) {
+                try self.tmp_dir.dir.deleteFile(std.testing.io, "workspace/link");
+                try self.tmp_dir.dir.symLink(std.testing.io, self.ext_b, "workspace/link", .{ .is_directory = true });
+            }
+            const gen: u64 = switch (self.calls) {
+                1 => 1,
+                2, 3 => 2,
+                else => 3,
+            };
+            return .{
+                .authority = .{
+                    .generation = gen,
+                    .root_id = "root",
+                    .tools = &tools,
+                    .integrations = &.{},
+                    .rules = .{},
+                    .grants = self.hooks_ptr.propagated_grants.items,
+                    .permission_mode = if (self.calls == 2 or self.calls == 3) .auto else .ask,
+                },
+                .decision = .ask,
+            };
+        }
+    };
+    var authority = AuthorityProvider{ .tmp_dir = &tmp, .ext_b = ext_b, .hooks_ptr = &hooks };
+    hooks.live_tool_authority = .{ .context = &authority, .resolve_fn = AuthorityProvider.resolve };
+
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var job = fixture.job();
+    job.permission_mode = .ask;
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    const ext_b_second = try std.Io.Dir.path.join(alloc, &.{ ext_b, "second.txt" });
+    defer alloc.free(ext_b_second);
+    try std.testing.expect(!permissions.sessionGrantAllowed(hooks.propagated_grants.items, "write_file", ext_b_second));
+    try std.testing.expectEqual(@as(usize, 2), prompter.prompts);
+    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+}
+
+test "B1850 O2: orchestrator always on ext_a retargeted to existing ext_b file cleared by auto classifier asks in ask mode" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.createDirPath(std.testing.io, "ext_a");
+    try tmp.dir.createDirPath(std.testing.io, "ext_b");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ext_b/note.txt", .data = "existing\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ext_b/second.txt", .data = "existing2\n" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const ext_a = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "ext_a");
+    defer alloc.free(ext_a);
+    const ext_b = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "ext_b");
+    defer alloc.free(ext_b);
+    try tmp.dir.symLink(std.testing.io, ext_a, "workspace/link", .{ .is_directory = true });
+
+    const first_args = try alloc.print("{{\"path\":\"{s}/link/note.txt\",\"content\":\"hello\\n\"}}", .{workspace});
+    defer alloc.free(first_args);
+    const second_args = try alloc.print("{{\"path\":\"{s}/second.txt\",\"content\":\"again\\n\"}}", .{ext_b});
+    defer alloc.free(second_args);
+    const first_call = [_]ToolCall{toolCall("write_ext_1", "write_file", first_args)};
+    const second_call = [_]ToolCall{toolCall("write_ext_2", "write_file", second_args)};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &first_call },
+        .{ .tool_calls = &second_call },
+        .{ .content = "done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.exec_plans = &.{ .{ .result = .{ .model_output = "wrote" } }, .{ .result = .{ .model_output = "wrote2" } } };
+
+    const ClearClassifier = struct {
+        calls: usize = 0,
+        fn classify(raw: *anyopaque, resp_alloc: std.mem.Allocator, _: permission_auto_classifier.ReviewRequest) anyerror!permission_auto_classifier.ParseOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return .{ .valid = .{
+                .risk = .low,
+                .decision = .clear,
+                .rationale = try resp_alloc.dupe(u8, "test clear"),
+            } };
+        }
+    };
+    var clear = ClearClassifier{};
+    var prompter = FileRevalidationPrompter{ .decisions = &.{ .always, .deny } };
+    var worker: worker_runtime.WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const write_tools = [_]tool_dispatch.Tool{builtin_tools.write_file};
+    var admission = FileRevalidationAdmission{
+        .workspace_root = workspace,
+        .worker = &worker,
+        .prompter = &prompter,
+        .tools = &write_tools,
+        .auto_classifier = permission_auto_classifier.Classifier.withOverride(@ptrCast(&clear), ClearClassifier.classify),
+    };
+    hooks.permission_request_override = .{ .context = &admission, .request_fn = FileRevalidationAdmission.request };
+
+    const AuthorityProvider = struct {
+        calls: usize = 0,
+        tmp_dir: *std.testing.TmpDir,
+        ext_b: []const u8,
+        hooks_ptr: *FakeAgentRuntimeDeps,
+        const tools = [_][]const u8{"write_file"};
+
+        fn resolve(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            _: ToolCall,
+            _: []const u8,
+            _: []const u8,
+            _: tool_dispatch.PermissionTargetKind,
+        ) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.calls == 2) {
+                try self.tmp_dir.dir.deleteFile(std.testing.io, "workspace/link");
+                try self.tmp_dir.dir.symLink(std.testing.io, self.ext_b, "workspace/link", .{ .is_directory = true });
+            }
+            const gen: u64 = switch (self.calls) {
+                1 => 1,
+                2, 3 => 2,
+                else => 3,
+            };
+            return .{
+                .authority = .{
+                    .generation = gen,
+                    .root_id = "root",
+                    .tools = &tools,
+                    .integrations = &.{},
+                    .rules = .{},
+                    .grants = self.hooks_ptr.propagated_grants.items,
+                    .permission_mode = if (self.calls == 2 or self.calls == 3) .auto else .ask,
+                },
+                .decision = .ask,
+            };
+        }
+    };
+    var authority = AuthorityProvider{ .tmp_dir = &tmp, .ext_b = ext_b, .hooks_ptr = &hooks };
+    hooks.live_tool_authority = .{ .context = &authority, .resolve_fn = AuthorityProvider.resolve };
+
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var job = fixture.job();
+    job.permission_mode = .ask;
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    const ext_b_second = try std.Io.Dir.path.join(alloc, &.{ ext_b, "second.txt" });
+    defer alloc.free(ext_b_second);
+    try std.testing.expectEqual(@as(usize, 1), clear.calls);
+    try std.testing.expect(!permissions.sessionGrantAllowed(hooks.propagated_grants.items, "write_file", ext_b_second));
+    try std.testing.expectEqual(@as(usize, 2), prompter.prompts);
+    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
 }

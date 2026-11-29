@@ -500,19 +500,24 @@ fn questionAnswers(arena: Allocator, output: []const u8) Allocator.Error![]const
     return try types.questionAnswers(arena, output) orelse &.{};
 }
 
+/// A caller whose provider binds the reasoning of Anthropic models only. It
+/// sends nothing.
+const AnthropicBinds = struct {
+    fn bindsReasoning(_: *anyopaque, reply_model: []const u8) bool {
+        return std.mem.startsWith(u8, reply_model, "anthropic/");
+    }
+    const vtable: ModelCaller.VTable = .{ .capabilities = undefined, .send = undefined, .binds_reasoning = bindsReasoning };
+    const no_policy: ModelCaller.VTable = .{ .capabilities = undefined, .send = undefined };
+};
+
 test "a kept turn's reasoning counts as bound only when its model's provider binds it" {
-    const Policy = struct {
-        fn bindsReasoning(reply_model: []const u8) bool {
-            return std.mem.startsWith(u8, reply_model, "anthropic/");
-        }
-    };
+    var unused: u8 = 0;
     const caller: ModelCaller = .{
-        .context = undefined,
-        .vtable = undefined,
+        .context = &unused,
+        .vtable = &AnthropicBinds.vtable,
         .model = "google/gemini-3-pro",
         .provider = .gateway,
         .credential_source = null,
-        .binds_reasoning_of = Policy.bindsReasoning,
     };
     const claude: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" }, .parts_json = "[]" };
     const gemini: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "google/gemini-3-pro" }, .parts_json = "[]" };
@@ -529,23 +534,18 @@ test "a kept turn's reasoning counts as bound only when its model's provider bin
     try std.testing.expectEqualStrings("anthropic/claude-fable-5.2", boundReasoningModel(caller, &.{ unbound, bound_step }).?);
     // A caller with no policy counts no other model's reasoning as bound.
     var no_policy = caller;
-    no_policy.binds_reasoning_of = null;
+    no_policy.vtable = &AnthropicBinds.no_policy;
     try std.testing.expect(boundReasoningModel(no_policy, &.{bound_answer}) == null);
 }
 
 test "a finished turn counts as bound when only one of its tool steps holds bound reasoning" {
-    const Policy = struct {
-        fn bindsReasoning(reply_model: []const u8) bool {
-            return std.mem.startsWith(u8, reply_model, "anthropic/");
-        }
-    };
+    var unused: u8 = 0;
     const caller: ModelCaller = .{
-        .context = undefined,
-        .vtable = undefined,
+        .context = &unused,
+        .vtable = &AnthropicBinds.vtable,
         .model = "google/gemini-3-pro",
         .provider = .gateway,
         .credential_source = null,
-        .binds_reasoning_of = Policy.bindsReasoning,
     };
     const claude: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" }, .parts_json = "[]" };
     const gemini: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "google/gemini-3-pro" }, .parts_json = "[]" };
