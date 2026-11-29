@@ -553,6 +553,8 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   // `fx mcp call` at that session.
   "FX_DEBUG_RECORD",
   "FX_DEBUG_RECORD_SILENT_BANNER",
+  // A developer's review recording would save every test's safety reviews.
+  "FX_DEBUG_REVIEW_RECORD",
   "FX_RECORD",
   "FX_RECORD_INPUT",
   "FX_MCP_CALL_SOCKET",

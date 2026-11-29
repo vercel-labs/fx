@@ -360,7 +360,7 @@ pub const AttemptLog = struct {
     len: u8 = 0,
 
     /// Adds one send that took `elapsed_ms`. Sends past `capacity` are not kept.
-    pub fn addElapsed(self: *AttemptLog, result: AttemptLog.Result, elapsed_ms: u32) void {
+    fn addElapsed(self: *AttemptLog, result: AttemptLog.Result, elapsed_ms: u32) void {
         if (self.len >= capacity) return;
         self.items[self.len] = .{ .result = result, .elapsed_ms = elapsed_ms };
         self.len += 1;
