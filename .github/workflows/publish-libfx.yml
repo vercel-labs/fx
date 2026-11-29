@@ -21,12 +21,16 @@ permissions:
 # A run whose metadata job will skip (the same condition as its `if`) gets a
 # group of its own, so it cannot replace the real run that waits in its
 # channel's group, such as one held for npm approval.
-# Stable runs queue (queue: max), so a Release run with no new version cannot
-# replace a stable publish that waits; dev keeps one waiting run, the newest.
+# Every channel queues (queue: max): a Release run with no new version cannot
+# replace a stable publish that waits, and since CI runs on main can end out
+# of order, an older commit's dev publish cannot replace a newer one's. Dev
+# publishes from CI need no approval (npm-dev). A manual dev dispatch uses the
+# npm environment, which does, and CI's dev publishes wait behind it until it
+# is approved or rejected.
 concurrency:
   group: ${{ (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository)) && format('publish-libfx-{0}', (github.event.workflow_run.name == 'Release' || inputs.channel == 'stable') && 'stable' || 'dev') || format('publish-libfx-skip-{0}', github.run_id) }}
   cancel-in-progress: false
-  queue: ${{ (github.event.workflow_run.name == 'Release' || inputs.channel == 'stable') && 'max' || 'single' }}
+  queue: max
 
 jobs:
   metadata:

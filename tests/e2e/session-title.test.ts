@@ -123,8 +123,9 @@ test("fx ask generates a model title for a fresh session", async () => {
     expect(list.stdout).toContain(GENERATED_TITLE);
   } finally {
     gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
   }
-});
+}, 60_000);
 
 test("fx ask keeps the derived title when session_titles is off", async () => {
   const root = createFixtureRoot("disabled", JSON.stringify({ session_titles: false }));
@@ -141,8 +142,9 @@ test("fx ask keeps the derived title when session_titles is off", async () => {
     expect(sessionTitles(root)).not.toContain(GENERATED_TITLE);
   } finally {
     gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
   }
-});
+}, 45_000);
 
 test("fx ask keeps the derived title when the title model output is unusable", async () => {
   const root = createFixtureRoot("unusable");
@@ -410,6 +412,7 @@ test.skipIf(SKIP_TMUX)("tui trace report shows an installed session title", asyn
   } finally {
     await tui?.kill();
     gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
   }
 }, 60_000);
 
@@ -446,6 +449,7 @@ test.skipIf(SKIP_TMUX)("tui trace report explains why no session title was gener
   } finally {
     await tui?.kill();
     gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
   }
 }, 60_000);
 
@@ -469,6 +473,7 @@ test.skipIf(SKIP_TMUX)("tui shows the generated session title", async () => {
   } finally {
     await tui?.kill();
     gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
   }
 }, 60_000);
 
@@ -521,6 +526,7 @@ test.skipIf(SKIP_TMUX)("tui generates a title in the fresh session an upgrade re
     await tui?.kill();
     gateway.stop();
     release.stop();
+    rmSync(root.root, { recursive: true, force: true });
   }
 }, 120_000);
 

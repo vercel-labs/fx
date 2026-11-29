@@ -4898,6 +4898,61 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     35_000,
   );
 
+  // One rule reads the URL of a URL question, in the engine and in core. A URL fx will not open is declined and says why;
+  // a string that is no URL is refused as unreadable. Neither is shown to the person.
+  const urlRuleRows = [
+    { url: "http://example.test/x", kind: "unsafe" },
+    { url: "ftp://example.test/x", kind: "unsafe" },
+    { url: "http://127.0.0.2/x", kind: "unsafe" },
+    { url: "http://a.localhost/x", kind: "unsafe" },
+    { url: "http://%6cocalhost/x", kind: "unsafe" },
+    { url: "https://example.test/x ", kind: "unreadable" },
+    { url: "https://[::1]\u00a0", kind: "unreadable" },
+    { url: "https://u@example.test/x", kind: "unreadable" },
+  ] as const;
+  for (const row of urlRuleRows) {
+    test.skipIf(!tmuxAvailable())(
+      `interactive fx ask: a ${row.kind} URL question (${JSON.stringify(row.url)}) is ${row.kind === "unsafe" ? "declined with its true words" : "refused as unreadable"}, and never shown`,
+      async () => {
+        const root = createRoot("ask-url-rule", MODERN_FIXTURE, {
+          mode: "mrtr_url_required",
+          expectedElicitation: "both",
+          elicitationUrl: row.url,
+        });
+        const activeGateway = startToolGateway("URL rule checked.");
+        gateway = activeGateway;
+        const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
+        tui = await TmuxSession.create({
+          isolated: true,
+          cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the URL elicitation fixture.")}`,
+          cwd: root.workspace,
+          width: 140,
+          height: 36,
+          remainOnExit: true,
+          env: fixtureEnv(root, activeGateway),
+        });
+        const screen = await tui.waitForText("URL rule checked.", 25_000);
+        expect(screen).not.toContain("Complete URL");
+        if (row.kind === "unsafe") {
+          expect(screen).toContain("MCP server 'fixture' asked for input, and fx declined it: the link in it is not a safe web address.");
+        } else {
+          expect(screen).not.toContain("fx declined it");
+        }
+        // The server is not answered a round fx did not take.
+        const calls = readWire(root.wireLogPath).filter((entry) => entry.message.method === "tools/call");
+        expect(calls).toHaveLength(1);
+        const heard = toolResultText(activeGateway.requests[2]!.body, "call_mcp");
+        if (row.kind === "unsafe") expect(heard).toContain("the server asked for input fx can't give");
+        else expect(heard).toContain("the server's answer was malformed");
+
+        await tui.kill();
+        tui = null;
+        await expectFixtureProcessesExited(readWire(root.wireLogPath));
+      },
+      35_000,
+    );
+  }
+
   // A long tool's progress notes show while it runs.
   test("fx ask shows a 2026 server's progress notes", async () => {
     const progressRoot = createRoot("ask-progress", MODERN_FIXTURE, {

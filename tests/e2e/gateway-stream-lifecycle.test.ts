@@ -7345,6 +7345,40 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     );
   }, 60_000);
 
+  test("a silent shell loop running short CPU-bound children reports still active in quiet_notice", async () => {
+    let sessionId = "";
+    const command = [
+      "python3 -c 'import time; end = time.monotonic() + 0.9\nwhile time.monotonic() < end: sum(range(50000))'",
+      "while :; do python3 -c 'sum(range(2000000))'; done",
+    ].join("; ");
+    await runQuietFixture(
+      "shell-quiet-child-cpu-still-active",
+      ["ask", "--json", "--yolo", "--no-save", "Run the silent child CPU loop fixture."],
+      [
+        () =>
+          fakeShellRun(
+            "shell_child_cpu_run",
+            command,
+            { profile: "clean", yield_time_ms: 2_000 },
+          ),
+        (body) => {
+          const result = shellResult(body, "shell_child_cpu_run");
+          sessionId = result.session_id ?? "";
+          expect(result.state).toBe("running");
+          expect(result.quiet_ms!).toBeGreaterThanOrEqual(QUIET_LIMIT_MS);
+          expect(result.quiet_notice).toContain("still active");
+          expect(result.quiet_notice).toContain("using CPU");
+          return shellStop("shell_child_cpu_stop", sessionId);
+        },
+        (body) => {
+          expect(shellResult(body, "shell_child_cpu_stop").state).toBe("stopped");
+          return fakeGatewayFinalText("Child CPU quiet command checked.");
+        },
+      ],
+      "Child CPU quiet command checked.",
+    );
+  }, 60_000);
+
   test("a silent CPU-busy direct read-only command reports still active in quiet_notice", async () => {
     const directLimitMs = 400;
     let sessionId = "";
@@ -10503,6 +10537,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
             const clientPort = socket.remotePort;
             if (clientPort === undefined) {
               socketFailure ??= new Error("missing socket.remotePort");
+              socket.destroy();
               return;
             }
             // Drop only fx's packets on this connection: the reply still arrives, but fx's next request is never acknowledged.
@@ -10519,7 +10554,13 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
               "-j",
               "DROP",
             ];
-            execFileSync("sudo", ["-n", "iptables", "-I", ...args]);
+            try {
+              execFileSync("sudo", ["-n", "iptables", "-I", ...args]);
+            } catch (error) {
+              socketFailure ??= error instanceof Error ? error : new Error(String(error));
+              socket.destroy();
+              return;
+            }
             iptablesRuleArgs = args;
             socket.write(
               "HTTP/1.1 200 OK\r\n" +
@@ -10586,16 +10627,23 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         expect(trace).toContain("socket_err=ConnectionTimedOut");
         bodyPassed = true;
       } finally {
-        const ruleRemoval = iptablesRuleArgs
-          ? spawnSync("sudo", ["-n", "iptables", "-D", ...iptablesRuleArgs], { encoding: "utf8" })
+        const ruleArgs = iptablesRuleArgs;
+        const ruleRemoval = ruleArgs
+          ? spawnSync("sudo", ["-n", "iptables", "-D", ...ruleArgs], { encoding: "utf8" })
           : undefined;
         for (const socket of sockets) socket.destroy();
         if (server.listening) {
           await new Promise<void>((resolve) => server.close(() => resolve()));
         }
         rmSync(root.root, { recursive: true, force: true });
-        if (ruleRemoval && ruleRemoval.status !== 0) {
-          const message = `could not remove the loopback DROP rule: ${ruleRemoval.stderr || ruleRemoval.error}`;
+        if (ruleArgs && ruleRemoval && ruleRemoval.status !== 0) {
+          const cause =
+            ruleRemoval.stderr?.trim() ||
+            ruleRemoval.error?.message ||
+            (ruleRemoval.signal ? `killed by ${ruleRemoval.signal}` : `exit status ${ruleRemoval.status}`);
+          const message =
+            `could not remove the loopback DROP rule: ${cause}. ` +
+            `Remove it with: sudo iptables -D ${ruleArgs.join(" ")}`;
           // A throw here would replace the body's own failure, so only report it then.
           if (bodyPassed) throw new Error(message);
           console.error(message);
@@ -14636,6 +14684,141 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   });
 
+  test("fx ask --json with context false and stdio MCP hints the shell tool when a model calls bash", async () => {
+    const root = createFixtureRoot("bash-tool-hint-context-off-mcp");
+    const tracePath = join(root.root, "trace.log");
+    writeFileSync(join(root.workspace, ".fx.json"), JSON.stringify({ context: false }));
+    writeFileSync(
+      join(root.home, ".fx", "mcp.json"),
+      JSON.stringify({
+        mcp: {
+          fixture: {
+            type: "local",
+            command: [process.execPath, join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs")],
+            enabled: true,
+          },
+        },
+      }),
+    );
+    const responses = [
+      fakeGatewayToolCall("bash_ctx_off_1", "bash", { command: "printf ok" }),
+      fakeGatewayFinalText("Recovered after bash hint with context off."),
+    ];
+    const gateway = startGateway(() =>
+      responses.shift() ?? new Response("unexpected request", { status: 500 })
+    );
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Run a command."],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 20_000,
+        },
+      );
+      const json = parseAskJson(result.stdout);
+
+      expect(result.code).toBe(0);
+      expect(json.exit_code).toBe(0);
+      expect(json.final_output).toBe("Recovered after bash hint with context off.");
+      expect(gateway.requestCount()).toBe(2);
+      expect(gateway.requests[1]!.body).toContain("Unsupported tool: bash. Use shell instead.");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test.skipIf(!tmuxAvailable())("TUI with context false and no MCP hints the shell tool when a model calls bash", async () => {
+    const root = createFixtureRoot("tui-bash-tool-hint-context-off");
+    const stderrPath = join(root.root, "stderr.log");
+    writeFileSync(join(root.workspace, ".fx.json"), JSON.stringify({ context: false }));
+    const responses = [
+      fakeGatewayToolCall("bash_tui_ctx_off_1", "bash", { command: "printf ok" }),
+      fakeGatewayFinalText("TUI_BASH_HINT_CONTEXT_OFF_DONE"),
+    ];
+    const gateway = startGateway(() =>
+      responses.shift() ?? new Response("unexpected request", { status: 500 })
+    );
+    let tui: TmuxSession | null = null;
+    try {
+      tui = await TmuxSession.create({
+        cwd: root.workspace,
+        env: {
+          ...fixtureEnv(root, gateway, join(root.root, "trace.log")),
+          FX_PERMISSION_MODE: "auto",
+        },
+        stderrPath,
+      });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("Run a command.");
+      await tui.waitForPane(
+        (pane) => pane.includes("TUI_BASH_HINT_CONTEXT_OFF_DONE") && hasEmptyComposer(pane) && turnSettled(pane),
+        15_000,
+      );
+      expect(gateway.requestCount()).toBe(2);
+      expect(gateway.requests[1]!.body).toContain("Unsupported tool: bash. Use shell instead.");
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd(10_000)).toBe(true);
+      tui = null;
+    } finally {
+      if (tui) await tui.kill();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test.skipIf(!tmuxAvailable())("TUI with context false and stdio MCP hints the shell tool when a model calls bash", async () => {
+    const root = createFixtureRoot("tui-bash-tool-hint-context-off-mcp");
+    const stderrPath = join(root.root, "stderr.log");
+    writeFileSync(join(root.workspace, ".fx.json"), JSON.stringify({ context: false }));
+    writeFileSync(
+      join(root.home, ".fx", "mcp.json"),
+      JSON.stringify({
+        mcp: {
+          fixture: {
+            type: "local",
+            command: [process.execPath, join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs")],
+            enabled: true,
+          },
+        },
+      }),
+    );
+    const responses = [
+      fakeGatewayToolCall("bash_tui_ctx_off_mcp_1", "bash", { command: "printf ok" }),
+      fakeGatewayFinalText("TUI_BASH_HINT_CONTEXT_OFF_MCP_DONE"),
+    ];
+    const gateway = startGateway(() =>
+      responses.shift() ?? new Response("unexpected request", { status: 500 })
+    );
+    let tui: TmuxSession | null = null;
+    try {
+      tui = await TmuxSession.create({
+        cwd: root.workspace,
+        env: {
+          ...fixtureEnv(root, gateway, join(root.root, "trace.log")),
+          FX_PERMISSION_MODE: "auto",
+        },
+        stderrPath,
+      });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("Run a command.");
+      await tui.waitForPane(
+        (pane) => pane.includes("TUI_BASH_HINT_CONTEXT_OFF_MCP_DONE") && hasEmptyComposer(pane) && turnSettled(pane),
+        15_000,
+      );
+      expect(gateway.requestCount()).toBe(2);
+      expect(gateway.requests[1]!.body).toContain("Unsupported tool: bash. Use shell instead.");
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd(10_000)).toBe(true);
+      tui = null;
+    } finally {
+      if (tui) await tui.kill();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   test("model response recovery keeps retrying status failures past ten real requests", async () => {
     const root = createFixtureRoot("provider-attempt-budget");
     const tracePath = join(root.root, "trace.log");
@@ -17986,6 +18169,62 @@ test("fx ask --json encodes control bytes in permission target resolution failur
   }
 });
 
+test("fx ask --json encodes control bytes once in grep_files and glob_files path failures", async () => {
+  const root = createFixtureRoot("encode-grep-glob-paths");
+  const tracePath = join(root.root, "trace.log");
+  writeFileSync(
+    join(root.home, ".fx", "settings.json"),
+    JSON.stringify({ permission_mode: "full-access" }),
+  );
+  mkdirSync(join(root.workspace, "bad\u001b\ndir"), { recursive: true });
+  mkdirSync(join(root.workspace, "escape"), { recursive: true });
+  const badGrepPath = "/nonexistent_eb47_dir/x\u001b]0;rd\nline2";
+  const responses = [
+    fakeGatewaySse([
+      { type: "tool-call", toolCallId: "grep_bad_path_1", toolName: "grep_files", input: { pattern: "needle", path: badGrepPath } },
+      { type: "tool-call", toolCallId: "glob_bad_path_1", toolName: "glob_files", input: { pattern: "../escape/*.zig", path: "bad\u001b\ndir" } },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]),
+    fakeGatewayFinalText("Saw encoded grep and glob errors."),
+  ];
+  const gateway = startGateway(() =>
+    responses.shift() ?? new Response("unexpected request", { status: 500 })
+  );
+  try {
+    const result = await runFx(
+      ["ask", "--json", "Search the paths."],
+      {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway, tracePath),
+        timeoutMs: 15_000,
+      },
+    );
+    expect(result.code, `stdout=${result.stdout}\nstderr=${result.stderr}`).toBe(0);
+    const json = parseAskJson(result.stdout);
+    expect(json.exit_code).toBe(0);
+    expect(json.output).toBe("Saw encoded grep and glob errors.");
+    expect(gateway.requestCount()).toBe(2);
+    const nextRequestBody = gateway.requests[1]!.body;
+
+    const grepOutput = toolResultOutput(nextRequestBody, "grep_bad_path_1");
+    expect(grepOutput).not.toContain("\u001b");
+    expect(grepOutput).not.toContain("\n");
+    expect(grepOutput).not.toContain("&amp;#x1b;");
+    expect(grepOutput).not.toContain("&amp;#x0a;");
+    expect(grepOutput).toContain("Path not found: /nonexistent_eb47_dir/x&#x1b;]0;rd&#x0a;line2");
+
+    const globOutput = toolResultOutput(nextRequestBody, "glob_bad_path_1");
+    expect(globOutput).not.toContain("\u001b");
+    expect(globOutput).not.toContain("\n");
+    expect(globOutput).not.toContain("&amp;#x1b;");
+    expect(globOutput).not.toContain("&amp;#x0a;");
+    expect(globOutput).toContain("Unable to resolve glob search root: bad&#x1b;&#x0a;dir (PathOutsideWorkspace)");
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+});
+
 test("fx ask --json reports unsupported tty shell as a failed tool result and continues", async () => {
   const root = createFixtureRoot("unsupported-shell-tool-result");
   const tracePath = join(root.root, "trace.log");
@@ -18116,3 +18355,65 @@ test("subagent close with agents closes two subagents in one call and a later me
     rmSync(root.root, { recursive: true, force: true });
   }
 }, 45_000);
+
+test("symlink retarget mid-step explains why read_file did not run and lets the model reissue", async () => {
+  const root = createFixtureRoot("symlink-retarget-explain");
+  const tracePath = join(root.root, "trace.log");
+  mkdirSync(join(root.workspace, "old"), { recursive: true });
+  mkdirSync(join(root.workspace, "new"), { recursive: true });
+  writeFileSync(join(root.workspace, "old", "target.txt"), "OLD_SYMLINK_TARGET_PAYLOAD\n");
+  writeFileSync(join(root.workspace, "new", "target.txt"), "NEW_SYMLINK_TARGET_PAYLOAD\n");
+  symlinkSync("old", join(root.workspace, "link"), "dir");
+  const expectedReason =
+    "Not executed: the target of this call changed after this step was prepared. " +
+    "Reissue the call to run it on the current target.";
+  const responses = [
+    fakeGatewaySse([
+      {
+        type: "tool-call",
+        toolCallId: "retarget_shell",
+        toolName: "shell",
+        input: { request: { action: "run", command: "ln -sfn new link", profile: "clean" } },
+      },
+      {
+        type: "tool-call",
+        toolCallId: "retarget_read",
+        toolName: "read_file",
+        input: { path: "link/target.txt" },
+      },
+      {
+        type: "finish",
+        finishReason: { unified: "tool-calls", raw: "tool-calls" },
+      },
+    ]),
+    fakeGatewayToolCall("retarget_read_reissue", "read_file", { path: "link/target.txt" }),
+    fakeGatewayFinalText("retargeted read complete"),
+  ];
+  const gateway = startGateway(() =>
+    responses.shift() ?? new Response("unexpected request", { status: 500 })
+  );
+
+  try {
+    const result = await runFx(
+      ["ask", "--json", "--auto", "--no-save", "Switch the link and read the target."],
+      {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway, tracePath),
+        timeoutMs: 15_000,
+      },
+    );
+
+    expect(result.code).toBe(0);
+    expect(gateway.requests).toHaveLength(3);
+    expect(toolResultOutput(gateway.requests[1]!.body, "retarget_read")).toBe(expectedReason);
+    expect(gateway.requests[1]!.body).not.toContain("OLD_SYMLINK_TARGET_PAYLOAD");
+    expect(gateway.requests[1]!.body).not.toContain("NEW_SYMLINK_TARGET_PAYLOAD");
+    expect(toolResultOutput(gateway.requests[2]!.body, "retarget_read_reissue")).toContain(
+      "NEW_SYMLINK_TARGET_PAYLOAD",
+    );
+    expect(parseAskJson(result.stdout).output).toContain("retargeted read complete");
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 20_000);

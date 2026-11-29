@@ -6,12 +6,19 @@ const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
 const format = @import("format.zig");
+const test_support = @import("test_support.zig");
 
 comptime {
     std.debug.assert(builtin.target.cpu.arch.endian() == .little);
 }
 
 pub const name_buf_bytes: usize = 64;
+
+/// Racing producers can each add one reservation past the last one that fit, so the count keeps this headroom.
+const max_racing_reservations: u32 = 1 << 16;
+/// The largest segment file a writer creates. A frame takes at least `frameBytes(0)` bytes, so the reservations of
+/// a full segment, plus the racing ones, stay below the 24-bit count. The offset stays far below its 40 bits too.
+pub const max_file_bytes: usize = @as(usize, format.max_cursor_count - max_racing_reservations) * format.frameBytes(0);
 
 // macOS <sys/fcntl.h>: F_PREALLOCATE = 42 (`std.c.F.PREALLOCATE`),
 // F_ALLOCATEALL = 4, F_PEOFPOSMODE = 3, struct fstore.
@@ -38,21 +45,80 @@ pub fn sealedFileName(buf: *[name_buf_bytes]u8, instance: u64, index: u64) []con
     return std.mem.print(buf, "{x:0>16}-{d:0>8}.seg", .{ instance, index }) catch unreachable;
 }
 
-pub fn gapFileName(buf: *[name_buf_bytes]u8, instance: u64, index: u64) []const u8 {
-    return std.mem.print(buf, "gap-{x:0>16}-{d:0>8}.json", .{ instance, index }) catch unreachable;
-}
+pub const SegmentName = struct {
+    instance: u64,
+    index: u64,
+    sealed: bool,
+};
 
-pub fn parseSealedName(name: []const u8) ?ParsedName {
-    const suffix = ".seg";
-    if (!std.mem.endsWith(u8, name, suffix)) return null;
-    const stem = name[0 .. name.len - suffix.len];
+/// Parses `<instance hex>-<index dec>.open` and `.seg`. Any other name is null.
+pub fn parseSegmentName(name: []const u8) ?SegmentName {
+    const sealed = std.mem.endsWith(u8, name, ".seg");
+    if (!sealed and !std.mem.endsWith(u8, name, ".open")) return null;
+    const suffix_len: usize = if (sealed) ".seg".len else ".open".len;
+    const stem = name[0 .. name.len - suffix_len];
     const dash = std.mem.findScalar(u8, stem, '-') orelse return null;
     if (dash != 16) return null;
     const instance = std.fmt.parseInt(u64, stem[0..dash], 16) catch return null;
     const index_str = stem[dash + 1 ..];
     if (index_str.len == 0) return null;
     const index = std.fmt.parseInt(u64, index_str, 10) catch return null;
-    return .{ .instance = instance, .index = index };
+    return .{ .instance = instance, .index = index, .sealed = sealed };
+}
+
+pub fn parseSealedName(name: []const u8) ?ParsedName {
+    const parsed = parseSegmentName(name) orelse return null;
+    if (!parsed.sealed) return null;
+    return .{ .instance = parsed.instance, .index = parsed.index };
+}
+
+/// A directory entry can be a regular file even when the filesystem does not report its kind (`.unknown`).
+fn mayBeRegularFile(kind: std.Io.File.Kind) bool {
+    return kind == .file or kind == .unknown;
+}
+
+/// The stat of `name` when it is a regular file, and null otherwise. A link is not followed, so a symlink named like
+/// a segment is never counted, read, or removed. Callers pass the kind the directory entry reports.
+pub fn regularFileStat(dir: std.Io.Dir, io: std.Io, name: []const u8, kind: std.Io.File.Kind) ?std.Io.File.Stat {
+    if (!mayBeRegularFile(kind)) return null;
+    const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch return null;
+    if (stat.kind != .file) return null;
+    return stat;
+}
+
+const Opened = struct {
+    file: std.Io.File,
+    size: u64,
+};
+
+/// Opens `name` for reading and refuses anything that is not a regular file, without waiting for a writer. std.Io
+/// has no non-blocking open, so this uses posix: O_NONBLOCK makes the open of a FIFO return at once, and a regular
+/// file ignores that flag, so the reads that follow are ordinary ones.
+fn openRegular(dir: std.Io.Dir, io: std.Io, name: []const u8) !Opened {
+    const fd = try std.posix.openat(dir.handle, name, .{ .NONBLOCK = true, .CLOEXEC = true }, 0);
+    var file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    errdefer file.close(io);
+    const stat = try file.stat(io);
+    if (stat.kind != .file) return error.NotRegularFile;
+    return .{ .file = file, .size = stat.size };
+}
+
+/// Reads a whole regular file. The size is checked before any allocation, so a file over `max_bytes` is refused.
+pub fn readFileBounded(gpa: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, name: []const u8, max_bytes: usize) ![]u8 {
+    const opened = try openRegular(dir, io, name);
+    var file = opened.file;
+    defer file.close(io);
+    const size = std.math.cast(usize, opened.size) orelse return error.FileTooLarge;
+    if (size > max_bytes) return error.FileTooLarge;
+    const buf = try gpa.alloc(u8, size);
+    errdefer gpa.free(buf);
+    var total: usize = 0;
+    while (total < buf.len) {
+        const n = try file.readPositionalAll(io, buf[total..], total);
+        if (n == 0) return error.UnexpectedEndOfFile;
+        total += n;
+    }
+    return buf;
 }
 
 pub const CreateError = std.Io.File.OpenError || std.Io.File.SetLengthError || std.posix.MMapError || std.mem.Allocator.Error || error{
@@ -266,6 +332,112 @@ test "create preallocates, maps, seals, and unlinks a segment file" {
 
     try unlink(tmp.dir, testing.io, "000000000000abcd-00000003.seg");
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "000000000000abcd-00000003.seg", .{}));
+}
+
+test "segment names parse for open and sealed files, and nothing else" {
+    const open = parseSegmentName("000000000000002a-00000003.open").?;
+    try testing.expectEqual(@as(u64, 0x2a), open.instance);
+    try testing.expectEqual(@as(u64, 3), open.index);
+    try testing.expect(!open.sealed);
+
+    const sealed = parseSegmentName("000000000000002a-00000004.seg").?;
+    try testing.expectEqual(@as(u64, 0x2a), sealed.instance);
+    try testing.expectEqual(@as(u64, 4), sealed.index);
+    try testing.expect(sealed.sealed);
+
+    try testing.expect(parseSegmentName("gap-000000000000002a-00000000.json") == null);
+    try testing.expect(parseSegmentName("gaps.json") == null);
+}
+
+test "an entry whose kind the directory does not report is still a candidate" {
+    try testing.expect(mayBeRegularFile(.file));
+    try testing.expect(mayBeRegularFile(.unknown));
+    try testing.expect(!mayBeRegularFile(.directory));
+}
+
+test "a name is a regular file only when stat says so, whatever kind the entry reports" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "dir", .default_dir);
+    try tmp.dir.symLink(testing.io, "file", "link", .{});
+    try test_support.makeFifo(tmp.dir, "fifo");
+    var file = try tmp.dir.createFile(testing.io, "file", .{
+        .read = true,
+        .truncate = true,
+        .exclusive = false,
+        .permissions = .fromMode(0o600),
+    });
+    try file.writeStreamingAll(testing.io, "abc");
+    file.close(testing.io);
+
+    try testing.expect(regularFileStat(tmp.dir, testing.io, "dir", .unknown) == null);
+    try testing.expect(regularFileStat(tmp.dir, testing.io, "link", .unknown) == null);
+    try testing.expect(regularFileStat(tmp.dir, testing.io, "fifo", .unknown) == null);
+    try testing.expect(regularFileStat(tmp.dir, testing.io, "file", .directory) == null);
+    const stat = regularFileStat(tmp.dir, testing.io, "file", .unknown) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 3), stat.size);
+}
+
+test "a file over the size bound is refused before it is read" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(testing.io, "big.seg", .{
+        .read = true,
+        .truncate = true,
+        .exclusive = false,
+        .permissions = .fromMode(0o600),
+    });
+    try file.setLength(testing.io, 8192);
+    file.close(testing.io);
+
+    try testing.expectError(
+        error.FileTooLarge,
+        readFileBounded(testing.allocator, tmp.dir, testing.io, "big.seg", 4096),
+    );
+}
+
+test "reading a directory is refused as not a regular file" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "dir.seg", .default_dir);
+
+    try testing.expectError(
+        error.NotRegularFile,
+        readFileBounded(testing.allocator, tmp.dir, testing.io, "dir.seg", 4096),
+    );
+}
+
+var fifo_seg_read_outcome: test_support.Outcome = .{};
+var fifo_open_read_outcome: test_support.Outcome = .{};
+
+fn readFifoIntoState(dir: std.Io.Dir, io: std.Io, name: []const u8, outcome: *test_support.Outcome) void {
+    const bytes = readFileBounded(testing.allocator, dir, io, name, 4096) catch |err| {
+        outcome.finish(io, if (err == error.NotRegularFile) 1 else 2);
+        return;
+    };
+    testing.allocator.free(bytes);
+    outcome.finish(io, 3);
+}
+
+test "a FIFO named like a sealed or an open segment is refused without waiting for a writer" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try test_support.makeFifo(tmp.dir, "0000000000000008-00000000.seg");
+    try test_support.makeFifo(tmp.dir, "0000000000000008-00000001.open");
+
+    const sealed_worker = try std.Thread.spawn(.{}, readFifoIntoState, .{ tmp.dir, testing.io, "0000000000000008-00000000.seg", &fifo_seg_read_outcome });
+    sealed_worker.detach();
+    const open_worker = try std.Thread.spawn(.{}, readFifoIntoState, .{ tmp.dir, testing.io, "0000000000000008-00000001.open", &fifo_open_read_outcome });
+    open_worker.detach();
+    try testing.expectEqual(@as(u8, 1), try fifo_seg_read_outcome.wait(testing.io, 5000));
+    try testing.expectEqual(@as(u8, 1), try fifo_open_read_outcome.wait(testing.io, 5000));
+}
+
+test "the largest segment fits the cursor's count and offset fields, with the racing headroom" {
+    const largest_frames = (max_file_bytes - format.segment_header_bytes) / format.frameBytes(0);
+    try testing.expect(largest_frames + max_racing_reservations <= format.max_cursor_count);
+    const largest_offset = @as(u64, max_file_bytes) + @as(u64, max_racing_reservations) * format.frameBytes(format.max_payload_bytes);
+    try testing.expect(largest_offset <= format.cursor_offset_mask);
 }
 
 test "preallocation failure returns an error and leaves no file" {

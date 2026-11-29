@@ -964,6 +964,31 @@ test "a shared server that waits for its first tool list shows as pending until 
     try testing.expect(!shared.status("fake").tools_pending);
 }
 
+test "a shared server the owner refuses stops showing its tool list as pending" {
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc, "refusedpending");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    var woken: u8 = 0;
+    var shared = try sharedFor(alloc, home, &woken);
+    defer shared.deinit();
+    const argv = [_][]const u8{"true"};
+    try shared.add("fake", .{ .name = "fake", .transport = .{ .stdio = .{ .argv = &argv } } });
+    const key = shared.slots.items[0].key;
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try feedOwner(&shared, a, .{ .status = .{ .key = key, .phase = .ready, .tools_pending = true } });
+    try testing.expect(shared.status("fake").tools_pending);
+    // The session runs the server itself from now on: the owner's listing is
+    // none of its business any more.
+    try feedOwner(&shared, a, .{ .refused = .{ .reason = .too_many_keys, .key = key } });
+    try testing.expect(!shared.status("fake").tools_pending);
+}
+
 test "a tools page fx cannot read leaves the last good list in place" {
     const alloc = testing.allocator;
     const home = try shortHome(alloc, "badpage");

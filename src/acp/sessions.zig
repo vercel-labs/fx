@@ -421,22 +421,25 @@ pub fn handleNewSession(state: *server.ServerState, alloc: Allocator, msg: *json
         defer alloc.free(message);
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = message });
     }
-    if (!state.cfg.allow_acp_mcp and mcp_configs.items.items.len > 0) {
+    if (!state.cfg.allowsAcpMcp() and mcp_configs.items.items.len > 0) {
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
             .message = "MCP servers are unavailable in this runtime",
         });
     }
-    if (state.cfg.allow_acp_mcp) {
+    if (state.cfg.allowsAcpMcp()) {
         try appendMcpConfigs(state, alloc, msg.params_raw, workspace_root, &mcp_configs);
     }
-    var mcp_preparation = try mcp_servers.prepare(
-        alloc,
-        &mcp_configs,
-        workspace_root,
-        state.client_elicitation,
-        server.legacyUrlCompletionSink(state),
-    );
+    var mcp_preparation: mcp_servers.Preparation = .none;
+    if (state.cfg.allowsAcpMcp()) {
+        mcp_preparation = try mcp_servers.prepare(
+            alloc,
+            &mcp_configs,
+            workspace_root,
+            state.client_elicitation,
+            server.legacyUrlCompletionSink(state),
+        );
+    }
     defer mcp_preparation.deinit(alloc);
     switch (mcp_preparation) {
         .none, .host => {},
@@ -811,7 +814,7 @@ fn handleRestoreSession(
         defer alloc.free(message);
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = message });
     }
-    if (!state.cfg.allow_acp_mcp) {
+    if (!state.cfg.allowsAcpMcp()) {
         if (mcp_configs.items.items.len > 0) {
             return state.writer.writeError(alloc, msg.id, .{
                 .code = ErrorCode.invalid_params,
@@ -821,13 +824,16 @@ fn handleRestoreSession(
     } else {
         try appendMcpConfigs(state, alloc, msg.params_raw, workspace_root, &mcp_configs);
     }
-    var mcp_preparation = try mcp_servers.prepare(
-        alloc,
-        &mcp_configs,
-        workspace_root,
-        state.client_elicitation,
-        server.legacyUrlCompletionSink(state),
-    );
+    var mcp_preparation: mcp_servers.Preparation = .none;
+    if (state.cfg.allowsAcpMcp()) {
+        mcp_preparation = try mcp_servers.prepare(
+            alloc,
+            &mcp_configs,
+            workspace_root,
+            state.client_elicitation,
+            server.legacyUrlCompletionSink(state),
+        );
+    }
     defer mcp_preparation.deinit(alloc);
     switch (mcp_preparation) {
         .none, .host => {},
@@ -1153,7 +1159,7 @@ fn reloadActiveSession(
     }
     const previous_host = active.mcp_host;
     const subagents_working = if (state.subagent_host) |subagents| !subagents.quiet() else false;
-    const in_place = subagents_working and previous_host != null;
+    const in_place = state.cfg.allowsAcpMcp() and subagents_working and previous_host != null;
     if (in_place) {
         debug_trace.logf("acp", "event=reload_mcp_in_place session={s} reason=subagents_working", .{session_id});
         mcp_servers.reloadHost(alloc, previous_host.?, mcp_configs) catch |err| {

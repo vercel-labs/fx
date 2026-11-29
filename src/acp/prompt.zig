@@ -430,6 +430,7 @@ const AcpContext = struct {
     /// The MCP host this turn's tools and approvals use.
     fn mcpHost(self: *const AcpContext) ?*mcp_host.Host {
         if (comptime host_target.is_wasm) return null;
+        if (!self.state.cfg.allowsAcpMcp()) return null;
         if (self.captured_mcp_host) |captured| return captured.host;
         const session = if (self.state.active_session) |*active| active else return null;
         return session.mcp_host;
@@ -591,7 +592,7 @@ const AcpContext = struct {
         if (card != .awaiting_provider_terminal) return;
         const status = providerTerminalStatus(outcome.kind) orelse return;
 
-        const detail = if (self.state.cfg.minimal_kernel) result else null;
+        const detail = if (self.state.cfg.minimalKernel()) result else null;
         switch (status) {
             .completed => try self.sendToolCallCompletedWithCommandResult(tool_call_id, detail orelse "Web search completed", null),
             .failed => try self.sendToolCallErrorWithCommandResult(tool_call_id, detail orelse "Web search failed", null),
@@ -1184,6 +1185,7 @@ const AcpElicitationResponderContext = struct {
     }
 
     fn responder(self: *AcpElicitationResponderContext) ?tool_mcp_runtime.InputResponder {
+        if (!self.acp.state.cfg.allowsAcpMcp()) return null;
         const capabilities = self.acp.state.client_elicitation;
         if (!capabilities.any()) return null;
         return .{
@@ -1686,7 +1688,7 @@ pub fn handlePromptWithInputId(
     // The toolbox menu lists the configured MCP servers, by name. The host's
     // own tools stay in the tools fx sends: a durable session reruns them by
     // their name after a crash, which a call through toolbox wouldn't carry.
-    if (comptime !host_target.is_wasm) if (session.mcp_host) |h| {
+    if (comptime !host_target.is_wasm) if (state.cfg.allowsAcpMcp()) if (session.mcp_host) |h| {
         const toolbox_arena = dynamic_tool_arena.allocator();
         agent_config.toolbox_mcp_servers = try h.catalog.serverNames(toolbox_arena);
     };
@@ -1721,7 +1723,7 @@ pub fn handlePromptWithInputId(
             commitCancelledJournalTurn(alloc, state.alloc, session, &prompt_input) catch |commit_err| {
                 debug_trace.logf("session", "event=libfx_journal_interrupted_commit_failed err={s}", .{@errorName(commit_err)});
             };
-        } else if (refusesAfterContentFilter(err, ctx.content_filter_blocked, state.cfg.minimal_kernel)) {
+        } else if (refusesAfterContentFilter(err, ctx.content_filter_blocked, state.cfg.minimalKernel())) {
             // The turn ends as a failed one does, but the client gets a
             // refusal it can show instead of an error.
             ctx.refuseAfterContentFilter();
@@ -1748,7 +1750,7 @@ pub fn handlePromptWithInputId(
     try sessions.sendActiveSessionUsageUpdate(state, alloc);
 
     // A steer's interrupt the turn finished before reaching is not a cancel.
-    if (state.cfg.minimal_kernel) server.releaseSteeringInterrupt(state);
+    if (state.cfg.minimalKernel()) server.releaseSteeringInterrupt(state);
     if (session.cancel_flag.load(.seq_cst)) {
         ctx.stop_reason = .cancelled;
     }
@@ -1970,7 +1972,8 @@ fn initialDynamicTools(
     const host_tools = ctx.state.host_tools.dynamic_tools;
     if (comptime host_target.is_wasm) return host_tools;
     const session = if (ctx.state.active_session) |*active| active else return host_tools;
-    const loaded = if (session.mcp_host) |h| try h.catalog.snapshotAlwaysLoadedTools(
+    const session_mcp_host = if (ctx.state.cfg.allowsAcpMcp()) session.mcp_host else null;
+    const loaded = if (session_mcp_host) |h| try h.catalog.snapshotAlwaysLoadedTools(
         arena,
         permissions.mcpRules(ctx.captured_permission_mode orelse session.permission_mode, session.permission_rules),
         ctx.state.context_limits,
@@ -2025,7 +2028,7 @@ fn buildAgentConfig(
         .first_call_tool_choice = session.first_call_tool_choice,
         .workspace_root = state.workspace_root,
         .access_scope = state.workspace_access.scope(state.workspace_root),
-        .enforce_response_language = !state.cfg.minimal_kernel,
+        .enforce_response_language = !state.cfg.minimalKernel(),
         .context_limits = state.context_limits,
     };
 }
@@ -2503,7 +2506,7 @@ fn localFileTargetPath(alloc: Allocator, uri_text: []const u8) Allocator.Error!?
 /// its sessions' lifetimes, so its kernel sends no requests of its own.
 fn acpCacheWarmer(state: *server.ServerState, session: *server.ActiveSessionState) ?*@import("../core/agent/runtime/cache_warmer.zig").Warmer {
     if (comptime @import("builtin").is_test or host_target.is_wasm) return null;
-    if (state.cfg.minimal_kernel or !state.cache_warming) return null;
+    if (state.cfg.minimalKernel() or !state.cache_warming) return null;
     return session.session_rt.cacheWarmer();
 }
 
@@ -2639,7 +2642,7 @@ fn takeSteeringBoundary(
         }
         return if (kind == .cancelled) .interrupt else .none;
     }
-    const kernel = ctx.state.cfg.minimal_kernel;
+    const kernel = ctx.state.cfg.minimalKernel();
     if (kind == .cancelled and !kernel) return .interrupt;
     if (kind == .cancelled) {
         // A user cancel ends the turn, and so does a handoff's interrupt.
@@ -3679,6 +3682,18 @@ fn handBackUnplacedSteersLocked(alloc: Allocator, backing: Allocator, session: *
 /// started this way is the child's, never the user's, so its root context
 /// stays the user's own request. Returns the prompt's outcome when a turn
 /// ends it early. Each turn's usage is added to `usage_total` when it ends.
+const AcpUnansweredApprovalCheck = struct {
+    ctx: *AcpContext,
+    root_user_intent_context: []const u8,
+
+    fn check(raw: *anyopaque, arena: Allocator, agent: []const u8, call: ToolCall) anyerror!?[]const u8 {
+        const self: *AcpUnansweredApprovalCheck = @ptrCast(@alignCast(raw));
+        var tool_ctx = try self.ctx.toolContext(arena);
+        tool_ctx.root_user_intent_context = self.root_user_intent_context;
+        return tool_runtime.checkSubagentApprovalCall(tool_ctx, arena, agent, call);
+    }
+};
+
 fn runReportTurns(
     state: *server.ServerState,
     session: *server.ActiveSessionState,
@@ -3691,12 +3706,27 @@ fn runReportTurns(
 ) !?TerminalOutcome {
     const tree = state.subagent_host orelse return null;
     while (true) {
-        switch (tree.awaitMailOrQuiet(&state.worker, &session.cancel_flag, false)) {
+        switch (tree.awaitMailOrQuiet(&state.worker, &session.cancel_flag, true)) {
             .quiet, .stopped => return null,
             .mail => {},
-            // ACP never asks for the fallback: a person can still answer the
-            // approval there, so it keeps waiting.
-            .approvals_unanswered => {},
+            // Main's turn left subagent approvals unanswered: ask the ACP
+            // client directly (`tests/tla/subagent/ParentApproval.tla` `AskClient`).
+            .approvals_unanswered => {
+                var check = AcpUnansweredApprovalCheck{
+                    .ctx = ctx,
+                    .root_user_intent_context = base.root_user_intent_context,
+                };
+                const resolved = tree.askUnansweredApprovals(&session.cancel_flag, .{
+                    .context = &check,
+                    .check_fn = AcpUnansweredApprovalCheck.check,
+                });
+                if (resolved == 0) {
+                    debug_trace.eventf("mailbox", "approvals_prompt_empty", .{}, "reason=nothing_answered", .{});
+                    if (session.cancel_flag.load(.seq_cst)) return null;
+                    _ = state.worker.waitForPostOrNudgeTimeout(@TypeOf(tree.*).cancel_poll);
+                }
+                continue;
+            },
         }
         const next = state.worker.takeQueuedPrompt(std.heap.c_allocator) orelse continue;
         defer worker_runtime.freeQueuedPrompt(std.heap.c_allocator, next);
@@ -3770,7 +3800,7 @@ fn runReportTurns(
                 ctx.stop_reason = .refused;
                 return null;
             }
-            if (refusesAfterContentFilter(err, ctx.content_filter_blocked, state.cfg.minimal_kernel)) {
+            if (refusesAfterContentFilter(err, ctx.content_filter_blocked, state.cfg.minimalKernel())) {
                 ctx.refuseAfterContentFilter();
                 return null;
             }
@@ -4045,7 +4075,7 @@ fn pushEvent(raw_ctx: *anyopaque, event: worker_runtime.WorkerEvent) !void {
         .clear_route_recovery_status => try ctx.clearModelRecoveryStatus(),
         // A libfx steer cuts a streaming reply short, as in the fx CLI, but
         // waits once the model streams a tool call's arguments.
-        .turn_phase_update => |update| if (ctx.state.cfg.minimal_kernel) {
+        .turn_phase_update => |update| if (ctx.state.cfg.minimalKernel()) {
             server.noteSteeringPhase(ctx.state, update.step_id, switch (update.phase) {
                 .thinking, .generating => .reply,
                 .running, .waiting_for_subagent => .tools,
@@ -4094,7 +4124,7 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
     switch (event) {
         .provisional => |provisional| {
             // A tool call the model announced is no reply a steer cuts short.
-            if (ctx.state.cfg.minimal_kernel) server.noteSteeringToolsPhase(ctx.state);
+            if (ctx.state.cfg.minimalKernel()) server.noteSteeringToolsPhase(ctx.state);
             const tool_name = provisional.tool_name orelse return;
             if (!tool_presentation.isProviderSearchAlias(tool_name)) return;
             var arena_state = std.heap.ArenaAllocator.init(ctx.alloc);
@@ -4107,7 +4137,7 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
             });
         },
         .authoritative_started => |started| {
-            if (ctx.state.cfg.minimal_kernel) server.noteSteeringTool(ctx.state, started.id.call_id, true);
+            if (ctx.state.cfg.minimalKernel()) server.noteSteeringTool(ctx.state, started.id.call_id, true);
             var arena_state = std.heap.ArenaAllocator.init(ctx.alloc);
             defer arena_state.deinit();
             _ = try ctx.sendToolCallPending(arena_state.allocator(), .{
@@ -4118,7 +4148,7 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
             });
         },
         .terminal => |terminal| {
-            if (ctx.state.cfg.minimal_kernel) server.noteSteeringTool(ctx.state, terminal.id.call_id, false);
+            if (ctx.state.cfg.minimalKernel()) server.noteSteeringTool(ctx.state, terminal.id.call_id, false);
             try ctx.sendProviderTerminal(terminal.id.call_id, terminal.outcome, terminal.result);
         },
         .progress, .turn_finished => {},
@@ -5777,12 +5807,14 @@ test "a refresh and a tool call share the server's sign-in" {
     var calls = std.atomic.Value(usize).init(0);
     var adopted = std.atomic.Value(usize).init(0);
     var failures = std.atomic.Value(usize).init(0);
-    const caller = try std.Thread.spawn(.{}, Caller.run, .{ &ctx, alloc, &calls, &failures });
-    // A failed second spawn must not free the state the caller reads.
-    errdefer caller.join();
-    const adopter = try std.Thread.spawn(.{}, Adopter.run, .{ &state, alloc, &adopted, &failures });
-    caller.join();
-    adopter.join();
+    // Both threads join once when this block ends, so a failing assertion
+    // below cannot join one twice.
+    {
+        const caller = try std.Thread.spawn(.{}, Caller.run, .{ &ctx, alloc, &calls, &failures });
+        defer caller.join();
+        const adopter = try std.Thread.spawn(.{}, Adopter.run, .{ &state, alloc, &adopted, &failures });
+        defer adopter.join();
+    }
     // Both threads ran every round without a failure, so neither stopped early.
     try std.testing.expectEqual(Caller.rounds, calls.load(.monotonic));
     try std.testing.expectEqual(Adopter.rounds, adopted.load(.monotonic));
@@ -7043,7 +7075,7 @@ const SignInRace = struct {
         var number: u32 = 1;
         while (number <= self.publishes) : (number += 1) {
             publish(self.state, number) catch return;
-            _ = self.published.fetchAdd(1, .monotonic);
+            _ = self.published.fetchAdd(1, .release);
         }
     }
 
@@ -7090,12 +7122,14 @@ test "ACP turn sign-in is one whole credential while a refresh publishes beside 
     try SignInRace.publish(&state, 0);
 
     var race: SignInRace = .{ .state = &state, .publishes = 4000, .rounds = 4000 };
-    const publisher = try std.Thread.spawn(.{}, SignInRace.runPublisher, .{&race});
-    // A failed second spawn must not free the state the publisher writes.
-    errdefer publisher.join();
-    const capturer = try std.Thread.spawn(.{}, SignInRace.runCapturer, .{&race});
-    publisher.join();
-    capturer.join();
+    // Both threads join once when this block ends, so a failing assertion
+    // below cannot join one twice.
+    {
+        const publisher = try std.Thread.spawn(.{}, SignInRace.runPublisher, .{&race});
+        defer publisher.join();
+        const capturer = try std.Thread.spawn(.{}, SignInRace.runCapturer, .{&race});
+        defer capturer.join();
+    }
 
     // Both threads ran every round, so neither finished before it began, and no
     // capture between two publishes was torn.
