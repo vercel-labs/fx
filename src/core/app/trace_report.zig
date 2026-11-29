@@ -396,7 +396,6 @@ const tool_presentation = @import("../tooling/tool_presentation.zig");
 const types = @import("../shared/types.zig");
 const assistant_presentation = @import("../agent/assistant_presentation.zig");
 const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
-const question_resolution = @import("../../ui/render_engine/question_resolution.zig");
 const crash_panic = @import("crash_panic.zig");
 
 pub const format_version: u32 = 1;
@@ -2922,10 +2921,17 @@ fn writeTranscriptEntry(
     try r.end();
 }
 
-/// The width an answered question block is laid out at in a report. A
-/// Markdown rule or code block in a question fills the width, so it is not
-/// unbounded.
-const question_answers_cols: u16 = 80;
+/// Each answered question and its answer as whole lines, not rows wrapped
+/// to a width: masking reads one line at a time, so a secret split across rows
+/// would leave its tail unmasked (`trace transcript masks whole secrets in
+/// answered questions of any length`).
+fn questionAnswersText(arena: std.mem.Allocator, answers: []const types.QuestionAnswer) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    for (answers, 1..) |answer, number| {
+        try out.writer.print("{d}) {s}\n{s}\n", .{ number, answer.question, answer.answer });
+    }
+    return out.written();
+}
 
 /// The text one transcript entry holds, before it is masked.
 fn entryText(arena: std.mem.Allocator, entry: anytype) ![]const u8 {
@@ -2948,7 +2954,7 @@ fn entryText(arena: std.mem.Allocator, entry: anytype) ![]const u8 {
             try assistant_presentation.writeHorizontalRule(arena, &rule_text);
             break :blk rule_text.items;
         },
-        .question_answers => |e| try question_resolution.compose(arena, e.answers, question_answers_cols),
+        .question_answers => |e| try questionAnswersText(arena, e.answers),
         .semantic_notice => |e| try transcript_blocks.renderSemanticNotice(
             arena,
             .{
@@ -4429,6 +4435,33 @@ test "trace transcript keeps semantic table, code block, and thematic rule conte
     const rule_entry = try trace.nth("transcript_entry", 2);
     try std.testing.expectEqualStrings("assistant_thematic_rule", try testString(rule_entry, "kind"));
     try std.testing.expectEqual(@as(usize, 60), std.mem.count(u8, try testString(rule_entry, "text"), "\xe2\x94\x80"));
+}
+
+test "trace transcript masks whole secrets in answered questions of any length" {
+    // Both secrets are longer than a report row, so a wrap would split them.
+    const api_key = "sk-ant-api03-" ++ text_utils.repeat("A", 70) ++ "LEAKED_API_TAIL_987654321";
+    const answers = [_]types.QuestionAnswer{
+        .{ .question = "Paste the staging API key?", .answer = api_key },
+        .{
+            .question = "How should the webhook authenticate?",
+            .answer = "Please configure the staging webhook using Authorization: Bearer LEAKED_BEARER_SECRET_VALUE_987654",
+        },
+    };
+    var entries = [_]TestTranscriptEntry{.{ .question_answers = .{ .id = 1, .answers = &answers } }};
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var command_lines: CommandLines = .empty;
+    var secrets: text_utils.SecretValues = .{};
+    var masking: PieceMasking = .{};
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+    var trace = try w.trace();
+    defer trace.deinit();
+    const entry = try trace.one("transcript_entry");
+    try std.testing.expectEqualStrings("question_answers", try testString(entry, "kind"));
+    const text = try testString(entry, "text");
+    try std.testing.expect(std.mem.find(u8, text, "LEAKED") == null);
+    try std.testing.expect(std.mem.find(u8, text, "Paste the staging API key?") != null);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "[redacted]"));
 }
 
 test "trace transcript strips escapes, drops banner lines, masks secrets, and counts empty entries" {
