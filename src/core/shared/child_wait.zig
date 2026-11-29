@@ -57,13 +57,14 @@ fn classifyWaitpid(pid: std.posix.pid_t, waited: std.posix.pid_t, err: std.posix
 }
 
 /// One waitpid call and the errno it set. `err` is read right after the call.
-const WaitpidResult = struct {
+pub const WaitpidResult = struct {
     waited: std.posix.pid_t,
     err: std.posix.E,
 };
 
-const SystemWaitpid = struct {
-    fn waitpid(_: *SystemWaitpid, pid: std.posix.pid_t, status: *c_int) WaitpidResult {
+/// The waiter that makes the real non-blocking waitpid call.
+pub const SystemWaitpid = struct {
+    pub fn waitpid(_: *SystemWaitpid, pid: std.posix.pid_t, status: *c_int) WaitpidResult {
         const waited = std.c.waitpid(pid, status, std.c.W.NOHANG);
         return .{ .waited = waited, .err = std.posix.errno(waited) };
     }
@@ -74,21 +75,34 @@ fn reapExited(child: *std.process.Child) !?std.process.Child.Term {
     return reapExitedWith(child, &system);
 }
 
-/// `waiter.waitpid(pid, status)` makes one call. Tests pass a fake waiter.
-fn reapExitedWith(child: *std.process.Child, waiter: anytype) !?std.process.Child.Term {
-    const pid = child.id orelse return error.WaitFailed;
+pub const PollResult = enum { still_running, exited, failed };
+
+/// Asks without blocking whether `pid` has exited, and asks again while the
+/// call is interrupted. On `.exited` the child is reaped and `status` holds
+/// how it ended. `waiter.waitpid(pid, status)` makes one call; tests pass a
+/// fake waiter.
+pub fn pollExit(pid: std.posix.pid_t, status: *c_int, waiter: anytype) PollResult {
     while (true) {
-        var status: c_int = undefined;
-        const reply = waiter.waitpid(pid, &status);
+        const reply = waiter.waitpid(pid, status);
         switch (classifyWaitpid(pid, reply.waited, reply.err)) {
             .retry => continue,
-            .still_running => return null,
-            .failed => return error.WaitFailed,
-            .exited => {
-                child.id = null;
-                return termFromStatus(status);
-            },
+            .still_running => return .still_running,
+            .exited => return .exited,
+            .failed => return .failed,
         }
+    }
+}
+
+fn reapExitedWith(child: *std.process.Child, waiter: anytype) !?std.process.Child.Term {
+    const pid = child.id orelse return error.WaitFailed;
+    var status: c_int = undefined;
+    switch (pollExit(pid, &status, waiter)) {
+        .still_running => return null,
+        .failed => return error.WaitFailed,
+        .exited => {
+            child.id = null;
+            return termFromStatus(status);
+        },
     }
 }
 

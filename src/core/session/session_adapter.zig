@@ -1181,7 +1181,7 @@ pub fn recover(store: *Store, alloc: Allocator, id: []const u8) !Recovered {
 /// `fx session recover` on a session only v1 holds (D64). Caller owns the
 /// result.
 fn salvageV1(store: *Store, alloc: Allocator, id: []const u8) !Recovered {
-    var conversion: Conversion = .{ .store = store, .alloc = alloc, .host = .ask, .started = io_mod.nanoTimestamp() };
+    var conversion: Conversion = .{ .store = store, .alloc = alloc, .host = .ask, .started = io_mod.nanoTimestamp(), .notice = store.notice };
     defer conversion.deinit();
     return conversion.salvage(id);
 }
@@ -2226,31 +2226,38 @@ pub const Session = struct {
     }
 
     pub fn resumeSession(alloc: Allocator, store: *Store, target: Target, workspace: []const u8, host: Host) !*Session {
-        return resumeWaiting(alloc, store, target, workspace, host, null);
+        return resumeWaiting(alloc, store, target, workspace, host, null, store.notice);
     }
 
     /// As `resumeSession`, but SessionBusy at once when another process has
     /// the session open, for the session picker (D38).
     pub fn resumeSessionWithoutWaiting(alloc: Allocator, store: *Store, target: Target, workspace: []const u8, host: Host) !*Session {
-        return resumeWaiting(alloc, store, target, workspace, host, 0);
+        return resumeWaiting(alloc, store, target, workspace, host, 0, store.notice);
+    }
+
+    /// As `resumeSessionWithoutWaiting`, for a worker thread: a conversion
+    /// tells `notice`, never the store's own hook, which the host may point
+    /// at the screen its UI thread draws.
+    pub fn resumeSessionOffThread(alloc: Allocator, store: *Store, target: Target, workspace: []const u8, host: Host, notice: Store.Notice) !*Session {
+        return resumeWaiting(alloc, store, target, workspace, host, 0, notice);
     }
 
     /// `lock_wait_ms` null waits 2 s for the writer lock, v2's or v1's. A
     /// session only v1 holds is converted first, its family whole (D55,
     /// D61, `tests/tla/session_manager/V1Conversion.tla`): every host opens through here.
-    fn resumeWaiting(alloc: Allocator, store: *Store, target: Target, workspace: []const u8, host: Host, lock_wait_ms: ?u64) !*Session {
+    fn resumeWaiting(alloc: Allocator, store: *Store, target: Target, workspace: []const u8, host: Host, lock_wait_ms: ?u64, notice: ?Store.Notice) !*Session {
         io_mod.e2eFailIfDurableMutationAttempted();
         // A reason belongs to this open only, never an earlier one's.
         store.problem = .{};
         const started = io_mod.nanoTimestamp();
         switch (target) {
-            .id => |session_id| return openOrConvert(alloc, store, session_id, workspace, host, lock_wait_ms, started),
+            .id => |session_id| return openOrConvert(alloc, store, session_id, workspace, host, lock_wait_ms, started, notice),
             // The newest of the listing, which holds v1's unconverted roots
             // too (D61).
             .last => {
                 const newest = (try newestListed(store, alloc, workspace)) orelse return noLatestError(store, alloc);
                 defer alloc.free(newest);
-                return openOrConvert(alloc, store, newest, workspace, host, lock_wait_ms, started);
+                return openOrConvert(alloc, store, newest, workspace, host, lock_wait_ms, started, notice);
             },
             .last_opened => {
                 if (store.manager.openResume(.{ .target = .{ .last_opened = host }, .workspace = workspace, .host = host, .lock_wait_ms = lock_wait_ms })) |handle| {
@@ -2262,7 +2269,7 @@ pub const Session = struct {
                 // v1's remembered session, when v2 has none (D56).
                 const remembered = (try v1_conversion.rememberedId(alloc, store.home, workspace)) orelse return error.NoRememberedSession;
                 defer alloc.free(remembered);
-                return openOrConvert(alloc, store, remembered, workspace, host, lock_wait_ms, started);
+                return openOrConvert(alloc, store, remembered, workspace, host, lock_wait_ms, started, notice);
             },
         }
     }
@@ -2270,7 +2277,7 @@ pub const Session = struct {
     /// Opens `session_id`, converting it first when only v1 holds it. The
     /// `[convert] action=Opened` line times a converting open from `started`
     /// to its return.
-    fn openOrConvert(alloc: Allocator, store: *Store, session_id: []const u8, workspace: []const u8, host: Host, lock_wait_ms: ?u64, started: i128) !*Session {
+    fn openOrConvert(alloc: Allocator, store: *Store, session_id: []const u8, workspace: []const u8, host: Host, lock_wait_ms: ?u64, started: i128, notice: ?Store.Notice) !*Session {
         const target: Target = .{ .id = session_id };
         const resume_options: sm.ResumeOptions = .{ .target = .{ .id = session_id }, .workspace = workspace, .host = host, .lock_wait_ms = lock_wait_ms };
         if (store.manager.openResume(resume_options)) |handle| {
@@ -2279,7 +2286,7 @@ pub const Session = struct {
             error.NotFound => {},
             else => return resumeError(err, target),
         }
-        var conversion: Conversion = .{ .store = store, .alloc = alloc, .host = host, .started = started };
+        var conversion: Conversion = .{ .store = store, .alloc = alloc, .host = host, .started = started, .notice = notice };
         defer conversion.deinit();
         const outcome = try conversion.family(session_id, lock_wait_ms orelse v1_conversion.lock_wait_ms);
         const handle = store.manager.openResume(resume_options) catch |err| return resumeError(err, target);
@@ -5156,7 +5163,7 @@ fn visitCycle(src: Source, alloc: Allocator, start: ?sm.Cursor, visitor: anytype
 
 /// A conversion that runs past this tells the host why the open is slow.
 const slow_conversion_ns: i128 = 150 * std.time.ns_per_ms;
-const slow_conversion_text = "Converting this session from the previous session format…";
+pub const slow_conversion_text = "Converting this session from the previous session format…";
 
 /// What v2 keeps of a converted member's v1 source (`set v1_source`): the
 /// fingerprint its removal checks (D60), and what its copy left out (D56,
@@ -5251,6 +5258,9 @@ const Conversion = struct {
     /// no host's work, so its publish stamps no host's open time (D104).
     host: Host,
     started: i128,
+    /// Who hears what this conversion says: the store's hook unless an
+    /// open off the UI thread gave its own (`Session.resumeSessionOffThread`).
+    notice: ?Store.Notice,
     noticed: bool = false,
     members: usize = 0,
     turns: usize = 0,
@@ -5802,7 +5812,7 @@ const Conversion = struct {
     /// Tells the host about each file the conversion left out (D56, D62),
     /// as it tells it the open is slow.
     fn tellLeftOut(c: *Conversion, root_id: []const u8) void {
-        const notice = c.store.notice orelse return;
+        const notice = c.notice orelse return;
         for (c.left_out.items) |entry| {
             const text = entry.note(c.alloc, root_id) catch continue;
             defer c.alloc.free(text);
@@ -5814,7 +5824,7 @@ const Conversion = struct {
     fn phase(c: *Conversion) void {
         if (c.noticed or io_mod.nanoTimestamp() - c.started < slow_conversion_ns) return;
         c.noticed = true;
-        const notice = c.store.notice orelse return;
+        const notice = c.notice orelse return;
         notice.emit(notice.context, slow_conversion_text);
     }
 
@@ -6055,7 +6065,7 @@ pub fn convertAll(store: *Store, alloc: Allocator) !ConvertReport {
             try report.skip(alloc, id, "InvalidSessionFormat", why);
             continue;
         }
-        var conversion: Conversion = .{ .store = store, .alloc = alloc, .host = .ask, .started = io_mod.nanoTimestamp() };
+        var conversion: Conversion = .{ .store = store, .alloc = alloc, .host = .ask, .started = io_mod.nanoTimestamp(), .notice = store.notice };
         defer conversion.deinit();
         const outcome = conversion.family(id, 0) catch |err| switch (err) {
             error.OutOfMemory, error.NoSpaceLeft, error.ReadOnlyFileSystem => return err,
@@ -6323,7 +6333,10 @@ fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, nu
         keep_from_turn = compacted.keep_from_turn;
     }
     var sink: RestoreSink = .{ .alloc = alloc, .history = &history, .numbers = numbers };
-    try replay(src, alloc, sa, from, skip_offset, ReplaySink.init(&sink));
+    var replay_sink = ReplaySink.init(&sink);
+    replay_sink.passed_skip = &sink.passed_compaction;
+    try replay(src, alloc, sa, from, skip_offset, replay_sink);
+    if (skip_offset != null) history.items[0].compacted_summary.kept_turns = sink.kept_turns;
     if (numbers) |n| n.trim.* = .{};
     // The cut covers steps of the turn the compaction names. A turn
     // superseded after the cut and written again afresh, as fx wrote one
@@ -6398,6 +6411,10 @@ const RestoreSink = struct {
     /// The log turn the first restored turn came from.
     first_turn: ?u64 = null,
     restored_any: bool = false,
+    /// Whether reading passed the newest compaction's line.
+    passed_compaction: bool = false,
+    /// The turns restored before that line: the ones the compaction kept.
+    kept_turns: usize = 0,
 
     fn turn(sink: *RestoreSink, value: types.HistoryTurn, number: ?u64) !void {
         errdefer types.freeHistoryTurn(sink.alloc, value);
@@ -6405,6 +6422,7 @@ const RestoreSink = struct {
         if (sink.numbers) |n| try n.list.append(n.alloc, number);
         if (!sink.restored_any) sink.first_turn = number;
         sink.restored_any = true;
+        if (!sink.passed_compaction) sink.kept_turns += 1;
         sink.history.appendAssumeCapacity(value);
     }
 
@@ -6494,6 +6512,9 @@ const ReplaySink = struct {
     /// Set when reading stopped at a damaged line, so the turns after it
     /// are missing. Null when the caller does not need to know.
     damaged: ?*bool = null,
+    /// Set when reading passes the skipped line, so the turns after it were
+    /// written after it. Null when the caller does not need to know.
+    passed_skip: ?*bool = null,
 
     fn init(sink: anytype) ReplaySink {
         const SinkPtr = @TypeOf(sink);
@@ -6754,7 +6775,10 @@ noinline fn replay(
         for (page.entries) |entry| {
             _ = piece_arena.reset(.retain_capacity);
             const pa = piece_arena.allocator();
-            if (skip_offset) |offset| if (entry.offset == offset) continue;
+            if (skip_offset) |offset| if (entry.offset == offset) {
+                if (sink.passed_skip) |passed| passed.* = true;
+                continue;
+            };
             const body = entry.body orelse continue;
             switch (body) {
                 .turn_started => {
@@ -9720,6 +9744,46 @@ test "a cut inside the yielded turn, then a continuation, restores the turn from
     const reference_id = try writeCutReference(&t, a, user);
     defer testing.allocator.free(reference_id);
     try testing.expectEqualStrings(try restoredJson(&t, a, reference_id), try restoredJson(&t, a, id));
+}
+
+test "a restored summary counts the turns its compaction kept, not the turns written after it" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    var summary = "summary".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(s, "first");
+    try commitPlainTurn(s, "second");
+    try commitPlainTurn(s, "third");
+    // The first turn goes into the summary; the second and third stay.
+    try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, false, .{ .turns = 1 });
+    try commitPlainTurn(s, "after the summary");
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    r.close();
+    try testing.expectEqual(@as(usize, 4), restored.history.len);
+    try testing.expectEqual(@as(usize, 2), restored.history[0].compacted_summary.kept_turns);
+
+    // A compaction of every turn keeps none, whatever comes after it.
+    const all = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(all, "first");
+    try all.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, false, .{ .turns = 1 });
+    try commitPlainTurn(all, "after the summary");
+    const all_id = try testing.allocator.dupe(u8, all.id());
+    defer testing.allocator.free(all_id);
+    all.close();
+    const r_all = try Session.resumeSession(testing.allocator, &t.store, .{ .id = all_id }, "/w", .app);
+    var restored_all = try r_all.restore(testing.allocator);
+    defer restored_all.deinit(testing.allocator);
+    r_all.close();
+    try testing.expectEqual(@as(usize, 2), restored_all.history.len);
+    try testing.expectEqual(@as(usize, 0), restored_all.history[0].compacted_summary.kept_turns);
 }
 
 test "a cut that covers every turn after a continuation keeps none" {
@@ -16205,10 +16269,10 @@ test "a conversion past its slow mark tells the host once (D61)" {
             if (std.mem.eql(u8, text, slow_conversion_text)) count.* += 1;
         }
     }.emit };
-    var quick: Conversion = .{ .store = &t.store, .alloc = testing.allocator, .host = .ask, .started = io_mod.nanoTimestamp() };
+    var quick: Conversion = .{ .store = &t.store, .alloc = testing.allocator, .host = .ask, .started = io_mod.nanoTimestamp(), .notice = t.store.notice };
     quick.phase();
     try testing.expectEqual(@as(usize, 0), told);
-    var slow: Conversion = .{ .store = &t.store, .alloc = testing.allocator, .host = .ask, .started = io_mod.nanoTimestamp() - 2 * slow_conversion_ns };
+    var slow: Conversion = .{ .store = &t.store, .alloc = testing.allocator, .host = .ask, .started = io_mod.nanoTimestamp() - 2 * slow_conversion_ns, .notice = t.store.notice };
     slow.phase();
     slow.phase();
     try testing.expectEqual(@as(usize, 1), told);
@@ -16799,7 +16863,7 @@ test "a child an earlier try published is reused as it is, its v1 folder kept on
         defer v1_store.deinit(alloc);
         var locks = try v1_conversion.lockFamily(alloc, &v1_store, root, 0, &t.store.problem);
         defer locks.release();
-        var c: Conversion = .{ .store = &t.store, .alloc = alloc, .host = .ask, .started = io_mod.nanoTimestamp() };
+        var c: Conversion = .{ .store = &t.store, .alloc = alloc, .host = .ask, .started = io_mod.nanoTimestamp(), .notice = t.store.notice };
         for (locks.members.items[1..]) |*member| {
             var checked = try c.check(&v1_store, member, root, false, false);
             const staged = try c.stage(&v1_store, &checked, member, .{ .child = .{ .parent = root, .instructions = null } });
@@ -16845,7 +16909,7 @@ test "a child an earlier try published keeps its v1 folder when that try left a 
         defer v1_store.deinit(alloc);
         var locks = try v1_conversion.lockFamily(alloc, &v1_store, root, 0, &t.store.problem);
         defer locks.release();
-        var c: Conversion = .{ .store = &t.store, .alloc = alloc, .host = .ask, .started = io_mod.nanoTimestamp() };
+        var c: Conversion = .{ .store = &t.store, .alloc = alloc, .host = .ask, .started = io_mod.nanoTimestamp(), .notice = t.store.notice };
         defer c.deinit();
         var checked = try c.check(&v1_store, &locks.members.items[1], root, false, false);
         const staged = try c.stage(&v1_store, &checked, &locks.members.items[1], .{ .child = .{ .parent = root, .instructions = null } });

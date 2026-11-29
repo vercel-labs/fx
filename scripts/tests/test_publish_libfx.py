@@ -49,8 +49,8 @@ args = sys.argv[1:]
 
 
 def refuse(message: str) -> None:
-    # The step sends npm's stderr to a shared file, so the refusal is also kept
-    # in this test's own folder for the test to read.
+    # The refusal is kept in this test's own folder, so a test reads it the
+    # same way however the step captures npm's stderr.
     with open(os.environ["FAKE_NPM_REFUSALS"], "a", encoding="utf-8") as refusals:
         refusals.write(message + "\n")
     raise SystemExit(message)
@@ -149,6 +149,11 @@ def step_script(job: str, step: str) -> str:
     return textwrap.dedent(match.group(1))
 
 
+# A step ends at the next step line, named or not (`- run:`, `- uses:`, or a bare
+# `-`), the next job header, or a top-level key.
+STEP_END = re.compile(r"^(?:      -(?: |$)|  [A-Za-z0-9_-]+:$|[A-Za-z0-9_-]+:(?: |$))", re.MULTILINE)
+
+
 def wait_step_sets_npm_config(workflow: str) -> bool:
     """npm reads npm_config_ variables from the workflow's env:, the job's env:,
     and the whole wait step up to the next step (an env: can follow run: |, and
@@ -157,8 +162,8 @@ def wait_step_sets_npm_config(workflow: str) -> bool:
     job = verify_job(workflow)
     header = job[:job.index("\n    steps:\n")]
     start = job.index(f"- name: {WAIT_STEP}\n")
-    end = job.find("\n      - ", start + 1)
-    step = job[start:] if end == -1 else job[start:end]
+    end = STEP_END.search(job, start + len(f"- name: {WAIT_STEP}\n"))
+    step = job[start:] if end is None else job[start : end.start()]
     parts = (top.group(1) if top else "", header, step)
     return any("npm_config_" in part.lower() for part in parts)
 
@@ -344,8 +349,14 @@ class WaitForPublishedPackagesTests(unittest.TestCase):
             with self.subTest(where=where):
                 self.assertNotEqual(text, workflow)
                 self.assertTrue(wait_step_sets_npm_config(text), f"{where} counts")
-        unnamed_next = workflow[:end] + "      - uses: actions/setup-node@v4\n        env:\n          " + setting + workflow[end:]
-        self.assertFalse(wait_step_sets_npm_config(unnamed_next), "a later step's env: does not count")
+        later_steps = {
+            "an unnamed step": "      - uses: actions/setup-node@v4\n",
+            "a bare-dash step": "      -\n        uses: actions/setup-node@v4\n",
+        }
+        for kind, step in later_steps.items():
+            with self.subTest(later_step=kind):
+                planted_later = workflow[:end] + step + "        env:\n          " + setting + workflow[end:]
+                self.assertFalse(wait_step_sets_npm_config(planted_later), f"{kind}'s env: does not count")
 
     def test_the_wait_step_keeps_npm_errors_in_its_own_temp_file(self) -> None:
         self.assertNotIn("/tmp/", self.script, "a fixed /tmp path is shared with every other run on the machine")

@@ -364,8 +364,8 @@ jobs:
 
       - name: Extract changelog entry
         run: |
-          awk '/<!-- release:start -->/{found=1; next} /<!-- release:end -->/{found=0} found{print}' CHANGELOG.md > /tmp/release-notes.md
-          LINES=$(wc -l < /tmp/release-notes.md | tr -d ' ')
+          awk '/<!-- release:start -->/{found=1; next} /<!-- release:end -->/{found=0} found{print}' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
+          LINES=$(wc -l < "$RUNNER_TEMP/release-notes.md" | tr -d ' ')
           if [ "$LINES" -lt 2 ]; then
             echo "Error: No release notes found between <!-- release:start --> and <!-- release:end --> markers in CHANGELOG.md"
             exit 1
@@ -376,7 +376,7 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ needs.check-version.outputs.version }}
-          body_path: /tmp/release-notes.md
+          body_path: ${{ runner.temp }}/release-notes.md
           files: |
             fx-*.tar.gz
             fx-*.tar.gz.sha256
@@ -411,7 +411,7 @@ jobs:
             fi
           done
 
-          echo -n "$VERSION" > /tmp/latest.txt
+          echo -n "$VERSION" > "$RUNNER_TEMP/latest.txt"
           HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
             -X PUT "https://blob.vercel-storage.com/${CDN_BASE}/latest.txt" \
             -H "Authorization: Bearer ${BLOB_READ_WRITE_TOKEN}" \
@@ -419,5 +419,5 @@ jobs:
             -H "x-content-type: text/plain" \
             -H "x-add-random-suffix: 0" \
             -H "x-cache-control-max-age: 60" \
-            --data-binary "@/tmp/latest.txt")
+            --data-binary "@$RUNNER_TEMP/latest.txt")
           echo "Updated latest.txt to $VERSION ($HTTP_CODE)"
