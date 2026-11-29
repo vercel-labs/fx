@@ -28,7 +28,8 @@ The walk stops at the CLI side, so an engine file that libfx reaches only
 through a CLI file is not walked, and cutting a crossing removes everything
 libfx reached through it. tests/tla/import_rules/ImportRules.tla states the
 rules these lists feed, and tests/tla/drivers/import_rules/driver.ts checks
-two commits' graphs against it.
+two commits' graphs against it. scripts/zig_imports.py lists the calls it
+reads for the scripts/check-*-boundary.sh checks.
 
 Usage:
   python3 scripts/import_graph.py [<repo-root>]
@@ -44,6 +45,7 @@ import re
 import stat
 import sys
 from collections.abc import Iterable, Iterator, Sequence
+from typing import NamedTuple
 
 LIBFX_ROOTS = ("src/napi_core_main.zig", "src/wasm_core_main.zig")
 CLI_DIRECTORIES = ("src/cli/", "src/core/app/", "src/core/cli/", "src/ui/")
@@ -130,13 +132,13 @@ def string_text(body: str) -> str | None:
     return text.decode("utf-8", "surrogateescape")
 
 
-def call_target(text: str, code: str, at: int, end: int) -> str | None:
-    """The path of the @import call at `at` in `code`, the code of the line
-    that ends at `end` in `text`, with its escapes decoded, or None when it
-    is not a whole call."""
+def read_call(text: str, code: str, at: int, end: int) -> tuple[str, int] | None:
+    """The string of the @import call at `at` in `code`, the code of the line
+    that ends at `end` in `text`, as written between its quotes, and the end
+    of the call's last line in `text`; None when it is not a whole call."""
     match = IMPORT_PATTERN.match(code, at)
     if match:
-        return string_text(match.group(1))
+        return match.group(1), end
     if not IMPORT_PREFIX.fullmatch(code, at):
         return None
     # The call goes on, as zig fmt writes a long one. Each next line that
@@ -153,41 +155,75 @@ def call_target(text: str, code: str, at: int, end: int) -> str | None:
         call += "\n" + more
         match = IMPORT_PATTERN.match(call)
         if match:
-            return string_text(match.group(1))
+            return match.group(1), end
         if not IMPORT_PREFIX.fullmatch(call):
             return None
     return None
 
 
-def import_targets(text: str) -> Iterator[str]:
+class ImportCall(NamedTuple):
+    line: int
+    last_line: int
+    path: str
+
+
+def import_calls(text: str) -> Iterator[ImportCall]:
+    """Every whole @import call in `text`: the line of its @import, the line
+    where it ends, and its path with the string escapes decoded."""
     # A comment, string, or char literal never spans lines in Zig, so only the
     # lines of an @import call need their comments dropped, once for each line.
     first, end, code = 0, -1, ""
+    line, counted = 1, 0
     start = text.find("@import")
     while start >= 0:
         if start > end:
             first = text.rfind("\n", 0, start) + 1
             end = line_end(text, start)
             code = code_text(text[first:end])
+            line += text.count("\n", counted, first)
+            counted = first
         if code.startswith("@import", start - first):
-            target = call_target(text, code, start - first, end)
-            if target and (target.endswith(".zig") or target in BUILD_MODULES):
-                yield target
+            call = read_call(text, code, start - first, end)
+            path = string_text(call[0]) if call else None
+            if path is not None:
+                yield ImportCall(line, line + text.count("\n", end, call[1]), path)
         start = text.find("@import", start + 1)
 
 
+def import_targets(text: str) -> Iterator[str]:
+    """The paths of the calls in `text` that can be edges: a .zig file, or a
+    module that build.zig names."""
+    for call in import_calls(text):
+        if call.path.endswith(".zig") or call.path in BUILD_MODULES:
+            yield call.path
+
+
+def edge_target(path: str, target: str) -> str | None:
+    """The file that `path` imports with the call path `target`: a .zig path
+    resolved against its folder, or a named module's root file. None for a
+    module with no file in src/, such as std."""
+    if target in BUILD_MODULES:
+        return BUILD_MODULES[target]
+    if target.endswith(".zig"):
+        return posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
+    return None
+
+
 class TreeError(Exception):
-    """src/ holds something the reader refuses to read."""
+    """The tree holds something the reader refuses to read."""
 
 
-def zig_files(repo_root: pathlib.Path) -> list[str]:
+def zig_files(repo_root: pathlib.Path, top: str = "src") -> list[str]:
+    """Every .zig file in the folder `top` of `repo_root`, by its path from
+    `repo_root`. Raises TreeError for a symlink, or a .zig name that is not a
+    regular file, in it."""
     # os.walk follows its own top even with followlinks=False, so a symlinked
-    # src is refused before the walk starts.
-    if (repo_root / "src").is_symlink():
-        raise TreeError("not a regular file or folder (a symlink, pipe, or device): src")
+    # top is refused before the walk starts.
+    if (repo_root / top).is_symlink():
+        raise TreeError(f"not a regular file or folder (a symlink, pipe, or device): {top}")
     found: list[str] = []
     refused: list[str] = []
-    for folder, folders, names in os.walk(repo_root / "src"):
+    for folder, folders, names in os.walk(repo_root / top):
         relative = pathlib.Path(folder).relative_to(repo_root).as_posix()
         refused.extend(f"{relative}/{name}" for name in folders if os.path.islink(os.path.join(folder, name)))
         for name in names:
@@ -208,10 +244,7 @@ def import_edges(repo_root: pathlib.Path, files: Sequence[str]) -> list[Edge]:
     for path in files:
         text = (repo_root / path).read_text(encoding="utf-8", errors="replace")
         for target in import_targets(text):
-            if target in BUILD_MODULES:
-                resolved = BUILD_MODULES[target]
-            else:
-                resolved = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
+            resolved = edge_target(path, target)
             if resolved in known:
                 edges.add((path, resolved))
     return sorted(edges)
