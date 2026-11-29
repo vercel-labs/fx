@@ -3041,6 +3041,69 @@ describe("cli: usage", () => {
     },
     TIMEOUT,
   );
+
+  test(
+    "1874_E2: fx usage keeps cached month on failed day-2 refresh and omits updated/fetched_at_ms when uncached month fails",
+    async () => {
+      const yesterday = utcDate(USAGE_NOW_MS - DAY_MS);
+      let failDay2 = false;
+      const fixture = usageFixture("fx-e2e-usage-1874-", {
+        report: (from) => {
+          if (!failDay2) {
+            if (from === yesterday) {
+              return [{ model: "provider/yday", request_count: 1, input_tokens: 10, output_tokens: 5, total_cost: 1.0 }];
+            }
+            if (from === "2026-10-05") {
+              return [{ model: "provider/week-cached", request_count: 5, input_tokens: 50, output_tokens: 20, total_cost: 10.0 }];
+            }
+            if (from === "2026-10-01") {
+              return [{ model: "provider/month-cached", request_count: 15, input_tokens: 150, output_tokens: 60, total_cost: 30.0 }];
+            }
+          } else {
+            if (from === today) {
+              return [{ model: "provider/today", request_count: 2, input_tokens: 10, output_tokens: 5, total_cost: 0.5 }];
+            }
+            return new Response("gateway error", { status: 500 });
+          }
+          return [];
+        },
+      });
+      writeUsageClock(fixture.clock, USAGE_NOW_MS - DAY_MS);
+      const env = { ...fixture.env, AI_GATEWAY_API_KEY: "e2e-usage-key" };
+      const emptyHome = createIsolatedTestHome();
+      try {
+        const seed = await runFx(["usage", "--period", "month"], { env });
+        expect(seed.code).toBe(0);
+        expect(seed.stdout).toContain("provider/month-cached");
+
+        writeUsageClock(fixture.clock, USAGE_NOW_MS);
+        failDay2 = true;
+
+        const cachedJson = await runFx(["usage", "--period", "month", "--json"], { env });
+        expect(cachedJson.code).toBe(1);
+        const cachedParsed = JSON.parse(cachedJson.stdout);
+        expect(cachedParsed.status).toBe("failed");
+        expect(cachedParsed.totals.spend).toBeCloseTo(30.0, 6);
+        expect(cachedParsed.models.map((m: { model: string }) => m.model)).toEqual(["provider/month-cached"]);
+
+        const noCacheEnv = { ...env, HOME: emptyHome };
+        const noCacheText = await runFx(["usage", "--period", "month"], { env: noCacheEnv });
+        expect(noCacheText.code).toBe(1);
+        expect(noCacheText.stdout).not.toContain(", updated ");
+        expect(noCacheText.stdout).toContain("Usage (month, UTC) from AI Gateway\n");
+
+        const noCacheJson = await runFx(["usage", "--period", "month", "--json"], { env: noCacheEnv });
+        expect(noCacheJson.code).toBe(1);
+        const noCacheParsed = JSON.parse(noCacheJson.stdout);
+        expect(noCacheParsed.status).toBe("failed");
+        expect(noCacheParsed.fetched_at_ms).toBeNull();
+      } finally {
+        cleanupIsolatedTestHome(emptyHome);
+        fixture.stop();
+      }
+    },
+    TIMEOUT,
+  );
 });
 
 describe("cli: permissions", () => {
