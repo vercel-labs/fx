@@ -1282,7 +1282,7 @@ fn explainToolboxRun(raw: *anyopaque, arena: Allocator, tool: []const u8) anyerr
     return switch (try lookupToolboxMcpTool(ctx, arena, tool)) {
         .rejected => |why| why,
         .found => arena.print("{f} is available now; run it again with toolbox.", .{model_context_encoding.scalar(tool)}),
-        .missing => if (mcpAccessChanged(ctx))
+        .missing => if (types.isMcpToolName(tool) and mcpAccessChanged(ctx))
             staleViewRefusal(arena, tool)
         else
             arena.print("No tool named {f} is in the toolbox. Use toolbox search to find it.", .{model_context_encoding.scalar(tool)}),
@@ -2028,6 +2028,24 @@ test "a subagent whose MCP view the servers changed under hears why for toolbox 
     rt.mcp_access_changed = null;
     const same = try executeToolCall(rt.context(), arena, .{ .id = "4", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture_echo\",\"kind\":\"tool\"}" });
     try expectContains(same.model_output, "No tool named mcp_fixture_echo is in the toolbox menu.");
+}
+
+test "a subagent whose MCP view the servers changed under names a missing non-MCP tool for toolbox run" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var host: u8 = 0;
+    var rt = TestRuntime{ .mcp_ctx = &host, .mcp_tool_schema = goneMcpSchema, .mcp_access_changed = accessAlwaysChanged };
+    defer rt.deinit(std.testing.allocator);
+
+    const missing_bash = try executeToolCall(rt.context(), arena, .{ .id = "1", .name = "toolbox", .arguments_json = "{\"run\":\"bash\",\"arguments\":{}}" });
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, missing_bash.status);
+    try std.testing.expectEqualStrings("No tool named bash is in the toolbox. Use toolbox search to find it.", missing_bash.model_output);
+
+    const refusal = "mcp__server__tool is not available to this work: " ++ tool_mcp_runtime.servers_changed_reason;
+    const missing_mcp = try executeToolCall(rt.context(), arena, .{ .id = "2", .name = "toolbox", .arguments_json = "{\"run\":\"mcp__server__tool\",\"arguments\":{}}" });
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, missing_mcp.status);
+    try std.testing.expectEqualStrings(refusal, missing_mcp.model_output);
 }
 
 const ContextNoticeSinkState = struct {
