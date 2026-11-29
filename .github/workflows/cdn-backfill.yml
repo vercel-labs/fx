@@ -149,7 +149,7 @@ jobs:
           BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
         run: |
           VERSION="${{ inputs.version }}"
-          echo -n "$VERSION" > /tmp/latest.txt
+          echo -n "$VERSION" > "$RUNNER_TEMP/latest.txt"
           HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
             -X PUT "https://blob.vercel-storage.com/${CDN_BASE}/latest.txt" \
             -H "Authorization: Bearer ${BLOB_READ_WRITE_TOKEN}" \
@@ -157,7 +157,7 @@ jobs:
             -H "x-content-type: text/plain" \
             -H "x-add-random-suffix: 0" \
             -H "x-cache-control-max-age: 60" \
-            --data-binary "@/tmp/latest.txt")
+            --data-binary "@$RUNNER_TEMP/latest.txt")
           if [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then
             echo "Updated latest.txt to $VERSION ($HTTP_CODE)"
           else

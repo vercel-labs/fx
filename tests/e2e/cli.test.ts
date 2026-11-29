@@ -37,6 +37,7 @@ import {
   tokenPassCatalog,
 } from "./tmux-helpers";
 import { onlySessionId, savedSession, savedText, sessionDir } from "./saved-sessions";
+import { PtySession } from "./pty-session";
 import {
   codexBreakdownBody,
   codexProfileBody,
@@ -5790,6 +5791,58 @@ describe("cli: credits", () => {
     TIMEOUT,
   );
 
+  test(
+    "fx ask --model does not wait for a slow credits check before sending the first model request",
+    async () => {
+      const home = createIsolatedTestHome();
+      const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+      let startedAt = 0;
+      let firstRequestMs: number | null = null;
+      const gateway = startDynamicFakeGateway(() => {
+        if (firstRequestMs === null) firstRequestMs = performance.now() - startedAt;
+        return fakeGatewayFinalText("FAST_CREDITS_ASK");
+      }, {
+        usage: (url) => {
+          if (url.pathname !== "/coding-agent/v1/credits") return null;
+          return new Promise<Response>((resolve) => {
+            const timer = setTimeout(() => {
+              pendingTimers.delete(timer);
+              resolve(Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } }));
+            }, 1_500);
+            pendingTimers.add(timer);
+          });
+        },
+      });
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-slow-credits-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+        };
+        startedAt = performance.now();
+        const result = await runFx(
+          ["ask", "--json", "--no-save", "--model", FAKE_GATEWAY_MODEL, "Fast start?"],
+          { env, timeoutMs: TIMEOUT },
+        );
+        expect(result.code, result.stderr).toBe(0);
+        expect(result.stdout).toContain("FAST_CREDITS_ASK");
+        expect(firstRequestMs).not.toBeNull();
+        expect(firstRequestMs!).toBeLessThan(200);
+      } finally {
+        for (const timer of pendingTimers) clearTimeout(timer);
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
   test.skipIf(!HAS_API_KEY)(
     "fx credits --json returns credits JSON or exits non-zero",
     async () => {
@@ -5835,6 +5888,17 @@ describe("cli: replay failures", () => {
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx replay --golden --json treats --json as the golden path value and reports text error on stderr",
+    async () => {
+      const res = await runFx(["replay", "--golden", "--json"]);
+      expect(res.code).toBe(2);
+      expect(res.stdout).toBe("");
+      expect(res.stderr).toContain("fx replay: missing tape path");
     },
     TIMEOUT,
   );
@@ -8382,6 +8446,124 @@ describe("cli: completion", () => {
       rmSync(home, { recursive: true, force: true });
     }
   }, TIMEOUT);
+});
+
+describe.skipIf(process.platform !== "linux")("fx login team picker on a revoked terminal", () => {
+  function startTeamPickerIssuer(armPath: string) {
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const url = new URL(request.url);
+        const issuer = `http://127.0.0.1:${server.port}`;
+        if (url.pathname === "/.well-known/openid-configuration") {
+          return Response.json({
+            issuer,
+            device_authorization_endpoint: `${issuer}/oauth/device`,
+            token_endpoint: `${issuer}/oauth/token`,
+            revocation_endpoint: `${issuer}/oauth/revoke`,
+          });
+        }
+        if (url.pathname === "/oauth/device") {
+          return Response.json({
+            device_code: "picker-device-code",
+            user_code: "TEST-1234",
+            verification_uri: `${issuer}/device`,
+            verification_uri_complete: `${issuer}/device?code=TEST-1234`,
+            expires_in: 300,
+            interval: 1,
+          });
+        }
+        if (url.pathname === "/oauth/token") {
+          return Response.json({
+            access_token: "picker-login-token",
+            refresh_token: "picker-refresh-token",
+            expires_in: 3600,
+            scope: "openid offline_access use:ai-gateway",
+            token_type: "Bearer",
+          });
+        }
+        if (url.pathname === "/v2/teams") {
+          // The terminal fails from here on: the picker's read gets EIO, as a revoked terminal's does.
+          writeFileSync(armPath, "");
+          return Response.json({
+            teams: [
+              { id: "team_alpha", slug: "alpha", name: "Alpha" },
+              { id: "team_beta", slug: "beta", name: "Beta" },
+            ],
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    return {
+      issuerUrl: `http://127.0.0.1:${server.port}`,
+      stop() {
+        server.stop(true);
+      },
+    };
+  }
+
+  test("fx login on a revoked terminal with its output piped ends quietly with 129 and saves no team", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-picker-eio-")));
+    const dir = join(home, "pty");
+    mkdirSync(dir);
+    const library = join(dir, "stdin-eio-linux.so");
+    const built = Bun.spawnSync(["cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", join(import.meta.dirname, "fixtures", "stdin-eio-linux.c"), "-o", library, "-ldl"]);
+    expect(built.stderr.toString()).toBe("");
+    expect(built.exitCode).toBe(0);
+    const arm = join(dir, "stdin-eio.arm");
+    const record = join(dir, "stdin-eio.record");
+    const errPath = join(dir, "fx.stderr");
+    const issuer = startTeamPickerIssuer(arm);
+    // A holder keeps the terminal open, as a shell does, so fx's stdin stays a live terminal until the shim fails it.
+    mkdirSync(join(dir, "holder"));
+    const holder = await PtySession.launch({ bin: "/bin/sleep", args: ["600"], env: {}, cwd: home, dir: join(dir, "holder") });
+    const ttyPath = readFileSync(join(dir, "holder", "tty"), "utf8").trim();
+    const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" login vercel 0<"$2" 2>"$3"', "sh", FX_BIN, ttyPath, errPath], {
+      cwd: home,
+      env: {
+        HOME: home,
+        PATH: "/usr/bin:/bin",
+        TERM: "xterm-256color",
+        FX_HOME: join(home, ".fx"),
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_SOUND: "0",
+        FX_AUTO_UPGRADE: "0",
+        FX_NO_OPEN_BROWSER: "1",
+        FX_OAUTH_CLIENT_ID: "test-client",
+        FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+        LD_PRELOAD: library,
+        FX_STDIN_EIO_ARM: arm,
+        FX_STDIN_EIO_RECORD: record,
+      },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      fx.kill("SIGKILL");
+    }, 45_000);
+    try {
+      const exitCode = await fx.exited;
+      const stdout = await new Response(fx.stdout).text();
+      expect(timedOut).toBe(false);
+      expect(exitCode).toBe(129);
+      expect(readFileSync(errPath, "utf8")).toBe("");
+      const passes = readFileSync(record, "utf8");
+      expect(passes).toContain("readv-eio");
+      expect(passes).toContain("isatty-0");
+      expect(stdout).toContain("Team [1]: ");
+      expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+    } finally {
+      clearTimeout(timer);
+      await holder.dispose();
+      issuer.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 60_000);
 });
 
 describe("fx login Token Pass status", () => {

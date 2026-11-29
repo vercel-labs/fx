@@ -309,7 +309,7 @@ jobs:
           # fx installs a dev build only when this number is higher.
           BUILD=$(git rev-list --count --first-parent "$RELEASE_SHA")
           jq -n --arg version "$VERSION" --arg commit "$RELEASE_SHA" --argjson build "$BUILD" \
-            '{version: $version, commit: $commit, build: $build}' > /tmp/dev.json
+            '{version: $version, commit: $commit, build: $build}' > "$RUNNER_TEMP/dev.json"
 
           HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
             -X PUT "https://blob.vercel-storage.com/cli/dev.json" \
@@ -318,7 +318,7 @@ jobs:
             -H "x-content-type: application/json" \
             -H "x-add-random-suffix: 0" \
             -H "x-cache-control-max-age: 60" \
-            --data-binary "@/tmp/dev.json")
+            --data-binary "@$RUNNER_TEMP/dev.json")
           echo "Updated dev.json to ${RELEASE_SHA} ($HTTP_CODE)"
           if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
             echo "::error::Failed to update dev.json ($HTTP_CODE)"

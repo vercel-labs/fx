@@ -2578,7 +2578,7 @@ fn runNonInteractiveWithDeps(
             const upgrade_runtime = @import("../upgrade/upgrade_runtime.zig");
             var rejected_channel: ?[]const u8 = null;
             const opts = parseUpgradeArgs(rest, &rejected_channel) catch |err| {
-                if (rejected_channel) |value| if (!argsContainJson(rest)) {
+                if (rejected_channel) |value| if (!argsContainJson(.upgrade, rest)) {
                     const line = try alloc.print("fx upgrade: invalid value for --channel: {f}\n", .{text_utils.terminalSafe(value)});
                     defer alloc.free(line);
                     try writeStderr(deps, line);
@@ -2668,13 +2668,13 @@ fn runNonInteractiveWithDeps(
             var problem: ?[]const u8 = null;
             const opts = cli_config.parseArgs(rest, &unknown_key, &problem) catch |err| {
                 if (problem) |text| {
-                    if (argsContainJson(rest)) {
+                    if (argsContainJson(.config, rest)) {
                         try writeJsonCommandFailure(alloc, deps, "config", err, text);
                         return usage_failure;
                     }
                     try writeStderrLine(alloc, deps, "fx config: {s}\n", text);
                 }
-                if (!argsContainJson(rest)) {
+                if (!argsContainJson(.config, rest)) {
                     if (unknown_key) |part| {
                         const message = try settings_messages.formatUnknownPath(alloc, part);
                         defer alloc.free(message);
@@ -3624,7 +3624,7 @@ const DepsWriter = struct {
             .stderr => writeStderr(self.deps, bytes),
         };
         written catch |err| {
-            self.failure = err;
+            if (!self.hungUp()) self.failure = err;
             return error.WriteFailed;
         };
     }
@@ -3664,6 +3664,24 @@ test "a deps writer whose pipe broke is not a hang-up" {
     var writer: DepsWriter = .init(.{ .write_stdout = writeStdoutBrokenPipe }, .stdout, &buffer);
     try std.testing.expectError(error.WriteFailed, writer.emit("hello"));
     try std.testing.expect(!writer.hungUp());
+}
+
+var deps_writer_calls: usize = 0;
+
+fn writeStdoutHangUpThenBrokenPipe(_: ?*anyopaque, _: []const u8) anyerror!void {
+    deps_writer_calls += 1;
+    if (deps_writer_calls == 1) return error.TerminalHungUp;
+    return error.BrokenPipe;
+}
+
+test "a deps writer keeps a hang-up when a later write breaks" {
+    deps_writer_calls = 0;
+    var buffer: [64]u8 = undefined;
+    var writer: DepsWriter = .init(.{ .write_stdout = writeStdoutHangUpThenBrokenPipe }, .stdout, &buffer);
+    try std.testing.expectError(error.WriteFailed, writer.emit("hello"));
+    try std.testing.expectError(error.WriteFailed, writer.emit("again"));
+    try std.testing.expectEqual(@as(usize, 2), deps_writer_calls);
+    try std.testing.expect(writer.hungUp());
 }
 
 const McpCliAuthorization = struct {
@@ -3733,7 +3751,7 @@ fn writeUsageOrJsonError(
     err: anyerror,
     args: anytype,
 ) !void {
-    if (argsContainJson(args)) {
+    if (argsContainJson(usage_kind, args)) {
         if (try flagProblem(alloc, usage_kind, args)) |problem| {
             defer alloc.free(problem);
             return writeJsonCommandFailure(alloc, deps, output_kind, err, problem);
@@ -3849,7 +3867,7 @@ fn writeWorkspaceCommandError(
     args: []const [:0]const u8,
     err: anyerror,
 ) !void {
-    if (!argsContainJson(args)) {
+    if (!argsContainJson(.workspace, args)) {
         if (output_contracts.workspaceErrorMessage(err)) |message| {
             try writeStderr(deps, "fx workspace: ");
             try writeStderr(deps, message);
@@ -3883,7 +3901,7 @@ fn writeWorkspaceIndeterminateError(
         .previous => "settings durability is uncertain; reloaded settings match the previous state, so the update was not applied",
         .unconfirmed => "settings durability is uncertain; reloaded settings match neither the requested nor previous state",
     };
-    if (!argsContainJson(args)) {
+    if (!argsContainJson(.workspace, args)) {
         try writeStderr(deps, "fx workspace: ");
         try writeStderr(deps, message);
         try writeStderr(deps, "\n");
@@ -3898,11 +3916,21 @@ fn writeWorkspaceIndeterminateError(
     try writeJsonLine(deps, out.writer.buffered());
 }
 
-fn argsContainJson(args: anytype) bool {
-    for (args) |arg| {
-        if (std.mem.eql(u8, arg, "--json")) return true;
-    }
-    return false;
+fn argsContainJson(kind: TopLevelKind, args: []const [:0]const u8) bool {
+    const docs = parsedOptions(kind) orelse return false;
+    return cli_flags.hasJsonFlag(switch (kind) {
+        .session, .config => .initDashOperands(docs, args),
+        else => .init(docs, args),
+    });
+}
+
+test "argsContainJson uses cli_flags and skips flag values and operands after --" {
+    try std.testing.expect(!argsContainJson(.upgrade, &.{ "--channel", "--json" }));
+    try std.testing.expect(argsContainJson(.upgrade, &.{ "--channel", "dev", "--json" }));
+    try std.testing.expect(!argsContainJson(.upgrade, &.{ "--", "--json" }));
+    try std.testing.expect(!argsContainJson(.sessions, &.{ "--cursor", "--json" }));
+    try std.testing.expect(argsContainJson(.config, &.{ "list", "--json" }));
+    try std.testing.expect(!argsContainJson(.config, &.{ "set", "model", "--", "--json" }));
 }
 
 fn workflowLanguagePlaceholder() types.ConversationLanguage {

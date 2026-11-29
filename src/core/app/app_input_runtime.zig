@@ -330,7 +330,7 @@ pub fn Runtime(comptime App: type) type {
                             if (!intent.extend_selection and
                                 app.input_runtime.edit_state.selectionRange() == null)
                             {
-                                if (!composerBorrowedForPicker(app) and !agent.stream.active and try provider_picker_rt.stepBack(app)) {
+                                if (!paste_rt.composerBorrowedAsQuery(app) and !agent.stream.active and try provider_picker_rt.stepBack(app)) {
                                     app.shell.render_requests.request(.footer);
                                     return;
                                 }
@@ -348,7 +348,7 @@ pub fn Runtime(comptime App: type) type {
                             // Enter on the highlighted row. Only from the end
                             // of the text, so Right keeps moving the cursor
                             // while editing.
-                            if (!composerBorrowedForPicker(app) and
+                            if (!paste_rt.composerBorrowedAsQuery(app) and
                                 !intent.extend_selection and
                                 app.input_runtime.edit_state.selectionRange() == null and
                                 !agent.stream.active and
@@ -601,7 +601,7 @@ pub fn Runtime(comptime App: type) type {
                     }
                 },
                 .insert_newline => {
-                    if (commandSkillsMenuActive(app) or modelMenuActive(app) or sessionMenuActive(agent) or usageMenuActive(app) or app.input_runtime.effort_menu.active) return;
+                    if (commandSkillsMenuActive(app) or modelMenuActive(app) or sessionMenuActive(agent) or usageMenuActive(app) or app.input_runtime.effort_menu.active or mcpHostMenuActive(app)) return;
                     dismissActiveMenusThenRedraw(app, agent);
                     switch (try insertComposerSliceBounded(app, agent, "\n", max_input_len, false)) {
                         .inserted => app.shell.render_requests.request(.footer),
@@ -1277,7 +1277,7 @@ pub fn Runtime(comptime App: type) type {
                         runtime_profile.allows(App, .durable_sessions))
                     {
                         const screen_agent = agents.screenAgentOf(app);
-                        if (settingsMenuActive(app) or helpMenuActive(app) or skillsMenuActive(app) or modelMenuActive(app) or usageMenuActive(app)) return .done;
+                        if (settingsMenuActive(app) or helpMenuActive(app) or skillsMenuActive(app) or modelMenuActive(app) or usageMenuActive(app) or mcpHostMenuActive(app)) return .done;
                         if (forkMenuActive(screen_agent)) {
                             debug_trace.logf("input", "open_all_sessions ignored reason=fork_menu_active", .{});
                             return .done;
@@ -1593,10 +1593,10 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                     } else if (try cycleUsageMenuPeriod(app, 1)) {
                         app.shell.render_requests.request(.footer);
-                    } else if (app.input_runtime.effort_menu.active) {
-                        // The open `/effort` menu owns Tab, as the `/model`
-                        // menu does. It has no tabs, and its query is never a
-                        // command to complete.
+                    } else if (app.input_runtime.effort_menu.active or mcpHostMenuActive(app)) {
+                        // The open `/effort` and `/mcp` menus own Tab, as the
+                        // `/model` menu does. They have no tabs, and their
+                        // queries are never commands to complete.
                     } else if (picker_state.isBareModelCommandAtCursor(&app.input_runtime.edit_state)) {
                         try completion_rt.openCurrentModelPicker(app);
                     } else if (picker_state.isBareEffortCommandAtCursor(&app.input_runtime.edit_state)) {
@@ -2369,7 +2369,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// The `/mcp` menu.
         fn mcpHostMenuActive(app: *App) bool {
-            if (comptime !@hasDecl(App, "mcpHostMenuKey")) return false;
+            if (comptime !@hasField(App, "mcp") or !@hasDecl(@TypeOf(app.mcp), "hostMenuActive")) return false;
             return app.mcp.hostMenuActive();
         }
 
@@ -2648,7 +2648,7 @@ pub fn Runtime(comptime App: type) type {
         /// catalog, then the inline effort and fast stages. Once neither owns
         /// it (a model was applied, Esc dismissed a stage, or an edit left the
         /// `/model` query), the stashed draft comes back.
-        fn settleModelPickerDraft(app: *App) void {
+        pub fn settleModelPickerDraft(app: *App) void {
             settleCardModelPickerDraft(app);
             if (app.input_runtime.model_picker_draft == null) return;
             if (modelMenuActive(app) or completion_rt.hasModelQuery(app)) return;
@@ -3237,7 +3237,7 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        fn syncCatalogMenus(app: *App, agent: *AppAgent) void {
+        pub fn syncCatalogMenus(app: *App, agent: *AppAgent) void {
             syncAgentsMenu(app);
             syncSettingsMenu(app);
             syncHelpMenu(app);
@@ -3649,17 +3649,6 @@ pub fn Runtime(comptime App: type) type {
             if (app.input_runtime.workspace_menu.active) {
                 app.input_runtime.workspace_menu.close();
                 return true;
-            }
-            return false;
-        }
-
-        // `composerBorrowedAsQuery` omits the Ctrl+X agent list, which also
-        // borrows the composer as its search box (`agents_menu.draft`), so Right
-        // stays on cursor movement while the list is open.
-        fn composerBorrowedForPicker(app: *App) bool {
-            if (paste_rt.composerBorrowedAsQuery(app)) return true;
-            if (comptime @hasField(App, "instances")) {
-                if (app.instances.agents_menu.open) return true;
             }
             return false;
         }
@@ -9268,6 +9257,57 @@ test "FXC-2023 T4: Right arrow under /mcp menu moves cursor without inserting in
     try std.testing.expectEqualStrings("explain /he", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual("explain /he".len, app.input_runtime.edit_state.cursor);
     try std.testing.expect(app.mcp.hostMenuActive());
+}
+
+test "FXC-2079 T1: Tab under /mcp menu keeps filter text without running inline completions" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.mcp.host_menu_active = true;
+
+    try feedRoutingBytes(&app, "/he");
+    try std.testing.expectEqualStrings("/he", app.input_runtime.edit_state.input.items);
+
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try std.testing.expectEqualStrings("/he", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.mcp.hostMenuActive());
+}
+
+test "FXC-2079 T2: insert_newline under /mcp menu stays a no-op like other catalog menus" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.mcp.host_menu_active = true;
+
+    try feedRoutingBytes(&app, "abc");
+    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .insert_newline, .insert_newline, null, null, false, 4096);
+    try std.testing.expectEqualStrings("abc", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.mcp.hostMenuActive());
+}
+
+test "FXC-2079 T3: open_all_sessions under /mcp menu stays a no-op like other catalog menus" {
+    const alloc = std.testing.allocator;
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.mcp.host_menu_active = true;
+
+        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, 4096);
+        try std.testing.expect(!app.agent().session_persistence.session_picker.active);
+        try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
+        try std.testing.expect(app.mcp.hostMenuActive());
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.mcp.host_menu_active = true;
+
+        try feedRoutingBytes(&app, "abc");
+        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, 4096);
+        try std.testing.expect(!app.agent().session_persistence.session_picker.active);
+        try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
+        try std.testing.expect(app.mcp.hostMenuActive());
+    }
 }
 
 test "app_input_runtime usage dashboard preserves a stashed draft across search and clears search on Ctrl+C" {
