@@ -680,7 +680,7 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForReplyAndTurnEnd("STORY_BAD_REQUEST", TIMEOUT);
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Read it again.");
-    await session.waitForText("The readme says hello.", TIMEOUT);
+    const livePane = await session.waitForReplyAndTurnEnd("The readme says hello.", TIMEOUT);
 
     const expectReadUnderMessage = (lines: string[]) => {
       const message = lines.findIndex((line) => line.includes("Read it again."));
@@ -694,7 +694,7 @@ test.skipIf(!tmuxAvailable())(
       // The later read shows under the message that asked for it.
       expect(lines.slice(message + 1)).toContain("● Read README.md");
     };
-    expectReadUnderMessage(paneLines(await session.waitForComposer(TIMEOUT)));
+    expectReadUnderMessage(paneLines(livePane));
 
     // The message is saved as steering, which resumes as a user message.
     await session.kill();
@@ -1493,8 +1493,7 @@ test.skipIf(!tmuxAvailable())(
     start.release();
     await rowFrames(session, (pane) => pane.includes("SCOUT_STARTED"), started);
     openFirstReply();
-    await session.waitForText("REPORT_READ_1", TIMEOUT);
-    await session.waitForComposer(TIMEOUT);
+    await session.waitForReplyAndTurnEnd("REPORT_READ_1", TIMEOUT);
     const startRows = started.flat().filter((line) => line.includes("scout"));
     expect(new Set(startRows)).toEqual(new Set(["● Starting scout", "● Started scout"]));
     expect(started.at(-1)).toContain("● Started scout");
@@ -1527,7 +1526,7 @@ test.skipIf(!tmuxAvailable())(
     const firstMessaged = messaged.findIndex((frame) => frame.some((line) => line.includes("Messaged scout")));
     expect(firstMessaged).toBeGreaterThan(0);
     expect(messaged.slice(firstMessaged).some((frame) => frame.some((line) => line.includes("Messaging scout")))).toBe(false);
-    const finalPane = paneLines(await session.waitForComposer(TIMEOUT));
+    const finalPane = paneLines(await session.waitForReplyAndTurnEnd("AGAIN_DONE", TIMEOUT));
     const finalGroup = group(finalPane, /^● Messaged a subagent, ran a command ✓$/);
     expect(treeRows(finalGroup)).toEqual(["├ Ran sh check.sh status", "├ Messaged scout", "└ Waited for scout"]);
     const liveRows = finalPane.filter((line) => /^(●|├|└) /.test(line));
@@ -1589,12 +1588,10 @@ test.skipIf(!tmuxAvailable())(
 
     await session.sendText("START_BOTH");
     await session.waitForText("beta finished", TIMEOUT);
-    await session.waitForText("REPORT_SEEN", TIMEOUT);
-    await session.waitForComposer(TIMEOUT);
+    await session.waitForReplyAndTurnEnd("REPORT_SEEN", TIMEOUT);
 
     await session.sendText("BATCH_CLOSE");
-    await session.waitForText("CLOSED_BOTH", TIMEOUT);
-    const closePane = paneLines(await session.waitForComposer(TIMEOUT));
+    const closePane = paneLines(await session.waitForReplyAndTurnEnd("CLOSED_BOTH", TIMEOUT));
     const closeGroup = group(closePane, /^● Used subagents, read a file$/);
     expect(treeRows(closeGroup)).toEqual(["├ Read main.ts", "└ Closed alpha, beta"]);
 
@@ -1658,8 +1655,7 @@ test.skipIf(!tmuxAvailable())(
 
     await session.sendText("CONFLICT_CLOSE");
     await session.waitForText("alpha finished", TIMEOUT);
-    await session.waitForText("REPORT_SEEN", TIMEOUT);
-    const live = await session.waitForComposer(TIMEOUT);
+    const live = await session.waitForReplyAndTurnEnd("REPORT_SEEN", TIMEOUT);
     expect(live).toContain("Couldn't close alpha");
     expect(live).toContain("Started alpha");
     expect(live).not.toContain("2nd try");

@@ -96,7 +96,7 @@ fn writeUnsupportedThinkingLevelMessage(
         count += 1;
     }
     if (count == 0) {
-        try writer.writeAll("; model is not in the Gemini catalog");
+        try writer.writeAll("; model has no known thinking levels");
     }
 }
 
@@ -165,7 +165,7 @@ pub fn selectEndpointForRoute(alloc: Allocator, route: Route, override_url: ?[]c
 
 /// The model list URL for one page; both routes list models at the same
 /// path. `page_token` is percent-encoded. Caller owns the returned URL.
-pub fn selectModelsUrl(alloc: Allocator, override_url: ?[]const u8, page_token: ?[]const u8) ![]u8 {
+fn selectModelsUrl(alloc: Allocator, override_url: ?[]const u8, page_token: ?[]const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     out.writer.print("{s}{s}?pageSize={d}", .{ try selectBaseUrl(override_url), models_path, models_page_size }) catch return error.OutOfMemory;
@@ -1073,6 +1073,9 @@ test "a model only the live list names sends no thinking level on auto and refus
         error.UnsupportedGoogleThinkingLevel,
         resolveThinkingLevel("gemini-3.8-flash", types.ReasoningEffort.literal("high")),
     );
+    const msg = try unsupportedThinkingLevelMessage(alloc, "gemini-3.8-flash", types.ReasoningEffort.literal("high"));
+    defer alloc.free(msg);
+    try std.testing.expectEqualStrings("gemini-3.8-flash does not support reasoning effort \"high\"; model has no known thinking levels", msg);
 }
 
 test "the model list URL asks for one full page and percent-encodes the page token" {

@@ -1486,6 +1486,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(App, "model_choice_target")) return;
             if (app.model_choice_target == null) return;
             if (modelPickerHolds(app)) return;
+            if (comptime @hasField(App, "hook_gate")) {
+                if (app.hook_gate.holdsPickerChoice()) return;
+            }
             app.model_choice_target = null;
             // The person left the picker without a choice: the card comes
             // back, and so does the draft the picker borrowed the composer for.
@@ -2411,16 +2414,16 @@ pub fn Runtime(comptime App: type) type {
         pub fn anyStashedDraft(app: *const App) bool {
             if (comptime @hasField(App, "instances")) {
                 if (app.instances.agents_menu.draft) |*draft| {
-                    if (draft.hasDraft()) return true;
+                    if (draft.holdsInput()) return true;
                 }
             }
             if (comptime @hasField(App, "main_screen")) {
-                if (app.main_screen.draft.hasDraft()) return true;
+                if (app.main_screen.draft.holdsInput()) return true;
             }
             if (comptime @hasField(App, "child_agents")) {
                 for (app.child_agents.items) |child| {
                     if (comptime @hasField(@TypeOf(child.*), "screen")) {
-                        if (child.screen.draft.hasDraft()) return true;
+                        if (child.screen.draft.holdsInput()) return true;
                     }
                 }
             }
@@ -4546,17 +4549,23 @@ test "the cancel a run's wait repeats ends the question that run waits on" {
 
     var answered = std.atomic.Value(bool).init(false);
     var returned: std.Io.Event = .unset;
-    const asker = try std.Thread.spawn(.{}, Side.ask, .{ &worker, &entries, &answered, &returned });
     var outcome: agents.ChildRunCompletion.Outcome = .completed;
-    const waiter = try std.Thread.spawn(.{}, Side.wait, .{ &completion, &cancel, &worker, &outcome });
-    const opened = Side.questionOpens(&worker);
-    cancel.store(true, .seq_cst);
-    const ended = opened and testing_event.setInTime(&returned);
-    // A question that stayed open is released, so the test fails instead of hanging.
-    if (!ended) worker.requestStop();
-    completion.finish(.cancelled);
-    waiter.join();
-    asker.join();
+    var opened = false;
+    var ended = false;
+    // Both threads join once when this block ends, so a failing assertion below
+    // cannot join one twice.
+    {
+        const asker = try std.Thread.spawn(.{}, Side.ask, .{ &worker, &entries, &answered, &returned });
+        defer asker.join();
+        const waiter = try std.Thread.spawn(.{}, Side.wait, .{ &completion, &cancel, &worker, &outcome });
+        defer waiter.join();
+        opened = Side.questionOpens(&worker);
+        cancel.store(true, .seq_cst);
+        ended = opened and testing_event.setInTime(&returned);
+        // A question that stayed open is released, so the test fails instead of hanging.
+        if (!ended) worker.requestStop();
+        completion.finish(.cancelled);
+    }
     try std.testing.expect(opened);
     try std.testing.expect(ended);
     try std.testing.expect(!answered.load(.acquire));

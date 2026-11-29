@@ -1381,22 +1381,18 @@ pub const Runtime = struct {
     pub const cancel_poll: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } };
 
     /// For a runtime that finishes only once its tree is quiet, as `fx ask`
-    /// does: blocks until mail is queued for `worker`, nothing in this host
-    /// can still post, or `worker` is stopped. A child posts its report
-    /// before it stops counting as working, so `quiet` never leaves one
-    /// behind.
-    /// A set `cancel` stops it too. It is rechecked every `cancel_poll`, so
-    /// a signal handler may set it without waking anything.
-    /// `ask_unanswered` is true for callers that settle unanswered approvals
-    /// when main's turn ends (`fx ask` refuses them as `Fallback`, and ACP
-    /// asks the client as `AskClient` in
-    /// `tests/tla/subagent/ParentApproval.tla`): when the only work left is
-    /// noted approval requests, returns `.approvals_unanswered`.
+    /// and `fx acp` do: blocks until mail is queued for `worker`, nothing in
+    /// this host can still post, `worker` is stopped, or the only work left is
+    /// noted approval requests (`fx ask` refuses them as `Fallback`, and ACP
+    /// asks the client as `AskClient` in `tests/tla/subagent/ParentApproval.tla`).
+    /// A child posts its report before it stops counting as working, so `quiet`
+    /// never leaves one behind. A set `cancel` stops it too. It is rechecked
+    /// every `cancel_poll`, so a signal handler may set it without waking
+    /// anything.
     pub fn awaitMailOrQuiet(
         self: *Runtime,
         worker: *worker_runtime.WorkerRuntime,
         cancel: ?*const std.atomic.Value(bool),
-        ask_unanswered: bool,
     ) TreeWake {
         self.setWaiter(worker);
         defer self.setWaiter(null);
@@ -1406,14 +1402,10 @@ pub const Runtime = struct {
             if (!self.anyWorking()) return .quiet;
             // The registry check is cheap and the phase read loads the state
             // store, so the cheap one decides first.
-            if (ask_unanswered and self.approvals.allPendingNoted(self.root_id) and self.onlyApprovalWaits()) return .approvals_unanswered;
-            // With unanswered checks on, the timed wait is the wake: the mark
-            // after `PostNote` wakes nobody, and each re-check finds it
-            // (`ParentApproval.tla` `Wake`).
-            const wake = if (cancel != null or ask_unanswered)
-                worker.waitForPostOrNudgeTimeout(cancel_poll) orelse continue
-            else
-                worker.waitForPostOrNudge();
+            if (self.approvals.allPendingNoted(self.root_id) and self.onlyApprovalWaits()) return .approvals_unanswered;
+            // The timed wait is the wake: the mark after `PostNote` wakes
+            // nobody, and each re-check finds it (`ParentApproval.tla` `Wake`).
+            const wake = worker.waitForPostOrNudgeTimeout(cancel_poll) orelse continue;
             switch (wake) {
                 .posted => return .mail,
                 .nudged => continue,
@@ -1497,47 +1489,13 @@ pub const Runtime = struct {
                 break :blk pending.child_id;
             };
 
-            if (cancel) |flag| if (flag.load(.seq_cst)) {
-                cancelled = true;
-            };
-
-            var decision: types.ToolPermissionDecision = .once;
-            var feedback: ?[]const u8 = null;
-            var reason_tag: []const u8 = "allow";
-            if (cancelled) {
-                decision = .deny;
-                feedback = unanswered_cancelled_approval_feedback;
-                reason_tag = "cancelled";
-            } else {
-                const denial = check.check_fn(check.context, a, agent, pending.call) catch |err| blk: {
-                    if (err == error.Cancelled or (if (cancel) |flag| flag.load(.seq_cst) else false)) {
-                        cancelled = true;
-                        reason_tag = "cancelled";
-                        break :blk unanswered_cancelled_approval_feedback;
-                    }
-                    debug_trace.logf("subagent", "unanswered approval check failed agent={s} err={s}", .{ agent, @errorName(err) });
-                    reason_tag = "check_error";
-                    break :blk unchecked_approval_feedback;
-                };
-                if (cancel) |flag| if (flag.load(.seq_cst)) {
-                    cancelled = true;
-                };
-                if (denial) |why| {
-                    decision = .deny;
-                    feedback = if (cancelled) unanswered_cancelled_approval_feedback else why;
-                    if (cancelled) reason_tag = "cancelled" else if (std.mem.eql(u8, reason_tag, "allow")) reason_tag = "deny";
-                } else if (cancelled) {
-                    decision = .deny;
-                    feedback = unanswered_cancelled_approval_feedback;
-                    reason_tag = "cancelled";
-                }
-            }
+            const outcome = decideUnansweredApproval(cancel, &cancelled, check, a, agent, pending.call);
 
             const resolution = self.approvals.resolve(
                 pending.request_id,
                 pending.child_id,
-                decision,
-                feedback,
+                outcome.decision,
+                outcome.feedback,
                 io_mod.milliTimestamp(),
             ) catch |err| switch (err) {
                 error.RequestNotFound => {
@@ -1553,7 +1511,7 @@ pub const Runtime = struct {
             switch (resolution) {
                 .accepted => {
                     answered += 1;
-                    debug_trace.eventf("mailbox", "approvals_asked_unanswered", .{}, "owner={s} agent={s} decision={s} reason={s}", .{ self.ownerName(), agent, @tagName(decision), reason_tag });
+                    debug_trace.eventf("mailbox", "approvals_asked_unanswered", .{}, "owner={s} agent={s} decision={s} reason={s}", .{ self.ownerName(), agent, @tagName(outcome.decision), outcome.reason_tag });
                 },
                 .rejected => {
                     gone += 1;
@@ -1562,6 +1520,49 @@ pub const Runtime = struct {
             }
         }
         return answered + gone;
+    }
+
+    const UnansweredDecision = struct {
+        decision: types.ToolPermissionDecision,
+        feedback: ?[]const u8,
+        reason_tag: []const u8,
+    };
+
+    fn decideUnansweredApproval(
+        cancel: ?*const std.atomic.Value(bool),
+        cancelled: *bool,
+        check: UnansweredApprovalCheck,
+        arena: Allocator,
+        agent: []const u8,
+        call: types.ToolCall,
+    ) UnansweredDecision {
+        if (cancel) |flag| if (flag.load(.seq_cst)) {
+            cancelled.* = true;
+        };
+        if (cancelled.*) {
+            return .{ .decision = .deny, .feedback = unanswered_cancelled_approval_feedback, .reason_tag = "cancelled" };
+        }
+        var reason_tag: []const u8 = "allow";
+        const denial = check.check_fn(check.context, arena, agent, call) catch |err| blk: {
+            if (err == error.Cancelled or (if (cancel) |flag| flag.load(.seq_cst) else false)) {
+                cancelled.* = true;
+                reason_tag = "cancelled";
+                break :blk unanswered_cancelled_approval_feedback;
+            }
+            debug_trace.logf("subagent", "unanswered approval check failed agent={s} err={s}", .{ agent, @errorName(err) });
+            reason_tag = "check_error";
+            break :blk unchecked_approval_feedback;
+        };
+        if (cancel) |flag| if (flag.load(.seq_cst)) {
+            cancelled.* = true;
+        };
+        if (cancelled.*) {
+            return .{ .decision = .deny, .feedback = unanswered_cancelled_approval_feedback, .reason_tag = "cancelled" };
+        }
+        if (denial) |why| {
+            return .{ .decision = .deny, .feedback = why, .reason_tag = if (std.mem.eql(u8, reason_tag, "allow")) "deny" else reason_tag };
+        }
+        return .{ .decision = .once, .feedback = null, .reason_tag = reason_tag };
     }
 
     /// How trace lines name this host's owner: `main` for a root host, as the
@@ -3352,14 +3353,15 @@ pub const Runtime = struct {
         agent: []const u8,
         child_id: ?[]const u8,
         err: anyerror,
-    ) void {
+    ) Allocator.Error!void {
         if (state.first_err == null) state.first_err = err;
         debug_trace.logf(
             "mailbox",
             "close failed child={s} agent={s} err={s}",
             .{ child_id orelse "unknown", agent, @errorName(err) },
         );
-        writer.print("The close of {s} failed, so it is still open.\n", .{agent}) catch return;
+        // An allocating writer fails only when it cannot grow.
+        writer.print("The close of {s} failed, so it is still open.\n", .{agent}) catch return error.OutOfMemory;
         state.lines_written += 1;
     }
 
@@ -3399,10 +3401,8 @@ pub const Runtime = struct {
                 state.any_not_saved = true;
                 return;
             },
-            else => {
-                recordBatchCloseError(writer, state, agent, id, err);
-                return;
-            },
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return recordBatchCloseError(writer, state, agent, id, err),
         };
         const closed = closed_opt orelse {
             try recordBatchNotOpen(writer, state, agent);
@@ -3455,7 +3455,7 @@ pub const Runtime = struct {
                 // Once close_fn closed the child, never report it as failed/open.
                 if (state.closed_count > closed_before) return error.OutOfMemory;
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                recordBatchCloseError(&out.writer, &state, agent, null, err);
+                try recordBatchCloseError(&out.writer, &state, agent, null, err);
             };
         }
 
@@ -4275,9 +4275,7 @@ pub const Runtime = struct {
         return .{
             .success = result.ok,
             .pending = result.pending,
-            .body = model_contract.encodeResultAlloc(alloc, result) catch |err| switch (err) {
-                error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
-            },
+            .body = try model_contract.encodeResultAlloc(alloc, result),
         };
     }
 
@@ -10901,10 +10899,20 @@ fn modelOverrideFailureMessage(
     comptime kind: enum { ambiguous, unknown },
     raw_model: []const u8,
     candidates: []const []const u8,
-) ![]u8 {
+) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    const writer = &out.writer;
+    // An allocating writer fails only when it cannot grow.
+    writeModelOverrideFailureMessage(&out.writer, kind, raw_model, candidates) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+fn writeModelOverrideFailureMessage(
+    writer: *std.Io.Writer,
+    comptime kind: anytype,
+    raw_model: []const u8,
+    candidates: []const []const u8,
+) std.Io.Writer.Error!void {
     switch (kind) {
         .ambiguous => {
             try writer.print("model override '{s}' matches multiple catalog models: ", .{raw_model});
@@ -10929,7 +10937,6 @@ fn modelOverrideFailureMessage(
             try writer.writeAll(" Run `fx models ls --json` to list the exact IDs, or omit model to inherit the parent's model.");
         },
     }
-    return out.toOwnedSlice();
 }
 
 /// Resolves the defaults used to seed a new child session. When the override
@@ -13543,7 +13550,7 @@ test "the waiting loop answers the fallback after a request is marked noted" {
     var done: std.Io.Event = .unset;
     const Runner = struct {
         fn run(rt: *Runtime, w: *worker_runtime.WorkerRuntime, c: *std.atomic.Value(bool), out: *?Runtime.TreeWake, event: *std.Io.Event) void {
-            out.* = rt.awaitMailOrQuiet(w, c, true);
+            out.* = rt.awaitMailOrQuiet(w, c);
             event.set(io_mod.getIo());
         }
     };
@@ -14564,4 +14571,109 @@ test "batch close propagates roster error when closed_count is zero" {
     const status = try callTool(runtime, arena, .{ .status = .{} }, "call-2", null);
     try expectBodyHas(status, "alpha");
     try std.testing.expect(std.mem.find(u8, status, "Closed") == null);
+}
+
+test "FXC-1882: recordBatchCloseError propagates OutOfMemory on writer failure instead of dropping line" {
+    const alloc = testing_allocator.no_resize;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "beta", .message = "two" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+
+    const StubFailClose = struct {
+        fn close(rt: *Runtime, child_id: []const u8, by: Runtime.CloseBy) anyerror!?Runtime.Closed {
+            _ = rt;
+            _ = child_id;
+            _ = by;
+            return error.Unexpected;
+        }
+    };
+
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    var out: std.Io.Writer.Allocating = .init(failing.allocator());
+    defer out.deinit();
+    var direct_state: Runtime.BatchCloseState = .{};
+    try std.testing.expectError(
+        error.OutOfMemory,
+        runtime.closeManyAgent(arena, "beta", &out.writer, &direct_state, StubFailClose.close),
+    );
+    try std.testing.expectEqual(@as(usize, 0), direct_state.lines_written);
+}
+
+test "FXC-1882: closeManyAgent and closeManyWith propagate close_fn OutOfMemory" {
+    const alloc = testing_allocator.no_resize;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "alpha", .message = "one" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+
+    const StubOomClose = struct {
+        fn close(rt: *Runtime, child_id: []const u8, by: Runtime.CloseBy) anyerror!?Runtime.Closed {
+            _ = rt;
+            _ = child_id;
+            _ = by;
+            var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+            _ = try failing.allocator().alloc(u8, 32);
+            unreachable;
+        }
+    };
+
+    var direct_out: std.Io.Writer.Allocating = .init(arena);
+    var direct_state: Runtime.BatchCloseState = .{};
+    try std.testing.expectError(
+        error.OutOfMemory,
+        runtime.closeManyAgent(arena, "alpha", &direct_out.writer, &direct_state, StubOomClose.close),
+    );
+    try std.testing.expectError(
+        error.OutOfMemory,
+        runtime.closeManyWith(arena, &.{"alpha"}, StubOomClose.close),
+    );
+}
+
+test "FXC-1882: modelOverrideFailureMessage returns OutOfMemory instead of WriteFailed on writer OOM" {
+    const alloc = testing_allocator.no_resize;
+    var saw_ambiguous_oom = false;
+    var saw_unknown_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 16) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        if (modelOverrideFailureMessage(failing.allocator(), .ambiguous, "model", &.{ "m1", "m2" })) |msg| {
+            alloc.free(msg);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_ambiguous_oom = true;
+        }
+    }
+    fail_index = 0;
+    while (fail_index < 16) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        if (modelOverrideFailureMessage(failing.allocator(), .unknown, "model", &.{ "m1", "m2" })) |msg| {
+            alloc.free(msg);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_unknown_oom = true;
+        }
+    }
+    try std.testing.expect(saw_ambiguous_oom);
+    try std.testing.expect(saw_unknown_oom);
 }
