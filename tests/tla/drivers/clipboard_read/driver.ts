@@ -14,8 +14,10 @@
 //
 // TLC then checks each run with TraceClipboardRead.tla: a run that is not a
 // behavior of the design ends in a deadlock. fx before the clipboard read
-// moved off the input loop fails every scenario, because a paste shows
-// nothing until osascript exits.
+// moved off the input loop fails every scenario: its input loop waits on
+// osascript, so a key typed or a command sent during a read is not read, and
+// /paste shows nothing until osascript exits. Ctrl+V starts its read
+// silently, so the stub's start is the only sign of it.
 //
 //   bun tests/tla/drivers/clipboard_read/driver.ts [scenario...]
 //
@@ -181,6 +183,7 @@ class Run {
     this.beforePaste = before;
     const busyBefore = count(before, "already reading clipboard");
     const readingBefore = count(before, "reading clipboard") - busyBefore;
+    const startsBefore = this.starts().length;
     if (key === "ctrlv") await this.session.sendKeys("C-v");
     else await this.session.sendText("/paste");
     this.steps.push({ name: "Press", key });
@@ -188,7 +191,9 @@ class Run {
       const now = await this.screen();
       const busy = count(now, "already reading clipboard");
       if (busy > busyBefore) return "busy";
-      if (count(now, "reading clipboard") - busy > readingBefore) return "reading";
+      if (key === "paste" && count(now, "reading clipboard") - busy > readingBefore) return "reading";
+      // Ctrl+V shows nothing when its read starts.
+      if (key === "ctrlv" && this.starts().length > startsBefore) return "none";
       return null;
     }, WAIT_MS);
     // A silent paste is recorded and the scenario goes on, so the run also
@@ -295,6 +300,7 @@ async function drive(run: Run) {
     case "no-image": {
       await run.paste();
       const pid = await run.childStarted(0);
+      await run.type("typed while reading");
       if (pid !== null) await run.release("no_image", pid);
       await run.collected("text");
       break;

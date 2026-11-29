@@ -420,12 +420,11 @@ describe.skipIf(!tmuxAvailable() || process.platform !== "darwin")("tui: clipboa
 
         await session.sendKeys("C-v");
         await waitForStubLog(launched.stubDir, (lines) => lines.some((line) => line.startsWith("start ")), 5_000);
-        // The stub is still waiting: the composer and the notice must draw now.
+        // The stub is still waiting: the composer must draw now. Ctrl+V starts
+        // its read without a notice.
         await session.sendLiteral("typed while reading");
-        await session.waitForPane(
-          (pane) => pane.includes("typed while reading") && pane.includes("reading clipboard"),
-          3_000,
-        );
+        const typed = await session.waitForPane((pane) => pane.includes("typed while reading"), 3_000);
+        expect(typed).not.toContain("reading clipboard");
 
         await session.sendKeys("C-v");
         await session.waitForText("already reading clipboard", 3_000);

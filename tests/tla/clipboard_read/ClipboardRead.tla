@@ -13,7 +13,9 @@
 (* closed loses the image, with a notice and a trace line. A read that     *)
 (* finds no image ends as its mode says: /paste and an empty paste         *)
 (* ("paste") show a notice, and Ctrl+V ("ctrlv") pastes the clipboard text *)
-(* into the same place an image would go. The text read itself is the     *)
+(* into the same place an image would go. /paste says "reading clipboard"  *)
+(* when its read starts; Ctrl+V starts silently, as a text paste shows     *)
+(* nothing first, and its result is its feedback. The text read itself is *)
 (* host's bounded read (a 2 second deadline), which this model does not    *)
 (* count as the loop waiting.                                              *)
 (*                                                                         *)
@@ -120,7 +122,8 @@ ReadText ==
                    waited>>
 
 \* Ctrl+V or /paste. While the model picker holds the composer, Ctrl+V is
-\* skipped before anything starts.
+\* skipped before anything starts. Only /paste shows that its read started;
+\* a refused second read shows "busy" for either key.
 Paste ==
     /\ Running /\ key \in PasteKeys
     /\ key' = "none"
@@ -130,7 +133,8 @@ Paste ==
        ELSE IF job = "idle" \/ Variant = "no_guard"
           THEN /\ job' = "reading" /\ alive' = alive + 1 /\ req' = Current(screen)
                /\ mode' = IF key = "ctrlv" THEN "paste_text" ELSE "notice"
-               /\ gone' = FALSE /\ started' = started + 1 /\ out' = "reading"
+               /\ gone' = FALSE /\ started' = started + 1
+               /\ out' = IF key = "ctrlv" THEN "none" ELSE "reading"
                /\ loop' = IF Variant = "blocking" THEN "waiting" ELSE "free"
           ELSE /\ out' = "busy"
                /\ UNCHANGED <<loop, job, alive, req, mode, gone, started>>

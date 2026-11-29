@@ -110,11 +110,15 @@ pub fn Commands(comptime App: type) type {
         }
 
         /// Ctrl+V: starts the same read, which pastes the clipboard text
-        /// instead of a notice when it finds no image.
+        /// instead of a notice when it finds no image. It starts silently,
+        /// as a text paste shows nothing first: the result is the feedback.
         pub fn attachClipboardImage(app: *App) !ClipboardImageResult {
             return startClipboardRead(app, .paste_text);
         }
 
+        /// Starts a read for the agent on screen. Only `/paste` and an empty
+        /// paste say "reading clipboard"; a refused or failed start is
+        /// reported in both modes.
         fn startClipboardRead(app: *App, on_no_image: clipboard_read.NoImage) !ClipboardImageResult {
             if (comptime !@hasField(App, "clipboard_read")) return .unsupported;
             const started = app.clipboard_read.start(app.alloc, agents.screenAgentOf(app), on_no_image) catch |err| {
@@ -124,7 +128,10 @@ pub fn Commands(comptime App: type) type {
                 return .handled;
             };
             switch (started) {
-                .started => try app.writeDomainNotice(.{ .topic = "images", .tone = .neutral, .body = "reading clipboard" }, true),
+                .started => switch (on_no_image) {
+                    .notice => try app.writeDomainNotice(.{ .topic = "images", .tone = .neutral, .body = "reading clipboard" }, true),
+                    .paste_text => {},
+                },
                 .busy => try app.writeDomainNotice(.{ .topic = "images", .tone = .neutral, .body = "already reading clipboard" }, true),
                 .unsupported => return .unsupported,
             }
@@ -1202,6 +1209,26 @@ test "attachClipboard returns while the clipboard export blocks and refuses a se
     try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
     try std.testing.expectEqual(@as(u32, 1), held.calls.load(.seq_cst));
+}
+
+test "attachClipboardImage starts the read without a notice and still refuses a second read with one" {
+    const alloc = std.testing.allocator;
+    var held: HeldClipboard = .{};
+    var app = FakeApp{ .alloc = alloc, .clipboard_read = .{ .loader = held.loader() } };
+    defer app.deinit();
+
+    try std.testing.expectEqual(ClipboardImageResult.handled, try Commands(FakeApp).attachClipboardImage(&app));
+    try std.testing.expectEqual(@as(usize, 0), app.notice_count);
+    try std.testing.expect(app.clipboard_read.take() == null);
+
+    try std.testing.expectEqual(ClipboardImageResult.handled, try Commands(FakeApp).attachClipboardImage(&app));
+    try std.testing.expectEqualStrings("already reading clipboard\n", app.text());
+
+    held.release.store(true, .seq_cst);
+    var finished = try takeClipboardRead(&app);
+    defer finished.outcome.deinit(alloc);
+    try std.testing.expectEqual(clipboard_read.NoImage.paste_text, finished.on_no_image);
+    try std.testing.expectEqual(@as(usize, 1), app.notice_count);
 }
 
 test "attachClipboard reports a worker that failed to start" {

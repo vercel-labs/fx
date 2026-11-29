@@ -12325,13 +12325,15 @@ test "app_input_runtime ctrl+v pastes clipboard text when the clipboard has no i
     defer app.deinit();
     countClipboardReads(&app);
     app.clipboard_text = "hello";
+    const notices_before = app.notice_write_count;
 
     try Runtime(RoutingFakeApp).handleByte(&app, 22, 4096, 100);
-    // The image read runs off the loop: no text yet, and no "no image" notice ever.
-    try std.testing.expectEqualStrings("reading clipboard", app.notice_body.items);
+    // The image read runs off the loop and starts silently: no text yet, no
+    // "reading clipboard" line, and no "no image" notice ever.
+    try std.testing.expect(app.clipboard_read.phase != .idle);
+    try std.testing.expectEqual(notices_before, app.notice_write_count);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
-    const notices_before = app.notice_write_count;
 
     try waitClipboardReadDone(&app.clipboard_read);
     try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
