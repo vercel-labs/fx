@@ -19,7 +19,8 @@
 // import past each module's front door is REJECTED by FrontDoorOnly, a
 // crossing swapped for a new one, which keeps the count, is REJECTED by
 // NoNewCrossing, and a removed crossing import and an unchanged tree are
-// ACCEPTED. A rejection must be in the head.
+// ACCEPTED. A rejection must be in the head. A trace cut in half must give
+// no verdict, as a TLC failure must never pass.
 //
 // Usage (from the repository root):
 //   bun tests/tla/drivers/import_rules/driver.ts                   # base: the merge base of HEAD and origin/main
@@ -221,11 +222,12 @@ function brokenEdges(property: string, state: "base" | "head", base: Side, head:
 }
 
 /// Has TLC check the step from `base` to `head`. Throws ToolError when TLC
-/// fails to run, or when TLC and scripts/import_graph.py disagree.
-async function check(base: Side, head: Side, dir: string): Promise<Result> {
+/// fails to run, or when TLC and scripts/import_graph.py disagree. Only the
+/// self-check passes `damage`, which changes the trace before TLC reads it.
+async function check(base: Side, head: Side, dir: string, damage = (trace: string) => trace): Promise<Result> {
   mkdirSync(dir, { recursive: true });
   const { module } = obsModule(base, head);
-  writeFileSync(join(dir, "ImportRulesObs.tla"), module);
+  writeFileSync(join(dir, "ImportRulesObs.tla"), damage(module));
   writeFileSync(join(dir, "ImportRulesTrace.cfg"), TRACE_CFG);
   const tlc = await runTlc(dir, "ImportRulesTrace.tla", "ImportRulesTrace.cfg", ["ImportRules.tla", "ImportRulesTrace.tla"], SPEC_DIR);
   const counts = { baseCrossings: base.graph.crossings.length, headCrossings: head.graph.crossings.length, tlcMs: tlc.durationMs };
@@ -291,12 +293,14 @@ async function checkPullRequest(baseRef: string | null, headRef: string | null, 
 
 type Plant = {
   name: string;
-  verdict: Verdict;
+  verdict: Verdict | "NO VERDICT";
   property?: string;
   edge?: Edge;
   /// How the head's crossing count must compare with the base's.
   count?: "fewer" | "same";
-  plant: (tree: string) => void;
+  /// The change to a copy of the tree. Without one, the head is the base.
+  plant?: (tree: string) => void;
+  damage?: (trace: string) => string;
 };
 
 const PLANT_LINE = (target: string) => `const import_rules_plant = @import("${target}");\n`;
@@ -331,6 +335,7 @@ function plants(tree: string, graph: Graph): Plant[] {
   const list: Plant[] = [
     { name: "an unchanged tree", verdict: "ACCEPTED", plant: () => {} },
     { name: "a new crossing", verdict: "REJECTED", property: "NoNewCrossing", edge: NEW_CROSSING, plant: addNewCrossing },
+    { name: "a trace TLC cannot read (cut in half)", verdict: "NO VERDICT", damage: (trace) => trace.slice(0, trace.length / 2) },
   ];
   for (const [module, door] of Object.entries(graph.doors)) {
     if (!door.files.includes(door.door)) {
@@ -385,10 +390,24 @@ async function selfCheck(dir: string): Promise<boolean> {
   let ok = true;
   for (const [index, plant] of plants(REPO_ROOT, graph).entries()) {
     const caseDir = join(dir, `plant-${index}`);
-    copySource(caseDir);
-    plant.plant(caseDir);
-    const [base, head] = sides(label, graph, `${label} with ${plant.name}`, readGraph(caseDir));
-    const result = await check(base, head, join(caseDir, "trace"));
+    let headGraph = graph;
+    if (plant.plant) {
+      copySource(caseDir);
+      plant.plant(caseDir);
+      headGraph = readGraph(caseDir);
+    }
+    const [base, head] = sides(label, graph, `${label} with ${plant.name}`, headGraph);
+    let result: Result;
+    try {
+      result = await check(base, head, join(caseDir, "trace"), plant.damage);
+    } catch (error) {
+      if (!(error instanceof ToolError) || !error.message.includes("without a verdict")) throw error;
+      const passed = plant.verdict === "NO VERDICT";
+      console.log(`self-check: ${plant.name}: no verdict (${error.message}) ${passed ? "as required" : "NOT as required"}`);
+      writeJson(join(caseDir, "result.json"), { plant: plant.name, required: plant.verdict, noVerdict: error.message, passed });
+      ok &&= passed;
+      continue;
+    }
     const named = !plant.edge || result.edges.some((edge) => key(edge) === key(plant.edge!));
     const counted =
       plant.count === undefined ||
