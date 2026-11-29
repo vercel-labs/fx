@@ -8,6 +8,7 @@ const io_mod = @import("../shared/io.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const config_runtime = @import("../config/config_runtime.zig");
+const env_settings = @import("../config/env_settings.zig");
 const session_child_store = @import("../session/session_child_store.zig");
 const artifact_digest = @import("../session/artifact_digest.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -755,15 +756,24 @@ fn refreshForegroundTargetTree(
     descendants: *process_tree.Tracker,
     target_pid: std.posix.pid_t,
 ) !void {
+    return refreshForegroundTargetTreeWithAdditionalRoot(descendants, target_pid, std.c.getpid());
+}
+
+fn refreshForegroundTargetTreeWithAdditionalRoot(
+    descendants: *process_tree.Tracker,
+    target_pid: std.posix.pid_t,
+    additional_root_pid: std.posix.pid_t,
+) !void {
     try descendants.refresh(target_pid);
     if (comptime builtin.target.os.tag == .linux) {
-        try descendants.refreshAdditionalRoot(std.c.getpid());
+        try descendants.refreshAdditionalRoot(additional_root_pid);
     }
     if (comptime builtin.target.os.tag == .macos) {
         if (foregroundSessionTerminationRequest() != .none) {
             try descendants.refreshLineageProcesses();
         }
     }
+    descendants.pruneExited();
 }
 
 fn advanceForegroundTargetTermination(
@@ -3536,7 +3546,7 @@ const ProcessObserver = struct {
     fn statusFromTerm(
         term: std.process.Child.Term,
     ) command_contract.CommandStatus {
-        if (io_mod.getenv("FX_TEST_COMMAND_INDETERMINATE_AFTER_EXIT") != null) {
+        if (indeterminateAfterExitForced(io_mod.getenv("FX_TEST_COMMAND_INDETERMINATE_AFTER_EXIT"))) {
             debug_trace.logf(
                 "core",
                 "command termination became indeterminate reason=injected_after_exit",
@@ -4046,19 +4056,19 @@ fn collectSpawnedProcess(
             .output_incomplete = true,
         };
     }
-    if (process_notified) {
-        if (cfg.on_process_exited) |cb| cb(cfg.process_observer_ctx);
-        process_notified = false;
-    }
     const status = try waitForCollectedProcess(
         &observer,
         collected_output.source,
         process_group_id,
         leader_status,
     );
+    if (process_notified) {
+        if (cfg.on_process_exited) |cb| cb(cfg.process_observer_ctx);
+        process_notified = false;
+    }
     wait_pending = false;
     var output_incomplete = collected_output.output_incomplete;
-    if (io_mod.getenv("FX_TEST_COMMAND_OUTPUT_INCOMPLETE_AFTER_EXIT") != null) {
+    if (outputIncompleteAfterExitForced(io_mod.getenv("FX_TEST_COMMAND_OUTPUT_INCOMPLETE_AFTER_EXIT"))) {
         recordOutputDrainFailure(
             &output_incomplete,
             "injected_after_exit",
@@ -4071,6 +4081,20 @@ fn collectSpawnedProcess(
         .output_incomplete = output_incomplete,
         .natural_completion_ms = collected_output.natural_completion_ms,
     };
+}
+
+/// Whether `raw`, the value of `FX_TEST_COMMAND_INDETERMINATE_AFTER_EXIT`,
+/// makes a finished command's status indeterminate. Only an on value such as
+/// `1` turns it on.
+fn indeterminateAfterExitForced(raw: ?[]const u8) bool {
+    return env_settings.testSwitchOn(raw);
+}
+
+/// Whether `raw`, the value of `FX_TEST_COMMAND_OUTPUT_INCOMPLETE_AFTER_EXIT`,
+/// makes a finished command's output incomplete. Only an on value such as `1`
+/// turns it on.
+fn outputIncompleteAfterExitForced(raw: ?[]const u8) bool {
+    return env_settings.testSwitchOn(raw);
 }
 
 fn mapTerminationError(
@@ -7401,4 +7425,70 @@ test "supervisor fallback force remains timeout dominant" {
     try std.testing.expect(returned_result == null);
     try std.testing.expect(delay.seen);
     try std.testing.expect(!absoluteFileExists(term_path));
+}
+
+test "only an on value makes a finished command's status indeterminate" {
+    try std.testing.expect(!indeterminateAfterExitForced(null));
+    try std.testing.expect(!indeterminateAfterExitForced("0"));
+    try std.testing.expect(!indeterminateAfterExitForced(""));
+    try std.testing.expect(!indeterminateAfterExitForced("false"));
+    try std.testing.expect(indeterminateAfterExitForced("1"));
+}
+
+test "only an on value makes a finished command's output incomplete" {
+    try std.testing.expect(!outputIncompleteAfterExitForced(null));
+    try std.testing.expect(!outputIncompleteAfterExitForced("0"));
+    try std.testing.expect(!outputIncompleteAfterExitForced(""));
+    try std.testing.expect(!outputIncompleteAfterExitForced("false"));
+    try std.testing.expect(outputIncompleteAfterExitForced("1"));
+}
+
+test "refreshForegroundTargetTree prunes exited short-lived children while keeping root" {
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+    var parent = try std.process.spawn(io, .{
+        .argv = &.{
+            "sh",
+            "-c",
+            "i=0; while [ \"$i\" -lt 30 ]; do sh -c 'printf C; exec sleep 30' </dev/null & cpid=$!; read ack; kill \"$cpid\" 2>/dev/null || true; wait \"$cpid\" 2>/dev/null || true; printf D; i=$((i+1)); done",
+        },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer {
+        if (parent.stdin) |in_pipe| {
+            in_pipe.close(io);
+            parent.stdin = null;
+        }
+        _ = parent.kill(io);
+    }
+
+    var own_root = try std.process.spawn(io, .{
+        .argv = &.{ "sh", "-c", "exec sleep 30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer _ = own_root.kill(io);
+
+    var descendants = try process_tree.Tracker.init(std.testing.allocator);
+    defer descendants.deinit();
+
+    var byte: [1]u8 = undefined;
+    for (0..30) |_| {
+        try std.testing.expectEqual(@as(usize, 1), try parent.stdout.?.readStreaming(io, &.{&byte}));
+        try std.testing.expectEqual(@as(u8, 'C'), byte[0]);
+        // Pass a dedicated idle root instead of the test runner PID, which holds
+        // process-wide test helper children (e.g. mcp/io/process.zig's reaper).
+        try refreshForegroundTargetTreeWithAdditionalRoot(&descendants, parent.id.?, own_root.id.?);
+        try std.testing.expect(descendants.processes.items.len >= 1);
+        try parent.stdin.?.writeStreamingAll(io, "\n");
+        try std.testing.expectEqual(@as(usize, 1), try parent.stdout.?.readStreaming(io, &.{&byte}));
+        try std.testing.expectEqual(@as(u8, 'D'), byte[0]);
+    }
+    try refreshForegroundTargetTreeWithAdditionalRoot(&descendants, parent.id.?, own_root.id.?);
+    try std.testing.expect(descendants.root != null);
+    try std.testing.expectEqual(parent.id.?, descendants.root.?.pid);
+    try std.testing.expectEqual(@as(usize, 0), descendants.processes.items.len);
 }

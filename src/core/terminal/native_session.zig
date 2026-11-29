@@ -18,6 +18,7 @@ const command_admission = @import("../permissions/command_admission.zig");
 const command_runner = @import("../execution/command_runner.zig");
 const execution_router = @import("../execution/router.zig");
 const io_mod = @import("../shared/io.zig");
+const env_settings = @import("../config/env_settings.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const types = @import("../shared/types.zig");
@@ -893,7 +894,7 @@ const SupportedRegistry = struct {
             return;
         }
 
-        if (io_mod.getenv("FX_TEST_TERMINAL_FAIL_CANCELLATION_OPEN") != null) {
+        if (cancellationOpenFails(io_mod.getenv("FX_TEST_TERMINAL_FAIL_CANCELLATION_OPEN"))) {
             return error.InjectedCancellationOpenFailure;
         }
         const durable = try self.profile.open_terminal(session_id);
@@ -2084,12 +2085,16 @@ const Session = struct {
     /// A launcher that has exited but is not collected yet still counts, and
     /// the host keeps it that way while its session has a process, so this
     /// finds it however early the PTY's output ended (`awaitLauncherEnd`).
+    /// A launcher whose identity cannot be read, or names another process,
+    /// leaves the session alone, and the trace says why. A launcher that is
+    /// gone and collected left nothing to end, so it says nothing.
     fn endLauncherSession(self: *Session) void {
         const target = self.launcherTarget() orelse return;
         const launcher_is_ours = switch (self.signalTargetMatch(target)) {
             .matched => true,
             .missing => process_tree.exitedUncollectedSince(target.pid, target.token),
-            .mismatched, .unavailable => false,
+            .mismatched => return self.traceExitSweepSkipped("launcher_identity_mismatched"),
+            .unavailable => return self.traceExitSweepSkipped("launcher_identity_unavailable"),
         };
         if (!launcher_is_ours) return;
         const summary = process_tree.endSession(self.alloc, target.pid) catch |err| {
@@ -2107,6 +2112,16 @@ const Session = struct {
                 .{ summary.delivered, self.id, summary.incomplete },
             );
         }
+    }
+
+    /// Nothing is signalled when the sweep is skipped, so the trace is the
+    /// only record that it did not run.
+    fn traceExitSweepSkipped(self: *const Session, reason: []const u8) void {
+        debug_trace.logf(
+            "terminal",
+            "terminal session not ended at exit id={s} reason={s}",
+            .{ self.id, reason },
+        );
     }
 
     /// Waits for the launcher to end and records how it ended, but leaves it
@@ -2451,10 +2466,16 @@ const Session = struct {
         if (failSignalStageForTest("outside_group")) {
             descendants_delivery.incomplete = true;
         }
+        // A process the scan could not read is never signalled. Only the trace
+        // says so: it does not change the result of the signal.
         debug_trace.logf(
             "terminal_host",
             "session signal reached outside-group descendants id={s} count={d} incomplete={any}",
-            .{ self.id, descendants_delivery.delivered, descendants_delivery.incomplete },
+            .{
+                self.id,
+                descendants_delivery.delivered,
+                descendants_delivery.incomplete or descendants.scan_incomplete,
+            },
         );
         return terminalSignalCompleted(
             descendants_delivery,
@@ -3664,6 +3685,23 @@ test "terminal signaling accepts a process group that exited during descendant d
         .{ .delivered = 1, .incomplete = true },
         .missing,
     ));
+}
+
+test "a terminal signal whose scan skipped an unreadable process still completes" {
+    var tracker = try process_tree.Tracker.init(std.testing.allocator);
+    defer tracker.deinit();
+    tracker.scan_incomplete = true;
+
+    const delivery = tracker.signalOutsideProcessGroupChecked(std.posix.SIG.TERM, 1);
+
+    try std.testing.expect(terminalSignalCompleted(delivery, .delivered));
+}
+
+/// Whether `raw`, the value of `FX_TEST_TERMINAL_FAIL_CANCELLATION_OPEN`,
+/// makes the next cancellation fail to open its session. Only an on value such
+/// as `1` turns it on.
+fn cancellationOpenFails(raw: ?[]const u8) bool {
+    return env_settings.testSwitchOn(raw);
 }
 
 fn failSignalStageForTest(stage: []const u8) bool {
@@ -5676,4 +5714,102 @@ test "the exit close ends a launcher's session only while the launcher is the pr
     fds[0].revents = 0;
     try std.testing.expect(try std.posix.poll(&fds, 15_000) != 0);
     try std.testing.expectEqual(@as(usize, 0), try std.posix.read(reports, &line));
+}
+
+test "the exit close traces why it did not end a launcher's session" {
+    if (!isSupported()) return error.SkipZigTest;
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    const id = try alloc.dupe(u8, "terminal-launcher-skip");
+    var session = try Session.init(
+        alloc,
+        .{ .context = null, .update_fn = ignoreWorkUpdate },
+        &fixture.profile,
+        "test-host",
+        id,
+        .{
+            .cwd = "/workspace",
+            .shell = .{ .executable = .{ .path = "/bin/zsh" } },
+        },
+        testPersistence("/workspace"),
+    );
+    defer session.deinitUnlaunched();
+    // No process has this pid, so no answer below can signal anything.
+    session.launcher_target = .{
+        .pid = std.math.maxInt(std.posix.pid_t),
+        .token = try process_identity.ProcessInstanceToken.parse(
+            "linux:00112233445566778899aabbccddeeff:1",
+        ),
+    };
+    process_identity.process_token_match_for_test = &LauncherIdentity.match;
+    defer process_identity.process_token_match_for_test = null;
+
+    // Each answer that leaves the session alone for want of an identity says
+    // so, in a line of its own that names the terminal and that answer's reason.
+    const skipped = "terminal session not ended at exit id=terminal-launcher-skip reason=";
+    const answers = [_]struct { answer: process_identity.TokenMatch, line: []const u8 }{
+        .{ .answer = .unavailable, .line = skipped ++ "launcher_identity_unavailable\n" },
+        .{ .answer = .mismatched, .line = skipped ++ "launcher_identity_mismatched\n" },
+    };
+    for (answers) |expected| {
+        const trace = try traceOfExitClose(alloc, &session, fixture.home, expected.answer);
+        defer alloc.free(trace);
+        try expectOneTraceLine(trace, expected.line);
+    }
+
+    // A launcher that is gone and collected has left nothing to end, so the
+    // trace stays empty.
+    const missing = try traceOfExitClose(alloc, &session, fixture.home, .missing);
+    defer alloc.free(missing);
+    try std.testing.expectEqualStrings("", missing);
+
+    // A launcher that is still the process it was goes on to end its session,
+    // which is not a skip.
+    const matched = try traceOfExitClose(alloc, &session, fixture.home, .matched);
+    defer alloc.free(matched);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, matched, "terminal session not ended"));
+}
+
+/// Runs the exit close once, with `answer` as the result of the launcher's
+/// identity check, and returns what that run traced. Every run traces to a
+/// file of its own, so no line of an earlier run is in the result.
+fn traceOfExitClose(
+    alloc: Allocator,
+    session: *Session,
+    dir: []const u8,
+    answer: process_identity.TokenMatch,
+) ![]u8 {
+    var name_buffer: [48]u8 = undefined;
+    const name = try std.mem.print(&name_buffer, "trace-{s}.log", .{@tagName(answer)});
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ dir, name });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "terminal");
+    LauncherIdentity.answer = answer;
+    session.endLauncherSession();
+    debug_trace.shutdown();
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    return io_mod.readFileToEnd(alloc, &trace_file, 1 << 20);
+}
+
+/// Checks that `trace` is exactly one terminal line, a time stamp and then
+/// `message`, which ends in a newline.
+fn expectOneTraceLine(trace: []const u8, message: []const u8) !void {
+    const scope = " [terminal] ";
+    const at = std.mem.find(u8, trace, scope) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(at > 0);
+    for (trace[0..at]) |digit| try std.testing.expect(std.ascii.isDigit(digit));
+    try std.testing.expectEqualStrings(message, trace[at + scope.len ..]);
+}
+
+test "only an on value fails the next terminal cancellation open" {
+    try std.testing.expect(!cancellationOpenFails(null));
+    try std.testing.expect(!cancellationOpenFails("0"));
+    try std.testing.expect(!cancellationOpenFails(""));
+    try std.testing.expect(!cancellationOpenFails("false"));
+    try std.testing.expect(cancellationOpenFails("1"));
 }

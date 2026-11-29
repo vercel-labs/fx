@@ -553,6 +553,8 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   // `fx mcp call` at that session.
   "FX_DEBUG_RECORD",
   "FX_DEBUG_RECORD_SILENT_BANNER",
+  // A developer's review recording would save every test's safety reviews.
+  "FX_DEBUG_REVIEW_RECORD",
   "FX_RECORD",
   "FX_RECORD_INPUT",
   "FX_MCP_CALL_SOCKET",
@@ -560,6 +562,11 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   // A terminal that supports program resume, such as Rex, gives each shell a
   // token, and every test's fx would then send resume reports with it.
   "OSC7577_TOKEN",
+  // A Rex tab gives each shell these, and a test's fx must never reach the
+  // developer's Rex through them.
+  "REX_BIN_DIR",
+  "REX_BLOCK",
+  "REX_SERVER",
   // fx reads its test holds, fault injections, and timing overrides in release
   // builds, so a switch left in the outer shell would change every test's fx.
   // A test that sets one passes it explicitly.
@@ -576,6 +583,10 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_RECOVERY_RETRY_BUDGET_MS",
   "FX_TEST_REPORT_DELIVERY_HELD",
   "FX_TEST_REPORT_DELIVERY_RELEASE",
+  "FX_TEST_SESSION_FINALIZE_HELD",
+  "FX_TEST_SESSION_FINALIZE_RELEASE",
+  "FX_TEST_SESSION_OPEN_HELD",
+  "FX_TEST_SESSION_OPEN_RELEASE",
   "FX_TEST_SESSION_WRITE_HELD",
   "FX_TEST_SESSION_WRITE_RELEASE",
   "FX_TEST_SHELL_QUIET_NOTICE_MS",
@@ -584,7 +595,6 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_SHUTDOWN_RELEASE_HELD",
   "FX_TEST_SHUTDOWN_RELEASE_RELEASE",
   "FX_TEST_SKIP_ONBOARDING",
-  "FX_TEST_SKIP_WORKSPACE_TRUST",
   "FX_TEST_STEER_YIELD_GRACE_MS",
   "FX_TEST_SUBAGENT_CLOSE_HELD",
   "FX_TEST_SUBAGENT_CLOSE_RELEASE",

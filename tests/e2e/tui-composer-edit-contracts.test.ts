@@ -35,7 +35,7 @@ const PASTE_END = ["1b", "5b", "32", "30", "31", "7e"] as const;
 const SUFFIX_IGNORED_NOTICE = "Input that arrived right after the paste was ignored.";
 const UNSUPPORTED_BYTES_NOTICE = "Pasted text contains unsupported bytes and was not added to the draft.";
 const CLIPBOARD_CHECK_TRACE = "composer paste empty action=clipboard_image";
-const MODEL_PICKER_BORROW_TRACE = "composer paste empty action=none reason=model_picker_borrows_composer";
+const MENU_BORROW_TRACE = "composer paste empty action=none reason=menu_borrows_composer";
 const CONTROL_ONLY_PASTE_TRACE = "composer paste dropped bytes=2 reason=unsupported_bytes";
 const MANAGED_REVIEW_BODY = "GROUP_C_MANAGED_REVIEW_BODY";
 const WORKSPACE_REVIEW_BODY = "GROUP_C_WORKSPACE_REVIEW_BODY";
@@ -417,7 +417,7 @@ tmuxTest(
     );
 
     await active.sendHexBytes([...PASTE_START, ...PASTE_END]);
-    await waitForTraceOrExit(active, MODEL_PICKER_BORROW_TRACE);
+    await waitForTraceOrExit(active, MENU_BORROW_TRACE);
     const pane = await active.waitForPane((pane) => pane.includes("esc close"), TIMEOUT);
     expect(pane).toContain("Models");
     expect(readFileSync(join(root!, "trace.log"), "utf8")).not.toContain(CLIPBOARD_CHECK_TRACE);

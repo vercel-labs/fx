@@ -13,8 +13,10 @@ const oauth_transport = @import("../auth/oauth_transport.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const process_group = @import("../shared/process_group.zig");
 const request_recovery = @import("../agent/runtime/request_recovery.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
+const hooks_host = @import("../hooks_host/hooks_host.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const shared_theme = @import("../shared/theme.zig");
 const record_tape = @import("../workspace/record_tape.zig");
@@ -71,10 +73,17 @@ fn restoreFoundTty(fd: std.posix.fd_t) void {
     _ = std.c.tcsetattr(fd, .NOW, &found);
 }
 
-/// Restores terminal state, installs the default disposition, and re-raises.
-/// Must remain async-signal-safe: only `tcsetattr(3)`, `write(2)`,
-/// `sigaction(2)`, and `raise(3)`.
+/// Kills the process groups of fx's runs in flight, restores terminal state,
+/// stops the hook groups, installs the default disposition, and re-raises.
+/// `closerMain` reaches this too, so the TUI's close path stops hook groups
+/// as well (R3.9). Must remain async-signal-safe: only `kill(2)` (directly
+/// and through `killLiveGroups`), `tcsetattr(3)`, `write(2)`, `sigaction(2)`,
+/// and `raise(3)`.
 fn abnormalExitHandlerWithRestore(comptime restore: []const u8, sig: std.posix.SIG) void {
+    // A sign-in helper or git runs in a group of its own, so the terminal's
+    // signal never reached it (`tests/tla/process_group/ProcessGroup.tla`
+    // `NoGroupAfterEnd`). The closer has already stopped them with `stopAll`.
+    process_group.killLive();
     restoreFoundTty(std.posix.STDIN_FILENO);
     // Signal context cannot recover from a failed async-signal-safe write.
     _ = std.c.write(
@@ -88,6 +97,7 @@ fn abnormalExitHandlerWithRestore(comptime restore: []const u8, sig: std.posix.S
         .mask = std.posix.sigemptyset(),
         .flags = 0,
     };
+    hooks_host.killLiveGroups();
     std.posix.sigaction(sig, &default_action, null);
     _ = std.c.raise(sig);
 }
@@ -132,6 +142,9 @@ fn closerMain() void {
     const sig: std.posix.SIG = @fromBackingInt(@intCast(close_signal.load(.seq_cst)));
     const saved = request_recovery.RequestRecovery.closeActive();
     debug_trace.logf("app", "event=closing signal={d} records_saved={d}", .{ close_signal.load(.seq_cst), saved });
+    // After the save, so a helper killed here cannot change the saved
+    // request (`tests/tla/process_group/ProcessGroup.tla` `OwnerStop`).
+    process_group.stopAll();
     if (closer_tmux) {
         abnormalExitHandlerWithRestore(tmux_abnormal_exit_restore, sig);
     } else {
@@ -147,9 +160,17 @@ fn closerMain() void {
 /// the turn as Esc does, and nothing would send it again. Returns only when
 /// no turn is running.
 pub fn closeOnHangup(turn_running: bool) void {
-    if (!turn_running) return;
+    if (!turn_running) {
+        // The terminal's hang-up never reached a sign-in helper or git in a
+        // group of its own, and releasing the terminal next puts SIGHUP's
+        // default back, so stop them first
+        // (`tests/tla/process_group/ProcessGroup.tla` `ForeignRestore`).
+        process_group.stopAll();
+        return;
+    }
     const saved = request_recovery.RequestRecovery.closeActive();
     debug_trace.logf("app", "event=closing cause=hangup records_saved={d} turn=left_open", .{saved});
+    process_group.stopAll();
     if (io_mod.getenv("TMUX") != null) {
         abnormalExitHandlerWithRestore(tmux_abnormal_exit_restore, std.posix.SIG.HUP);
     } else {
@@ -267,6 +288,7 @@ pub const StartupState = struct {
     slash_menu_categories: bool = true,
     collapse_tool_calls: bool = false,
     auto_upgrade: bool = true,
+    rex_resume_rule: bool = true,
     update_channel: update_target.Channel = .stable,
     prompt_history_enabled: bool = true,
     prompt_history_store_allowed: bool = true,
@@ -286,6 +308,8 @@ pub const StartupState = struct {
     session_title_generation: bool = true,
     /// Resolved `cache_warming` preference.
     cache_warming: bool = true,
+    /// Resolved `rex_session_rename` preference.
+    rex_session_rename: bool = true,
     notification_turn_end: bool = false,
     /// `experimental.workspace_capture`: capture the repository at each
     /// turn's start and end.
@@ -293,8 +317,13 @@ pub const StartupState = struct {
     /// `experimental.sandbox_execution`: run the shell commands that the
     /// sandbox config places in a sandbox.
     sandbox_execution: bool = false,
+    /// Resolved `sandbox_team` slug from the profile; empty when unset or rejected.
+    sandbox_team: []u8 = &.{},
+    /// Resolved `sandbox_project` name from the profile; empty when unset or rejected.
+    sandbox_project: []u8 = &.{},
     notification_attention_required: bool = false,
     notification_max: bool = false,
+    experimental_hooks: bool = false,
     theme_monitor_enabled: bool = false,
     theme: ?[]const u8 = null,
     /// `shortcuts` from the profile, read by the same settings load as the rest.
@@ -308,6 +337,8 @@ pub const StartupState = struct {
         if (self.selected_model.len > 0) alloc.free(self.selected_model);
         if (self.configured_model.len > 0) alloc.free(self.configured_model);
         if (self.review_model.len > 0) alloc.free(self.review_model);
+        if (self.sandbox_team.len > 0) alloc.free(self.sandbox_team);
+        if (self.sandbox_project.len > 0) alloc.free(self.sandbox_project);
         if (self.provider_order.len > 0) {
             for (self.provider_order) |slug| alloc.free(@constCast(slug));
             alloc.free(self.provider_order);
@@ -470,6 +501,8 @@ pub const StartupStatus = struct {
     agent_step_limit: usize,
     update_channel: update_target.Channel = .stable,
     config_diagnostics: []config_runtime.ConfigDiagnostic = &.{},
+    /// Resolved `experimental.hooks`; `fx status` and `fx doctor` report the hooks state with it.
+    experimental_hooks: bool = false,
 
     pub fn deinit(self: *StartupStatus, alloc: Allocator) void {
         alloc.free(self.workspace_root);
@@ -624,6 +657,7 @@ pub fn loadLibfxStartupState(
         .agent_step_limit = default_agent_step_limit,
         .context_enabled = false,
         .auto_upgrade = false,
+        .rex_resume_rule = false,
         .prompt_history_enabled = false,
         .prompt_history_store_allowed = false,
     };
@@ -725,6 +759,7 @@ pub fn loadStartupStatusWithAuthMode(
         .agent_step_limit = loadAgentStepLimit(default_agent_step_limit, settings.max_agent_steps),
         .update_channel = settings.update_channel orelse .stable,
         .config_diagnostics = detailed.diagnostics,
+        .experimental_hooks = settings.experimental_hooks orelse false,
     };
     auth_status.owned_team = null;
     detailed.diagnostics = &.{};
@@ -949,6 +984,7 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.slash_menu_categories = settings.slash_menu_categories orelse true;
     state.collapse_tool_calls = settings.collapse_tool_calls orelse false;
     state.auto_upgrade = settings.auto_upgrade orelse true;
+    state.rex_resume_rule = settings.rex_resume_rule orelse true;
     state.update_channel = settings.update_channel orelse .stable;
     state.theme = if (settings.theme) |value| try alloc.dupe(u8, value) else null;
     state.effort = settings.effort orelse .auto;
@@ -973,6 +1009,7 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.statusline_workspace = settings.statusline_workspace orelse false;
     state.session_title_generation = settings.session_titles orelse true;
     state.cache_warming = settings.cache_warming orelse true;
+    state.rex_session_rename = settings.rex_session_rename orelse true;
     state.personal_shortcuts = if (settings.shortcuts) |map| map.* else .{};
     const sound_override = soundEnvOverride();
     const sound_on_override: ?bool = if (sound_override) |level| level != .off else null;
@@ -980,8 +1017,11 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.notification_turn_end = sound_on_override orelse settings.notification_turn_end orelse notification_sound.default_enabled;
     state.workspace_capture = settings.experimental_workspace_capture orelse false;
     state.sandbox_execution = settings.experimental_sandbox_execution orelse false;
+    state.sandbox_team = try alloc.dupe(u8, settings.sandbox_team orelse "");
+    state.sandbox_project = try alloc.dupe(u8, settings.sandbox_project orelse "");
     state.notification_attention_required = sound_on_override orelse settings.notification_attention_required orelse notification_sound.default_enabled;
     state.notification_max = max_override orelse settings.notification_max orelse false;
+    state.experimental_hooks = settings.experimental_hooks orelse false;
 }
 
 /// `FX_THEME`, which beats the `theme` setting. An empty value counts as unset.
