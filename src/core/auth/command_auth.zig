@@ -339,7 +339,7 @@ fn waitLocked(
         if (closing) return error.HelperFailed;
         if (entry.completions > start_completions) {
             if (!entry.last_run_succeeded) return error.HelperFailed;
-            if (entry.held_token == null) return null;
+            if (!command_token.deliverable(&entry.state, entry.held_token != null)) return null;
             return @as(?Lease, try buildHeldLeaseLocked(alloc, entry, entry.held_gen));
         }
         if (cancel_flag.load(.acquire)) {
@@ -1022,4 +1022,74 @@ test "a successful sign-in clears the failure an earlier sign-in left" {
     const message = try lastFailure(std.testing.allocator, id);
     defer if (message) |text| std.testing.allocator.free(text);
     try std.testing.expect(message == null);
+}
+
+test "a woken waiter re-plans instead of taking a token marked expired" {
+    resetForTest();
+    defer resetForTest();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(cwd);
+
+    const id = testIdentity(15);
+    const conn: Connection = .{
+        .identity = id,
+        .argv = &.{ "/bin/sh", "-c", counter_script },
+        .cwd = cwd,
+    };
+
+    {
+        const io = io_mod.getIo();
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
+        const entry = try findOrCreateEntryLocked(id);
+        entry.state.running = true;
+        entry.state.waiters = 1;
+    }
+
+    const Worker = struct {
+        conn: Connection,
+        cancel: std.atomic.Value(bool) = .init(false),
+        lease: ?Lease = null,
+        err: ?TokenError = null,
+
+        fn run(self: *@This()) void {
+            self.lease = token(std.testing.allocator, self.conn, &self.cancel, null) catch |err| {
+                self.err = err;
+                return;
+            };
+        }
+    };
+    var r2: Worker = .{ .conn = conn };
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{&r2});
+
+    const wait_start = io_mod.milliTimestamp();
+    while (waiterCountForTest(id) < 2 and io_mod.milliTimestamp() - wait_start < 2_000) {
+        io_mod.sleep(5 * std.time.ns_per_ms);
+    }
+    try std.testing.expectEqual(@as(u16, 2), waiterCountForTest(id));
+
+    {
+        const io = io_mod.getIo();
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
+        const entry = findEntryLocked(id).?;
+        // The run prints the token and wakes R2. Before R2 takes the lock, fx
+        // learns that the token has expired.
+        _ = command_token.printed(&entry.state);
+        entry.replaceHeld(try std.heap.c_allocator.dupe(u8, "expired-t1"), null, &.{}, 1);
+        entry.last_run_succeeded = true;
+        entry.completions += 1;
+        entry.changed.broadcast(io);
+        command_token.expired(&entry.state, 1);
+    }
+
+    thread.join();
+    try std.testing.expectEqual(@as(?TokenError, null), r2.err);
+    var lease = r2.lease.?;
+    defer lease.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("t1", lease.token);
+    try std.testing.expectEqual(@as(command_token.Gen, 2), lease.gen);
 }

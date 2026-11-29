@@ -58,7 +58,8 @@ ASSUME Design \in {"a", "b"}
 ASSUME Bug \in {"none", "today", "no_single_flight", "refresh_loop",
                 "resend_same", "send_expired", "no_deadline", "orphan_helper",
                 "shared_cache", "silent_failure", "stale_collect",
-                "rejoin_no_run", "shutdown_race", "shutdown_keeps_run"}
+                "rejoin_no_run", "shutdown_race", "shutdown_keeps_run",
+                "collect_expired"}
 ASSUME Nonideal \in BOOLEAN
 ASSUME Exits \in BOOLEAN
 
@@ -113,6 +114,11 @@ Waiters(o) == {r \in Requests : phase[r] = "waiting" /\ Owner(r) = o}
 Cached(r) == IF Bug = "shared_cache" THEN cache["c1"] ELSE cache[ConnOf(r)]
 Usable(t) == t # NoToken /\ (t \notin expired \/ Bug = "send_expired")
 
+\* A woken request may take the token its connection holds only while that
+\* token has not expired. The planted defect collect_expired takes it anyway,
+\* as waitLocked did before it re-planned on an expired token.
+CollectUsable(r) == Usable(Cached(r)) \/ (Bug = "collect_expired" /\ Cached(r) # NoToken)
+
 \* The runs after asking owner o for a token: a new run unless one runs.
 WithRun(o) ==
     IF runs[o] = 0 \/ (Bug = "no_single_flight" /\ runs[o] < MaxRuns)
@@ -153,7 +159,7 @@ Replay(r) == phase[r] = "replay" /\ Acquire(r)
 \* waits with no run to answer it) are the two ways to get this wrong.
 Collect(r) ==
     /\ phase[r] = "woken"
-    /\ IF Usable(Cached(r))
+    /\ IF CollectUsable(r)
           THEN /\ phase' = [phase EXCEPT ![r] = "sending"]
                /\ used' = [used EXCEPT ![r] = Cached(r)]
                /\ sent_expired' = (sent_expired \/ Cached(r) \in expired)

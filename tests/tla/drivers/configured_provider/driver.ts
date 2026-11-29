@@ -943,6 +943,7 @@ const AUTH_MUTANTS: Mutant[] = [
   { name: "refused keeps the refused token", target: "if (sent != 0 and state.cached == sent) {", planted: "if (sent != 0 and state.cached == sent and false) {" },
   { name: "keeps a helper nobody waits on", target: "if (state.waiters == 0 and state.running) {", planted: "if (false) {" },
   { name: "starts a helper after shutdown", target: "if (state.closed) return .{ .fail = .helper };", planted: "if (false) return .{ .fail = .helper };" },
+  { name: "delivers a token marked expired to a woken waiter", target: "return has_token and state.cached != 0 and !state.cached_expired;", planted: "return has_token and state.cached != 0;" },
 ];
 
 const connOf = (r: string): string => (r === "r3" ? "c2" : "c1");
