@@ -1882,9 +1882,15 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn handleSemanticCtrlC(app: *App, agent: *AppAgent) !void {
-            if (exitModelPickerShortcutIfActive(app)) return;
-            if (exitEffortMenuIfActive(app, "ctrl_c")) return;
-            if (exitComposerMenuIfActive(app, agent, "ctrl_c")) return;
+            // A Ctrl+C that closes a menu is not the first of an exit pair,
+            // and it ends one armed before the menu opened, as `/usage`'s does.
+            if (exitModelPickerShortcutIfActive(app) or
+                exitEffortMenuIfActive(app, "ctrl_c") or
+                exitComposerMenuIfActive(app, agent, "ctrl_c"))
+            {
+                disarmCtrlCExit(app, "menu_closed");
+                return;
+            }
             if (exitUsageMenuIfActive(app)) return;
             if (agent.stream.active and draftHasState(app, agent)) {
                 clearDraftState(app, agent, "ctrl_c");
@@ -2559,6 +2565,10 @@ pub fn Runtime(comptime App: type) type {
             // fx keeps reserved keys for itself (shortcut_rules.reserved). The loader
             // refuses them; this is the same rule at the dispatch point.
             if (chord.reservedReason() != null) return false;
+            // A bound chord is a key like any other, so it ends an armed
+            // Ctrl+C exit; otherwise the next Ctrl+C after the menu it opens
+            // would quit fx.
+            disarmCtrlCExit(app, "bound_chord");
             switch (entry.action) {
                 .select_model => |*preset| try personal_shortcut_rt.applyPreset(app, agent, preset),
                 .command => |*command| try runBoundCommand(app, agent, command.text()),
@@ -9271,6 +9281,34 @@ test "Ctrl+C that closes /usage also disarms an exit armed before /usage opened"
 
     try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 200);
     try std.testing.expect(!app.should_exit);
+}
+
+test "Ctrl+C that closes help, settings, or /effort also disarms an exit armed before the menu opened" {
+    const alloc = std.testing.allocator;
+    const Menu = enum { help, settings, effort };
+    for ([_]Menu{ .help, .settings, .effort }) |menu| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+
+        // A personal shortcut can open the menu while the exit hint is armed.
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+        try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
+        switch (menu) {
+            .help => app.input_runtime.help_menu.open(),
+            .settings => app.input_runtime.settings_menu.open(),
+            .effort => try app.input_runtime.openEffortMenu(alloc, "test/model", .{ .reasoning_efforts = .fromSlice(&routing_cycle_efforts) }, .auto),
+        }
+
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 150);
+        try std.testing.expect(!app.input_runtime.help_menu.active);
+        try std.testing.expect(!app.input_runtime.settings_menu.active);
+        try std.testing.expect(!app.input_runtime.effort_menu.active);
+        try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
+        try std.testing.expect(!app.should_exit);
+
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 200);
+        try std.testing.expect(!app.should_exit);
+    }
 }
 
 test "Ctrl+C on an empty /usage detail view closes /usage without arming exit" {
