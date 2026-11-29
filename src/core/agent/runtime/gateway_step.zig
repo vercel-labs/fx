@@ -68,7 +68,10 @@ pub fn streamModelCompletion(
         .observed = if (observed) |*call| call else null,
     };
     var request = request_value;
-    if (observed != null) request.events = .{ .context = &observed_events, .emit_fn = ObservedEvents.emit };
+    // Every call goes through the wrapper, so the trace knows when its first
+    // output arrived. A bounded call's stream task ends before `stream`
+    // returns, so the wrapper outlives every event.
+    request.events = .{ .context = &observed_events, .emit_fn = ObservedEvents.emit };
     request.admission = .{ .context = &admission, .admit_fn = InvocationAdmission.admit };
     // Only the owned result escapes. HTTP and parser scratch is released after
     // every attempt, including transport failure and cancellation.
@@ -90,7 +93,7 @@ pub fn streamModelCompletion(
         .failed => |value| .{ .id = call.id, .error_name = @tagName(value.kind), .cancelled = request.cancel_flag.load(.seq_cst) },
     } });
 
-    recordProviderResultMetric(request.model, started_at_ms, result, request.trace_ctx, request.credential.secret(), request.provider_options.reasoning);
+    recordProviderResultMetric(request.model, started_at_ms, result, request.trace_ctx, request.credential.secret(), request.provider_options.reasoning, observed_events.first_output_at_ms);
     return switch (result) {
         .completed => |value| if (value.ownership == .borrowed) result else try result.dupe(alloc),
         .failed => |value| if (value.ownership == .borrowed) result else try result.dupe(alloc),
@@ -100,8 +103,11 @@ pub fn streamModelCompletion(
 const ObservedEvents = struct {
     upstream: agent_stream_provider.EventSink,
     observed: ?*observation.ModelCall,
+    /// When the call's first reasoning, text, or tool call arrived.
+    first_output_at_ms: ?i64 = null,
     fn emit(raw: *anyopaque, event: agent_stream_provider.Event) void {
         const self: *@This() = @ptrCast(@alignCast(raw));
+        if (self.first_output_at_ms == null and isOutput(event)) self.first_output_at_ms = io_mod.milliTimestamp();
         if (self.observed) |call| switch (event) {
             .content_delta, .reasoning_delta => |chunk| if (chunk.len > 0) {
                 call.output();
@@ -110,6 +116,14 @@ const ObservedEvents = struct {
             .tool_input_delta, .tool_input_progress => {},
         };
         self.upstream.emit(event);
+    }
+
+    fn isOutput(event: agent_stream_provider.Event) bool {
+        return switch (event) {
+            .content_delta, .reasoning_delta => |chunk| chunk.len > 0,
+            .tool_started => true,
+            .tool_input_delta, .tool_input_progress => false,
+        };
     }
 };
 
@@ -121,6 +135,8 @@ fn gatewayCallFacts(completion: types.ModelCompletion, sent_effort: *const ?type
         .generation_id = checkedText(completion.generation_id),
         .served_by = checkedText(completion.resolved_provider),
         .effort = if (sent_effort.*) |*effort| effort.label() else "",
+        .cache_read_tokens = if (completion.usage.cache_read_tokens) |tokens| clampTokenCount(tokens) else null,
+        .cache_write_tokens = if (completion.usage.cache_write_tokens) |tokens| clampTokenCount(tokens) else null,
     };
 }
 
@@ -136,6 +152,7 @@ fn recordProviderResultMetric(
     trace_ctx: TraceContext,
     credential: ?[]const u8,
     sent_effort: ?types.ReasoningEffort,
+    first_output_at_ms: ?i64,
 ) void {
     const completion: types.ModelCompletion = switch (result) {
         .completed => |value| value.completion,
@@ -183,7 +200,11 @@ fn recordProviderResultMetric(
             .provider_stop_reason = completion.finish_reason_raw.slice(),
             .error_message = error_message orelse "",
         },
-        gatewayCallFacts(completion, &sent_effort),
+        facts: {
+            var facts = gatewayCallFacts(completion, &sent_effort);
+            if (first_output_at_ms) |at_ms| facts.first_output_ms = @intCast(std.math.clamp(at_ms - started_at_ms, 0, std.math.maxInt(u32)));
+            break :facts facts;
+        },
     );
 }
 
@@ -199,8 +220,8 @@ test "a reply's generation ID and served-by reach the trace only as valid text" 
         .generation_id = "gen_01JC7P5XQ2M8VZ000000000001",
         .resolved_provider = "bedrock",
     } } };
-    recordProviderResultMetric("test/model", 0, forged, .{}, null, null);
-    recordProviderResultMetric("test/model", 0, valid, .{}, null, null);
+    recordProviderResultMetric("test/model", 0, forged, .{}, null, null, null);
+    recordProviderResultMetric("test/model", 0, valid, .{}, null, null, null);
 
     var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
     const count = diagnostics.snapshotNetworkCalls(&calls);

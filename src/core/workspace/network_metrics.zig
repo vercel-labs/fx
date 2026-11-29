@@ -43,6 +43,13 @@ pub const NetworkCall = struct {
     response_bytes: u32 = 0,
     input_tokens: u32 = 0,
     output_tokens: u32 = 0,
+    /// Input tokens the provider read from its prompt cache and wrote to it;
+    /// null when the reply reported none.
+    cache_read_tokens: ?u32 = null,
+    cache_write_tokens: ?u32 = null,
+    /// Milliseconds from the call's start to its first streamed output; null
+    /// when none arrived.
+    first_output_ms: ?u32 = null,
     is_web_search: bool = false,
     web_search_requests: u32 = 0,
     turn_id: u64 = 0,

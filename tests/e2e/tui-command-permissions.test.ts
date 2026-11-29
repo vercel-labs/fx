@@ -3031,6 +3031,69 @@ describe("effect-aware command permissions", () => {
     TIMEOUT,
   );
 
+  // A first request after a pause that writes the whole prompt cache again
+  // takes many seconds before its first token. The trace keeps each call's
+  // cache read and write and when its first output arrived, so a slow call
+  // shows whether it read the cache or wrote it.
+  test.skipIf(!tmuxAvailable())(
+    "TUI trace records each call's cache read, cache write, and time to first output",
+    async () => {
+      const GENERATION_ID = "gen_01JC7P5XQ2M8VZ000000000002";
+      const HOLD_MS = 300;
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "trace-cache-stderr.log");
+      writeFileSync(stderrPath, "");
+      const gateway = startDynamicFakeGateway(
+        async (body) => {
+          if (body.includes("Write the cache.")) await Bun.sleep(HOLD_MS);
+          return sse([
+            { type: "text-delta", id: "answer_1", delta: "CACHE_TRACE_OK" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: { inputTokens: { total: 9_000, noCache: 0, cacheRead: 7_000, cacheWrite: 2_000 }, outputTokens: { total: 5 } },
+              providerMetadata: { gateway: { generationId: GENERATION_ID } },
+            },
+          ]);
+        },
+        { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] },
+      );
+      gateways.push(gateway);
+      activeSession = await TmuxSession.create({
+        cmd: FX_BIN,
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, {
+          TMPDIR: root.root,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        }),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("Write the cache.");
+      await activeSession.waitForReplyAndTurnEnd("CACHE_TRACE_OK", TIMEOUT);
+      await activeSession.waitForComposer(TIMEOUT);
+
+      await activeSession.sendText("/trace");
+      const report = await waitForNewTraceReport(root.root);
+
+      const turnCalls = report.all("network_call").filter((call) => call.generation_id === GENERATION_ID);
+      expect(turnCalls).toHaveLength(1);
+      expect(turnCalls[0]).toMatchObject({ cache_read_tokens: 7_000, cache_write_tokens: 2_000 });
+      expect(turnCalls[0]!.first_output_ms).toBeGreaterThanOrEqual(HOLD_MS);
+      expect(turnCalls[0]!.first_output_ms).toBeLessThanOrEqual(turnCalls[0]!.duration_ms);
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
   test.skipIf(!tmuxAvailable())(
     "TUI trace carries the crash report fx saved when it last ended on an error",
     async () => {
