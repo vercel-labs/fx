@@ -64,6 +64,31 @@ pub fn writeFile(dir: std.Io.Dir, io: std.Io, name: []const u8, bytes: []const u
     try file.writeStreamingAll(io, bytes);
 }
 
+const probe_file_name = "mode-probe";
+
+/// True when the mode bits of `name` refuse this process: a read open fails with AccessDenied or PermissionDenied. Root
+/// and CAP_DAC_OVERRIDE ignore the bits, so a test that needs a refusal skips when this is false.
+pub fn fileModeRefuses(dir: std.Io.Dir, io: std.Io, name: []const u8) !bool {
+    var file = dir.openFile(io, name, .{}) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return true,
+        else => |e| return e,
+    };
+    file.close(io);
+    return false;
+}
+
+/// True when the mode bits of `dir` refuse this process: creating a file in it fails with AccessDenied or
+/// PermissionDenied. Root and CAP_DAC_OVERRIDE ignore the bits, so a test that needs a refusal skips when this is false.
+pub fn dirModeRefuses(dir: std.Io.Dir, io: std.Io) !bool {
+    var file = dir.createFile(io, probe_file_name, .{ .exclusive = true, .permissions = .fromMode(0o600) }) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return true,
+        else => |e| return e,
+    };
+    file.close(io);
+    try dir.deleteFile(io, probe_file_name);
+    return false;
+}
+
 /// Expects the file `name` in `dir` to hold exactly `expected`. A link named `name` is followed, so use this on the
 /// file a link points at, to show that the file was never changed.
 pub fn expectFileBytes(dir: std.Io.Dir, io: std.Io, name: []const u8, expected: []const u8) !void {
@@ -74,24 +99,26 @@ pub fn expectFileBytes(dir: std.Io.Dir, io: std.Io, name: []const u8, expected: 
     try testing.expectEqualStrings(expected, buf[0..n]);
 }
 
-/// The result of a worker that a test waits for. The worker calls `finish` once. The test calls `wait`, which blocks on
-/// a semaphore until `finish` posts it or the timeout passes, so a worker that never finishes fails the test with
-/// `error.TimedOut` instead of hanging it. The value is written before the post and read after the wait, and the
-/// semaphore orders the two.
-pub const Outcome = struct {
-    done: std.Io.Semaphore = .{},
-    value: u8 = 0,
+/// The result of a worker that a test waits for, whose value has type `Code`. The worker calls `finish` once. The test
+/// calls `wait`, which blocks on a semaphore until `finish` posts it or the timeout passes, so a worker that never
+/// finishes fails the test with `error.TimedOut` instead of hanging it. The value is written before the post and read
+/// after the wait, and the semaphore orders the two.
+pub fn Outcome(comptime Code: type) type {
+    return struct {
+        done: std.Io.Semaphore = .{},
+        value: Code = undefined,
 
-    pub fn finish(self: *Outcome, io: std.Io, value: u8) void {
-        self.value = value;
-        self.done.post(io);
-    }
+        pub fn finish(self: *@This(), io: std.Io, value: Code) void {
+            self.value = value;
+            self.done.post(io);
+        }
 
-    pub fn wait(self: *Outcome, io: std.Io, timeout_ms: i64) !u8 {
-        self.done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } }) catch |err| switch (err) {
-            error.Timeout => return error.TimedOut,
-            else => |e| return e,
-        };
-        return self.value;
-    }
-};
+        pub fn wait(self: *@This(), io: std.Io, timeout_ms: i64) !Code {
+            self.done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } }) catch |err| switch (err) {
+                error.Timeout => return error.TimedOut,
+                else => |e| return e,
+            };
+            return self.value;
+        }
+    };
+}

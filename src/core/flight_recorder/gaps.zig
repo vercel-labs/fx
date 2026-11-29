@@ -197,11 +197,29 @@ pub const Summary = struct {
 
         try file.writeStreamingAll(io, bytes);
         try file.sync(io);
-        try dir.rename(tmp_file_name, dir, file_name, io);
+        const removed_dir = try removeEmptyDir(dir, io);
+        dir.rename(tmp_file_name, dir, file_name, io) catch |err| {
+            // The rename failed after an empty directory was removed. Recreating it keeps the unreadable entry, so the next
+            // pass still counts it. If this recreate fails too, the entry is gone and the next pass counts none.
+            if (removed_dir) dir.createDir(io, file_name, .default_dir) catch {};
+            return err;
+        };
         renamed = true;
         try segment.syncDir(dir, io);
     }
 };
+
+/// A rename cannot replace a directory, so an empty directory named like the summary is removed just before the rename,
+/// once the new bytes are synced. rmdir removes only an empty directory: a file, a link, or a FIFO there is refused with
+/// NotDir, and the rename replaces it. A directory with entries is refused too, so the write fails and the entries stay.
+/// Returns true when a directory was removed.
+fn removeEmptyDir(dir: std.Io.Dir, io: std.Io) !bool {
+    dir.deleteDir(io, file_name) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return false,
+        else => |e| return e,
+    };
+    return true;
+}
 
 /// A summary without a version has no format to read it by, so a missing version is unreadable. The version is read as
 /// a JSON value, so a whole positive number of any width is seen as a number: one above this build's version is newer,
@@ -392,7 +410,22 @@ test "more instances than one batch names is unreadable" {
     try testing.expectError(error.UnreadableSummary, Summary.parse(testing.allocator, out.written()));
 }
 
-var fifo_load_outcome: test_support.Outcome = .{};
+test "a summary the folder cannot open for a permission reason fails with that error, and the file is kept" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written: Summary = .{ .unreadable_summaries = 1 };
+    defer written.deinit(testing.allocator);
+    try written.write(testing.allocator, tmp.dir, testing.io);
+    var file = try tmp.dir.openFile(testing.io, file_name, .{});
+    defer file.close(testing.io);
+    try file.setPermissions(testing.io, .fromMode(0));
+    // Root and CAP_DAC_OVERRIDE ignore mode bits, so the refused case cannot be built there.
+    const refused = try test_support.fileModeRefuses(tmp.dir, testing.io, file_name);
+    if (!refused) return error.SkipZigTest;
+    try testing.expectError(error.AccessDenied, Summary.load(testing.allocator, tmp.dir, testing.io));
+}
+
+var fifo_load_outcome: test_support.Outcome(u8) = .{};
 
 fn loadIntoState(dir: std.Io.Dir, io: std.Io) void {
     var summary = Summary.load(testing.allocator, dir, io) catch |err| {
@@ -458,7 +491,7 @@ test "a socket named gaps.json is unreadable" {
     try testing.expectError(error.UnreadableSummary, Summary.load(testing.allocator, folder, testing.io));
 }
 
-var fifo_write_outcome: test_support.Outcome = .{};
+var fifo_write_outcome: test_support.Outcome(u8) = .{};
 
 fn writeEmptyIntoOutcome(folder: std.Io.Dir, io: std.Io) void {
     var summary: Summary = .{};
@@ -520,11 +553,13 @@ test "a directory named gaps.json.tmp fails the write, and the directory and the
     try testing.expectError(error.FileNotFound, folder.statFile(testing.io, file_name, .{ .follow_symlinks = false }));
 }
 
-test "a failed rename leaves no temporary file behind and reports the error" {
+test "a write that cannot replace the summary leaves no temporary file behind and reports the error" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    // A directory where the summary goes makes the rename fail after the temporary file is written.
+    // A directory with an entry in it where the summary goes: it is not removed, so the write fails after the temporary
+    // file is written.
     try tmp.dir.createDir(testing.io, file_name, .default_dir);
+    try test_support.writeFile(tmp.dir, testing.io, file_name ++ "/inside.txt", "keep");
 
     var summary: Summary = .{};
     defer summary.deinit(testing.allocator);
