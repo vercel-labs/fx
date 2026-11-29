@@ -1327,6 +1327,118 @@ pub fn trustFolderWithAttempt(app: anytype, attempt_value: config_runtime.Commit
     }, true);
 }
 
+const fake_server = @import("../mcp_host/fake_server.zig");
+
+/// The fake MCP server, which also leaves `<server>.gone` once its stdin ends: a host stops its servers by
+/// closing their stdin.
+const swap_script = fake_server.script ++ "printf x >> \"$0.gone\"\n";
+
+fn swapHostConfigs(f: *const fake_server.Fixture) [1]mcp_contract.McpServerConfig {
+    return .{.{ .name = "fake", .command = f.server }};
+}
+
+/// A host whose server runs, so its stop can be seen.
+fn startedSwapHost(f: *fake_server.Fixture) !*mcp_host.Host {
+    try f.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "server", .data = swap_script, .flags = .{ .permissions = .executable_file } });
+    const configs = swapHostConfigs(f);
+    const h = try mcp_host.Host.create(std.testing.allocator, std.testing.io, &configs, &f.inherited, f.options(), .{});
+    errdefer h.destroy();
+    try h.runtime.prepare("fake");
+    var waited: usize = 0;
+    while (waited < 1000) : (waited += 1) {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const statuses = try h.runtime.statuses(arena.allocator());
+        if (statuses.len == 1 and statuses[0].state == .ready) return h;
+        io_mod.sleep(10 * std.time.ns_per_ms);
+    }
+    return error.TestServerNeverReady;
+}
+
+fn swapServerExited(f: *const fake_server.Fixture) bool {
+    const path = std.testing.allocator.print("{s}.gone", .{f.server}) catch return false;
+    defer std.testing.allocator.free(path);
+    var file = std.Io.Dir.openFileAbsolute(std.testing.io, path, .{}) catch return false;
+    file.close(std.testing.io);
+    return true;
+}
+
+fn waitSwapServerExited(f: *const fake_server.Fixture, ms: usize) bool {
+    var waited: usize = 0;
+    while (waited < ms) : (waited += 10) {
+        if (swapServerExited(f)) return true;
+        io_mod.sleep(10 * std.time.ns_per_ms);
+    }
+    return swapServerExited(f);
+}
+
+test "a host swap with a lease held keeps the old host until the last release, and the new host takes new leases" {
+    const alloc = std.testing.allocator;
+    mcp_host.waitRetired();
+    var f: fake_server.Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var state: State = .{};
+    const old = try startedSwapHost(&f);
+    const configs = swapHostConfigs(&f);
+    const next = try mcp_host.Host.create(alloc, std.testing.io, &configs, &f.inherited, f.options(), .{});
+    state.host = old;
+    // Ends the new host and waits for every host to be gone, whichever way the test ends.
+    defer {
+        state.replaceHost(null);
+        mcp_host.waitRetired();
+    }
+
+    // An operation holds the old host's lease while the shell swaps hosts.
+    const lease = state.leaseHost().?;
+    try std.testing.expect(lease.host == old);
+    state.replaceHost(next);
+
+    // The old host's server runs on while the lease is held. This is read before anything touches `old`.
+    try std.testing.expect(!waitSwapServerExited(&f, 800));
+    try std.testing.expectEqual(@as(usize, 1), old.leases);
+    try std.testing.expect(old.retired);
+
+    // A lease taken now is the new host's, and the old host keeps its own count.
+    const fresh = state.leaseHost().?;
+    try std.testing.expect(fresh.host == next);
+    fresh.deinit();
+    try std.testing.expectEqual(@as(usize, 0), next.leases);
+    try std.testing.expectEqual(@as(usize, 1), old.leases);
+
+    // The last release stops it. A host that did not stop is stopped here, so one failing run
+    // does not hold every later test at `waitRetired`.
+    lease.deinit();
+    const exited = waitSwapServerExited(&f, 5_000);
+    if (!exited) old.stop();
+    try std.testing.expect(exited);
+}
+
+test "a host swap with no lease held stops the old host at once" {
+    const alloc = std.testing.allocator;
+    mcp_host.waitRetired();
+    var f: fake_server.Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var state: State = .{};
+    const old = try startedSwapHost(&f);
+    const configs = swapHostConfigs(&f);
+    const next = try mcp_host.Host.create(alloc, std.testing.io, &configs, &f.inherited, f.options(), .{});
+    state.host = old;
+    defer {
+        state.replaceHost(null);
+        mcp_host.waitRetired();
+    }
+
+    state.replaceHost(next);
+    const exited = waitSwapServerExited(&f, 5_000);
+    if (!exited) old.stop();
+    try std.testing.expect(exited);
+    const fresh = state.leaseHost().?;
+    try std.testing.expect(fresh.host == next);
+    fresh.deinit();
+}
+
 test "the /mcp completions describe an idle server with a saved login as the menu does: not started" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
