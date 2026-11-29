@@ -9,7 +9,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SPEC_DIR, outDir, runTlc, sha256File, tlcToolchain, writeJson } from "./tlc";
 
-type Mutant = { id: string; note: string; from: string; to: string; expect: string };
+type Mutant = { id: string; note: string; from: string; to: string; expect: string; rewinds?: number };
 
 const MUTANTS: Mutant[] = [
   {
@@ -110,6 +110,14 @@ const MUTANTS: Mutant[] = [
     to: `    /\\ open[c] /\\ chan[c] = <<>> /\\ ~stale[c] /\\ rewinds < MaxRewinds /\\ i \\in 1..Len(log)\n    /\\ IF TRUE`,
     expect: "RewindAvailable",
   },
+  {
+    id: "stale-client-rewinds",
+    note: "a rewind runs from a client that has a stale history, so the guard is gone",
+    from: `/\\ ~stale[c] /\\ rewinds < MaxRewinds`,
+    to: `/\\ rewinds < MaxRewinds`,
+    expect: "NoStaleRewinder",
+    rewinds: 2,
+  },
 ];
 
 const SPEC_FILES = ["AcpForkRewind.tla", "MCAcpForkRewind.tla", "MCAcpForkRewind.cfg"];
@@ -117,14 +125,14 @@ const ACTION_PROPERTIES = new Set(["ForkLeavesSource", "NotWhileRunning", "Rewin
 
 /// Checks a mutant against its target property alone, so a kill shows that
 /// property catches the mistake whichever one TLC would check first.
-function targetCfg(target: string): string {
+function targetCfg(target: string, rewinds: number): string {
   return [
     "CONSTANTS",
     "    Rules = TRUE",
     `    Conns = {"c1", "c2"}`,
     "    MaxTurns = 3",
     "    MaxForks = 1",
-    "    MaxRewinds = 1",
+    `    MaxRewinds = ${rewinds}`,
     "INIT Init",
     "NEXT Next",
     "CONSTRAINT ChanBound",
@@ -150,7 +158,7 @@ async function main() {
     const dir = join(reportDir, "mutants", mutant.id);
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "AcpForkRewind.tla"), source.replace(mutant.from, mutant.to));
-    writeFileSync(join(dir, "Target.cfg"), targetCfg(mutant.expect));
+    writeFileSync(join(dir, "Target.cfg"), targetCfg(mutant.expect, mutant.rewinds ?? 1));
     const run = await runTlc(dir, "MCAcpForkRewind.tla", "Target.cfg", ["MCAcpForkRewind.tla"]);
     const violated = ACTION_PROPERTIES.has(mutant.expect)
       ? (/Action property (\w+) is violated/.exec(run.output)?.[1] ?? run.violated)
