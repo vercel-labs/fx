@@ -19,6 +19,7 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { binary, worktree } from "../../lib/context";
+import { selectPlans } from "../only";
 import { Fixture, waitFor } from "./harness";
 import { outDir, sha256File, sha256Text, tlcToolchain, writeJson } from "./tlc";
 import { type Answer, type Bounds, NO_ANSWER, type Observation, validate } from "./trace";
@@ -265,9 +266,7 @@ async function main() {
   if (model !== "today" && model !== "rules") throw new Error(`--model must be today or rules, not ${model}`);
   const rules = model === "rules";
   const next = process.argv.includes("--next");
-  const only = argValue("--only");
-  const plans = PLANS.filter((plan) => !only || new RegExp(only).test(plan.name));
-  if (plans.length === 0) throw new Error(`--only ${only} matches no plan`);
+  const plans = selectPlans(PLANS);
 
   const reportDir = outDir(`acp-prompt-delivery-${model}${next ? "-next" : ""}`);
   const status = git("status", "--porcelain");

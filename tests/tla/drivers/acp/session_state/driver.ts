@@ -22,6 +22,7 @@ import { binary, worktree } from "../../lib/context";
 import { Acp, Fixture, waitFor } from "../prompt_delivery/harness";
 import { outDir, sha256File, sha256Text, tlcToolchain, writeJson } from "./tlc";
 import { type Bounds, type Observation, type StatusAnswer, validate } from "./trace";
+import { selectPlans } from "../only";
 
 // ------------------------------------------------------------------ plans --
 
@@ -210,16 +211,6 @@ function argValue(name: string): string | undefined {
   return index === -1 ? undefined : process.argv[index + 1];
 }
 
-/// The plan pattern after --only. A bare --only, or one followed by another
-/// flag, is an error: it must not run every plan.
-function onlyPattern(): string | undefined {
-  const index = process.argv.indexOf("--only");
-  if (index === -1) return undefined;
-  const pattern = process.argv[index + 1];
-  if (!pattern || pattern.startsWith("--")) throw new Error("--only needs a plan pattern, such as --only d3");
-  return pattern;
-}
-
 function git(...args: string[]): string {
   const result = Bun.spawnSync(["git", "-C", worktree, ...args], { stdout: "pipe", stderr: "pipe" });
   return new TextDecoder().decode(result.stdout).trim();
@@ -230,7 +221,7 @@ async function main() {
   const model = argValue("--model") ?? "today";
   if (model !== "today" && model !== "rules") throw new Error(`--model must be today or rules, not ${model}`);
   const rules = model === "rules";
-  const only = onlyPattern();
+  const plans = selectPlans(PLANS);
 
   const reportDir = outDir(`acp-session-state-${model}`);
   const status = git("status", "--porcelain");
@@ -240,8 +231,6 @@ async function main() {
     toolchain: tlcToolchain(), bun: Bun.version, argv: process.argv.slice(1),
   });
 
-  const plans = PLANS.filter((plan) => !only || new RegExp(only).test(plan.name));
-  if (plans.length === 0) throw new Error(`--only ${only} matches no plan`);
   const results = [];
   for (const plan of plans) {
     const dir = join(reportDir, "traces", plan.name);
