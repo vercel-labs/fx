@@ -1919,6 +1919,11 @@ pub fn Runtime(comptime App: type) type {
             const slice_started_ns = io_mod.nanoTimestamp();
             if (!replay.notice_written) {
                 try writeResumeNotice(app, &sink, &replay.display, .session);
+                // What the conversion said goes out with the install, in
+                // the one history write: a notice appended after it would
+                // write a large session's history again.
+                for (task.notices.items) |text| try sink.appendNotice(.{ .topic = "session", .tone = .information, .body = text });
+                task.clearNotices();
                 replay.notice_written = true;
             }
             const turns = task.cycle.items;
@@ -1995,7 +2000,8 @@ pub fn Runtime(comptime App: type) type {
             try noteStoppedSubagentTasks(app, agent);
             try noteKeptQueuedPrompts(app, agent);
             // What the conversion said shows in the session it opened, never
-            // the one open before (`SessionOpen.tla` OldKeptUntilInstall).
+            // the one open before (`SessionOpen.tla` OldKeptUntilInstall). A
+            // replay into a detached transcript has written it already.
             task.showNotices(.{ .context = app, .emit = conversionNotice });
             startPendingResume(app, agent);
             if (startup_pick) {

@@ -831,10 +831,13 @@ pub const SessionPickerOpen = struct {
         /// Shows `notice` each line the conversion said, on the UI thread at
         /// the install, and frees them.
         pub fn showNotices(self: *Task, notice: session_adapter.Store.Notice) void {
-            for (self.notices.items) |text| {
-                notice.emit(notice.context, text);
-                alloc.free(text);
-            }
+            for (self.notices.items) |text| notice.emit(notice.context, text);
+            self.clearNotices();
+        }
+
+        /// Frees the lines the conversion said, once they are shown.
+        pub fn clearNotices(self: *Task) void {
+            for (self.notices.items) |text| alloc.free(text);
             self.notices.clearAndFree(alloc);
         }
 
