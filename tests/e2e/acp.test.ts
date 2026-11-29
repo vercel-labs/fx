@@ -1369,12 +1369,14 @@ test("ACP shell output after a yielded call keeps the run card completed", async
   const gate = join(fixture.workspace, "release.fifo");
   let gateCreated = false;
   let released = false;
+  let releaseProc: ChildProcess | undefined;
   const release = () => {
     if (released) return;
     released = true;
-    nodeSpawn("/bin/sh", ["-c", "printf go > \"$1\"", "sh", gate], { stdio: "ignore" });
+    releaseProc = nodeSpawn("/bin/sh", ["-c", "printf go > \"$1\"", "sh", gate], { stdio: "ignore" });
   };
   let client: AcpClient | undefined;
+  let testFailed = false;
   try {
     execFileSync("mkfifo", [gate]);
     gateCreated = true;
@@ -1398,16 +1400,26 @@ test("ACP shell output after a yielded call keeps the run card completed", async
     expect(collected).toBeDefined();
     expect(JSON.stringify(collected.content)).toContain("LATE_STDOUT");
     expect(client.stderr).toBe("");
+  } catch (error) {
+    testFailed = true;
+    throw error;
   } finally {
-    if (gateCreated && !released) {
-      try {
-        closeSync(openSync(gate, constants.O_WRONLY | constants.O_NONBLOCK));
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENXIO") throw error;
+    try {
+      if (gateCreated && !released) {
+        try {
+          closeSync(openSync(gate, constants.O_WRONLY | constants.O_NONBLOCK));
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code !== "ENXIO" && code !== "ENOENT" && !testFailed) throw error;
+        }
       }
+      if (releaseProc && releaseProc.exitCode === null && releaseProc.signalCode === null) {
+        releaseProc.kill();
+      }
+    } finally {
+      await client?.close();
+      fixture.close();
     }
-    await client?.close();
-    fixture.close();
   }
 }, 45000);
 
