@@ -364,6 +364,48 @@ pub const Dashboard = struct {
         return self.generation.load(.acquire);
     }
 
+    const PartialState = struct {
+        entry: ?cache.Entry,
+        days_7_entry: ?cache.Entry,
+        month_entry: ?cache.Entry,
+        available: view.Availability,
+    };
+
+    fn resolveSnapshotPartialLocked(
+        self: *const Dashboard,
+        gpa: Allocator,
+        now: i64,
+        merged_partial: *?cache.Owned,
+    ) PartialState {
+        const base: ?cache.Entry = if (self.entry) |e| e.entry else null;
+        const fallback: PartialState = .{
+            .entry = base,
+            .days_7_entry = base,
+            .month_entry = base,
+            .available = .{},
+        };
+        const s = self.session orelse return fallback;
+        const p = self.partial orelse return fallback;
+        if (!std.mem.eql(u8, &s.identity, &p.identity)) return fallback;
+        const today = report.utcDay(now);
+        const base_finished_today = if (base) |b| (if (b.finished) |f| f.day == today else false) else false;
+        const base_has_finished = if (base) |b| b.finished != null else false;
+        var incoming = p.owned.entry;
+        if (base_finished_today and !p.available.month) incoming.finished = null;
+        const combined = if (base) |b| cache.merge(b, incoming, now) else incoming;
+        merged_partial.* = cache.own(gpa, p.identity, combined) catch return fallback;
+        const merged = merged_partial.*.?.entry;
+        return .{
+            .entry = merged,
+            .days_7_entry = if (p.available.days_7 or base_finished_today or !base_has_finished) merged else base,
+            .month_entry = if (p.available.month or base_finished_today or !base_has_finished) merged else base,
+            .available = .{
+                .days_7 = base_has_finished or p.available.days_7,
+                .month = base_has_finished or p.available.month,
+            },
+        };
+    }
+
     pub fn snapshot(self: *Dashboard, gpa: Allocator) Allocator.Error!Snapshot {
         self.mutex.lockUncancelable(self.io());
         defer self.mutex.unlock(self.io());
@@ -371,41 +413,7 @@ pub const Dashboard = struct {
         const now = self.host.now_fn(self.host.ctx);
         var merged_partial: ?cache.Owned = null;
         defer if (merged_partial) |*m| m.deinit();
-        const PartialState = struct {
-            entry: ?cache.Entry,
-            days_7_entry: ?cache.Entry,
-            month_entry: ?cache.Entry,
-            available: view.Availability,
-        };
-        const state: PartialState = blk: {
-            const base: ?cache.Entry = if (self.entry) |e| e.entry else null;
-            const fallback: PartialState = .{
-                .entry = base,
-                .days_7_entry = base,
-                .month_entry = base,
-                .available = .{},
-            };
-            const s = self.session orelse break :blk fallback;
-            const p = self.partial orelse break :blk fallback;
-            if (!std.mem.eql(u8, &s.identity, &p.identity)) break :blk fallback;
-            const today = report.utcDay(now);
-            const base_finished_today = if (base) |b| (if (b.finished) |f| f.day == today else false) else false;
-            const base_has_finished = if (base) |b| b.finished != null else false;
-            var incoming = p.owned.entry;
-            if (base_finished_today and !p.has_month) incoming.finished = null;
-            const combined = if (base) |b| cache.merge(b, incoming, now) else incoming;
-            merged_partial = cache.own(gpa, p.identity, combined) catch break :blk fallback;
-            const merged = merged_partial.?.entry;
-            break :blk .{
-                .entry = merged,
-                .days_7_entry = if (p.has_days_7 or base_finished_today or !base_has_finished) merged else base,
-                .month_entry = if (p.has_month or base_finished_today or !base_has_finished) merged else base,
-                .available = .{
-                    .days_7 = base_has_finished or p.has_days_7,
-                    .month = base_has_finished or p.has_month,
-                },
-            };
-        };
+        const state = self.resolveSnapshotPartialLocked(gpa, now, &merged_partial);
         const entry = state.entry;
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
@@ -695,7 +703,7 @@ pub const Dashboard = struct {
         }
     }
 
-    fn publishPartial(self: *Dashboard, job: *const Job, fetched: cache.Entry, has_days_7: bool, has_month: bool) void {
+    fn publishPartial(self: *Dashboard, job: *const Job, fetched: cache.Entry, available: view.Availability) void {
         self.mutex.lockUncancelable(self.io());
         defer self.mutex.unlock(self.io());
         const s = self.session orelse return;
@@ -705,11 +713,11 @@ pub const Dashboard = struct {
         const existing: ?Partial = if (self.partial) |p| (if (std.mem.eql(u8, &p.identity, &job.identity)) p else null) else null;
         const base: ?cache.Entry = if (existing) |p| p.owned.entry else if (self.entry) |e| e.entry else null;
         const base_day_matches = if (base) |b| (if (b.finished) |f| f.day == today else false) else false;
-        const base_days_7 = if (existing) |p| p.has_days_7 else base_day_matches;
-        const base_month = if (existing) |p| p.has_month else base_day_matches;
+        const base_days_7 = if (existing) |p| p.available.days_7 else base_day_matches;
+        const base_month = if (existing) |p| p.available.month else base_day_matches;
         var incoming = fetched;
         const incoming_day_matches = if (incoming.finished) |f| f.day == today else false;
-        if (base_month and base_day_matches and incoming_day_matches and !has_month) {
+        if (base_month and base_day_matches and incoming_day_matches and !available.month) {
             incoming.finished = null;
         }
         const merged = if (base) |b| cache.merge(b, incoming, now) else incoming;
@@ -719,8 +727,10 @@ pub const Dashboard = struct {
         self.partial = .{
             .identity = job.identity,
             .owned = owned,
-            .has_days_7 = (keeps_existing and base_days_7) or (has_days_7 and incoming_day_matches),
-            .has_month = (keeps_existing and base_month) or (has_month and incoming_day_matches),
+            .available = .{
+                .days_7 = (keeps_existing and base_days_7) or (available.days_7 and incoming_day_matches),
+                .month = (keeps_existing and base_month) or (available.month and incoming_day_matches),
+            },
         };
         self.failure = null;
         self.adoptRenewedBearerLocked(job);
@@ -743,8 +753,7 @@ pub const Dashboard = struct {
 const Partial = struct {
     identity: cache.Identity,
     owned: cache.Owned,
-    has_days_7: bool,
-    has_month: bool,
+    available: view.Availability,
 };
 
 const Outcome = union(enum) {
@@ -870,8 +879,8 @@ fn fetchAll(dashboard: *Dashboard, job: *const Job) Outcome {
     return .{ .stored = stored };
 }
 
-fn publishProgress(run: *Run, fetched: cache.Entry, has_days_7: bool, has_month: bool) void {
-    run.dashboard.publishPartial(run.job, fetched, has_days_7, has_month);
+fn publishProgress(run: *Run, fetched: cache.Entry, available: view.Availability) void {
+    run.dashboard.publishPartial(run.job, fetched, available);
 }
 
 /// What a fetch shows when the cache cannot be written (a read-only or
@@ -893,7 +902,7 @@ fn collect(run: *Run) error{Stop}!cache.Entry {
     var fetched: cache.Entry = .{
         .today = .{ .day = job.plan.day, .at_ms = job.started_ms, .models = try fetchRows(run, job.plan.todayRange()) },
     };
-    if (job.plan.finished or job.plan.budget) publishProgress(run, fetched, false, false);
+    if (job.plan.finished or job.plan.budget) publishProgress(run, fetched, .{ .days_7 = false, .month = false });
     if (job.plan.finished) {
         const week_rows = try fetchRows(run, job.plan.weekRange());
         const month_range = job.plan.monthRange();
@@ -903,7 +912,7 @@ fn collect(run: *Run) error{Stop}!cache.Entry {
             .days_7 = week_rows,
             .month = &.{},
         };
-        if (month_range != null or job.plan.budget) publishProgress(run, fetched, true, month_range == null);
+        if (month_range != null or job.plan.budget) publishProgress(run, fetched, .{ .days_7 = true, .month = month_range == null });
         if (month_range) |range| {
             fetched.finished = .{
                 .day = job.plan.day,
@@ -911,7 +920,7 @@ fn collect(run: *Run) error{Stop}!cache.Entry {
                 .days_7 = week_rows,
                 .month = try fetchRows(run, range),
             };
-            if (job.plan.budget) publishProgress(run, fetched, true, true);
+            if (job.plan.budget) publishProgress(run, fetched, .{ .days_7 = true, .month = true });
         }
     }
     if (job.plan.budget) {
@@ -959,12 +968,12 @@ fn fetchCodex(run: *Run) error{Stop}!codex.Usage {
     const owned = codex.parse(dashboard.gpa, body, dashboard.host.now_fn(dashboard.host.ctx)) catch return run.fail(.{ .failed = .bad_response });
     run.codex_part = owned;
     var value = owned.usage;
-    publishProgress(run, .{ .codex = .{ .at_ms = job.started_ms, .value = value } }, false, false);
+    publishProgress(run, .{ .codex = .{ .at_ms = job.started_ms, .value = value } }, .{ .days_7 = false, .month = false });
     // The activity and breakdown are extra: a failure keeps the limits, and
     // the cache keeps what it already has.
     if (fetchProfile(run)) |profile| {
         value.profile = profile;
-        publishProgress(run, .{ .codex = .{ .at_ms = job.started_ms, .value = value } }, false, false);
+        publishProgress(run, .{ .codex = .{ .at_ms = job.started_ms, .value = value } }, .{ .days_7 = false, .month = false });
     } else |_| {}
     if (fetchBreakdown(run)) |breakdown| value.breakdown = breakdown else |_| {}
     return value;
@@ -1023,7 +1032,7 @@ fn fetchGrok(run: *Run) error{Stop}!grok.Usage {
     const owned = grok.parseBilling(gpa, body) catch return run.fail(.{ .failed = .bad_response });
     run.grok_part = owned;
     var value = owned.usage;
-    publishProgress(run, .{ .grok = .{ .at_ms = job.started_ms, .value = value } }, false, false);
+    publishProgress(run, .{ .grok = .{ .at_ms = job.started_ms, .value = value } }, .{ .days_7 = false, .month = false });
     // The plan's name is extra: a failure keeps the billing, and the cache
     // keeps the name it already has.
     if (fetchGrokSettings(run)) |settings| value.settings = settings else |_| {}
@@ -2080,6 +2089,14 @@ fn cachedDaysBody(path: []const u8) []const u8 {
     return FakeGateway.window_body;
 }
 
+fn seedCachedDaysEntry(home: []const u8, day1_ms: i64) void {
+    var seed_gw: FakeGateway = .{ .now_ms = day1_ms, .gateway_body_fn = cachedDaysBody };
+    var seed = Dashboard.init(testing.allocator, seed_gw.host(home));
+    defer seed.deinit();
+    seed.open(api_key);
+    seed.waitForFetch();
+}
+
 test "1874_U1: earlier UTC day cached 7d and month stay visible when today's partial arrives" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2089,13 +2106,7 @@ test "1874_U1: earlier UTC day cached 7d and month stay visible when today's par
     const day1_ms = 20736 * day_ms + 3 * std.time.ms_per_hour;
     const day2_ms = day1_ms + day_ms;
 
-    {
-        var seed_gw: FakeGateway = .{ .now_ms = day1_ms, .gateway_body_fn = cachedDaysBody };
-        var seed = Dashboard.init(testing.allocator, seed_gw.host(home));
-        defer seed.deinit();
-        seed.open(api_key);
-        seed.waitForFetch();
-    }
+    seedCachedDaysEntry(home, day1_ms);
 
     var gateway: FakeGateway = .{
         .now_ms = day2_ms,
@@ -2141,13 +2152,7 @@ test "1874_U2: earlier UTC day cached 7d and month stay visible when 7d or month
     const day1_ms = 20736 * day_ms + 3 * std.time.ms_per_hour;
     const day2_ms = day1_ms + day_ms;
 
-    {
-        var seed_gw: FakeGateway = .{ .now_ms = day1_ms, .gateway_body_fn = cachedDaysBody };
-        var seed = Dashboard.init(testing.allocator, seed_gw.host(home));
-        defer seed.deinit();
-        seed.open(api_key);
-        seed.waitForFetch();
-    }
+    seedCachedDaysEntry(home, day1_ms);
 
     {
         var fail_week_gw: FakeGateway = .{
@@ -2203,13 +2208,7 @@ test "1874_U5: OOM in cache.own falls back to base with base availability" {
     const day1_ms = 20736 * day_ms + 3 * std.time.ms_per_hour;
     const day2_ms = day1_ms + day_ms;
 
-    {
-        var seed_gw: FakeGateway = .{ .now_ms = day1_ms, .gateway_body_fn = cachedDaysBody };
-        var seed = Dashboard.init(testing.allocator, seed_gw.host(home));
-        defer seed.deinit();
-        seed.open(api_key);
-        seed.waitForFetch();
-    }
+    seedCachedDaysEntry(home, day1_ms);
 
     var gateway: FakeGateway = .{
         .now_ms = day2_ms,
