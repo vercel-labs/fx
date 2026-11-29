@@ -15,6 +15,7 @@ import { Fixture, NO_VIEW, type Observation, loadHelpers, viewOf } from "./harne
 import { REPO_ROOT, outDir } from "../../lib/tlc";
 import { sha256File, sha256Text, tlcToolchain, utcStamp, writeJson } from "./tlc";
 import { validate } from "./trace";
+import { selectPlans } from "../only";
 
 // ------------------------------------------------------------------ plans --
 
@@ -261,10 +262,7 @@ async function main() {
   const seed = Number(argValue("--seed") ?? "20261007");
   const randomCount = Number(argValue("--random") ?? "20");
   const steps = Number(argValue("--steps") ?? "12");
-  const only = argValue("--only");
-  const plans = [...DIRECTED, ...randomPlans(randomCount, steps, seed)]
-    .filter((plan) => !only || new RegExp(only).test(plan.name));
-  if (plans.length === 0) throw new Error(`--only ${only} matches no plan`);
+  const plans = selectPlans([...DIRECTED, ...randomPlans(randomCount, steps, seed)]);
 
   const reportDir = outDir(`acp-permission-modes-${label}`);
   mkdirSync(reportDir, { recursive: true });

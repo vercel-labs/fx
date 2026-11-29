@@ -15,6 +15,7 @@ import { fxChildEnv } from "../../../../evals/eval-helpers";
 import { REPO_ROOT, outDir } from "../../lib/tlc";
 import { sha256File, sha256Text, tlcToolchain, utcStamp, writeJson } from "./tlc";
 import { Acp, NO_VIEW, type Observation, type View, laneOf, validate, viewOf } from "./trace";
+import { selectPlans } from "../only";
 
 // ---------------------------------------------------------------- catalog --
 
@@ -298,10 +299,7 @@ async function main() {
   const seed = Number(argValue("--seed") ?? "20261006");
   const randomCount = Number(argValue("--random") ?? "24");
   const steps = Number(argValue("--steps") ?? "12");
-  const only = argValue("--only");
-  const plans = [...DIRECTED, ...randomPlans(randomCount, steps, seed)]
-    .filter((plan) => !only || new RegExp(only).test(plan.name));
-  if (plans.length === 0) throw new Error(`--only ${only} matches no plan`);
+  const plans = selectPlans([...DIRECTED, ...randomPlans(randomCount, steps, seed)]);
 
   const reportDir = outDir(`acp-speed-${label}`);
   mkdirSync(reportDir, { recursive: true });
