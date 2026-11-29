@@ -11778,6 +11778,8 @@ test "fetchWholeBodyOnOpenJob accepts a complete chunked answer whose Content-Le
 
 fn fetchZstdLoopbackAnswer(alloc: std.mem.Allocator, answer: []const u8, out: *std.Io.Writer.Allocating) !std.http.Client.FetchResult {
     var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+    var finished = false;
+    errdefer if (!finished) server.abandon();
     const url = try server.url(alloc, "/v1/models");
     defer alloc.free(url);
     const options: std.http.Client.FetchOptions = .{
@@ -11792,6 +11794,7 @@ fn fetchZstdLoopbackAnswer(alloc: std.mem.Allocator, answer: []const u8, out: *s
     // std refuses a zstd answer unless the request itself accepts zstd; the Accept-Encoding header alone does not.
     opened.request.accept_encoding[@backingInt(std.http.ContentEncoding.zstd)] = true;
     const result = fetchOnRequest(&opened.request, options, false);
+    finished = true;
     try server.finish();
     return result;
 }
