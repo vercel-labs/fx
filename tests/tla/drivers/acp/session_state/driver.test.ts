@@ -13,12 +13,14 @@ import { join } from "node:path";
 
 const driver = join(import.meta.dir, "driver.ts");
 
+type MockOptions = { foreignIdle?: boolean };
+
 /// A fake fx acp. After session/new it answers, then 50 ms later sends the idle
 /// state for its session, as sh-fx.md says it does. With foreignIdle it first
 /// sends an idle for another session, and its own idle 100 ms after that. It
 /// sends no list change: d3's client lists nothing until its last step, and
 /// sh-fx.md sends a list change only to a client that listed the folder.
-function mockScript(foreignIdle: boolean): string {
+function mockScript({ foreignIdle = false }: MockOptions = {}): string {
   const foreign = foreignIdle
     ? String.raw`      printf '{"jsonrpc":"2.0","method":"_sh.fx/session/state_update","params":{"sessionId":"sess_other","update":{"state":"idle"}}}\n'
       sleep 0.1`
@@ -53,10 +55,10 @@ done
 }
 
 /// A scratch folder with the fake fx acp and an output folder for the driver.
-function scratch(foreignIdle: boolean): { root: string; bin: string; out: string } {
+function scratch(options: MockOptions = {}): { root: string; bin: string; out: string } {
   const root = mkdtempSync(join(tmpdir(), "fx-session-state-driver-"));
   const bin = join(root, "spec-fx.sh");
-  writeFileSync(bin, mockScript(foreignIdle));
+  writeFileSync(bin, mockScript(options));
   chmodSync(bin, 0o755);
   return { root, bin, out: join(root, "out") };
 }
@@ -82,7 +84,7 @@ function statesAtFirstSync(out: string): number {
 }
 
 test("driver.ts --model rules accepts a server that sends idle after its session/new response", async () => {
-  const s = scratch(false);
+  const s = scratch();
   try {
     const run = await runDriver(["--model", "rules", "--only", "d3-close-then-status"], s.bin, s.out);
     expect(run.output).toContain("d3-close-then-status: ACCEPTED");
@@ -93,7 +95,7 @@ test("driver.ts --model rules accepts a server that sends idle after its session
 }, 180_000);
 
 test("driver.ts --only with no plan that matches fails", async () => {
-  const s = scratch(false);
+  const s = scratch();
   try {
     const run = await runDriver(["--only", "no-such-plan"], s.bin, s.out);
     expect(run.exit).not.toBe(0);
@@ -104,7 +106,7 @@ test("driver.ts --only with no plan that matches fails", async () => {
 }, 180_000);
 
 test("driver.ts with a bare --only fails instead of running every plan", async () => {
-  const s = scratch(false);
+  const s = scratch();
   const log = join(s.root, "bare-only.log");
   try {
     // Output goes to a file, so no pipe can hold the test. A driver that runs
@@ -124,7 +126,7 @@ test("driver.ts with a bare --only fails instead of running every plan", async (
 }, 120_000);
 
 test("driver.ts --model rules waits for this session's idle, not another session's", async () => {
-  const s = scratch(true);
+  const s = scratch({ foreignIdle: true });
   try {
     await runDriver(["--model", "rules", "--only", "d3-close-then-status"], s.bin, s.out);
     expect(statesAtFirstSync(s.out)).toBe(2);
