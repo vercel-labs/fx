@@ -327,6 +327,7 @@ pub const usageCodexHasPeriods = usage_presentation.codexHasPeriods;
 pub fn usageMenuProjection(
     menu: *const usage_menu.State,
     query: []const u8,
+    session_usage: types.SessionUsage,
 ) UsageMenuProjection {
     return .{
         .active = menu.active,
@@ -336,6 +337,7 @@ pub fn usageMenuProjection(
         .detail = menu.detail,
         .query = query,
         .snapshot = if (menu.snapshot) |*snapshot| snapshot else null,
+        .session_usage = session_usage,
     };
 }
 

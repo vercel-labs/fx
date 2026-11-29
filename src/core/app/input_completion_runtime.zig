@@ -529,7 +529,11 @@ pub fn CompletionRuntime(comptime App: type) type {
             const menu = &app.input_runtime.usage_menu;
             if (!menu.active) return false;
             const query = app.input_runtime.edit_state.input.items;
-            const projection = render_input.usageMenuProjection(menu, query);
+            const projection = render_input.usageMenuProjection(
+                menu,
+                query,
+                agents.loadSessionUsage(agent),
+            );
             const visible_rows = try inlineMenuRowBudget(
                 app,
                 agent,
