@@ -400,6 +400,7 @@ fn runTask(entry: *Entry, run_id: u64) void {
                 entry.replaceHeld(output.token, output.expires_at_s, output.headers, gen);
                 output.token = &.{};
                 output.headers = &.{};
+                entry.setFailureMessage(null);
                 entry.last_run_succeeded = true;
                 entry.completions += 1;
                 entry.changed.broadcast(io);
@@ -997,4 +998,28 @@ test "a token request after shutdown starts no helper run" {
         try std.testing.expectEqual(error.HelperFailed, err);
     }
     try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(io_mod.getIo(), "count", .{}));
+}
+
+test "a successful sign-in clears the failure an earlier sign-in left" {
+    resetForTest();
+    defer resetForTest();
+
+    const id = testIdentity(14);
+    const cancel = std.atomic.Value(bool).init(false);
+    const failing: Connection = .{
+        .identity = id,
+        .argv = &.{ "/bin/sh", "-c", "printf 'no session\\n' >&2; exit 3" },
+    };
+    try std.testing.expectError(error.HelperFailed, token(std.testing.allocator, failing, &cancel, null));
+
+    const working: Connection = .{
+        .identity = id,
+        .argv = &.{ "/bin/sh", "-c", "printf '{\"token\":\"ok\"}'" },
+    };
+    var lease = try token(std.testing.allocator, working, &cancel, null);
+    lease.deinit(std.testing.allocator);
+
+    const message = try lastFailure(std.testing.allocator, id);
+    defer if (message) |text| std.testing.allocator.free(text);
+    try std.testing.expect(message == null);
 }
