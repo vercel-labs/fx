@@ -1028,7 +1028,7 @@ pub fn dispatchToolCall(ctx: DispatchContext, registry: Registry, call: message.
 
     const admission = try admitToolCall(call_ctx, registry, call);
     switch (admission) {
-        .not_registered => return failure(try call_ctx.allocator.print("unknown tool: {s}", .{call.name})),
+        .not_registered => return failure(try call_ctx.allocator.print("unknown tool: {f}", .{model_context_encoding.scalar(call.name)})),
         .failure => |reason| return failure(reason),
         .admitted => |admitted| {
             defer admitted.deinit();
@@ -1066,7 +1066,7 @@ pub fn dispatchAuthorizedToolCall(
 ) DispatchError!AuthorizedDispatchResult {
     const validated = try decodeAndValidateRegisteredToolCall(ctx, registry, call);
     switch (validated) {
-        .not_registered => return .{ .status = .failure, .body = try ctx.allocator.print("unknown tool: {s}", .{call.name}) },
+        .not_registered => return .{ .status = .failure, .body = try ctx.allocator.print("unknown tool: {f}", .{model_context_encoding.scalar(call.name)}) },
         .failure => |reason| return .{ .status = .failure, .body = reason },
         .input => |input| {
             defer input.value.deinit(ctx.allocator);
@@ -1724,4 +1724,51 @@ test "unsupportedToolOutput hints only bash using the visible shell tool name" {
     const no_shell = try unsupportedToolOutput(alloc, without_shell, "bash");
     defer alloc.free(no_shell);
     try std.testing.expectEqualStrings("Unsupported tool: bash", no_shell);
+}
+
+test "dispatchToolCall and dispatchAuthorizedToolCall encode control bytes in unknown tool names" {
+    const alloc = std.testing.allocator;
+    const ctx = DispatchContext{ .allocator = alloc };
+    const empty_registry = Registry{ .tools = &.{} };
+    const bad_name = "bad\x1b\x07\ntool";
+
+    const dispatched = try dispatchToolCall(ctx, empty_registry, .{
+        .id = "u1",
+        .name = bad_name,
+        .arguments_json = "{}",
+    });
+    defer dispatched.deinit(alloc);
+    try std.testing.expectEqual(.failure, dispatched.status);
+    try std.testing.expect(std.mem.findScalar(u8, dispatched.body, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, dispatched.body, 0x07) == null);
+    try std.testing.expect(std.mem.findScalar(u8, dispatched.body, '\n') == null);
+    try std.testing.expectEqualStrings("unknown tool: bad&#x1b;&#x07;&#x0a;tool", dispatched.body);
+
+    const authorized = try dispatchAuthorizedToolCall(ctx, empty_registry, .{
+        .id = "u2",
+        .name = bad_name,
+        .arguments_json = "{}",
+    });
+    defer authorized.deinit(alloc);
+    try std.testing.expectEqual(.failure, authorized.status);
+    try std.testing.expect(std.mem.findScalar(u8, authorized.body, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, authorized.body, 0x07) == null);
+    try std.testing.expect(std.mem.findScalar(u8, authorized.body, '\n') == null);
+    try std.testing.expectEqualStrings("unknown tool: bad&#x1b;&#x07;&#x0a;tool", authorized.body);
+
+    const plain_dispatched = try dispatchToolCall(ctx, empty_registry, .{
+        .id = "u3",
+        .name = "plain_missing_tool",
+        .arguments_json = "{}",
+    });
+    defer plain_dispatched.deinit(alloc);
+    try std.testing.expectEqualStrings("unknown tool: plain_missing_tool", plain_dispatched.body);
+
+    const plain_authorized = try dispatchAuthorizedToolCall(ctx, empty_registry, .{
+        .id = "u4",
+        .name = "plain_missing_tool",
+        .arguments_json = "{}",
+    });
+    defer plain_authorized.deinit(alloc);
+    try std.testing.expectEqualStrings("unknown tool: plain_missing_tool", plain_authorized.body);
 }
