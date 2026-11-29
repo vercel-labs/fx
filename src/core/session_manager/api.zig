@@ -933,6 +933,20 @@ const boundary_tests = struct {
         try std.testing.expectEqual(@as(?Violation, null), firstViolation("const log = @import(\n    \"log.zig\",\n);"));
     }
 
+    test "boundary scanner stops at the end of the source" {
+        try std.testing.expectEqual(@as(?Violation, null), firstViolation("const x = @im" ++ "port //"));
+        try std.testing.expectEqual(@as(?Violation, null), firstViolation("const x = @im" ++ "port("));
+    }
+
+    test "boundary scanner rejects an escaped path and reads a call over CRLF lines" {
+        const escaped = firstViolation("const x = @import(\"\\x2e\\x2e\\x2fmain.zig\");") orelse
+            return error.TestExpectedViolation;
+        try std.testing.expectEqualStrings("\\x2e\\x2e\\x2fmain.zig", escaped.import);
+        const crlf = firstViolation("const y = @import(\r\n    // the path\r\n    \"../fx/src/main.zig\",\r\n);\r\n") orelse
+            return error.TestExpectedViolation;
+        try std.testing.expectEqualStrings("../fx/src/main.zig", crlf.import);
+    }
+
     test "every file under src stays inside the boundary" {
         const io = std.testing.io;
         const gpa = std.testing.allocator;
