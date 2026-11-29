@@ -1027,7 +1027,7 @@ fn executeRegisteredTool(
     execution.result_commit = result_commit_token;
     if (dispatch_ctx.cancel_flag) |cancel_flag| {
         if (cancel_flag.load(.seq_cst) and
-            tool_dispatch.toolActivityKind(registry, call.name) == .command)
+            tool_dispatch.cancelMakesCommandCancelled(registry, call.name))
         {
             execution.cancelled = true;
         }
@@ -1133,7 +1133,12 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mc
         .current_turn_untrusted_messages = ctx.current_turn_messages,
     };
     const outcome = try tool_admission.requestPermissionOutcome(check.admissionInput(), arena, call, ctx.permission_mode, ctx.session_grants);
-    if (!outcome.decision.isDenied() and outcome.tool_failure == null) return .{ .allow = check };
+    if (!outcome.decision.isDenied() and outcome.tool_failure == null) {
+        if (outcome.decision == .always) {
+            try retainNestedAlwaysGrants(check, arena, call, outcome);
+        }
+        return .{ .allow = check };
+    }
     if (outcome.tool_failure orelse outcome.feedback) |message| return .{ .deny = message };
     // Say why, as a direct call would: a held review's reason and advice tell
     // the calling command what to change, such as an action too large to
@@ -1146,6 +1151,64 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mc
         if (outcome.auto_review_result) |result| result.rationale else null,
         outcome.auto_review_failure,
     ) };
+}
+
+fn retainNestedAlwaysGrants(
+    ctx: Context,
+    arena: Allocator,
+    call: ToolCall,
+    outcome: command_admission.PermissionOutcome,
+) !void {
+    const prompter = ctx.permission_prompter orelse return;
+    if (prompter.retain_grant_fn == null) return;
+    const shell_epoch = outcome.human_approval.shell_epoch;
+    if (outcome.execution_authority) |authority| switch (authority) {
+        .file_mutation => |file_auth| {
+            const offer = file_auth.grant_offer orelse return;
+            for (offer.grants) |grant| {
+                _ = try prompter.retainGrant(grant.tool_name, grant.target_path, shell_epoch);
+            }
+            return;
+        },
+        .vision_paths => |vision| {
+            for (vision.targets) |target| {
+                try retainSuggestedNestedGrants(ctx, arena, prompter, call, target.canonical_path, shell_epoch);
+            }
+            return;
+        },
+        .run_command, .ordinary => {},
+    };
+    const target_path = try tool_admission.permissionTargetForCall(ctx.admissionInput(), arena, call);
+    try retainSuggestedNestedGrants(ctx, arena, prompter, call, target_path, shell_epoch);
+}
+
+fn retainSuggestedNestedGrants(
+    ctx: Context,
+    arena: Allocator,
+    prompter: permission_prompter.Prompter,
+    call: ToolCall,
+    target_path: []const u8,
+    shell_epoch: u64,
+) !void {
+    const command_call = try tool_admission.callUsesCommandAuthority(ctx.tool_registry, arena, call);
+    const permission_name = if (command_call) "run_command" else call.name;
+    const target_kind: tool_dispatch.PermissionTargetKind = if (command_call)
+        .command_cwd
+    else if (ctx.tool_registry.lookup(call.name)) |tool|
+        tool.permission_target_kind
+    else
+        .none;
+    const grants = try permissions.suggestedSessionGrants(
+        arena,
+        ctx.workspace_root,
+        permission_name,
+        target_path,
+        target_kind,
+        shell_epoch,
+    );
+    for (grants) |grant| {
+        _ = try prompter.retainGrant(grant.tool_name, grant.target_path, shell_epoch);
+    }
 }
 
 /// Lends this tool call's permission check and execution to `toolbox {run}`
@@ -3433,6 +3496,7 @@ const TestRuntime = struct {
     ephemeral_command_replay: ?*command_replay_store.EphemeralStore = null,
     command_timeout_ms: ?usize = null,
     interactive: bool = true,
+    host_tool_provider: ?tool_dispatch.HostToolProvider = null,
     mcp_ctx: ?*anyopaque = null,
     mcp_has_tool: ?tool_mcp_runtime.HasToolFn = null,
     mcp_validate_tool: ?tool_mcp_runtime.ValidateToolFn = null,
@@ -3509,6 +3573,7 @@ const TestRuntime = struct {
             .ephemeral_command_replay = self.ephemeral_command_replay,
             .command_timeout_ms = self.command_timeout_ms,
             .tracker = self.tracker,
+            .host_tool_provider = self.host_tool_provider,
             .mcp_ctx = self.mcp_ctx,
             .mcp_has_tool = self.mcp_has_tool,
             .mcp_validate_tool = self.mcp_validate_tool,
@@ -7924,6 +7989,63 @@ test "an MCP call that finishes after a cancel is not a cancelled command" {
     });
     try std.testing.expectEqualStrings("mcp ok", result.model_output);
     try std.testing.expectEqual(false, result.cancelled);
+}
+
+test "a host tool that answers as the user cancels keeps its result" {
+    const host_tool_runtime = @import("host_tool_runtime.zig");
+    const CancelDuringCall = struct {
+        fn call(
+            raw: *anyopaque,
+            alloc: Allocator,
+            _: []const u8,
+            _: []const u8,
+            _: []const u8,
+            _: usize,
+            _: ?*std.atomic.Value(bool),
+        ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+            const flag: *std.atomic.Value(bool) = @ptrCast(@alignCast(raw));
+            flag.store(true, .seq_cst);
+            return .{ .success = try alloc.dupe(u8, "host ok") };
+        }
+    };
+    const alloc = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        alloc,
+        \\[{"name":"lookup","description":"Look up a value","inputSchema":{"type":"object"}}]
+    ,
+        .{},
+    );
+    defer parsed.deinit();
+    var host_tools = try host_tool_runtime.Runtime.init(alloc, parsed.value);
+    defer host_tools.deinit();
+    const host_tool = host_tools.toolSet().registry.lookup("lookup") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(types.ToolActivityKind.command, host_tool.activity_kind);
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var rt = TestRuntime{
+        .tool_registry = host_tools.toolSet().registry,
+        .host_tool_provider = .{ .context = @ptrCast(&cancel_flag), .call_fn = CancelDuringCall.call },
+        .cancel_flag = &cancel_flag,
+        .permission_mode = .yolo,
+        .interactive = false,
+    };
+    defer rt.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const result = try executeToolCall(rt.context(), arena_state.allocator(), .{
+        .id = "host",
+        .name = "lookup",
+        .arguments_json = "{}",
+    });
+    try std.testing.expectEqualStrings("host ok", result.model_output);
+    try std.testing.expectEqual(false, result.cancelled);
+}
+
+test "a cancel that lands during a call still cancels a command, and keeps an MCP call" {
+    try std.testing.expect(tool_dispatch.cancelMakesCommandCancelled(test_tool_registry, "shell"));
+    try std.testing.expect(tool_dispatch.cancelMakesCommandCancelled(test_tool_registry, "not_a_tool"));
+    try std.testing.expect(!tool_dispatch.cancelMakesCommandCancelled(test_tool_registry, "mcp_fs_read"));
 }
 
 test "MCP execution gives the transport the child's view and the expected generation, once" {

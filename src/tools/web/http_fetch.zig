@@ -4340,7 +4340,9 @@ test "web_fetch ResolveJob walks away on cancel and late lookup frees its own re
 
     const CancelStarter = struct {
         fn run(f: *FakeLookup, flag: *std.atomic.Value(bool)) void {
-            f.started.waitUncancelable(io_mod.getIo());
+            // Cancels even when the lookup never started, so the join ends; a
+            // plain thread is never cancelled, and the started check then fails.
+            f.started.waitTimeout(io_mod.getIo(), test_resolve_wait_limit) catch {};
             flag.store(true, .seq_cst);
         }
     };
@@ -4358,6 +4360,7 @@ test "web_fetch ResolveJob walks away on cancel and late lookup frees its own re
         &fake,
         &destroyed,
     ));
+    try std.testing.expect(fake.started.isSet());
     // Caller frees its arena before the lookup thread finishes.
     caller_arena.deinit();
 
@@ -4383,7 +4386,9 @@ test "web_fetch resolve returns when the lookup ends, not at the next poll" {
     };
     const Releaser = struct {
         fn run(held: *HeldLookup) void {
-            held.started.waitUncancelable(io_mod.getIo());
+            // Releases even when the lookup never started, so the join ends; a
+            // plain thread is never cancelled, and the started check then fails.
+            held.started.waitTimeout(io_mod.getIo(), test_resolve_wait_limit) catch {};
             // Holds the lookup 50 ms. A loop that sleeps the old fixed 2 ms wakes
             // about 25 times in it; a wait the finished lookup wakes begins once.
             io_mod.sleep(50 * std.time.ns_per_ms);
@@ -4404,6 +4409,7 @@ test "web_fetch resolve returns when the lookup ends, not at the next poll" {
     const addresses = try resolveWithDeadlineUsing(alloc, host_name, 443, .{ .deadline_ms = monotonicMillis() + 30_000 }, .{}, HeldLookup.run, &held, null);
     defer alloc.free(addresses);
     const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds();
+    try std.testing.expect(held.started.isSet());
     // Fails a wait that sleeps out the whole 60 s poll.
     try std.testing.expect(elapsed_ms < 5_000);
     // Fails the old loop, which slept a fixed 2 ms and never read the poll hook.

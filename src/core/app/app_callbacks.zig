@@ -1644,7 +1644,7 @@ pub fn Bindings(comptime App: type) type {
                             .google_subscription => "Reconnect Google through /login to repair this source.",
                             .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key => "Run /provider to repair this source.",
                             .host_managed => credentials.host_managed_auth_message,
-                            .configured => "Check the configured provider auth environment variable.",
+                            .configured => "Check the connection's auth in ~/.fx/settings.json.",
                         },
                     },
                 )
@@ -3340,6 +3340,32 @@ test "worker bridge model picker callback stays out of the borrowed composer" {
     // The borrowed composer stays empty for the catalog menu's query box.
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.input_runtime.model_picker_draft != null);
+}
+
+test "B1829 T5: workerBridgeOpenModelPicker closes /usage, clears query, and restores usage_draft into model_picker_draft" {
+    const current_model = "anthropic/claude-opus-4.8";
+    const completions = [_][]const u8{
+        "provider/model-0",
+        current_model,
+    };
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    app.model_completion_values = &completions;
+    try app.selected_model.appendSlice(app.alloc, current_model);
+
+    try app.input_runtime.textReplacementState().replace(app.alloc, "keep my draft");
+    app.input_runtime.stashUsageDraft();
+    app.input_runtime.usage_menu.active = true;
+    try app.input_runtime.textReplacementState().replace(app.alloc, "op");
+    const deps = Bindings(FakeApp).workerEventHandlers((&app).agent());
+
+    try deps.open_model_picker(deps.ctx);
+
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expect(app.input_runtime.usage_draft == null);
+    try std.testing.expect(app.input_runtime.card_model_picker_draft != null);
+    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.card_model_picker_draft.?.edit.input.items);
+    try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
 }
 
 test "workerBridgeAppendText enqueues text without producer-owned gap mutation" {

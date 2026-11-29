@@ -39,7 +39,7 @@
 \* the fourth file state alone would more than double its states.
 \*
 \* Entry classes. "ok" loads from either file. "bad" is skipped from either: a
-\* URL that isn't https or loopback http with a port, a user name in the URL, a
+\* URL that isn't https or loopback http, a user name in the URL, a
 \* reserved or duplicate header, a malformed ${ }. "auth" is an Authorization
 \* header, which the profile skips and .mcp.json loads. An unset ${VAR} is not
 \* a class: the reader holds that server back until the variable is set, and

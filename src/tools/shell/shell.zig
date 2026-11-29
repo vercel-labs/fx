@@ -332,7 +332,7 @@ fn isRunnerWord(value: std.json.Value) bool {
 fn runnerValueProblem(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!?[]u8 {
     if (comptime host_target.is_wasm) return null;
     if (ctx.sandbox_policy == null) return null;
-    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer mem_utils.deinit_arena(arena_state);
     const arena = arena_state.allocator();
     const raw = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err| switch (err) {
@@ -758,7 +758,7 @@ pub fn validate(
     erased: tool_dispatch.ToolInput,
 ) tool_dispatch.DispatchError!?[]u8 {
     const input = erased.as(OwnedInput).value;
-    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer mem_utils.deinit_arena(arena_state);
     const arena = arena_state.allocator();
     const refusal = switch (input.action) {
@@ -832,7 +832,7 @@ fn callRun(
     // Admission never lets a remembered grant authorize a reload, so the
     // command runs under the startup files its approval was given for.
     if (input.reload) shell_snapshot.processOwner().markDirty(.agent_reload);
-    var request_arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    var request_arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer mem_utils.deinit_arena(request_arena_state);
     const request_arena = request_arena_state.allocator();
     const cwd = resolveCwd(request_arena, ctx, input.cwd) catch |err| {
@@ -1727,7 +1727,7 @@ fn placementFailure(
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     if (comptime host_target.is_wasm) return unavailable(ctx);
     const sandbox = ctx.sandbox_policy orelse return unavailable(ctx);
-    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer mem_utils.deinit_arena(arena_state);
     const text = try tool_admission.placeErrorText(arena_state.allocator(), sandbox, err, refusal, false);
     tool_admission.traceRefusal("placement", text);
@@ -1856,7 +1856,7 @@ fn sandboxRefusal(
 ) tool_dispatch.DispatchError!?tool_dispatch.ToolResult {
     if (comptime host_target.is_wasm) return null;
     const sandbox = ctx.sandbox_policy orelse return null;
-    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer mem_utils.deinit_arena(arena_state);
     const text = (try tool_admission.shellRunRefusal(
         arena_state.allocator(),

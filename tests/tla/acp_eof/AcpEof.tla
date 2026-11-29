@@ -27,11 +27,14 @@
 (*   "cancel-latch" - Design A sets outboundClosed = TRUE on session/cancel*)
 (*                    as well as on EOF.                                   *)
 (*   "b-no-loop"    - Design B sweeps pending_outbound only once after D.  *)
+(*   "drop-answered" - callHostTool as main had it: the prompt that wakes  *)
+(*                    to an answer ends the turn cancelled when the cancel *)
+(*                    flag is set, though the answer came before the cancel.*)
 (***************************************************************************)
 EXTENDS Naturals
 
 CONSTANTS Design,   \* "current" | "design-a" | "design-b"
-          Mutant,   \* "none" | "no-check" | "unlocked" | "cancel-latch" | "b-no-loop"
+          Mutant,   \* "none" | "no-check" | "unlocked" | "cancel-latch" | "b-no-loop" | "drop-answered"
           Class     \* "all" | "ideal" | "nonideal"
 
 ReqKinds == {"permission", "host_tool", "journal"}
@@ -158,17 +161,21 @@ ClientAnswer ==
     /\ UNCHANGED <<readerPhase, promptPhase, reqKind, clientAlive, cancelFlag,
                    outboundClosed, sweepArmed, sweepsLeft, savedOutcome, rejectedOpen, turnsStarted>>
 
-\* Prompt resumes after outbound response arrives (answered or cancelled).
+\* Prompt resumes after outbound response arrives (answered or cancelled). A
+\* cancel marks only requests nobody answered, so an answered one is a finished
+\* result the prompt keeps even when the cancel flag is set; the turn then ends
+\* at its next flag check (PromptObserveCancel). The mutant is main's old rule:
+\* it also ends the turn cancelled when the flag is set, and drops the answer.
 ResumeAfterResponse ==
     /\ promptPhase = "waiting"
     /\ reqStatus \in {"answered", "cancelled"}
-    /\ IF reqStatus = "cancelled" \/ cancelFlag
+    /\ IF reqStatus = "cancelled" \/ (Mutant = "drop-answered" /\ cancelFlag)
        THEN /\ promptPhase' = "finished_cancelled"
             /\ savedOutcome' = "cancelled"
        ELSE /\ promptPhase' = "running"
             /\ savedOutcome' = savedOutcome
-    /\ reqKind' = "none"
     /\ reqStatus' = "none"
+    /\ reqKind' = "none"
     /\ UNCHANGED <<readerPhase, clientAlive, cancelFlag, outboundClosed,
                    sweepArmed, sweepsLeft, rejectedOpen, turnsStarted>>
 
@@ -355,6 +362,13 @@ ClientStillServed ==
 \* Any turn that ends by observing cancel persists outcome "cancelled".
 CancelledTurnSaved ==
     (promptPhase = "finished_cancelled") => (savedOutcome = "cancelled")
+
+\* A request the client answered before the cancel never ends the turn cancelled
+\* at the step that reads it: the prompt keeps the finished result and ends at its
+\* next flag check. A cancel marks only unanswered requests, so `answered` always
+\* means the answer came first.
+AnsweredNeverEndsCancelled ==
+    [][(promptPhase = "waiting" /\ reqStatus = "answered") => promptPhase' /= "finished_cancelled"]_vars
 
 \* After EOF, the process always reaches exited.
 BoundedExit ==
