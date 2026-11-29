@@ -79,7 +79,9 @@ STRING_ESCAPE = re.compile(r'\\(?:x([0-9a-fA-F]{2})|u\{([0-9a-fA-F]+)\}|([nrt\\\
 SIMPLE_ESCAPES = {"n": b"\n", "r": b"\r", "t": b"\t", "\\": b"\\", "'": b"'", '"': b'"'}
 # A string or char literal, which is kept so that a // or \\ in it starts no
 # comment, or a // comment or a \\ multiline string line, which is dropped.
-LITERAL_OR_COMMENT = re.compile(r'("(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\')|//[^\n]*|\\\\[^\n]*')
+# A literal with no closing quote ends at the end of the line, as Zig's
+# tokenizer ends it, so a quote inside it starts no other literal.
+LITERAL_OR_COMMENT = re.compile(r'("(?:[^"\\\n]|\\.)*"?|\'(?:[^\'\\\n]|\\.)*\'?)|//[^\n]*|\\\\[^\n]*')
 
 Edge = tuple[str, str]
 
