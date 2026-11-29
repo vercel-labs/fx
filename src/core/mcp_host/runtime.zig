@@ -90,6 +90,19 @@ pub fn waitRetired() void {
     while (retiring.load(.acquire) != 0) io_mod.sleep(5 * std.time.ns_per_ms);
 }
 
+/// `waitRetired` for a test that must fail instead of hang: whether every retired runtime's servers are gone within
+/// `limit_ms`. Not in any other build.
+pub fn retiredGoneWithin(limit_ms: u32) bool {
+    if (!builtin.is_test) @compileError("retiredGoneWithin is for tests");
+    const poll_ms: u32 = 5;
+    var waited: u32 = 0;
+    while (retiring.load(.acquire) != 0) : (waited += poll_ms) {
+        if (waited >= limit_ms) return false;
+        io_mod.sleep(@as(u64, poll_ms) * std.time.ns_per_ms);
+    }
+    return true;
+}
+
 pub const State = enum {
     idle,
     connecting,
