@@ -139,8 +139,15 @@ pub fn token(
     defer mutex.unlock(io);
 
     const entry = try findOrCreateEntryLocked(connection.identity);
-    expireIfNeededLocked(entry, io);
-    return executePlanLocked(alloc, entry, io, connection, command_token.need(&entry.state), cancel_flag, deadline);
+    // A waiter returns null when the run it woke for printed a token that a
+    // refusal dropped before the waiter took it. Each pass needs one more 401
+    // from some request, and each request replays at most once, so the loop ends.
+    while (true) {
+        expireIfNeededLocked(entry, io);
+        if (try executePlanLocked(alloc, entry, io, connection, command_token.need(&entry.state), cancel_flag, deadline)) |lease| {
+            return lease;
+        }
+    }
 }
 
 /// Drops `identity`'s cached token when it still matches `sent`. Called on
@@ -201,9 +208,9 @@ fn executePlanLocked(
     plan: command_token.Plan,
     cancel_flag: *const std.atomic.Value(bool),
     deadline: ?std.Io.Clock.Timestamp,
-) TokenError!Lease {
+) TokenError!?Lease {
     return switch (plan) {
-        .send => |gen| buildHeldLeaseLocked(alloc, entry, gen),
+        .send => |gen| @as(?Lease, try buildHeldLeaseLocked(alloc, entry, gen)),
         .start_and_wait => blk: {
             const start_completions = entry.completions;
             try startRunLocked(entry, io, connection, cancel_flag, deadline);
@@ -319,11 +326,12 @@ fn waitLocked(
     start_completions: u64,
     cancel_flag: *const std.atomic.Value(bool),
     deadline: ?std.Io.Clock.Timestamp,
-) TokenError!Lease {
+) TokenError!?Lease {
     while (true) {
         if (entry.completions > start_completions) {
             if (!entry.last_run_succeeded) return error.HelperFailed;
-            return buildHeldLeaseLocked(alloc, entry, entry.held_gen);
+            if (entry.held_token == null) return null;
+            return @as(?Lease, try buildHeldLeaseLocked(alloc, entry, entry.held_gen));
         }
         if (cancel_flag.load(.acquire)) {
             cancelWaiterLocked(entry);
@@ -876,4 +884,78 @@ test "table limit rejects connection past max_providers" {
         .argv = &.{ "/bin/sh", "-c", "printf '{\"token\":\"ok\"}'" },
     };
     try std.testing.expectError(error.TooManyConnections, token(std.testing.allocator, extra, &cancel, null));
+}
+
+test "a waiter woken after another request's refusal runs the helper again instead of failing" {
+    resetForTest();
+    defer resetForTest();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(cwd);
+
+    const id = testIdentity(11);
+    const conn: Connection = .{
+        .identity = id,
+        .argv = &.{ "/bin/sh", "-c", counter_script },
+        .cwd = cwd,
+    };
+
+    // R1 holds a run that has not printed. The lock is taken and released
+    // below, so the run's delivery and R1's refusal happen in one step.
+    {
+        const io = io_mod.getIo();
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
+        const entry = try findOrCreateEntryLocked(id);
+        entry.state.running = true;
+        entry.state.waiters = 1;
+    }
+
+    const Worker = struct {
+        conn: Connection,
+        cancel: std.atomic.Value(bool) = .init(false),
+        lease: ?Lease = null,
+        err: ?TokenError = null,
+
+        fn run(self: *@This()) void {
+            self.lease = token(std.testing.allocator, self.conn, &self.cancel, null) catch |err| {
+                self.err = err;
+                return;
+            };
+        }
+    };
+    var r2: Worker = .{ .conn = conn };
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{&r2});
+
+    const wait_start = io_mod.milliTimestamp();
+    while (waiterCountForTest(id) < 2 and io_mod.milliTimestamp() - wait_start < 2_000) {
+        io_mod.sleep(5 * std.time.ns_per_ms);
+    }
+    try std.testing.expectEqual(@as(u16, 2), waiterCountForTest(id));
+
+    {
+        const io = io_mod.getIo();
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
+        const entry = findEntryLocked(id).?;
+        // The run prints t1 and wakes R2. R1 then gets 401 and drops t1 before
+        // R2 takes the lock again.
+        _ = command_token.printed(&entry.state);
+        entry.replaceHeld(try std.heap.c_allocator.dupe(u8, "t1"), null, &.{}, 1);
+        entry.last_run_succeeded = true;
+        entry.completions += 1;
+        entry.changed.broadcast(io);
+        command_token.refused(&entry.state, 1);
+        entry.clearHeld();
+    }
+
+    thread.join();
+    try std.testing.expectEqual(@as(?TokenError, null), r2.err);
+    var lease = r2.lease.?;
+    defer lease.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("t1", lease.token);
+    try std.testing.expectEqual(@as(command_token.Gen, 2), lease.gen);
+    try expectCounter(tmp.dir, "1");
 }

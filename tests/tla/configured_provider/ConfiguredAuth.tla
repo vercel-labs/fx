@@ -45,8 +45,8 @@ ConnOfOwner(o) == IF o \in Conns THEN o ELSE ConnOf(o)
 
 Tokens == [conn: Conns, gen: 1..MaxGen]
 NoToken == [conn |-> "none", gen |-> 0]
-Phases == {"idle", "waiting", "sending", "replay", "done", "failed", "cancelled"}
-Reasons == {"none", "helper", "rejected", "cancelled"}
+Phases == {"idle", "waiting", "woken", "sending", "replay", "done", "failed", "cancelled"}
+Reasons == {"none", "helper", "rejected", "cancelled", "lost"}
 \* Two runs at once can only happen under the no_single_flight defect.
 MaxRuns == 2
 
@@ -55,7 +55,8 @@ ASSUME MaxGen \in Nat /\ MaxGen >= 1
 ASSUME Design \in {"a", "b"}
 ASSUME Bug \in {"none", "today", "no_single_flight", "refresh_loop",
                 "resend_same", "send_expired", "no_deadline", "orphan_helper",
-                "shared_cache", "silent_failure"}
+                "shared_cache", "silent_failure", "stale_collect",
+                "rejoin_no_run"}
 ASSUME Nonideal \in BOOLEAN
 
 VARIABLES
@@ -135,8 +136,31 @@ Begin(r) == phase[r] = "idle" /\ Acquire(r)
 \* The agent sends a request the server refused once more, as a new attempt.
 Replay(r) == phase[r] = "replay" /\ Acquire(r)
 
-\* A helper run exits 0 and prints a new token for its connection. Every
-\* request waiting on the run sends it.
+\* A woken request takes the token its connection holds now. When another
+\* request's 401 has dropped that token since the run printed it, the request
+\* asks again as a new request does: it joins a run or starts one. The planted
+\* defects stale_collect (the request fails with "lost") and rejoin_no_run (it
+\* waits with no run to answer it) are the two ways to get this wrong.
+Collect(r) ==
+    /\ phase[r] = "woken"
+    /\ IF Usable(Cached(r))
+          THEN /\ phase' = [phase EXCEPT ![r] = "sending"]
+               /\ used' = [used EXCEPT ![r] = Cached(r)]
+               /\ sent_expired' = (sent_expired \/ Cached(r) \in expired)
+               /\ UNCHANGED <<runs, reason>>
+          ELSE IF Bug = "stale_collect"
+          THEN /\ phase' = [phase EXCEPT ![r] = "failed"]
+               /\ reason' = [reason EXCEPT ![r] = "lost"]
+               /\ UNCHANGED <<used, runs, sent_expired>>
+          ELSE /\ phase' = [phase EXCEPT ![r] = "waiting"]
+               /\ runs' = IF Bug = "rejoin_no_run" THEN runs ELSE WithRun(Owner(r))
+               /\ UNCHANGED <<used, reason, sent_expired>>
+    /\ UNCHANGED <<rejected, refreshes, cache, expired, issued, valid_from>>
+
+\* A helper run exits 0 and prints a new token for its connection. In design
+\* "a" the one request that waits on the run gets the token. In design "b"
+\* every request waiting on the run wakes, and each takes the token its
+\* connection holds when it wakes (Collect), as fx reads it.
 HelperPrints(o) ==
     LET c == ConnOfOwner(o)
         t == [conn |-> c, gen |-> issued[c] + 1]
@@ -145,8 +169,10 @@ HelperPrints(o) ==
        /\ issued' = [issued EXCEPT ![c] = @ + 1]
        /\ runs' = [runs EXCEPT ![o] = @ - 1]
        /\ cache' = IF Design = "b" THEN [cache EXCEPT ![c] = t] ELSE cache
-       /\ phase' = [r \in Requests |-> IF r \in Waiters(o) THEN "sending" ELSE phase[r]]
-       /\ used' = [r \in Requests |-> IF r \in Waiters(o) THEN t ELSE used[r]]
+       /\ phase' = [r \in Requests |-> IF r \in Waiters(o)
+                                         THEN IF Design = "b" THEN "woken" ELSE "sending"
+                                         ELSE phase[r]]
+       /\ used' = [r \in Requests |-> IF r \in Waiters(o) /\ Design = "a" THEN t ELSE used[r]]
        /\ UNCHANGED <<reason, rejected, refreshes, expired, valid_from, sent_expired>>
 
 \* A helper run ends without a token, and every request waiting on it fails.
@@ -225,7 +251,7 @@ Expire(c) ==
 Cancel(r) ==
     LET o == Owner(r) IN
     /\ Nonideal
-    /\ phase[r] \in {"waiting", "sending", "replay"}
+    /\ phase[r] \in {"waiting", "woken", "sending", "replay"}
     /\ phase' = [phase EXCEPT ![r] = "cancelled"]
     /\ reason' = [reason EXCEPT ![r] = "cancelled"]
     /\ runs' = IF phase[r] = "waiting" /\ Waiters(o) = {r} /\ Bug # "orphan_helper"
@@ -234,7 +260,7 @@ Cancel(r) ==
     /\ UNCHANGED <<used, rejected, refreshes, cache, expired, issued, valid_from, sent_expired>>
 
 Next ==
-    \/ \E r \in Requests : Begin(r) \/ Replay(r) \/ Accept(r) \/ Reject(r) \/ Cancel(r)
+    \/ \E r \in Requests : Begin(r) \/ Replay(r) \/ Collect(r) \/ Accept(r) \/ Reject(r) \/ Cancel(r)
     \/ \E o \in Owners : HelperPrints(o) \/ HelperFails(o) \/ Deadline(o)
     \/ \E c \in Conns : Revoke(c) \/ Expire(c)
 
@@ -245,6 +271,7 @@ Spec ==
     /\ \A o \in Owners : WF_vars(Deadline(o))
     /\ \A r \in Requests : WF_vars(Accept(r) \/ Reject(r))
     /\ \A r \in Requests : WF_vars(Replay(r))
+    /\ \A r \in Requests : WF_vars(Collect(r))
 
 \* Every token a request sends was printed by its connection's helper.
 TokenFromHelper ==
@@ -276,7 +303,12 @@ WaitingHasRun == \A r \in Requests : phase[r] = "waiting" => runs[Owner(r)] > 0
 
 \* A failed request says why.
 FailureSaysSo ==
-    \A r \in Requests : phase[r] = "failed" => reason[r] \in {"helper", "rejected"}
+    \A r \in Requests : phase[r] = "failed" => reason[r] \in {"helper", "rejected", "lost"}
+
+\* A request that a run woke never fails for want of the token that run
+\* printed. Another request's refusal may drop the token before the woken
+\* request takes it; the request then asks again instead of failing.
+NoLostDelivery == \A r \in Requests : reason[r] # "lost"
 
 \* fx gives up on a 401 only after it tried one new token.
 RejectedOnlyAfterRefresh ==
@@ -287,5 +319,5 @@ RejectedOnlyAfterRefresh ==
 \* reason, or cancelled.
 RequestSettles ==
     \A r \in Requests :
-        phase[r] \in {"waiting", "sending", "replay"} ~> phase[r] \in {"done", "failed", "cancelled"}
+        phase[r] \in {"waiting", "woken", "sending", "replay"} ~> phase[r] \in {"done", "failed", "cancelled"}
 =============================================================================

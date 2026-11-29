@@ -929,7 +929,7 @@ const AUTH_CASES = [
 // Each model action, by its label, and the lab op that replays it. A helper
 // that fails and a helper that times out end a run the same way.
 const AUTH_ACTION_OPS: Record<string, string> = {
-  Begin: "need", Replay: "replay", HelperPrints: "printed", HelperFails: "run_ended", Deadline: "run_ended",
+  Begin: "need", Replay: "replay", HelperPrints: "printed", Collect: "collect", HelperFails: "run_ended", Deadline: "run_ended",
   Accept: "accept", Reject: "reject", Revoke: "revoke", Expire: "expire", Cancel: "cancel",
 };
 const REJECT_PHASES = ["replay", "failed"];
@@ -970,6 +970,7 @@ function requestSteps(from: Model, to: Model, requests: string[]): AuthOp[] {
   for (const r of requests) {
     if (from.phase[r] === "idle" && to.phase[r] !== "idle") steps.push({ op: "need", r });
     if (from.phase[r] === "replay" && (to.phase[r] === "sending" || to.phase[r] === "waiting")) steps.push({ op: "replay", r });
+    if (from.phase[r] === "woken" && (to.phase[r] === "sending" || to.phase[r] === "waiting")) steps.push({ op: "collect", r });
     if (from.phase[r] === "sending" && to.phase[r] === "done") steps.push({ op: "accept", r });
     if (from.phase[r] === "sending" && REJECT_PHASES.includes(to.phase[r]) && requestState(from, r) !== requestState(to, r)) {
       steps.push({ op: "reject", r });
@@ -1266,7 +1267,9 @@ function buildAuthObservations(
       hasCache = true;
       cacheExpired = false;
       for (const rk of ["r1", "r2"] as const) {
-        if (phase[rk] === "waiting") phase[rk] = "sending";
+        if (phase[rk] !== "waiting") continue;
+        obs.push({ act: "Collect", r: rk, c: "-", gen: 0, reason: "-" });
+        phase[rk] = "sending";
       }
       if (event.gen < scenario.valid_from) {
         obs.push({ act: "Revoke", r: "-", c: "c1", gen: 0, reason: "-" });

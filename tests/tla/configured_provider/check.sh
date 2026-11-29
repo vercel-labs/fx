@@ -73,6 +73,11 @@
 #   orphan-helper     a cancel leaves the helper running            NoOrphanRun
 #   shared-cache      a request sends another connection's token    TokenStaysWithItsConnection
 #   silent-failure    a failed request does not say why             FailureSaysSo
+#   rejoin-no-run     a woken request whose token is gone waits      WaitingHasRun
+#                     with no run to answer it
+#
+# configured-auth-today-waiter is fx before the fix: a request a run woke fails
+# with "lost" when another request's 401 dropped the token first (NoLostDelivery).
 #
 # tests/tla/drivers/configured_provider/driver.ts runs the built fx along
 # these models.
@@ -128,6 +133,7 @@ ConfiguredAuth configured-auth-design-b -
 ConfiguredAuth configured-auth-design-b-deep -
 ConfiguredAuth configured-auth-today TokenFromHelper
 ConfiguredAuth configured-auth-today-revoked RejectedOnlyAfterRefresh
+ConfiguredAuth configured-auth-today-waiter NoLostDelivery
 ConfiguredAuth configured-auth-mutation-no-single-flight OneRunPerConnection
 ConfiguredAuth configured-auth-mutation-refresh-loop RefreshCapped
 ConfiguredAuth configured-auth-mutation-resend-same ResendHasNewToken
@@ -136,6 +142,7 @@ ConfiguredAuth configured-auth-mutation-no-deadline temporal
 ConfiguredAuth configured-auth-mutation-orphan-helper NoOrphanRun
 ConfiguredAuth configured-auth-mutation-shared-cache TokenStaysWithItsConnection
 ConfiguredAuth configured-auth-mutation-silent-failure FailureSaysSo
+ConfiguredAuth configured-auth-mutation-rejoin-no-run WaitingHasRun
 ConfiguredAuth configured-auth-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
 ConfiguredAuth configured-auth-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 VERDICTS
