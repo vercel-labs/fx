@@ -311,7 +311,7 @@ pub const Agent = struct {
                 if (call.outcome == .completed) self.request_token_calibration = null;
                 continue;
             }
-            if (call.outcome != .completed or !std.mem.eql(u8, call.model, model)) continue;
+            if (!liveStoresCalibration(call, model)) continue;
             const exact_input_tokens = call.input_tokens orelse continue;
             const estimate = call.request_estimate orelse continue;
             const request = runtime_prompt_context.costOfEstimate(estimate) orelse continue;
@@ -320,6 +320,23 @@ pub const Agent = struct {
                 .exact_input_tokens = std.math.cast(usize, exact_input_tokens) orelse continue,
             });
         }
+    }
+
+    /// Whether the live path stores a calibration after this call settled: a
+    /// turn request for `model` that completed with usage. The finish reason
+    /// gives the rest. No reason means the reply was interrupted, and a
+    /// provider error or content filter fails the request; the live path
+    /// stores neither. A reply with tool calls that the provider did not run
+    /// is stored live as well, so the missing tool-call count does not matter.
+    fn liveStoresCalibration(call: types.ModelCallRecord, model: []const u8) bool {
+        if (call.purpose != .turn or call.outcome != .completed) return false;
+        if (!std.mem.eql(u8, call.model, model)) return false;
+        if (call.input_tokens == null or call.request_estimate == null) return false;
+        const reason = std.meta.stringToEnum(types.ProviderFinishReason, call.finish orelse return false) orelse return false;
+        return switch (reason) {
+            .stop, .tool_calls, .other, .length => true,
+            .content_filter, .provider_error => false,
+        };
     }
 
     pub fn snapshotHistory(
@@ -440,7 +457,7 @@ test "a resumed Agent takes its calibration from the last saved turn request for
     const measured = runtime_prompt_context.RequestCost{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 };
     const other = runtime_prompt_context.RequestCost{ .serialized_bytes = 800, .text_tokens = 300, .estimated_input_tokens = 300 };
     var calls = [_]types.ModelCallRecord{
-        .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .input_tokens = 90, .request_estimate = runtime_prompt_context.estimateOf(measured) },
+        .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 90, .request_estimate = runtime_prompt_context.estimateOf(measured) },
         .{ .at_ms = 2, .provider = "gateway", .model = "other/model", .input_tokens = 700, .request_estimate = runtime_prompt_context.estimateOf(other) },
         // A record an older fx wrote has no estimate, so it sets nothing.
         .{ .at_ms = 3, .provider = "gateway", .model = "fixture/model", .input_tokens = 45 },
@@ -467,7 +484,7 @@ test "a compaction after a saved estimate leaves no calibration, and a calibrate
     const estimate = runtime_prompt_context.estimateOf(measured);
 
     var compacted_after = [_]types.ModelCallRecord{
-        .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .input_tokens = 90, .request_estimate = estimate },
+        .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 90, .request_estimate = estimate },
         .{ .at_ms = 2, .provider = "gateway", .model = "fixture/model", .purpose = .compaction, .input_tokens = 50 },
     };
     var compacted_history = calibratedHistory(&compacted_after);
@@ -478,7 +495,7 @@ test "a compaction after a saved estimate leaves no calibration, and a calibrate
 
     // A compaction the provider failed installed nothing, so the estimate before it still counts.
     var failed_compaction = [_]types.ModelCallRecord{
-        .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .input_tokens = 90, .request_estimate = estimate },
+        .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 90, .request_estimate = estimate },
         .{ .at_ms = 2, .provider = "gateway", .model = "fixture/model", .purpose = .compaction, .outcome = .failed, .failure = "Timeout" },
     };
     var failed_history = calibratedHistory(&failed_compaction);
@@ -495,13 +512,52 @@ test "a compaction after a saved estimate leaves no calibration, and a calibrate
     summary_agent.restoreRequestTokenCalibration(&summarized, "fixture/model");
     try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), summary_agent.request_token_calibration);
 
-    var live = [_]types.ModelCallRecord{.{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .input_tokens = 90, .request_estimate = estimate }};
+    var live = [_]types.ModelCallRecord{.{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 90, .request_estimate = estimate }};
     var live_history = calibratedHistory(&live);
     var calibrated: Agent = .{};
     defer calibrated.deinit(alloc);
     calibrated.storeRequestTokenCalibration("fixture/model", .{ .request = measured, .exact_input_tokens = 7 });
     calibrated.restoreRequestTokenCalibration(&live_history, "fixture/model");
     try std.testing.expectEqual(@as(usize, 7), calibrated.request_token_calibration.?.cost.exact_input_tokens);
+}
+
+test "a resumed Agent skips a saved call the live path would not store" {
+    const alloc = std.testing.allocator;
+    const estimate = runtime_prompt_context.estimateOf(.{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 });
+    // Stored by the live path: a stop, and a length cut. The rest are not:
+    // a content filter and a provider error fail the request, a reply with
+    // no finish reason was interrupted, and a cancelled reply is not stored.
+    var calls = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 90, .request_estimate = estimate },
+        .{ .at_ms = 2, .provider = "gateway", .model = "fixture/model", .finish = "content_filter", .input_tokens = 500, .request_estimate = estimate },
+        .{ .at_ms = 3, .provider = "gateway", .model = "fixture/model", .input_tokens = 700, .request_estimate = estimate },
+        .{ .at_ms = 4, .provider = "gateway", .model = "fixture/model", .outcome = .cancelled, .finish = "stop", .input_tokens = 800, .request_estimate = estimate },
+        .{ .at_ms = 5, .provider = "gateway", .model = "fixture/model", .finish = "provider_error", .input_tokens = 600, .request_estimate = estimate },
+    };
+    var history = calibratedHistory(&calls);
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+    agent.restoreRequestTokenCalibration(&history, "fixture/model");
+    try std.testing.expectEqual(@as(usize, 90), agent.request_token_calibration.?.cost.exact_input_tokens);
+
+    var length_calls = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 90, .request_estimate = estimate },
+        .{ .at_ms = 2, .provider = "gateway", .model = "fixture/model", .finish = "length", .input_tokens = 120, .request_estimate = estimate },
+    };
+    var length_history = calibratedHistory(&length_calls);
+    var length_agent: Agent = .{};
+    defer length_agent.deinit(alloc);
+    length_agent.restoreRequestTokenCalibration(&length_history, "fixture/model");
+    try std.testing.expectEqual(@as(usize, 120), length_agent.request_token_calibration.?.cost.exact_input_tokens);
+
+    var only_skipped = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "content_filter", .input_tokens = 500, .request_estimate = estimate },
+    };
+    var skipped_history = calibratedHistory(&only_skipped);
+    var skipped: Agent = .{};
+    defer skipped.deinit(alloc);
+    skipped.restoreRequestTokenCalibration(&skipped_history, "fixture/model");
+    try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), skipped.request_token_calibration);
 }
 
 test "Agent keeps its toolbox menu when compaction drops the history and loses it when the history is cleared" {
