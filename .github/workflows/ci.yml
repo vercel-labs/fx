@@ -95,6 +95,7 @@ jobs:
   checks:
     name: Checks and models
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
@@ -125,6 +126,9 @@ jobs:
       - name: Check recovery boundary
         run: ./scripts/check-recovery-boundary.sh
 
+      - name: Check hooks boundary
+        run: ./scripts/check-hooks-boundary.sh
+
       - name: Model-check request recovery
         run: |
           set -euo pipefail
@@ -144,6 +148,8 @@ jobs:
 
       - name: Model-check the compaction row's number
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/compaction_progress/check.sh
+      - name: Model-check one turn with user hooks and its planted bugs
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/hooks/check.sh
 
       - name: Model-check ACP EOF outbound requests
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/acp_eof/check.sh design-a design-b
@@ -201,7 +207,9 @@ jobs:
   drivers:
     name: Model drivers on the built fx
     needs: build
-    runs-on: ubuntu-latest
+    # The fx it downloads is built on ubuntu-24.04 and links that image's glibc.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     env:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
@@ -1386,6 +1394,7 @@ jobs:
             benchmarks/startup.sh
             scripts/check-agents-boundary.sh
             scripts/check-compactor-boundary.sh
+            scripts/check-hooks-boundary.sh
             scripts/check-indexer-boundary.sh
             scripts/check-public-surface.sh
             scripts/check-recovery-boundary.sh

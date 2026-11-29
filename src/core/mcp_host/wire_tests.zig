@@ -7,6 +7,7 @@ const mcp = @import("../../mcp/mcp.zig");
 
 const wire = mcp.wire;
 const core_mrtr = @import("../mcp/mrtr.zig");
+const url_authority = @import("../shared/url_authority.zig");
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
@@ -30,11 +31,11 @@ test "a URL the elicitation rule shows is one the old engine rule showed" {
 
 const url_schemes = [_][]const u8{ "https", "HTTPS", "http", "HTTP", "ftp" };
 const url_hosts = [_][]const u8{
-    "example.test", "localhost",    "LocalHost",   "127.0.0.1",     "127.0.0.2",     "[::1]",
-    "[::2]",        "a.localhost",  "%6cocalhost", "%6C%6F%63%61",  "127.0.0.%31",   "%5b::1%5d",
-    "[::1%25x]",    "localhost%2e", "[::1]x",      "[::1]\xc2\xa0", "ex ample.test", "\xc3\xa9.test",
-    "[]",           "[]:]",         "[::1]:foo]",  "[::1]:80]",     "[::1]:",        "[::1]:65536",
-    "[::1]]",
+    "example.test", "localhost",    "LocalHost",           "127.0.0.1",     "127.0.0.2",     "[::1]",
+    "[::2]",        "a.localhost",  "%6cocalhost",         "%6C%6F%63%61",  "127.0.0.%31",   "%5b::1%5d",
+    "[::1%25x]",    "localhost%2e", "[::1]x",              "[::1]\xc2\xa0", "ex ample.test", "\xc3\xa9.test",
+    "[]",           "[]:]",         "[::1]:foo]",          "[::1]:80]",     "[::1]:",        "[::1]:65536",
+    "[::1]]",       "[::1]::1]",    "[::1]evil.test:8080",
 };
 /// What an IPv6 literal is built from: its inside, what follows the first `]`, and so the empty `[]`, a second `]`, a
 /// port that is empty, too big or not digits, and junk after a port.
@@ -73,9 +74,31 @@ fn fuzzElicitationUrl(_: void, smith: *testing.Smith) !void {
         url_bracket_afters[smith.valueRangeAtMost(u8, 0, url_bracket_afters.len - 1)],
         url_tails[smith.valueRangeAtMost(u8, 0, url_tails.len - 1)],
     });
+    // The engine's rule for a bracketed authority and core's are one rule.
+    try testing.expectEqual(mcp.elicitation_url.bracketedAuthorityIsBad(url), url_authority.bracketedAuthorityIsBad(url));
     if (mcp.elicitation_url.classify(url) != .ok) return;
     try testing.expect(mcp.auth.discovery.parseUrl(url) != null);
     try testing.expect(mcp.auth.discovery.secureOrLoopback(url));
+}
+
+test "the engine's bracketed-authority rule and the one core and the gateway share answer alike on every form" {
+    for (url_authority.bad_forms ++ url_authority.good_forms) |url| {
+        testing.expectEqual(mcp.elicitation_url.bracketedAuthorityIsBad(url), url_authority.bracketedAuthorityIsBad(url)) catch |err| {
+            std.debug.print("url {s}\n", .{url});
+            return err;
+        };
+    }
+    // Every scheme, bracket content and tail the fuzz target builds.
+    for (url_schemes) |scheme| for (url_hosts) |host| for (url_tails) |tail| {
+        var built: [128]u8 = undefined;
+        const url = try std.mem.print(&built, "{s}://{s}{s}", .{ scheme, host, tail });
+        try testing.expectEqual(mcp.elicitation_url.bracketedAuthorityIsBad(url), url_authority.bracketedAuthorityIsBad(url));
+    };
+    for (url_schemes) |scheme| for (url_bracket_insides) |inside| for (url_bracket_afters) |after| for (url_tails) |tail| {
+        var built: [128]u8 = undefined;
+        const url = try std.mem.print(&built, "{s}://[{s}]{s}{s}", .{ scheme, inside, after, tail });
+        try testing.expectEqual(mcp.elicitation_url.bracketedAuthorityIsBad(url), url_authority.bracketedAuthorityIsBad(url));
+    };
 }
 
 test "the engine reads an object's field names as std.json decodes them" {
