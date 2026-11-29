@@ -87,6 +87,7 @@ test {
     _ = @import("gateway/client.zig");
     _ = @import("gateway/gemini_errors.zig");
     _ = @import("gateway/gemini_interactions_protocol.zig");
+    _ = @import("gateway/google_gemini_models.zig");
     _ = @import("gateway/openai_codex.zig");
     _ = @import("gateway/responses_protocol.zig");
     _ = @import("gateway/sse.zig");
