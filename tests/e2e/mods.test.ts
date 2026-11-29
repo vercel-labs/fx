@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
@@ -2193,6 +2194,191 @@ async function holdExclusiveLocks(files: string[]): Promise<{ release: () => voi
   if (!new TextDecoder().decode(value).includes("locked")) throw new Error(`lock holder failed: ${await new Response(proc.stderr).text()}`);
   return { release: () => proc.kill("SIGKILL") };
 }
+
+describe("mod store review regressions", () => {
+  test("fx mod add installs from a git ref containing a slash", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const repo = makeRepo(f, "repo_slash", glmManifest(f.settings.providers.local.base_url, null, "1.0.0"));
+      runGit(repo, ["checkout", "--quiet", "-b", "release/v1"]);
+      writeFile(repo, "mod.json", JSON.stringify(glmManifest(f.settings.providers.local.base_url, null, "2.0.0")));
+      commitRepo(repo, "release-v1");
+      runGit(repo, ["checkout", "--quiet", "main"]);
+
+      const added = await fxMod(f, ["add", "--yes", `file://${repo}@release/v1`]);
+      expect(added.code, added.stderr).toBe(0);
+      expect((await listJson(f)).mods[0]).toMatchObject({ name: "glm", version: "2.0.0", ref: "release/v1", pinned: true });
+
+      const atRepo = makeRepo(f, "a@b/repo", glmManifest(f.settings.providers.local.base_url, null, "3.0.0"));
+      expect((await fxMod(f, ["rm", "glm"])).code).toBe(0);
+      const addedAt = await fxMod(f, ["add", "--yes", `file://${atRepo}`]);
+      expect(addedAt.code, addedAt.stderr).toBe(0);
+      expect((await listJson(f)).mods[0]).toMatchObject({ name: "glm", version: "3.0.0", ref: null, pinned: false });
+    } finally {
+      f.close();
+    }
+  }, 60000);
+
+  test("fx mod update refuses invalid providers or .. command paths and keeps the working mod", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(
+        f,
+        "updmod",
+        {
+          name: "updmod",
+          version: "1.0.0",
+          providers: {
+            okp: { protocol: "openai-chat-completions", base_url: f.settings.providers.local.base_url, auth: { type: "none" }, model_metadata: MODEL_METADATA },
+          },
+        },
+      );
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+
+      writeFile(folder, "mod.json", JSON.stringify({
+        name: "updmod",
+        version: "2.0.0",
+        providers: {
+          gateway: { protocol: "openai-chat-completions", base_url: f.settings.providers.local.base_url, auth: { type: "command", command: ["../escape.sh"] } },
+        },
+      }));
+      const bad = await fxMod(f, ["update", "updmod"]);
+      expect(bad.code).toBe(1);
+      expect(bad.stderr).toContain("providers.");
+      expect((await listJson(f)).mods[0]).toMatchObject({ name: "updmod", version: "1.0.0" });
+    } finally {
+      f.close();
+    }
+  }, 60000);
+
+  test("fx mod list and show do not hang when .fx-mod-source.json is a FIFO", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "fiforec", {
+        name: "fiforec",
+        version: "1.0.0",
+        providers: {
+          p: { protocol: "openai-chat-completions", base_url: f.settings.providers.local.base_url, auth: { type: "none" }, model_metadata: MODEL_METADATA },
+        },
+      });
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+      const recPath = join(realpathSync(join(modsDir(f), "fiforec")), ".fx-mod-source.json");
+      rmSync(recPath);
+      const mk = spawnSync("mkfifo", [recPath], { encoding: "utf8" });
+      expect(mk.status).toBe(0);
+
+      const listRes = await fxMod(f, ["list", "--json"], 2500);
+      expect(listRes.code, listRes.stderr).toBe(0);
+      expect(JSON.parse(listRes.stdout).mods[0]).toMatchObject({ name: "fiforec", source: null });
+
+      const showRes = await fxMod(f, ["show", "fiforec", "--json"], 2500);
+      expect(showRes.code, showRes.stderr).toBe(0);
+      expect(JSON.parse(showRes.stdout)).toMatchObject({ name: "fiforec", source: null });
+    } finally {
+      f.close();
+    }
+  }, 60000);
+
+  test("fx mod rm, off, on, and update refuse plain directories in ~/.fx/mods/ without touching them", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "plaindir-src", { name: "plaindir", version: "1.0.0" });
+      const plainDir = join(modsDir(f), "plaindir");
+      mkdirSync(join(plainDir, "keep"), { recursive: true });
+
+      const offRes = await fxMod(f, ["off", "plaindir"]);
+      expect(offRes.code).toBe(1);
+      expect(offRes.stderr).toContain("not a symbolic link");
+      expect(existsSync(plainDir)).toBe(true);
+      expect(existsSync(join(modsDir(f), "plaindir.off"))).toBe(false);
+
+      const rmRes = await fxMod(f, ["rm", "plaindir"]);
+      expect(rmRes.code).toBe(1);
+      expect(rmRes.stderr).toContain("not a symbolic link");
+      expect(existsSync(join(plainDir, "keep"))).toBe(true);
+
+      const onRes = await fxMod(f, ["on", "plaindir"]);
+      expect(onRes.code).toBe(1);
+      expect(onRes.stderr).toContain("not a symbolic link");
+
+      const updRes = await fxMod(f, ["update", "plaindir"]);
+      expect(updRes.code).toBe(1);
+      expect(updRes.stderr).toContain("not a symbolic link");
+
+      const addRes = await fxMod(f, ["add", "--yes", folder]);
+      expect(addRes.code).toBe(1);
+      expect(addRes.stderr).toContain("not a symbolic link");
+      expect(existsSync(join(plainDir, "keep"))).toBe(true);
+    } finally {
+      f.close();
+    }
+  }, 60000);
+
+  test("fx mod add refuses a mod with 4100 empty directories and refuses a 33rd mod at the 32-mod limit", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const manyFolder = makeModFolder(f, "many-dirs", { name: "manydirs", version: "1.0.0" });
+      for (let i = 0; i < 4100; i++) {
+        mkdirSync(join(manyFolder, `d${i}`), { recursive: true });
+      }
+      const tooManyDirs = await fxMod(f, ["add", "--yes", manyFolder]);
+      expect(tooManyDirs.code).toBe(1);
+      expect(tooManyDirs.stderr).toContain("4096");
+
+      for (let i = 0; i < 32; i++) {
+        const name = `m-${String(i).padStart(2, "0")}`;
+        const src = makeModFolder(f, name, { name, version: "1.0.0" });
+        const added = await fxMod(f, ["add", "--yes", src]);
+        expect(added.code, added.stderr).toBe(0);
+      }
+
+      const extraSrc = makeModFolder(f, "m-32", { name: "m-32", version: "1.0.0" });
+      const refused = await fxMod(f, ["add", "--yes", extraSrc]);
+      expect(refused.code).toBe(1);
+      expect(refused.stderr).toContain("32");
+      expect(existsSync(join(modsDir(f), "m-32"))).toBe(false);
+    } finally {
+      f.close();
+    }
+  }, 120000);
+
+  test.skipIf(!Bun.which("python3"))("fx mod list in a terminal closing at once exits 129 with empty stderr", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    const scratch = realpathSync(mkdtempSync(join(tmpdir(), "fx-mod-pty-")));
+    try {
+      const stderrPath = join(scratch, "stderr.log");
+      const helper = [
+        "import json, os, pty, subprocess, sys",
+        "fx_bin, cwd, stderr_path = sys.argv[1:4]",
+        "master, slave = pty.openpty()",
+        "def preexec():",
+        "    os.setsid()",
+        "    os.dup2(slave, 0)",
+        "    os.dup2(slave, 1)",
+        "    err_fd = os.open(stderr_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)",
+        "    os.dup2(err_fd, 2)",
+        "    if err_fd > 2: os.close(err_fd)",
+        "    if slave > 2: os.close(slave)",
+        "os.close(master)",
+        "proc = subprocess.Popen([fx_bin, 'mod', 'list'], cwd=cwd, preexec_fn=preexec, close_fds=False)",
+        "os.close(slave)",
+        "rc = proc.wait(timeout=5.0)",
+        "stderr_txt = open(stderr_path, encoding='utf-8', errors='replace').read()",
+        "print(json.dumps({'status': rc, 'stderr': stderr_txt}))",
+      ].join("\n");
+      const env: Record<string, string> = {};
+      for (const [k, v] of Object.entries(fxChildEnv(f.env))) {
+        if (v !== undefined) env[k] = v;
+      }
+      const res = spawnSync("python3", ["-c", helper, FX_BIN, f.workspace, stderrPath], { env, encoding: "utf8" });
+      expect(res.status, res.stderr).toBe(0);
+      expect(JSON.parse(res.stdout)).toEqual({ status: 129, stderr: "" });
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+      f.close();
+    }
+  }, 30000);
+});
 
 /** The pids whose parent is `pid`. */
 function childPids(pid: number): number[] {
