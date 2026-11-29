@@ -1099,9 +1099,14 @@ test "Google session lock is held during reads and writes and serializes handles
                 .clock = .awake,
                 .raw = .fromMilliseconds(100),
             });
+            var logged_yield_err = false;
             while (io_mod.awakeMilliTimestamp() <= stamp) {
                 if (std.Io.Clock.Timestamp.now(testing.io, .awake).durationTo(deadline).raw.nanoseconds <= 0) break;
-                std.Thread.yield() catch {};
+                std.Thread.yield() catch |err| if (!logged_yield_err) {
+                    logged_yield_err = true;
+                    // Yield is advisory while waiting for the awake millisecond tick; keep polling until the deadline.
+                    debug_trace.logf("auth", "yield unavailable while advancing test stamp err={s}", .{@errorName(err)});
+                };
             }
         }
 

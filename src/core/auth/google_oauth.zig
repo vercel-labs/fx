@@ -1838,8 +1838,12 @@ const AuthQueryParams = struct {
     }
 };
 
-fn waitSignInTransition(alloc: Allocator, runtime: *login_flow.SignInRuntime) login_flow.SignInTransition {
-    return runtime.waitTransitionForTest(alloc, 5_000) catch .cancelled;
+fn waitSignInTransition(
+    alloc: Allocator,
+    runtime: *login_flow.SignInRuntime,
+) error{TimedOutWaitingForSignInTransition}!login_flow.SignInTransition {
+    return runtime.waitTransitionForTest(alloc, 5_000) catch
+        return error.TimedOutWaitingForSignInTransition;
 }
 
 fn buildTestIdToken(
@@ -2011,7 +2015,7 @@ test "Google callback rejects state mismatch and cancels neutrally on access_den
     defer alloc.free(denied_url);
     try testing.expect(try runtime.submitManualCode(alloc, denied_url));
 
-    try testing.expectEqual(login_flow.SignInTransition.cancelled, waitSignInTransition(alloc, &runtime));
+    try testing.expectEqual(login_flow.SignInTransition.cancelled, try waitSignInTransition(alloc, &runtime));
     try testing.expectEqual(@as(usize, 0), probe.calls);
 
     var saved = (try google_session.loadActiveAccount(alloc)).?;
@@ -2082,7 +2086,7 @@ test "Google sign-in runtime saves account through pasted callback URL and refus
     defer alloc.free(full_url);
     try testing.expect(try runtime.submitManualCode(alloc, full_url));
 
-    switch (waitSignInTransition(alloc, &runtime)) {
+    switch (try waitSignInTransition(alloc, &runtime)) {
         .succeeded => |completion| {
             var owned = completion;
             defer owned.deinit(alloc);
@@ -2697,7 +2701,7 @@ test "Google wrong-state paste drops paste, keeps listener open, and allows brow
     defer alloc.free(good_runtime_paste);
     try testing.expect(try runtime.submitManualCode(alloc, good_runtime_paste));
 
-    switch (waitSignInTransition(alloc, &runtime)) {
+    switch (try waitSignInTransition(alloc, &runtime)) {
         .succeeded => |completion| {
             var owned = completion;
             defer owned.deinit(alloc);

@@ -54,6 +54,7 @@ async function waitForProcessBlockedOrDone(
   void proc.done.then(finish);
   if (earlyEvent) void earlyEvent.then(finish);
 
+  // Deadline guard: fail the wait if neither the trace line nor process exit arrives in time.
   const timer = setTimeout(() => {
     if (settled) return;
     settled = true;
