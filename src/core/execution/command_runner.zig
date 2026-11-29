@@ -756,9 +756,17 @@ fn refreshForegroundTargetTree(
     descendants: *process_tree.Tracker,
     target_pid: std.posix.pid_t,
 ) !void {
+    return refreshForegroundTargetTreeWithAdditionalRoot(descendants, target_pid, std.c.getpid());
+}
+
+fn refreshForegroundTargetTreeWithAdditionalRoot(
+    descendants: *process_tree.Tracker,
+    target_pid: std.posix.pid_t,
+    additional_root_pid: std.posix.pid_t,
+) !void {
     try descendants.refresh(target_pid);
     if (comptime builtin.target.os.tag == .linux) {
-        try descendants.refreshAdditionalRoot(std.c.getpid());
+        try descendants.refreshAdditionalRoot(additional_root_pid);
     }
     if (comptime builtin.target.os.tag == .macos) {
         if (foregroundSessionTerminationRequest() != .none) {
@@ -7456,6 +7464,14 @@ test "refreshForegroundTargetTree prunes exited short-lived children while keepi
         _ = parent.kill(io);
     }
 
+    var own_root = try std.process.spawn(io, .{
+        .argv = &.{ "sh", "-c", "exec sleep 30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer _ = own_root.kill(io);
+
     var descendants = try process_tree.Tracker.init(std.testing.allocator);
     defer descendants.deinit();
 
@@ -7463,13 +7479,15 @@ test "refreshForegroundTargetTree prunes exited short-lived children while keepi
     for (0..30) |_| {
         try std.testing.expectEqual(@as(usize, 1), try parent.stdout.?.readStreaming(io, &.{&byte}));
         try std.testing.expectEqual(@as(u8, 'C'), byte[0]);
-        try refreshForegroundTargetTree(&descendants, parent.id.?);
+        // Pass a dedicated idle root instead of the test runner PID, which holds
+        // process-wide test helper children (e.g. mcp/io/process.zig's reaper).
+        try refreshForegroundTargetTreeWithAdditionalRoot(&descendants, parent.id.?, own_root.id.?);
         try std.testing.expect(descendants.processes.items.len >= 1);
         try parent.stdin.?.writeStreamingAll(io, "\n");
         try std.testing.expectEqual(@as(usize, 1), try parent.stdout.?.readStreaming(io, &.{&byte}));
         try std.testing.expectEqual(@as(u8, 'D'), byte[0]);
     }
-    try refreshForegroundTargetTree(&descendants, parent.id.?);
+    try refreshForegroundTargetTreeWithAdditionalRoot(&descendants, parent.id.?, own_root.id.?);
     try std.testing.expect(descendants.root != null);
     try std.testing.expectEqual(parent.id.?, descendants.root.?.pid);
     try std.testing.expectEqual(@as(usize, 0), descendants.processes.items.len);
