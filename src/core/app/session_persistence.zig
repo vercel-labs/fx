@@ -1780,7 +1780,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 42) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 41) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
