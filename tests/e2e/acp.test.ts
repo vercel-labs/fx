@@ -8039,6 +8039,8 @@ describe("acp: model-independent", () => {
     { url: "https://[::1]\u00a0", kind: "unreadable" },
     { url: "https://u@example.test/x", kind: "unreadable" },
     { url: "not a url", kind: "unreadable" },
+    { url: "https://[]/x", kind: "unreadable" },
+    { url: "https://[::1]:foo]", kind: "unreadable" },
   ] as const;
   const unsafeNotice = "MCP server 'fixture' asked for input, and fx declined it: the link in it is not a safe web address.";
   for (const row of urlQuestionRows) {
@@ -8120,6 +8122,58 @@ describe("acp: model-independent", () => {
         LIVE_TIMEOUT,
       );
     }
+  }
+
+  // The same rule reads the URL of a 2025 server's -32042 error: an authority that only looks like an IPv6 literal is
+  // refused, and the editor is never asked to open it.
+  for (const url of ["https://[]/x", "https://[::1]:foo]"]) {
+    test(
+      `a -32042 URL question (${JSON.stringify(url)}) from a 2025-11-25 server is refused as unreadable, and never shown`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-mcp-url-32042-");
+        const fixture = startLegacyStreamableHttpFixture("2025-11-25", {
+          mode: "url_required_error",
+          elicitationUrl: url,
+          urlRequiredOperation: "tools",
+        });
+        const gateway = startFakeGateway([
+          fakeGatewayToolCall("select_url", "toolbox", { open: MCP_TOOL_NAME }),
+          fakeGatewayToolCall("call_url", "toolbox", { run: MCP_TOOL_NAME, arguments: { text: "url-rule" } }),
+          finalText("URL rule checked"),
+        ]);
+        const directRequests: Array<Record<string, unknown>> = [];
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          await client.request("initialize", { protocolVersion: 1, clientCapabilities: { elicitation: { url: {} } } }, 1);
+          const created = await client.request(
+            "session/new",
+            { cwd: root.workspace, mcpServers: [acpRemoteServer("http", fixture.url, root.workspace)] },
+            2,
+          ) as any;
+          expect(created.error).toBeUndefined();
+          await client.readLine();
+          await client.request("session/set_mode", { modeId: "auto" }, 3);
+          client.setElicitationHandler((params) => {
+            directRequests.push(params);
+            return { action: "accept" };
+          });
+          const prompt = await runPrompt(client, "Call the MCP tool that asks for a URL.", TIMEOUT);
+          expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+          expect(directRequests).toHaveLength(0);
+          const texts = prompt.messages
+            .map((message) => message.params?.update)
+            .filter((update) => update?.sessionUpdate === "agent_message_chunk")
+            .map((update) => update.content?.text ?? "");
+          expect(texts.join("")).not.toContain("fx declined it");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          fixture.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      LIVE_TIMEOUT,
+    );
   }
 
   test(
