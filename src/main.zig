@@ -1448,6 +1448,17 @@ const App = struct {
         };
     }
 
+    /// A theme change waits while any agent's picker open replays or
+    /// finalizes a transcript, since the worker's finalize reads the theme
+    /// (`SessionPickerOpen.holdsTheme`).
+    fn sessionPickerOpenHoldsTheme(self: *App) bool {
+        if (self.main_agent.session_persistence.session_picker_open.holdsTheme()) return true;
+        for (self.child_agents.items) |child| {
+            if (child.agent.session_persistence.session_picker_open.holdsTheme()) return true;
+        }
+        return false;
+    }
+
     fn anyAgentLoopActive(self: *App) bool {
         if (AgentsAppRuntime.firstOpen(self) and agentLoopActive(&self.main_agent)) return true;
         for (self.child_agents.items) |child| {
@@ -3510,7 +3521,9 @@ const App = struct {
             return;
         }
 
-        if (self.terminal_input_runtime.terminal_theme_monitor.takeSettledUpdate()) |update| {
+        if (self.sessionPickerOpenHoldsTheme()) {
+            self.terminal_input_runtime.terminal_theme_monitor.holdSettledUpdate("session_picker_open");
+        } else if (self.terminal_input_runtime.terminal_theme_monitor.takeSettledUpdate()) |update| {
             debug_trace.logf("theme", "theme_update_settled light={s} rgb={s}", .{
                 if (update.light) "true" else "false",
                 if (update.rgb == null) "fallback" else "terminal",
