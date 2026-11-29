@@ -132,6 +132,40 @@ class ImportGraphTests(unittest.TestCase):
                 self.assertEqual(targets, list(import_targets(text)))
                 self.assertLess(time.perf_counter() - start, 0.5)
 
+    def test_string_escapes_in_an_import_path_are_decoded(self) -> None:
+        text = "\n".join(
+            [
+                r'const a = @import("\x61.zig");',
+                r'const b = @import("\x2e\x2e/../ui/render.zig");',
+                r'const c = @import("\u{63}.zig");',
+                r'const d = @import(',
+                r'    "d\x2Ezig",',
+                r');',
+                r'const e = @import("\x73ession_manager");',
+                r'const f = @import("f\\g.zig");',
+                r'const h = @import("h\".zig");',
+                r'const i = @import("\xc3\xa9.zig");',
+                r'const j = @import("\q.zig");',
+                r'const k = @import("\x6.zig");',
+                r'const l = @import("\u{d800}.zig");',
+            ]
+        )
+        self.assertEqual(
+            ["a.zig", "../../ui/render.zig", "c.zig", "d.zig", "session_manager", "f\\g.zig", 'h".zig', "\u00e9.zig"],
+            list(import_targets(text)),
+        )
+
+    def test_an_import_path_written_with_escapes_is_a_crossing(self) -> None:
+        write_tree(
+            self.root,
+            {
+                "src/napi_core_main.zig": imports("core/agent/worker_runtime.zig"),
+                "src/core/agent/worker_runtime.zig": r'const render = @import("\x2e\x2e/../ui/render.zig");' + "\n",
+                "src/ui/render.zig": "",
+            },
+        )
+        self.assertEqual([["src/core/agent/worker_runtime.zig", "src/ui/render.zig"]], graph(self.root)["crossings"])
+
     def test_the_real_imports_over_several_lines_are_edges(self) -> None:
         target = "src/core/execution/process_provider.zig"
         importers = ["src/core/terminal/client.zig", "src/core/terminal/native_session.zig", "src/core/terminal/store.zig"]
