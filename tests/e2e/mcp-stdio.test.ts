@@ -144,7 +144,7 @@ type RootOptions = {
   mrtrRaw?: Array<{ requests: string; state?: string }>;
   /** For mode "mrtr_raw": the first server process exits on its first tools/call; the next one answers the rounds. */
   mrtrCrashFirstCall?: boolean;
-  legacyVersion?: "2025-06-18" | "2025-11-25";
+  legacyVersion?: "2025-03-26" | "2025-06-18" | "2025-11-25";
   legacyDiscoveryVersions?: readonly ["2024-11-05", "2025-06-18", "2025-11-25"];
   legacyDiscoveryMethodNotFound?: boolean;
   legacyDiscoveryInvalidParams?: boolean;
@@ -4345,6 +4345,46 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         await expectFixtureProcessesExited(wire);
       },
       50_000,
+    );
+  }
+
+  // A server older than 2025-11-25 has no URL questions, so one in its -32042 error is a mode fx cannot take: the user hears
+  // that, and not the words for a form fx cannot show. The call ends with the -32042 error and the server is sent no answer.
+  for (const legacyVersion of ["2025-03-26", "2025-06-18"] as const) {
+    test.skipIf(!tmuxAvailable())(
+      `interactive fx ask declines a -32042 URL question from a ${legacyVersion} server as input fx can't take here`,
+      async () => {
+        const root = createRoot(`ask-legacy-url-old-${legacyVersion}`, LEGACY_FIXTURE, {
+          mode: "url_required_error",
+          legacyVersion,
+          legacyDiscoveryMethodNotFound: true,
+          elicitationUrl: "https://example.test/authorize",
+          operationTimeoutMs: 5_000,
+        });
+        const activeGateway = startToolGateway(`Legacy ${legacyVersion} URL question checked.`);
+        gateway = activeGateway;
+        const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
+        tui = await TmuxSession.create({
+          isolated: true,
+          cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the legacy URL-required fixture.")}`,
+          cwd: root.workspace,
+          width: 140,
+          height: 36,
+          remainOnExit: true,
+          env: fixtureEnv(root, activeGateway),
+        });
+        const screen = await tui.waitForText(`Legacy ${legacyVersion} URL question checked.`, 25_000);
+        expect(screen).toContain("MCP server 'fixture' asked for input, and fx declined it: it asks for input that fx can't take here.");
+        expect(screen).not.toContain("fx can't show the form");
+        expect(screen).not.toContain("Complete URL");
+        const wire = readWire(root.wireLogPath);
+        expect(wire.filter((entry) => entry.message.method === "tools/call")).toHaveLength(1);
+        expect(toolResultText(activeGateway.requests[2]!.body, "call_mcp")).toContain("MCP protocol error -32042");
+        await tui.kill();
+        tui = null;
+        await expectFixtureProcessesExited(wire);
+      },
+      40_000,
     );
   }
 
