@@ -1494,9 +1494,9 @@ fn tableValuesMessage(
     line: []const u8,
 ) ![]const u8 {
     return switch (err) {
-        error.NoTable => std.fmt.bufPrint(buffer, "sh-fx.md has no table that starts with {s}\n", .{header}),
-        error.MalformedRow => std.fmt.bufPrint(buffer, "the table under {s} has a malformed row: {s}\n", .{ header, line }),
-        error.TableTooLong => std.fmt.bufPrint(
+        error.NoTable => std.mem.print(buffer, "sh-fx.md has no table that starts with {s}\n", .{header}),
+        error.MalformedRow => std.mem.print(buffer, "the table under {s} has a malformed row: {s}\n", .{ header, line }),
+        error.TableTooLong => std.mem.print(
             buffer,
             "the table under {s} has more rows than its buffer holds ({d}); the first row that does not fit is: {s}\n",
             .{ header, out_len, line },
