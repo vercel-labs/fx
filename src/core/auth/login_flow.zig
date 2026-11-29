@@ -755,7 +755,7 @@ fn completeSignIn(
     client_id: []const u8,
     token: *oauth.TokenSet,
 ) !SignInCompletion {
-    var teams = fetchTeams(alloc, transport, token.access_token, issuer_url) catch std.ArrayList(Team).empty;
+    var teams = try fetchTeamsForSignIn(alloc, transport, token.access_token, issuer_url);
     errdefer freeTeams(alloc, &teams);
     const now_ms = io_mod.milliTimestamp();
     // The new login starts on the person's team, so the team picker selects
@@ -824,7 +824,7 @@ pub fn runLogin(
     );
     defer token.deinit(alloc);
 
-    var teams = fetchTeams(alloc, transport, token.access_token, prepared.metadata.issuer) catch std.ArrayList(Team).empty;
+    var teams = try fetchTeamsForSignIn(alloc, transport, token.access_token, prepared.metadata.issuer);
     defer freeTeams(alloc, &teams);
     const saved_team = savedLoginTeam(alloc, teams.items);
     const selected_team_index = try selectTeam(alloc, teams.items, if (saved_team) |team| team.id else null);
@@ -1426,6 +1426,24 @@ fn waitForEnterFrom(
         }
         if (std.mem.findScalar(u8, chunk[0..n], '\n') != null) return true;
     }
+}
+
+/// The team list a sign-in needs. When it cannot load, the sign-in fails and
+/// saves nothing, so no login is saved without its team. Out of memory and a
+/// cancel keep their own errors.
+fn fetchTeamsForSignIn(
+    alloc: Allocator,
+    transport: oauth_transport.Provider,
+    access_token: []const u8,
+    issuer_url: []const u8,
+) !std.ArrayList(Team) {
+    return fetchTeams(alloc, transport, access_token, issuer_url) catch |err| {
+        // The wasm host's error set has no `Cancelled`, so compare as `anyerror`.
+        const any_err: anyerror = err;
+        if (any_err == error.OutOfMemory or any_err == error.Cancelled) return err;
+        debug_trace.logf("auth", "sign-in team list not loaded err={s}", .{@errorName(err)});
+        return error.TeamRequestFailed;
+    };
 }
 
 /// Lists the account's teams through `transport`, which bounds the request
@@ -2406,6 +2424,60 @@ test "sign-in cancellation notifies failure without saving" {
     try std.testing.expect(!state.finished_saved);
     _ = runtime.pollTransition(alloc);
     try std.testing.expectEqual(@as(usize, 1), state.finish_count);
+}
+
+/// Answers the team list as a server error, or fails the request with `err`.
+const FailingTeamsTransport = struct {
+    err: ?anyerror = null,
+
+    fn provider(self: *FailingTeamsTransport) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, alloc: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+        const self: *FailingTeamsTransport = @ptrCast(@alignCast(raw.?));
+        if (self.err) |err| return err;
+        return .{ .disposition = .rejected, .body = try alloc.dupe(u8, "") };
+    }
+};
+
+test "a sign-in whose team list fails does not complete" {
+    const alloc = std.testing.allocator;
+    var token = try testTokenSet(alloc);
+    defer token.deinit(alloc);
+    var refused: FailingTeamsTransport = .{};
+    try std.testing.expectError(error.TeamRequestFailed, completeSignIn(null, alloc, refused.provider(), "https://vercel.test", "client", &token));
+    var cancelled: FailingTeamsTransport = .{ .err = error.Cancelled };
+    try std.testing.expectError(error.Cancelled, completeSignIn(null, alloc, cancelled.provider(), "https://vercel.test", "client", &token));
+    var out_of_memory: FailingTeamsTransport = .{ .err = error.OutOfMemory };
+    try std.testing.expectError(error.OutOfMemory, completeSignIn(null, alloc, out_of_memory.provider(), "https://vercel.test", "client", &token));
+}
+
+fn countSave(raw: ?*anyopaque, _: Allocator, _: SignInCompletion) !void {
+    const saves: *usize = @ptrCast(@alignCast(raw.?));
+    saves.* += 1;
+}
+
+test "a sign-in whose team list fails fails without saving" {
+    const alloc = std.testing.allocator;
+    var poll = LoginPollTestState.init(alloc, &.{.success});
+    defer poll.deinit();
+    var refused: FailingTeamsTransport = .{};
+    var saves: usize = 0;
+    var runtime: SignInRuntime = .{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(try runtime.startPreparedCooperative(alloc, try makeTestPreparedLogin(alloc), .{
+        .ctx = &saves,
+        .oauth_transport = refused.provider(),
+        .poll = poll.deps(),
+        .save = countSave,
+    }));
+    runtime.pulseCooperative(alloc);
+    switch (runtime.pollTransition(alloc)) {
+        .failed => |err| try std.testing.expectEqual(@as(anyerror, error.TeamRequestFailed), err),
+        else => return error.TestExpectedFailedSignIn,
+    }
+    try std.testing.expectEqual(@as(usize, 0), saves);
 }
 
 fn makeTestPreparedLogin(alloc: Allocator) !PreparedLogin {
