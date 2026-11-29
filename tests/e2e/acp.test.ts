@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, test } from "bun:test";
 import { processAlive } from "./process-alive";
-import { createConfiguredProviderFixture, completion as configuredCompletion, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
+import { createConfiguredProviderFixture, completion as configuredCompletion, neverAnswers, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
 import { execFileSync, spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import {
   chmodSync,
@@ -976,6 +976,40 @@ test("configured provider ACP loads no session whose connection changed, and say
       expect(fixture.requests).toHaveLength(1);
     } finally { await client.close(); }
   } finally { fixture.close(); }
+}, 40000);
+
+// ACP keeps retrying a connection that stays silent, so the status update,
+// not a final failure, says which setting to raise.
+test("configured provider ACP names a missing first response and its setting in the retry status", async () => {
+  const fixture = createConfiguredProviderFixture(() => neverAnswers());
+  (fixture.settings.providers.local as Record<string, unknown>).timeouts = { first_response_ms: 500 };
+  fixture.save();
+  const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+  try {
+    await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+    const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    const promptId = 9101;
+    client.send({ jsonrpc: "2.0", id: promptId, method: "session/prompt", params: { prompt: [{ type: "text", text: "say hello" }] } });
+    let waiting: any = null;
+    while (waiting === null) {
+      const message = await client.readLine(20000) as any;
+      expect(message.id).not.toBe(promptId);
+      const recovery = message.params?.update?._meta?.fx?.modelResponseRecovery;
+      if (recovery?.state === "waiting") waiting = recovery;
+    }
+    expect(waiting.attempt).toBe(1);
+    expect(waiting.cause).toBe("dropped");
+    expect(waiting.message).toMatch(/^local did not send a first response within 500 ms; raise timeouts\.first_response_ms · next try in \d+s · attempt 1$/);
+    client.send({ jsonrpc: "2.0", method: "session/cancel", params: {} });
+    let ended: any = null;
+    while (ended === null) {
+      const message = await client.readLine(20000) as any;
+      if (message.id === promptId) ended = message;
+    }
+    expect(ended.result.stopReason).toBe("cancelled");
+    expect(client.stderr).toBe("");
+  } finally { await client.close(); fixture.close(); }
 }, 40000);
 
 test("configured provider ACP preserves reasoning between prompts", async () => {
