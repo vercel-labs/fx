@@ -29,6 +29,13 @@ const flash_lite_alias = "gemini-flash-lite-latest";
 pub const title_model = flash_lite_id;
 pub const default_model = hydrogen_id;
 
+/// The auto mode safety reviewer on each route. On the corpus in
+/// `tests/evals/auto-permission-reliability.test.ts`, gemini-3.5-flash-lite
+/// cleared 9 of 23 actions that must be held, and these two held all 23. The
+/// plan route serves no gemini-3.8-flash, so it reviews with hydrogen.
+pub const api_key_reviewer_model = "gemini-3.8-flash";
+pub const plan_reviewer_model = hydrogen_id;
+
 const language_model_type = "language";
 const context_window_tokens: u32 = 1_048_576;
 const max_output_tokens: u32 = 65_536;

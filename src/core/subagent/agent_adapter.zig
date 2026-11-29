@@ -807,18 +807,8 @@ test "a subagent's toolbox lists every server in its captured view" {
     defer arena_state.deinit();
     var servers = [_]mcp_access.ServerIdentity{ .{
         .name = @constCast("chrome-devtools"),
-        .source = .profile,
-        .scope = .profile,
-        .connection_generation = 1,
-        .catalog_generation = 2,
-        .auth_generation = 3,
     }, .{
         .name = @constCast("later"),
-        .source = .profile,
-        .scope = .profile,
-        .connection_generation = 0,
-        .catalog_generation = 0,
-        .auth_generation = 0,
     } };
     const view = mcp_access.View{
         .runtime_generation = 1,

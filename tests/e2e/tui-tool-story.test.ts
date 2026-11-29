@@ -1614,6 +1614,76 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "a failed conflicting subagent close before messaging that agent stays visible without 2nd try, live and after resume",
+  async () => {
+    let alphaCalls = 0;
+    const gateway = startDynamicFakeGateway(async (body) => {
+      const prompt = storyPrompt(body);
+      if (body.includes("You are the subagent")) {
+        alphaCalls += 1;
+        return fakeGatewayFinalText(`CHILD_DONE_${alphaCalls}`);
+      }
+      if (latestUserText(prompt).startsWith("Subagent report")) {
+        return fakeGatewayFinalText("REPORT_SEEN");
+      }
+      const step = toolResultsAfter(prompt, "CONFLICT_CLOSE");
+      if (step === 0) {
+        return fakeGatewayToolCall("bad_close", "subagent", {
+          action: "close",
+          agent: "alpha",
+          agents: ["alpha", "beta"],
+        });
+      }
+      if (step === 1) {
+        return fakeGatewayToolCall("start_alpha", "subagent", {
+          action: "message",
+          agent: "alpha",
+          message: `${CHILD_MARKER} Task A.`,
+        });
+      }
+      if (step === 2) return fakeGatewayToolCall("wait_alpha", "subagent", { action: "wait" });
+      return fakeGatewayFinalText("CONFLICT_DONE");
+    });
+    gateways.push(gateway);
+    const root = createStoryRoot();
+    roots.push(root);
+    const session = await TmuxSession.create({
+      cwd: root.workspace,
+      env: storyEnv(root, gateway),
+      width: 110,
+      height: 60,
+    });
+    sessions.push(session);
+    await session.waitForComposer();
+
+    await session.sendText("CONFLICT_CLOSE");
+    await session.waitForText("alpha finished", TIMEOUT);
+    await session.waitForText("REPORT_SEEN", TIMEOUT);
+    const live = await session.waitForComposer(TIMEOUT);
+    expect(live).toContain("Couldn't close alpha");
+    expect(live).toContain("Started alpha");
+    expect(live).not.toContain("2nd try");
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const resumed = await TmuxSession.create({
+      cmd: `${FX_BIN} --resume last`,
+      cwd: root.workspace,
+      env: storyEnv(root, gateway),
+      width: 110,
+      height: 60,
+    });
+    sessions.push(resumed);
+    await resumed.waitForText("REPORT_SEEN", TIMEOUT);
+    const resumedPane = await resumed.waitForComposer(TIMEOUT);
+    expect(resumedPane).toContain("Couldn't close alpha");
+    expect(resumedPane).toContain("Started alpha");
+    expect(resumedPane).not.toContain("2nd try");
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
   "waits and the messages a subagent sends while main waits read as one line, also after resume",
   async () => {
     const root = createStoryRoot();
