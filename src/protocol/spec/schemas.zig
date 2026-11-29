@@ -437,6 +437,20 @@ fn expectArrayHasString(items: []const std.json.Value, wanted: []const u8) !void
     return error.TestUnexpectedResult;
 }
 
+test "SteerInput does not require requestId, because only the client that sent the steer gets it" {
+    const parsed = try parseSpecFile(fx_schema);
+    defer parsed.deinit();
+    const defs = try requireField(parsed.value, fx_schema.path, "$defs");
+    const steer_input = try requireField(defs, fx_schema.path, "SteerInput");
+    const properties = try requireField(steer_input, fx_schema.path, "properties");
+    _ = try requireField(properties, fx_schema.path, "requestId");
+    const required = field(steer_input, "required") orelse return;
+    try std.testing.expect(required == .array);
+    for (required.array.items) |item| {
+        try std.testing.expect(!(item == .string and std.mem.eql(u8, item.string, "requestId")));
+    }
+}
+
 test "SessionClient.clientInfo is ACP's Implementation, so a title of null is valid" {
     const parsed = try parseSpecFile(fx_schema);
     defer parsed.deinit();
