@@ -22,6 +22,7 @@ const json_depth = @import("../core/shared/json_depth.zig");
 const host_stream_provider = @import("host_stream_provider.zig");
 const open_job = @import("../core/shared/open_job.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
+const url_authority = @import("../core/shared/url_authority.zig");
 const raw_answer_testing = @import("raw_answer_testing.zig");
 const host_transport_testing = @import("host_transport_testing.zig");
 
@@ -3679,6 +3680,7 @@ fn selectE2eGatewayUrl(override_url: ?[]const u8, default_url: []const u8) ![]co
 }
 
 pub fn isLoopbackHttpUrl(url: []const u8) bool {
+    if (url_authority.bracketedAuthorityIsBad(url)) return false;
     const uri = std.Uri.parse(url) catch return false;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") or
         uri.user != null or
@@ -7787,6 +7789,18 @@ test "E2E gateway URL override accepts loopback HTTP only" {
         error.InvalidE2EGatewayUrl,
         selectE2eGatewayUrl("http://127.0.0.1:43123@ai-gateway.vercel.sh/v4/ai/language-model", "https://ai-gateway.vercel.sh/v4/ai/language-model"),
     );
+}
+
+test "E2E gateway URL override refuses a bracketed host with text after it" {
+    // `std.Uri.parse` reads the first as host `[::1]` and port 43123, dropping `evil.test`.
+    for ([_][]const u8{ "http://[::1]evil.test:43123/v1/models", "http://[::1]x:43123/v1/models", "http://[]:43123/v1/models" }) |url| {
+        try std.testing.expectError(
+            error.InvalidE2EGatewayUrl,
+            selectE2eGatewayUrl(url, "https://ai-gateway.vercel.sh/v1/models"),
+        );
+        try std.testing.expect(!isLoopbackHttpUrl(url));
+    }
+    try std.testing.expect(isLoopbackHttpUrl("http://[::1]:43123/v1/models"));
 }
 
 test "StreamResult.deinit frees owned completion fields" {
