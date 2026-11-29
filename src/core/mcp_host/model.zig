@@ -486,11 +486,6 @@ pub const Catalog = struct {
             try servers.ensureUnusedCapacity(alloc, 1);
             servers.appendAssumeCapacity(.{
                 .name = try alloc.dupe(u8, s.name),
-                .source = s.source,
-                .scope = s.scope,
-                .connection_generation = l.generation,
-                .catalog_generation = l.generation,
-                .auth_generation = 0,
             });
             if (l.state != .loaded) continue;
             for (l.tools) |tool| {

@@ -6017,6 +6017,168 @@ describe("gateway stream lifecycle", () => {
     }
   });
 
+  test("an off shell termination test switch reports the command's real exit status without replaying effects", async () => {
+    const root = createFixtureRoot("terminal-indeterminate-switch-off");
+    const tracePath = join(root.root, "trace.log");
+    const effectPath = join(root.workspace, "command-effect.txt");
+    const callId = "terminal_indeterminate_off_1";
+    let observedResult = "";
+    let step = 0;
+    const gateway = startGateway((body) => {
+      switch (step++) {
+        case 0:
+          return fakeShellRun(
+            callId,
+            "printf 'effect\\n' >> command-effect.txt",
+            { timeout_ms: 30_000 },
+          );
+        case 1:
+          observedResult = toolResultOutput(body, callId);
+          return fakeGatewayFinalText("Real command status acknowledged without retry.");
+        default:
+          return new Response("unexpected request", { status: 500 });
+      }
+    });
+
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--yolo", "--no-save", "Run the mutation exactly once."],
+        {
+          cwd: root.workspace,
+          env: {
+            ...fixtureEnv(root, gateway, tracePath),
+            FX_TEST_COMMAND_INDETERMINATE_AFTER_EXIT: "0",
+          },
+          timeoutMs: 15_000,
+        },
+      );
+      const json = JSON.parse(result.stdout) as {
+        exit_code: number;
+        output: string;
+        tool_calls: Array<{
+          name: string;
+          status: string;
+          error?: { category?: string; code?: string };
+          command_result?: {
+            exit_code?: number;
+            termination_indeterminate?: boolean;
+          };
+        }>;
+      };
+
+      expect(result.code).toBe(0);
+      expect(json.exit_code).toBe(0);
+      expect(json.output).toContain("acknowledged without retry");
+      expect(gateway.requestCount()).toBe(2);
+      expect(readFileSync(effectPath, "utf8")).toBe("effect\n");
+      const observedSnapshot = JSON.parse(observedResult);
+      expect(observedSnapshot).toMatchObject({
+        state: "completed",
+        exit_code: 0,
+      });
+      expect(observedSnapshot).not.toHaveProperty("termination_indeterminate");
+      expect(observedResult).not.toContain("do not blindly rerun");
+      expect(json.tool_calls).toHaveLength(1);
+      expect(json.tool_calls[0]).toMatchObject({
+        name: "shell",
+        status: "success",
+        command_result: { exit_code: 0 },
+      });
+      expect(json.tool_calls[0].error).toBeUndefined();
+      const commandResult = json.tool_calls[0].command_result ?? {};
+      expect(commandResult).not.toHaveProperty("termination_indeterminate");
+      expect(readFileSync(tracePath, "utf8")).not.toContain(
+        "command termination became indeterminate",
+      );
+      expect(result.stderr).not.toContain("Unexpected");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("an off shell output test switch reports the command's real output without replaying effects", async () => {
+    const root = createFixtureRoot("shell-incomplete-switch-off");
+    const tracePath = join(root.root, "trace.log");
+    const effectPath = join(root.workspace, "command-effect.txt");
+    const callId = "shell_incomplete_off_1";
+    let observedResult = "";
+    let step = 0;
+    const gateway = startGateway((body) => {
+      switch (step++) {
+        case 0:
+          return fakeShellRun(
+            callId,
+            "printf 'effect\\n' >> command-effect.txt; printf 'partial output\\n'",
+            { timeout_ms: 30_000 },
+          );
+        case 1:
+          observedResult = toolResultOutput(body, callId);
+          return fakeGatewayFinalText("Real command output acknowledged without retry.");
+        default:
+          return new Response("unexpected request", { status: 500 });
+      }
+    });
+
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--yolo", "--no-save", "Run the mutation exactly once."],
+        {
+          cwd: root.workspace,
+          env: {
+            ...fixtureEnv(root, gateway, tracePath),
+            FX_TEST_COMMAND_OUTPUT_INCOMPLETE_AFTER_EXIT: "0",
+          },
+          timeoutMs: 15_000,
+        },
+      );
+      const json = JSON.parse(result.stdout) as {
+        exit_code: number;
+        output: string;
+        tool_calls: Array<{
+          name: string;
+          status: string;
+          error?: { category?: string; code?: string };
+          command_result?: {
+            exit_code?: number;
+            output_incomplete?: boolean;
+          };
+        }>;
+      };
+
+      expect(result.code).toBe(0);
+      expect(json.exit_code).toBe(0);
+      expect(json.output).toContain("acknowledged without retry");
+      expect(gateway.requestCount()).toBe(2);
+      expect(readFileSync(effectPath, "utf8")).toBe("effect\n");
+      const observedSnapshot = JSON.parse(observedResult);
+      expect(observedSnapshot).toMatchObject({
+        state: "completed",
+        exit_code: 0,
+      });
+      expect(observedSnapshot).not.toHaveProperty("output_incomplete");
+      expect(observedSnapshot).not.toHaveProperty("full_output_handle");
+      expect(observedResult).toContain("partial output");
+      expect(observedResult).not.toContain("do not blindly rerun");
+      expect(json.tool_calls).toHaveLength(1);
+      expect(json.tool_calls[0]).toMatchObject({
+        name: "shell",
+        status: "success",
+        command_result: { exit_code: 0 },
+      });
+      expect(json.tool_calls[0].error).toBeUndefined();
+      const commandResult = json.tool_calls[0].command_result ?? {};
+      expect(commandResult).not.toHaveProperty("output_incomplete");
+      expect(readFileSync(tracePath, "utf8")).not.toContain(
+        "command output drain incomplete",
+      );
+      expect(result.stderr).not.toContain("Unexpected");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
   test("shell runtime failure keeps action and typed JSON diagnostics", async () => {
     const root = createFixtureRoot("shell-runtime-diagnostic");
     const tracePath = join(root.root, "trace.log");
@@ -11448,12 +11610,21 @@ async function selectAgent(session: TmuxSession, agent: string) {
   await session.waitForPane((pane) => pane.includes("Agents 1"), 15_000);
 }
 
+// Main's row for its message to subagent `name` once the message is sent:
+// "Started searcher" when it made the subagent, "Messaged searcher" after.
+function sentRow(name: string): RegExp {
+  return new RegExp(`^\\s*\\S+ (?:Started|Messaged) ${name}\\s*$`, "m");
+}
+
 // The person opens the subagent's own screen and types a task there, so its turn
 // is one the person started. A turn main started is answered by main and its
 // request is never lent; a turn the person typed still lends its approval to
 // main's screen, which is the path these tests keep
-// (`tests/tla/subagent/TuiParentApproval.tla` NoStaleLent).
+// (`tests/tla/subagent/TuiParentApproval.tla` NoStaleLent). Main starts `agent`
+// a moment after the prompt that asks it to, and until then Ctrl+X opens no
+// list: fx drops the key while only one agent is open.
 async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: string, task: string) {
+  await session.waitForPane((pane) => sentRow(agent).test(pane), 30_000);
   await showAgent(session, agent);
   await session.waitForPane((pane) => pane.includes(ready), 30_000);
   await session.sendText(task);
@@ -18258,6 +18429,82 @@ test("fx ask --json encodes control bytes once in grep_files and glob_files path
     expect(globOutput).not.toContain("&amp;#x1b;");
     expect(globOutput).not.toContain("&amp;#x0a;");
     expect(globOutput).toContain("Unable to resolve glob search root: bad&#x1b;&#x0a;dir (PathOutsideWorkspace)");
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+});
+
+test("fx ask --json encodes control bytes and quotes across grep_files FIFO, web_fetch, web_search, and read_tool_result failures", async () => {
+  const root = createFixtureRoot("encode-four-tool-failures");
+  const tracePath = join(root.root, "trace.log");
+  writeFileSync(
+    join(root.home, ".fx", "settings.json"),
+    JSON.stringify({ permission_mode: "full-access" }),
+  );
+  const fifoName = 'bad\u001b[31m\u0007\n"pipe';
+  const fifoPath = join(root.workspace, fifoName);
+  const mkfifo = spawnSync("mkfifo", [fifoPath]);
+  expect(mkfifo.status, mkfifo.stderr?.toString() ?? "").toBe(0);
+
+  const badFetchKey = 'bad\u001b[31m\u0007\n"fetch';
+  const badSearchKey = 'bad\u001b[31m\u0007\n"search';
+  const badHandle = 'bad\u001b[31m\u0007\n"handle';
+  const responses = [
+    fakeGatewaySse([
+      { type: "tool-call", toolCallId: "grep_fifo_1", toolName: "grep_files", input: { pattern: "needle", path: fifoName } },
+      { type: "tool-call", toolCallId: "fetch_bad_key_1", toolName: "web_fetch", input: { url: "http://127.0.0.1:9/unused", [badFetchKey]: 1 } },
+      { type: "tool-call", toolCallId: "search_bad_key_1", toolName: "web_search", input: { query: "zig", [badSearchKey]: 1 } },
+      { type: "tool-call", toolCallId: "read_bad_handle_1", toolName: "read_tool_result", input: { handle: badHandle } },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]),
+    fakeGatewayFinalText("Saw all four encoded tool failures."),
+  ];
+  const gateway = startGateway(() =>
+    responses.shift() ?? new Response("unexpected request", { status: 500 })
+  );
+  try {
+    const result = await runFx(
+      ["ask", "--json", "Run all four failing tool calls."],
+      {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway, tracePath),
+        timeoutMs: 15_000,
+      },
+    );
+    expect(result.code, `stdout=${result.stdout}\nstderr=${result.stderr}`).toBe(0);
+    const json = parseAskJson(result.stdout);
+    expect(json.exit_code).toBe(0);
+    expect(json.output).toBe("Saw all four encoded tool failures.");
+    expect(gateway.requestCount()).toBe(2);
+    const nextRequestBody = gateway.requests[1]!.body;
+
+    const grepOutput = toolResultOutput(nextRequestBody, "grep_fifo_1");
+    expect(grepOutput).not.toContain("\u001b");
+    expect(grepOutput).not.toContain("\u0007");
+    expect(grepOutput).not.toContain("\n");
+    expect(grepOutput).not.toContain('"');
+    expect(grepOutput).toContain("Not a regular file or directory: ");
+    expect(grepOutput).toContain("bad&#x1b;[31m&#x07;&#x0a;&quot;pipe");
+
+    const fetchOutput = toolResultOutput(nextRequestBody, "fetch_bad_key_1");
+    expect(fetchOutput).not.toContain("\u001b");
+    expect(fetchOutput).not.toContain("\u0007");
+    expect(fetchOutput).not.toContain("\n");
+    expect(fetchOutput).toContain('web_fetch field "bad&#x1b;[31m&#x07;&#x0a;&quot;fetch" is not allowed');
+
+    const searchOutput = toolResultOutput(nextRequestBody, "search_bad_key_1");
+    expect(searchOutput).not.toContain("\u001b");
+    expect(searchOutput).not.toContain("\u0007");
+    expect(searchOutput).not.toContain("\n");
+    expect(searchOutput).toContain('web_search field "bad&#x1b;[31m&#x07;&#x0a;&quot;search" is not supported');
+
+    const readOutput = toolResultOutput(nextRequestBody, "read_bad_handle_1");
+    expect(readOutput).not.toContain("\u001b");
+    expect(readOutput).not.toContain("\u0007");
+    expect(readOutput).not.toContain("\n");
+    expect(readOutput).not.toContain('"');
+    expect(readOutput).toContain("read_tool_result failed for handle bad&#x1b;[31m&#x07;&#x0a;&quot;handle:");
   } finally {
     gateway.stop();
     rmSync(root.root, { recursive: true, force: true });
