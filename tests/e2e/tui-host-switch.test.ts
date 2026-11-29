@@ -3869,6 +3869,75 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   );
 
   test(
+    "fx holds at most 63 subagent records, a waiting subagent's first, so a terminal never drops the root record",
+    async () => {
+      const workers = held();
+      const workerCount = 65;
+      let workerCalls = 0;
+      try {
+        await withFx(async (body) => {
+          if (!isMainRequest(body)) {
+            if (userTexts(body).some((entry) => entry.includes("CAP_ASK_TASK"))) {
+              if (!body.includes('"cap_ask"')) {
+                return toolCall("cap_ask", "ask_user_question", {
+                  questions: [{ question: "CAP_QUESTION", options: [{ label: "CAP_A" }, { label: "CAP_B" }] }],
+                });
+              }
+              return text("cap_ask_done", "CAP_ASK_DONE");
+            }
+            workerCalls += 1;
+            await workers.promise;
+            return text(`cap_worker_${workerCalls}`, "CAP_WORKER_DONE");
+          }
+          if (!body.includes('"cap_w0"')) {
+            return messageSteps([
+              ...Array.from({ length: workerCount }, (_, index) => ({ id: `cap_w${index}`, agent: `w${index}`, message: `CAP_WORK_TASK ${index}` })),
+              // Started last, so only its wait gets it a record.
+              { id: "cap_asker", agent: "asker", message: "CAP_ASK_TASK" },
+            ]);
+          }
+          return text(`cap_main_${body.length}`, "CAP_MAIN_REPLY");
+        }, async (session, context) => {
+          const written = () => Buffer.concat(
+            readTapeFrames(context.tape, { ignoreTruncatedTail: true }).filter((frame) => frame.kind === 1).map((frame) => frame.payload),
+          );
+          // The records a terminal holds after each report, and the most it held.
+          const terminalRecords = () => {
+            const shown = new Map<string, SubagentRecordReport>();
+            let most = 0;
+            for (const record of subagentRecords(written())) {
+              if (record.state === "clear") shown.delete(record.id);
+              else shown.set(record.id, record);
+              most = Math.max(most, shown.size);
+            }
+            return { shown: [...shown.values()], most };
+          };
+          await session.sendText("SWITCH_USER");
+          await until("every worker's turn", () => workerCalls >= workerCount, 60_000);
+          await until("the asker's question in its record", () =>
+            terminalRecords().shown.some((record) => record.state === "blocked" && record.msg.includes("CAP_QUESTION")), 60_000);
+          const { shown, most } = terminalRecords();
+          expect(most).toBeLessThanOrEqual(63);
+          expect(shown.length).toBe(63);
+          expect(shown.filter((record) => record.state === "working").length).toBe(62);
+
+          await session.waitForPane((pane) => pane.includes("CAP_QUESTION"), 30_000);
+          await session.sendKeys("1");
+          workers.release();
+          await until("every record cleared", () => terminalRecords().shown.length === 0, 60_000);
+          expect(terminalRecords().most).toBeLessThanOrEqual(63);
+          await session.waitForPane((pane) => turnSettled(pane) && !pane.includes("subagent working") && !pane.includes("subagents working"), TIMEOUT);
+          await session.sendText("/quit");
+          expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+        }, () => {}, true);
+      } finally {
+        workers.release();
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
     "stopping main's turn while its subagent works keeps the terminal busy until the subagent ends",
     async () => {
       const reviewer = held();

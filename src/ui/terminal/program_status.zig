@@ -153,6 +153,11 @@ pub const Reporter = struct {
 
 pub const SubagentReportBuffer = [max_subagent_report_bytes]u8;
 
+/// Terminals keep at least 64 records and drop the one updated least
+/// recently to make room, so fx holds at most 63 subagent records and the
+/// root record is never the one dropped.
+pub const max_subagent_records = 63;
+
 /// A subagent's own record, `id=subagent/<session id>`, beside the root
 /// record, which follows the agent on screen. The id is flat, because
 /// clearing a parent id would clear its children's records too. Owned by
@@ -176,11 +181,15 @@ pub const SubagentRecord = struct {
     ) ?[]const u8 {
         if (activity == .settled) return self.clear(buffer, id);
         if (!validIdSegment(id)) return null;
+        // A working report changes only with the title, so the main loop
+        // finds an unchanged one without encoding it on every pass.
+        const working_key: ?u64 = if (activity == .working) std.hash.Wyhash.hash(working_report_seed, title) else null;
+        if (working_key != null and self.last_hash == working_key) return null;
         var writer: std.Io.Writer = .fixed(buffer);
         // `max_subagent_report_bytes` holds the largest report.
         writeRecord(&writer, activity, .idle, .{ .id = id, .title = title }) catch unreachable;
         const report = writer.buffered();
-        const hash = std.hash.Wyhash.hash(0, report);
+        const hash = working_key orelse std.hash.Wyhash.hash(0, report);
         if (self.last_hash == hash) return null;
         self.last_hash = hash;
         return report;
@@ -202,6 +211,9 @@ pub const SubagentRecord = struct {
         self.last_hash = null;
     }
 };
+
+/// Keeps the key of a working report apart from the hash of a blocked one.
+const working_report_seed = 1;
 
 /// The protocol's id segment: 1 to 32 bytes of `[A-Za-z0-9_.+-]`.
 fn validIdSegment(id: []const u8) bool {
@@ -678,6 +690,10 @@ test "program status reports a subagent in its own record until its work ends" {
     // "reviewer" is cmV2aWV3ZXI=.
     try expectSubagentReport(&record, "Ab3_x-9.zQ+w", "reviewer", .working, "\x1b]7501;state=working:id=subagent/Ab3_x-9.zQ+w:app=fx:title=cmV2aWV3ZXI=\x1b\\");
     try std.testing.expect(record.update(&buffer, "Ab3_x-9.zQ+w", "reviewer", .working) == null);
+    // A subagent named after its first run gets its name as the new title.
+    // "lead" is bGVhZA==.
+    try expectSubagentReport(&record, "Ab3_x-9.zQ+w", "lead", .working, "\x1b]7501;state=working:id=subagent/Ab3_x-9.zQ+w:app=fx:title=bGVhZA==\x1b\\");
+    try expectSubagentReport(&record, "Ab3_x-9.zQ+w", "reviewer", .working, "\x1b]7501;state=working:id=subagent/Ab3_x-9.zQ+w:app=fx:title=cmV2aWV3ZXI=\x1b\\");
     try expectSubagentReport(
         &record,
         "Ab3_x-9.zQ+w",
