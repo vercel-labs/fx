@@ -1050,20 +1050,13 @@ pub fn Runtime(comptime App: type) type {
             app.writeProgramStatus(report);
         }
 
-        /// The action that waits for approval, with the prompt's choices.
         fn permissionMessage(agent: *const AppAgent, message: *program_status.MessageBuilder) []const u8 {
             const owned = if (agent.approval_prompt.request) |*request| request else return "";
-            const request = owned.view();
-            approval_ui.addProgramStatusChoices(request, message);
-            return message.finish(null, request.label);
+            return approval_ui.programStatusMessage(owned.view(), message);
         }
 
-        /// The question on screen, with its place in the batch and its choices.
         fn questionMessage(agent: *const AppAgent, message: *program_status.MessageBuilder) []const u8 {
-            const projection = agent.question_prompt.projection() orelse return "";
-            const entry = projection.current_entry orelse return "";
-            for (entry.options) |option| message.addChoice(option.label, option.is_freeform_slot);
-            return message.finish(.{ .number = projection.current_index + 1, .count = projection.entry_count }, entry.question);
+            return program_status.questionMessage(agent.question_prompt.projection() orelse return "", message);
         }
 
         /// A turn began with `author`'s prompt.

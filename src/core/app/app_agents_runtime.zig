@@ -18,6 +18,8 @@ const app_session_runtime = @import("app_session_runtime.zig");
 const app_agent_runtime = @import("app_agent_runtime.zig");
 const ui_render = @import("../../ui/render.zig");
 const render_input = @import("../../ui/footer/render_input.zig");
+const approval_ui = @import("../../ui/footer/approval_ui.zig");
+const program_status = @import("../../ui/terminal/program_status.zig");
 const agents_menu_presentation = @import("../../ui/footer/agents_menu_presentation.zig");
 const session_mod = @import("../session/session.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
@@ -117,6 +119,8 @@ pub const ChildAgent = struct {
     /// How its last turn ended, which its row and its footer name once none
     /// is going (`LastEnd`). Main loop only.
     last_end: LastEnd = .done,
+    /// Its own record in the terminal's program status. Main loop only.
+    status_record: program_status.SubagentRecord = .{},
     /// Backs `footerLabel`.
     label_buf: [160]u8 = undefined,
 
@@ -2217,17 +2221,80 @@ pub fn Runtime(comptime App: type) type {
                 (turnInFlight(&child.agent) or resultPending(app, child));
         }
 
-        /// Whether the agent on screen waits on its subagents: one works or
-        /// holds an unapplied result, its host stays busy until the report is
-        /// posted, or the report is not handed over yet. Main loop only.
+        /// Whether work started from the agent on screen still goes: a
+        /// subagent below it, its own or one of theirs at any depth, works or
+        /// holds an unapplied result, or a host in that tree stays busy until
+        /// its report is posted or handed over. The terminal's program status
+        /// and the turn-end sound wait for all of it. Main loop only.
         pub fn screenSubagentsWorking(app: *App) bool {
             const screen = agents.screenAgentOf(app);
+            if (hostBusy(app, app_session_runtime.Runtime(App).ownSubagentHost(screen))) return true;
             for (app.child_agents.items) |child| {
-                if (ownSubagentWorking(app, screen, child)) return true;
+                if (!subagentBelow(app, screen, child)) continue;
+                if (turnInFlight(&child.agent) or resultPending(app, child)) return true;
+                if (hostBusy(app, app_session_runtime.Runtime(App).ownSubagentHost(&child.agent))) return true;
             }
-            const host: ?*subagent_tool_host.Runtime = if (comptime agents.hasAgentField(App, "session_persistence")) screen.session_persistence.subagent_host else null;
-            const own_host = host orelse return false;
-            return !own_host.quiet() or deliveriesPending(app, own_host);
+            return false;
+        }
+
+        /// Reports each subagent in its own record of the terminal's program
+        /// status, beside the root record that follows the agent on screen:
+        /// working while a turn of its goes, blocked while it waits on the
+        /// person, with the question or approval even when another agent's
+        /// screen borrows it, and cleared once it does neither. Run after
+        /// every agent's tick and after prompts are lent. Main loop only.
+        pub fn reportSubagentStatus(app: *App) void {
+            if (comptime !@hasDecl(App, "writeProgramStatus")) return;
+            var buffer: program_status.SubagentReportBuffer = undefined;
+            for (app.child_agents.items) |child| {
+                if (child.agent.role != .subagent) continue;
+                var message: program_status.MessageBuilder = .{};
+                const activity = subagentActivity(app, child, &message);
+                const report = child.status_record.update(&buffer, child.id, child.displayName(), activity) orelse continue;
+                debug_trace.logf("program_status", "subagent report agent={s} activity={s}", .{ child.id, @tagName(activity) });
+                app.writeProgramStatus(report);
+            }
+        }
+
+        /// The terminal dropped every record, as when fx suspends, so each
+        /// subagent's record is reported again.
+        pub fn invalidateSubagentStatus(app: *App) void {
+            for (app.child_agents.items) |child| child.status_record.invalidate();
+        }
+
+        fn subagentActivity(app: *App, child: *ChildAgent, message: *program_status.MessageBuilder) program_status.Activity {
+            // A lent prompt sits in the borrowing instance's prompt until it
+            // goes back (`lendApproval`, `lendQuestion`).
+            const borrower = rootInstance(app, child);
+            const approval = if (app.approval_lender == child) &borrower.approval_prompt else &child.agent.approval_prompt;
+            if (approval.request) |*request| {
+                return .{ .blocked = .{ .kind = .permission, .message = approval_ui.programStatusMessage(request.view(), message) } };
+            }
+            const question = if (app.question_lender == child) &borrower.question_prompt else &child.agent.question_prompt;
+            if (question.projection()) |projection| {
+                return .{ .blocked = .{ .kind = .question, .message = program_status.questionMessage(projection, message) } };
+            }
+            return if (child.workGoing() or resultPending(app, child)) .working else .settled;
+        }
+
+        fn hostBusy(app: *App, host: ?*subagent_tool_host.Runtime) bool {
+            const own = host orelse return false;
+            return !own.quiet() or deliveriesPending(app, own);
+        }
+
+        /// Whether `child` is a subagent that `owner` started, or one that a
+        /// subagent below `owner` started.
+        fn subagentBelow(app: *App, owner: *const AppAgent, child: *ChildAgent) bool {
+            var current = child;
+            // Each step goes one parent up; more steps than agents would be a
+            // loop in the hosts, which a parent never forms.
+            for (0..app.child_agents.items.len) |_| {
+                if (current.agent.role != .subagent) return false;
+                const parent = ownerOf(app, hostOf(app, current)) orelse return false;
+                if (parent == owner) return true;
+                current = hostedOf(app, parent) orelse return false;
+            }
+            return false;
         }
 
         /// Main loop only.
@@ -3919,6 +3986,10 @@ pub fn Runtime(comptime App: type) type {
                 app_session_runtime.Runtime(App).recordShutdownFailure(firstInstance(app) orelse &app.main_agent, err);
             };
             if (!released) noteKept(child, "drop");
+            if (comptime @hasDecl(App, "writeProgramStatus")) {
+                var buffer: program_status.SubagentReportBuffer = undefined;
+                if (child.status_record.clear(&buffer, child.id)) |report| app.writeProgramStatus(report);
+            }
             {
                 app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
                 defer app.permission_state.authority_mutex.unlock(io_mod.getIo());
