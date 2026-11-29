@@ -6696,10 +6696,11 @@ pub const TranscriptRuntime = struct {
             const can_read_stored = if (self.transcript_window) |window| window.state.config.saved else true;
             if (can_read_stored) {
                 const has_stored_replay = if (detail.command_output_replay) |replay| replay == .available else false;
+                const replay_unavailable = if (detail.command_output_replay) |replay| replay == .unavailable else false;
                 const has_stored_copy = detail.result_handle != null or
                     detail.command_artifact_handle != null or
                     has_stored_replay;
-                if (has_stored_copy) {
+                if (has_stored_copy and !replay_unavailable) {
                     if (detail.result) |old| {
                         alloc.free(old);
                         detail.result = null;

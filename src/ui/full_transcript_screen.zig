@@ -6240,7 +6240,7 @@ fn commandBlockHasVisibleLines(block: command_output_runtime.CommandOutputBlock)
 }
 
 fn commandBlockHasRenderableOutput(block: command_output_runtime.CommandOutputBlock) bool {
-    return block.retention_overflow or block.total_lines > 0 or commandBlockHasVisibleLines(block);
+    return block.retention_overflow or block.pruned_ranges.items.len > 0 or commandBlockHasVisibleLines(block);
 }
 
 /// True only when the block retains at least one visible line and every
@@ -7774,5 +7774,323 @@ test "deferred zero-output command block without result_handle preserves detail.
         defer alloc.free(source);
 
         try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, source, "… full output unavailable"));
+    }
+}
+
+test "saved TranscriptRuntime zero-output placeholder command with missing result_handle and unavailable replay preserves stderr once" {
+    const alloc = std.testing.allocator;
+    const transcript_rt = @import("transcript/runtime.zig");
+    const styles: transcript_blocks.Styles = .{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+
+    inline for (.{ true, false }) |enable_window| {
+        var runtime = transcript_rt.TranscriptRuntime{ .layout = .{
+            .rows = 24,
+            .cols = 80,
+            .content_bottom = 20,
+            .divider_top_row = 21,
+            .input_row = 22,
+            .divider_bottom_row = 23,
+            .hint_row = 24,
+        } };
+        defer runtime.deinit(alloc);
+        if (enable_window) try runtime.setTranscriptWindowSaved(alloc, true);
+
+        const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "saved-zero-unavail" };
+        _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = id,
+            .reconciles_provisional_call_id = null,
+            .tool_name = "shell",
+            .activity_kind = .command,
+            .arguments_json = "{\"action\":\"run\",\"command\":\"false\"}",
+        } });
+        _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+            .id = id,
+            .outcome = .{ .kind = .failed, .summary = "Ran false" },
+            .result = "exit_code=1\n<stderr>\nSAVED_ZERO_MISSING_HANDLE_ERR\n</stderr>\n",
+            .result_memory = .{
+                .output_handle = "missing-result.txt",
+                .command_output_replay = .unavailable,
+                .command_process_presentation = .{ .exit_code = 1 },
+            },
+        } });
+
+        var projection = try buildProjection(
+            alloc,
+            runtime.notebook.entries.items,
+            runtime.notebook.tool_details.items,
+            runtime.notebook.command_output_blocks.items,
+            styles,
+            80,
+            null,
+        );
+        defer projection.deinit(alloc);
+        const source = try renderProjectionViewportSource(alloc, &projection, null, 80, 20, 0);
+        defer alloc.free(source);
+
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "SAVED_ZERO_MISSING_HANDLE_ERR"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "… full output unavailable"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "exit code 1"));
+    }
+}
+
+test "counted invisible-only and uncounted visible command blocks preserve detail.result and unavailable notices" {
+    const alloc = std.testing.allocator;
+    const styles: transcript_blocks.Styles = .{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+
+    // 1. Counted lines that are all invisible (total_lines = 1, visible = false):
+    // both deferred and non-deferred keep detail.result and unavailable notice.
+    inline for (.{ true, false }) |deferred| {
+        const entries_both = [_]transcript_blocks.TranscriptEntry{
+            .{ .raw_bytes = .{
+                .id = 1,
+                .created_at_ms = 0,
+                .bytes = @constCast("● Ran command\n"),
+                .class = .tool_status,
+            } },
+            .{ .raw_bytes = .{
+                .id = 2,
+                .created_at_ms = 0,
+                .bytes = @constCast(""),
+                .class = .command_output,
+            } },
+        };
+        const entries: []const transcript_blocks.TranscriptEntry = if (deferred)
+            entries_both[0..2]
+        else
+            entries_both[0..1];
+
+        var blocks = [_]command_output_runtime.CommandOutputBlock{.{
+            .entry_id = 2,
+            .total_lines = 1,
+        }};
+        defer blocks[0].deinit(alloc);
+        try blocks[0].lines.append(alloc, .{
+            .stream = .stdout,
+            .text = try alloc.alloc(u8, 0),
+            .entry_id = 2,
+            .visible = false,
+        });
+        try blocks[0].source_entry_ids.append(alloc, 2);
+
+        var details = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .tool_name = try alloc.dupe(u8, "shell"),
+            .captured_command = true,
+            .activity_kind = .command,
+            .result = try alloc.dupe(u8, "exit_code=1\n<stderr>\nCOUNTED_INVISIBLE_ONLY_ERR\n</stderr>\n"),
+            .command_output_replay = .unavailable,
+            .command_output_entry_id = 2,
+            .command_process_presentation = .{ .exit_code = 1 },
+            .outcome = .failed,
+        }};
+        defer details[0].deinit(alloc);
+
+        var projection = try buildProjection(alloc, entries, &details, &blocks, styles, 80, null);
+        defer projection.deinit(alloc);
+        const source = try renderProjectionViewportSource(alloc, &projection, null, 80, 20, 0);
+        defer alloc.free(source);
+
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "COUNTED_INVISIBLE_ONLY_ERR"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "… full output unavailable"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "exit code 1"));
+    }
+
+    // 2. Uncounted visible line (total_lines = 0) with missing .available replay:
+    // deferred keeps unavailable notice (appendCommandBlockAtEntry); non-deferred prefers canonical detail.result (degradedInlineCommandFallback).
+    {
+        const entries = [_]transcript_blocks.TranscriptEntry{
+            .{ .raw_bytes = .{
+                .id = 1,
+                .created_at_ms = 0,
+                .bytes = @constCast("● Ran command\n"),
+                .class = .tool_status,
+            } },
+            .{ .raw_bytes = .{
+                .id = 2,
+                .created_at_ms = 0,
+                .bytes = @constCast("UNCOUNTED_VISIBLE\n"),
+                .class = .command_output,
+            } },
+        };
+        var blocks = [_]command_output_runtime.CommandOutputBlock{.{
+            .entry_id = 2,
+            .total_lines = 0,
+        }};
+        defer blocks[0].deinit(alloc);
+        try blocks[0].lines.append(alloc, .{
+            .stream = .stdout,
+            .text = try alloc.dupe(u8, "UNCOUNTED_VISIBLE\n"),
+            .entry_id = 2,
+            .visible = true,
+        });
+        try blocks[0].source_entry_ids.append(alloc, 2);
+
+        var details = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .tool_name = try alloc.dupe(u8, "shell"),
+            .captured_command = true,
+            .activity_kind = .command,
+            .result = null,
+            .command_output_replay = .{ .available = .{
+                .handle = try alloc.dupe(u8, "missing-uncounted-replay.bin"),
+                .framed_bytes = 32,
+            } },
+            .command_output_entry_id = 2,
+            .outcome = .completed,
+        }};
+        defer details[0].deinit(alloc);
+
+        var projection = try buildProjection(alloc, &entries, &details, &blocks, styles, 80, null);
+        defer projection.deinit(alloc);
+        const source = try renderProjectionViewportSource(alloc, &projection, null, 80, 20, 0);
+        defer alloc.free(source);
+
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "UNCOUNTED_VISIBLE"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "… full output unavailable"));
+    }
+
+    {
+        const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
+            .id = 1,
+            .created_at_ms = 0,
+            .bytes = @constCast("● Ran command\n"),
+            .class = .tool_status,
+        } }};
+        var blocks = [_]command_output_runtime.CommandOutputBlock{.{
+            .entry_id = 2,
+            .total_lines = 0,
+        }};
+        defer blocks[0].deinit(alloc);
+        try blocks[0].lines.append(alloc, .{
+            .stream = .stdout,
+            .text = try alloc.dupe(u8, "PARTIAL_UNCOUNTED_HEAD\n"),
+            .entry_id = 2,
+            .visible = true,
+        });
+        try blocks[0].source_entry_ids.append(alloc, 2);
+
+        var details = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .tool_name = try alloc.dupe(u8, "shell"),
+            .captured_command = true,
+            .activity_kind = .command,
+            .result = try alloc.dupe(u8, "exit_code=1\n<stderr>\nCANONICAL_FALLBACK_ERR\n</stderr>\n"),
+            .command_output_replay = .{ .available = .{
+                .handle = try alloc.dupe(u8, "missing-nondeferred-replay.bin"),
+                .framed_bytes = 32,
+            } },
+            .command_output_entry_id = 2,
+            .outcome = .failed,
+        }};
+        defer details[0].deinit(alloc);
+
+        var projection = try buildProjection(alloc, &entries, &details, &blocks, styles, 80, null);
+        defer projection.deinit(alloc);
+        const source = try renderProjectionViewportSource(alloc, &projection, null, 80, 20, 0);
+        defer alloc.free(source);
+
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "CANONICAL_FALLBACK_ERR"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "… full output unavailable"));
+    }
+
+    // 3. Trimmed partial block with command_output_replay = .unavailable + missing result_handle
+    // uses degradedInlineCommandFallback (canonical detail.result) instead of truncated head only.
+    {
+        const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
+            .id = 1,
+            .created_at_ms = 0,
+            .bytes = @constCast("● Ran command\n"),
+            .class = .tool_status,
+        } }};
+        var blocks = [_]command_output_runtime.CommandOutputBlock{.{
+            .entry_id = 2,
+            .total_lines = 10,
+            .tail_trimmed = true,
+        }};
+        defer blocks[0].deinit(alloc);
+        try blocks[0].lines.append(alloc, .{
+            .stream = .stdout,
+            .text = try alloc.dupe(u8, "TRIMMED_HEAD_ONLY\n"),
+            .entry_id = 2,
+            .visible = true,
+        });
+        try blocks[0].source_entry_ids.append(alloc, 2);
+
+        var details = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .tool_name = try alloc.dupe(u8, "shell"),
+            .captured_command = true,
+            .activity_kind = .command,
+            .result = try alloc.dupe(u8, "exit_code=1\n<stderr>\nTRIMMED_RESULT_STDERR\n</stderr>\n"),
+            .result_handle = try alloc.dupe(u8, "missing-trimmed-result.txt"),
+            .command_output_replay = .unavailable,
+            .command_output_entry_id = 2,
+            .outcome = .failed,
+        }};
+        defer details[0].deinit(alloc);
+
+        var projection = try buildProjection(alloc, &entries, &details, &blocks, styles, 80, null);
+        defer projection.deinit(alloc);
+        const source = try renderProjectionViewportSource(alloc, &projection, null, 80, 20, 0);
+        defer alloc.free(source);
+
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "TRIMMED_RESULT_STDERR"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "… full output unavailable"));
+    }
+
+    // 4. Captured command with non-canonical detail.result and 0-line invisible placeholder
+    // (no replay or handle) still renders detail.result instead of calling empty appendCommandBlock.
+    {
+        const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
+            .id = 1,
+            .created_at_ms = 0,
+            .bytes = @constCast("● Ran command\n"),
+            .class = .tool_status,
+        } }};
+        var blocks = [_]command_output_runtime.CommandOutputBlock{.{
+            .entry_id = 2,
+            .total_lines = 0,
+        }};
+        defer blocks[0].deinit(alloc);
+        try blocks[0].lines.append(alloc, .{
+            .stream = .stdout,
+            .text = try alloc.alloc(u8, 0),
+            .entry_id = 2,
+            .visible = false,
+        });
+        try blocks[0].source_entry_ids.append(alloc, 2);
+
+        var details = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .tool_name = try alloc.dupe(u8, "shell"),
+            .captured_command = true,
+            .activity_kind = .command,
+            .result = try alloc.dupe(u8, "CAPTURED_NONCANONICAL_ZERO_ERR"),
+            .command_output_replay = null,
+            .command_output_entry_id = 2,
+            .command_process_presentation = .{ .exit_code = 1 },
+            .outcome = .failed,
+        }};
+        defer details[0].deinit(alloc);
+
+        var projection = try buildProjection(alloc, &entries, &details, &blocks, styles, 80, null);
+        defer projection.deinit(alloc);
+        const source = try renderProjectionViewportSource(alloc, &projection, null, 80, 20, 0);
+        defer alloc.free(source);
+
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "CAPTURED_NONCANONICAL_ZERO_ERR"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "exit code 1"));
     }
 }
