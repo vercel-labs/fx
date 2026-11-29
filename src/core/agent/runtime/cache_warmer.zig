@@ -93,9 +93,13 @@ const Snapshot = struct {
 /// such as libfx's WebAssembly core, keeps nothing warm.
 const threads = !builtin.single_threaded;
 
-/// The longest a ping may take before it counts as failed. A ping reads a
-/// cached prefix and writes one token, so it answers in about a second.
-const max_ping_ms: i64 = 15_000;
+/// The longest a ping may take before it counts as failed, which stops
+/// warming. A ping reads a cached prefix and writes one token, but on a
+/// conversation of several hundred thousand tokens the provider can take
+/// 10 to 15 seconds or more to answer it. The deadline stays far below the
+/// 270-second interval, so a slow ping still answers before the next is due
+/// (`tests/tla/cache_warming/CacheWarming.tla` NoDeadlineOnLivePing).
+const max_ping_ms: i64 = 60_000;
 
 pub const Warmer = struct {
     mutex: std.Io.Mutex = .init,
@@ -483,6 +487,10 @@ const FakeProvider = struct {
     session_ids: std.ArrayList(?[]u8) = .empty,
     max_output_tokens: ?u32 = null,
     retry_count: usize = 0,
+    /// How long the last ping had left before its deadline when it arrived,
+    /// and the clock that deadline runs on.
+    deadline_left_ms: ?i64 = null,
+    deadline_clock: ?std.Io.Clock = null,
     usage: types.Usage = .{ .cache_read_tokens = 9_530, .cache_write_tokens = 0, .output_tokens = 1 },
     fail: bool = false,
     block: bool = false,
@@ -502,6 +510,10 @@ const FakeProvider = struct {
             try self.session_ids.append(testing.allocator, if (request.session_id) |id| try testing.allocator.dupe(u8, id) else null);
             self.max_output_tokens = request.max_output_tokens;
             self.retry_count = request.retry_count;
+            if (request.deadline) |deadline| {
+                self.deadline_left_ms = @intCast(@divTrunc(deadline.durationFromNow(io).raw.nanoseconds, std.time.ns_per_ms));
+                self.deadline_clock = deadline.clock;
+            }
         }
         try request.admission.admit();
         request.delivery.markPossiblySent();
@@ -588,6 +600,13 @@ test "a due ping resends the exact request with a one-token reply and keeps its 
     try testing.expectEqualStrings("s1", fake.session_ids.items[0].?);
     try testing.expectEqual(@as(?u32, 1), fake.max_output_tokens);
     try testing.expectEqual(@as(usize, 1), fake.retry_count);
+    // A ping on a conversation of several hundred thousand tokens can take
+    // 10 to 15 seconds or more, so it gets 60 on the awake clock
+    // (`tests/e2e/tui-gateway-stream-lifecycle.test.ts` "a ping slower than
+    // 15 seconds that reads the entry keeps warming").
+    const deadline_left_ms = fake.deadline_left_ms.?;
+    try testing.expect(deadline_left_ms > 55_000 and deadline_left_ms <= 60_000);
+    try testing.expectEqual(std.Io.Clock.awake, fake.deadline_clock.?);
     // The ping read the entry, so the next one waits a full interval.
     try testing.expect(warmer.state.armed);
     try testing.expectEqual(@as(usize, 1), fake.pings());

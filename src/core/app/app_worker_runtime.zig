@@ -9,6 +9,7 @@ const app_permission_runtime = @import("app_permission_runtime.zig");
 const token_pass_check = @import("token_pass_check.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
+const app_commands = @import("app_commands.zig");
 const personal_shortcut_runtime = @import("personal_shortcut_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const diff_mod = @import("../output/diff.zig");
@@ -27,6 +28,7 @@ const ui_render = @import("../../ui/render.zig");
 const activity_runtime = @import("../output/activity_runtime.zig");
 const worker_status = @import("../output/worker_status.zig");
 const core_input_runtime = @import("../input/runtime.zig");
+const pasted_blocks = @import("../input/pasted_blocks.zig");
 const render_input = @import("../../ui/footer/render_input.zig");
 const interaction_state = @import("../../ui/footer/interaction_state.zig");
 const render_request = @import("../../ui/render_request.zig");
@@ -1680,34 +1682,79 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                         try handlers.error_text(handlers.ctx, notice);
                     },
-                    .restore_failed_prompt => |prompt| {
-                        // An open `/effort` menu holds only its query in the
-                        // composer; it closes first and gives back the draft
-                        // it set aside, so the rule below sees the real draft.
-                        if (comptime @hasDecl(@TypeOf(app.input_runtime), "cancelEffortMenu")) {
-                            if (app.input_runtime.cancelEffortMenu(app.alloc, "failed_prompt_restored")) {
-                                app.shell.render_requests.request(.footer);
-                            }
-                        }
-                        // Never clobber a draft the user typed while the doomed
-                        // turn was still retrying; only an empty composer gets
-                        // the failed prompt back.
-                        if (app.input_runtime.edit_state.input.items.len == 0) {
-                            try app.input_runtime.textReplacementState().replace(app.alloc, prompt);
-                            app.shell.render_requests.request(.footer);
-                        } else {
-                            debug_trace.logf(
-                                "worker",
-                                "event=restore_failed_prompt_skipped reason=composer_occupied",
-                                .{},
-                            );
-                        }
-                    },
+                    .restore_failed_prompt => |prompt| try restoreFailedPrompt(app, prompt),
                 }
             }
 
             lifecycle_cleanup_attempted = true;
             try handlers.tool_lifecycle.finish_batch(app.alloc);
+        }
+
+        /// Puts a failed prompt back into an empty composer. A draft typed
+        /// while the turn retried stays, and the prompt is not restored.
+        fn restoreFailedPrompt(app: *App, prompt: []const u8) !void {
+            if (giveBackBorrowedComposer(app)) app.shell.render_requests.request(.footer);
+            if (app.input_runtime.edit_state.input.items.len > 0) {
+                debug_trace.logf("worker", "event=restore_failed_prompt_skipped reason=composer_occupied", .{});
+                return;
+            }
+            try app.input_runtime.textReplacementState().replace(app.alloc, prompt);
+            app.shell.render_requests.request(.footer);
+        }
+
+        /// Closes every menu that holds the composer as its query, as Esc
+        /// would, and gives back the draft that `/effort` or the model picker
+        /// set aside, so a failed prompt meets the person's real draft and
+        /// never lands in a menu's query. True when one closed.
+        fn giveBackBorrowedComposer(app: *App) bool {
+            if (comptime !@hasDecl(@TypeOf(app.input_runtime), "cancelEffortMenu")) return false;
+            var closed = app.input_runtime.cancelEffortMenu(app.alloc, "failed_prompt_restored");
+            if (comptime @hasField(@TypeOf(app.input_runtime), "usage_menu")) {
+                if (app.input_runtime.usage_menu.active) closed = true;
+                app_commands.Handlers(App).closeUsageMenu(app, "failed_prompt_restored");
+            }
+            var query_menu: ?[]const u8 = null;
+            if (app.input_runtime.help_menu.active) {
+                app.input_runtime.help_menu.close();
+                query_menu = "help";
+            }
+            if (app.input_runtime.settings_menu.active) {
+                app.input_runtime.settings_menu.close();
+                query_menu = "settings";
+            }
+            if (comptime @hasField(App, "model_cache")) {
+                if (app.model_cache.menu.active) {
+                    app.model_cache.closeMenu();
+                    query_menu = "model";
+                }
+            }
+            if (comptime @hasDecl(App, "mcpHostMenuKey")) {
+                if (app.mcp.hostMenuActive()) {
+                    app.mcp.closeHostMenu();
+                    query_menu = "mcp";
+                }
+            }
+            if (comptime @hasField(App, "skills")) {
+                if (app.skills.menu.active and !app.skills.menu.origin.isMention()) {
+                    app.skills.closeMenu();
+                    query_menu = "skills";
+                }
+            }
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                const agent = agents.screenAgentOf(app);
+                if (agent.session_persistence.session_picker.active) {
+                    app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, agent);
+                    query_menu = "sessions";
+                }
+            }
+            if (query_menu) |menu| {
+                debug_trace.logf("input", "menu closed and its query cleared reason=failed_prompt_restored menu={s} query_bytes={d}", .{ menu, app.input_runtime.edit_state.input.items.len });
+                app.input_runtime.inputResetState().clearCurrent(app.alloc);
+                pasted_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
+                closed = true;
+            }
+            if (app.input_runtime.restoreShortcutModelPickerDraft(app.alloc)) closed = true;
+            return closed;
         }
 
         /// Replaces what the TUI showed of an answer attempt that restarts:
@@ -3114,6 +3161,49 @@ test "core.app_worker_runtime assistant chunk trace is metadata only" {
     ) != null);
     try std.testing.expect(std.mem.find(u8, trace, "chunk_bytes=25") != null);
     try std.testing.expect(std.mem.find(u8, trace, secret) == null);
+}
+
+test "core.app_worker_runtime a failed prompt that closes the /effort menu over a draft redraws the footer and keeps the draft" {
+    const alloc = std.testing.allocator;
+    var app = FakeApp.init(alloc);
+    defer app.deinit();
+    try app.input_runtime.textReplacementState().replace(alloc, "my draft");
+    const levels = [_]types.ReasoningEffort{types.ReasoningEffort.literal("low")};
+    try app.input_runtime.openEffortMenu(alloc, "test/model", .{ .reasoning_efforts = .fromSlice(&levels) }, .auto);
+    try app.input_runtime.textReplacementState().replace(alloc, "l");
+    app.shell.render_requests = .{};
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("failed prompt") });
+
+    try tickNoop(&app);
+
+    try std.testing.expect(!app.input_runtime.effort_menu.active);
+    try std.testing.expectEqualStrings("my draft", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+}
+
+test "core.app_worker_runtime a failed prompt closes the help and settings menus instead of filling their query" {
+    const alloc = std.testing.allocator;
+    const Menu = enum { help, settings };
+    for ([_]Menu{ .help, .settings }) |menu| {
+        for ([_][]const u8{ "", "mod" }) |query| {
+            var app = FakeApp.init(alloc);
+            defer app.deinit();
+            switch (menu) {
+                .help => app.input_runtime.help_menu.open(),
+                .settings => app.input_runtime.settings_menu.open(),
+            }
+            try app.input_runtime.textReplacementState().replace(alloc, query);
+            app.shell.render_requests = .{};
+            try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("failed prompt") });
+
+            try tickNoop(&app);
+
+            try std.testing.expect(!app.input_runtime.help_menu.active);
+            try std.testing.expect(!app.input_runtime.settings_menu.active);
+            try std.testing.expectEqualStrings("failed prompt", app.input_runtime.edit_state.input.items);
+            try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+        }
+    }
 }
 
 test "core.app_worker_runtime applies turn token input as absolute set" {
@@ -6554,4 +6644,68 @@ test "a flush that fails is logged once, keeps the finished turn, and is not tri
     defer alloc.free(trace);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "commit gate flush failed err=BrokenPipe"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "commit gate flushes the pacer behind a prompt for held mail"));
+}
+
+test "B1828 U3: restore_failed_prompt closes /usage with empty search and restores prompt" {
+    const alloc = std.testing.allocator;
+    var app = FakeApp.init(alloc);
+    defer app.deinit();
+
+    app.input_runtime.usage_menu.active = true;
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("fix the bug") });
+    try tickNoop(&app);
+
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expectEqualStrings("fix the bug", app.input_runtime.edit_state.input.items);
+}
+
+test "B1828 U4: restore_failed_prompt closes /usage with typed search and restores prompt" {
+    const alloc = std.testing.allocator;
+    var app = FakeApp.init(alloc);
+    defer app.deinit();
+
+    app.input_runtime.usage_menu.active = true;
+    try app.input_runtime.textReplacementState().replace(alloc, "op");
+
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("fix the bug") });
+    try tickNoop(&app);
+
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expectEqualStrings("fix the bug", app.input_runtime.edit_state.input.items);
+}
+
+test "B1828 U5: restore_failed_prompt restores stashed draft over /usage and traces composer_occupied" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "restore-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "worker,input");
+
+    var app = FakeApp.init(alloc);
+    defer app.deinit();
+
+    try app.input_runtime.textReplacementState().replace(alloc, "keep draft");
+    app.input_runtime.stashUsageDraft();
+    app.input_runtime.usage_menu.active = true;
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("fix the bug") });
+    try tickNoop(&app);
+
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expectEqualStrings("keep draft", app.input_runtime.edit_state.input.items);
+
+    debug_trace.shutdown();
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &file, 1024 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "event=restore_failed_prompt_skipped reason=composer_occupied") != null);
 }

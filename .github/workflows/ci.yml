@@ -77,9 +77,6 @@ jobs:
       - name: Check recovery boundary
         run: ./scripts/check-recovery-boundary.sh
 
-      - name: Check workspace trust boundary
-        run: ./scripts/check-workspace-trust-boundary.sh
-
       - name: Model-check request recovery
         run: |
           set -euo pipefail
@@ -133,7 +130,7 @@ jobs:
         run: python3 -m scripts.check_cli_shape
 
       - name: Test CI and release scripts
-        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_dev_release
+        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency
 
       - name: Test benchmark scripts
         run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test
@@ -328,6 +325,19 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      # The SDK package guards job reports code size per area from this
+      # build, which keeps the function names the shipped module leaves out.
+      - name: Build fx-core.wasm with function names
+        run: zig build fx-core-wasm -Dwasm-surface=core -Doptimize=ReleaseSmall -Dlibfx-symbols=true --prefix zig-out/size-report
+
+      - name: Share it with SDK package guards
+        uses: actions/upload-artifact@v4
+        with:
+          name: size-report-wasm
+          path: zig-out/size-report/bin/fx-core.wasm
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Save Zig cache
         uses: ./.github/actions/save-zig-cache
         with:
@@ -377,6 +387,21 @@ jobs:
         with:
           name: sdk-napi-${{ matrix.platform }}
           path: native-addons/libfx.${{ matrix.platform }}.node
+          if-no-files-found: error
+          retention-days: 1
+
+      # The SDK package guards job reports code size per area from this
+      # build, which keeps the function names the shipped module leaves out.
+      - name: Build the addon with function names
+        if: matrix.platform == 'linux-x64'
+        run: zig build libfx-napi -Dnapi-surface=core -Doptimize=ReleaseSafe ${{ matrix.target_flags }} -Dlibfx-symbols=true --prefix zig-out/size-report
+
+      - name: Share it with SDK package guards
+        if: matrix.platform == 'linux-x64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: size-report-napi
+          path: zig-out/size-report/lib/libfx.node
           if-no-files-found: error
           retention-days: 1
 
@@ -717,6 +742,19 @@ jobs:
 
       - name: Check package sizes
         run: node sdk/tests/test-package-size.mjs /tmp/libfx-package.tgz --native-dir /tmp/libfx-native
+
+      # Information only: which areas the libfx builds ship, as code bytes
+      # per Zig namespace, in the job summary.
+      - name: Download the builds with function names
+        uses: actions/download-artifact@v4
+        with:
+          pattern: size-report-*
+          path: size-report
+          merge-multiple: true
+
+      - name: Report code size per area
+        continue-on-error: true
+        run: node sdk/scripts/report-namespace-sizes.mjs size-report/fx-core.wasm size-report/libfx.node
 
       # The subpaths other than libfx and libfx/node have always been ES
       # modules only, which require() loads on the Node.js versions libfx
@@ -1282,7 +1320,6 @@ jobs:
             scripts/check-indexer-boundary.sh
             scripts/check-public-surface.sh
             scripts/check-recovery-boundary.sh
-            scripts/check-workspace-trust-boundary.sh
             scripts/detect-ci-need.sh
             scripts/detect-macos-need.sh
             scripts/dev-channel-forward.sh

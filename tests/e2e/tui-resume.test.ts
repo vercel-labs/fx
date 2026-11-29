@@ -5853,7 +5853,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "a resize after resuming such a transcript reprints it until the next turn ends",
+  "a resize after resuming such a transcript still reprints it after the next turn ends",
   async () => {
     const reply = "PICKER_COMPACTED_AFTER_RESUME";
     const fixture = compactedSessionFixture([reply]);
@@ -5866,8 +5866,7 @@ test.skipIf(!tmuxAvailable())(
       active = await resumeFromPicker(fixture);
       await active.waitForPane((value) => stripAnsi(value).includes(tail), TIMEOUT);
       // A resize clears the screen and its scrollback and reprints what the
-      // transcript holds. Before the next turn ends, that is still the cycle
-      // before the compaction.
+      // transcript holds. Before the next turn ends, that is the resumed cycle.
       await active.resizeWindow(120, 32, 500);
       const resized = stripAnsi(
         await active.waitForStableScrollback(
@@ -5881,20 +5880,21 @@ test.skipIf(!tmuxAvailable())(
       }
       expect(stripAnsi(await active.capturePane())).toContain(tail);
 
-      // After the next turn ends, the cycle leaves memory, and the next
-      // resize reprints only what came after the compaction.
+      // Under current-session retention (L1, L18, L22), the resumed cycle stays
+      // in memory after the next turn ends and a resize still reprints all of it.
       await active.sendText("Give a short answer after the resume.");
       await active.waitForPane((pane) => pane.includes(reply) && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
       await active.resizeWindow(100, 32, 500);
       const after = stripAnsi(
         await active.waitForStableScrollback(
-          (value) => stripAnsi(value).includes(reply) && !stripAnsi(value).includes(rows[0]!),
+          (value) => stripAnsi(value).includes(reply) && stripAnsi(value).includes(tail),
           TIMEOUT,
           500,
         ),
       );
-      expect(countOccurrences(after, reply)).toBe(1);
-      expect(countOccurrences(after, rows[0]!)).toBe(0);
+      for (const row of [...rows, tail, reply]) {
+        expect(countOccurrences(after, row)).toBe(1);
+      }
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd()).toBe(true);
       await active.kill();
@@ -6268,6 +6268,40 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT * 5,
 );
+
+test("manual upgrade keeps the running build and names it when the stable release is older", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-upgrade-older-")));
+  const installedFx = join(root, "fx");
+  const home = join(root, "home");
+  mkdirSync(home);
+  copyFileSync(FX_BIN, installedFx);
+  chmodSync(installedFx, 0o755);
+  const before = readFileSync(installedFx);
+  const release = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      if (new URL(request.url).pathname === "/latest.txt") return new Response("v0.0.1\n");
+      return new Response("not found", { status: 404 });
+    },
+  });
+
+  try {
+    const version = (await runFx(["--version"])).stdout.trim().split(/[\s-]/)[0];
+    const upgrade = Bun.spawn([installedFx, "upgrade"], {
+      env: fxChildEnv({ HOME: home, FX_TEST_UPGRADE_BASE_URL: `http://127.0.0.1:${release.port}` }),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(await upgrade.exited).toBe(0);
+    // The older release is refused, and the line names the running version.
+    expect(await new Response(upgrade.stdout).text()).toBe(`fx is already up to date (v${version})\n`);
+    expect(readFileSync(installedFx).equals(before)).toBe(true);
+  } finally {
+    release.stop(true);
+    rmSync(root, { recursive: true, force: true });
+  }
+}, UPGRADE_TIMEOUT);
 
 test("manual upgrade output links stable notes and dev changes", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-upgrade-links-")));
@@ -8330,7 +8364,6 @@ test.skipIf(!tmuxAvailable())(
     // typed during the command is steering that waits behind it, so it sits in
     // the queue (the `┋` row) until the test releases the command.
     const releaseFifo = join(root, "release-queued-tool");
-    execFileSync("mkfifo", [releaseFifo]);
     const command = `read -r _ < ${JSON.stringify(releaseFifo)}; printf QUEUE_TOOL_DONE`;
     const gateway = startDynamicFakeGateway(async (body) => {
       if (body.includes("QUEUE_TOOL_DONE")) {
@@ -8349,6 +8382,7 @@ test.skipIf(!tmuxAvailable())(
     const relaunched = () => existsSync(argvLogPath) && readFileSync(argvLogPath, "utf8").includes("\t--upgrade-relaunch");
 
     try {
+      execFileSync("mkfifo", [releaseFifo]);
       writeFileSync(stderrPath, "");
       active = await TmuxSession.create({
         cmd: shellQuote(installedFx),
@@ -9327,7 +9361,6 @@ test.skipIf(!tmuxAvailable())(
     mkdirSync(home);
     mkdirSync(workspace);
     mkdirSync(installDir);
-    execFileSync("mkfifo", [releaseFifo]);
     const workspaceRoot = realpathSync(workspace);
     const installedFx = join(installDir, "fx");
     copyFileSync(FX_BIN, installedFx);
@@ -9342,6 +9375,7 @@ test.skipIf(!tmuxAvailable())(
     let active: TmuxSession | null = null;
 
     try {
+      execFileSync("mkfifo", [releaseFifo]);
       writeFileSync(stderrPath, "");
       active = await TmuxSession.create({
         cmd: shellQuote(installedFx),
@@ -9457,7 +9491,7 @@ test.skipIf(!tmuxAvailable())(
         250,
       );
       expect(relaunched()).toBe(false);
-      expect(await active.capturePane()).not.toContain("fx restarts for the upgrade");
+      expect(await active.capturePane()).not.toContain("fx restarts for the update");
 
       const version = (await runFx(["--version"])).stdout.trim();
       releaseTurn();
@@ -9755,6 +9789,85 @@ test.skipIf(!tmuxAvailable())(
       expect(relaunched()).toBe(true);
 
       await active.waitForComposer(TIMEOUT);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+    } finally {
+      if (active) {
+        try {
+          await active.sendText("/quit");
+        } catch {}
+        await active.kill();
+      }
+      release.stop();
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  UPGRADE_TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "upgrade ctrl-g holds while another instance keeps a text draft in its composer",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-upgrade-ctrl-g-offscreen-draft-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const installDir = join(root, "install");
+    const stderrPath = join(root, "stderr.log");
+    const argvLogPath = join(root, "upgrade-argv.log");
+    mkdirSync(home);
+    mkdirSync(workspace);
+    mkdirSync(installDir);
+    const workspaceRoot = realpathSync(workspace);
+    const installedFx = join(installDir, "fx");
+    copyFileSync(FX_BIN, installedFx);
+    chmodSync(installedFx, 0o755);
+
+    const gateway = startFakeGateway([]);
+    const release = startUpgradeServer(root, argvLogPath);
+    const relaunched = () => existsSync(argvLogPath) && readFileSync(argvLogPath, "utf8").includes("\t--upgrade-relaunch");
+    let active: TmuxSession | null = null;
+
+    try {
+      writeFileSync(stderrPath, "");
+      active = await TmuxSession.create({
+        cmd: `${shellQuote(installedFx)} --instances 2`,
+        cwd: workspaceRoot,
+        env: manualUpgradeEnv(home, gateway, release),
+        stderrPath,
+        width: 110,
+        height: 32,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+
+      await active.sendLiteralText("keep this draft");
+      await active.waitForText("keep this draft", TIMEOUT);
+
+      // Switch to instance 2 (`fx 2`), whose composer is empty.
+      await active.sendKeys("C-x");
+      await active.waitForText("enter switch", TIMEOUT);
+      await active.sendKeys("Down");
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => !pane.includes("enter switch") && !pane.includes("keep this draft"), TIMEOUT);
+
+      // Ctrl+G on instance 2 must refuse instead of dropping instance 1's draft.
+      await active.sendHexBytes(["07"]);
+      await active.waitForText("submit or clear the prompt on another screen before updating", TIMEOUT);
+      expect(relaunched()).toBe(false);
+
+      // Switch back to instance 1 and confirm the draft text is intact.
+      await active.sendKeys("C-x");
+      await active.waitForText("enter switch", TIMEOUT);
+      await active.sendKeys("Up");
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => !pane.includes("enter switch") && pane.includes("keep this draft"), TIMEOUT);
+
+      // Clear the intact draft so /quit runs as a slash command rather than submitting text.
+      await active.sendKeys(Array.from({ length: "keep this draft".length }, () => "BSpace").join(" "));
+      await active.waitForPane((pane) => !pane.includes("keep this draft"), TIMEOUT);
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd()).toBe(true);
       await active.kill();
@@ -12308,13 +12421,15 @@ test.skipIf(!tmuxAvailable())("remembered continuation restores the selected con
     await active.sendKeys("Enter");
     await active.waitForStableComposer(TIMEOUT);
     await close(active); active = null;
-    // The picker's choice is what -c opens next.
-    active = await open(["-c"], "continue-b");
-    await active.waitForText("LATEST_B_ACTIVITY", TIMEOUT);
+    // Picking B with no turn is not work, so -c still opens A, the session
+    // the app last worked in (D104).
+    active = await open(["-c"], "continue-after-pick");
+    await active.waitForText("LATER_A_ACTIVITY", TIMEOUT);
     await active.waitForStableComposer(TIMEOUT);
+    expect(await active.capturePane()).not.toContain("LATEST_B_ACTIVITY");
     await close(active); active = null;
     expect(gateway.requests).toHaveLength(4);
-    for (const label of ["select-a", "select-b", "reselect-a", "empty-window", "continue-a", "continue-b"]) {
+    for (const label of ["select-a", "select-b", "reselect-a", "empty-window", "continue-a", "continue-after-pick"]) {
       expect(readFileSync(join(root, label + ".stderr"), "utf8")).toBe("");
     }
     // A v1 bookmark fx cannot read, in a profile the new store remembers
@@ -14462,7 +14577,6 @@ async function resumeLongHistory(options: DrainCase) {
     PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
     TERM: "xterm-256color", AI_GATEWAY_API_KEY: "fake-tui-resume-key",
     FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1", FX_TEST_SKIP_ONBOARDING: "1",
-    FX_TEST_SKIP_WORKSPACE_TRUST: "1",
     FX_SOUND: "0", FX_AUTO_UPGRADE: "0", FX_MODEL: FAKE_GATEWAY_MODEL,
     FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
     FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
@@ -14659,7 +14773,6 @@ describe.skipIf(!tmuxAvailable())("tui: a prompt sent while resumed history is w
       PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
       TERM: "xterm-256color", AI_GATEWAY_API_KEY: "fake-tui-resume-key",
       FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1", FX_TEST_SKIP_ONBOARDING: "1",
-      FX_TEST_SKIP_WORKSPACE_TRUST: "1",
       FX_SOUND: "0", FX_AUTO_UPGRADE: "0", FX_MODEL: FAKE_GATEWAY_MODEL, FX_PERMISSION_MODE: "full-access",
       FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
       FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,

@@ -48,8 +48,7 @@ const input_submit_runtime = @import("core/app/input_submit_runtime.zig");
 const core_input_runtime = @import("core/input/runtime.zig");
 const app_bootstrap_runtime = @import("core/app/app_bootstrap_runtime.zig");
 const sandbox_policy = @import("core/runner/runner.zig");
-const app_trust_runtime = @import("core/app/app_trust_runtime.zig");
-const workspace_trust = @import("core/workspace_trust/workspace_trust.zig");
+const rex_rename = @import("core/rex_rename/rex_rename.zig");
 const app_notification_runtime = @import("core/app/app_notification_runtime.zig");
 const app_permission_runtime = @import("core/app/app_permission_runtime.zig");
 const app_process_runtime = @import("core/app/app_process_runtime.zig");
@@ -165,7 +164,6 @@ const url_opener = @import("core/hosts/url_opener.zig");
 const event_loop = @import("ui/event_loop.zig");
 const loop_timeout = @import("ui/loop_timeout.zig");
 const footer_runtime = @import("ui/footer/runtime.zig");
-const question_ui = @import("ui/footer/question_ui.zig");
 const ui_input = @import("ui/input/runtime.zig");
 const input_action = @import("core/input/input_action.zig");
 const paste_framing = @import("core/input/paste_framing.zig");
@@ -589,8 +587,8 @@ const App = struct {
         app_oauth_transport,
         app_secret_store,
     ),
-    /// Folder access gate state; `Gate` owns its state and `app_trust_runtime` owns the app glue.
-    trust: workspace_trust.gate.Gate = .{},
+    /// Names the Rex session after the main chat's title, in a Rex tab.
+    rex_rename: rex_rename.Renamer = .{},
     provider_selection: provider_runtime.Runtime = provider_runtime.Runtime.init(std.heap.c_allocator),
     model_cache: model_cache_runtime.Runtime = model_cache_runtime.Runtime.init(std.heap.c_allocator, builtin_gateway.models_path),
     /// Personal keyboard shortcuts from the profile, reloaded at turn ends.
@@ -706,6 +704,9 @@ const App = struct {
     /// Resolved `session_titles` preference: generate a model-written session
     /// title from the first prompt of a fresh session.
     session_title_generation: bool = true,
+    /// Resolved `rex_session_rename` preference: name the Rex session after
+    /// the main chat's title when Rex lets agents rename sessions.
+    rex_session_rename_enabled: bool = true,
     /// Resolved `cache_warming` preference: ping a waiting Claude
     /// conversation's prompt cache so it stays alive.
     cache_warming: bool = true,
@@ -1109,6 +1110,7 @@ const App = struct {
         main_agent.worker.requestShutdown();
         SessionAppRuntime.requestPersistenceShutdown(main_agent);
         self.upgrader.stopForProcessExit();
+        self.rex_rename.stopForProcessExit();
         self.file_index.requestStop();
         WorkspaceAppRuntime.requestStop(self);
         main_agent.managed_executions.terminateForProcessExit();
@@ -1157,7 +1159,6 @@ const App = struct {
 
         // Waits for an in-flight API key or credential save to land.
         self.auth.deinit(self.alloc);
-        self.trust.deinit(self.alloc);
         shutdown_trace.mark("credentials_saved");
         self.mcp.deinitForProcessExit();
         shutdown_trace.mark("mcp_children_terminated");
@@ -1194,6 +1195,7 @@ const App = struct {
         main_agent.managed_executions.shutdown();
         self.terminal_client.closeOwnedTerminals();
         self.upgrader.stop();
+        self.rex_rename.deinit();
         self.file_index.requestStop();
         WorkspaceAppRuntime.requestStop(self);
         shutdown_trace.mark("background_stops_requested");
@@ -1263,7 +1265,6 @@ const App = struct {
         self.lifecycle_runtime.deinit();
 
         self.auth.deinit(self.alloc);
-        self.trust.deinit(self.alloc);
         WorkspaceAppRuntime.deinit(self);
         self.workspace_identity.deinit(self.alloc);
         if (self.workspace_root.len > 0) self.alloc.free(self.workspace_root);
@@ -1414,7 +1415,8 @@ const App = struct {
 
     fn loopTimeoutFacts(self: *App) loop_timeout.Facts {
         return .{
-            .next_iteration_due = self.takeDrainContinuationDue(),
+            .next_iteration_due = self.takeDrainContinuationDue() or
+                self.screenAgent().session_persistence.session_picker_open.replayDue(),
             .first_frame_pending = self.shell.render_requests.hasReason(.first_frame),
             .auth_refresh_active = self.auth.sourceInventoryRefreshActive(),
             .skills_refresh_active = self.skills.refreshActive(),
@@ -1460,7 +1462,8 @@ const App = struct {
         const mcp_loading = self.mcp.host_menu.active and self.mcp.host_menu_tools == .loading;
         const session_picker = &self.screenAgent().session_persistence.session_picker;
         const session_loading = session_picker.isLoading() or
-            (session_picker.active and session_picker.loading_more);
+            (session_picker.active and session_picker.loading_more) or
+            self.screenAgent().session_persistence.session_picker_open.busy();
         return self.input_runtime.usage_menu.active or
             file_listing_in_flight or
             model_loading or
@@ -1762,14 +1765,21 @@ const App = struct {
     }
 
     pub fn resumeSelectedSession(self: *App, agent: *agents.Agent) !bool {
-        // The startup picker resumes a whole host; an in-app
-        // `/resume` brings back only the session chosen.
+        return SessionAppRuntime.resumeSelectedSession(self, agent);
+    }
+
+    /// As the picker's open installs its session: whether this is the
+    /// startup picker, which resumes a whole host, where an in-app
+    /// `/resume` brings back only the session chosen. Asked once.
+    pub fn takeStartupPickerGroupRestore(self: *App, agent: *agents.Agent) bool {
         const startup_pick = self.instances.restore_on_pick and agent == &self.main_agent and
             SessionAppRuntime.activeSessionId(agent) == null;
         if (agent == &self.main_agent) self.instances.restore_on_pick = false;
-        const resumed = try SessionAppRuntime.resumeSelectedSession(self, agent);
-        if (resumed and startup_pick) InstancesAppRuntime.restoreGroup(self);
-        return resumed;
+        return startup_pick;
+    }
+
+    pub fn restoreStartupPickerGroup(self: *App) void {
+        InstancesAppRuntime.restoreGroup(self);
     }
 
     pub fn submitForkMenu(self: *App, agent: *agents.Agent, bring: ?bool) !?[]u8 {
@@ -2119,6 +2129,10 @@ const App = struct {
         return self.mcp.takeHostNotices();
     }
 
+    pub fn takeStartupTrustNotice(self: *App) Allocator.Error!?[]const u8 {
+        return self.mcp.takeStartupTrustNotice(self.alloc, self.workspace_root);
+    }
+
     pub fn refreshMcpCompletion(self: *App) void {
         self.mcp.refreshCompletion();
     }
@@ -2170,7 +2184,7 @@ const App = struct {
         self.mcp.signInAfterAdd();
     }
 
-    fn refreshMcpHostFromFiles(self: *App, agent: *agents.Agent) bool {
+    pub fn refreshMcpHostFromFiles(self: *App, agent: *agents.Agent) bool {
         return self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.toolRegistry(agent), .files);
     }
 
@@ -2970,24 +2984,7 @@ const App = struct {
         self: *App,
         answers: []const types.QuestionAnswer,
     ) !u32 {
-        const text = try question_ui.composeResolvedQuestionAnswers(
-            self.alloc,
-            answers,
-            self.shell.layout.cols,
-        );
-        defer self.alloc.free(text);
-        return self.appendReplaceableTranscriptLine(text);
-    }
-
-    pub fn prepareHistoricalQuestionResolution(
-        self: *App,
-        answers: []const types.QuestionAnswer,
-    ) ![]u8 {
-        return question_ui.composeResolvedQuestionAnswers(
-            self.alloc,
-            answers,
-            self.shell.layout.cols,
-        );
+        return self.appendQuestionAnswers(answers);
     }
 
     pub fn attachHistoricalToolCallWithoutResult(
@@ -3033,6 +3030,11 @@ const App = struct {
 
     pub fn appendReplaceableTranscriptLine(self: *App, text: []const u8) !u32 {
         return self.shell.appendReplaceableTranscriptLine(self.alloc, &self.metrics, text);
+    }
+
+    /// Copies `answers`; the caller keeps its own.
+    pub fn appendQuestionAnswers(self: *App, answers: []const types.QuestionAnswer) !u32 {
+        return self.shell.appendQuestionAnswers(self.alloc, answers);
     }
 
     pub fn appendReplaceableTranscriptLineClassified(self: *App, text: []const u8, class: transcript_runtime.RawEntryClass) !u32 {
@@ -3546,6 +3548,7 @@ const App = struct {
         }
         if (comptime host_profile.durable_sessions) {
             SessionAppRuntime.collectInterruptedTurnHint(self);
+            SessionAppRuntime.renameRexSessionAfterFirstFrame(self);
             try SessionAppRuntime.pollPendingInputRestore(self, self.screenAgent());
         }
         InputSubmitRuntime.collectPendingSubmissionFacts(self, self.screenAgent());
@@ -3903,11 +3906,11 @@ const App = struct {
         return AgentsAppRuntime.keepLentApproval(self, agent, pending);
     }
 
-    /// The worker and id of the subagent whose approval main's prompt
-    /// shows, while main is on screen, or null for main's own.
-    pub fn lentApproval(self: *App) ?struct { worker: *WorkerRuntime, id: []const u8 } {
+    /// The id of the subagent whose approval main's prompt shows, while main
+    /// is on screen, or null for main's own.
+    pub fn lentApproval(self: *App) ?[]const u8 {
         const child = AgentsAppRuntime.lentApproval(self, self.screenAgent()) orelse return null;
-        return .{ .worker = &child.agent.worker, .id = child.id };
+        return child.id;
     }
 
     /// The worker that owns the approval on screen: the subagent's while its
@@ -5823,10 +5826,8 @@ test {
     _ = @import("core/mcp/tool_lookup.zig");
     _ = @import("core/recovery/recovery.zig");
     _ = @import("core/flight_recorder/flight_recorder.zig");
-    _ = @import("core/workspace_trust/workspace_trust.zig");
-    _ = @import("core/app/app_trust_runtime.zig");
+    _ = @import("core/rex_rename/rex_rename.zig");
     _ = @import("core/app/personal_shortcut_runtime.zig");
-    _ = @import("ui/footer/trust_prompt_ui.zig");
     _ = @import("core/quiesce/quiesce.zig");
     _ = @import("napi_fetch_state.zig");
     _ = @import("core/config/model_provider.zig");
@@ -5867,6 +5868,7 @@ test {
     _ = @import("core/app/app_callbacks.zig");
     _ = @import("core/app/app_commands.zig");
     _ = @import("core/app/usage_host.zig");
+    _ = @import("usage/usage.zig");
     _ = credits_lookup;
     _ = @import("core/app/app_entry_runtime.zig");
     _ = @import("core/app/app_input_runtime.zig");
@@ -6007,6 +6009,7 @@ test {
     _ = @import("core/execution/command_runner.zig");
     _ = @import("core/permissions/direct_command.zig");
     _ = @import("core/permissions/auto_classifier.zig");
+    _ = @import("core/permissions/review_record.zig");
     _ = @import("core/permissions/command_admission.zig");
     _ = @import("core/mcp/tool_result.zig");
     _ = @import("core/mcp/tool_search.zig");
@@ -8607,7 +8610,8 @@ test "a hidden subagent's approval is lent to main's screen, answered on its wor
     try std.testing.expect(app.approval_lender == writer);
     try std.testing.expect(app.main_agent.approval_prompt.isActive());
     try std.testing.expect(!writer.agent.approval_prompt.isActive());
-    try std.testing.expect(app.lentApproval().?.worker == &writer.agent.worker);
+    try std.testing.expectEqualStrings("writer-id", app.lentApproval().?);
+    try std.testing.expect(app.approvalWorker(&app.main_agent) == &writer.agent.worker);
     // Main keeps it while its own worker asks nothing, and no question is
     // lent over it.
     try std.testing.expect(app.keepLentApproval(app.screenAgent(), null));
@@ -9394,28 +9398,34 @@ test "subagents' workers and main's worker add approvals while main's worker and
         }
     };
     var race = Race{ .app = app };
-    const first_writer = try std.Thread.spawn(.{}, Race.write, .{ &race, &first.agent, "a" });
-    const second_writer = try std.Thread.spawn(.{}, Race.write, .{ &race, &second.agent, "b" });
-    // Main's worker writes its own answers, each at once. Main's thread writes
-    // the same answers below, as it does when it handles the events that carry
-    // them.
-    const main_writer = try std.Thread.spawn(.{}, Race.write, .{ &race, &app.main_agent, "m" });
-    const worker_reader = try std.Thread.spawn(.{}, Race.readAsWorker, .{&race});
-    const main_reader = try std.Thread.spawn(.{}, Race.readAsMainThread, .{&race});
-    const display_reader = try std.Thread.spawn(.{}, Race.readForDisplay, .{&race});
-    // Main's thread handles the events for main's own answers meanwhile: the
-    // same approvals its worker has written, which add no second row.
-    for (0..Race.approvals) |i| {
-        var buf: [16]u8 = undefined;
-        const target = try std.mem.print(&buf, "m-{d}", .{i});
-        try Permission.allowForSession(app, &app.main_agent, "skill", target, 0);
+    // Every thread joins once when this block ends, so a failing assertion
+    // below cannot join one twice. The three writers decrement `writers_left`
+    // themselves and every reader starts only after all three, so a started
+    // reader always sees it reach zero and a join cannot hang.
+    {
+        const first_writer = try std.Thread.spawn(.{}, Race.write, .{ &race, &first.agent, "a" });
+        defer first_writer.join();
+        const second_writer = try std.Thread.spawn(.{}, Race.write, .{ &race, &second.agent, "b" });
+        defer second_writer.join();
+        // Main's worker writes its own answers, each at once. Main's thread writes
+        // the same answers below, as it does when it handles the events that carry
+        // them.
+        const main_writer = try std.Thread.spawn(.{}, Race.write, .{ &race, &app.main_agent, "m" });
+        defer main_writer.join();
+        const worker_reader = try std.Thread.spawn(.{}, Race.readAsWorker, .{&race});
+        defer worker_reader.join();
+        const main_reader = try std.Thread.spawn(.{}, Race.readAsMainThread, .{&race});
+        defer main_reader.join();
+        const display_reader = try std.Thread.spawn(.{}, Race.readForDisplay, .{&race});
+        defer display_reader.join();
+        // Main's thread handles the events for main's own answers meanwhile: the
+        // same approvals its worker has written, which add no second row.
+        for (0..Race.approvals) |i| {
+            var buf: [16]u8 = undefined;
+            const target = try std.mem.print(&buf, "m-{d}", .{i});
+            try Permission.allowForSession(app, &app.main_agent, "skill", target, 0);
+        }
     }
-    first_writer.join();
-    second_writer.join();
-    main_writer.join();
-    worker_reader.join();
-    main_reader.join();
-    display_reader.join();
 
     try std.testing.expectEqual(@as(u32, 0), race.torn.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 3 * Race.approvals), grantCount(app, &app.main_agent));

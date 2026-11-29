@@ -29,6 +29,10 @@
       "job": "diagnostics",
       "stability": "stable"
     },
+    "FX_DEBUG_REVIEW_RECORD": {
+      "job": "diagnostics",
+      "stability": "stable"
+    },
     "FX_DISABLE_KEYCHAIN": {
       "job": "credentials",
       "stability": "stable"
@@ -285,6 +289,14 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_SESSION_OPEN_HELD": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_SESSION_OPEN_RELEASE": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_SESSION_WRITE_HELD": {
       "job": "test",
       "stability": "internal"
@@ -318,10 +330,6 @@
       "stability": "internal"
     },
     "FX_TEST_SKIP_ONBOARDING": {
-      "job": "test",
-      "stability": "internal"
-    },
-    "FX_TEST_SKIP_WORKSPACE_TRUST": {
       "job": "test",
       "stability": "internal"
     },
@@ -518,6 +526,9 @@
     "LANG",
     "NO_COLOR",
     "PATH",
+    "REX_BIN_DIR",
+    "REX_BLOCK",
+    "REX_SERVER",
     "SHELL",
     "SSH_CONNECTION",
     "TERM",
@@ -541,7 +552,6 @@
     "--version": "Detects a version request before any command parser runs.",
     "-v": "Short form of --version.",
     "--json": "Picks the error format when a command's own parser has rejected its arguments.",
-    "--stream-events": "Picks the stream-events error format when fx ask's own parser has rejected its arguments.",
     "--resume": "The fixed resume grammar: --resume takes an optional last or ID operand.",
     "--continue": "The fixed resume grammar.",
     "-c": "The fixed resume grammar.",

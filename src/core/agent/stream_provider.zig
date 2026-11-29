@@ -766,8 +766,9 @@ pub const Provider = struct {
     /// through this provider; null when none does.
     provider_compaction_fn: ?*const fn (model: []const u8) ?model_capabilities.ProviderCompaction = null,
     /// A reply `model` wrote through this provider keeps its reasoning only
-    /// after the exact messages it was written after. Set even where
-    /// `provider_compaction_fn` is not, so fx's own summary keeps no such reply.
+    /// after the exact messages it was written after. Set it only where
+    /// `provider_compaction_fn` is not: a provider that writes a model's
+    /// compaction blocks binds that model's reasoning (`bindsReasoning`).
     binds_reasoning_fn: ?*const fn (model: []const u8) bool = null,
     /// A reply's provider replay parts hold one compaction block.
     holds_compaction_block_fn: ?*const fn (alloc: Allocator, parts_json: []const u8) bool = null,
@@ -775,6 +776,14 @@ pub const Provider = struct {
     pub fn providerCompaction(self: Provider, model: []const u8) ?model_capabilities.ProviderCompaction {
         const find = self.provider_compaction_fn orelse return null;
         return find(model);
+    }
+
+    /// A reply `model` wrote through this provider keeps its reasoning only
+    /// after the exact messages it was written after, so fx's own summary
+    /// keeps no such reply.
+    pub fn bindsReasoning(self: Provider, model: []const u8) bool {
+        if (self.binds_reasoning_fn) |binds| return binds(model);
+        return self.providerCompaction(model) != null;
     }
 
     pub fn holdsCompactionBlock(self: Provider, alloc: Allocator, parts_json: []const u8) bool {
@@ -1139,4 +1148,26 @@ test "stream provider rejects non-system instructions before serialization" {
         try std.testing.expectEqual(error.InvalidProviderPrompt, err);
     }
     try std.testing.expectEqual(@as(usize, 0), builder.calls);
+}
+
+test "a provider's replies bind where its compaction policy compacts, unless it says which bind itself" {
+    const Policy = struct {
+        fn stream(_: ?*anyopaque, _: Allocator, _: ModelRequest) anyerror!Result {
+            return error.UnexpectedRequest;
+        }
+        fn compaction(model: []const u8) ?model_capabilities.ProviderCompaction {
+            return if (std.mem.startsWith(u8, model, "anthropic/")) .anthropic else null;
+        }
+        fn bindsAll(_: []const u8) bool {
+            return true;
+        }
+    };
+    const compacting: Provider = .{ .stream_fn = Policy.stream, .provider_compaction_fn = Policy.compaction };
+    try std.testing.expect(compacting.bindsReasoning("anthropic/claude-opus-5.1"));
+    try std.testing.expect(!compacting.bindsReasoning("google/gemini-3-pro"));
+    // A host that writes no compaction block says which replies bind itself.
+    const host: Provider = .{ .stream_fn = Policy.stream, .binds_reasoning_fn = Policy.bindsAll };
+    try std.testing.expect(host.bindsReasoning("google/gemini-3-pro"));
+    const neither: Provider = .{ .stream_fn = Policy.stream };
+    try std.testing.expect(!neither.bindsReasoning("anthropic/claude-opus-5.1"));
 }
