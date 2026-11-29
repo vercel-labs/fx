@@ -91,16 +91,54 @@ const Opened = struct {
     size: u64,
 };
 
-/// Opens `name` for reading and refuses anything that is not a regular file, without waiting for a writer. std.Io
-/// has no non-blocking open, so this uses posix: O_NONBLOCK makes the open of a FIFO return at once, and a regular
-/// file ignores that flag, so the reads that follow are ordinary ones.
+/// Opens `name` in `dir` with `flags`, and never follows a link. A link, a socket, or a device is not a regular
+/// file, so its open fails with `error.NotRegularFile`: ELOOP for a link, and ENXIO or ENODEV on Linux or EOPNOTSUPP
+/// on macOS for a socket or a device. std.posix reports the macOS error as `error.Unexpected`, so that case is mapped
+/// here by its errno. std.Io has no open that refuses a link, so this uses posix.
+fn openNoFollow(dir: std.Io.Dir, name: []const u8, flags: std.posix.O, mode: std.posix.mode_t) !std.Io.File {
+    var no_follow = flags;
+    no_follow.NOFOLLOW = true;
+    const path = try std.posix.toPosixPath(name);
+    const fd = if (builtin.target.os.tag == .macos)
+        try openDarwin(dir.handle, &path, no_follow, mode)
+    else
+        std.posix.openatZ(dir.handle, &path, no_follow, mode) catch |err| switch (err) {
+            error.SymLinkLoop, error.NoDevice => return error.NotRegularFile,
+            else => |e| return e,
+        };
+    return .{ .handle = fd, .flags = .{ .nonblocking = false } };
+}
+
+fn openDarwin(dirfd: std.posix.fd_t, path: [*:0]const u8, flags: std.posix.O, mode: std.posix.mode_t) !std.posix.fd_t {
+    const rc = std.c.openat(dirfd, path, flags, @as(c_uint, mode));
+    if (rc != -1) return rc;
+    const err = std.c.errno(rc);
+    // macOS reports a socket as EOPNOTSUPP, errno 102. Zig's enum names 45 as OPNOTSUPP, which is ENOTSUP, and does not
+    // name 102, so the number is compared here.
+    if (@backingInt(err) == 102) return error.NotRegularFile;
+    return switch (err) {
+        .LOOP, .NXIO, .NODEV => error.NotRegularFile,
+        .NOENT => error.FileNotFound,
+        .EXIST => error.PathAlreadyExists,
+        else => |e| std.posix.unexpectedErrno(e),
+    };
+}
+
+/// Opens `name` for reading and refuses anything that is not a regular file, without waiting for a writer. O_NONBLOCK
+/// makes the open of a FIFO return at once, and a regular file ignores that flag, so the reads that follow are
+/// ordinary ones. The kind is checked on the open file, so what is read is what was opened.
 fn openRegular(dir: std.Io.Dir, io: std.Io, name: []const u8) !Opened {
-    const fd = try std.posix.openat(dir.handle, name, .{ .NONBLOCK = true, .CLOEXEC = true }, 0);
-    var file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    var file = try openNoFollow(dir, name, .{ .NONBLOCK = true, .CLOEXEC = true }, 0);
     errdefer file.close(io);
     const stat = try file.stat(io);
     if (stat.kind != .file) return error.NotRegularFile;
     return .{ .file = file, .size = stat.size };
+}
+
+/// Creates the regular file `name` in `dir`, which must not exist yet. O_EXCL refuses any entry already there, a link
+/// included, and O_NOFOLLOW never follows one, so the file written is always the new one.
+pub fn createNewFile(dir: std.Io.Dir, name: []const u8, mode: std.posix.mode_t) !std.Io.File {
+    return openNoFollow(dir, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, mode);
 }
 
 /// Reads a whole regular file. The size is checked before any allocation, so a file over `max_bytes` is refused.
@@ -405,6 +443,51 @@ test "reading a directory is refused as not a regular file" {
         error.NotRegularFile,
         readFileBounded(testing.allocator, tmp.dir, testing.io, "dir.seg", 4096),
     );
+}
+
+test "a link to a file outside the folder is refused as not a regular file, and that file is never read" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "folder", .default_dir);
+    var folder = try tmp.dir.openDir(testing.io, "folder", .{});
+    defer folder.close(testing.io);
+    try test_support.writeFile(tmp.dir, testing.io, "victim.txt", "SECRET_VICTIM_DATA");
+    try folder.symLink(testing.io, "../victim.txt", "link", .{});
+
+    try testing.expectError(error.NotRegularFile, readFileBounded(testing.allocator, folder, testing.io, "link", 4096));
+}
+
+test "a link that loops is refused as not a regular file" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "folder", .default_dir);
+    var folder = try tmp.dir.openDir(testing.io, "folder", .{});
+    defer folder.close(testing.io);
+    try folder.symLink(testing.io, "loop", "loop", .{});
+
+    try testing.expectError(error.NotRegularFile, readFileBounded(testing.allocator, folder, testing.io, "loop", 4096));
+}
+
+test "a dangling link is refused as not a regular file, and is not taken for a missing file" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "folder", .default_dir);
+    var folder = try tmp.dir.openDir(testing.io, "folder", .{});
+    defer folder.close(testing.io);
+    try folder.symLink(testing.io, "../missing.txt", "dangling", .{});
+
+    try testing.expectError(error.NotRegularFile, readFileBounded(testing.allocator, folder, testing.io, "dangling", 4096));
+}
+
+test "a socket is refused as not a regular file, without an open that waits or fails for another reason" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "folder", .default_dir);
+    var folder = try tmp.dir.openDir(testing.io, "folder", .{});
+    defer folder.close(testing.io);
+    try test_support.makeSocket(folder, testing.io, "sock");
+
+    try testing.expectError(error.NotRegularFile, readFileBounded(testing.allocator, folder, testing.io, "sock", 4096));
 }
 
 var fifo_seg_read_outcome: test_support.Outcome = .{};

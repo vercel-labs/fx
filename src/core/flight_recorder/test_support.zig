@@ -24,6 +24,54 @@ pub fn makeFifo(dir: std.Io.Dir, name: []const u8) !void {
     }
 }
 
+/// Creates a Unix socket file called `name` in `dir`. macOS refuses mknod for a socket, so there the socket is bound
+/// at a short path under /tmp and then moved into `dir`.
+pub fn makeSocket(dir: std.Io.Dir, io: std.Io, name: []const u8) !void {
+    switch (builtin.target.os.tag) {
+        .linux => {
+            var path: [256]u8 = @splat(0);
+            if (name.len >= path.len) return error.NameTooLong;
+            @memcpy(path[0..name.len], name);
+            const rc = std.os.linux.mknodat(dir.handle, @ptrCast(&path), std.os.linux.S.IFSOCK | 0o600, 0);
+            if (std.os.linux.errno(rc) != .SUCCESS) return error.MakeSocketFailed;
+        },
+        .macos => {
+            var random: [8]u8 = undefined;
+            io.random(&random);
+            var buf: [64]u8 = undefined;
+            const bound_path = try std.mem.print(&buf, "/tmp/fx-test-sock-{x}", .{std.mem.readInt(u64, &random, .little)});
+            defer std.Io.Dir.cwd().deleteFile(io, bound_path) catch {};
+            const address: std.Io.net.UnixAddress = .{ .path = bound_path };
+            var server = try address.listen(io, .{});
+            server.deinit(io);
+            try std.Io.Dir.cwd().rename(bound_path, dir, name, io);
+        },
+        else => return error.Unsupported,
+    }
+}
+
+/// Writes `bytes` to a new regular file called `name` in `dir`.
+pub fn writeFile(dir: std.Io.Dir, io: std.Io, name: []const u8, bytes: []const u8) !void {
+    var file = try dir.createFile(io, name, .{
+        .read = true,
+        .truncate = true,
+        .exclusive = false,
+        .permissions = .fromMode(0o600),
+    });
+    defer file.close(io);
+    try file.writeStreamingAll(io, bytes);
+}
+
+/// Expects the file `name` in `dir` to hold exactly `expected`. A link named `name` is followed, so use this on the
+/// file a link points at, to show that the file was never changed.
+pub fn expectFileBytes(dir: std.Io.Dir, io: std.Io, name: []const u8, expected: []const u8) !void {
+    var file = try dir.openFile(io, name, .{});
+    defer file.close(io);
+    var buf: [1024]u8 = undefined;
+    const n = try file.readPositionalAll(io, &buf, 0);
+    try testing.expectEqualStrings(expected, buf[0..n]);
+}
+
 /// The result of a worker that a test waits for. The worker calls `finish` once. The test calls `wait`, which blocks on
 /// a semaphore until `finish` posts it or the timeout passes, so a worker that never finishes fails the test with
 /// `error.TimedOut` instead of hanging it. The value is written before the post and read after the wait, and the
