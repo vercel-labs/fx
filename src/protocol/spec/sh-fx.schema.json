@@ -82,7 +82,7 @@
       "type": "object",
       "properties": {
         "requestId": {
-          "description": "The request id of the `session/prompt` that sent the steer, or null for a host steer. Only the client that sent the steer gets it; other clients get sh.fx/steerInput without it.",
+          "description": "The request id of the `session/prompt` that sent the steer, or null for a host steer. Only the client that sent the steer gets it; other clients get sh.fx/steerInput without it. Every client gets null for a host steer.",
           "$ref": "acp/v1/schema.json#/$defs/RequestId"
         },
         "inputId": {
