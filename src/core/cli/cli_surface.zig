@@ -3865,6 +3865,24 @@ test "a deps writer keeps a hang-up when a later write breaks" {
     try std.testing.expect(writer.hungUp());
 }
 
+test "runModVerbs returns TerminalHungUp when stdout hangs up" {
+    if (comptime build_options.libfx) return;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var env_map = try io_mod.cloneEnvironMap(alloc);
+    defer env_map.deinit();
+    try env_map.put("HOME", home);
+    io_mod.setEnvironMap(&env_map);
+    defer io_mod.resetEnvironForTest();
+
+    const rest = [_][:0]const u8{"list"};
+    try std.testing.expectError(error.TerminalHungUp, runModVerbs(alloc, &rest, .{ .write_stdout = writeStdoutHungUp }));
+}
+
 const McpCliAuthorization = struct {
     opener: host.UrlOpener,
     deps: RunDeps,
