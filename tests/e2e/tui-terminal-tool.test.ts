@@ -2694,4 +2694,75 @@ describe("TUI bash ask", () => {
     },
     60_000,
   );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI bash ask: Esc while MCP elicitation is shown and fx tool ask waits cancels both without showing the ask",
+    async () => {
+      const fixture = createFixture("fx-tui-bash-ask-esc-waiter-", { experimental: { bash_tool: true } });
+      const mcpFixture = join(import.meta.dir, "fixtures", "mcp-modern-stdio.mjs");
+      writeFileSync(
+        join(fixture.home, ".fx", "mcp.json"),
+        JSON.stringify({
+          mcp: {
+            fixture: {
+              type: "local",
+              command: [process.execPath, mcpFixture],
+              enabled: true,
+              environment: {
+                FX_MCP_MODE: "mrtr_input_required",
+              },
+            },
+          },
+        }),
+      );
+      const startAskFile = join(fixture.root, "start_ask");
+      const askStartedFile = join(fixture.root, "ask_started");
+      const command = [
+        `trap '' TERM`,
+        `${JSON.stringify(FX_BIN)} mcp call mcp_fixture_echo '{"text":"hi"}' &`,
+        `MCP_PID=$!`,
+        `while [ ! -f ${JSON.stringify(startAskFile)} ]; do sleep 0.05; done`,
+        `touch ${JSON.stringify(askStartedFile)}`,
+        `${askCommand("Waiting after Esc?", ["GAMMA", "DELTA"])}; echo "ASK_EXIT=$?"`,
+        `wait $MCP_PID`,
+      ].join("\n");
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("tui_ask_esc_waiter", "bash", { command }),
+        fakeGatewayFinalText("AFTER_ESC_DONE"),
+      ]);
+      gateways.push(gateway);
+      const active = await launch(fixture, gateway, FX_BIN, { FX_TRACE_SCOPES: `${ASK_TRACE_SCOPES},mcp,worker,host,interrupt` });
+
+      await active.sendText("Run Esc with waiting ask.");
+      await active.waitForPane((pane) => pane.includes("MCP server fixture requests confirmed"), TIMEOUT);
+      writeFileSync(startAskFile, "1");
+      await active.waitForPane(() => existsSync(askStartedFile), TIMEOUT);
+      await Bun.sleep(400);
+
+      await active.sendKeys("Escape");
+
+      let sawQueuedAskModal = false;
+      const deadline = Date.now() + 2500;
+      while (Date.now() < deadline) {
+        const pane = await active.capturePane();
+        if (pane.includes("1) GAMMA") || pane.includes("2) DELTA")) {
+          sawQueuedAskModal = true;
+          break;
+        }
+        await Bun.sleep(25);
+      }
+
+      expect(sawQueuedAskModal).toBe(false);
+      await active.waitForComposer(TIMEOUT);
+      const finalPane = await active.capturePane();
+      expect(finalPane).not.toContain("1) GAMMA");
+      expect(finalPane).not.toContain("2) DELTA");
+      expect(countOf(finalPane, "▪ Cancelled · What can fx do differently?")).toBe(1);
+      const trace = readFileSync(fixture.tracePath, "utf8");
+      expect(countOf(trace, "event=agent_event_queued agent=main kind=ask")).toBe(1);
+      expect(trace).not.toContain("was withdrawn");
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    },
+    60_000,
+  );
 });

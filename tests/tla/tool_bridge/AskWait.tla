@@ -21,8 +21,12 @@
 (*                                                                         *)
 (* Each request carries its own ticket: QuestionWatch and DeadlineWatch    *)
 (* call `cancelQuestionTicket(ticket)` so cancelling or timing out one     *)
-(* request never ends another request's shown question. The UI's Esc still *)
-(* cancels the shown question (`cancelPendingQuestionBatch`).              *)
+(* request never ends another request's shown question. A turn cancel      *)
+(* (`Esc`, `requestInteractiveCancel`, `requestTurnCancel`) sets           *)
+(* `cancelled`, ends the shown question and every waiting request of that  *)
+(* turn (`cancelQuestionWaitersLocked`), and stops any request of that     *)
+(* cancelled turn from entering the slot; the next turn (`Run`) clears     *)
+(* `cancelled`.                                                            *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -39,6 +43,7 @@ VARIABLES
     programs,  \* programs started so far
     ui,        \* the host can show a question (the TUI); FALSE for fx ask and ACP
     bash,      \* the model's bash call: "idle", "first", or "yielded"
+    cancelled, \* the current turn was cancelled (Esc, requestInteractiveCancel, requestTurnCancel)
     req,       \* each request: "none", "queued", "slot_wait", "shown", or "done"
     lock,      \* the bridge's prompt lock: 0, or the AskReq that holds it
     slot,      \* the session's question slot: 0, or the request it shows
@@ -46,7 +51,7 @@ VARIABLES
     asked,     \* questions that the last program showed
     told       \* what each request told its client
 
-vars == <<prog, programs, ui, bash, req, lock, slot, crashed, asked, told>>
+vars == <<prog, programs, ui, bash, cancelled, req, lock, slot, crashed, asked, told>>
 
 NoReq == 0
 
@@ -55,6 +60,7 @@ Init ==
     /\ programs = 0
     /\ ui \in BOOLEAN
     /\ bash = "idle"
+    /\ cancelled = FALSE
     /\ req = [r \in Reqs |-> "none"]
     /\ lock = NoReq
     /\ slot = NoReq
@@ -89,6 +95,15 @@ End(r, what) ==
             /\ slot' = IF slot = r THEN NoReq ELSE slot
             /\ UNCHANGED asked
 
+\* Ends the shown question and every request waiting in the slot when the turn cancels.
+CancelAllInSlot(what) ==
+    LET ended == {x \in Reqs : InSlot(x)}
+    IN /\ req' = [x \in Reqs |-> IF x \in ended THEN "done" ELSE req[x]]
+       /\ told' = [x \in Reqs |-> IF x \in ended THEN what ELSE told[x]]
+       /\ lock' = IF lock \in ended THEN NoReq ELSE lock
+       /\ slot' = NoReq
+       /\ UNCHANGED asked
+
 \* Under Mutation = "withdraw-any", a cancel by waiter r cancels whoever holds
 \* `slot` instead, freeing the slot so r enters it.
 StealCancel(q, r) ==
@@ -98,7 +113,7 @@ StealCancel(q, r) ==
     /\ slot' = r
     /\ asked' = asked + 1
 
-\* The model calls bash with a new program.
+\* The model calls bash with a new program on a fresh uncancelled turn.
 Run ==
     /\ bash = "idle"
     /\ prog # "running"
@@ -106,6 +121,7 @@ Run ==
     /\ prog' = "running"
     /\ programs' = programs + 1
     /\ bash' = "first"
+    /\ cancelled' = FALSE
     /\ req' = [r \in Reqs |-> "none"]
     /\ told' = [r \in Reqs |-> "none"]
     /\ asked' = 0
@@ -117,7 +133,7 @@ Yield ==
     /\ prog = "running"
     /\ NoneOpen
     /\ bash' = "yielded"
-    /\ UNCHANGED <<prog, programs, ui, req, lock, slot, crashed, asked, told>>
+    /\ UNCHANGED <<prog, programs, ui, cancelled, req, lock, slot, crashed, asked, told>>
 
 \* The program ended, and the bridge's requests have ended, so the call returns.
 Return ==
@@ -125,13 +141,13 @@ Return ==
     /\ prog = "gone"
     /\ NoneOpen
     /\ bash' = "idle"
-    /\ UNCHANGED <<prog, programs, ui, req, lock, slot, crashed, asked, told>>
+    /\ UNCHANGED <<prog, programs, ui, cancelled, req, lock, slot, crashed, asked, told>>
 
 \* The program exits, or it is killed, and its sockets close.
 Gone ==
     /\ prog = "running"
     /\ prog' = "gone"
-    /\ UNCHANGED <<programs, ui, bash, req, lock, slot, crashed, asked, told>>
+    /\ UNCHANGED <<programs, ui, bash, cancelled, req, lock, slot, crashed, asked, told>>
 
 LockFree == lock = NoReq \/ Mutation = "admission-lock-only"
 
@@ -156,6 +172,7 @@ EnterSlot(r) ==
 \* elicitation (ElicitReqs, enters slot directly without bridge.prompt).
 Send(r) ==
     /\ prog = "running"
+    /\ ~cancelled
     /\ req[r] = "none"
     /\ \/ /\ bash # "first"
           /\ End(r, "unavailable")
@@ -173,17 +190,18 @@ Send(r) ==
        \/ /\ bash = "first" /\ ui /\ r \in ElicitReqs
           /\ EnterSlot(r)
           /\ UNCHANGED <<lock, told>>
-    /\ UNCHANGED <<prog, programs, ui, bash>>
+    /\ UNCHANGED <<prog, programs, ui, bash, cancelled>>
 
 \* A queued AskReq takes `bridge.prompt` once it is free and enters the slot.
 Show(r) ==
     /\ r \in AskReqs
     /\ req[r] = "queued"
     /\ prog = "running"
+    /\ ~cancelled
     /\ LockFree
     /\ lock' = IF Mutation = "admission-lock-only" THEN lock ELSE r
     /\ EnterSlot(r)
-    /\ UNCHANGED <<prog, programs, ui, bash, told>>
+    /\ UNCHANGED <<prog, programs, ui, bash, cancelled, told>>
 
 \* A queued AskReq whose program is gone gives up without entering the slot.
 GiveUp(r) ==
@@ -192,19 +210,37 @@ GiveUp(r) ==
     /\ prog = "gone"
     /\ lock = NoReq
     /\ End(r, "gave-up")
-    /\ UNCHANGED <<prog, programs, ui, bash, crashed>>
+    /\ UNCHANGED <<prog, programs, ui, bash, cancelled, crashed>>
 
 \* The person answers the question on screen.
 Answer(r) ==
     /\ req[r] = "shown"
     /\ End(r, "answer")
-    /\ UNCHANGED <<prog, programs, ui, bash, crashed>>
+    /\ UNCHANGED <<prog, programs, ui, bash, cancelled, crashed>>
 
-\* The person presses Esc on the question on screen. That cancels the turn.
+\* The person presses Esc on the question on screen. That cancels the turn,
+\* ending r and any waiting request in the slot (unless cancel-shown-only).
 Esc(r) ==
     /\ req[r] = "shown"
-    /\ End(r, "esc")
+    /\ cancelled' = TRUE
     /\ prog' = IF prog = "running" THEN "gone" ELSE prog
+    /\ IF Mutation = "cancel-shown-only"
+       THEN End(r, "esc")
+       ELSE CancelAllInSlot("esc")
+    /\ UNCHANGED <<programs, ui, bash, crashed>>
+
+\* `requestTurnCancel` or `requestInteractiveCancel` cancels the running turn:
+\* ends the shown question and every waiting request in the slot.
+TurnCancel ==
+    /\ prog = "running"
+    /\ ~cancelled
+    /\ cancelled' = TRUE
+    /\ prog' = "gone"
+    /\ IF Mutation = "cancel-shown-only"
+       THEN IF slot # NoReq
+            THEN End(slot, "cancelled")
+            ELSE UNCHANGED <<req, lock, slot, asked, told>>
+       ELSE CancelAllInSlot("cancelled")
     /\ UNCHANGED <<programs, ui, bash, crashed>>
 
 \* QuestionWatch or DeadlineWatch withdraws r's ticket once its program is gone.
@@ -215,7 +251,7 @@ Withdraw(r) ==
     /\ IF Mutation = "withdraw-any" /\ slot # NoReq /\ slot # r
        THEN StealCancel(slot, r)
        ELSE End(r, "withdrawn")
-    /\ UNCHANGED <<prog, programs, ui, bash, crashed>>
+    /\ UNCHANGED <<prog, programs, ui, bash, cancelled, crashed>>
 
 \* DeadlineWatch times out an MCP elicitation while the program runs.
 Timeout(r) ==
@@ -225,10 +261,10 @@ Timeout(r) ==
     /\ IF Mutation = "withdraw-any" /\ slot # NoReq /\ slot # r
        THEN StealCancel(slot, r)
        ELSE End(r, "timed-out")
-    /\ UNCHANGED <<prog, programs, ui, bash, crashed>>
+    /\ UNCHANGED <<prog, programs, ui, bash, cancelled, crashed>>
 
 Next ==
-    \/ Run \/ Yield \/ Return \/ Gone
+    \/ Run \/ Yield \/ Return \/ Gone \/ TurnCancel
     \/ \E r \in Reqs : Send(r) \/ Show(r) \/ GiveUp(r) \/ Answer(r) \/ Esc(r) \/ Withdraw(r) \/ Timeout(r)
 
 Spec ==
@@ -244,12 +280,13 @@ TypeOK ==
     /\ programs \in 0..MaxPrograms
     /\ ui \in BOOLEAN
     /\ bash \in {"idle", "first", "yielded"}
+    /\ cancelled \in BOOLEAN
     /\ req \in [Reqs -> {"none", "queued", "slot_wait", "shown", "done"}]
     /\ lock \in AskReqs \cup {NoReq}
     /\ slot \in Reqs \cup {NoReq}
     /\ crashed \in BOOLEAN
     /\ asked \in 0..Cardinality(Reqs)
-    /\ told \in [Reqs -> {"none", "answer", "esc", "withdrawn", "timed-out", "gave-up", "no-ui", "unavailable"}]
+    /\ told \in [Reqs -> {"none", "answer", "esc", "cancelled", "withdrawn", "timed-out", "gave-up", "no-ui", "unavailable"}]
 
 \* A question never goes into a full slot without waiting, so the assert never fires.
 NoCrash == ~crashed
@@ -273,7 +310,13 @@ OpenOnlyInFirstCall == \A r \in Reqs : Open(r) => bash = "first"
 NoQuestionWithoutUi == ~ui => \A r \in Reqs : req[r] # "shown"
 
 \* A withdraw or timeout never cancels another request's question while the program runs.
-NoForeignCancel == \A r \in Reqs : (told[r] \in {"withdrawn", "esc"} => prog = "gone")
+NoForeignCancel == \A r \in Reqs : (told[r] \in {"withdrawn", "esc", "cancelled"} => prog = "gone")
+
+\* No request of a cancelled turn stays waiting in or becomes shown in the slot.
+NoQuestionOnCancelledTurn == cancelled => \A r \in Reqs : ~InSlot(r)
+
+\* Once a turn is cancelled, no new question opens until the next turn (`Run`).
+NoShowAfterCancel == [][(cancelled /\ cancelled') => (asked' = asked /\ \A r \in Reqs : req'[r] # "shown")]_vars
 
 \* The bash call never yields while a request is open.
 NoYieldWhileOpen == [][bash = "first" /\ bash' = "yielded" => NoneOpen]_vars
@@ -292,6 +335,7 @@ NeverAnswered == \A r \in Reqs : told[r] # "answer"
 NeverWithdrawn == \A r \in Reqs : told[r] # "withdrawn"
 NeverGaveUp == \A r \in Reqs : told[r] # "gave-up"
 NeverEsc == \A r \in Reqs : told[r] # "esc"
+NeverEscWithWaiter == Cardinality({r \in Reqs : told[r] = "esc"}) < 2
 NeverNoUi == \A r \in Reqs : told[r] # "no-ui"
 NeverUnavailable == \A r \in Reqs : told[r] # "unavailable"
 NeverTimedOut == \A r \in Reqs : told[r] # "timed-out"

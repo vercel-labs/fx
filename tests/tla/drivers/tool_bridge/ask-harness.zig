@@ -49,7 +49,7 @@ const program_command = "sleep 30";
 
 const Prog = enum { none, running, gone };
 const Stage = enum { none, queued, slot_wait, shown, done };
-const Told = enum { none, answer, esc, withdrawn, timed_out, gave_up, no_ui, unavailable, other };
+const Told = enum { none, answer, esc, cancelled, withdrawn, timed_out, gave_up, no_ui, unavailable, other };
 
 fn toldName(told: Told) []const u8 {
     return switch (told) {
@@ -441,6 +441,7 @@ const Harness = struct {
     last_socket_path: ?[]const u8 = null,
     last_token: tool_bridge.core.Token = @splat(0),
     prog: Prog = .none,
+    cancelled: bool = false,
     execution_id: []const u8 = "",
     programs: u32 = 0,
     asked: u32 = 0,
@@ -559,6 +560,27 @@ const Harness = struct {
         self.syncCompleted();
     }
 
+    fn finishTurnCancelWaiters(self: *Harness, ended_idx: ?usize, told_on_cancel: Told) void {
+        for (0..req_count) |idx| {
+            if (ended_idx != null and idx == ended_idx.?) continue;
+            if (self.reqs[idx].stage != .slot_wait) continue;
+            const expected_slot: u32 = @intCast(idx + 1);
+            const started = io_mod.milliTimestamp();
+            while (!self.reqDone(idx) and self.slot() != expected_slot) {
+                if (io_mod.milliTimestamp() - started >= answer_window_ms) break;
+                io_mod.sleep(std.time.ns_per_ms);
+            }
+            if (self.reqDone(idx)) {
+                self.reqs[idx].stage = .done;
+                self.reqs[idx].told = told_on_cancel;
+            } else if (self.slot() == expected_slot) {
+                self.reqs[idx].stage = .shown;
+                self.asked += 1;
+            }
+        }
+        self.syncCompleted();
+    }
+
     fn hasQueuedAsk(self: *const Harness) bool {
         for (0..ask_req_count) |idx| {
             if (self.reqs[idx].stage == .queued) return true;
@@ -609,9 +631,11 @@ const Harness = struct {
         self.first = run;
         self.execution_id = id;
         self.prog = .running;
+        self.cancelled = false;
         self.programs += 1;
         self.asked = 0;
         self.reqs = .{ .{}, .{}, .{} };
+        _ = self.worker.beginDirectProcessing(self.serial);
         const thread = try std.Thread.spawn(.{}, firstMain, .{ self, run });
         thread.detach();
         if (!waitDone(&run.registered, register_limit_ms)) try self.note("bridge did not register");
@@ -654,6 +678,7 @@ const Harness = struct {
             if (!waitDone(&run.done, answer_window_ms)) return self.refuse("return");
         }
         self.first = null;
+        self.worker.finishProcessing();
     }
 
     fn stopRunningProgram(self: *Harness) !void {
@@ -876,7 +901,8 @@ const Harness = struct {
         if (self.reqs[k].stage != .shown) return self.refuse("esc");
         self.armQueuedAskIfAny(k);
         if (self.reqs[k].elicit) |elicit| elicit.escaped.store(true, .release);
-        if (self.prog == .running) try self.stopRunningProgram();
+        self.cancelled = true;
+        self.worker.requestInteractiveCancel();
         try self.worker.submitQuestionBatchAnswer(std.heap.c_allocator, null, null);
         const started = io_mod.milliTimestamp();
         while (!self.reqDone(k)) {
@@ -887,8 +913,44 @@ const Harness = struct {
             io_mod.sleep(std.time.ns_per_ms);
         }
         self.reqs[k].stage = .done;
-        self.reqs[k].told = self.reqTold(k);
-        self.promoteWaiterAfter(k);
+        self.reqs[k].told = .esc;
+        self.finishTurnCancelWaiters(k, .esc);
+        if (self.prog == .running) try self.stopRunningProgram();
+    }
+
+    fn doTurnCancel(self: *Harness) !void {
+        if (self.prog != .running or self.cancelled) return self.refuse("turn_cancel");
+        var shown_idx: ?usize = null;
+        for (0..req_count) |idx| {
+            if (self.reqs[idx].stage == .shown) {
+                shown_idx = idx;
+                break;
+            }
+        }
+        if (shown_idx) |k| {
+            self.armQueuedAskIfAny(k);
+            if (self.reqs[k].elicit) |elicit| elicit.escaped.store(true, .release);
+        } else {
+            for (0..ask_req_count) |idx| {
+                if (self.reqs[idx].stage == .queued) self.armQueuedGate(true);
+            }
+        }
+        self.cancelled = true;
+        self.worker.requestTurnCancel();
+        if (shown_idx) |k| {
+            const started = io_mod.milliTimestamp();
+            while (!self.reqDone(k)) {
+                if (io_mod.milliTimestamp() - started >= answer_window_ms) {
+                    try self.note("turn_cancel did not complete shown request");
+                    return;
+                }
+                io_mod.sleep(std.time.ns_per_ms);
+            }
+            self.reqs[k].stage = .done;
+            self.reqs[k].told = .cancelled;
+        }
+        self.finishTurnCancelWaiters(shown_idx, .cancelled);
+        if (self.prog == .running) try self.stopRunningProgram();
     }
 
     fn doWithdraw(self: *Harness, k: usize) !void {
@@ -958,6 +1020,7 @@ const Harness = struct {
         if (std.mem.eql(u8, event, "yield")) return self.doYield();
         if (std.mem.eql(u8, event, "return")) return self.doReturn();
         if (std.mem.eql(u8, event, "gone")) return self.doGone();
+        if (std.mem.eql(u8, event, "turn_cancel")) return self.doTurnCancel();
         const k = try reqIndex(input.i);
         if (std.mem.eql(u8, event, "send")) return self.doSend(k);
         if (std.mem.eql(u8, event, "show")) return self.doShow(k);
@@ -995,12 +1058,13 @@ const Harness = struct {
             }
         }
         try out.print(
-            "{{\"state\":{{\"prog\":\"{s}\",\"programs\":{d},\"ui\":{},\"bash\":\"{s}\",\"req\":[\"{s}\",\"{s}\",\"{s}\"],\"lock\":{d},\"slot\":{d},\"crashed\":false,\"asked\":{d},\"told\":[\"{s}\",\"{s}\",\"{s}\"]}},\"out\":[",
+            "{{\"state\":{{\"prog\":\"{s}\",\"programs\":{d},\"ui\":{},\"bash\":\"{s}\",\"cancelled\":{},\"req\":[\"{s}\",\"{s}\",\"{s}\"],\"lock\":{d},\"slot\":{d},\"crashed\":false,\"asked\":{d},\"told\":[\"{s}\",\"{s}\",\"{s}\"]}},\"out\":[",
             .{
                 @tagName(self.prog),
                 self.programs,
                 self.ui,
                 self.bash(),
+                self.cancelled,
                 @tagName(self.reqs[0].stage),
                 @tagName(self.reqs[1].stage),
                 @tagName(self.reqs[2].stage),

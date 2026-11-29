@@ -110,6 +110,37 @@ export const SCENARIOS: { name: string; ui: boolean; inputs: Input[] }[] = [
     ui: true,
     inputs: [plain("run"), req("send", 3), req("send", 1), plain("gone"), req("withdraw", 1), req("withdraw", 3), plain("return")],
   },
+  {
+    name: "Esc while MCP elicitation is shown and ask waits ends both without promoting the ask",
+    ui: true,
+    inputs: [plain("run"), req("send", 3), req("send", 1), req("esc", 3), plain("return")],
+  },
+  {
+    name: "Esc while ask is shown and MCP elicitation waits ends both without promoting the elicitation",
+    ui: true,
+    inputs: [plain("run"), req("send", 1), req("send", 3), req("esc", 1), plain("return")],
+  },
+  {
+    name: "requestTurnCancel ends both shown elicitation and waiting ask, and next turn still shows",
+    ui: true,
+    inputs: [
+      plain("run"),
+      req("send", 3),
+      req("send", 1),
+      plain("turn_cancel"),
+      plain("return"),
+      plain("run"),
+      req("send", 1),
+      req("answer", 1),
+      plain("gone"),
+      plain("return"),
+    ],
+  },
+  {
+    name: "requestTurnCancel with a queued ask lets the queued ask give up without showing",
+    ui: true,
+    inputs: [plain("run"), req("send", 1), req("send", 2), plain("turn_cancel"), req("give_up", 2), plain("return")],
+  },
 ];
 
 function faultInput(random: () => number): Input {

@@ -29,6 +29,7 @@ const EVENT_OF: Record<string, string> = {
   Yield: "yield",
   Return: "return",
   Gone: "gone",
+  TurnCancel: "turn_cancel",
   Send: "send",
   Show: "show",
   GiveUp: "give_up",
@@ -37,7 +38,7 @@ const EVENT_OF: Record<string, string> = {
   Withdraw: "withdraw",
   Timeout: "timeout",
 };
-const WITHOUT_REQUEST = new Set(["Run", "Yield", "Return", "Gone"]);
+const WITHOUT_REQUEST = new Set(["Run", "Yield", "Return", "Gone", "TurnCancel"]);
 const ENDS_REQUEST = new Set(["GiveUp", "Answer", "Esc", "Withdraw", "Timeout"]);
 
 export const EVENT_NAMES = Object.values(EVENT_OF);
@@ -48,6 +49,7 @@ export function shapeOf(vars: Vars): string {
     programs: vars.programs,
     ui: vars.ui,
     bash: vars.bash,
+    cancelled: vars.cancelled,
     req: vars.req,
     lock: vars.lock,
     slot: vars.slot,
@@ -61,6 +63,10 @@ export function eventFor(label: string, from: Vars, to: Vars): Input {
   const event = EVENT_OF[label];
   if (!event) throw new Error(`no harness event for model step ${label}`);
   if (WITHOUT_REQUEST.has(label)) return { event };
+  if (label === "Esc") {
+    if (from.slot === 0) throw new Error("Esc: expected a shown request in slot");
+    return { event, i: Number(from.slot) };
+  }
   const indices = [0, 1, 2];
   if (ENDS_REQUEST.has(label)) {
     const ended = indices.filter((k) => from.req[k] !== "done" && to.req[k] === "done");

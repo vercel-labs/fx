@@ -37,12 +37,16 @@
 # worker question slot serializes callers with `worker_cond` so a concurrent
 # MCP elicitation waits instead of tripping the slot assert; and each request
 # carries a ticket so QuestionWatch and DeadlineWatch cancel only their own
-# question. ask-design must pass. ask-mutant-watch-off removes the watch;
+# question; and a turn cancel (`Esc`, `requestInteractiveCancel`, `requestTurnCancel`)
+# ends the shown question and every waiting request of that turn while leaving
+# future turns uncancelled. ask-design must pass. ask-mutant-watch-off removes the watch;
 # ask-mutant-admission-lock-only drops `holds_prompt` so two `fx tool ask`
 # requests enter the worker slot together; ask-mutant-slot-no-wait removes the
 # slot wait so the assert fires; ask-mutant-withdraw-any cancels whoever holds
-# the slot without checking the ticket. The ask-witness-* configs show each
-# outcome, including slot waiting and elicitation timeouts.
+# the slot without checking the ticket; ask-mutant-cancel-shown-only cancels only
+# the shown question on a turn cancel so a waiting request promotes into the slot.
+# The ask-witness-* configs show each outcome, including Esc with a waiter, slot
+# waiting, and elicitation timeouts.
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
@@ -85,10 +89,12 @@ AskWait ask-mutant-watch-off temporal
 AskWait ask-mutant-admission-lock-only AtMostOneAskInSlot
 AskWait ask-mutant-slot-no-wait NoCrash
 AskWait ask-mutant-withdraw-any NoForeignCancel
+AskWait ask-mutant-cancel-shown-only NoQuestionOnCancelledTurn
 AskWait ask-witness-answered NeverAnswered
 AskWait ask-witness-withdrawn NeverWithdrawn
 AskWait ask-witness-gave-up NeverGaveUp
 AskWait ask-witness-esc NeverEsc
+AskWait ask-witness-esc-with-waiter NeverEscWithWaiter
 AskWait ask-witness-no-ui NeverNoUi
 AskWait ask-witness-unavailable NeverUnavailable
 AskWait ask-witness-two-asked NeverTwoAsked
