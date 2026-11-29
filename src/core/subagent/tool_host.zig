@@ -3352,14 +3352,15 @@ pub const Runtime = struct {
         agent: []const u8,
         child_id: ?[]const u8,
         err: anyerror,
-    ) void {
+    ) Allocator.Error!void {
         if (state.first_err == null) state.first_err = err;
         debug_trace.logf(
             "mailbox",
             "close failed child={s} agent={s} err={s}",
             .{ child_id orelse "unknown", agent, @errorName(err) },
         );
-        writer.print("The close of {s} failed, so it is still open.\n", .{agent}) catch return;
+        // An allocating writer fails only when it cannot grow.
+        writer.print("The close of {s} failed, so it is still open.\n", .{agent}) catch return error.OutOfMemory;
         state.lines_written += 1;
     }
 
@@ -3399,10 +3400,8 @@ pub const Runtime = struct {
                 state.any_not_saved = true;
                 return;
             },
-            else => {
-                recordBatchCloseError(writer, state, agent, id, err);
-                return;
-            },
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return recordBatchCloseError(writer, state, agent, id, err),
         };
         const closed = closed_opt orelse {
             try recordBatchNotOpen(writer, state, agent);
@@ -3455,7 +3454,7 @@ pub const Runtime = struct {
                 // Once close_fn closed the child, never report it as failed/open.
                 if (state.closed_count > closed_before) return error.OutOfMemory;
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                recordBatchCloseError(&out.writer, &state, agent, null, err);
+                try recordBatchCloseError(&out.writer, &state, agent, null, err);
             };
         }
 
@@ -4281,9 +4280,7 @@ pub const Runtime = struct {
         return .{
             .success = result.ok,
             .pending = result.pending,
-            .body = model_contract.encodeResultAlloc(alloc, result) catch |err| switch (err) {
-                error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
-            },
+            .body = try model_contract.encodeResultAlloc(alloc, result),
         };
     }
 
@@ -10807,10 +10804,20 @@ fn modelOverrideFailureMessage(
     comptime kind: enum { ambiguous, unknown },
     raw_model: []const u8,
     candidates: []const []const u8,
-) ![]u8 {
+) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    const writer = &out.writer;
+    // An allocating writer fails only when it cannot grow.
+    writeModelOverrideFailureMessage(&out.writer, kind, raw_model, candidates) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+fn writeModelOverrideFailureMessage(
+    writer: *std.Io.Writer,
+    comptime kind: anytype,
+    raw_model: []const u8,
+    candidates: []const []const u8,
+) std.Io.Writer.Error!void {
     switch (kind) {
         .ambiguous => {
             try writer.print("model override '{s}' matches multiple catalog models: ", .{raw_model});
@@ -10835,7 +10842,6 @@ fn modelOverrideFailureMessage(
             try writer.writeAll(" Run `fx models ls --json` to list the exact IDs, or omit model to inherit the parent's model.");
         },
     }
-    return out.toOwnedSlice();
 }
 
 /// Resolves the defaults used to seed a new child session. When the override
@@ -14470,4 +14476,109 @@ test "batch close propagates roster error when closed_count is zero" {
     const status = try callTool(runtime, arena, .{ .status = .{} }, "call-2", null);
     try expectBodyHas(status, "alpha");
     try std.testing.expect(std.mem.find(u8, status, "Closed") == null);
+}
+
+test "FXC-1882: recordBatchCloseError propagates OutOfMemory on writer failure instead of dropping line" {
+    const alloc = testing_allocator.no_resize;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "beta", .message = "two" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+
+    const StubFailClose = struct {
+        fn close(rt: *Runtime, child_id: []const u8, by: Runtime.CloseBy) anyerror!?Runtime.Closed {
+            _ = rt;
+            _ = child_id;
+            _ = by;
+            return error.Unexpected;
+        }
+    };
+
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    var out: std.Io.Writer.Allocating = .init(failing.allocator());
+    defer out.deinit();
+    var direct_state: Runtime.BatchCloseState = .{};
+    try std.testing.expectError(
+        error.OutOfMemory,
+        runtime.closeManyAgent(arena, "beta", &out.writer, &direct_state, StubFailClose.close),
+    );
+    try std.testing.expectEqual(@as(usize, 0), direct_state.lines_written);
+}
+
+test "FXC-1882: closeManyAgent and closeManyWith propagate close_fn OutOfMemory" {
+    const alloc = testing_allocator.no_resize;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "alpha", .message = "one" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+
+    const StubOomClose = struct {
+        fn close(rt: *Runtime, child_id: []const u8, by: Runtime.CloseBy) anyerror!?Runtime.Closed {
+            _ = rt;
+            _ = child_id;
+            _ = by;
+            var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+            _ = try failing.allocator().alloc(u8, 32);
+            unreachable;
+        }
+    };
+
+    var direct_out: std.Io.Writer.Allocating = .init(arena);
+    var direct_state: Runtime.BatchCloseState = .{};
+    try std.testing.expectError(
+        error.OutOfMemory,
+        runtime.closeManyAgent(arena, "alpha", &direct_out.writer, &direct_state, StubOomClose.close),
+    );
+    try std.testing.expectError(
+        error.OutOfMemory,
+        runtime.closeManyWith(arena, &.{"alpha"}, StubOomClose.close),
+    );
+}
+
+test "FXC-1882: modelOverrideFailureMessage returns OutOfMemory instead of WriteFailed on writer OOM" {
+    const alloc = testing_allocator.no_resize;
+    var saw_ambiguous_oom = false;
+    var saw_unknown_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 16) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        if (modelOverrideFailureMessage(failing.allocator(), .ambiguous, "model", &.{ "m1", "m2" })) |msg| {
+            alloc.free(msg);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_ambiguous_oom = true;
+        }
+    }
+    fail_index = 0;
+    while (fail_index < 16) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        if (modelOverrideFailureMessage(failing.allocator(), .unknown, "model", &.{ "m1", "m2" })) |msg| {
+            alloc.free(msg);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_unknown_oom = true;
+        }
+    }
+    try std.testing.expect(saw_ambiguous_oom);
+    try std.testing.expect(saw_unknown_oom);
 }
