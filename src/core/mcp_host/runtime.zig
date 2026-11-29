@@ -17,6 +17,7 @@ const mcp_contract = @import("../mcp/mcp_contract.zig");
 const io_mod = @import("../shared/io.zig");
 const host_target = @import("../hosts/target.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const net_proxy = @import("../shared/net_proxy.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const url_opener = @import("../hosts/url_opener.zig");
 const secret = @import("../auth/secret.zig");
@@ -710,7 +711,8 @@ pub const Runtime = struct {
             try local_engine.appendSlice(scratch.allocator(), resolved.engine);
             r.resolved.engine_server = try arena.dupe(usize, resolved.engine_server);
         }
-        try r.engine.init(io, gpa, .{ .context = r, .prepare_tls = &tls_roots.prepareAnyClient, .allow = allow, .log = log }, .{
+        const proxies = net_proxy.proxies();
+        try r.engine.init(io, gpa, .{ .context = r, .prepare_tls = &tls_roots.prepareAnyClient, .allow = allow, .log = log, .proxy = .{ .http = proxies.http, .https = proxies.https, .request = net_proxy.open } }, .{
             .client = .{ .info = .{ .name = "fx", .version = options.client_version }, .capabilities = declaredCapabilities(options.questions) },
             .gate = mcp.core.engine.limitsFor(options.idle_ms),
             .judge = dropped_tools.judge(&r.gpa),

@@ -2385,3 +2385,103 @@ function processRuns(pid: number): boolean {
   const stat = (ps.stdout ?? "").trim();
   return stat.length > 0 && !stat.startsWith("Z");
 }
+
+describe("outbound proxy", () => {
+  const user = "fixture-user-7741";
+  const password = "fixture-pw-7741";
+  const noProxy = { HTTP_PROXY: undefined, http_proxy: undefined, HTTPS_PROXY: undefined, https_proxy: undefined, ALL_PROXY: undefined, all_proxy: undefined, NO_PROXY: undefined, no_proxy: undefined };
+
+  // Records the first bytes of each connection, then closes it: the request
+  // line a proxy would see.
+  function recordingProxy() {
+    const heads: string[] = [];
+    const server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        open() {},
+        data(socket, data) {
+          heads.push(Buffer.from(data).toString("latin1"));
+          socket.end();
+        },
+        close() {},
+      },
+    });
+    return { port: server.port, url: `http://127.0.0.1:${server.port}`, heads, close: () => server.stop(true) };
+  }
+
+  const firstLine = (head: string) => head.split("\r\n")[0];
+
+  async function ask(f: ReturnType<typeof fixture>, env: Record<string, string | undefined>) {
+    return runFx(["ask", "--json", "--no-save", "hello"], { cwd: f.workspace, env: { ...f.env, ...noProxy, ...env }, timeoutMs: 30000 });
+  }
+
+  test("HTTPS_PROXY carries a non-loopback model connection through the proxy", async () => {
+    const proxy = recordingProxy();
+    const f = fixture(body => completion(body.model, "never reached"));
+    try {
+      f.settings.providers.local.base_url = "https://model.invalid/v1";
+      f.save();
+      const result = await ask(f, { HTTPS_PROXY: proxy.url });
+      expect(result.code).not.toBe(0);
+      expect(proxy.heads.map(firstLine)).toContain("CONNECT model.invalid:443 HTTP/1.1");
+      expect(f.requests).toHaveLength(0);
+    } finally { proxy.close(); f.close(); }
+  }, 60000);
+
+  test("NO_PROXY names the model host, so its connection never reaches the proxy", async () => {
+    const proxy = recordingProxy();
+    const f = fixture(body => completion(body.model, "never reached"));
+    try {
+      f.settings.providers.local.base_url = "https://model.invalid/v1";
+      f.save();
+      await ask(f, { HTTPS_PROXY: proxy.url, NO_PROXY: "model.invalid" });
+      expect(proxy.heads).toEqual([]);
+    } finally { proxy.close(); f.close(); }
+  }, 60000);
+
+  test("a loopback model connection goes direct even when a proxy is set", async () => {
+    const proxy = recordingProxy();
+    const f = fixture(body => completion(body.model, "direct reply"));
+    try {
+      const result = await ask(f, { HTTPS_PROXY: proxy.url, HTTP_PROXY: proxy.url });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(JSON.parse(result.stdout).output).toBe("direct reply");
+      expect(f.requests).toHaveLength(1);
+      expect(proxy.heads).toEqual([]);
+    } finally { proxy.close(); f.close(); }
+  }, 60000);
+
+  test("a proxy password reaches no stdout, stderr, or trace line", async () => {
+    const proxy = recordingProxy();
+    const f = fixture(body => completion(body.model, "never reached"));
+    try {
+      f.settings.providers.local.base_url = "https://model.invalid/v1";
+      f.save();
+      const tracePath = join(f.home, "trace.log");
+      const proxyUrl = `http://${user}:${password}@127.0.0.1:${proxy.port}`;
+      const result = await ask(f, { HTTPS_PROXY: proxyUrl, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "proxy,gateway" });
+      expect(proxy.heads.length > 0).toBe(true);
+      const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      expect(result.stdout.includes(password) || result.stdout.includes(user)).toBe(false);
+      expect(result.stderr.includes(password) || result.stderr.includes(user)).toBe(false);
+      expect(trace.includes(password) || trace.includes(user)).toBe(false);
+    } finally { proxy.close(); f.close(); }
+  }, 60000);
+
+  test("an unsupported proxy scheme is not used, and the trace names only the variable and scheme", async () => {
+    const proxy = recordingProxy();
+    const f = fixture(body => completion(body.model, "direct reply"));
+    try {
+      const tracePath = join(f.home, "trace.log");
+      const socksUrl = `socks5://${user}:${password}@127.0.0.1:${proxy.port}`;
+      const result = await ask(f, { HTTPS_PROXY: socksUrl, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "proxy" });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(JSON.parse(result.stdout).output).toBe("direct reply");
+      expect(proxy.heads).toEqual([]);
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("variable=HTTPS_PROXY reason=unsupported_scheme scheme=socks5");
+      expect(trace.includes(password) || trace.includes(user) || result.stderr.includes(password)).toBe(false);
+    } finally { proxy.close(); f.close(); }
+  }, 60000);
+});

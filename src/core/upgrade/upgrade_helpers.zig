@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const tls_roots = @import("../shared/tls_roots.zig");
+const net_proxy = @import("../shared/net_proxy.zig");
 const testing_listener = @import("../shared/testing_listener.zig");
 const update_target = @import("update_target.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -78,7 +79,7 @@ pub fn fetchTarget(alloc: Allocator, channel: Channel, base_url: []const u8, con
             break :blk Target.initStable(alloc, latest) catch return error.FetchFailed;
         },
         .dev => blk: {
-            var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+            var client = net_proxy.newClient(alloc);
             defer client.deinit();
             const url = try alloc.print("{s}/dev.json", .{base_url});
             defer alloc.free(url);
@@ -96,7 +97,7 @@ pub fn fetchTarget(alloc: Allocator, channel: Channel, base_url: []const u8, con
 }
 
 fn fetchLatestVersion(alloc: Allocator, base_url: []const u8, control: TransferControl) ![]u8 {
-    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+    var client = net_proxy.newClient(alloc);
     defer client.deinit();
     const url = try alloc.print("{s}/latest.txt", .{base_url});
     defer alloc.free(url);
@@ -302,7 +303,7 @@ fn fetchTextBounded(
         else => error.FetchFailed,
     };
 
-    var req = client.request(.GET, uri, .{ .headers = .{ .accept_encoding = .omit } }) catch return error.FetchFailed;
+    var req = net_proxy.open(client, .GET, uri, .{ .headers = .{ .accept_encoding = .omit } }) catch return error.FetchFailed;
     defer req.deinit();
 
     if (req.connection) |conn| setRecvTimeout(conn);
@@ -358,7 +359,7 @@ pub fn downloadFileStreamingWithProgress(client: *std.http.Client, url: []const 
         error.SslCertFileUnusable => err,
         else => error.DownloadFailed,
     };
-    var req = client.request(.GET, uri, .{ .headers = .{ .accept_encoding = .omit } }) catch return error.DownloadFailed;
+    var req = net_proxy.open(client, .GET, uri, .{ .headers = .{ .accept_encoding = .omit } }) catch return error.DownloadFailed;
     defer req.deinit();
 
     if (req.connection) |conn| setRecvTimeout(conn);
