@@ -728,7 +728,7 @@ const Runtime = struct {
             .chat_url = builtin_gateway.provider.chat_url,
         };
         var providers = provider_set.gateway_only(.{
-            .capabilities = .{ .gateway_prompt_caching = true, .declares_effort_levels = true },
+            .capabilities = .{ .gateway_prompt_caching = true, .authoritative_model_catalog = true, .declares_effort_levels = true },
             .presentation = builtin_gateway.provider_bundle.presentation,
             .auth_strategy = .vercel,
             .fallback_model_capabilities_fn = builtin_gateway.provider_bundle.fallback_model_capabilities_fn,
@@ -1083,6 +1083,8 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
     if (!std.mem.eql(u8, gateway_chat_url, builtin_gateway.default_chat_url)) {
         const uri = std.Uri.parse(gateway_chat_url) catch return error.InvalidGatewayUrl;
         if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return error.InvalidGatewayUrl;
+        // A local gateway names its port, as `sdk/engine.js` and `sdk/NAPI.md` require.
+        if (uri.port == null) return error.InvalidGatewayUrl;
     }
 
     const runtime = alloc.create(Runtime) catch return error.OutOfMemory;

@@ -1001,6 +1001,72 @@ test "a host tool request whose write fails leaves nothing in the outbound regis
     try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
 }
 
+/// Stands in for a client that answers a host tool request and sends
+/// `session/cancel` before the prompt thread wakes, in the order it names.
+const AnswerAndCancel = struct {
+    state: *server.ServerState,
+    answers_first: bool,
+
+    fn onFrame(raw: ?*anyopaque, bytes: []const u8) anyerror!void {
+        if (std.mem.find(u8, bytes, "libfx/tool_call") == null) return;
+        const self: *AnswerAndCancel = @ptrCast(@alignCast(raw.?));
+        const id = self.state.next_outbound_request_id - 1;
+        if (self.answers_first) {
+            self.answer(id);
+            self.cancel(id);
+        } else {
+            self.cancel(id);
+            self.answer(id);
+        }
+    }
+
+    /// The reader thread stores the answer only for a request nobody answered or cancelled.
+    fn answer(self: *AnswerAndCancel, id: u64) void {
+        const state = self.state;
+        state.outbound_mutex.lockUncancelable(io_mod.getIo());
+        defer state.outbound_mutex.unlock(io_mod.getIo());
+        const pending = state.pending_outbound.getPtr(id) orelse return;
+        if (pending.response != null) return;
+        pending.response = .{ .result_json = state.alloc.dupe(u8, "{\"content\":\"host ok\"}") catch return };
+        state.outbound_cond.broadcast(io_mod.getIo());
+    }
+
+    /// What `handleCancel` does: it sets the flags and marks each request nobody answered. The test marks the
+    /// request here, without the `$/cancel_request` frame, because this runs inside the writer.
+    fn cancel(self: *AnswerAndCancel, id: u64) void {
+        const state = self.state;
+        const session = &state.active_session.?;
+        session.turn_cancel.store(true, .seq_cst);
+        session.cancel_flag.store(true, .seq_cst);
+        state.outbound_mutex.lockUncancelable(io_mod.getIo());
+        defer state.outbound_mutex.unlock(io_mod.getIo());
+        const pending = state.pending_outbound.getPtr(id) orelse return;
+        if (pending.response != null) return;
+        pending.response = .{ .cancelled = true };
+        state.outbound_cond.broadcast(io_mod.getIo());
+    }
+};
+
+test "a host tool answer that came before the cancel is kept, and one that came after is dropped" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    const flag = &state.active_session.?.cancel_flag;
+
+    var answered_first = AnswerAndCancel{ .state = &state, .answers_first = true };
+    state.writer = jsonrpc.Writer.initCallback(&answered_first, AnswerAndCancel.onFrame);
+    const kept = try callHostTool(&state, alloc, "lookup", "call_1", "{}", 1024, flag);
+    try std.testing.expectEqualStrings("host ok", kept.success);
+
+    flag.store(false, .seq_cst);
+    var cancelled_first = AnswerAndCancel{ .state = &state, .answers_first = false };
+    state.writer = jsonrpc.Writer.initCallback(&cancelled_first, AnswerAndCancel.onFrame);
+    try std.testing.expectError(error.Cancelled, callHostTool(&state, alloc, "lookup", "call_2", "{}", 1024, flag));
+    try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
+}
+
 test "a permission request whose write fails leaves nothing in the outbound registry" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1119,7 +1185,8 @@ fn callHostTool(
         return .{ .failure = try alloc.dupe(u8, "Host tool request failed") };
     awaiting = false;
     defer response.deinit(state.alloc);
-    if (cancel_flag) |flag| if (flag.load(.seq_cst)) return error.Cancelled;
+    // A cancel marks only the requests nobody answered, so an answer that
+    // came first is kept even when the flag is already set.
     if (response.cancelled) {
         if (state.active_session) |*session| session.turn_cancel.store(true, .seq_cst);
         if (cancel_flag) |flag| flag.store(true, .seq_cst);
@@ -2849,6 +2916,7 @@ fn resolveModelOverride(
     const session = if (ctx.state.active_session) |*active| active else return .no_catalog;
     const route = ctx.routeView(session);
     const bundle = ctx.state.cfg.provider_set.select(route.provider);
+    if (!bundle.capabilities.authoritative_model_catalog) return .no_catalog;
     var sign_in_arena = std.heap.ArenaAllocator.init(ctx.state.alloc);
     defer sign_in_arena.deinit();
     const sign_in = try ctx.toolSignIn(sign_in_arena.allocator());

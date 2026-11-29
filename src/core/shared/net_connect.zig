@@ -644,23 +644,18 @@ test "a cancel while a connect waits closes its socket and ends within 100 ms" {
     try testing.expect(!looksLeaked(fd));
 }
 
-var gate_ready: std.atomic.Value(bool) = .init(false);
-var gate_open: std.atomic.Value(bool) = .init(false);
-
-/// Waits, without any Io call, until the test has asked this task to cancel,
-/// then writes a trace line and checks for the cancel.
+/// Waits for the test's cancel, which is the only thing that ends the wait, then takes that cancel again and writes
+/// a trace line with it pending. The line must leave it for the task's own check.
 fn traceWhileCancelRequested(io: std.Io) error{Canceled}!void {
-    gate_ready.store(true, .release);
-    // A failed yield only makes this spin tighter; the loop still ends when the gate opens.
-    while (!gate_open.load(.acquire)) std.Thread.yield() catch {};
-    traceConnect(3, "start", null);
-    try io.checkCancel();
-}
-
-fn openGateSoon(io: std.Io) void {
-    // Nothing cancels this task, and a sleep that failed would only open the gate sooner, which the test then reports.
-    io.sleep(.fromMilliseconds(100), .awake) catch {};
-    gate_open.store(true, .release);
+    var never_set: std.Io.Event = .unset;
+    never_set.wait(io) catch |err| switch (err) {
+        error.Canceled => {
+            io.recancel();
+            traceConnect(3, "start", null);
+            return io.checkCancel();
+        },
+    };
+    unreachable; // nothing sets `never_set`
 }
 
 test "a trace line does not swallow the cancel that a connect is waiting for" {
@@ -676,17 +671,9 @@ test "a trace line does not swallow the cancel that a connect is waiting for" {
     defer debug_trace.resetForTest();
     try debug_trace.configureForTestWithScopes(alloc, path, "net");
 
-    gate_ready.store(false, .release);
-    gate_open.store(false, .release);
     var task = try io.concurrent(traceWhileCancelRequested, .{io});
-    while (!gate_ready.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
-    // The timer starts once the task is waiting: a task that took more than its 100 ms to start would find the gate
-    // open before the cancel was asked for, and end without one.
-    var opener = try io.concurrent(openGateSoon, .{io});
-    // The cancel is requested while the task is still between Io calls: it is
-    // delivered at the task's next cancelation point.
+    // A task that has not started yet meets the cancel at its first wait, so the order of the two needs no help.
     const result = task.cancel(io);
-    opener.await(io);
     try testing.expectError(error.Canceled, result);
 }
 
