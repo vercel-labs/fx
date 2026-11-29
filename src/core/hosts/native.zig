@@ -68,14 +68,10 @@ fn runClipboardCopy(
     }
 }
 
-/// The most bytes one write takes once poll reports the pipe writable. POSIX
-/// guarantees that a write of this many bytes does not block then, and it is
-/// the smallest PIPE_BUF any supported platform has.
-const pipe_safe_write_bytes: usize = 512;
-
-/// Writes all of `text` to a helper's stdin before `deadline`. Each write waits
-/// in poll for room first, so no write can block past the deadline. `written`
-/// counts the bytes the helper took, for the caller's trace.
+/// Writes all of `text` to a helper's stdin before `deadline`. The fd is
+/// non-blocking, so a write never waits: it takes what fits and returns the
+/// count. When the pipe is full, the write waits in poll for room, up to the
+/// time left. `written` counts the bytes the helper took, for the caller's trace.
 fn writeClipboardText(
     io: std.Io,
     fd: std.posix.fd_t,
@@ -83,22 +79,43 @@ fn writeClipboardText(
     deadline: std.Io.Clock.Timestamp,
     written: *usize,
 ) !void {
+    try setNonBlocking(fd);
     while (written.* < text.len) {
         const remaining_ms = deadline.durationFromNow(io).raw.toMilliseconds();
         if (remaining_ms <= 0) return error.WriteTimeout;
-        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
-        const timeout_ms: i32 = @intCast(@min(remaining_ms, std.math.maxInt(i32)));
-        if (try std.posix.poll(&fds, timeout_ms) == 0) return error.WriteTimeout;
-        const end = @min(text.len, written.* + pipe_safe_write_bytes);
-        const chunk = text[written.*..end];
-        const rc = std.c.write(fd, chunk.ptr, chunk.len);
+        const rest = text[written.*..];
+        const rc = std.c.write(fd, rest.ptr, rest.len);
         switch (std.posix.errno(rc)) {
             .SUCCESS => written.* += @intCast(rc),
             .INTR => {},
+            .AGAIN => try waitWritable(fd, remaining_ms),
             .PIPE => return error.BrokenPipe,
             else => return error.WriteFailed,
         }
     }
+}
+
+fn waitWritable(fd: std.posix.fd_t, remaining_ms: i64) !void {
+    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+    const timeout_ms: i32 = @intCast(@min(remaining_ms, std.math.maxInt(i32)));
+    if (try std.posix.poll(&fds, timeout_ms) == 0) return error.WriteTimeout;
+}
+
+fn setNonBlocking(fd: std.posix.fd_t) !void {
+    const current = while (true) {
+        const rc = std.posix.system.fcntl(fd, std.posix.F.GETFL, @as(usize, 0));
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => break @as(usize, @intCast(rc)),
+            .INTR => continue,
+            else => return error.FileControlFailed,
+        }
+    };
+    const nonblock = @as(usize, 1) << @bitOffsetOf(std.posix.O, "NONBLOCK");
+    while (true) switch (std.posix.errno(std.posix.system.fcntl(fd, std.posix.F.SETFL, current | nonblock))) {
+        .SUCCESS => return,
+        .INTR => continue,
+        else => return error.FileControlFailed,
+    };
 }
 
 const ClipboardProcessResult = struct {
@@ -546,4 +563,28 @@ test "native clipboard copy writes a large text in full to a helper that reads i
     @memset(text, 'x');
 
     try runClipboardCopy(&.{ "sh", "-c", "cat > /dev/null" }, testReadDeadline(5000), text);
+}
+
+test "native clipboard copy delivers a large text in order to a helper that reads slowly" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const out_path = try std.Io.Dir.path.join(alloc, &.{ root, "copied.bin" });
+    defer alloc.free(out_path);
+    const text = try alloc.alloc(u8, one_mebibyte_bytes);
+    defer alloc.free(text);
+    for (text, 0..) |*byte, index| byte.* = @intCast(index % 251);
+
+    try runClipboardCopy(
+        &.{ "sh", "-c", "sleep 1; cat > \"$1\"", "sh", out_path },
+        testReadDeadline(5000),
+        text,
+    );
+
+    const copied = try tmp.dir.readFileAlloc(io, "copied.bin", alloc, .limited(one_mebibyte_bytes + 1));
+    defer alloc.free(copied);
+    try std.testing.expectEqualSlices(u8, text, copied);
 }
