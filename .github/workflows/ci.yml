@@ -129,6 +129,11 @@ jobs:
       - name: Walk the compaction row's number along its model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/compaction_progress/driver.ts --self-check
 
+      # Every driver reads TLC's output through tests/tla/drivers/lib/, so its
+      # tests run on every pull request.
+      - name: Test the code the TLA+ drivers share
+        run: bun test ./tests/tla/drivers/lib/
+
       - name: Check CLI shape
         run: python3 -m scripts.check_cli_shape
 
