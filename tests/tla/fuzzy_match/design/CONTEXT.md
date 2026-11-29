@@ -1,6 +1,6 @@
 # Context: how fx menus match typed text
 
-Line numbers refer to `origin/main` at `d4abfbd90`, which includes the Models menu matcher from #1477. `git show d4abfbd90:<path>` shows each file as cited.
+Line numbers refer to `c690991c16`: PR #2787's head `8522791c69` with its `model_score.zig` import change on top. `git show c690991c16:<path>` shows each file as cited.
 
 ## Surfaces
 
@@ -29,7 +29,7 @@ Every column except the last two comes from the current code. Rows 1 and 2 add t
 | --- | --- | --- |
 | The `@` file picker | `src/core/workspace/file_index.zig:1-9` | It searches up to 100,000 paths per keystroke from pre-lowercased buffers, rejects impossible paths with a per-path ASCII bitmap, ranks by best alignment, returns highlight spans, and folds Unicode case. A per-item field API would be slower and would drop the spans. |
 | The agent's capability and skill search | `src/core/shared/lexical_relevance.zig`, `src/core/tooling/capability_retrieval.zig`, `src/tools/skills/skill_search.zig` | They rank natural-language requests by word relevance. Fuzzy hits would hand the agent the wrong tools. |
-| Subagent model overrides | `matchCatalogModel` (`src/core/subagent/model_contract.zig:35`) | It resolves only confident matches and relies on `fuzzyModelScore`'s fixed score bands (`src/core/subagent/model_score.zig:8-58`). `fuzzyModelScore` stays for it. |
+| Subagent model overrides | `matchCatalogModel` (`src/core/subagent/model_contract.zig:35`) | It resolves only confident matches and relies on `fuzzyModelScore`'s fixed score bands (`src/core/subagent/model_score.zig:6-60`). `fuzzyModelScore` stays for it. |
 | Ghost completions | `firstSlashCompletion` (`command_specs.zig:490`), `firstSkillNameCompletion` (`skill_runtime.zig:1399`) | They complete the text already typed, so they must stay prefix matches. |
 | Fixed argument completions | `argCompletionMatches` (`command_specs.zig:1031`) for `/permissions`, `/statusline`, `/sound`, `/workspace`, and `/allowlist` | They complete command syntax one word at a time. With the engine, `/allowlist local a` would also offer `local remove`. |
 
@@ -52,7 +52,7 @@ Every column except the last two comes from the current code. Rows 1 and 2 add t
 2. Skills and models already rank their matches (`skill_runtime.zig:1378-1392`, `model_cache_runtime.zig:300-311`). Putting ordering in the engine looks natural, but every surface orders differently, and `/resume` pages by date with a continuation (`app_session_runtime.zig:683-742`), which a ranked order would break. D2 keeps order with the callers.
 3. The `/` menu's single-character rule (`command_specs.zig:523`) looks like noise control, but it means typing more can show more. D4 drops it.
 4. The merged Models matcher treats every non-ASCII byte as a separator (`isAlphanumeric` in `containsAlphanumericRun`, `model_cache_runtime.zig`). That is harmless for model ids, which are ASCII, but it would make a session title in another language unsearchable by words. R8 makes non-ASCII characters word characters.
-5. `fuzzyModelScore` already exists and is public, so reusing it for every surface looks cheap. Its lower bands match when any one word appears (`src/core/subagent/model_score.zig:50-58`), which suits picking one model and floods a filtered list.
+5. `fuzzyModelScore` already exists and is public, so reusing it for every surface looks cheap. Its lower bands match when any one word appears (`src/core/subagent/model_score.zig:48-56`), which suits picking one model and floods a filtered list.
 
 ## Fakes the drivers use
 
