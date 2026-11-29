@@ -17,6 +17,7 @@ export type ModernHttpMode =
   | "server_authoritative_schema"
   | "structured_duplicate"
   | "structured_duplicate_error"
+  | "structured_duplicate_large"
   | "cache_subscription"
   | "cache_server_cancel"
   | "cache_partial_ack"
@@ -67,14 +68,24 @@ export type ToolPageResponse = {
   sentAtMs: number;
 };
 
+/** Makes a `structured_duplicate_large` result bigger than the 64 KB a tool result may give the model. */
+const STRUCTURED_DUPLICATE_LARGE_BLOB_BYTES = 100_000;
+
 /**
  * What a `structured_duplicate` mode answers to a tools/call: its structuredContent, and the same
  * JSON as text, as the MCP spec asks a server to send. The text has other spacing and key order,
  * so a reader can tell the two apart. Null for the other modes.
  */
 export function structuredDuplicateResult(mode: ModernHttpMode, echo: string) {
-  if (mode !== "structured_duplicate" && mode !== "structured_duplicate_error") {
+  if (mode !== "structured_duplicate" && mode !== "structured_duplicate_error" && mode !== "structured_duplicate_large") {
     return null;
+  }
+  if (mode === "structured_duplicate_large") {
+    const blob = "q".repeat(STRUCTURED_DUPLICATE_LARGE_BLOB_BYTES);
+    return {
+      content: [{ type: "text", text: `{ "ok": true, "echo": "${echo}", "blob": "${blob}" }` }],
+      structuredContent: { echo, ok: true, blob },
+    };
   }
   return {
     content: [{ type: "text", text: `{ "ok": true, "echo": "${echo}" }` }],
