@@ -1256,10 +1256,14 @@ test "a configure and a snapshot share the runtime's own copy" {
     var configures = std.atomic.Value(usize).init(0);
     var intact = std.atomic.Value(usize).init(0);
     var failures = std.atomic.Value(usize).init(0);
-    const configurer = try std.Thread.spawn(.{}, Threads.configure, .{ &runtime, alloc, &configures });
-    const snapshotter = try std.Thread.spawn(.{}, Threads.snapshot, .{ &runtime, alloc, &intact, &failures });
-    configurer.join();
-    snapshotter.join();
+    // Both threads join once when this block ends, so a failing assertion
+    // below cannot join one twice.
+    {
+        const configurer = try std.Thread.spawn(.{}, Threads.configure, .{ &runtime, alloc, &configures });
+        defer configurer.join();
+        const snapshotter = try std.Thread.spawn(.{}, Threads.snapshot, .{ &runtime, alloc, &intact, &failures });
+        defer snapshotter.join();
+    }
 
     try std.testing.expectEqual(Threads.rounds, configures.load(.monotonic));
     try std.testing.expectEqual(Threads.rounds, intact.load(.monotonic));

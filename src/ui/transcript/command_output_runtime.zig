@@ -103,6 +103,7 @@ pub const CommandOutputBlock = struct {
     overflow_open_records: [2]bool = .{ false, false },
     overflow_record_visible: [2]bool = .{ false, false },
     retention_overflow: bool = false,
+    tail_trimmed: bool = false,
     /// First retained record whose text became incomplete at the structured
     /// cap. Records before this index are stable for active Ctrl-O projection.
     overflow_line_index: ?usize = null,
@@ -120,7 +121,8 @@ pub const CommandOutputBlock = struct {
     }
 
     pub fn canReconstructEntries(self: CommandOutputBlock) bool {
-        return self.pruned_ranges.items.len == 0 and
+        return !self.tail_trimmed and
+            self.pruned_ranges.items.len == 0 and
             self.lines.items.len >= self.live_entry_ids.items.len and
             self.lines.items.len >= self.source_entry_ids.items.len;
     }
@@ -2273,6 +2275,76 @@ test "compact process row names timeout and output capture causes" {
     }
 }
 
+pub fn trimFinishedCommandOutputBlock(shell: anytype, alloc: Allocator, index: usize) !bool {
+    if (index >= shell.notebook.command_output_blocks.items.len) return false;
+    var block = &shell.notebook.command_output_blocks.items[index];
+    var visible_seen: usize = 0;
+    var keep_end: usize = block.lines.items.len;
+    for (block.lines.items, 0..) |line, line_index| {
+        if (line.visible) {
+            visible_seen += 1;
+            if (visible_seen >= compact_output_row_limit) {
+                keep_end = line_index + 1;
+                break;
+            }
+        }
+    }
+    if (keep_end == 0 or keep_end >= block.lines.items.len) return false;
+
+    var entry_indices: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+    defer entry_indices.deinit(alloc);
+    for (shell.notebook.entries.items, 0..) |entry, entry_idx| {
+        if (entry != .raw_bytes) continue;
+        const res = try entry_indices.getOrPut(alloc, entry.raw_bytes.id);
+        if (!res.found_existing) res.value_ptr.* = entry_idx;
+    }
+
+    const tail_entry_ids = try alloc.alloc(?u32, block.lines.items.len - keep_end);
+    defer alloc.free(tail_entry_ids);
+    for (keep_end..block.lines.items.len, 0..) |line_index, offset| {
+        tail_entry_ids[offset] = commandOutputLineEntryId(block.*, line_index);
+    }
+
+    for (block.lines.items[keep_end..], tail_entry_ids) |line, entry_id| {
+        std.debug.assert(block.retained_text_bytes >= line.text.len);
+        block.retained_text_bytes -= line.text.len;
+        alloc.free(line.text);
+        if (entry_id) |id| {
+            if (entry_indices.get(id)) |entry_idx| {
+                var raw = &shell.notebook.entries.items[entry_idx].raw_bytes;
+                raw.tail_trimmed = true;
+                if (raw.bytes.len > 0) {
+                    alloc.free(raw.bytes);
+                    raw.bytes = &.{};
+                }
+            }
+            removeEntryId(&block.live_entry_ids, id);
+            removeEntryId(&block.source_entry_ids, id);
+        }
+    }
+    for (&block.open_line_indices) |*open_index| {
+        if (open_index.*) |open| {
+            if (open >= keep_end) open_index.* = null;
+        }
+    }
+    if (block.overflow_line_index) |overflow_index| {
+        if (overflow_index >= keep_end) block.overflow_line_index = null;
+    }
+    block.tail_trimmed = true;
+    block.lines.shrinkAndFree(alloc, keep_end);
+    block.live_entry_ids.shrinkAndFree(alloc, block.live_entry_ids.items.len);
+    block.source_entry_ids.shrinkAndFree(alloc, block.source_entry_ids.items.len);
+    _ = try syncCommandOutputBlockEntries(shell, alloc);
+    if (comptime @hasDecl(@TypeOf(shell.*), "rebuildTranscriptCacheAfterStructuredRewrite")) {
+        try shell.rebuildTranscriptCacheAfterStructuredRewrite(alloc, "trim finished command output");
+    } else {
+        try shell.rebuildTranscriptCacheFromEntries(alloc, "trim finished command output");
+    }
+    shell.recomputeCursorFromTranscript();
+    requestTranscriptPaint(shell, commandBlockDirtyEntryId(block.*));
+    return true;
+}
+
 pub fn syncCommandOutputBlockEntries(shell: anytype, alloc: Allocator) !bool {
     if (shell.notebook.command_output_blocks.items.len == 0) return false;
     var changed = false;
@@ -2332,4 +2404,83 @@ fn syncCommandOutputEntry(
     alloc.free(raw.bytes);
     raw.bytes = replacement;
     return true;
+}
+
+test "trimFinishedCommandOutputBlock trims all tail entries when line.entry_id is null" {
+    const alloc = std.testing.allocator;
+    const MockShell = struct {
+        notebook: struct {
+            entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
+            command_output_blocks: std.ArrayList(CommandOutputBlock) = .empty,
+            folded_command_blocks: std.ArrayList(FoldedCommandBlock) = .empty,
+            tool_details: std.ArrayList(transcript_blocks.ToolDetailRecord) = .empty,
+            command_output_display: transcript_blocks.CommandOutputDisplayState = .{},
+            dirty_from_entry_id: ?u32 = null,
+        } = .{},
+        layout: struct { cols: u16 = 80 } = .{},
+        command_output_render: CommandOutputRenderPolicy = .{ .styles = .{} },
+        transcript_band_dirty: bool = false,
+        rebuilt: usize = 0,
+        painted: usize = 0,
+
+        fn deinit(self: *@This()) void {
+            for (self.notebook.entries.items) |*entry| entry.deinit(alloc);
+            self.notebook.entries.deinit(alloc);
+            for (self.notebook.command_output_blocks.items) |*b| b.deinit(alloc);
+            self.notebook.command_output_blocks.deinit(alloc);
+            self.notebook.folded_command_blocks.deinit(alloc);
+            self.notebook.tool_details.deinit(alloc);
+        }
+
+        pub fn rebuildTranscriptCacheFromEntries(self: *@This(), _: Allocator, _: []const u8) !void {
+            self.rebuilt += 1;
+        }
+
+        pub fn recomputeCursorFromTranscript(_: *@This()) void {}
+
+        pub fn requestTranscriptPaint(self: *@This(), _: ?u32) void {
+            self.painted += 1;
+        }
+    };
+
+    var shell = MockShell{};
+    defer shell.deinit();
+
+    var block: CommandOutputBlock = .{ .total_lines = 8 };
+    for (0..8) |i| {
+        const entry_id: u32 = @intCast(i + 1);
+        const text = try alloc.print("line-{d}\n", .{i});
+        block.retained_text_bytes += text.len;
+        try block.lines.append(alloc, .{
+            .stream = .stdout,
+            .text = text,
+            .record_ordinal = i,
+            .entry_id = null,
+            .terminated = true,
+            .visible = true,
+        });
+        try block.source_entry_ids.append(alloc, entry_id);
+        try block.live_entry_ids.append(alloc, entry_id);
+        try shell.notebook.entries.append(alloc, .{ .raw_bytes = .{
+            .id = entry_id,
+            .bytes = try alloc.dupe(u8, "hidden"),
+            .class = .command_output,
+        } });
+    }
+    try shell.notebook.command_output_blocks.append(alloc, block);
+
+    try std.testing.expect(try trimFinishedCommandOutputBlock(&shell, alloc, 0));
+    const trimmed = &shell.notebook.command_output_blocks.items[0];
+    try std.testing.expectEqual(@as(usize, compact_output_row_limit), trimmed.lines.items.len);
+    try std.testing.expectEqual(@as(usize, compact_output_row_limit), trimmed.live_entry_ids.items.len);
+    try std.testing.expectEqual(@as(usize, compact_output_row_limit), trimmed.source_entry_ids.items.len);
+
+    for (0..compact_output_row_limit) |i| {
+        try std.testing.expect(!shell.notebook.entries.items[i].raw_bytes.tail_trimmed);
+    }
+    for (compact_output_row_limit..8) |i| {
+        const raw = shell.notebook.entries.items[i].raw_bytes;
+        try std.testing.expect(raw.tail_trimmed);
+        try std.testing.expectEqual(@as(usize, 0), raw.bytes.len);
+    }
 }

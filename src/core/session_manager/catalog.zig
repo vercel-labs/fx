@@ -45,7 +45,8 @@ pub const Summary = struct {
     updated_ms: u64,
     /// Turns that ended, committed or interrupted.
     turns: u64,
-    /// When each host last opened the session; 0 means never.
+    /// For each host, the session's activity time when that host last
+    /// worked in it (D104); older indexes hold the open time. 0 means never.
     opened_ms: [host_count]u64 = @splat(0),
 };
 
@@ -277,7 +278,7 @@ pub const Page = struct {
 pub const Target = union(enum) {
     /// The newest updated root session in the workspace, from any host.
     last,
-    /// The root session this host opened last in the workspace (`-c`).
+    /// The root session this host last worked in, in the workspace (`-c`, D104).
     last_opened: schema.Host,
 };
 

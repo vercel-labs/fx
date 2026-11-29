@@ -336,6 +336,7 @@ fn runAskChild(
 pub const PromptRunResult = struct {
     exit_code: u8,
     assistant_output: []u8,
+    has_model_output: bool = false,
     final_output: []u8 = &.{},
     /// Owned raw text of the completed final response as saved to history,
     /// with its Markdown intact; empty when absent. Unlike `final_output`, it
@@ -361,6 +362,10 @@ pub const PromptRunResult = struct {
     /// each first ran; empty when none did. Not part of `usage`, which is
     /// main's alone.
     subagents: []subagent_usage.Entry = &.{},
+
+    fn isPartial(self: PromptRunResult) bool {
+        return self.exit_code != 0 and self.has_model_output and self.final_output.len == 0;
+    }
 
     pub fn deinit(self: PromptRunResult, alloc: Allocator) void {
         subagent_usage.freeEntries(alloc, self.subagents);
@@ -413,6 +418,7 @@ const AskOptions = struct {
 
     fn deinit(self: *AskOptions, alloc: Allocator) void {
         self.settings_overrides.deinit(alloc);
+        if (self.resume_target) |*target| freeAskResumeTarget(alloc, target);
         alloc.free(self.prompt);
         for (self.image_paths.items) |p| alloc.free(p);
         self.image_paths.deinit(alloc);
@@ -440,6 +446,7 @@ const PendingToolProgress = struct {
     tool_name: []u8,
     text: ?[]u8 = null,
     visible: bool = false,
+    stream_started: bool = false,
 
     fn deinit(self: PendingToolProgress, alloc: Allocator) void {
         alloc.free(self.call_id);
@@ -747,9 +754,11 @@ const AskContext = struct {
     pending_tool_progress_mutex: std.Io.Mutex = .init,
     raw_boundary_pending: bool = false,
     response_output_start: usize = 0,
+    response_has_model_output_start: bool = false,
     response_restart_pending: bool = false,
     raw_trailing_newlines: u8 = 0,
     raw_has_output: bool = false,
+    has_model_output: bool = false,
     command_output_line_open: bool = false,
     assistant_output: std.ArrayList(u8) = .empty,
     final_output: std.ArrayList(u8) = .empty,
@@ -1803,6 +1812,10 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         options.resume_target == null and startup.credential == null)
     {
         if (startup.credential_load_failure) |failure| {
+            if (failure.err == error.GoogleSignInRequired) return error.GoogleSignInRequired;
+            if (failure.source == .google_subscription and auth_runtime.isGoogleSessionDamagedError(failure.err)) {
+                return error.GoogleSessionDamaged;
+            }
             if (auth_runtime.preparationError(auth_runtime.classifyCredentialFailure(failure.source, failure.err))) |err| return err;
         }
         return missingCredentialResult(alloc, options, startup.provider, startup.credential_source_preference);
@@ -1937,7 +1950,10 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         const credential: *const credentials.Credential = if (startup_credential_is_final)
             &startup.credential.?
         else routed: {
-            const preferred_source = if (ctx.provider == .gateway) startup.credential_source_preference else null;
+            const preferred_source = if (model_provider.authorizesCredential(ctx.provider, startup.credential_source_preference))
+                startup.credential_source_preference
+            else
+                null;
             routed_credential = try auth_runtime.prepareCredential(
                 alloc,
                 cfg.gateway_provider.oauth_transport,
@@ -1983,8 +1999,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                 alloc,
                 cfg.provider_set.select(.gateway).credits orelse gateway_provider.unavailable_credits_provider,
                 .{ .credential = ctx.api_key, .credential_source = source, .tenant = ctx.gateway_team },
-                token_pass_check.first_prompt_wait_ms,
             );
+            token_pass_run.?.awaitAnswer(alloc, null);
             const nothing_chose_model = startup.model_source == .compiled_default and
                 options.model_override == null and
                 ctx.requested_resume == null and
@@ -2211,6 +2227,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     }
     worker_events_drained = true;
     if (ctx.presenter) |value| try value.finish();
+    if (ctx.output_mode.streamsEvents() and !ctx.processInterruptRequested()) {
+        try flushUnclosedStreamToolEnds(&ctx, .failed, null);
+    }
 
     return takePromptRunResult(&ctx, alloc);
 }
@@ -2245,27 +2264,22 @@ fn runAskTurn(
     ctx.takeTurnUsage();
     processed catch |err| switch (err) {
         error.NonInteractivePermissionRequired => {
-            const assistant_output = try alloc.dupe(u8, ctx.assistant_output.items);
-            errdefer alloc.free(assistant_output);
-            const subagents = try takeSubagentUsage(ctx, alloc);
-            errdefer subagent_usage.freeEntries(alloc, subagents);
-            const tool_calls = try takeToolCallRecords(ctx, alloc);
-            return .{
-                .exit_code = 1,
-                .assistant_output = assistant_output,
-                .interrupted = ctx.processInterruptRequested(),
-                .tool_calls = tool_calls,
-                .error_code = "NonInteractivePermissionRequired",
-                .usage = ctx.usage_total,
-                .subagents = subagents,
-            };
+            try flushUnclosedStreamToolEnds(ctx, .denied, "NonInteractivePermissionRequired");
+            var result = try takePromptRunResult(ctx, alloc);
+            result.exit_code = 1;
+            result.error_code = "NonInteractivePermissionRequired";
+            return result;
         },
         else => {
             if (err == error.TerminalHungUp or
                 err == error.TerminalInputClosed or
-                err == error.OutputReaderGone)
+                err == error.OutputReaderGone or
+                err == error.OutputWriteFailed)
             {
                 return err;
+            }
+            if (ctx.output_mode.streamsEvents() and !ctx.processInterruptRequested()) {
+                try flushUnclosedStreamToolEnds(ctx, .failed, @errorName(err));
             }
             if (!options.output_mode.capturesJson()) return err;
             var failed_result = try takePromptRunResult(ctx, alloc);
@@ -2324,13 +2338,16 @@ fn maybeStartAskTitleTask(
     return task;
 }
 
-/// Gives the title task a short grace after the turn, then installs the
-/// generated title unless the session already carries a user-set title. A
-/// title still pending after the grace is dropped, and the session keeps the
-/// title derived from its first prompt.
+/// `fx ask` exits as soon as its turn ends without waiting for title generation.
+const title_exit_grace_ms: u32 = 0;
+
+/// Installs a generated title if the task finished before the turn ended, and
+/// otherwise cancels it immediately with no exit wait. A pending title is
+/// dropped and traced, and the session keeps the title derived from its first
+/// prompt.
 fn completeAskTitleTask(ctx: *AskContext, task: *session_title_generation.Task) void {
     defer task.destroy();
-    task.joinOrCancel(ctx.cancelFlag(), session_title_generation.after_turn_grace_ms);
+    task.joinOrCancel(ctx.cancelFlag(), title_exit_grace_ms);
     const title = task.takeTitle() orelse return;
     defer std.heap.c_allocator.free(title);
     ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
@@ -2412,6 +2429,7 @@ fn takePromptRunResult(ctx: *AskContext, alloc: Allocator) !PromptRunResult {
     return .{
         .exit_code = if (ctx.failed) 1 else 0,
         .assistant_output = assistant_output,
+        .has_model_output = ctx.has_model_output,
         .final_output = final_output,
         .final_source = final_source,
         .interrupted = ctx.processInterruptRequested(),
@@ -3597,6 +3615,7 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
         .assistant_started => {
             discard_restarted_json_preview(ctx);
             ctx.response_output_start = ctx.assistant_output.items.len;
+            ctx.response_has_model_output_start = ctx.has_model_output;
         },
         .assistant_restarted => |text| switch (ctx.output_mode) {
             .raw => try writeRawAssistantBytes(ctx, text),
@@ -3627,6 +3646,7 @@ fn discard_restarted_json_preview(ctx: *AskContext) void {
     debug_trace.logf("agent", "discarding interrupted JSON preview bytes={d}", .{ctx.assistant_output.items.len - ctx.response_output_start});
     ctx.assistant_output.shrinkRetainingCapacity(ctx.response_output_start);
     ctx.response_restart_pending = false;
+    ctx.has_model_output = ctx.response_has_model_output_start;
     ctx.raw_has_output = ctx.assistant_output.items.len > 0;
     ctx.raw_boundary_pending = ctx.raw_has_output;
     ctx.raw_trailing_newlines = if (std.mem.endsWith(u8, ctx.assistant_output.items, "\n\n"))
@@ -3652,8 +3672,18 @@ fn pushRawAssistantText(ctx: *AskContext, text: []const u8) !void {
     try writeRawAssistantBytes(ctx, text);
 }
 
+fn hasNonWhitespaceByte(bytes: []const u8) bool {
+    for (bytes) |byte| {
+        if (!std.ascii.isWhitespace(byte)) return true;
+    }
+    return false;
+}
+
 fn writeRawAssistantBytes(ctx: *AskContext, text: []const u8) !void {
-    if (ctx.output_mode.capturesJson()) try ctx.assistant_output.appendSlice(ctx.alloc, text);
+    if (ctx.output_mode.capturesJson()) {
+        try ctx.assistant_output.appendSlice(ctx.alloc, text);
+        if (hasNonWhitespaceByte(text)) ctx.has_model_output = true;
+    }
     if (ctx.output_mode == .raw) try ctx.writeStdout(text);
     if (text.len == 0) return;
     ctx.raw_has_output = true;
@@ -3689,7 +3719,12 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
         .progress => |progress| if (!ctx.output_mode.isTerminal()) {
             try publishPendingToolProgress(ctx, progress.id.call_id, progress.text);
         },
-        .turn_finished => if (!ctx.output_mode.isTerminal()) clearPendingToolProgress(ctx),
+        .turn_finished => {
+            if (ctx.output_mode.streamsEvents() and !ctx.processInterruptRequested()) {
+                try flushUnclosedStreamToolEnds(ctx, .cancelled, null);
+            }
+            if (!ctx.output_mode.isTerminal()) clearPendingToolProgress(ctx);
+        },
         .terminal => |value| {
             if (ctx.output_mode.streamsEvents()) {
                 try emitToolEndStreamEvent(ctx, value);
@@ -3705,20 +3740,105 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
     }
 }
 
+fn startsWithWorkspaceBoundary(path: []const u8, workspace_root_input: []const u8) bool {
+    var root_end = workspace_root_input.len;
+    while (root_end > 1 and workspace_root_input[root_end - 1] == '/') {
+        root_end -= 1;
+    }
+    const root = workspace_root_input[0..root_end];
+    if (root.len <= 1 or root[0] != '/') return false;
+    if (!std.mem.startsWith(u8, path, root)) return false;
+    return path.len == root.len or path[root.len] == '/';
+}
+
+fn resolvePathOrParent(alloc: Allocator, path: []const u8) Allocator.Error!?[]u8 {
+    if (io_mod.realpathAlloc(alloc, path)) |resolved| {
+        return resolved;
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // Unresolvable targets stay unchanged at their original path.
+        else => {},
+    }
+    const dir = std.Io.Dir.path.dirname(path) orelse return null;
+    const base = std.Io.Dir.path.basename(path);
+    if (base.len == 0 or std.mem.eql(u8, base, ".") or std.mem.eql(u8, base, "..")) return null;
+    const resolved_parent = io_mod.realpathAlloc(alloc, dir) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // Unresolvable parent folders keep the original model path.
+        else => return null,
+    };
+    return try std.Io.Dir.path.join(alloc, &.{ resolved_parent, base });
+}
+
+fn resolveStreamTargetInWorkspace(
+    alloc: Allocator,
+    tool_registry: tool_dispatch.Registry,
+    workspace_root: []const u8,
+    call: ToolCall,
+    display_target: ?[]const u8,
+) Allocator.Error!?[]u8 {
+    const shown = (try toolbox.shownBuiltinRun(alloc, tool_registry, call)) orelse call;
+    const spec = tool_registry.lookup(shown.name) orelse return null;
+    if (spec.executor_kind == .web_search or spec.executor_kind == .subagent or spec.executor_kind == .run_command) return null;
+    const args = tool_args.parseToolArgsObject(alloc, shown.arguments_json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const presentation = tool_dispatch.presentationForArgs(spec.*, args);
+    if (presentation.label_arg_kind != .path) return null;
+    const raw_target = display_target orelse
+        shown.resolved_display_target orelse
+        tool_dispatch.presentationLabelValue(presentation, args) orelse
+        return null;
+    if (raw_target.len <= 1 or raw_target[0] != '/') return null;
+    if (startsWithWorkspaceBoundary(raw_target, workspace_root)) return null;
+    const resolved = (try resolvePathOrParent(alloc, raw_target)) orelse return null;
+    if (!startsWithWorkspaceBoundary(resolved, workspace_root)) return null;
+    return resolved;
+}
+
+fn formatStreamStartTarget(
+    alloc: Allocator,
+    tool_registry: tool_dispatch.Registry,
+    workspace_root: []const u8,
+    call: ToolCall,
+    display_target: ?[]const u8,
+) ![]const u8 {
+    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_state.deinit();
+    const resolved = try resolveStreamTargetInWorkspace(
+        scratch_state.allocator(),
+        tool_registry,
+        workspace_root,
+        call,
+        display_target,
+    );
+    var resolved_call = call;
+    if (resolved) |path| resolved_call.resolved_display_target = path;
+    return tool_presentation.formatShortSafeTarget(alloc, .{
+        .tool_registry = tool_registry,
+        .call = resolved_call,
+        .workspace_root = workspace_root,
+        .display_target = resolved orelse display_target,
+    });
+}
+
 fn emitToolStartStreamEvent(ctx: *AskContext, started: anytype) !void {
+    if (!try markPendingToolStreamStarted(ctx, started.id.call_id)) return;
     var target_arena = std.heap.ArenaAllocator.init(ctx.alloc);
     defer target_arena.deinit();
-    const target = try tool_presentation.formatShortSafeTarget(target_arena.allocator(), .{
-        .tool_registry = ctx.toolRegistry(),
-        .call = .{
+    const target = try formatStreamStartTarget(
+        target_arena.allocator(),
+        ctx.toolRegistry(),
+        ctx.workspace_root,
+        .{
             .id = started.id.call_id,
             .name = started.tool_name,
             .arguments_json = started.arguments_json orelse "{}",
             .resolved_display_target = started.resolved_display_target,
         },
-        .workspace_root = ctx.workspace_root,
-        .display_target = started.resolved_display_target,
-    });
+        started.resolved_display_target,
+    );
     const line = try renderToolStartEventJson(
         ctx.alloc,
         started.id.call_id,
@@ -3730,33 +3850,113 @@ fn emitToolStartStreamEvent(ctx: *AskContext, started: anytype) !void {
 }
 
 fn emitToolEndStreamEvent(ctx: *AskContext, value: anytype) !void {
-    const tool_name = try pendingToolNameDup(ctx, value.id.call_id);
-    defer if (tool_name) |name| ctx.alloc.free(name);
+    const claimed = try claimPendingToolStreamEnd(ctx, value.id.call_id);
+    defer if (claimed.tool_name) |name| ctx.alloc.free(name);
+    const tool_name = claimed.tool_name orelse "";
     const err_text: ?[]const u8 = if (value.outcome.kind != .completed and value.outcome.summary.len > 0)
         value.outcome.summary
     else
         null;
-    const line = try renderToolEndEventJson(
+    const end_line = try renderToolEndEventJson(
         ctx.alloc,
         value.id.call_id,
-        tool_name orelse "",
+        tool_name,
         @tagName(value.outcome.kind),
         err_text,
     );
-    defer ctx.alloc.free(line);
-    try ctx.emitStreamEventLine(line);
+    defer ctx.alloc.free(end_line);
+    if (claimed.needs_start) {
+        const start_line = try renderToolStartEventJson(
+            ctx.alloc,
+            value.id.call_id,
+            tool_name,
+            "",
+        );
+        defer ctx.alloc.free(start_line);
+        const combined = try ctx.alloc.print("{s}{s}", .{ start_line, end_line });
+        defer ctx.alloc.free(combined);
+        try ctx.emitStreamEventLine(combined);
+        return;
+    }
+    try ctx.emitStreamEventLine(end_line);
 }
 
-fn pendingToolNameDup(ctx: *AskContext, call_id: []const u8) !?[]u8 {
+fn markPendingToolStreamStarted(ctx: *AskContext, call_id: []const u8) !bool {
     ctx.pending_tool_progress_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.pending_tool_progress_mutex.unlock(io_mod.getIo());
-    const pending = findPendingToolProgressLocked(ctx, call_id) orelse return null;
-    return try ctx.alloc.dupe(u8, pending.tool_name);
+    const pending = findPendingToolProgressLocked(ctx, call_id) orelse return true;
+    if (pending.stream_started) return false;
+    pending.stream_started = true;
+    return true;
+}
+
+const ClaimedToolStreamEnd = struct {
+    tool_name: ?[]u8,
+    needs_start: bool,
+};
+
+fn claimPendingToolStreamEnd(ctx: *AskContext, call_id: []const u8) !ClaimedToolStreamEnd {
+    ctx.pending_tool_progress_mutex.lockUncancelable(io_mod.getIo());
+    defer ctx.pending_tool_progress_mutex.unlock(io_mod.getIo());
+    const pending = findPendingToolProgressLocked(ctx, call_id) orelse return .{
+        .tool_name = null,
+        .needs_start = true,
+    };
+    const needs_start = !pending.stream_started;
+    pending.stream_started = true;
+    return .{
+        .tool_name = try ctx.alloc.dupe(u8, pending.tool_name),
+        .needs_start = needs_start,
+    };
+}
+
+fn flushUnclosedStreamToolEnds(
+    ctx: *AskContext,
+    outcome_kind: types.ToolOutcomeKind,
+    err_text: ?[]const u8,
+) !void {
+    if (!ctx.output_mode.streamsEvents()) return;
+    var open_calls: std.ArrayList(PendingToolProgress) = .empty;
+    defer {
+        for (open_calls.items) |entry| entry.deinit(ctx.alloc);
+        open_calls.deinit(ctx.alloc);
+    }
+    {
+        ctx.pending_tool_progress_mutex.lockUncancelable(io_mod.getIo());
+        defer ctx.pending_tool_progress_mutex.unlock(io_mod.getIo());
+        var idx: usize = 0;
+        while (idx < ctx.pending_tool_progress.items.len) {
+            if (!ctx.pending_tool_progress.items[idx].stream_started) {
+                idx += 1;
+                continue;
+            }
+            const removed = ctx.pending_tool_progress.swapRemove(idx);
+            open_calls.append(ctx.alloc, removed) catch |err| {
+                removed.deinit(ctx.alloc);
+                return err;
+            };
+        }
+    }
+    for (open_calls.items) |entry| {
+        const line = try renderToolEndEventJson(
+            ctx.alloc,
+            entry.call_id,
+            entry.tool_name,
+            @tagName(outcome_kind),
+            err_text,
+        );
+        defer ctx.alloc.free(line);
+        try ctx.emitStreamEventLine(line);
+    }
 }
 
 fn beginPendingToolProgress(ctx: *AskContext, call_id: []const u8, tool_name: []const u8) !void {
     ctx.pending_tool_progress_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.pending_tool_progress_mutex.unlock(io_mod.getIo());
+    const already_started = if (findPendingToolProgressLocked(ctx, call_id)) |existing|
+        existing.stream_started
+    else
+        false;
     discardPendingToolProgressLocked(ctx, call_id);
 
     const owned_id = try ctx.alloc.dupe(u8, call_id);
@@ -3766,6 +3966,7 @@ fn beginPendingToolProgress(ctx: *AskContext, call_id: []const u8, tool_name: []
     try ctx.pending_tool_progress.append(ctx.alloc, .{
         .call_id = owned_id,
         .tool_name = owned_name,
+        .stream_started = already_started,
     });
 }
 
@@ -3932,7 +4133,7 @@ fn pushRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatu
         .unsafe_assistant_output,
         .unsafe_tool_start,
         .content_filter,
-        => ctx.output_mode != .json and ctx.output_mode != .quiet,
+        => !ctx.output_mode.capturesJson() and ctx.output_mode != .quiet,
     };
     if (!notice) return;
     var label_buf: [types.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
@@ -4271,6 +4472,7 @@ const AskUsageProblem = union(enum) {
     flag: cli_flags.Failure,
     invalid_value: struct { flag: []const u8, value: []const u8 },
     config: cli_config.OverrideProblem,
+    resume_folder: []const u8,
 };
 
 const AskFlag = enum {
@@ -4366,7 +4568,9 @@ fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSou
             .@"resume" => {
                 const target = std.mem.trim(u8, value, " \t\r\n");
                 if (target.len == 0) return invalidAskValue(problem, match, value);
-                opts.resume_target = if (std.mem.eql(u8, target, "last")) .last else .{ .id = target };
+                const next = try parseAskResumeTarget(alloc, problem, target);
+                if (opts.resume_target) |*previous| freeAskResumeTarget(alloc, previous);
+                opts.resume_target = next;
             },
             // The parser rejects removed spellings before they get here.
             .resume_id => unreachable,
@@ -4408,9 +4612,32 @@ fn writeAskUsageProblem(alloc: Allocator, deps: RunDeps, problem: AskUsageProble
             defer alloc.free(message);
             try out.writer.print("fx ask: {s}", .{message});
         },
+        .resume_folder => |folder| try out.writer.print("fx ask: {f} is not a session folder in this profile", .{text_utils.terminalSafe(folder)}),
     }
     try out.writer.writeByte('\n');
     try deps.write_stderr(deps.stderr_ctx, out.written());
+}
+
+/// The resume target `fx ask --resume` names. A folder becomes the ID of the
+/// session it holds, and any other value is an ID. The caller owns an ID.
+fn parseAskResumeTarget(alloc: Allocator, problem: *AskUsageProblem, target: []const u8) !ResumeTarget {
+    if (std.mem.eql(u8, target, "last")) return .last;
+    if (!std.mem.startsWith(u8, target, "/")) return .{ .id = try alloc.dupe(u8, target) };
+    const id = session_adapter.sessionIdFromProfileFolder(alloc, io_mod.homeDir(), target) catch |err| switch (err) {
+        error.NotSessionFolder => {
+            problem.* = .{ .resume_folder = target };
+            return error.InvalidAskArgs;
+        },
+        error.OutOfMemory => return err,
+    };
+    return .{ .id = id };
+}
+
+fn freeAskResumeTarget(alloc: Allocator, target: *ResumeTarget) void {
+    switch (target.*) {
+        .last => {},
+        .id => |id| alloc.free(@constCast(id)),
+    }
 }
 
 fn invalidAskValue(problem: *AskUsageProblem, match: cli_flags.Match, value: []const u8) error{InvalidAskArgs} {
@@ -4458,12 +4685,18 @@ const ParseErrorMode = enum { text, json, stream_events };
 
 fn parseErrorModeFromArgs(args: []const [:0]const u8) ParseErrorMode {
     var mode: ParseErrorMode = .text;
-    for (args) |arg| {
-        if (std.mem.eql(u8, arg, "--")) break;
-        if (std.mem.eql(u8, arg, "--json")) {
-            mode = .json;
-        } else if (std.mem.eql(u8, arg, "--stream-events")) {
-            mode = .stream_events;
+    var parser = cli_flags.Parser.init(&builtin_commands.ask_options, args);
+    while (true) {
+        const item = (parser.next() catch continue) orelse break;
+        const match = switch (item) {
+            .positional => continue,
+            .option => |option| option,
+        };
+        const id = ask_flag_ids[match.index] orelse continue;
+        switch (id) {
+            .json => mode = .json,
+            .stream_events => mode = .stream_events,
+            else => {},
         }
     }
     return mode;
@@ -4716,6 +4949,9 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
         var label_buf: [types.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
         try writer.writeAll(",\"recovery\":");
         try recovery.report(&label_buf).writeJson(writer);
+    }
+    if (result.isPartial()) {
+        try writer.writeAll(",\"partial\":true");
     }
 }
 
@@ -5609,6 +5845,37 @@ test "fx ask's report sink queues a report as its subagent's message" {
     try std.testing.expect(std.mem.find(u8, queued.prompt, "looks good") != null);
     // No turn is running, so it waits for the ask's next turn.
     try std.testing.expect(queued.delivery == .continuation);
+}
+
+test "completeAskTitleTask drops a pending title at exit without waiting" {
+    const alloc = std.testing.allocator;
+    const Wait = struct {
+        fn stream(_: ?*anyopaque, _: Allocator, request: agent_stream_provider.ModelRequest) anyerror!agent_stream_provider.Result {
+            try request.admission.admit();
+            while (!request.cancel_flag.load(.seq_cst)) io_mod.sleep(5 * std.time.ns_per_ms);
+            return error.Cancelled;
+        }
+    };
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+
+    const task = try session_title_generation.Task.create(.{
+        .session_id = "ask-exit-no-wait",
+        .model = "test/title",
+        .prompt_excerpt = "fix the renderer",
+        .api_key = "key",
+        .stream_provider = .{ .stream_fn = Wait.stream },
+    });
+    errdefer task.destroy();
+    try task.spawn();
+
+    const started = io_mod.milliTimestamp();
+    completeAskTitleTask(&ctx, task);
+    try std.testing.expect(io_mod.milliTimestamp() - started < 1_000);
 }
 
 test "fx ask deps validate malformed registered calls" {
@@ -8377,6 +8644,15 @@ test "parse options rejects model-unsafe prompt text from arguments and stdin" {
     );
 }
 
+test "fx ask --resume refuses a folder that is not a session folder in the profile" {
+    var problem: AskUsageProblem = .none;
+    try std.testing.expectError(
+        error.InvalidAskArgs,
+        parseAskOptions(std.testing.allocator, &.{ "--resume", "/Users/example/outside/session-789", "continue" }, .tty, &problem),
+    );
+    try std.testing.expectEqualStrings("/Users/example/outside/session-789", problem.resume_folder);
+}
+
 test "the removed --resume-id spelling fails with a hint" {
     var problem: AskUsageProblem = .none;
     try std.testing.expectError(
@@ -10362,6 +10638,127 @@ test "cli ask output classifier maps closed TestPty EIO to TerminalHungUp and pr
     try std.testing.expectEqual(@as(anyerror, error.TerminalHungUp), classifyRealOutputError(slave.handle, error.InputOutput, error.OutputWriteFailed));
 }
 
+test "renderFinalJsonResult sets partial true only when failed with output and empty final_output" {
+    const alloc = std.testing.allocator;
+
+    const partial_fail = PromptRunResult{
+        .exit_code = 1,
+        .assistant_output = try alloc.dupe(u8, "partial reply"),
+        .has_model_output = true,
+        .final_output = &.{},
+        .error_code = "ModelError",
+    };
+    defer partial_fail.deinit(alloc);
+    const partial_json = try renderFinalJsonResult(alloc, partial_fail);
+    defer alloc.free(partial_json);
+    var parsed_partial = try std.json.parseFromSlice(std.json.Value, alloc, partial_json, .{});
+    defer parsed_partial.deinit();
+    const partial_field = parsed_partial.value.object.get("partial") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(true, partial_field.bool);
+
+    const partial_stream = try renderResultObject(alloc, partial_fail, true);
+    defer alloc.free(partial_stream);
+    try std.testing.expect(std.mem.startsWith(u8, partial_stream, "{\"type\":\"result\","));
+    try std.testing.expectEqualStrings(partial_json[1..], partial_stream["{\"type\":\"result\",".len..]);
+
+    // Failed without output: partial must be omitted.
+    const empty_fail = PromptRunResult{
+        .exit_code = 1,
+        .assistant_output = try alloc.dupe(u8, ""),
+        .final_output = &.{},
+        .error_code = "ModelError",
+    };
+    defer empty_fail.deinit(alloc);
+    const empty_json = try renderFinalJsonResult(alloc, empty_fail);
+    defer alloc.free(empty_json);
+    try std.testing.expect(std.mem.find(u8, empty_json, "\"partial\"") == null);
+
+    // Success with non-empty final_output: partial omitted.
+    const ok_res = PromptRunResult{
+        .exit_code = 0,
+        .assistant_output = try alloc.dupe(u8, "full reply"),
+        .final_output = try alloc.dupe(u8, "full reply"),
+    };
+    defer ok_res.deinit(alloc);
+    const ok_json = try renderFinalJsonResult(alloc, ok_res);
+    defer alloc.free(ok_json);
+    try std.testing.expect(std.mem.find(u8, ok_json, "\"partial\"") == null);
+}
+
+test "isPartial ignores whitespace-only model text, HTTP errors, and discarded previews" {
+    const alloc = std.testing.allocator;
+    const renderModeJson = struct {
+        fn run(a: Allocator, setup: *const fn (*AskContext) anyerror!void) ![]u8 {
+            var stdout_capture: TestCapture = .{};
+            defer stdout_capture.deinit(a);
+            var stderr_capture: TestCapture = .{};
+            defer stderr_capture.deinit(a);
+            var ctx = AskContext.init(
+                a,
+                testConfig(),
+                testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+                "/tmp/workspace",
+            );
+            defer ctx.deinit();
+            ctx.output_mode = .json;
+            try setup(&ctx);
+            const result = try takePromptRunResult(&ctx, a);
+            defer result.deinit(a);
+            return try renderFinalJsonResult(a, result);
+        }
+    }.run;
+
+    // 1. Whitespace-only model text on a failed run must not emit "partial".
+    const ws_json = try renderModeJson(alloc, &struct {
+        fn f(ctx: *AskContext) !void {
+            const deps = agentRuntimeDeps(ctx);
+            try deps.push_text(deps.ctx, .assistant_started);
+            try deps.push_text(deps.ctx, .{ .assistant_source = "  \n\t " });
+            ctx.failed = true;
+        }
+    }.f);
+    defer alloc.free(ws_json);
+    try std.testing.expect(std.mem.find(u8, ws_json, "\"partial\"") == null);
+
+    // 2. HTTP error with no model text must not emit "partial".
+    const http_json = try renderModeJson(alloc, &struct {
+        fn f(ctx: *AskContext) !void {
+            try pushHttpError(@ptrCast(ctx), .bad_request, "bad request fixture", null);
+        }
+    }.f);
+    defer alloc.free(http_json);
+    try std.testing.expect(std.mem.find(u8, http_json, "\"partial\"") == null);
+
+    // 3. Discarded preview followed by failure with no new model text must not emit "partial".
+    const discarded_json = try renderModeJson(alloc, &struct {
+        fn f(ctx: *AskContext) !void {
+            const deps = agentRuntimeDeps(ctx);
+            try deps.push_text(deps.ctx, .assistant_started);
+            try deps.push_text(deps.ctx, .{ .assistant_source = "DISCARDED partial" });
+            try deps.push_text(deps.ctx, .{ .assistant_restarted = "Restart\n" });
+            try deps.push_text(deps.ctx, .assistant_started);
+            ctx.failed = true;
+        }
+    }.f);
+    defer alloc.free(discarded_json);
+    try std.testing.expect(std.mem.find(u8, discarded_json, "\"partial\"") == null);
+
+    // 4. Unreplaced restarted preview on failure stays in output (as on main)
+    // and therefore counts as partial.
+    const kept_preview_json = try renderModeJson(alloc, &struct {
+        fn f(ctx: *AskContext) !void {
+            const deps = agentRuntimeDeps(ctx);
+            try deps.push_text(deps.ctx, .assistant_started);
+            try deps.push_text(deps.ctx, .{ .assistant_source = "OBSOLETE_PREVIEW " });
+            try deps.push_text(deps.ctx, .{ .assistant_restarted = "Restart\n" });
+            try deps.finalize_turn(deps.ctx, 1, .failed, null);
+        }
+    }.f);
+    defer alloc.free(kept_preview_json);
+    try std.testing.expect(std.mem.find(u8, kept_preview_json, "OBSOLETE_PREVIEW ") != null);
+    try std.testing.expect(std.mem.find(u8, kept_preview_json, "\"partial\":true") != null);
+}
+
 test "parse options applies last flag wins for --stream-events, --json, and --quiet" {
     const alloc = std.testing.allocator;
     var ok = try parseOptionsWithStdin(alloc, &.{ "--stream-events", "hello" }, .tty);
@@ -10677,4 +11074,277 @@ test "stream-events error exits emit result line on stdout with stderr diagnosti
         try std.testing.expect(std.mem.find(u8, stdout_capture.bytes.items, "\"type\":\"turn_start\"") != null);
         try std.testing.expect(std.mem.find(u8, stdout_capture.bytes.items, "\"type\":\"result\"") == null);
     }
+}
+
+test "parseErrorModeFromArgs skips values of value-taking flags via cli_flags" {
+    try std.testing.expectEqual(ParseErrorMode.text, parseErrorModeFromArgs(&.{ "--system", "--stream-events" }));
+    try std.testing.expectEqual(ParseErrorMode.text, parseErrorModeFromArgs(&.{ "--model", "--json" }));
+    try std.testing.expectEqual(ParseErrorMode.stream_events, parseErrorModeFromArgs(&.{ "--system", "be brief", "--stream-events" }));
+    try std.testing.expectEqual(ParseErrorMode.json, parseErrorModeFromArgs(&.{ "--system", "--stream-events", "--json" }));
+    try std.testing.expectEqual(ParseErrorMode.stream_events, parseErrorModeFromArgs(&.{ "--unknown-flag", "--stream-events" }));
+    try std.testing.expectEqual(ParseErrorMode.stream_events, parseErrorModeFromArgs(&.{ "--stream-events", "--", "--json" }));
+}
+
+test "pushToolLifecycle emits tool_start before tool_end when a provisional call fails without authoritative_started" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .stream_events;
+
+    try pushToolLifecycle(&ctx, .{ .provisional = .{ .id = .{ .turn_id = 1, .call_id = "call_bad" }, .tool_name = "read_file", .activity_kind = .open } });
+    try pushToolLifecycle(&ctx, .{ .terminal = .{
+        .id = .{ .turn_id = 1, .call_id = "call_bad" },
+        .outcome = .{ .kind = .failed, .summary = "malformed tool arguments" },
+    } });
+
+    const out = std.mem.trimEnd(u8, stdout_capture.bytes.items, "\n");
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    const first = lines.next() orelse return error.TestExpectedEqual;
+    const second = lines.next() orelse return error.TestExpectedEqual;
+    try std.testing.expect(lines.next() == null);
+
+    var p1 = try std.json.parseFromSlice(std.json.Value, alloc, first, .{});
+    defer p1.deinit();
+    try std.testing.expectEqualStrings("tool_start", p1.value.object.get("type").?.string);
+    try std.testing.expectEqualStrings("call_bad", p1.value.object.get("call_id").?.string);
+    try std.testing.expectEqualStrings("read_file", p1.value.object.get("name").?.string);
+    try std.testing.expectEqualStrings("", p1.value.object.get("target").?.string);
+
+    var p2 = try std.json.parseFromSlice(std.json.Value, alloc, second, .{});
+    defer p2.deinit();
+    try std.testing.expectEqualStrings("tool_end", p2.value.object.get("type").?.string);
+    try std.testing.expectEqualStrings("call_bad", p2.value.object.get("call_id").?.string);
+    try std.testing.expectEqualStrings("failed", p2.value.object.get("status").?.string);
+}
+
+fn testProcessQueuedPromptPermissionDenied(
+    agent: *agent_runtime.Agent,
+    deps: *const agent_runtime.AgentRuntimeDeps,
+    _: ?agent_runtime.SemanticPresentationSink,
+    _: agent_runtime.LifecycleContext,
+    _: agent_runtime.Config,
+    _: worker_runtime.QueuedPrompt,
+) !void {
+    agent.startTurn();
+    agent.observeUsage(.{ .input_tokens = 11, .output_tokens = 2 });
+    const ctx: *AskContext = @ptrCast(@alignCast(deps.ctx));
+    try ctx.tool_call_records.append(ctx.alloc, .{
+        .name = try ctx.alloc.dupe(u8, "write_file"),
+        .status = try ctx.alloc.dupe(u8, "error"),
+    });
+    try pushToolLifecycle(deps.ctx, .{ .authoritative_started = .{
+        .id = .{ .turn_id = 1, .call_id = "call_perm_1" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "write_file",
+        .activity_kind = .write,
+        .arguments_json = "{\"path\":\"out.txt\",\"content\":\"hi\"}",
+    } });
+    return error.NonInteractivePermissionRequired;
+}
+
+test "NonInteractivePermissionRequired closes started stream tools and fills model, session_id, and steps" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+
+    const deps = testPromptRunDepsWithProcess(&stdout_capture, &stderr_capture, testProcessQueuedPromptPermissionDenied);
+    const exit_code = try runWithDeps(alloc, &.{ "--stream-events", "--no-save", "hello" }, testConfig(), deps);
+    try std.testing.expectEqual(@as(u8, 1), exit_code);
+
+    const out = std.mem.trimEnd(u8, stdout_capture.bytes.items, "\n");
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    const l1 = lines.next() orelse return error.TestExpectedEqual;
+    const l2 = lines.next() orelse return error.TestExpectedEqual;
+    const l3 = lines.next() orelse return error.TestExpectedEqual;
+    const l4 = lines.next() orelse return error.TestExpectedEqual;
+    try std.testing.expect(lines.next() == null);
+
+    var p1 = try std.json.parseFromSlice(std.json.Value, alloc, l1, .{});
+    defer p1.deinit();
+    try std.testing.expectEqualStrings("turn_start", p1.value.object.get("type").?.string);
+    const turn_model = p1.value.object.get("model").?.string;
+    try std.testing.expect(turn_model.len > 0);
+
+    var p2 = try std.json.parseFromSlice(std.json.Value, alloc, l2, .{});
+    defer p2.deinit();
+    try std.testing.expectEqualStrings("tool_start", p2.value.object.get("type").?.string);
+    try std.testing.expectEqualStrings("call_perm_1", p2.value.object.get("call_id").?.string);
+
+    var p3 = try std.json.parseFromSlice(std.json.Value, alloc, l3, .{});
+    defer p3.deinit();
+    try std.testing.expectEqualStrings("tool_end", p3.value.object.get("type").?.string);
+    try std.testing.expectEqualStrings("call_perm_1", p3.value.object.get("call_id").?.string);
+    try std.testing.expectEqualStrings("denied", p3.value.object.get("status").?.string);
+
+    var p4 = try std.json.parseFromSlice(std.json.Value, alloc, l4, .{});
+    defer p4.deinit();
+    try std.testing.expectEqualStrings("result", p4.value.object.get("type").?.string);
+    try std.testing.expectEqualStrings(turn_model, p4.value.object.get("model").?.string);
+    try std.testing.expectEqual(@as(i64, 1), p4.value.object.get("steps").?.integer);
+    try std.testing.expectEqualStrings("NonInteractivePermissionRequired", p4.value.object.get("error").?.string);
+}
+
+test "pushRouteRecoveryStatus suppresses content_filter and safety notices in stream_events like json" {
+    const alloc = std.testing.allocator;
+    for ([_]OutputMode{ .json, .stream_events }) |mode| {
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+
+        var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+        defer ctx.deinit();
+        ctx.output_mode = mode;
+
+        try pushRouteRecoveryStatus(&ctx, .{ .kind = .content_filter, .attempt = 1 });
+        try pushRouteRecoveryStatus(&ctx, .{ .kind = .unsafe_assistant_output, .attempt = 1 });
+        try pushRouteRecoveryStatus(&ctx, .{ .kind = .unsafe_tool_start, .attempt = 1 });
+        try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
+    }
+}
+
+fn testProcessQueuedPromptMidTurnWriteFail(
+    agent: *agent_runtime.Agent,
+    deps: *const agent_runtime.AgentRuntimeDeps,
+    _: ?agent_runtime.SemanticPresentationSink,
+    _: agent_runtime.LifecycleContext,
+    _: agent_runtime.Config,
+    _: worker_runtime.QueuedPrompt,
+) !void {
+    agent.startTurn();
+    try pushToolLifecycle(deps.ctx, .{ .authoritative_started = .{
+        .id = .{ .turn_id = 1, .call_id = "call_write_fail_1" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "read_file",
+        .activity_kind = .open,
+        .arguments_json = "{\"path\":\"q.txt\"}",
+    } });
+    return error.OutputWriteFailed;
+}
+
+test "runWithDeps stops on OutputWriteFailed without a second write try in flushUnclosedStreamToolEnds" {
+    const alloc = std.testing.allocator;
+    const WriteCountFail = struct {
+        writes: usize = 0,
+
+        fn write(ctx: ?*anyopaque, _: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.writes += 1;
+            if (self.writes >= 2) return error.OutputWriteFailed;
+        }
+    };
+
+    var dummy_stdout: TestCapture = .{};
+    defer dummy_stdout.deinit(alloc);
+    var writer: WriteCountFail = .{};
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+
+    var deps = testPromptRunDepsWithProcess(&dummy_stdout, &stderr_capture, testProcessQueuedPromptMidTurnWriteFail);
+    deps.stdout_ctx = &writer;
+    deps.write_stdout = WriteCountFail.write;
+
+    try std.testing.expectError(
+        error.OutputWriteFailed,
+        runWithDeps(alloc, &.{ "--stream-events", "--no-save", "hello" }, testConfig(), deps),
+    );
+    try std.testing.expectEqual(@as(usize, 2), writer.writes);
+}
+
+test "formatStreamStartTarget resolves symlinked workspace paths and keeps outside or unresolvable paths full" {
+    const alloc = std.testing.allocator;
+    const registry = builtin_tools.advertisement_set.registry;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "real/sub");
+    try tmp.dir.createDirPath(io_mod.getIo(), "outside");
+    {
+        var file = try tmp.dir.createFile(io_mod.getIo(), "real/sub/a.txt", .{});
+        file.close(io_mod.getIo());
+    }
+    {
+        var outside = try tmp.dir.createFile(io_mod.getIo(), "outside/ext.txt", .{});
+        outside.close(io_mod.getIo());
+    }
+    try tmp.dir.symLink(io_mod.getIo(), "real", "link", .{ .is_directory = true });
+
+    const tmp_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "real");
+    defer alloc.free(workspace_root);
+    const link_root = try std.Io.Dir.path.join(alloc, &.{ tmp_root, "link" });
+    defer alloc.free(link_root);
+
+    const existing_path = try std.Io.Dir.path.join(alloc, &.{ link_root, "sub", "a.txt" });
+    defer alloc.free(existing_path);
+    const existing_args = try std.json.Stringify.valueAlloc(alloc, .{ .path = existing_path }, .{});
+    defer alloc.free(existing_args);
+    const existing_target = try formatStreamStartTarget(alloc, registry, workspace_root, .{
+        .id = "r1",
+        .name = "read_file",
+        .arguments_json = existing_args,
+    }, null);
+    defer alloc.free(existing_target);
+    try std.testing.expectEqualStrings("sub/a.txt", existing_target);
+
+    const new_path = try std.Io.Dir.path.join(alloc, &.{ link_root, "new.txt" });
+    defer alloc.free(new_path);
+    const new_args = try std.json.Stringify.valueAlloc(alloc, .{ .path = new_path, .content = "hi" }, .{});
+    defer alloc.free(new_args);
+    const new_target = try formatStreamStartTarget(alloc, registry, workspace_root, .{
+        .id = "w1",
+        .name = "write_file",
+        .arguments_json = new_args,
+    }, null);
+    defer alloc.free(new_target);
+    try std.testing.expectEqualStrings("new.txt", new_target);
+
+    const outside_path = try std.Io.Dir.path.join(alloc, &.{ tmp_root, "outside", "ext.txt" });
+    defer alloc.free(outside_path);
+    const outside_args = try std.json.Stringify.valueAlloc(alloc, .{ .path = outside_path }, .{});
+    defer alloc.free(outside_args);
+    const expected_outside = try tool_presentation.formatShortSafeTarget(alloc, .{
+        .tool_registry = registry,
+        .call = .{
+            .id = "r2",
+            .name = "read_file",
+            .arguments_json = outside_args,
+        },
+        .workspace_root = workspace_root,
+    });
+    defer alloc.free(expected_outside);
+    const outside_target = try formatStreamStartTarget(alloc, registry, workspace_root, .{
+        .id = "r2",
+        .name = "read_file",
+        .arguments_json = outside_args,
+    }, null);
+    defer alloc.free(outside_target);
+    try std.testing.expectEqualStrings(expected_outside, outside_target);
+
+    const short_outside_target = try formatStreamStartTarget(alloc, registry, workspace_root, .{
+        .id = "r3",
+        .name = "read_file",
+        .arguments_json = "{\"path\":\"/etc/hosts\"}",
+    }, null);
+    defer alloc.free(short_outside_target);
+    try std.testing.expectEqualStrings("/etc/hosts", short_outside_target);
+
+    const unresolvable_path = "/nonexistent-fx-stream-test-dir/missing/new.txt";
+    const unresolvable_args = try std.json.Stringify.valueAlloc(alloc, .{ .path = unresolvable_path }, .{});
+    defer alloc.free(unresolvable_args);
+    const unresolvable_target = try formatStreamStartTarget(alloc, registry, workspace_root, .{
+        .id = "w2",
+        .name = "write_file",
+        .arguments_json = unresolvable_args,
+    }, null);
+    defer alloc.free(unresolvable_target);
+    try std.testing.expectEqualStrings(unresolvable_path, unresolvable_target);
 }

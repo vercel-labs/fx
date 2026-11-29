@@ -83,13 +83,13 @@ pub fn subagentAction(
     const action = tool_args.optionalStringArg(args, "action") orelse return null;
     // Every other action says what it does to whom, with nothing to preview.
     if (action_words.get(action)) |words| {
-        const named = namedAgent(args, action);
+        const named = try namedTarget(scratch, args, action);
         // A call that concerns every subagent, a wait or a status that names
         // none, names them when its host listed them in the call's
         // `resolved_display_target`; without the list it says "subagents".
-        const roster = if (words.target != null or named == null) call.resolved_display_target else null;
-        const raw_target = roster orelse words.target orelse named orelse words.no_agent orelse return null;
-        const target = try text_utils.encodeTerminalSafe(scratch, raw_target, if (roster != null) 96 else 64);
+        const roster = if (words.target != null or named.name == null) call.resolved_display_target else null;
+        const raw_target = roster orelse words.target orelse named.name orelse words.no_agent orelse return null;
+        const target = try text_utils.encodeTerminalSafe(scratch, raw_target, if (roster != null or named.many) 96 else 64);
         const label = switch (state) {
             .active, .pending => try alloc.print("{s} {s}", .{ words.doing, target.bytes }),
             .stopped => |reason| if (std.mem.eql(u8, reason, "Failed"))
@@ -174,6 +174,25 @@ pub fn subagentRoster(alloc: Allocator, call: ToolCall) Allocator.Error!?Subagen
     if (std.mem.eql(u8, action, "wait")) return .working;
     if (std.mem.eql(u8, action, "status") and namedAgent(args, action) == null) return .open;
     return null;
+}
+
+const NamedTarget = struct {
+    name: ?[]const u8 = null,
+    many: bool = false,
+};
+
+fn namedTarget(scratch: Allocator, args: std.json.ObjectMap, action: []const u8) Allocator.Error!NamedTarget {
+    if (namedAgent(args, action)) |agent| return .{ .name = agent, .many = false };
+    if (!std.mem.eql(u8, action, "close")) return .{};
+    const raw_agents = args.get("agents") orelse return .{};
+    if (raw_agents != .array or raw_agents.array.items.len == 0) return .{};
+    var joined: std.ArrayList(u8) = .empty;
+    for (raw_agents.array.items) |item| {
+        if (item != .string or item.string.len == 0) return .{};
+        if (joined.items.len > 0) try joined.appendSlice(scratch, ", ");
+        try joined.appendSlice(scratch, item.string);
+    }
+    return .{ .name = joined.items, .many = true };
 }
 
 /// The `agent` a `subagent` call of `action` names, or null. The decoder reads
@@ -1274,12 +1293,27 @@ pub fn formatShortSafeTarget(alloc: Allocator, input: ToolActionInput) ![]const 
         call.resolved_display_target orelse
         tool_dispatch.presentationLabelValue(presentation, args) orelse
         "";
+    const abbreviated = abbreviateWorkspacePath(input.workspace_root, value);
     const encoded = try text_utils.encodeTerminalSafe(
         alloc,
-        value,
+        abbreviated,
         max_run_command_activity_bytes,
     );
     return encoded.bytes;
+}
+
+fn abbreviateWorkspacePath(workspace_root_input: []const u8, value: []const u8) []const u8 {
+    var workspace_root_end = workspace_root_input.len;
+    while (workspace_root_end > 1 and workspace_root_input[workspace_root_end - 1] == '/') {
+        workspace_root_end -= 1;
+    }
+    const workspace_root = workspace_root_input[0..workspace_root_end];
+    if (workspace_root.len <= 1 or workspace_root[0] != '/') return value;
+    if (!std.mem.startsWith(u8, value, workspace_root)) return value;
+    if (value.len == workspace_root.len) return ".";
+    if (value[workspace_root.len] != '/') return value;
+    const rel = std.mem.trimStart(u8, value[workspace_root.len..], "/");
+    return if (rel.len > 0) rel else ".";
 }
 
 /// Names an earlier call in the row of a later call that reads its saved
@@ -2201,4 +2235,112 @@ test "saved output sources name commands, paths, URLs, and MCP tools" {
             try std.testing.expect(label == null);
         }
     }
+}
+
+test "batch close rows name every agent in order for active and completed states" {
+    const alloc = std.testing.allocator;
+    const args = "{\"action\":\"close\",\"agents\":[\"a\",\"b\"]}";
+    const active = (try subagentAction(alloc, .{ .id = "c1", .name = "subagent", .arguments_json = args }, .active)).?;
+    defer active.deinit(alloc);
+    try std.testing.expectEqualStrings("closing a, b", active.label);
+
+    const completed = (try subagentAction(alloc, .{ .id = "c2", .name = "subagent", .arguments_json = args }, .completed)).?;
+    defer completed.deinit(alloc);
+    try std.testing.expectEqualStrings("closed a, b", completed.label);
+}
+
+test "formatShortSafeTarget abbreviates workspace paths for file tools and keeps outside paths" {
+    const alloc = std.testing.allocator;
+    const registry = test_builtin_tools.advertisement_set.registry;
+
+    const read_inside = try formatShortSafeTarget(alloc, .{
+        .tool_registry = registry,
+        .call = .{ .id = "r1", .name = "read_file", .arguments_json = "{\"path\":\"/tmp/ws/sub/a.txt\"}" },
+        .workspace_root = "/tmp/ws",
+    });
+    defer alloc.free(read_inside);
+    try std.testing.expectEqualStrings("sub/a.txt", read_inside);
+
+    const write_inside = try formatShortSafeTarget(alloc, .{
+        .tool_registry = registry,
+        .call = .{ .id = "w1", .name = "write_file", .arguments_json = "{\"path\":\"/tmp/ws/b.txt\",\"content\":\"hi\"}" },
+        .workspace_root = "/tmp/ws/",
+    });
+    defer alloc.free(write_inside);
+    try std.testing.expectEqualStrings("b.txt", write_inside);
+
+    const read_root = try formatShortSafeTarget(alloc, .{
+        .tool_registry = registry,
+        .call = .{ .id = "g1", .name = "read_file", .arguments_json = "{\"path\":\"/tmp/ws\"}" },
+        .workspace_root = "/tmp/ws",
+    });
+    defer alloc.free(read_root);
+    try std.testing.expectEqualStrings(".", read_root);
+
+    const sibling = try formatShortSafeTarget(alloc, .{
+        .tool_registry = registry,
+        .call = .{ .id = "r2", .name = "read_file", .arguments_json = "{\"path\":\"/tmp/ws-other/c.txt\"}" },
+        .workspace_root = "/tmp/ws",
+    });
+    defer alloc.free(sibling);
+    try std.testing.expectEqualStrings("/tmp/ws-other/c.txt", sibling);
+
+    const outside = try formatShortSafeTarget(alloc, .{
+        .tool_registry = registry,
+        .call = .{ .id = "r3", .name = "read_file", .arguments_json = "{\"path\":\"/etc/hosts\"}" },
+        .workspace_root = "/tmp/ws",
+    });
+    defer alloc.free(outside);
+    try std.testing.expectEqualStrings("/etc/hosts", outside);
+
+    const safe_read = try formatShortSafeTarget(alloc, .{
+        .tool_registry = registry,
+        .call = .{ .id = "r4", .name = "read_file", .arguments_json = "{\"path\":\"/tmp/ws/dir/\\u001b[2Jfile.txt\"}" },
+        .workspace_root = "/tmp/ws",
+    });
+    defer alloc.free(safe_read);
+    try std.testing.expectEqualStrings("dir/\\x1b[2Jfile.txt", safe_read);
+    try std.testing.expect(safe_read.len <= max_run_command_activity_bytes);
+}
+
+test "formatShortSafeTarget pins long UTF-8 clipping, web_search, and subagent targets" {
+    const alloc = std.testing.allocator;
+    const registry = test_builtin_tools.advertisement_set.registry;
+
+    // Place a 3-byte UTF-8 character across byte 117 (120 - "..." = 117) so
+    // clipping must fall back before that codepoint rather than splitting it.
+    const prefix: [115]u8 = @splat('a');
+    const long_path = prefix ++ "\u{2603}tail.txt".*;
+    const long_args = try alloc.print("{{\"path\":\"{s}\"}}", .{&long_path});
+    defer alloc.free(long_args);
+    const clipped = try formatShortSafeTarget(alloc, .{
+        .tool_registry = registry,
+        .call = .{ .id = "long1", .name = "read_file", .arguments_json = long_args },
+        .workspace_root = "/tmp/ws",
+    });
+    defer alloc.free(clipped);
+    try std.testing.expect(clipped.len <= max_run_command_activity_bytes);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(clipped));
+    try std.testing.expect(std.mem.endsWith(u8, clipped, "..."));
+    try std.testing.expectEqualStrings(&(prefix ++ "...".*), clipped);
+
+    const search_target = try formatShortSafeTarget(alloc, .{
+        .tool_registry = registry,
+        .call = .{ .id = "ws1", .name = "web_search", .arguments_json = "{\"query\":\"zig 0.17 release notes\"}" },
+        .workspace_root = "/tmp/ws",
+    });
+    defer alloc.free(search_target);
+    try std.testing.expectEqualStrings("zig 0.17 release notes", search_target);
+
+    const subagent_target = try formatShortSafeTarget(alloc, .{
+        .tool_registry = registry,
+        .call = .{
+            .id = "sa1",
+            .name = "subagent",
+            .arguments_json = "{\"request\":{\"action\":\"message\",\"agent\":\"helper\",\"message\":\"check tests\"}}",
+        },
+        .workspace_root = "/tmp/ws",
+    });
+    defer alloc.free(subagent_target);
+    try std.testing.expectEqualStrings("· check tests", subagent_target);
 }
