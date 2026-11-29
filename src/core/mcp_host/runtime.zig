@@ -584,7 +584,7 @@ pub const Runtime = struct {
 
     const PinTracker = if (build_options.libfx) struct {
         fn deinit(_: *@This(), _: Allocator) void {}
-        fn releaseAll(_: *@This(), _: Allocator) void {}
+        fn releaseAll(_: *@This(), _: Allocator, _: bool) void {}
         fn onSlotDestroyed(_: *@This(), _: Allocator, _: u64) void {}
         fn prepare(_: *@This(), _: Allocator, _: std.Io, _: ModPinsArg, _: ModsRootArg, _: []mcp.engine.Config, _: []const usize, _: []const config.Server, _: ?*const mcp.engine.Engine) !void {}
         fn rollback(_: *@This(), _: Allocator) void {}
@@ -620,9 +620,9 @@ pub const Runtime = struct {
             pt.* = .{};
         }
 
-        fn releaseAll(pt: *@This(), gpa: Allocator) void {
+        fn releaseAll(pt: *@This(), gpa: Allocator, collect: bool) void {
             for (pt.held_versions.items) |*hv| hv.in_list = false;
-            pt.sweepUnused(gpa, false);
+            pt.sweepUnused(gpa, collect);
         }
 
         fn prepare(
@@ -2703,7 +2703,11 @@ pub const Runtime = struct {
         // Before the engine: the adapter's reader thread wakes it.
         if (r.shared) |*s| s.deinit();
         r.engine.deinit();
-        r.pin_tracker.releaseAll(r.gpa);
+        // A retired host was replaced while fx may stay running (including when
+        // loadHost returns null for zero servers), so collect its dropped mod
+        // versions once its servers stop (`tests/tla/mods/ModServe.tla`
+        // RemovedVersionsGo, `tests/tla/mcp_host/HostSwap.tla` Destroyed).
+        r.pin_tracker.releaseAll(r.gpa, r.retired.load(.acquire));
     }
 
     /// Rebuilds the status snapshot from the engine.

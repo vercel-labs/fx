@@ -272,7 +272,8 @@ fn runReader(
         .mod_pins = null,
         .mods_root = if (use_cleanup) root_path else null,
     });
-    defer rt.deinit();
+    var rt_alive = true;
+    defer if (rt_alive) rt.deinit();
 
     var current_token: ?[pins.token_hex_bytes]u8 = null;
 
@@ -397,6 +398,22 @@ fn runReader(
             defer arena_state.deinit();
             _ = try rt.statuses(arena_state.allocator());
             try out.writeAll("swept\n");
+            try out.flush();
+        } else if (std.mem.eql(u8, cmd, "retire_stop")) {
+            if (call_thread) |t| {
+                t.join();
+                call_thread = null;
+            }
+            if (call_job) |j| {
+                j.deinit();
+                call_job = null;
+            }
+            if (rt_alive) {
+                rt.retire();
+                rt.deinit();
+                rt_alive = false;
+            }
+            try out.writeAll("retired\n");
             try out.flush();
         } else if (std.mem.eql(u8, cmd, "quit")) {
             break;

@@ -261,37 +261,12 @@ pub fn loadHost(
     var inherited = try io_mod.cloneEnvironMap(alloc);
     defer inherited.deinit();
     try composeHostConfigs(alloc, &loaded, &.{}, &inherited);
-    // A host with no servers still carries the notes saying why.
-    if (loaded.configs.items.len == 0 and loaded.diagnostics.items.len == 0) {
-        if (extras.reuse) |h| {
-            // Drop a replaced host's mod-version pins with normal cleanup before
-            // `replaceHost(null)` destroys it (`tests/tla/mods/ModServe.tla` RemovedVersionsGo).
-            var cloned_pins: if (build_options.libfx) struct {} else ?mods_mod.ModPins = if (build_options.libfx) .{} else null;
-            defer if (comptime !build_options.libfx) if (cloned_pins) |*p| p.deinit(h.gpa);
-            const copied_ok = if (comptime !build_options.libfx) blk: {
-                if (loaded.mod_pins) |*p| cloned_pins = p.clone(h.gpa, mods_mod.realModPinsOps()) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => {
-                        debug_trace.logf("mcp", "MCP host empty reload skipped err={s} reason=mod pins not copied", .{@errorName(err)});
-                        break :blk false;
-                    },
-                };
-                break :blk true;
-            } else true;
-            if (copied_ok) {
-                h.reloadWithPins(
-                    &.{},
-                    &inherited,
-                    &.{},
-                    if (build_options.libfx) .{} else if (cloned_pins != null) &cloned_pins.? else null,
-                    if (build_options.libfx) .{} else loaded.mods_root,
-                ) catch |err| {
-                    debug_trace.logf("mcp", "MCP host empty reload skipped err={s}", .{@errorName(err)});
-                };
-            }
-        }
-        return null;
-    }
+    // A host with no servers still carries the notes saying why. Returning null
+    // leaves a reused host alone so `replaceHost(null)` retires it without stopping
+    // leased calls (`tests/tla/mcp_host/HostSwap.tla` NoUseOfStoppedHost); when it
+    // stops after its leases end, `Runtime.shutdown` collects its mod versions
+    // (`tests/tla/mods/ModServe.tla` RemovedVersionsGo).
+    if (loaded.configs.items.len == 0 and loaded.diagnostics.items.len == 0) return null;
     if (extras.reuse) |h| reuse: {
         // Only the servers whose config changed restart. The host owns the
         // notes either way.
@@ -1683,16 +1658,25 @@ test "loadHost reuse when last mod server is removed clears pins so host stop co
     // Remove the mod while its server is running.
     try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.remove(alloc, mods_dir, "alpha"));
 
-    // Reloading with `reuse = h` returns null, retiring the slot and dropping `in_list`
-    // so destroying `h` releases the pin and triggers detached collection.
+    // Reloading with `reuse = h` returns null without closing the reused host's
+    // servers, so an in-flight tool list / call stays alive until `retire` + `destroy`
+    // (`replaceHost(null)` -> `Host.stop`) drops the pin and collects the version.
     const next = try loadHost(alloc, workspace, @import("tools.zig").registry, .{ .reuse = h });
     try std.testing.expect(next == null);
-    h.destroy();
 
     var store_dir = try std.Io.Dir.cwd().openDir(io, store_path, .{ .iterate = true });
     defer store_dir.close(io);
     var pins_dir = try std.Io.Dir.cwd().openDir(io, pins_path, .{ .iterate = true });
     defer pins_dir.close(io);
+
+    // Server still responds while the retired host waits for leases to end.
+    var tools_after = std.heap.ArenaAllocator.init(alloc);
+    defer tools_after.deinit();
+    const res_after = try h.runtime.tools(tools_after.allocator(), "modsrv", null);
+    try std.testing.expect(res_after == .tools);
+
+    h.retire();
+    h.destroy();
 
     var collected = false;
     for (0..100) |_| {

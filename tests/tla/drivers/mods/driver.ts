@@ -188,6 +188,14 @@ const SERVE_MUTANTS: Mutant[] = [
         "    }",
     }],
   },
+  {
+    name: "skips cleanup when a retired host shuts down",
+    patches: [{
+      file: "runtime",
+      target: "        r.pin_tracker.releaseAll(r.gpa, r.retired.load(.acquire));",
+      planted: "        r.pin_tracker.releaseAll(r.gpa, false);",
+    }],
+  },
 ];
 
 function generator(seed: number) {
@@ -1215,6 +1223,7 @@ type CuratedServeScenario =
   | "crash_then_cleanup"
   | "unused_versions_go"
   | "remove_while_serving"
+  | "retire_on_remove"
   | "orphan_sweep_after_crash";
 
 function readServeEvents(logPath: string): ServeServerEvent[] {
@@ -1864,6 +1873,7 @@ function curateServeScenarios(): CuratedServeScenario[] {
     "crash_then_cleanup",
     "unused_versions_go",
     "remove_while_serving",
+    "retire_on_remove",
     "orphan_sweep_after_crash",
   ];
 }
@@ -1927,7 +1937,7 @@ async function runCuratedServeScenarioInner(
     const err1 = await runChangerCmd(changer, `install ${installSrc} ${tokenOf(1)}`);
     if (err1) return `${scenario}: init install failed: ${err1}`;
 
-    const cleanupFlag = (scenario === "unused_versions_go" || scenario === "remove_while_serving") ? "--cleanup" : "--no-cleanup";
+    const cleanupFlag = (scenario === "unused_versions_go" || scenario === "remove_while_serving" || scenario === "retire_on_remove") ? "--cleanup" : "--no-cleanup";
     const reader = new LineProc([labBin, "reader", root, "m", cleanupFlag], labEnv);
     readers.push(reader);
     if ((await reader.readLine(10_000)) !== "ready") return `${scenario}: reader not ready`;
@@ -2009,7 +2019,7 @@ async function runCuratedServeScenarioInner(
     const v1Start = await waitForServeCondition("srv-v1 call_start", () =>
       readServeEvents(logPath).find((e) => e.ev === "call_start" && e.name === "srv-v1"), 5_000);
 
-    if (scenario === "remove_while_serving" || scenario === "orphan_sweep_after_crash") {
+    if (scenario === "remove_while_serving" || scenario === "retire_on_remove" || scenario === "orphan_sweep_after_crash") {
       const rmErr = await runChangerCmd(changer, "remove");
       if (rmErr) return `${scenario}: remove failed: ${rmErr}`;
       if (!inspectDisk(root).present.includes(1)) return `${scenario}: v1 deleted while server still runs`;
@@ -2026,6 +2036,29 @@ async function runCuratedServeScenarioInner(
           return `${scenario}: pin file m-${tokenOf(1)} stayed after collect-uninstalled`;
         }
         await waitForServeCondition("dying srv-v1 killed by helper", () => !pidAlive(v1Start.pid), 4_500);
+        return null;
+      }
+
+      if (scenario === "retire_on_remove") {
+        // Removing the last server swaps out to null without reloading in place:
+        // the server stays open until its active call ends, then retiring shutdown
+        // releases the pin and triggers detached cleanup.
+        rmSync(join(controlDir, "hold-call-v1"), { force: true });
+        rmSync(join(controlDir, "hold-exit-v1"), { force: true });
+        await waitForServeCondition("srv-v1 call_end marker read", () =>
+          readServeEvents(logPath).find((e) => e.ev === "read_ok" && e.name === "srv-v1" && e.phase === "call_end" && e.marker === "1"), 5_000);
+        reader.sendText("wait_call\n");
+        const callRes = await reader.readLine(10_000);
+        if (!callRes?.startsWith("call_done ok:")) return `${scenario}: v1 slow call failed: ${JSON.stringify(callRes)}`;
+        reader.sendText("retire_stop\n");
+        if ((await reader.readLine(10_000)) !== "retired") return `${scenario}: retire_stop failed`;
+        await waitForServeCondition("srv-v1 exit", () => !pidAlive(v1Start.pid), 5_000);
+        await waitForServeCondition("pin v1 release", async () => !(await probePinBusy(1)), 2_000);
+        const pinFile = join(root, ".locks", "pins", `m-${tokenOf(1)}`);
+        await waitForServeCondition("detached cleanup removes v1", () => !inspectDisk(root).present.includes(1) && !existsSync(pinFile), 5_000);
+        reader.sendText("quit\n");
+        const exitCode = await reader.proc.exited;
+        if (exitCode !== 0) return `${scenario}: reader exited ${exitCode}`;
         return null;
       }
 
