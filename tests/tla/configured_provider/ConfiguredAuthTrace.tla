@@ -34,6 +34,7 @@ Ended(r, why) ==
 Do(o) ==
     CASE o.act = "Begin"        -> Begin(o.r)
       [] o.act = "Replay"       -> Replay(o.r)
+      [] o.act = "Collect"      -> Collect(o.r)
       [] o.act = "HelperPrints" -> HelperPrints(IF Design = "a" THEN o.r ELSE o.c)
       [] o.act = "HelperFails"  -> HelperFails(IF Design = "a" THEN o.r ELSE o.c)
       [] o.act = "Deadline"     -> Deadline(IF Design = "a" THEN o.r ELSE o.c)

@@ -22,6 +22,7 @@ const json_depth = @import("../core/shared/json_depth.zig");
 const host_stream_provider = @import("host_stream_provider.zig");
 const open_job = @import("../core/shared/open_job.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
+const url_authority = @import("../core/shared/url_authority.zig");
 const raw_answer_testing = @import("raw_answer_testing.zig");
 const host_transport_testing = @import("host_transport_testing.zig");
 
@@ -488,16 +489,12 @@ const UsageGetOperation = struct {
 pub fn fetchGatewayGetResult(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const u8) !GetResult {
     var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
     defer client.deinit();
-    return fetchGatewayGet(alloc, api_key, path, &client, .any_length);
+    return fetchGatewayGet(alloc, api_key, path, &client);
 }
 
-/// How an open-job GET checks its body against Content-Length.
-const GatewayGetBodyCheck = enum { any_length, whole_body };
-
 /// The GET of `fetchGatewayGetResult`, on `client`, or with no client on an
-/// open job (`fetchOnOpenJob`, or `fetchWholeBodyOnOpenJob` for `.whole_body`).
-/// The check applies to an open job only.
-fn fetchGatewayGet(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const u8, client: ?*std.http.Client, body_check: GatewayGetBodyCheck) !GetResult {
+/// open job, where a body shorter than its Content-Length is `error.HttpBodyCutOff`.
+fn fetchGatewayGet(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const u8, client: ?*std.http.Client) !GetResult {
     const default_url = try alloc.print("{s}{s}", .{ gatewayBaseUrl(), path });
     defer alloc.free(default_url);
     const url = try resolveE2eGatewayUrl(e2e_gateway_credits_url_env, default_url);
@@ -522,13 +519,10 @@ fn fetchGatewayGet(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const
         .response_writer = &out.writer,
         .redirect_behavior = .unhandled,
     };
-    std.debug.assert(client == null or body_check == .any_length);
     const result = if (client) |own|
         try fetchWithClient(own, options)
-    else if (body_check == .whole_body)
-        try fetchWholeBodyOnOpenJob(options)
     else
-        try fetchOnOpenJob(options);
+        try fetchWholeBodyOnOpenJob(options);
 
     return .{
         .status = result.status,
@@ -559,7 +553,7 @@ const GatewayGetOperation = struct {
     path: []const u8,
 
     fn run(self: *@This()) !GetResult {
-        return fetchGatewayGet(self.alloc, self.api_key, self.path, null, .whole_body);
+        return fetchGatewayGet(self.alloc, self.api_key, self.path, null);
     }
 };
 
@@ -3686,6 +3680,7 @@ fn selectE2eGatewayUrl(override_url: ?[]const u8, default_url: []const u8) ![]co
 }
 
 pub fn isLoopbackHttpUrl(url: []const u8) bool {
+    if (url_authority.bracketedAuthorityIsBad(url)) return false;
     const uri = std.Uri.parse(url) catch return false;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") or
         uri.user != null or
@@ -7794,6 +7789,18 @@ test "E2E gateway URL override accepts loopback HTTP only" {
         error.InvalidE2EGatewayUrl,
         selectE2eGatewayUrl("http://127.0.0.1:43123@ai-gateway.vercel.sh/v4/ai/language-model", "https://ai-gateway.vercel.sh/v4/ai/language-model"),
     );
+}
+
+test "E2E gateway URL override refuses a bracketed host with text after it" {
+    // `std.Uri.parse` reads the first as host `[::1]` and port 43123, dropping `evil.test`.
+    for ([_][]const u8{ "http://[::1]evil.test:43123/v1/models", "http://[::1]x:43123/v1/models", "http://[]:43123/v1/models" }) |url| {
+        try std.testing.expectError(
+            error.InvalidE2EGatewayUrl,
+            selectE2eGatewayUrl(url, "https://ai-gateway.vercel.sh/v1/models"),
+        );
+        try std.testing.expect(!isLoopbackHttpUrl(url));
+    }
+    try std.testing.expect(isLoopbackHttpUrl("http://[::1]:43123/v1/models"));
 }
 
 test "StreamResult.deinit frees owned completion fields" {

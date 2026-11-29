@@ -329,11 +329,11 @@ pub fn Runtime(comptime App: type) type {
                             if (!intent.extend_selection and
                                 app.input_runtime.edit_state.selectionRange() == null)
                             {
-                                if (!agent.stream.active and try provider_picker_rt.stepBack(app)) {
+                                if (!composerBorrowedForPicker(app) and !agent.stream.active and try provider_picker_rt.stepBack(app)) {
                                     app.shell.render_requests.request(.footer);
                                     return;
                                 }
-                                if (try completion_rt.stepBackModelPicker(app, agent)) {
+                                if (!paste_rt.catalogMenuOwnsComposer(app) and try completion_rt.stepBackModelPicker(app, agent)) {
                                     app.shell.render_requests.request(.footer);
                                     return;
                                 }
@@ -678,7 +678,7 @@ pub fn Runtime(comptime App: type) type {
             if (terminalPasteActive(app)) return false;
             if (agent.question_prompt.isActive() or approvalOwnsCurrentSurface(app, agent)) return false;
             if (agentsMenuActive(app) or modelPickerShortcutBlocked(app, agent)) return false;
-            if (modelMenuActive(app) or app.input_runtime.model_picker_draft != null) return false;
+            if (modelMenuActive(app) or modelPickerDraftStashed(app)) return false;
             if (completion_rt.hasModelQuery(app) or app.input_runtime.effort_menu.active or
                 completion_rt.slashCompletionCount(app, agent) > 0) return false;
             return activeCompactCommandMenu(app) == null;
@@ -1725,7 +1725,7 @@ pub fn Runtime(comptime App: type) type {
                     // A Ctrl+P flow's or a card's borrowed composer holds only
                     // a picker query. Submitting it as a prompt or command
                     // would act on the stashed draft's pending images.
-                    if (app.input_runtime.model_picker_draft != null or app.input_runtime.card_model_picker_draft != null) {
+                    if (modelPickerDraftStashed(app)) {
                         debug_trace.logf("input", "submit skipped reason=model_picker_borrows_composer", .{});
                         app.shell.render_requests.request(.footer);
                         return;
@@ -2682,6 +2682,12 @@ pub fn Runtime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
+        /// A Ctrl+P or a card's model picker still holds the composer until
+        /// its draft comes back, even once its query is gone.
+        fn modelPickerDraftStashed(app: *App) bool {
+            return app.input_runtime.model_picker_draft != null or app.input_runtime.card_model_picker_draft != null;
+        }
+
         /// Surfaces that own the keyboard make Ctrl+P a no-op instead of
         /// borrowing a composer they are already using.
         fn modelPickerShortcutBlocked(app: *App, agent: *AppAgent) bool {
@@ -2703,7 +2709,7 @@ pub fn Runtime(comptime App: type) type {
         fn effortCycleShortcutBlocked(app: *App, agent: *AppAgent) bool {
             const reason: []const u8 = if (modelPickerShortcutBlocked(app, agent))
                 "surface_owns_input"
-            else if (modelMenuActive(app) or app.input_runtime.model_picker_draft != null)
+            else if (modelMenuActive(app) or modelPickerDraftStashed(app))
                 "model_picker_open"
             else if (completion_rt.hasModelQuery(app))
                 "model_query"
@@ -4326,6 +4332,13 @@ const RoutingFakeApp = struct {
     upgrade_apply_count: usize = 0,
     upgrade_denied_count: usize = 0,
     suspend_count: usize = 0,
+    mcp: struct {
+        host_menu_active: bool = false,
+
+        pub fn hostMenuActive(self: @This()) bool {
+            return self.host_menu_active;
+        }
+    } = .{},
     workspace_access: app_workspace_runtime.Access = .{},
     clipboard_image_reads: usize = 0,
     clipboard_text: ?[]const u8 = null,
@@ -9210,6 +9223,50 @@ test "B1829 T4: Ctrl+C under /usage with search and pasted block clears pasted_b
     try std.testing.expectEqualStrings("keep my prompt", app.input_runtime.usage_draft.?.edit.input.items);
 }
 
+test "FXC-2023 T3: Left arrow under borrowed composer moves cursor instead of stepping back provider or model picker" {
+    const alloc = std.testing.allocator;
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.instances.agents_menu.open = true;
+        try app.input_runtime.textReplacementState().replace(alloc, "/provider codex ");
+        try app.input_runtime.picker.beginProviderPickerFlow(alloc, "codex", "", .method);
+
+        try feedRoutingBytes(&app, "\x1b[D");
+        try std.testing.expectEqualStrings("/provider codex ", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual("/provider codex ".len - 1, app.input_runtime.edit_state.cursor);
+        try std.testing.expectEqual(picker_state.ProviderPickerStage.method, app.input_runtime.picker.provider_picker_stage);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.input_runtime.help_menu.active = true;
+        try app.input_runtime.textReplacementState().replace(alloc, "/model openai/gpt-5 ");
+        try app.input_runtime.picker.beginModelPickerFlow(alloc, "openai/gpt-5", 0, false, false, .effort);
+
+        try feedRoutingBytes(&app, "\x1b[D");
+        try std.testing.expectEqualStrings("/model openai/gpt-5 ", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual("/model openai/gpt-5 ".len - 1, app.input_runtime.edit_state.cursor);
+        try std.testing.expectEqual(ModelPickerStage.effort, app.input_runtime.picker.model_picker_stage);
+    }
+}
+
+test "FXC-2023 T4: Right arrow under /mcp menu moves cursor without inserting inline slash completion" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.shell.layout.cols = 96;
+    app.mcp.host_menu_active = true;
+
+    try feedRoutingBytes(&app, "explain /he");
+    try std.testing.expectEqualStrings("explain /he", app.input_runtime.edit_state.input.items);
+
+    try feedRoutingBytes(&app, "\x1b[C");
+    try std.testing.expectEqualStrings("explain /he", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual("explain /he".len, app.input_runtime.edit_state.cursor);
+    try std.testing.expect(app.mcp.hostMenuActive());
+}
+
 test "app_input_runtime usage dashboard preserves a stashed draft across search and clears search on Ctrl+C" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
@@ -10832,6 +10889,22 @@ test "app_input_runtime Enter on a typed /model <id> <effort> in a card's model 
     try std.testing.expectEqualStrings(model, app.selected_model.items);
     try std.testing.expect(app.input_runtime.card_model_picker_draft == null);
     try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
+}
+
+test "app_input_runtime a card's model picker keeps Ctrl+T and bound chords out until its draft comes back" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+    app.input_runtime.stashModelPickerDraft();
+    try app.input_runtime.textReplacementState().replace(alloc, "/model ");
+    // Esc dismissed the picker. A subagent's picker keeps the draft set aside
+    // until the next tick settles its target.
+    app.input_runtime.picker.dismissInlinePicker(.model);
+    try std.testing.expect(!input_completion_runtime.CompletionRuntime(RoutingFakeApp).hasModelQuery(&app));
+
+    try std.testing.expect(Runtime(RoutingFakeApp).effortCycleShortcutBlocked(&app, app.agent()));
+    try std.testing.expect(!Runtime(RoutingFakeApp).composerOwnsKeyboard(&app, app.agent()));
 }
 
 test "app_input_runtime Esc over a card's model picker gives the draft back, so the next Enter submits it" {

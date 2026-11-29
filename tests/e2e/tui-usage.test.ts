@@ -848,11 +848,19 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
 
       releaseFail();
-      const restored = await session.waitForPane(
-        (pane) => !pane.includes("tab period") && pane.includes("restore my failed prompt"),
-        5_000,
-      );
-      expect(restored).toContain("restore my failed prompt");
+      const restored = await session.waitForPane((pane) => {
+        if (pane.includes("tab period")) return false;
+        const barLines = pane
+          .split("\n")
+          .map((line) => line.trimEnd())
+          .filter((line) => line.startsWith("┃"));
+        return barLines.length >= 2 && barLines[barLines.length - 1] === "┃ restore my failed prompt";
+      }, 5_000);
+      const barLines = restored
+        .split("\n")
+        .map((line) => line.trimEnd())
+        .filter((line) => line.startsWith("┃"));
+      expect(barLines[barLines.length - 1]).toBe("┃ restore my failed prompt");
     },
     TIMEOUT,
   );
@@ -1063,5 +1071,44 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       expect(afterStraddle).not.toContain("press ctrl+r to retry");
     },
     TIMEOUT * 2,
+  );
+
+  test(
+    "FXC-2023 E2E: Ctrl+D on /usage closes it, restores the draft, and traces reason=ctrl_d",
+    async () => {
+      const { home, env } = start("fx-tui-usage-ctrld-close-", { report: (from) => rows(from) });
+      const fxDir = join(home, ".fx");
+      mkdirSync(fxDir, { recursive: true });
+      writeFileSync(
+        join(fxDir, "settings.json"),
+        JSON.stringify({ session_titles: false, shortcuts: { "ctrl+f": "/usage" } }),
+      );
+      const tracePath = join(home, "trace.log");
+      session = await TmuxSession.create({
+        env: {
+          ...env,
+          AI_GATEWAY_API_KEY: "e2e-usage-key",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "input",
+        },
+      });
+      await session.waitForComposer(TIMEOUT);
+
+      await session.sendLiteralText("keep draft");
+      await session.waitForText("┃ keep draft", TIMEOUT);
+      await session.sendHexBytes(["06"]);
+      await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
+
+      await session.sendHexBytes(["04"]);
+      const closed = await session.waitForPane(
+        (pane) => !pane.includes("Usage 2  today") && pane.includes("┃ keep draft"),
+        5_000,
+      );
+      expect(closed).toContain("┃ keep draft");
+      expect(session.isAlive()).toBe(true);
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("usage menu closed and its query cleared reason=ctrl_d ");
+    },
+    TIMEOUT,
   );
 });
