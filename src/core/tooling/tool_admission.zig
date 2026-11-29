@@ -2810,7 +2810,7 @@ pub fn shellRunRefusal(
     if (fields.profile_user) return "profile applies only to local runs";
     if (fields.tty) return refusal_prefix ++ tty_sandbox_reason;
     if (!try cwdInsideRoot(arena, workspace_root, fields.cwd)) {
-        return try arena.print("{s}a remote run needs a cwd inside the workspace {s}.", .{ refusal_prefix, workspace_root });
+        return try arena.print("{s}a remote run needs a cwd inside the workspace {f}.", .{ refusal_prefix, model_context_encoding.scalar(workspace_root) });
     }
     return null;
 }
@@ -10601,4 +10601,57 @@ test "1998_U2: always on external no-op write survives two rechecks without read
     );
     try std.testing.expectEqual(@as(usize, 2), seq.calls);
     try std.testing.expect(r3.decision.isDenied());
+}
+
+test "remote runner cwd refusal encodes control bytes and quotes in workspace_root and leaves plain roots unchanged" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx_home = try sandboxTestHome(arena, tmp.dir, true);
+    const config = try arena.print("{{\"provider\":[\"{s}/fake-cli\"]}}", .{fx_home});
+    const policy = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, config);
+    defer policy.destroy();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "bad\x1b[31m\x07\n\"ws");
+    try tmp.dir.createDirPath(io_mod.getIo(), "plain-ws");
+    try tmp.dir.createDirPath(io_mod.getIo(), "outside");
+    const bad_repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "bad\x1b[31m\x07\n\"ws");
+    const plain_repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "plain-ws");
+    const outside = try io_mod.dirRealpathAlloc(arena, tmp.dir, "outside");
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.sandbox_policy = policy;
+    input.workspace_root = bad_repo;
+
+    const encoded_refusal = (try shellRunRefusal(
+        arena,
+        policy,
+        bad_repo,
+        "ls",
+        .{ .runner = .remote, .cwd = outside },
+        true,
+    )) orelse return error.TestExpectedRefusal;
+    try std.testing.expect(std.mem.startsWith(u8, encoded_refusal, refusal_prefix ++ "a remote run needs a cwd inside the workspace "));
+    try std.testing.expect(std.mem.findScalar(u8, encoded_refusal, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, encoded_refusal, 0x07) == null);
+    try std.testing.expect(std.mem.findScalar(u8, encoded_refusal, '\n') == null);
+    try std.testing.expect(std.mem.findScalar(u8, encoded_refusal, '"') == null);
+    try std.testing.expect(std.mem.find(u8, encoded_refusal, "bad&#x1b;[31m&#x07;&#x0a;&quot;ws.") != null);
+
+    const plain_refusal = (try shellRunRefusal(
+        arena,
+        policy,
+        plain_repo,
+        "ls",
+        .{ .runner = .remote, .cwd = outside },
+        true,
+    )) orelse return error.TestExpectedRefusal;
+    try std.testing.expectEqualStrings(
+        try arena.print("{s}a remote run needs a cwd inside the workspace {s}.", .{ refusal_prefix, plain_repo }),
+        plain_refusal,
+    );
 }
