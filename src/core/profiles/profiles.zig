@@ -1317,6 +1317,32 @@ test "a pipe named profile.json is found without being opened, so it cannot bloc
     try testing.expect(try found);
 }
 
+test "mod profiles are freed once when completion runs out of memory at any allocation" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestProfile(tmp.dir, "alpha/kept", "{\"description\": \"Alpha kept\"}");
+    try writeTestProfile(tmp.dir, "alpha/clashed", "{\"description\": \"Alpha clash\"}");
+    try writeTestProfile(tmp.dir, "beta/clashed", "{\"description\": \"Beta clash\"}");
+    try writeTestProfile(tmp.dir, "beta/other", "{\"description\": \"Beta other\"}");
+    const mod_roots = [_]ModRoot{
+        .{ .mod_name = "alpha", .dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "alpha") },
+        .{ .mod_name = "beta", .dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "beta") },
+    };
+    const roots: Roots = .{ .mod_roots = &mod_roots };
+    try testing.checkAllAllocationFailures(testing_allocator.no_resize, completionAllocationCase, .{roots});
+}
+
+fn completionAllocationCase(alloc: Allocator, roots: Roots) !void {
+    const result = try listForCompletion(alloc, roots);
+    defer result.deinit(alloc);
+    try testing.expect(findEntry(result.entries, "kept") != null);
+    try testing.expect(findEntry(result.entries, "other") != null);
+    try testing.expect(findEntry(result.entries, "clashed") == null);
+}
+
 fn testParse(arena: Allocator, source: Source, json: []const u8, prompt: []const u8) !Profile {
     var failure: ?[]const u8 = null;
     return parse(arena, "reviewer", source, json, prompt, &failure);
