@@ -224,6 +224,9 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
                 // `OwnerStop`).
                 process_group.stopAll();
                 _ = std.c.raise(signal);
+                // A test's restored handler returns and the test binary goes
+                // on, so later tests must be able to start runs again.
+                if (std_builtin.is_test) process_group.resetStopForTest();
             }
             coordinator_active = false;
             self.installed = false;
