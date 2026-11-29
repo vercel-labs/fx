@@ -488,16 +488,12 @@ const UsageGetOperation = struct {
 pub fn fetchGatewayGetResult(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const u8) !GetResult {
     var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
     defer client.deinit();
-    return fetchGatewayGet(alloc, api_key, path, &client, .any_length);
+    return fetchGatewayGet(alloc, api_key, path, &client);
 }
 
-/// How an open-job GET checks its body against Content-Length.
-const GatewayGetBodyCheck = enum { any_length, whole_body };
-
 /// The GET of `fetchGatewayGetResult`, on `client`, or with no client on an
-/// open job (`fetchOnOpenJob`, or `fetchWholeBodyOnOpenJob` for `.whole_body`).
-/// The check applies to an open job only.
-fn fetchGatewayGet(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const u8, client: ?*std.http.Client, body_check: GatewayGetBodyCheck) !GetResult {
+/// open job, where a body shorter than its Content-Length is `error.HttpBodyCutOff`.
+fn fetchGatewayGet(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const u8, client: ?*std.http.Client) !GetResult {
     const default_url = try alloc.print("{s}{s}", .{ gatewayBaseUrl(), path });
     defer alloc.free(default_url);
     const url = try resolveE2eGatewayUrl(e2e_gateway_credits_url_env, default_url);
@@ -522,13 +518,10 @@ fn fetchGatewayGet(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const
         .response_writer = &out.writer,
         .redirect_behavior = .unhandled,
     };
-    std.debug.assert(client == null or body_check == .any_length);
     const result = if (client) |own|
         try fetchWithClient(own, options)
-    else if (body_check == .whole_body)
-        try fetchWholeBodyOnOpenJob(options)
     else
-        try fetchOnOpenJob(options);
+        try fetchWholeBodyOnOpenJob(options);
 
     return .{
         .status = result.status,
@@ -559,7 +552,7 @@ const GatewayGetOperation = struct {
     path: []const u8,
 
     fn run(self: *@This()) !GetResult {
-        return fetchGatewayGet(self.alloc, self.api_key, self.path, null, .whole_body);
+        return fetchGatewayGet(self.alloc, self.api_key, self.path, null);
     }
 };
 
@@ -717,6 +710,12 @@ fn fetchGatewayJsonAtUrlCore(
 /// than growing memory without bound.
 const max_gateway_json_bytes: usize = 16 * 1024 * 1024;
 
+/// std's zstd decoder asserts that its buffer holds a window and one block.
+const zstd_decompress_buffer_bytes: usize = std.compress.zstd.default_window_len + std.compress.zstd.block_size_max;
+
+/// The zstd decoder peeks up to 2048 bytes of FSE tables from its input, so 64 bytes fails with InputBufferUndersize. Matches decodeGatewayJsonBody.
+const zstd_transfer_buffer_bytes: usize = 64 * 1024;
+
 fn decodeGatewayJsonBody(
     alloc: std.mem.Allocator,
     encoding: std.http.ContentEncoding,
@@ -726,7 +725,7 @@ fn decodeGatewayJsonBody(
     if (encoding == .identity) return readGatewayJsonBody(alloc, raw_reader, max_bytes);
     const decompress_buffer: []u8 = switch (encoding) {
         .identity => unreachable,
-        .zstd => try alloc.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max),
+        .zstd => try alloc.alloc(u8, zstd_decompress_buffer_bytes),
         .deflate, .gzip => try alloc.alloc(u8, std.compress.flate.max_window_len),
         .compress => return error.UnsupportedCompressionMethod,
     };
@@ -3129,15 +3128,18 @@ fn readFetchResponseBody(
 
     const decompress_buffer: []u8 = switch (response.head.content_encoding) {
         .identity => &.{},
-        .zstd => options.decompress_buffer orelse try client_alloc.alloc(u8, std.compress.zstd.default_window_len),
+        .zstd => options.decompress_buffer orelse try client_alloc.alloc(u8, zstd_decompress_buffer_bytes),
         .deflate, .gzip => options.decompress_buffer orelse try client_alloc.alloc(u8, std.compress.flate.max_window_len),
         .compress => return error.UnsupportedCompressionMethod,
     };
     defer if (options.decompress_buffer == null) client_alloc.free(decompress_buffer);
 
-    var transfer_buffer: [64]u8 = undefined;
+    var small_transfer_buffer: [64]u8 = undefined;
+    const zstd_transfer_buffer: ?[]u8 = if (response.head.content_encoding == .zstd) try client_alloc.alloc(u8, zstd_transfer_buffer_bytes) else null;
+    defer if (zstd_transfer_buffer) |buffer| client_alloc.free(buffer);
+    const transfer_buffer: []u8 = zstd_transfer_buffer orelse &small_transfer_buffer;
     var decompress: std.http.Decompress = undefined;
-    const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
+    const reader = response.readerDecompressing(transfer_buffer, &decompress, decompress_buffer);
     const body_len = reader.streamRemaining(response_writer) catch |err| switch (err) {
         error.ReadFailed => {
             if (decompressError(response.head.content_encoding, &decompress)) |decoded| return decoded;
@@ -11765,6 +11767,88 @@ test "fetchWholeBodyOnOpenJob keeps the status of an error answer whose body is 
 test "fetchWholeBodyOnOpenJob accepts a complete chunked answer whose Content-Length is wrong" {
     const result = try fetchOneLoopbackAnswer("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nContent-Length: 4096\r\nConnection: close\r\n\r\nb\r\n{\"data\":[]}\r\n0\r\n\r\n", true);
     try std.testing.expectEqual(std.http.Status.ok, result.status);
+}
+
+test "fetchOnRequest decodes a zstd answer into the caller's writer" {
+    const alloc = std.testing.allocator;
+    // A raw-block zstd frame for {"data":[]}: magic, a single-segment header, then one last raw block.
+    const answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: zstd\r\nContent-Length: 20\r\nConnection: close\r\n\r\n" ++
+        "\x28\xb5\x2f\xfd\x20\x0b\x59\x00\x00{\"data\":[]}";
+    var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+    const url = try server.url(alloc, "/v1/models");
+    defer alloc.free(url);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    const options: std.http.Client.FetchOptions = .{
+        .location = .{ .url = url },
+        .method = .GET,
+        .headers = .{ .accept_encoding = .omit },
+        .redirect_behavior = .unhandled,
+        .response_writer = &out.writer,
+    };
+    var opened = try openRequestOnJob(fetchMethod(options), try fetchUri(options), fetchRequestOptions(options));
+    defer opened.deinit();
+    // std refuses a zstd answer unless the request itself accepts zstd; the Accept-Encoding header alone does not.
+    opened.request.accept_encoding[@backingInt(std.http.ContentEncoding.zstd)] = true;
+    const result = fetchOnRequest(&opened.request, options, false);
+    try server.finish();
+    const fetched = try result;
+    try std.testing.expectEqual(std.http.Status.ok, fetched.status);
+    try std.testing.expectEqualStrings("{\"data\":[]}", out.written());
+}
+
+/// The model count in `zstd_models_multiblock`, which decodes to more than one zstd block.
+const zstd_models_multiblock_count: usize = 3000;
+
+/// `writeZstdModelsMultiblockJson` as zstd 1.5.7 frames it (`zstd -q -c`). Its two
+/// compressed blocks code their sequences with FSE tables, which need more input than 64 bytes.
+const zstd_models_multiblock = @embedFile("fixtures/zstd_models_multiblock.zst");
+
+fn writeZstdModelsMultiblockJson(writer: *std.Io.Writer) !void {
+    try writer.writeAll("{\"object\":\"list\",\"data\":[");
+    for (0..zstd_models_multiblock_count) |index| {
+        if (index > 0) try writer.writeByte(',');
+        try writer.print("{{\"id\":\"fx/model-{d}\",\"object\":\"model\",\"created\":{d},\"owned_by\":\"fx\"}}", .{
+            index % 97,
+            1700000000 + (index % 31) * 86400,
+        });
+    }
+    try writer.writeAll("]}");
+}
+
+test "fetchOnRequest decodes a multi-block zstd answer with FSE tables" {
+    const alloc = std.testing.allocator;
+    const answer = std.fmt.comptimePrint(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: zstd\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+        .{zstd_models_multiblock.len},
+    ) ++ zstd_models_multiblock;
+    var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+    const url = try server.url(alloc, "/v1/models");
+    defer alloc.free(url);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    const options: std.http.Client.FetchOptions = .{
+        .location = .{ .url = url },
+        .method = .GET,
+        .headers = .{ .accept_encoding = .omit },
+        .redirect_behavior = .unhandled,
+        .response_writer = &out.writer,
+    };
+    var opened = try openRequestOnJob(fetchMethod(options), try fetchUri(options), fetchRequestOptions(options));
+    defer opened.deinit();
+    opened.request.accept_encoding[@backingInt(std.http.ContentEncoding.zstd)] = true;
+    const result = fetchOnRequest(&opened.request, options, false);
+    try server.finish();
+    const fetched = try result;
+    try std.testing.expectEqual(std.http.Status.ok, fetched.status);
+
+    var expected: std.Io.Writer.Allocating = .init(alloc);
+    defer expected.deinit();
+    try writeZstdModelsMultiblockJson(&expected.writer);
+    // A body longer than one zstd block proves the answer has more than one block.
+    try std.testing.expect(expected.written().len > std.compress.zstd.block_size_max);
+    try std.testing.expectEqual(expected.written().len, out.written().len);
+    try std.testing.expect(std.mem.eql(u8, expected.written(), out.written()));
 }
 
 test "usage GET reports a 200 body cut inside its Content-Length as cut off" {

@@ -350,6 +350,7 @@ async function launchSandboxSession(
     sandboxTeam?: string;
     sandboxProject?: string;
     lastDestination?: { teamSlug: string; projectName: string };
+    workspaceFxJson?: string;
   } = {},
 ): Promise<string> {
   const root = mkdtempSync(join(tmpdir(), "fx-sandbox-setup-"));
@@ -359,6 +360,9 @@ async function launchSandboxSession(
   const stderrPath = join(root, "stderr.log");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(workspace);
+  if (extras.workspaceFxJson !== undefined) {
+    writeFileSync(join(workspace, ".fx.json"), extras.workspaceFxJson);
+  }
   writeFileSync(
     join(home, ".fx", "settings.json"),
     JSON.stringify({
@@ -1116,6 +1120,64 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         }),
       );
       expect(readFileSync(stderrPath2, "utf8")).toBe("");
+
+      await session!.sendText("/quit");
+      expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "sandbox setup still runs when workspace .fx.json is malformed",
+    async () => {
+      const fxBin = realpathSync(FX_BIN);
+      gateway = startFakeGateway([fakeGatewayFinalText("SANDBOX_SETUP_MALFORMED_FX_OK")]);
+      const stderrPath = await launchSandboxSession(true, {
+        sandboxTeam: "acme",
+        workspaceFxJson: "{not valid json\n",
+      });
+
+      await session!.sendText("/sandbox setup");
+      await session!.waitForReplyAndTurnEnd("SANDBOX_SETUP_MALFORMED_FX_OK", 10_000);
+
+      expect(gateway.requests).toHaveLength(1);
+      expect(gatewayPromptText(gateway.requests[0]!.body)).toContain(
+        sandboxSetupPrompt({ fxBin, sandboxTeam: "acme" }),
+      );
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await session!.sendText("/quit");
+      expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "sandbox setup keeps 256-byte team_slug and 256-byte project_name in Last destination used",
+    async () => {
+      const fxBin = realpathSync(FX_BIN);
+      const longTeam = "t".repeat(256);
+      const longProject = "p".repeat(256);
+      gateway = startFakeGateway([fakeGatewayFinalText("SANDBOX_SETUP_LONG_DEST_OK")]);
+      const stderrPath = await launchSandboxSession(true, {
+        lastDestination: { teamSlug: longTeam, projectName: longProject },
+      });
+
+      await session!.sendText("/sandbox setup");
+      await session!.waitForReplyAndTurnEnd("SANDBOX_SETUP_LONG_DEST_OK", 10_000);
+
+      expect(gateway.requests).toHaveLength(1);
+      const prompt = gatewayPromptText(gateway.requests[0]!.body);
+      expect(prompt).toContain(`- Last destination used: ${longTeam} / ${longProject}`);
+      expect(prompt).toContain(
+        sandboxSetupPrompt({
+          fxBin,
+          lastDestination: { teamSlug: longTeam, projectName: longProject },
+        }),
+      );
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
 
       await session!.sendText("/quit");
       expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
@@ -5377,6 +5439,34 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
       });
       expect(JSON.parse(fake.requests[1]!.body)).toMatchObject({ reasoning: "high" });
       expect(JSON.parse(fake.requests[1]!.body)).not.toHaveProperty("providerOptions.gateway.speed");
+      expect(session.isAlive()).toBe(true);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "custom shortcut ctrl+f to /version between two Esc presses ends the double-Esc clear, so the draft stays",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      writeProfile(fixture.settingsPath, { effort: "high", fast_mode: false, shortcuts: { "ctrl+f": "/version" } });
+      const fake = startFakeGateway([fakeGatewayFinalText("ANSWER_KEPT")], { models: CURRENT_CATALOG });
+      session = await openShell(fixture, fake, CURRENT_FAST);
+
+      await session.sendLiteralText("keep-me");
+      await session.waitForPane((pane) => composerContains(pane, "keep-me"), 5_000);
+
+      // Esc arms the clear for 500 ms.
+      await session.sendHexBytes(["1b"]);
+      await session.waitForText("esc again to clear", 2_000);
+      // The shortcut ends the armed clear at once. Left armed, the hint would
+      // stay until its window runs out, after this wait gives up.
+      await session.sendHexBytes(["06"]);
+      await session.waitForPane((pane) => !pane.includes("esc again to clear"), 300);
+      // So the next Esc arms the clear again and the draft stays.
+      await session.sendHexBytes(["1b"]);
+      const pane = await session.waitForText("esc again to clear", 2_000);
+      expect(composerContains(pane, "keep-me")).toBe(true);
+      expect(fake.requests).toHaveLength(0);
       expect(session.isAlive()).toBe(true);
     },
     TEST_TIMEOUT,

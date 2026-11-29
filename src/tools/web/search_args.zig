@@ -1,4 +1,5 @@
 const std = @import("std");
+const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 
 const Allocator = std.mem.Allocator;
@@ -26,7 +27,7 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
         return .{ .failure = try ctx.allocator.dupe(u8, "web_search arguments must be an object") };
     }
     if (unknownField(parsed.value.object)) |field| {
-        return .{ .failure = try ctx.allocator.print("web_search field \"{s}\" is not supported", .{field}) };
+        return .{ .failure = try ctx.allocator.print("web_search field \"{f}\" is not supported", .{model_context_encoding.scalar(field)}) };
     }
 
     const query_value = parsed.value.object.get("query") orelse {
@@ -256,4 +257,25 @@ test "web_search validation allows one populated filter and one empty filter" {
     defer input.deinit(alloc);
 
     try std.testing.expect((try validate(.{ .allocator = alloc }, input)) == null);
+}
+
+test "web_search decode encodes control bytes and quotes in unsupported field names" {
+    const alloc = std.testing.allocator;
+    const decoded = try decode(.{ .allocator = alloc }, "{\"query\":\"zig\",\"bad\\u001b[31m\\u0007\\n\\\"key\":1}");
+    switch (decoded) {
+        .failure => |body| {
+            defer alloc.free(body);
+            try std.testing.expect(std.mem.findScalar(u8, body, 0x1b) == null);
+            try std.testing.expect(std.mem.findScalar(u8, body, 0x07) == null);
+            try std.testing.expect(std.mem.findScalar(u8, body, '\n') == null);
+            try std.testing.expectEqualStrings(
+                "web_search field \"bad&#x1b;[31m&#x07;&#x0a;&quot;key\" is not supported",
+                body,
+            );
+        },
+        .input => |input| {
+            defer input.deinit(alloc);
+            return error.TestExpectedEqual;
+        },
+    }
 }

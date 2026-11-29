@@ -3772,10 +3772,6 @@ const AcpUnansweredApprovalCheck = struct {
     }
 };
 
-/// Ends a journaled turn in the journal as it ended in the session. One that
-/// failed left no history entry, so its progress is cleared: resuming is for
-/// turns a stopped process left open. Inputs it took and never placed are
-/// settled. `session_alloc` owns the journal's state.
 /// The prompt ends once its whole tree is quiet: each report
 /// or message a subagent sends runs as the session's next turn, and a report
 /// shows on the subagent call that sent the work. A turn
@@ -3908,6 +3904,10 @@ fn runReportTurns(
     }
 }
 
+/// Ends a journaled turn in the journal as it ended in the session. One that
+/// failed left no history entry, so its progress is cleared: resuming is for
+/// turns a stopped process left open. Inputs it took and never placed are
+/// settled. `session_alloc` owns the journal's state.
 fn endJournalTurn(alloc: Allocator, session_alloc: Allocator, session: *server.ActiveSessionState) !void {
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());

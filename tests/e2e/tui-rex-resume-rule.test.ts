@@ -303,7 +303,7 @@ test.skipIf(!tmuxAvailable())(
 
       const files = runFiles(fixture, "second");
       session = await launchFx(fixture, gateway, files, fixture.rexBin);
-      await sendPrompt(session, fixture.home, FIRST_PROMPT, FIRST_ANSWER, 0);
+      await sendPrompt(session, fixture.home, FIRST_PROMPT, FIRST_ANSWER, 1);
       await waitForTrace(files.trace, REJECTED_TRACE);
       await quit(session);
 

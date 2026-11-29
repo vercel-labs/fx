@@ -53,7 +53,8 @@ OPTIMIZE_FLAGS = (
 # them, so a skip fails the step.
 REQUIRED_PASSES = ("zero-fill-globals", "compact-error-names")
 
-# CI gives `zig build test`, compile included, 1,500 seconds.
+# This bounds only the run of the prebuilt test binary, which takes about
+# six minutes in CI, so it stays well under CI's limit for compile and run.
 RUN_TIMEOUT_S = 1500
 # The runner prints a line per test, about 1.2 MB in all, past run_checked's
 # default capture, and the retry names failures from the whole log.
