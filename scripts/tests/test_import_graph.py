@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -113,6 +114,23 @@ class ImportGraphTests(unittest.TestCase):
             ]
         )
         self.assertEqual(["b.zig", "d.zig", "f.zig", "i.zig"], list(import_targets(text)))
+
+    def test_a_long_open_call_or_a_line_of_many_calls_reads_fast(self) -> None:
+        # A linear read takes well under 0.1 s for each; reading the call again
+        # for each new line took 35 s for the 100,000 blank lines.
+        cases = {
+            "an open call and 100,000 blank lines": ("const a = @import(\n" + "\n" * 100_000, []),
+            "an open call and 100,000 comment lines": ("const a = @import(\n" + "    // a comment\n" * 100_000, []),
+            "a call closed after 100,000 blank lines": ("const a = @import(\n" + "\n" * 100_000 + '"a.zig")\n', ["a.zig"]),
+            "an open string and 100,000 blank lines": ('const a = @import("' + "a" * 10_000 + "\n" * 100_000, []),
+            "1,000 calls on one line": ('const a = @import("a.zig");' * 1_000 + "\n", ["a.zig"] * 1_000),
+            "1,000 open calls on one line": ("@import(" * 1_000 + "\n", []),
+        }
+        for name, (text, targets) in cases.items():
+            with self.subTest(name):
+                start = time.perf_counter()
+                self.assertEqual(targets, list(import_targets(text)))
+                self.assertLess(time.perf_counter() - start, 0.5)
 
     def test_the_real_imports_over_several_lines_are_edges(self) -> None:
         target = "src/core/execution/process_provider.zig"
