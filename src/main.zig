@@ -6140,6 +6140,7 @@ test {
     _ = @import("core/auth/subscription_session.zig");
     _ = @import("core/auth/browser_callback.zig");
     _ = @import("core/shared/testing_allocator.zig");
+    _ = @import("core/shared/testing_threads.zig");
     _ = @import("core/workspace/file_index.zig");
     _ = @import("core/workspace/workspace_capture.zig");
     _ = @import("core/workspace/capture_store.zig");
