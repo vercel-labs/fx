@@ -1,7 +1,8 @@
 """Read fx's Zig import graph and report where libfx crosses into the CLI side.
 
 Reads every relative `@import("....zig")` under `src/`, outside comments and
-multiline strings, resolves it against the importing file's folder, and keeps
+multiline strings, also one that zig fmt writes over several lines or with a
+trailing comma, resolves it against the importing file's folder, and keeps
 the edges whose target exists. It prints one JSON document:
 
   files      every .zig file under src/
@@ -45,7 +46,12 @@ DOORS = {
     "src/core/session_manager": "src/core/session_manager/api.zig",
     "src/core/workspace_trust": "src/core/workspace_trust/workspace_trust.zig",
 }
-IMPORT_PATTERN = re.compile(r'@import\("([^"]+\.zig)"\)')
+IMPORT_PATTERN = re.compile(r'@import\s*\(\s*"([^"\\\n]+\.zig)"\s*,?\s*\)')
+# The start of an @import call whose end is on a later line.
+IMPORT_PREFIX = re.compile(r'@import\s*(?:\(\s*(?:"[^"\\\n]*(?:"\s*(?:,\s*)?)?)?)?')
+# A string or char literal, which is kept so that a // or \\ in it starts no
+# comment, or a // comment or a \\ multiline string line, which is dropped.
+LITERAL_OR_COMMENT = re.compile(r'("(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\')|//[^\n]*|\\\\[^\n]*')
 
 Edge = tuple[str, str]
 
@@ -61,33 +67,36 @@ def module_of(path: str) -> str | None:
     return None
 
 
-def code_part(line: str) -> str:
-    """The line up to its `//` comment or `\\\\` multiline string, if any."""
-    quote = ""
-    index = 0
-    while index < len(line):
-        char = line[index]
-        if quote:
-            if char == "\\":
-                index += 1
-            elif char == quote:
-                quote = ""
-        elif line.startswith("//", index) or line.startswith("\\\\", index):
-            return line[:index]
-        elif char in "\"'":
-            quote = char
-        index += 1
-    return line
+def code_text(line: str) -> str:
+    """The line without its `//` comment or `\\\\` multiline string."""
+    return LITERAL_OR_COMMENT.sub(r"\1", line)
+
+
+def line_end(text: str, start: int) -> int:
+    end = text.find("\n", start)
+    return len(text) if end < 0 else end
 
 
 def import_targets(text: str) -> Iterator[str]:
-    for line in text.splitlines():
-        # code_part reads a line one character at a time, so skip the lines
-        # that cannot hold an import.
-        if "@import(" not in line:
-            continue
-        for match in IMPORT_PATTERN.finditer(code_part(line)):
-            yield match.group(1)
+    # A comment, string, or char literal never spans lines in Zig, so only the
+    # lines of an @import call need their comments dropped. A call that goes
+    # on, as zig fmt writes a long one, takes its next lines one at a time
+    # until it either matches or can no longer match.
+    start = text.find("@import")
+    while start >= 0:
+        first = text.rfind("\n", 0, start) + 1
+        end = line_end(text, start)
+        code = code_text(text[first:end])
+        if code.startswith("@import", start - first):
+            call = code[start - first :]
+            while not IMPORT_PATTERN.match(call) and end < len(text) and IMPORT_PREFIX.fullmatch(call):
+                next_end = line_end(text, end + 1)
+                call += "\n" + code_text(text[end + 1 : next_end])
+                end = next_end
+            match = IMPORT_PATTERN.match(call)
+            if match:
+                yield match.group(1)
+        start = text.find("@import", start + 1)
 
 
 def zig_files(repo_root: pathlib.Path) -> list[str]:

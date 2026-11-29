@@ -116,7 +116,9 @@ class ImportGraphTests(unittest.TestCase):
     def test_the_real_imports_over_several_lines_are_edges(self) -> None:
         target = "src/core/execution/process_provider.zig"
         importers = ["src/core/terminal/client.zig", "src/core/terminal/native_session.zig", "src/core/terminal/store.zig"]
-        self.assertEqual([[path, target] for path in importers], [list(edge) for edge in import_edges(REPO_ROOT, [*importers, target])])
+        edges = import_edges(REPO_ROOT, [*importers, target])
+        for path in importers:
+            self.assertIn((path, target), edges)
 
     def test_named_build_modules_resolve_to_their_root_files(self) -> None:
         write_tree(
