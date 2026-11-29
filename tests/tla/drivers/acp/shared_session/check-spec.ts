@@ -140,6 +140,13 @@ const MUTANTS: Mutant[] = [
     expect: "NoWaitingWithoutOpenClient",
   },
   {
+    id: "last-close-keeps-turn",
+    note: "the last client to close the session during a turn decides the waiting request but leaves the turn running",
+    from: `          /\\ turn' = IF stops THEN None ELSE turn`,
+    to: `          /\\ turn' = turn`,
+    expect: "NoTurnWithoutOpenClient",
+  },
+  {
     id: "roster-to-closed-client",
     note: "fx sends the list of clients to a client that closed the session",
     from: `RosterOut(c, now) == IF Rules /\\ now[c] THEN`,
