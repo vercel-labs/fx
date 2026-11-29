@@ -109,9 +109,10 @@ Fork(c, i) ==
 
 \* _sh.fx/session/rewind before prompt i, from client c. Its response comes
 \* after every message fx wrote before it, so the client acts on it once it
-\* has read them.
+\* has read them. A client that has read a history_replaced notice loads the
+\* session again before it rewinds, so a rewind never starts from a stale copy.
 Rewind(c, i) ==
-    /\ open[c] /\ chan[c] = <<>> /\ rewinds < MaxRewinds /\ i \in 1..Len(log)
+    /\ open[c] /\ chan[c] = <<>> /\ ~stale[c] /\ rewinds < MaxRewinds /\ i \in 1..Len(log)
     /\ IF ~Rules
        THEN /\ flags' = flags \cup {"rewind_refused"}
             /\ UNCHANGED <<log, gen, rw, rewinds, copy, pos, chan>>

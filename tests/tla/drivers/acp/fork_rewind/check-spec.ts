@@ -106,8 +106,8 @@ const MUTANTS: Mutant[] = [
   {
     id: "rewind-refused",
     note: "_sh.fx/session/rewind is refused, as today",
-    from: `    /\\ open[c] /\\ chan[c] = <<>> /\\ rewinds < MaxRewinds /\\ i \\in 1..Len(log)\n    /\\ IF ~Rules`,
-    to: `    /\\ open[c] /\\ chan[c] = <<>> /\\ rewinds < MaxRewinds /\\ i \\in 1..Len(log)\n    /\\ IF TRUE`,
+    from: `    /\\ open[c] /\\ chan[c] = <<>> /\\ ~stale[c] /\\ rewinds < MaxRewinds /\\ i \\in 1..Len(log)\n    /\\ IF ~Rules`,
+    to: `    /\\ open[c] /\\ chan[c] = <<>> /\\ ~stale[c] /\\ rewinds < MaxRewinds /\\ i \\in 1..Len(log)\n    /\\ IF TRUE`,
     expect: "RewindAvailable",
   },
 ];
