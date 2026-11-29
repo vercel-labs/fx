@@ -1,52 +1,48 @@
 ------------------------------ MODULE AskWait ------------------------------
 (***************************************************************************)
-(* `fx tool ask`, sent by a bash program through the tool bridge. This is  *)
+(* `fx tool ask`, sent by a bash program through the tool bridge, together *)
+(* with an MCP elicitation (`fx mcp call`) in the same program. This is    *)
 (* the design for slice 8, built in src/core/tool_bridge/bridge.zig (the   *)
-(* prompt lock) and src/core/tooling/tool_runtime.zig (runBridgeAsk and    *)
-(* QuestionWatch). tests/tla/drivers/tool_bridge/ walks every distinct     *)
-(* step on the real code, checks recorded traces against TraceAskWait.tla, *)
-(* and catches both planted bugs in ask-mutations.json.                    *)
+(* prompt lock), src/core/tooling/tool_runtime.zig (runBridgeAsk and       *)
+(* QuestionWatch), src/core/app/app_agent_runtime.zig (DeadlineWatch), and *)
+(* src/core/agent/worker_runtime.zig (the serialized question slot and     *)
+(* per-request tickets). tests/tla/drivers/tool_bridge/ walks every        *)
+(* distinct step on the real code, checks recorded traces against          *)
+(* TraceAskWait.tla, and catches all planted bugs in ask-mutations.json.   *)
 (*                                                                         *)
 (* A question opens in the session's one question slot                     *)
-(* (`worker_runtime.zig` `requestQuestionBatchAnswerBlockingWithSource`,   *)
-(* which asserts that the slot is free). So a bridged question takes the   *)
-(* bridge's prompt lock and holds it until the question ends: permission   *)
-(* prompts and questions show one at a time, and a second `ask` from the   *)
-(* same program waits in line. A request that waits for the lock waits     *)
-(* without a cancel, as a permission check does (`lockUncancelable`): once *)
-(* it gets the lock, it gives up if its program is gone. The model has one *)
-(* program; a request of another program, such as a subagent's, also waits *)
-(* for this program's open question, as permission requests already do.    *)
+(* (`worker_runtime.zig` `requestQuestionBatchAnswerBlockingWithTicket`),  *)
+(* which serializes callers with `worker_cond`: a request that finds the   *)
+(* slot taken waits on its ticket until the slot frees or its ticket is    *)
+(* cancelled. `fx tool ask` still holds `bridge.prompt` (`lock`) across    *)
+(* the request so permission prompts and ask prompts stay one at a time,   *)
+(* while an MCP elicitation enters the slot without holding `bridge.prompt`*)
+(* (`ElicitReqs`).                                                         *)
 (*                                                                         *)
-(* The program can exit or be killed at any step; its socket then closes.  *)
-(* A question whose program is gone is withdrawn at once, by a watch on    *)
-(* the request's cancel flag that calls `cancelPendingQuestionBatch`, the  *)
-(* call that already ends an MCP elicitation at its deadline. Its answer   *)
-(* would reach no one. A permission prompt keeps the bridge's recorded     *)
-(* rule (it stays until answered, and its answer runs nothing); ToolEdit   *)
-(* models that.                                                            *)
-(*                                                                         *)
-(* Esc on a question cancels the turn, so fx stops the program. A host     *)
-(* with no question UI (`fx ask`, ACP) refuses at once. After the first    *)
-(* bash call yields, the bridge is gone, and a request is refused at once. *)
-(* The bash call returns only after the bridge's requests have ended.      *)
+(* Each request carries its own ticket: QuestionWatch and DeadlineWatch    *)
+(* call `cancelQuestionTicket(ticket)` so cancelling or timing out one     *)
+(* request never ends another request's shown question. The UI's Esc still *)
+(* cancels the shown question (`cancelPendingQuestionBatch`).              *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS
-    Reqs,         \* the program's `fx tool ask` clients, such as {1, 2}
+    AskReqs,      \* `fx tool ask` clients that hold `bridge.prompt`, such as {1, 2}
+    ElicitReqs,   \* MCP elicitation clients without `bridge.prompt`, such as {3}
     MaxPrograms,  \* how many programs the model may run
     Mutation      \* "none", or one planted defect that check.sh names
+
+Reqs == AskReqs \cup ElicitReqs
 
 VARIABLES
     prog,      \* the last program: "none", "running", or "gone"
     programs,  \* programs started so far
     ui,        \* the host can show a question (the TUI); FALSE for fx ask and ACP
     bash,      \* the model's bash call: "idle", "first", or "yielded"
-    req,       \* each client's request: "none", "queued", "shown", or "done"
-    lock,      \* the bridge's prompt lock: 0, or the request that holds it
+    req,       \* each request: "none", "queued", "slot_wait", "shown", or "done"
+    lock,      \* the bridge's prompt lock: 0, or the AskReq that holds it
     slot,      \* the session's question slot: 0, or the request it shows
-    crashed,   \* a question was put into a full slot, so the assert fired
+    crashed,   \* a question was put into a full slot without waiting, so assert fired
     asked,     \* questions that the last program showed
     told       \* what each request told its client
 
@@ -68,19 +64,41 @@ Init ==
 
 Inside == bash \in {"first", "yielded"}
 
-Open(r) == req[r] \in {"queued", "shown"}
+Open(r) == req[r] \in {"queued", "slot_wait", "shown"}
 
 NoneOpen == \A r \in Reqs : ~Open(r)
 
-\* Ends request r with what it tells its client, and frees what it held.
+InSlot(r) == req[r] \in {"slot_wait", "shown"}
+
+WaitersAfter(removed) == {w \in Reqs : w # removed /\ req[w] = "slot_wait"}
+
+NextWaiter(removed) ==
+    CHOOSE w \in WaitersAfter(removed) : \A u \in WaitersAfter(removed) : w <= u
+
+\* Ends request r with what it tells its client. If r held the slot and another
+\* request is waiting on `worker_cond`, that waiter enters the slot at once.
 End(r, what) ==
-    /\ req' = [req EXCEPT ![r] = "done"]
     /\ told' = [told EXCEPT ![r] = what]
     /\ lock' = IF lock = r THEN NoReq ELSE lock
-    /\ slot' = IF slot = r THEN NoReq ELSE slot
+    /\ IF slot = r /\ WaitersAfter(r) # {}
+       THEN LET w == NextWaiter(r)
+            IN /\ req' = [req EXCEPT ![r] = "done", ![w] = "shown"]
+               /\ slot' = w
+               /\ asked' = asked + 1
+       ELSE /\ req' = [req EXCEPT ![r] = "done"]
+            /\ slot' = IF slot = r THEN NoReq ELSE slot
+            /\ UNCHANGED asked
 
-\* The model calls bash with a new program. The bridge's requests for the
-\* last program must have ended first, because the call tears that bridge down.
+\* Under Mutation = "withdraw-any", a cancel by waiter r cancels whoever holds
+\* `slot` instead, freeing the slot so r enters it.
+StealCancel(q, r) ==
+    /\ told' = [told EXCEPT ![q] = "withdrawn"]
+    /\ lock' = IF lock = q THEN NoReq ELSE lock
+    /\ req' = [req EXCEPT ![q] = "done", ![r] = "shown"]
+    /\ slot' = r
+    /\ asked' = asked + 1
+
+\* The model calls bash with a new program.
 Run ==
     /\ bash = "idle"
     /\ prog # "running"
@@ -93,8 +111,7 @@ Run ==
     /\ asked' = 0
     /\ UNCHANGED <<ui, lock, slot, crashed>>
 
-\* The yield time passes. A bridge request that is open holds the first call
-\* (`managed_execution.zig` `yield_hold`). After the yield the bridge is gone.
+\* The yield time passes. An open bridge request holds the first call.
 Yield ==
     /\ bash = "first"
     /\ prog = "running"
@@ -116,91 +133,104 @@ Gone ==
     /\ prog' = "gone"
     /\ UNCHANGED <<programs, ui, bash, req, lock, slot, crashed, asked, told>>
 
-\* The lock is free for a request when no question holds it. The planted bug
-\* admission-lock-only holds the lock only for the permission check, as the
-\* bridge did before slice 8, so a question never waits for it.
 LockFree == lock = NoReq \/ Mutation = "admission-lock-only"
 
-\* Request r takes the lock and shows its question in the session's question
-\* slot. A full slot fires the assert.
-ShowNow(r) ==
-    /\ lock' = IF Mutation = "admission-lock-only" THEN lock ELSE r
-    /\ IF slot = NoReq
-       THEN slot' = r /\ crashed' = crashed
-       ELSE slot' = slot /\ crashed' = TRUE
-    /\ req' = [req EXCEPT ![r] = "shown"]
-    /\ asked' = asked + 1
+\* Request r enters the worker's question slot. If the slot is taken, it waits
+\* on `worker_cond` (`"slot_wait"`), unless `slot-no-wait` asserts and crashes.
+EnterSlot(r) ==
+    IF slot = NoReq
+    THEN /\ slot' = r
+         /\ req' = [req EXCEPT ![r] = "shown"]
+         /\ asked' = asked + 1
+         /\ crashed' = crashed
+    ELSE IF Mutation = "slot-no-wait"
+         THEN /\ slot' = slot
+              /\ req' = [req EXCEPT ![r] = "shown"]
+              /\ asked' = asked + 1
+              /\ crashed' = TRUE
+         ELSE /\ slot' = slot
+              /\ req' = [req EXCEPT ![r] = "slot_wait"]
+              /\ UNCHANGED <<asked, crashed>>
 
-\* Client r sends `fx tool ask`. After the first call yielded, no bridge is
-\* there (exit 3). A host with no question UI refuses at once (exit 6). With
-\* the lock free, the request takes it and its question opens in this step:
-\* the bridge takes the lock right after it admits the request, with nothing
-\* between (`bridge.zig` `serve`). Else the request waits for the lock.
+\* Client r sends `fx tool ask` (AskReqs, takes bridge.prompt) or `fx mcp call`
+\* elicitation (ElicitReqs, enters slot directly without bridge.prompt).
 Send(r) ==
     /\ prog = "running"
     /\ req[r] = "none"
     /\ \/ /\ bash # "first"
           /\ End(r, "unavailable")
-          /\ UNCHANGED <<crashed, asked>>
+          /\ UNCHANGED crashed
        \/ /\ bash = "first" /\ ~ui
           /\ End(r, "no-ui")
-          /\ UNCHANGED <<crashed, asked>>
-       \/ /\ bash = "first" /\ ui /\ LockFree
-          /\ ShowNow(r)
+          /\ UNCHANGED crashed
+       \/ /\ bash = "first" /\ ui /\ r \in AskReqs /\ LockFree
+          /\ lock' = IF Mutation = "admission-lock-only" THEN lock ELSE r
+          /\ EnterSlot(r)
           /\ UNCHANGED told
-       \/ /\ bash = "first" /\ ui /\ ~LockFree
+       \/ /\ bash = "first" /\ ui /\ r \in AskReqs /\ ~LockFree
           /\ req' = [req EXCEPT ![r] = "queued"]
           /\ UNCHANGED <<told, lock, slot, crashed, asked>>
+       \/ /\ bash = "first" /\ ui /\ r \in ElicitReqs
+          /\ EnterSlot(r)
+          /\ UNCHANGED <<lock, told>>
     /\ UNCHANGED <<prog, programs, ui, bash>>
 
-\* A queued request takes the lock once it is free, and its question opens.
+\* A queued AskReq takes `bridge.prompt` once it is free and enters the slot.
 Show(r) ==
+    /\ r \in AskReqs
     /\ req[r] = "queued"
     /\ prog = "running"
     /\ LockFree
-    /\ ShowNow(r)
+    /\ lock' = IF Mutation = "admission-lock-only" THEN lock ELSE r
+    /\ EnterSlot(r)
     /\ UNCHANGED <<prog, programs, ui, bash, told>>
 
-\* A queued request whose program is gone gives up without a prompt. Its wait
-\* for the lock has no cancel, so it gives up only once the lock is free.
+\* A queued AskReq whose program is gone gives up without entering the slot.
 GiveUp(r) ==
+    /\ r \in AskReqs
     /\ req[r] = "queued"
     /\ prog = "gone"
     /\ lock = NoReq
     /\ End(r, "gave-up")
-    /\ UNCHANGED <<prog, programs, ui, bash, crashed, asked>>
+    /\ UNCHANGED <<prog, programs, ui, bash, crashed>>
 
-\* The person answers a question on screen. The answer reaches the client if
-\* its program still runs; else it reaches no one, and nothing runs.
+\* The person answers the question on screen.
 Answer(r) ==
     /\ req[r] = "shown"
     /\ End(r, "answer")
-    /\ UNCHANGED <<prog, programs, ui, bash, crashed, asked>>
+    /\ UNCHANGED <<prog, programs, ui, bash, crashed>>
 
-\* The person presses Esc on a question. That cancels the turn, so fx stops
-\* the program.
+\* The person presses Esc on the question on screen. That cancels the turn.
 Esc(r) ==
     /\ req[r] = "shown"
     /\ End(r, "esc")
     /\ prog' = IF prog = "running" THEN "gone" ELSE prog
-    /\ UNCHANGED <<programs, ui, bash, crashed, asked>>
+    /\ UNCHANGED <<programs, ui, bash, crashed>>
 
-\* The watch sees that the request's program is gone and withdraws its
-\* question. The planted bug watch-off removes the watch, so the question
-\* stays until the person answers it.
+\* QuestionWatch or DeadlineWatch withdraws r's ticket once its program is gone.
 Withdraw(r) ==
-    /\ req[r] = "shown"
+    /\ req[r] \in {"shown", "slot_wait"}
     /\ prog = "gone"
     /\ Mutation # "watch-off"
-    /\ End(r, "withdrawn")
-    /\ UNCHANGED <<prog, programs, ui, bash, crashed, asked>>
+    /\ IF Mutation = "withdraw-any" /\ slot # NoReq /\ slot # r
+       THEN StealCancel(slot, r)
+       ELSE End(r, "withdrawn")
+    /\ UNCHANGED <<prog, programs, ui, bash, crashed>>
+
+\* DeadlineWatch times out an MCP elicitation while the program runs.
+Timeout(r) ==
+    /\ r \in ElicitReqs
+    /\ req[r] \in {"shown", "slot_wait"}
+    /\ prog = "running"
+    /\ IF Mutation = "withdraw-any" /\ slot # NoReq /\ slot # r
+       THEN StealCancel(slot, r)
+       ELSE End(r, "timed-out")
+    /\ UNCHANGED <<prog, programs, ui, bash, crashed>>
 
 Next ==
     \/ Run \/ Yield \/ Return \/ Gone
-    \/ \E r \in Reqs : Send(r) \/ Show(r) \/ GiveUp(r) \/ Answer(r) \/ Esc(r) \/ Withdraw(r)
+    \/ \E r \in Reqs : Send(r) \/ Show(r) \/ GiveUp(r) \/ Answer(r) \/ Esc(r) \/ Withdraw(r) \/ Timeout(r)
 
-\* fx withdraws, gives up, and returns. The person, the program, and the model
-\* are not forced: a person may never answer, and a program may never exit.
 Spec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(Return)
@@ -214,22 +244,27 @@ TypeOK ==
     /\ programs \in 0..MaxPrograms
     /\ ui \in BOOLEAN
     /\ bash \in {"idle", "first", "yielded"}
-    /\ req \in [Reqs -> {"none", "queued", "shown", "done"}]
-    /\ lock \in Reqs \cup {NoReq}
+    /\ req \in [Reqs -> {"none", "queued", "slot_wait", "shown", "done"}]
+    /\ lock \in AskReqs \cup {NoReq}
     /\ slot \in Reqs \cup {NoReq}
     /\ crashed \in BOOLEAN
     /\ asked \in 0..Cardinality(Reqs)
-    /\ told \in [Reqs -> {"none", "answer", "esc", "withdrawn", "gave-up", "no-ui", "unavailable"}]
+    /\ told \in [Reqs -> {"none", "answer", "esc", "withdrawn", "timed-out", "gave-up", "no-ui", "unavailable"}]
 
-\* A question never goes into a full slot, so the assert never fires.
+\* A question never goes into a full slot without waiting, so the assert never fires.
 NoCrash == ~crashed
 
 \* One question at most is on screen.
 OneShown == Cardinality({r \in Reqs : req[r] = "shown"}) <= 1
 
-\* The slot and the lock belong to a question on screen, or to no one.
+\* The slot belongs to a question on screen, or to no one.
 SlotIsShown == slot # NoReq => req[slot] = "shown"
-LockIsShown == lock # NoReq => req[lock] = "shown"
+
+\* `bridge.prompt` is held only by an AskReq that is waiting on or holding the slot.
+LockIsAsk == lock # NoReq => (lock \in AskReqs /\ InSlot(lock))
+
+\* Two `fx tool ask` requests never enter the worker slot at once (`bridge.prompt` serializes them).
+AtMostOneAskInSlot == Cardinality({r \in AskReqs : InSlot(r)}) <= 1
 
 \* A request is open only inside the first bash call, which the bridge belongs to.
 OpenOnlyInFirstCall == \A r \in Reqs : Open(r) => bash = "first"
@@ -237,12 +272,15 @@ OpenOnlyInFirstCall == \A r \in Reqs : Open(r) => bash = "first"
 \* No question opens on a host without a question UI.
 NoQuestionWithoutUi == ~ui => \A r \in Reqs : req[r] # "shown"
 
+\* A withdraw or timeout never cancels another request's question while the program runs.
+NoForeignCancel == \A r \in Reqs : (told[r] \in {"withdrawn", "esc"} => prog = "gone")
+
 \* The bash call never yields while a request is open.
 NoYieldWhileOpen == [][bash = "first" /\ bash' = "yielded" => NoneOpen]_vars
 
 \* A question whose program is gone ends, even when no one answers it.
 QuestionEndsWhenGone ==
-    \A r \in Reqs : [](req[r] = "shown" /\ prog = "gone" => <>(req[r] # "shown"))
+    \A r \in Reqs : [](req[r] \in {"shown", "slot_wait"} /\ prog = "gone" => <>(~InSlot(r)))
 
 \* A bash call whose program is gone returns.
 CallReturnsWhenGone == [](Inside /\ prog = "gone" => <>(bash = "idle"))
@@ -256,7 +294,10 @@ NeverGaveUp == \A r \in Reqs : told[r] # "gave-up"
 NeverEsc == \A r \in Reqs : told[r] # "esc"
 NeverNoUi == \A r \in Reqs : told[r] # "no-ui"
 NeverUnavailable == \A r \in Reqs : told[r] # "unavailable"
+NeverTimedOut == \A r \in Reqs : told[r] # "timed-out"
 \* A second question from one program opened after the first one ended.
 NeverTwoAsked == asked < 2
+\* An ask and an MCP elicitation overlapped in the worker's slot.
+NeverSlotWaited == \A r \in Reqs : req[r] # "slot_wait"
 
 =============================================================================

@@ -3652,6 +3652,77 @@ describe("slice 8: fx tool view", () => {
     expect(gateway.requests[1]!.body).not.toContain(readFileSync(PNG).toString("base64"));
   }, TIMEOUT);
 
+  test("fx tool view under a read_file deny rule exits 5 for folders and FIFOs, and without the rule exits 6 without blocking", async () => {
+    const deniedRoot = createRoot();
+    mkdirSync(join(deniedRoot.home, ".fx"), { recursive: true });
+    writeFileSync(
+      join(deniedRoot.home, ".fx", "settings.json"),
+      JSON.stringify({ permission: { bash: "allow", read_file: { "secret/**": "deny" } } }),
+    );
+    mkdirSync(join(deniedRoot.workspace, "secret", "subdir"), { recursive: true });
+    writeFileSync(join(deniedRoot.workspace, "secret", "img.png"), readFileSync(PNG));
+    const deniedFifo = Bun.spawnSync(["mkfifo", join(deniedRoot.workspace, "secret", "myfifo")]);
+    expect(deniedFifo.exitCode).toBe(0);
+
+    const deniedGateway = startFakeGateway(
+      [
+        fakeGatewayToolCall("b_view_deny_kinds", "bash", {
+          command: [
+            `${JSON.stringify(FX_BIN)} tool view secret/img.png; echo "FILE_EXIT=$?"`,
+            `${JSON.stringify(FX_BIN)} tool view secret/subdir; echo "DIR_EXIT=$?"`,
+            `${JSON.stringify(FX_BIN)} tool view secret/myfifo; echo "FIFO_EXIT=$?"`,
+          ].join("\n"),
+        }),
+        fakeGatewayFinalText("Denied.\n"),
+      ],
+      { models: IMAGE_MODELS },
+    );
+    gateways.push(deniedGateway);
+
+    const deniedRes = await runFx(["ask", "--json", "--auto", ...BASH_SETTING, "View secret paths."], {
+      cwd: deniedRoot.workspace,
+      env: gatewayEnv(deniedRoot.home, deniedGateway),
+      timeoutMs: TIMEOUT,
+    });
+    expect(deniedRes.code).toBe(0);
+    const deniedOut = (JSON.parse(toolResultText(deniedGateway.requests[1]!.body, "b_view_deny_kinds")) as { value: string }).value;
+    expect(deniedOut).toContain("FILE_EXIT=5");
+    expect(deniedOut).toContain("DIR_EXIT=5");
+    expect(deniedOut).toContain("FIFO_EXIT=5");
+    expect(deniedOut).not.toContain("is not a regular file");
+    expect(deniedGateway.requests[1]!.body).not.toContain(readFileSync(PNG).toString("base64"));
+
+    const plainRoot = createRoot();
+    mkdirSync(join(plainRoot.workspace, "subdir"), { recursive: true });
+    const plainFifo = Bun.spawnSync(["mkfifo", join(plainRoot.workspace, "myfifo")]);
+    expect(plainFifo.exitCode).toBe(0);
+
+    const plainGateway = startFakeGateway(
+      [
+        fakeGatewayToolCall("b_view_nonreg", "bash", {
+          command: [
+            `${JSON.stringify(FX_BIN)} tool view subdir; echo "DIR_EXIT=$?"`,
+            `${JSON.stringify(FX_BIN)} tool view myfifo; echo "FIFO_EXIT=$?"`,
+          ].join("\n"),
+        }),
+        fakeGatewayFinalText("Checked.\n"),
+      ],
+      { models: IMAGE_MODELS },
+    );
+    gateways.push(plainGateway);
+
+    const plainRes = await runFx(["ask", "--json", "--yolo", ...BASH_SETTING, "View folder and FIFO."], {
+      cwd: plainRoot.workspace,
+      env: gatewayEnv(plainRoot.home, plainGateway),
+      timeoutMs: TIMEOUT,
+    });
+    expect(plainRes.code).toBe(0);
+    const plainOut = (JSON.parse(toolResultText(plainGateway.requests[1]!.body, "b_view_nonreg")) as { value: string }).value;
+    expect(plainOut).toContain("DIR_EXIT=6");
+    expect(plainOut).toContain("FIFO_EXIT=6");
+    expect(plainOut).toContain("is not a regular file");
+  }, TIMEOUT);
+
   test("on a model without image input, the viewed image is withheld with a notice that names vision", async () => {
     const root = createRoot();
     writeFileSync(join(root.workspace, "img.png"), readFileSync(PNG));

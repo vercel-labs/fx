@@ -1,18 +1,34 @@
 [
   {
     "id": "watch-off",
-    "breaks": "QuestionWatch does not call cancelPendingQuestionBatch when its request is canceled, so an open question of a gone program stays until answered (tool_runtime.zig QuestionWatch.run).",
+    "breaks": "QuestionWatch does not call cancelQuestionTicket when its request is canceled, so an open question of a gone program stays until answered (tool_runtime.zig QuestionWatch.run).",
     "file": "src/core/tooling/tool_runtime.zig",
-    "find": "            if (self.cancel.load(.acquire) and self.worker.cancelPendingQuestionBatch()) {",
+    "find": "            if (self.cancel.load(.acquire) and self.worker.cancelQuestionTicket(self.ticket)) {",
     "replace": "            if (self.cancel.load(.acquire) and false) {",
     "expect": "QuestionEndsWhenGone"
   },
   {
     "id": "admission-lock-only",
-    "breaks": "The bridge does not hold bridge.prompt across the question, so a second ask enters the session's occupied question slot and fires the assert (bridge.zig serve).",
+    "breaks": "The bridge does not hold bridge.prompt across the question, so a second ask enters the worker slot alongside the first ask (bridge.zig serve).",
     "file": "src/core/tool_bridge/bridge.zig",
     "find": "    const holds_prompt = std.meta.activeTag(request.operation) == .ask;",
     "replace": "    const holds_prompt = false;",
+    "expect": "AtMostOneAskInSlot"
+  },
+  {
+    "id": "slot-no-wait",
+    "breaks": "WorkerRuntime asserts the question slot is free instead of waiting on worker_cond, so an ask and an MCP elicitation in one program panic (worker_runtime.zig requestQuestionBatchAnswerBlockingWithSource).",
+    "file": "src/core/agent/worker_runtime.zig",
+    "find": "        var waiter = QuestionWaiter{ .ticket = ticket };\n        if (self.pending_question_shared != null) {",
+    "replace": "        std.debug.assert(self.pending_question_shared == null);\n        var waiter = QuestionWaiter{ .ticket = ticket };\n        if (false) {",
     "expect": "NoCrash"
+  },
+  {
+    "id": "withdraw-any",
+    "breaks": "cancelQuestionTicket ignores its ticket and cancels whatever batch is currently shown, so timing out or withdrawing one request cancels another request's open question (worker_runtime.zig cancelQuestionTicket).",
+    "file": "src/core/agent/worker_runtime.zig",
+    "find": "    pub fn cancelQuestionTicket(self: *WorkerRuntime, ticket: QuestionTicket) bool {\n        if (ticket == 0) return false;",
+    "replace": "    pub fn cancelQuestionTicket(self: *WorkerRuntime, ticket: QuestionTicket) bool {\n        if (ticket == 0) return false;\n        if (true) return self.cancelPendingQuestionBatch();",
+    "expect": "NoForeignCancel"
   }
 ]

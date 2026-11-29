@@ -1288,16 +1288,16 @@ fn bridgeRequestRefusal(
             };
             defer tool_input.deinit(arena);
             if (try read_file_impl.validate(dispatch_ctx, tool_input)) |reason| return reason;
-            // The path the read itself resolves, so a path it cannot find is refused as the direct read_file refuses it.
+            // Direct read_file resolves its target before evaluating rules so an unresolvable path
+            // gives "Path not found" (D122). Leave the regular-file check for runBridgeView after
+            // permissions so deny rules never leak whether a denied path is a folder or a FIFO.
             const path = tool_input.as(read_file_impl.Input).path;
             const target = pathing.resolveWorkspaceOrExternalPath(arena, ctx.workspace_root, path) catch |err| {
                 return tool_admission.permissionTargetResolutionFailureMessage(arena, call, err);
             };
-            const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), target, .{}) catch |err| {
+            _ = std.Io.Dir.cwd().statFile(io_mod.getIo(), target, .{}) catch |err| {
                 return tool_admission.permissionTargetResolutionFailureMessage(arena, call, err);
             };
-            // A folder or a FIFO is not an image, and a FIFO would block the read, so view refuses it here.
-            if (stat.kind != .file) return try arena.print("{f} is not a regular file. view takes an image file; list a folder with ls or rg --files.", .{text_utils.terminalSafe(path)});
             return null;
         },
         else => return null,
@@ -1793,23 +1793,44 @@ fn executeBridgeBashToolOperation(
 }
 
 const ask_no_question_ui_text = "this host has no question UI, so fx cannot ask the person here. Ask in your reply instead.";
+const question_watch_poll_ns: u64 = 10 * std.time.ns_per_ms;
 
 /// Withdraws the question a bridged ask shows once its request is canceled (AskWait.tla
 /// QuestionEndsWhenGone). It polls the request's cancel flag until `done` is set; the
-/// handler joins it on every path, so no watch outlives its question.
+/// handler awaits it on every path, so no watch outlives its question.
 const QuestionWatch = struct {
     worker: *WorkerRuntime,
+    ticket: WorkerRuntime.QuestionTicket,
     cancel: *std.atomic.Value(bool),
     done: std.atomic.Value(bool) = .init(false),
 
     fn run(self: *QuestionWatch) void {
         while (!self.done.load(.acquire)) {
-            if (self.cancel.load(.acquire) and self.worker.cancelPendingQuestionBatch()) {
+            if (self.cancel.load(.acquire) and self.worker.cancelQuestionTicket(self.ticket)) {
                 debug_trace.logf("mcp-call", "a question shown for a canceled bash call was withdrawn", .{});
                 return;
             }
-            io_mod.sleep(10 * std.time.ns_per_ms);
+            io_mod.sleep(question_watch_poll_ns);
         }
+    }
+};
+
+const TicketedQuestion = struct {
+    worker: *WorkerRuntime,
+    ticket: WorkerRuntime.QuestionTicket,
+
+    fn request(
+        raw_ctx: ?*anyopaque,
+        response_alloc: Allocator,
+        entries: []const types.QuestionBatchEntry,
+    ) Allocator.Error!?[][]u8 {
+        const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+        const worker_alloc = std.heap.c_allocator;
+        const worker_answers = try self.worker.requestQuestionBatchAnswerBlockingWithTicket(worker_alloc, entries, self.ticket);
+        defer freeQuestionAnswers(worker_alloc, worker_answers);
+
+        const answers = worker_answers orelse return null;
+        return try dupeQuestionAnswers(response_alloc, answers);
     }
 };
 
@@ -1824,16 +1845,23 @@ fn runBridgeAsk(
 ) anyerror!mcp_call_capability.CallOutcome {
     const dispatch_ctx = typedDispatchContextForCall(ctx, arena, tool_call);
     const request = dispatch_ctx.ask_question_batch orelse return .{ .status = .tool_error, .bytes = ask_no_question_ui_text };
-    var watch = QuestionWatch{ .worker = ctx.worker, .cancel = cancel };
-    const watcher = try std.Thread.spawn(.{}, QuestionWatch.run, .{&watch});
-    defer {
+    const io = io_mod.getIo();
+    const use_worker_ticket = request == requestQuestionBatchWithWorker and dispatch_ctx.ask_question_ctx == @as(?*anyopaque, ctx.worker);
+    const ticket = if (use_worker_ticket) ctx.worker.nextQuestionTicket() else 0;
+    var watch = QuestionWatch{ .worker = ctx.worker, .ticket = ticket, .cancel = cancel };
+    var watcher = std.Io.concurrent(io, QuestionWatch.run, .{&watch}) catch |err| blk: {
+        debug_trace.logf("mcp-call", "bridged ask runs without a cancel watch err={s}", .{@errorName(err)});
+        break :blk null;
+    };
+    defer if (watcher) |*task| {
         watch.done.store(true, .release);
-        watcher.join();
-    }
+        task.await(io);
+    };
+    var ticketed = TicketedQuestion{ .worker = ctx.worker, .ticket = ticket };
     const answer = try ask_user_question_tool.requestPlainAnswer(arena, tool_call.arguments_json, .{
-        .ctx = dispatch_ctx.ask_question_ctx,
+        .ctx = if (use_worker_ticket) @ptrCast(&ticketed) else dispatch_ctx.ask_question_ctx,
         .response_alloc = arena,
-        .request = request,
+        .request = if (use_worker_ticket) TicketedQuestion.request else request,
     });
     return switch (answer) {
         .answered => |text| .{ .status = .ok, .bytes = text },
@@ -1865,6 +1893,23 @@ fn runBridgeView(
     };
     defer tool_input.deinit(arena);
     if (try read_file_impl.validate(dispatch_ctx, tool_input)) |reason| return .{ .status = .tool_error, .bytes = reason };
+    if (pathing.resolveWorkspaceOrExternalPath(arena, ctx.workspace_root, path)) |target| {
+        if (std.Io.Dir.cwd().statFile(io_mod.getIo(), target, .{})) |stat| {
+            // A folder or a FIFO is not an image, and a FIFO would block the read; checked here after permissions.
+            if (stat.kind != .file) return .{
+                .status = .tool_error,
+                .bytes = try arena.print("{f} is not a regular file. view takes an image file; list a folder with ls or rg --files.", .{text_utils.terminalSafe(path)}),
+            };
+        } else |err| {
+            if (try tool_admission.permissionTargetResolutionFailureMessage(arena, tool_call, err)) |msg| {
+                return .{ .status = .tool_error, .bytes = msg };
+            }
+        }
+    } else |err| {
+        if (try tool_admission.permissionTargetResolutionFailureMessage(arena, tool_call, err)) |msg| {
+            return .{ .status = .tool_error, .bytes = msg };
+        }
+    }
     var result = try read_file_impl.call(dispatch_ctx, tool_input);
     defer result.deinit(dispatch_ctx.allocator);
     const rich = switch (result) {

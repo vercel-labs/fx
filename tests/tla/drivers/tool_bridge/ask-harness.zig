@@ -1,21 +1,15 @@
-//! A JSON-lines shell around the real `fx tool ask` path, for the Bun driver
-//! in tests/tla/drivers/tool_bridge/ask-*.ts.
+//! A JSON-lines shell around the real `fx tool ask` and MCP elicitation paths,
+//! for the Bun driver in tests/tla/drivers/tool_bridge/ask-*.ts.
 //!
-//! The driver copies this file to the root of a work folder that holds a copy
-//! of src/ and build.zig, so each import below is a real file of this tree.
 //! Each bash call runs through `tool_runtime.executeToolCallAuthorized` on a
 //! `bash_session` tool, which creates the real `McpCallBridgeState`, registers
 //! the real bridge (`tool_bridge.register`), and runs `managed.startCaptured`
 //! with the real `&registration.hold` and steering yield. Each `fx tool ask`
 //! client connects over a real Unix socket to the bridge, passes through
 //! `bridge.zig`'s `holds_prompt` lock and `authorizeGated`, runs `runBridgeAsk`
-//! and `QuestionWatch`, and blocks on the real `WorkerRuntime` question slot.
-//!
-//! One gate on `permission_prompter` holds a queued second request right after
-//! the first unlocks `bridge.prompt` (on `answer` or `esc` or `gone`), so the
-//! model's `Show(2)` and `GiveUp(2)` remain distinct steps without touching
-//! `bridge.zig`. That gate is never armed during `send`, so `admission-lock-only`
-//! reaches the real `std.debug.assert` in `worker_runtime.zig`.
+//! and `QuestionWatch`, and enters `WorkerRuntime`'s serialized question slot.
+//! Request 3 enters `WorkerRuntime.requestMcpElicitationAnswerBlockingWithTicket`
+//! directly without `bridge.prompt`.
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("src/core/shared/io.zig");
@@ -42,7 +36,9 @@ comptime {
 const Allocator = std.mem.Allocator;
 
 const max_programs = 2;
-const req_count = 2;
+const req_count = 3;
+const ask_req_count = 2;
+const elicit_index = 2;
 const answer_window_ms: i64 = 1500;
 const still_waiting_probe_ms: i64 = 50;
 const held_yield_probe_ms: i64 = 400;
@@ -52,13 +48,14 @@ const register_limit_ms: i64 = 2000;
 const program_command = "sleep 30";
 
 const Prog = enum { none, running, gone };
-const Stage = enum { none, queued, shown, done };
-const Told = enum { none, answer, esc, withdrawn, gave_up, no_ui, unavailable, other };
+const Stage = enum { none, queued, slot_wait, shown, done };
+const Told = enum { none, answer, esc, withdrawn, timed_out, gave_up, no_ui, unavailable, other };
 
 fn toldName(told: Told) []const u8 {
     return switch (told) {
         .gave_up => "gave-up",
         .no_ui => "no-ui",
+        .timed_out => "timed-out",
         else => @tagName(told),
     };
 }
@@ -119,10 +116,20 @@ const AskCall = struct {
     }
 };
 
+const ElicitCall = struct {
+    harness: *Harness,
+    ticket: worker_runtime.WorkerRuntime.QuestionTicket,
+    done: std.atomic.Value(bool) = .init(false),
+    timed_out: std.atomic.Value(bool) = .init(false),
+    escaped: std.atomic.Value(bool) = .init(false),
+    told: Told = .other,
+};
+
 const ReqSlot = struct {
     stage: Stage = .none,
     told: Told = .none,
     call: ?*AskCall = null,
+    elicit: ?*ElicitCall = null,
 };
 
 fn waitDone(flag: *std.atomic.Value(bool), limit_ms: i64) bool {
@@ -376,6 +383,34 @@ fn clientMain(call: *AskCall) void {
     call.done.store(true, .seq_cst);
 }
 
+fn elicitMain(call: *ElicitCall) void {
+    const options = [_]types.QuestionOption{
+        .{ .label = "A", .description = null },
+        .{ .label = "B", .description = null },
+    };
+    const entries = [_]types.QuestionBatchEntry{.{
+        .question = "Question 3?",
+        .markdown = false,
+        .options = &options,
+    }};
+    const c_alloc = std.heap.c_allocator;
+    const answers = call.harness.worker.requestMcpElicitationAnswerBlockingWithTicket(c_alloc, &entries, call.ticket) catch {
+        call.told = .other;
+        call.done.store(true, .seq_cst);
+        return;
+    };
+    if (answers) |labels| {
+        for (labels) |label| c_alloc.free(label);
+        c_alloc.free(labels);
+        call.told = .answer;
+    } else if (call.escaped.load(.acquire)) {
+        call.told = .esc;
+    } else {
+        call.told = if (call.timed_out.load(.acquire)) .timed_out else .withdrawn;
+    }
+    call.done.store(true, .seq_cst);
+}
+
 fn classifyDisconnect(call: *const AskCall) Told {
     if (!call.shut_down.load(.acquire)) return .unavailable;
     return if (call.was_queued.load(.acquire)) .gave_up else .withdrawn;
@@ -409,7 +444,7 @@ const Harness = struct {
     execution_id: []const u8 = "",
     programs: u32 = 0,
     asked: u32 = 0,
-    reqs: [req_count]ReqSlot = .{ .{}, .{} },
+    reqs: [req_count]ReqSlot = .{ .{}, .{}, .{} },
     serial: u32 = 0,
     notes: std.ArrayList([]const u8) = .empty,
 
@@ -469,12 +504,64 @@ const Harness = struct {
         if (batch.entries.len == 0) return 0;
         if (std.mem.eql(u8, batch.entries[0].question, "Question 1?")) return 1;
         if (std.mem.eql(u8, batch.entries[0].question, "Question 2?")) return 2;
+        if (std.mem.eql(u8, batch.entries[0].question, "Question 3?")) return 3;
         return 0;
     }
 
     fn anyOpen(self: *const Harness) bool {
         for (self.reqs) |item| {
-            if (item.stage == .queued or item.stage == .shown) return true;
+            if (item.stage == .queued or item.stage == .slot_wait or item.stage == .shown) return true;
+        }
+        return false;
+    }
+
+    fn reqDone(self: *const Harness, k: usize) bool {
+        if (self.reqs[k].call) |call| return call.done.load(.seq_cst);
+        if (self.reqs[k].elicit) |elicit| return elicit.done.load(.seq_cst);
+        return false;
+    }
+
+    fn reqTold(self: *const Harness, k: usize) Told {
+        if (self.reqs[k].call) |call| return call.told;
+        if (self.reqs[k].elicit) |elicit| return elicit.told;
+        return .other;
+    }
+
+    fn syncCompleted(self: *Harness) void {
+        for (0..req_count) |idx| {
+            if ((self.reqs[idx].stage == .shown or self.reqs[idx].stage == .slot_wait) and self.reqDone(idx)) {
+                self.reqs[idx].stage = .done;
+                self.reqs[idx].told = self.reqTold(idx);
+            }
+        }
+    }
+
+    fn promoteWaiterAfter(self: *Harness, ended_idx: usize) void {
+        var waiter_idx: ?usize = null;
+        for (0..req_count) |idx| {
+            if (idx != ended_idx and self.reqs[idx].stage == .slot_wait) {
+                waiter_idx = idx;
+                break;
+            }
+        }
+        if (waiter_idx) |w| {
+            const expected_slot: u32 = @intCast(w + 1);
+            const started = io_mod.milliTimestamp();
+            while (self.slot() != expected_slot and !self.reqDone(w)) {
+                if (io_mod.milliTimestamp() - started >= answer_window_ms) break;
+                io_mod.sleep(std.time.ns_per_ms);
+            }
+            if (self.slot() == expected_slot) {
+                self.reqs[w].stage = .shown;
+                self.asked += 1;
+            }
+        }
+        self.syncCompleted();
+    }
+
+    fn hasQueuedAsk(self: *const Harness) bool {
+        for (0..ask_req_count) |idx| {
+            if (self.reqs[idx].stage == .queued) return true;
         }
         return false;
     }
@@ -524,7 +611,7 @@ const Harness = struct {
         self.prog = .running;
         self.programs += 1;
         self.asked = 0;
-        self.reqs = .{ .{}, .{} };
+        self.reqs = .{ .{}, .{}, .{} };
         const thread = try std.Thread.spawn(.{}, firstMain, .{ self, run });
         thread.detach();
         if (!waitDone(&run.registered, register_limit_ms)) try self.note("bridge did not register");
@@ -571,7 +658,8 @@ const Harness = struct {
 
     fn stopRunningProgram(self: *Harness) !void {
         const run = self.first orelse return;
-        for (&self.reqs) |*item| {
+        for (0..ask_req_count) |idx| {
+            const item = self.reqs[idx];
             if (item.stage == .queued) {
                 self.armQueuedGate(true);
                 if (item.call) |call| call.shutdownWrite();
@@ -586,13 +674,8 @@ const Harness = struct {
             };
             if (stopped.snapshot.state == .running) return self.note("program still running after stop");
         }
-        if (self.hasQueued()) io_mod.sleep(15 * std.time.ns_per_ms);
+        if (self.hasQueuedAsk()) io_mod.sleep(15 * std.time.ns_per_ms);
         self.prog = .gone;
-    }
-
-    fn hasQueued(self: *const Harness) bool {
-        for (self.reqs) |item| if (item.stage == .queued) return true;
-        return false;
     }
 
     fn doGone(self: *Harness) !void {
@@ -600,8 +683,48 @@ const Harness = struct {
         try self.stopRunningProgram();
     }
 
+    fn doSendElicit(self: *Harness) !void {
+        if (!std.mem.eql(u8, self.bash(), "first")) {
+            self.reqs[elicit_index].stage = .done;
+            self.reqs[elicit_index].told = .unavailable;
+            return;
+        }
+        if (!self.ui) {
+            self.reqs[elicit_index].stage = .done;
+            self.reqs[elicit_index].told = .no_ui;
+            return;
+        }
+        const call = try self.alloc.create(ElicitCall);
+        call.* = .{
+            .harness = self,
+            .ticket = self.worker.nextQuestionTicket(),
+        };
+        self.reqs[elicit_index].elicit = call;
+        const waiters_before = self.worker.questionWaiterCount();
+        const thread = try std.Thread.spawn(.{}, elicitMain, .{call});
+        thread.detach();
+        const started = io_mod.milliTimestamp();
+        while (self.slot() != 3 and self.worker.questionWaiterCount() <= waiters_before and !call.done.load(.seq_cst)) {
+            if (io_mod.milliTimestamp() - started >= answer_window_ms) break;
+            io_mod.sleep(std.time.ns_per_ms);
+        }
+        if (self.slot() == 3) {
+            self.reqs[elicit_index].stage = .shown;
+            self.asked += 1;
+        } else if (self.worker.questionWaiterCount() > waiters_before) {
+            self.reqs[elicit_index].stage = .slot_wait;
+        } else if (call.done.load(.seq_cst)) {
+            self.reqs[elicit_index].stage = .done;
+            self.reqs[elicit_index].told = call.told;
+        } else {
+            try self.note("elicit did not enter slot or wait");
+        }
+    }
+
     fn doSend(self: *Harness, k: usize) !void {
         if (self.prog != .running or self.reqs[k].stage != .none) return self.refuse("send");
+        if (k == elicit_index) return self.doSendElicit();
+
         const socket_path = if (std.mem.eql(u8, self.bash(), "first"))
             self.first.?.socket_path
         else
@@ -618,6 +741,7 @@ const Harness = struct {
             .question = if (k == 0) "Question 1?" else "Question 2?",
         };
         self.reqs[k].call = call;
+        const waiters_before = self.worker.questionWaiterCount();
         const thread = try std.Thread.spawn(.{}, clientMain, .{call});
         thread.detach();
         _ = waitDone(&call.sent, answer_window_ms);
@@ -636,7 +760,7 @@ const Harness = struct {
         const slot_before = self.slot();
         if (slot_before == 0) {
             const started = io_mod.milliTimestamp();
-            while (self.slot() != expected_id and !call.done.load(.seq_cst)) {
+            while (self.slot() != expected_id and self.worker.questionWaiterCount() <= waiters_before and !call.done.load(.seq_cst)) {
                 if (io_mod.milliTimestamp() - started >= answer_window_ms) break;
                 io_mod.sleep(std.time.ns_per_ms);
             }
@@ -645,16 +769,28 @@ const Harness = struct {
                 self.asked += 1;
                 return;
             }
+            if (self.worker.questionWaiterCount() > waiters_before) {
+                self.reqs[k].stage = .slot_wait;
+                return;
+            }
             if (call.done.load(.seq_cst)) {
                 self.reqs[k].stage = .done;
                 self.reqs[k].told = call.told;
                 return;
             }
         } else {
-            io_mod.sleep(still_waiting_probe_ms);
+            const started = io_mod.milliTimestamp();
+            while (self.slot() != expected_id and self.worker.questionWaiterCount() <= waiters_before and !call.done.load(.seq_cst)) {
+                if (io_mod.milliTimestamp() - started >= still_waiting_probe_ms) break;
+                io_mod.sleep(std.time.ns_per_ms);
+            }
             if (self.slot() == expected_id) {
                 self.reqs[k].stage = .shown;
                 self.asked += 1;
+                return;
+            }
+            if (self.worker.questionWaiterCount() > waiters_before) {
+                self.reqs[k].stage = .slot_wait;
                 return;
             }
         }
@@ -663,15 +799,21 @@ const Harness = struct {
     }
 
     fn doShow(self: *Harness, k: usize) !void {
-        if (self.reqs[k].stage != .queued or self.prog != .running or self.slot() != 0) {
+        if (k >= ask_req_count or self.reqs[k].stage != .queued or self.prog != .running) {
             return self.refuse("show");
+        }
+        for (0..ask_req_count) |idx| {
+            if (self.reqs[idx].stage == .shown or self.reqs[idx].stage == .slot_wait) {
+                return self.refuse("show");
+            }
         }
         const call = self.reqs[k].call orelse return self.refuse("show");
         call.was_queued.store(false, .release);
+        const waiters_before = self.worker.questionWaiterCount();
         self.armQueuedGate(false);
         const expected_id: u32 = @intCast(k + 1);
         const started = io_mod.milliTimestamp();
-        while (self.slot() != expected_id and !call.done.load(.seq_cst)) {
+        while (self.slot() != expected_id and self.worker.questionWaiterCount() <= waiters_before and !call.done.load(.seq_cst)) {
             if (io_mod.milliTimestamp() - started >= answer_window_ms) break;
             io_mod.sleep(std.time.ns_per_ms);
         }
@@ -680,12 +822,21 @@ const Harness = struct {
             self.asked += 1;
             return;
         }
+        if (self.worker.questionWaiterCount() > waiters_before) {
+            self.reqs[k].stage = .slot_wait;
+            return;
+        }
         try self.note("queued ask did not show");
     }
 
     fn doGiveUp(self: *Harness, k: usize) !void {
-        if (self.reqs[k].stage != .queued or self.prog != .gone or self.slot() != 0) {
+        if (k >= ask_req_count or self.reqs[k].stage != .queued or self.prog != .gone) {
             return self.refuse("give_up");
+        }
+        for (0..ask_req_count) |idx| {
+            if (self.reqs[idx].stage == .shown or self.reqs[idx].stage == .slot_wait) {
+                return self.refuse("give_up");
+            }
         }
         const call = self.reqs[k].call orelse return self.refuse("give_up");
         self.armQueuedGate(false);
@@ -697,47 +848,108 @@ const Harness = struct {
         self.reqs[k].told = .gave_up;
     }
 
+    fn armQueuedAskIfAny(self: *Harness, k: usize) void {
+        if (k >= ask_req_count) return;
+        for (0..ask_req_count) |idx| {
+            if (idx != k and self.reqs[idx].stage == .queued) self.armQueuedGate(true);
+        }
+    }
+
     fn doAnswer(self: *Harness, k: usize) !void {
         if (self.reqs[k].stage != .shown) return self.refuse("answer");
-        const call = self.reqs[k].call orelse return self.refuse("answer");
-        const other = 1 - k;
-        if (self.reqs[other].stage == .queued) self.armQueuedGate(true);
+        self.armQueuedAskIfAny(k);
         try self.worker.submitQuestionBatchAnswer(std.heap.c_allocator, &.{"A"}, null);
-        if (!waitDone(&call.done, answer_window_ms)) {
-            try self.note("answer did not complete ask");
-            return;
+        const started = io_mod.milliTimestamp();
+        while (!self.reqDone(k)) {
+            if (io_mod.milliTimestamp() - started >= answer_window_ms) {
+                try self.note("answer did not complete request");
+                return;
+            }
+            io_mod.sleep(std.time.ns_per_ms);
         }
         self.reqs[k].stage = .done;
-        self.reqs[k].told = call.told;
+        self.reqs[k].told = self.reqTold(k);
+        self.promoteWaiterAfter(k);
     }
 
     fn doEsc(self: *Harness, k: usize) !void {
         if (self.reqs[k].stage != .shown) return self.refuse("esc");
-        const call = self.reqs[k].call orelse return self.refuse("esc");
-        const other = 1 - k;
-        if (self.reqs[other].stage == .queued) self.armQueuedGate(true);
+        self.armQueuedAskIfAny(k);
+        if (self.reqs[k].elicit) |elicit| elicit.escaped.store(true, .release);
         if (self.prog == .running) try self.stopRunningProgram();
         try self.worker.submitQuestionBatchAnswer(std.heap.c_allocator, null, null);
-        if (!waitDone(&call.done, answer_window_ms)) {
-            try self.note("esc did not complete ask");
-            return;
+        const started = io_mod.milliTimestamp();
+        while (!self.reqDone(k)) {
+            if (io_mod.milliTimestamp() - started >= answer_window_ms) {
+                try self.note("esc did not complete request");
+                return;
+            }
+            io_mod.sleep(std.time.ns_per_ms);
         }
         self.reqs[k].stage = .done;
-        self.reqs[k].told = call.told;
+        self.reqs[k].told = self.reqTold(k);
+        self.promoteWaiterAfter(k);
     }
 
     fn doWithdraw(self: *Harness, k: usize) !void {
-        if (self.reqs[k].stage != .shown or self.prog != .gone) return self.refuse("withdraw");
-        const call = self.reqs[k].call orelse return self.refuse("withdraw");
-        const other = 1 - k;
-        if (self.reqs[other].stage == .queued) self.armQueuedGate(true);
-        call.shutdownWrite();
-        if (!waitDone(&call.done, answer_window_ms)) {
-            // watch-off leaves the question open in the slot without ending the call.
-            return;
+        if ((self.reqs[k].stage != .shown and self.reqs[k].stage != .slot_wait) or self.prog != .gone) {
+            return self.refuse("withdraw");
         }
-        self.reqs[k].stage = .done;
-        self.reqs[k].told = call.told;
+        if (self.reqs[k].stage == .shown) self.armQueuedAskIfAny(k);
+        if (k < ask_req_count) {
+            const call = self.reqs[k].call orelse return self.refuse("withdraw");
+            call.shutdownWrite();
+        } else {
+            const elicit = self.reqs[k].elicit orelse return self.refuse("withdraw");
+            _ = self.worker.cancelQuestionTicket(elicit.ticket);
+        }
+        const expected_slot: u32 = @intCast(k + 1);
+        const started = io_mod.milliTimestamp();
+        while (!self.reqDone(k)) {
+            // Under withdraw-any, a waiting request's cancel steals the active slot and wakes k.
+            if (self.reqs[k].stage == .slot_wait and self.slot() == expected_slot) break;
+            if (io_mod.milliTimestamp() - started >= answer_window_ms) {
+                // watch-off leaves the question open in the slot without ending the call.
+                return;
+            }
+            io_mod.sleep(std.time.ns_per_ms);
+        }
+        if (self.reqDone(k)) {
+            self.reqs[k].stage = .done;
+            self.reqs[k].told = self.reqTold(k);
+            self.promoteWaiterAfter(k);
+        } else {
+            self.reqs[k].stage = .shown;
+            self.asked += 1;
+            self.syncCompleted();
+        }
+    }
+
+    fn doTimeout(self: *Harness, k: usize) !void {
+        if (k != elicit_index or (self.reqs[k].stage != .shown and self.reqs[k].stage != .slot_wait) or self.prog != .running) {
+            return self.refuse("timeout");
+        }
+        const elicit = self.reqs[k].elicit orelse return self.refuse("timeout");
+        elicit.timed_out.store(true, .release);
+        _ = self.worker.cancelQuestionTicket(elicit.ticket);
+        const started = io_mod.milliTimestamp();
+        while (!elicit.done.load(.seq_cst)) {
+            if (self.reqs[k].stage == .slot_wait and self.slot() == 3) break;
+            if (io_mod.milliTimestamp() - started >= answer_window_ms) {
+                try self.note("elicit timeout did not complete");
+                return;
+            }
+            io_mod.sleep(std.time.ns_per_ms);
+        }
+        if (elicit.done.load(.seq_cst)) {
+            self.reqs[k].stage = .done;
+            self.reqs[k].told = elicit.told;
+            self.promoteWaiterAfter(k);
+        } else {
+            self.reqs[k].stage = .shown;
+            self.asked += 1;
+            self.syncCompleted();
+        }
     }
 
     fn perform(self: *Harness, input: Input) !void {
@@ -753,12 +965,13 @@ const Harness = struct {
         if (std.mem.eql(u8, event, "answer")) return self.doAnswer(k);
         if (std.mem.eql(u8, event, "esc")) return self.doEsc(k);
         if (std.mem.eql(u8, event, "withdraw")) return self.doWithdraw(k);
+        if (std.mem.eql(u8, event, "timeout")) return self.doTimeout(k);
         try self.note(try self.alloc.print("unknown event: {s}", .{event}));
     }
 
     fn shutdown(self: *Harness) void {
         self.armQueuedGate(false);
-        _ = self.worker.cancelPendingQuestionBatch();
+        self.worker.requestStop();
         for (&self.reqs) |*item| {
             if (item.call) |call| call.shutdownWrite();
         }
@@ -774,8 +987,15 @@ const Harness = struct {
 
     fn writeState(self: *Harness, out: *std.Io.Writer) !void {
         const slot_now = self.slot();
+        var lock_now: u32 = 0;
+        for (0..ask_req_count) |idx| {
+            if (self.reqs[idx].stage == .shown or self.reqs[idx].stage == .slot_wait) {
+                lock_now = @intCast(idx + 1);
+                break;
+            }
+        }
         try out.print(
-            "{{\"state\":{{\"prog\":\"{s}\",\"programs\":{d},\"ui\":{},\"bash\":\"{s}\",\"req\":[\"{s}\",\"{s}\"],\"lock\":{d},\"slot\":{d},\"crashed\":false,\"asked\":{d},\"told\":[\"{s}\",\"{s}\"]}},\"out\":[",
+            "{{\"state\":{{\"prog\":\"{s}\",\"programs\":{d},\"ui\":{},\"bash\":\"{s}\",\"req\":[\"{s}\",\"{s}\",\"{s}\"],\"lock\":{d},\"slot\":{d},\"crashed\":false,\"asked\":{d},\"told\":[\"{s}\",\"{s}\",\"{s}\"]}},\"out\":[",
             .{
                 @tagName(self.prog),
                 self.programs,
@@ -783,11 +1003,13 @@ const Harness = struct {
                 self.bash(),
                 @tagName(self.reqs[0].stage),
                 @tagName(self.reqs[1].stage),
-                slot_now,
+                @tagName(self.reqs[2].stage),
+                lock_now,
                 slot_now,
                 self.asked,
                 toldName(self.reqs[0].told),
                 toldName(self.reqs[1].told),
+                toldName(self.reqs[2].told),
             },
         );
         for (self.notes.items, 0..) |text, index| {

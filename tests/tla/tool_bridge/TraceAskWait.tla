@@ -1,14 +1,15 @@
 ---------------------------- MODULE TraceAskWait ----------------------------
 (***************************************************************************)
-(* Checks traces the real `fx tool ask` path produced against AskWait's    *)
-(* design.                                                                 *)
+(* Checks traces the real `fx tool ask` and MCP elicitation path produced  *)
+(* against AskWait's design.                                               *)
 (*                                                                         *)
 (* tests/tla/drivers/tool_bridge/ask-traces.ts runs event sequences        *)
 (* through the real bridge (`bridge.zig`), `runBridgeAsk` and              *)
-(* `QuestionWatch` (`tool_runtime.zig`), the worker's question slot        *)
-(* (`worker_runtime.zig`), and `managed_execution`, and writes each run as *)
-(* one sequence of states into TraceData.tla. Each state is what the real  *)
-(* code showed, with the model's variables. TLC walks every trace.         *)
+(* `QuestionWatch` (`tool_runtime.zig`), `requestMcpElicitationAnswerBlocking` *)
+(* and the worker's serialized question slot + tickets (`worker_runtime.zig`),*)
+(* and `managed_execution`, and writes each run as one sequence of states  *)
+(* into TraceData.tla. Each state is what the real code showed, with the   *)
+(* model's variables. TLC walks every trace.                               *)
 (*                                                                         *)
 (* ConformsToSpec holds when every recorded step is a step of AskWait's    *)
 (* Next, so each trace is a behavior of the model. The invariants and      *)
@@ -25,7 +26,7 @@ VARIABLES prog, programs, ui, bash, req, lock, slot, crashed, asked, told,
 
 vars == <<prog, programs, ui, bash, req, lock, slot, crashed, asked, told>>
 
-MC == INSTANCE AskWait WITH Reqs <- {1, 2}, MaxPrograms <- 2,
+MC == INSTANCE AskWait WITH AskReqs <- {1, 2}, ElicitReqs <- {3}, MaxPrograms <- 2,
                             Mutation <- "none"
 
 Load(s) ==
@@ -72,14 +73,16 @@ TypeOK == MC!TypeOK
 NoCrash == MC!NoCrash
 OneShown == MC!OneShown
 SlotIsShown == MC!SlotIsShown
-LockIsShown == MC!LockIsShown
+LockIsAsk == MC!LockIsAsk
+AtMostOneAskInSlot == MC!AtMostOneAskInSlot
 OpenOnlyInFirstCall == MC!OpenOnlyInFirstCall
 NoQuestionWithoutUi == MC!NoQuestionWithoutUi
+NoForeignCancel == MC!NoForeignCancel
 NoYieldWhileOpen == MC!NoYieldWhileOpen
 
 \* At the end of a run, a question whose program is gone has ended.
 QuestionEndsWhenGone ==
-    (at = Len(Traces[trace])) => \A r \in {1, 2} : ~(req[r] = "shown" /\ prog = "gone")
+    (at = Len(Traces[trace])) => \A r \in {1, 2, 3} : ~(req[r] \in {"shown", "slot_wait"} /\ prog = "gone")
 
 \* At the end of a run, a bash call whose program is gone has returned.
 CallReturnsWhenGone ==
