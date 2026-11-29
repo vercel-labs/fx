@@ -5641,7 +5641,9 @@ describe("cli: credits", () => {
           FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
         };
         const ask = async (args: string[], answer: string) => {
-          const result = await runFx(["ask", "--json", "--no-save", ...args, "Which model answers?"], { env, timeoutMs: TIMEOUT });
+          // Runs that save their session save the answer too; a --no-save run
+          // leaves the profile as it was.
+          const result = await runFx(["ask", "--json", ...args, "Which model answers?"], { env, timeoutMs: TIMEOUT });
           expect(result.code, result.stderr).toBe(0);
           expect(result.stdout).toContain(answer);
         };
@@ -5668,6 +5670,59 @@ describe("cli: credits", () => {
       } finally {
         gateway.stop();
         cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask --no-save leaves the profile as it was when the Token Pass check answers",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-no-save-token-pass-"));
+      const home = join(root, "home");
+      mkdirSync(home);
+      let creditsAnswered = 0;
+      const gateway = startFakeGateway([fakeGatewayFinalText("NO_PROFILE_ASK"), fakeGatewayFinalText("PROFILE_ASK")], {
+        usage: (url) => {
+          if (url.pathname !== "/coding-agent/v1/credits") return null;
+          creditsAnswered += 1;
+          return Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } });
+        },
+      });
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-no-save-token-pass-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+          FX_AUTO_UPGRADE: "0",
+        };
+        // With no saved answer the run waits for the check, which answers
+        // that the team has Token Pass, and starts on the Token Pass default.
+        const first = await runFx(["ask", "--json", "--no-save", "Which model answers?"], { env, timeoutMs: TIMEOUT });
+        expect(first.code, first.stderr).toBe(0);
+        expect(first.stdout).toContain("NO_PROFILE_ASK");
+        expect(creditsAnswered).toBe(1);
+        expect(gateway.requests[0]!.headers.get("ai-language-model-id")).toBe("deepseek/deepseek-v4.1-flash");
+        expect(existsSync(join(home, ".fx"))).toBe(false);
+
+        // With a profile, the run leaves every file in it as it was.
+        mkdirSync(join(home, ".fx"), { mode: 0o700 });
+        writeFileSync(join(home, ".fx", "settings.json"), "{}\n", { mode: 0o600 });
+        const before = snapshotTree(home);
+        const second = await runFx(["ask", "--json", "--no-save", "Which model answers?"], { env, timeoutMs: TIMEOUT });
+        expect(second.code, second.stderr).toBe(0);
+        expect(second.stdout).toContain("PROFILE_ASK");
+        expect(creditsAnswered).toBe(2);
+        expect(snapshotTree(home)).toEqual(before);
+      } finally {
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
       }
     },
     TIMEOUT,
