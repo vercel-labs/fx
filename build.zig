@@ -172,11 +172,21 @@ pub fn build(b: *std.Build) void {
     session_manager_test_step.dependOn(&run_session_manager_tests.step);
     session_manager_test_step.dependOn(&run_session_manager_hook_tests.step);
 
+    const fuzz_seed_tests = b.addTest(.{ .root_module = fuzz_seed });
+    const run_fuzz_seed_tests = b.addRunArtifact(fuzz_seed_tests);
+
+    const test_build_step = b.step("test-build", "Compile every unit test binary without running it");
+    test_build_step.dependOn(b.getInstallStep());
+    test_build_step.dependOn(&exe_tests.step);
+    test_build_step.dependOn(&session_manager_tests.step);
+    test_build_step.dependOn(&session_manager_hook_tests.step);
+    test_build_step.dependOn(&fuzz_seed_tests.step);
+
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_session_manager_tests.step);
     test_step.dependOn(&run_session_manager_hook_tests.step);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fuzz_seed })).step);
+    test_step.dependOn(&run_fuzz_seed_tests.step);
 
     const fuzz_step = b.step(
         "fuzz",
@@ -317,6 +327,7 @@ pub fn build(b: *std.Build) void {
         benchmark_exports_mod,
     );
     const run_ui_activity_bench_tests = b.addRunArtifact(ui_activity_bench_tests);
+    test_build_step.dependOn(&ui_activity_bench_tests.step);
     test_step.dependOn(&run_ui_activity_bench_tests.step);
     const test_ui_activity_bench_step = b.step(
         "test-ui-activity-benchmark",
@@ -371,6 +382,7 @@ pub fn build(b: *std.Build) void {
     const run_approval_review_bench_tests = b.addRunArtifact(
         approval_review_bench_tests,
     );
+    test_build_step.dependOn(&approval_review_bench_tests.step);
     test_step.dependOn(&run_approval_review_bench_tests.step);
     const test_approval_review_bench_step = b.step(
         "test-approval-review-benchmark",

@@ -44,7 +44,8 @@ jobs:
       matrix:
         include:
           - optimize: ReleaseSafe
-            test_timeout_seconds: 1500
+            test_build_timeout_seconds: 1800
+            test_timeout_seconds: 900
     steps:
       - uses: actions/checkout@v4
 
@@ -70,6 +71,15 @@ jobs:
           command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
           echo 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null
 
+      - name: Build unit tests
+        env:
+          BUILD_TIMEOUT_SECONDS: ${{ matrix.test_build_timeout_seconds }}
+        run: |
+          # shellcheck disable=SC2034
+          started_at=$SECONDS
+          trap 'printf "Unit test build elapsed: %ss\n" "$((SECONDS - started_at))"' EXIT
+          timeout "${BUILD_TIMEOUT_SECONDS}s" zig build test-build -Doptimize=${{ matrix.optimize }} --summary all
+
       - name: Test
         env:
           TEST_TIMEOUT_SECONDS: ${{ matrix.test_timeout_seconds }}
@@ -77,6 +87,7 @@ jobs:
           # shell parity tests fail here if any of them is missing.
           FX_TEST_SHELL_PARITY_ALL_SHELLS: "1"
         run: |
+          # shellcheck disable=SC2034
           started_at=$SECONDS
           trap 'printf "Unit tests elapsed: %ss\n" "$((SECONDS - started_at))"' EXIT
           timeout "${TEST_TIMEOUT_SECONDS}s" zig build test -Doptimize=${{ matrix.optimize }} --summary all
