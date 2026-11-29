@@ -9440,6 +9440,7 @@ const FileRevalidationPrompter = struct {
 const FileRevalidationAdmission = struct {
     workspace_root: []const u8,
     access_scope: ?workspace_access.AccessScope = null,
+    permission_rules: types.PermissionRuleSet = .{},
     worker: *worker_runtime.WorkerRuntime,
     prompter: *FileRevalidationPrompter,
     tools: []const tool_dispatch.Tool,
@@ -9462,7 +9463,7 @@ const FileRevalidationAdmission = struct {
             .workspace_root = self.workspace_root,
             .access_scope = self.access_scope,
             .permission_grants = if (live_authority) |live| live.grants else &.{},
-            .permission_rules = if (live_authority) |live| live.rules else .{},
+            .permission_rules = if (live_authority) |live| live.rules else self.permission_rules,
             .tool_registry = .{ .tools = self.tools },
             .worker = self.worker,
             .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
@@ -10722,4 +10723,71 @@ test "1998_O1: orchestrator always on external no-op write survives recheck with
         try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
         try std.testing.expectEqual(@as(usize, 0), hooks.propagated_grants.items.len);
     }
+}
+
+test "1998_O2: main-agent reveal-once on external no-op write passes exact target read grant and no edit grant to executor" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.createDirPath(std.testing.io, "external");
+    {
+        var f = try tmp.dir.createFile(std.testing.io, "external/secret.txt", .{});
+        defer f.close(std.testing.io);
+        try f.writeStreamingAll(std.testing.io, "same\n");
+    }
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const external = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "external");
+    defer alloc.free(external);
+    const secret_path = try std.Io.Dir.path.join(alloc, &.{ external, "secret.txt" });
+    defer alloc.free(secret_path);
+
+    const args_json = try alloc.print("{{\"path\":\"{s}\",\"content\":\"same\\n\"}}", .{secret_path});
+    defer alloc.free(args_json);
+    const calls = [_]ToolCall{toolCall("noop_main_once", "write_file", args_json)};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "matches" } }};
+
+    var rules = [_]types.PermissionRule{.{
+        .permission = @constCast("read_file"),
+        .pattern = @constCast("*"),
+        .action = .ask,
+    }};
+    var prompter = FileRevalidationPrompter{ .decisions = &.{.once} };
+    var worker: worker_runtime.WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const write_tools = [_]tool_dispatch.Tool{builtin_tools.write_file};
+    var admission = FileRevalidationAdmission{
+        .workspace_root = workspace,
+        .permission_rules = .{ .rules = &rules },
+        .worker = &worker,
+        .prompter = &prompter,
+        .tools = &write_tools,
+    };
+    hooks.permission_request_override = .{
+        .context = &admission,
+        .request_fn = FileRevalidationAdmission.request,
+    };
+
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var job = fixture.job();
+    job.permission_mode = .ask;
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 1), prompter.prompts);
+    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 0), hooks.propagated_grants.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.last_execute_grants.items.len);
+    try std.testing.expectEqualStrings("read", hooks.last_execute_grants.items[0].tool_name);
+    try std.testing.expectEqualStrings(secret_path, hooks.last_execute_grants.items[0].target_path);
+    try std.testing.expect(permissions.sessionGrantAllowed(hooks.last_execute_grants.items, "read_file", secret_path));
+    try std.testing.expect(!permissions.sessionGrantAllowed(hooks.last_execute_grants.items, "write_file", secret_path));
 }

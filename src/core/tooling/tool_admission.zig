@@ -1751,7 +1751,7 @@ fn appendGrants(
     return grants;
 }
 
-fn exactTargetReadGrants(
+pub fn exactTargetReadGrants(
     arena: Allocator,
     policy_targets: file_mutation_contract.PolicyEvaluatedFileTargets,
     shell_epoch: u64,

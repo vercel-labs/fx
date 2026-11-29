@@ -13715,19 +13715,18 @@ fn processQueuedPromptLoop(
             else
                 local_grants.items;
             if (decision == .once and execution_authority == .file_mutation) {
-                if (execution_authority.file_mutation.grant_offer) |offer| {
-                    try one_time_execution_grants.appendSlice(
-                        arena,
-                        execution_grants,
-                    );
-                    try runtime_tool_admission.appendFrozenFileMutationGrants(
-                        arena,
-                        &one_time_execution_grants,
-                        offer.grants,
-                    );
-                    if (one_time_execution_grants.items.len > execution_grants.len) {
-                        execution_grants = one_time_execution_grants.items;
-                    }
+                try one_time_execution_grants.appendSlice(
+                    arena,
+                    execution_grants,
+                );
+                try runtime_tool_admission.appendOnceFileMutationExecutionGrants(
+                    arena,
+                    &one_time_execution_grants,
+                    execution_authority.file_mutation,
+                    permission_outcome.human_approval.shell_epoch,
+                );
+                if (one_time_execution_grants.items.len > execution_grants.len) {
+                    execution_grants = one_time_execution_grants.items;
                 }
             }
 
