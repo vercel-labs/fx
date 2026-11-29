@@ -143,8 +143,9 @@
       "required": ["sessionId", "clients"]
     },
     "SubagentPrompt": {
-      "description": "The value of sh.fx/prompt in the `_meta` of a child's `capabilities` in a `subagent_update`: the child accepts `session/prompt` from the client, with the deliveries listed, for a client that lists sh.fx/subagentPrompts.",
+      "description": "The value of sh.fx/prompt in the `_meta` of a child's `capabilities` in a `subagent_update`, for a client that lists sh.fx/subagentPrompts: the deliveries the child accepts, `steer`, `queue`, or both, each an object. A child that accepts none doesn't carry it.",
       "type": "object",
+      "minProperties": 1,
       "properties": {
         "steer": { "$ref": "#/$defs/Capability" },
         "queue": { "$ref": "#/$defs/Capability" }
