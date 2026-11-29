@@ -803,7 +803,7 @@ describe("cli: closed output pipe", () => {
 
 describe("cli: closed terminal", () => {
   const PTY_HELPER = [
-    "import fcntl, json, os, pty, select, struct, subprocess, sys, termios, time",
+    "import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time",
     "ctty = sys.argv[1].endswith('+ctty')",
     "mode = sys.argv[1].split('+')[0]",
     "fx_bin = sys.argv[2]",
@@ -894,7 +894,13 @@ describe("cli: closed terminal", () => {
     "try:",
     "    rc = proc.wait(timeout=2.0)",
     "except subprocess.TimeoutExpired:",
-    "    proc.kill()",
+    "    try:",
+    "        os.killpg(proc.pid, signal.SIGKILL)",
+    "    except (ProcessLookupError, PermissionError):",
+    "        try:",
+    "            proc.kill()",
+    "        except ProcessLookupError:",
+    "            pass",
     "    rc = proc.wait(timeout=2.0)",
     "if err_master is not None:",
     "    stderr_txt = drain(err_master).decode('utf-8', 'replace')",
