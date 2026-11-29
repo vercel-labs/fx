@@ -494,9 +494,10 @@ fn section(doc: []const u8, comptime title: []const u8) ?[]const u8 {
     return doc[start..end];
 }
 
-/// Returns the text inside one pair of backticks that wraps all of `cell`, or null. A span that is
-/// blank, or that starts or ends with a space or a tab, is null: Markdown would show it trimmed, so
-/// the name it shows would not be the name the table checks.
+/// Returns the text inside one pair of backticks that wraps all of `cell`, or null. The text is null when
+/// it is blank or starts or ends with a space or a tab. CommonMark strips one space from each end only
+/// when both ends are spaces, and it never strips a tab, so a padded span is not a bare name, and the
+/// table check rejects the cell.
 fn codeCell(cell: []const u8) ?[]const u8 {
     if (cell.len < 3 or cell[0] != '`' or cell[cell.len - 1] != '`') return null;
     const inner = cell[1 .. cell.len - 1];
@@ -1312,10 +1313,13 @@ fn scanSchemaSection(
     var count: usize = 0;
     var lines = std.mem.splitScalar(u8, table, '\n');
     while (lines.next()) |line| {
-        if (!std.mem.startsWith(u8, line, "| `")) continue;
-        var parts = std.mem.splitScalar(u8, line, '|');
+        const row = std.mem.trimStart(u8, line, " \t");
+        if (!std.mem.startsWith(u8, row, "|")) continue;
+        var parts = std.mem.splitScalar(u8, row, '|');
         _ = parts.next();
-        const name = codeCell(std.mem.trim(u8, parts.next() orelse "", " ")) orelse "";
+        const cell = std.mem.trim(u8, parts.next() orelse "", " \t");
+        if (!std.mem.startsWith(u8, cell, "`")) continue;
+        const name = codeCell(cell) orelse "";
         failure.name = name;
         if (field(defs, name) == null) return error.UnknownType;
         if (count == listed.len) return error.TooManyTypes;
@@ -1395,10 +1399,11 @@ fn scanTableValues(
     _ = lines.next(); // The `| --- |` row.
     var count: usize = 0;
     while (lines.next()) |line| {
-        if (!std.mem.startsWith(u8, line, "|")) break;
-        var parts = std.mem.splitScalar(u8, line, '|');
+        const row = std.mem.trimStart(u8, line, " \t");
+        if (!std.mem.startsWith(u8, row, "|")) break;
+        var parts = std.mem.splitScalar(u8, row, '|');
         _ = parts.next();
-        const cell = codeCell(std.mem.trim(u8, parts.next() orelse "", " ")) orelse "";
+        const cell = codeCell(std.mem.trim(u8, parts.next() orelse "", " \t")) orelse "";
         if (cell.len < 3 or cell[0] != '"' or cell[cell.len - 1] != '"') {
             failure.line = line;
             return error.MalformedRow;
