@@ -1869,6 +1869,9 @@ pub const SessionRuntime = struct {
     pub fn commitCompactedHistory(self: *SessionRuntime, alloc: Allocator, history: []HistoryTurn) void {
         const uncertain = self.unversioned_history_len != 0;
         self.disarmCacheWarming("history_compacted");
+        // This compaction did what a pending `/compact` asked for, so the
+        // next turn does not compact again.
+        self.agent.compaction_requested = false;
         self.agent.dropHistory(alloc);
         self.agent.history.deinit(alloc);
         self.agent.history = std.ArrayList(HistoryTurn).fromOwnedSlice(history);
