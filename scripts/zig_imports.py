@@ -65,10 +65,7 @@ def shown_whole(path: str) -> bool:
 def import_lines(files: Sequence[str], edges: bool) -> list[str]:
     lines = []
     for path in files:
-        try:
-            text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
-        except OSError as error:
-            raise reader.TreeError(f"{path}: {error.strerror}") from None
+        text = reader.read_source(pathlib.Path(), path)
         for call in reader.import_calls(text):
             if not shown_whole(call.path):
                 raise reader.TreeError(f"{path}:{call.line}: an import path that a line cannot show: {json.dumps(call.path)}")

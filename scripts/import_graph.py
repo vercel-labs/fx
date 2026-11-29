@@ -310,11 +310,20 @@ def zig_files(repo_root: pathlib.Path, top: str = "src") -> list[str]:
     return sorted(found)
 
 
+def read_source(repo_root: pathlib.Path, path: str) -> str:
+    """The text of the file `path` in `repo_root`. Raises TreeError naming it
+    when it cannot be read."""
+    try:
+        return (repo_root / path).read_text(encoding="utf-8", errors="replace")
+    except OSError as error:
+        raise TreeError(f"{path}: {error.strerror}") from None
+
+
 def import_edges(repo_root: pathlib.Path, files: Sequence[str]) -> list[Edge]:
     known = set(files)
     edges = set()
     for path in files:
-        text = (repo_root / path).read_text(encoding="utf-8", errors="replace")
+        text = read_source(repo_root, path)
         for target in import_targets(text):
             resolved = edge_target(path, target)
             if resolved in known:
