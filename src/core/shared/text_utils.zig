@@ -1302,34 +1302,47 @@ fn suffixStartStep(value: []const u8, start: usize) usize {
 
 /// `text` with each line break taken out that splits a secret: one where a
 /// secret that masking finds in the line ends at the line's end and the next
-/// line starts with a byte a secret can hold. A key or token that a typed or
-/// pasted line break splits then reads whole again, and a break before a key
-/// that starts its own line stays, so the key is still found. It is for
-/// collecting secret values, not for display. A secret whose part before the
-/// break is too short to be found is not joined. Returns `text` when it takes
-/// nothing out; otherwise the result is allocated in `arena`.
+/// line starts, after its indent, with a byte a secret can hold. The break and
+/// the indent go. A key or token that a typed or pasted line break splits then
+/// reads whole again, also where a display indents the next line, and a break
+/// before a key that starts its own line stays, so the key is still found. It
+/// is for collecting secret values, not for display. A secret whose part
+/// before the break is too short to be found is not joined. Returns `text` when
+/// it takes nothing out, with no copy; otherwise the result is allocated in
+/// `arena`.
 pub fn joinLinesInsideSecrets(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    // Until the first join `out` stays empty and the current line is read from
+    // `text`; from then on it is read from `out`. Both index the same bytes up
+    // to that join, so `line_start` serves either.
     var out: std.ArrayList(u8) = .empty;
+    var joined = false;
     var line_start: usize = 0;
     // Where the first join in the current line put its line's start, if any.
     var first_join: ?usize = null;
     var copied: usize = 0;
-    var joined = false;
     for (text, 0..) |byte, at| {
         if (byte != '\n') continue;
         const line_end = if (at > 0 and text[at - 1] == '\r') at - 1 else at;
-        try out.appendSlice(arena, text[copied..line_end]);
-        copied = line_end;
+        var next = at + 1;
+        while (next < text.len and (text[next] == ' ' or text[next] == '\t')) next += 1;
+        if (joined) {
+            try out.appendSlice(arena, text[copied..line_end]);
+            copied = line_end;
+        }
+        const line = if (joined) out.items[line_start..] else text[line_start..line_end];
         const chain_bytes = if (first_join) |start| out.items.len - start else 0;
-        if (at + 1 < text.len and inSecretRun(text[at + 1]) and chain_bytes <= max_cut_short_secret_len and
-            secretEndsLine(out.items[line_start..]))
+        if (next < text.len and inSecretRun(text[next]) and chain_bytes <= max_cut_short_secret_len and
+            secretEndsLine(line))
         {
+            if (!joined) {
+                try out.appendSlice(arena, text[0..line_end]);
+                joined = true;
+            }
             if (first_join == null) first_join = out.items.len;
-            copied = at + 1;
-            joined = true;
+            copied = next;
             continue;
         }
-        line_start = out.items.len + (at + 1 - line_end);
+        line_start = if (joined) out.items.len + (at + 1 - line_end) else at + 1;
         first_join = null;
     }
     if (!joined) return text;
@@ -1365,6 +1378,11 @@ test "joinLinesInsideSecrets rebuilds a secret that a line break splits" {
     try std.testing.expectEqualStrings(
         "Here is my key\n" ++ head ++ "BBBB thanks",
         try joinLinesInsideSecrets(arena, "Here is my key\n" ++ head ++ "\r\nBBBB thanks"),
+    );
+    // An indented next line joins too, without its indent.
+    try std.testing.expectEqualStrings(
+        "  1) Paste it?\n     " ++ head ++ "BBBB done",
+        try joinLinesInsideSecrets(arena, "  1) Paste it?\n     " ++ head ++ "\n     BBBB done"),
     );
     // A key split over three lines joins whole.
     try std.testing.expectEqualStrings(

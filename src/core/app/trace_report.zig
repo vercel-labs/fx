@@ -3021,7 +3021,7 @@ fn entryBody(
     secrets: *text_utils.SecretValues,
     masking: *PieceMasking,
 ) ![]const u8 {
-    const stripped = try stripAnsiEscapes(arena, text);
+    const stripped = if (std.mem.findScalar(u8, text, 0x1b) == null) text else try stripAnsiEscapes(arena, text);
     const joined = try text_utils.joinLinesInsideSecrets(arena, stripped);
     if (joined.ptr == stripped.ptr) return timelineText(arena, text, secrets, null);
     var own: text_utils.SecretValues = .{};
@@ -4478,6 +4478,14 @@ test "trace transcript masks a secret that a line break splits" {
         .{ .raw_bytes = .{ .id = 2, .bytes = "Authorization: Bearer HEADPART1234567890\nLEAKBEARERTAIL987 done" } },
         .{ .user_turn = .{ .id = 3, .turn = .{ .text = &own_line } } },
         .{ .raw_bytes = .{ .id = 4, .bytes = "Use this header\nBearer HEADPART1234567890\nLEAKBEARERTAIL987 done" } },
+        // A notice draws its body's later lines indented.
+        .{ .semantic_notice = .{
+            .id = 5,
+            .topic = "Key",
+            .tone = .information,
+            .body = "Saved key " ++ api_head ++ "\n" ++ api_tail ++ " ok",
+            .visibility = .compact_and_full,
+        } },
     };
     const w = try TestWriter.create();
     defer w.destroy();
@@ -4496,7 +4504,7 @@ test "trace transcript masks a secret that a line break splits" {
     try std.testing.expect(std.mem.find(u8, raw, "LEAK") == null);
     try std.testing.expect(std.mem.find(u8, raw, "HEADPART") == null);
     try std.testing.expect(std.mem.find(u8, raw, " done") != null);
-    for ([_]usize{ 2, 3 }) |index| {
+    for ([_]usize{ 2, 3, 4 }) |index| {
         const own = try testString(try trace.nth("transcript_entry", index), "text");
         try std.testing.expect(std.mem.find(u8, own, "LEAK") == null);
         try std.testing.expect(std.mem.find(u8, own, "BBBB") == null);
