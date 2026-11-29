@@ -105,6 +105,22 @@ pub const model_catalog_provider = model_catalog.Provider{
     .shows_display_names = true,
 };
 
+/// The fixed table only, for hosts such as libfx that own the network and
+/// hold no Google credential. It keeps the live fetch out of their binaries.
+pub const fixed_model_catalog_provider = model_catalog.Provider{
+    .fetch_fn = fetchFixedCatalog,
+    .provider_id = .google,
+    .shows_display_names = true,
+};
+
+fn fetchFixedCatalog(
+    _: ?*anyopaque,
+    alloc: Allocator,
+    _: model_catalog.FetchInput,
+) Allocator.Error!model_catalog.ProviderResult {
+    return .{ .catalog = try catalogEntries(alloc) };
+}
+
 pub const cli_model_catalog_provider = gateway_provider.CliModelCatalogProvider{
     .fetch_fn = fetchCliModelCatalog,
 };
