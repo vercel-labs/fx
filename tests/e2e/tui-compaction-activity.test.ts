@@ -1653,3 +1653,298 @@ describe.skipIf(!tmuxAvailable() || !LIVE)("tui: compaction activity with a live
     }
   }, 300_000);
 });
+
+// After a compaction the model reopens saved calls by their IDs. Each row
+// says what the saved call did, from the record's head, and never its ID,
+// which only Ctrl+O shows.
+const REOPEN_HANDOFF = "Facts:\nF1: REOPEN_ROWS_HANDOFF_3f0b: the user seeded three saved calls.";
+type ReopenCall = { id: string; name: string; input: Record<string, unknown> };
+type ReopenTurn = { prompt: string; done: string; calls: ReopenCall[]; rows: string[]; full: string[] };
+const REOPEN_SEED: ReopenTurn = {
+  prompt: "Seed the saved calls.", done: "SEED_ROWS_DONE_0a1", rows: [], full: [],
+  calls: [
+    { id: "seed-read", name: "read_file", input: { path: "src/client.rs" } },
+    { id: "seed-grep", name: "grep_files", input: { pattern: "ws.ping", path: "src" } },
+    { id: "seed-log", name: "shell", input: { action: "run", command: "git log --oneline" } },
+    // Large outputs, so the compaction cannot keep the turn. No later turn
+    // opens them, so Ctrl+O's last pages stay short.
+    { id: "seed-bulk-1", name: "read_file", input: { path: "bulk-1.txt" } },
+    { id: "seed-bulk-2", name: "read_file", input: { path: "bulk-2.txt" } },
+  ],
+};
+// A compaction keeps the newest turn, so the seed turn needs one after it.
+const REOPEN_NOTE: ReopenTurn = { prompt: "Note the seed.", done: "NOTE_ROWS_DONE_5f6", rows: [], full: [], calls: [] };
+const REOPEN_TURNS: ReopenTurn[] = [
+  {
+    // Two reads next to each other share one row; Ctrl+O names each.
+    prompt: "Reopen two.", done: "FOLD_ROWS_DONE_1b2",
+    calls: [
+      { id: "fold-read", name: "read_tool_result", input: { handle: "T1" } },
+      { id: "fold-grep", name: "read_tool_result", input: { handle: "T2" } },
+    ],
+    rows: ["● Re-read 2 earlier results from before compaction"],
+    full: ["● Reopened earlier read of client.rs (T1)", "● Reopened earlier search for \"ws.ping\" (T2)"],
+  },
+  {
+    prompt: "Reopen by query.", done: "QUERY_ROWS_DONE_2c3",
+    calls: [{ id: "query-grep", name: "read_tool_result", input: { handle: "T2", query: "ws.ping" } }],
+    rows: ["● Reopened earlier search for \"ws.ping\""],
+    full: ["● Reopened earlier search for \"ws.ping\" (T2)"],
+  },
+  {
+    // A later page does not hold the record's first line.
+    prompt: "Reopen a later page.", done: "PAGE_ROWS_DONE_3d4",
+    calls: [{ id: "page-log", name: "read_tool_result", input: { handle: "T3", start_byte: 30 } }],
+    // The command's short form, as its own row showed it: "Ran git log --oneline".
+    rows: ["● Reopened earlier run of git log --oneline"],
+    full: ["● Reopened earlier run of git log --oneline (T3)"],
+  },
+  {
+    prompt: "Reopen the turn.", done: "TURN_ROWS_DONE_4e5",
+    calls: [{ id: "turn-open", name: "read_tool_result", input: { handle: "M1" } }],
+    rows: ["● Reopened an earlier turn"],
+    full: ["● Reopened an earlier turn (M1)"],
+  },
+];
+
+type ReopenScenario = {
+  seed: ReopenTurn;
+  turns: ReopenTurn[];
+  /// The text of each workspace file the seed reads, by path.
+  files: Record<string, string>;
+  /// The workspace's `.fx.json`, when the scenario needs one.
+  project?: Record<string, unknown>;
+  /// The widths the terminal takes after the reopening turns, in order.
+  resizes?: number[];
+};
+const BULK_TEXT = "history alpha beta gamma delta sample line and some more words here\n".repeat(390);
+const REOPEN_ROWS: ReopenScenario = {
+  seed: REOPEN_SEED, turns: REOPEN_TURNS,
+  files: { "src/client.rs": "fn keepalive() { ws.ping(); }\n", "bulk-1.txt": BULK_TEXT, "bulk-2.txt": BULK_TEXT },
+};
+// Over the workspace's 4 KiB budget a result gets a stored copy, so the
+// transcript drops each reopened result once its call ends and keeps only
+// what the row needs. Twelve 4 KiB reads still make the seed too large for
+// a compaction to keep.
+const LARGE_READS = 12;
+const LARGE_SEED: ReopenTurn = {
+  prompt: "Seed the large saved calls.", done: "LARGE_SEED_DONE_6a7", rows: [], full: [],
+  calls: Array.from({ length: LARGE_READS }, (_, index) => ({
+    id: `large-seed-${index + 1}`, name: "read_file", input: { path: `large-${index + 1}.txt` },
+  })),
+};
+const LARGE_TURNS: ReopenTurn[] = [
+  {
+    prompt: "Reopen two large.", done: "LARGE_FOLD_DONE_7b8",
+    calls: [
+      { id: "large-fold-1", name: "read_tool_result", input: { handle: "T1" } },
+      { id: "large-fold-2", name: "read_tool_result", input: { handle: "T2" } },
+    ],
+    rows: ["● Re-read 2 earlier results from before compaction"],
+    full: ["● Reopened earlier read of large-1.txt (T1)", "● Reopened earlier read of large-2.txt (T2)"],
+  },
+  {
+    prompt: "Reopen one large.", done: "LARGE_ONE_DONE_8c9",
+    calls: [{ id: "large-one", name: "read_tool_result", input: { handle: "T3" } }],
+    rows: ["● Reopened earlier read of large-3.txt"],
+    full: ["● Reopened earlier read of large-3.txt (T3)"],
+  },
+];
+const REOPEN_LARGE_ROWS: ReopenScenario = {
+  seed: LARGE_SEED, turns: LARGE_TURNS,
+  files: Object.fromEntries(Array.from({ length: LARGE_READS }, (_, index) => [`large-${index + 1}.txt`, BULK_TEXT])),
+  project: { max_tool_result_bytes: 4096 },
+  resizes: [40, 120],
+};
+
+/// The rows between a turn's prompt and its reply.
+function reopenTurnRows(text: string, turn: ReopenTurn): string[] {
+  const rows = text.split("\n").map((row) => row.trimEnd()).filter((row) => row !== "");
+  const start = rows.findLastIndex((row) => row === `┃ ${turn.prompt}`);
+  expect(start).toBeGreaterThanOrEqual(0);
+  const end = rows.findIndex((row, index) => index > start && row.includes(turn.done));
+  expect(end).toBeGreaterThan(start);
+  return rows.slice(start + 1, end);
+}
+
+/// `row` as a terminal `cols` wide shows it: whole, or cut short with an
+/// ellipsis.
+function expectRowFits(shown: string, row: string, cols: number) {
+  expect(shown.length).toBeLessThanOrEqual(cols);
+  if (shown === row) return;
+  expect(shown.endsWith("…")).toBe(true);
+  expect(row.startsWith(shown.slice(0, -1).trimEnd())).toBe(true);
+}
+
+async function reopenSavedCalls(cols: number, scenario: ReopenScenario = REOPEN_ROWS) {
+  const root = mkdtempSync(join(tmpdir(), "fx-reopen-rows-"));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(join(workspace, "src"), { recursive: true });
+  for (const [path, text] of Object.entries(scenario.files)) writeFileSync(join(workspace, path), text);
+  if (scenario.project) writeFileSync(join(workspace, ".fx.json"), JSON.stringify(scenario.project));
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=Example", "-c", "user.email=example@example.com", ...args], { cwd: workspace, stdio: "ignore" });
+  git("init", "-q");
+  git("commit", "-q", "--allow-empty", "-m", "Add the client");
+  writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model: FAKE_GATEWAY_MODEL, auto_upgrade: false, sandbox: "none" }));
+  const turns = [scenario.seed, REOPEN_NOTE, ...scenario.turns];
+  const gateway = startDynamicFakeGateway((raw) => {
+    const request = JSON.parse(raw);
+    const summary = (request.toolChoice?.type === "none" && request.tools?.length === 0) ||
+      raw.includes("Write the compaction notes") || raw.includes("Your notes on the turns above left some out");
+    if (summary) return fakeGatewayFinalText(REOPEN_HANDOFF);
+    // Each prompt comes after the one before, so the newest one the request
+    // holds is the turn it is for.
+    const turn = turns.findLast((candidate) => raw.includes(candidate.prompt));
+    if (!turn) return new Response("unexpected request", { status: 500 });
+    if (turn.calls.length > 0 && !raw.includes(`"${turn.calls[0]!.id}"`)) {
+      return fakeGatewaySse([
+        ...turn.calls.map((call) => ({ type: "tool-call", toolCallId: call.id, toolName: call.name, input: call.input })),
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]);
+    }
+    // No reply reports usage, since fx would scale its size estimates by it
+    // and then find nothing to compact.
+    return fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: turn.done },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+    ]);
+  // A window small enough that the seed turn does not fit in what a
+  // compaction keeps, so its calls become records.
+  }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128000, max_tokens: 8192 }] });
+  const env = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+    TERM: "xterm-256color", AI_GATEWAY_API_KEY: "synthetic-reopen-key",
+    FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1", FX_TEST_SKIP_ONBOARDING: "1",
+    FX_TEST_SKIP_WORKSPACE_TRUST: "1", FX_PERMISSION_MODE: "full-access",
+    FX_SOUND: "0", FX_AUTO_UPGRADE: "0", FX_MODEL: FAKE_GATEWAY_MODEL,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+  };
+  const stderrPaths: string[] = [];
+  let terminal: InstanceType<typeof TmuxSession> | undefined;
+  async function launch(args: string) {
+    const stderrPath = join(root, `terminal-${stderrPaths.length + 1}.stderr`);
+    stderrPaths.push(stderrPath);
+    const command = `/usr/bin/env -i ${Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(binary)} ${args}`;
+    terminal = await TmuxSession.create({
+      cmd: command, cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true,
+      stderrPath, width: cols, height: 90, startupWaitMs: 0,
+    });
+    await terminal.waitForStableComposer(20_000);
+    return terminal;
+  }
+  // A turn has ended once its summary line shows after its reply.
+  const settled = (done: string) => (pane: string) => pane.includes(done) && hasEmptyComposer(pane) && turnSettled(pane) &&
+    /^  (?:[^\n]* · )?\d+s(?: \(↑[^\n]*\))?$/m.test(pane.slice(pane.lastIndexOf(done)));
+  let passed = false;
+  try {
+    const live = await launch("");
+    await live.sendText(scenario.seed.prompt);
+    await live.waitForPane(settled(scenario.seed.done), 20_000);
+    await live.sendText(REOPEN_NOTE.prompt);
+    await live.waitForPane(settled(REOPEN_NOTE.done), 20_000);
+    await live.sendText("/compact");
+    await live.waitForPane((pane) => compactedSeconds(pane).length === 1 && hasEmptyComposer(pane), 20_000);
+    for (const turn of scenario.turns) {
+      await live.sendText(turn.prompt);
+      await live.waitForPane(settled(turn.done), 20_000);
+    }
+    const liveText = await live.captureFullScrollback();
+    const last = scenario.turns.at(-1)!.done;
+    // A resize draws every row again from what the transcript kept.
+    const resized: { cols: number; rows: string[][] }[] = [];
+    for (const width of scenario.resizes ?? []) {
+      await live.resizeWindow(width, 90);
+      const text = await live.waitForStableScrollback((scrollback) => scrollback.includes(last) && hasEmptyComposer(scrollback), 20_000, 500);
+      resized.push({ cols: width, rows: scenario.turns.map((turn) => reopenTurnRows(text, turn)) });
+    }
+    await live.sendKeys("C-o");
+    await live.waitForText("esc close", 5000);
+    await live.sendKeys("End");
+    let page = await live.waitForPane((pane) => pane.includes(last) && pane.includes("esc close"), 5000);
+    // Page up from the end until the first reopening turn's prompt shows.
+    const pages = [page];
+    while (!page.includes(`┃ ${scenario.turns[0]!.prompt}`) && pages.length < 40) {
+      await live.sendKeys("PageUp");
+      const before = page;
+      page = await live.waitForPane((pane) => pane !== before, 5000);
+      pages.unshift(page);
+    }
+    const full = pages.join("\n").replace(/\s+/g, " ");
+    await live.sendKeys("C-o");
+    await live.waitForComposer(5000);
+    await live.sendText("/quit");
+    expect(await live.waitForSessionEnd(10_000)).toBe(true);
+    await live.kill();
+
+    const resumed = await launch("--resume last");
+    await resumed.waitForPane(settled(last), 20_000);
+    const resumedText = await resumed.captureFullScrollback();
+    await resumed.sendText("/quit");
+    expect(await resumed.waitForSessionEnd(10_000)).toBe(true);
+    for (const path of stderrPaths) expect(readFileSync(path, "utf8")).toBe("");
+    const rows = scenario.turns.map((turn) => ({
+      turn, live: reopenTurnRows(liveText, turn), resumed: reopenTurnRows(resumedText, turn),
+    }));
+    // The calls whose results have a stored copy, which the session names.
+    const log = readFileSync(join(sessionDir(home, onlySessionId(home)), "log.jsonl"), "utf8").split("\n");
+    const stored = scenario.turns.flatMap((turn) => turn.calls.map((call) => call.id)).filter((id) => log.some((line) =>
+      line.includes(`"type":"tool_result"`) && line.includes(`"call_id":"${id}"`) && /"artifact_ref":"result-[^"]+"/.test(line)));
+    passed = true;
+    return { rows, full, resized, stored };
+  } finally {
+    if (!passed) {
+      if (terminal) writeFileSync(join(root, "failure.scrollback.txt"), await terminal.captureFullScrollback());
+      console.error(`reopened record rows evidence retained: ${root}`);
+    }
+    await terminal?.kill();
+    gateway.stop();
+    if (passed) rmSync(root, { recursive: true, force: true });
+  }
+}
+
+describe.skipIf(!tmuxAvailable())("tui: saved calls reopened after a compaction", () => {
+  for (const cols of [120, 40]) {
+    test(`at ${cols} columns each row says what the saved call did, live and after resume, and Ctrl+O adds its ID`, async () => {
+      const { rows, full } = await reopenSavedCalls(cols);
+      for (const { turn, live, resumed } of rows) {
+        console.log(`${cols} cols, ${turn.prompt}: live ${JSON.stringify(live)} resumed ${JSON.stringify(resumed)}`);
+      }
+      console.log(`${cols} cols, Ctrl+O: ${JSON.stringify(full.match(/● (?:Opened|Opening|Reopened|Reopening|Re-read)[^●┃]*/g))}`);
+      for (const { turn, live, resumed } of rows) {
+        expect(live).toHaveLength(turn.rows.length);
+        live.forEach((shown, index) => expectRowFits(shown, turn.rows[index]!, cols));
+        expect(resumed).toEqual(live);
+        for (const line of turn.full) expect(full).toContain(line);
+      }
+      expect(full).not.toContain("tool call T");
+    }, 120_000);
+  }
+
+  test("a resize draws reopened rows again after the transcript dropped their results, and Ctrl+O still names each", async () => {
+    const scenario = REOPEN_LARGE_ROWS;
+    const { rows, full, resized, stored } = await reopenSavedCalls(120, scenario);
+    for (const { cols, rows: shown } of resized) console.log(`resized to ${cols} cols: ${JSON.stringify(shown)}`);
+    console.log(`after the resizes, Ctrl+O: ${JSON.stringify(full.match(/● (?:Opened|Opening|Reopened|Reopening|Re-read)[^●┃]*/g))}`);
+    // Each reopened result has a stored copy, so the transcript dropped it.
+    expect(stored).toEqual(scenario.turns.flatMap((turn) => turn.calls.map((call) => call.id)));
+    expect(resized.map(({ cols }) => cols)).toEqual([40, 120]);
+    scenario.turns.forEach((turn, index) => {
+      expect(rows[index]!.live).toEqual(turn.rows);
+      expect(rows[index]!.resumed).toEqual(turn.rows);
+      for (const { cols, rows: shown } of resized) {
+        expect(shown[index]).toHaveLength(turn.rows.length);
+        shown[index]!.forEach((row, at) => expectRowFits(row, turn.rows[at]!, cols));
+      }
+      for (const line of turn.full) expect(full).toContain(line);
+    });
+    // The fold row is cut at 40 columns and whole again at 120, so each
+    // resize drew the rows again.
+    expect(resized[0]!.rows[0]![0]).toEndWith("…");
+    expect(resized[1]!.rows).toEqual(scenario.turns.map((turn) => turn.rows));
+    expect(full).not.toContain("tool call T");
+  }, 180_000);
+});
