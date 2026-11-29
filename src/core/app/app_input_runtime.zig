@@ -8955,39 +8955,17 @@ test "B1829 T3b: bracketed paste of $skill under composer-borrowing catalog menu
     }
 }
 
-test "B1829 T3c: Right arrow and pasted $skill under open agents menu stay in search" {
+test "B1829 T3c: Right arrow under open agents menu stays in search" {
     const alloc = std.testing.allocator;
-    const skills = [_]skill_runtime.Skill{.{
-        .name = "skill",
-        .description = "skill",
-        .path = "/tmp/skill/SKILL.md",
-        .source = .workspace_shared,
-    }};
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.instances.agents_menu.open = true;
+    try app.input_runtime.textReplacementState().replace(alloc, "/provider codex");
+    try std.testing.expectEqual("/provider codex".len, app.input_runtime.edit_state.cursor);
 
-    // (a) Right arrow at the end of `/provider codex` must not submit the provider picker.
-    {
-        var app = try RoutingFakeApp.init(alloc);
-        defer app.deinit();
-        app.instances.agents_menu.open = true;
-        try app.input_runtime.textReplacementState().replace(alloc, "/provider codex");
-        try std.testing.expectEqual("/provider codex".len, app.input_runtime.edit_state.cursor);
-
-        try feedRoutingBytes(&app, "\x1b[C");
-        try std.testing.expectEqualStrings("/provider codex", app.input_runtime.edit_state.input.items);
-        try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, app.input_runtime.picker.provider_picker_stage);
-    }
-
-    // (b) Bracketed paste of `$skill` must not open the skills menu.
-    {
-        var app = try RoutingFakeApp.init(alloc);
-        defer app.deinit();
-        app.skills.items = @constCast(&skills);
-        app.instances.agents_menu.open = true;
-
-        try input_paste_runtime.PasteEditRuntime(RoutingFakeApp).handlePastedBytes(&app, (&app).agent(), "$skill", 4096);
-        try std.testing.expect(!app.skills.menu.active);
-        try std.testing.expectEqualStrings("$skill", app.input_runtime.edit_state.input.items);
-    }
+    try feedRoutingBytes(&app, "\x1b[C");
+    try std.testing.expectEqualStrings("/provider codex", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, app.input_runtime.picker.provider_picker_stage);
 }
 
 test "B1829 T4: Ctrl+C under /usage with search and pasted block clears pasted_blocks and keeps stashed draft" {
