@@ -1437,12 +1437,12 @@ fn fetchTeamsForSignIn(
     access_token: []const u8,
     issuer_url: []const u8,
 ) !std.ArrayList(Team) {
-    return fetchTeams(alloc, transport, access_token, issuer_url) catch |err| switch (err) {
-        error.OutOfMemory, error.Cancelled => return err,
-        else => {
-            debug_trace.logf("auth", "sign-in team list not loaded err={s}", .{@errorName(err)});
-            return error.TeamRequestFailed;
-        },
+    return fetchTeams(alloc, transport, access_token, issuer_url) catch |err| {
+        // The wasm host's error set has no `Cancelled`, so compare as `anyerror`.
+        const any_err: anyerror = err;
+        if (any_err == error.OutOfMemory or any_err == error.Cancelled) return err;
+        debug_trace.logf("auth", "sign-in team list not loaded err={s}", .{@errorName(err)});
+        return error.TeamRequestFailed;
     };
 }
 
