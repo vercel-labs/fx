@@ -1306,13 +1306,14 @@ const SchemaFailure = struct {
 
 /// Checks the Schema section of sh-fx.md: each row whose first cell is a type name must name a `$defs`
 /// entry of sh-fx.schema.json, once, and every type must be listed. Returns how many rows it lists. It
-/// prints nothing: `checkSchemaSection` says why a check failed.
+/// prints nothing: the Schema section test says why a check failed.
 fn scanSchemaSection(
     table: []const u8,
     defs: std.json.Value,
     listed: [][]const u8,
     failure: *SchemaFailure,
-) error{ UnknownType, DuplicateType, TooManyTypes, MissingTypes }!usize {
+) error{ DefsNotObject, UnknownType, DuplicateType, TooManyTypes, MissingTypes }!usize {
+    if (defs != .object) return error.DefsNotObject;
     var count: usize = 0;
     var lines = std.mem.splitScalar(u8, table, '\n');
     while (lines.next()) |line| {
@@ -1354,6 +1355,7 @@ test "the Schema section lists each type of sh-fx.schema.json once" {
             error.DuplicateType => std.debug.print("the Schema section lists {s} twice\n", .{failure.name}),
             error.TooManyTypes => std.debug.print("the Schema section lists more than {d} types\n", .{listed.len}),
             error.MissingTypes => std.debug.print("the Schema section lists {d} of the {d} types in sh-fx.schema.json\n", .{ failure.listed, failure.types }),
+            error.DefsNotObject => std.debug.print("sh-fx.schema.json's $defs is not an object\n", .{}),
         }
         return error.TestUnexpectedResult;
     };
@@ -1381,6 +1383,71 @@ test "scanSchemaSection reads a type name padded with tabs in its first cell" {
         @as(usize, 2),
         try scanSchemaSection("| \t`Alpha`\t | Meaning |\n| `Beta` | Meaning |\n", defs, &listed, &failure),
     );
+}
+
+test "scanSchemaSection fails with TooManyTypes on a row past its buffer and names that row" {
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"$defs\": {\"Alpha\": {}, \"Beta\": {}}}", .{});
+    defer parsed.deinit();
+    const defs = field(parsed.value, "$defs") orelse return error.TestUnexpectedResult;
+    var listed: [1][]const u8 = undefined;
+    var failure: SchemaFailure = .{};
+    try std.testing.expectError(
+        error.TooManyTypes,
+        scanSchemaSection("| `Alpha` | Meaning |\n| `Beta` | Meaning |\n", defs, &listed, &failure),
+    );
+    try std.testing.expectEqualStrings("Beta", failure.name);
+}
+
+test "scanSchemaSection fails with DefsNotObject when $defs is not an object, with rows or none" {
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"$defs\": []}", .{});
+    defer parsed.deinit();
+    const defs = field(parsed.value, "$defs") orelse return error.TestUnexpectedResult;
+    var listed: [4][]const u8 = undefined;
+    var failure: SchemaFailure = .{};
+    try std.testing.expectError(error.DefsNotObject, scanSchemaSection("", defs, &listed, &failure));
+    try std.testing.expectError(error.DefsNotObject, scanSchemaSection("| `Alpha` | Meaning |\n", defs, &listed, &failure));
+
+    const text = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"$defs\": \"x\"}", .{});
+    defer text.deinit();
+    const text_defs = field(text.value, "$defs") orelse return error.TestUnexpectedResult;
+    try std.testing.expectError(error.DefsNotObject, scanSchemaSection("| `Alpha` | Meaning |\n", text_defs, &listed, &failure));
+}
+
+test "scanSchemaSection fails with UnknownType on a name that $defs does not define, and names it" {
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"$defs\": {\"Alpha\": {}}}", .{});
+    defer parsed.deinit();
+    const defs = field(parsed.value, "$defs") orelse return error.TestUnexpectedResult;
+    var listed: [4][]const u8 = undefined;
+    var failure: SchemaFailure = .{};
+    try std.testing.expectError(
+        error.UnknownType,
+        scanSchemaSection("| `Alpha` | Meaning |\n| `Gamma` | Meaning |\n", defs, &listed, &failure),
+    );
+    try std.testing.expectEqualStrings("Gamma", failure.name);
+}
+
+test "scanSchemaSection fails with DuplicateType on a name listed twice, and names it" {
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"$defs\": {\"Alpha\": {}, \"Beta\": {}}}", .{});
+    defer parsed.deinit();
+    const defs = field(parsed.value, "$defs") orelse return error.TestUnexpectedResult;
+    var listed: [4][]const u8 = undefined;
+    var failure: SchemaFailure = .{};
+    try std.testing.expectError(
+        error.DuplicateType,
+        scanSchemaSection("| `Alpha` | Meaning |\n| `Beta` | Meaning |\n| `Alpha` | Meaning |\n", defs, &listed, &failure),
+    );
+    try std.testing.expectEqualStrings("Alpha", failure.name);
+}
+
+test "scanSchemaSection fails with MissingTypes when a type has no row, and counts both sides" {
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"$defs\": {\"Alpha\": {}, \"Beta\": {}}}", .{});
+    defer parsed.deinit();
+    const defs = field(parsed.value, "$defs") orelse return error.TestUnexpectedResult;
+    var listed: [4][]const u8 = undefined;
+    var failure: SchemaFailure = .{};
+    try std.testing.expectError(error.MissingTypes, scanSchemaSection("| `Alpha` | Meaning |\n", defs, &listed, &failure));
+    try std.testing.expectEqual(@as(usize, 1), failure.listed);
+    try std.testing.expectEqual(@as(usize, 2), failure.types);
 }
 
 /// Returns the quoted values in the first column of the table in `doc` whose header row starts
