@@ -98,8 +98,6 @@ pub const EntryProblem = enum {
     url,
     /// Plain http to a host other than localhost, 127.0.0.1 and [::1].
     url_insecure,
-    /// Plain http to localhost, 127.0.0.1 or [::1] with no port.
-    url_needs_port,
     url_credentials,
     url_fragment,
     url_no_host,
@@ -145,7 +143,6 @@ fn urlProblem(value: std.json.Value) ?EntryProblem {
     if (url != .string) return null;
     http_config.validateEndpoint(url.string) catch |err| return switch (err) {
         error.InsecureEndpoint => .url_insecure,
-        error.EndpointNeedsPort => .url_needs_port,
         error.EndpointHasCredentials => .url_credentials,
         error.EndpointHasFragment => .url_fragment,
         error.EndpointNoHost => .url_no_host,
@@ -262,7 +259,6 @@ pub fn entryProblemWords(problem: EntryProblem) []const u8 {
         .name => "its name has a character fx won't print",
         .authorization => "fx won't send its Authorization header; put the token in \"bearer_token_env\", or sign in with login",
         .url_insecure => "fx uses plain http only for localhost, 127.0.0.1 and [::1]; use https",
-        .url_needs_port => "a plain http address needs a port, such as http://localhost:8080/mcp",
         .url_credentials => "its \"url\" has a user name or password in it; remove it",
         .url_fragment => "its \"url\" has a #fragment; remove it",
         .url_no_host => "its \"url\" has no host name",
@@ -1223,7 +1219,6 @@ test "the skip note for an entry whose URL fx won't use says why, and the strict
     const alloc = std.testing.allocator;
     const cases = [_]struct { url: []const u8, problem: EntryProblem }{
         .{ .url = "http://example.com/mcp", .problem = .url_insecure },
-        .{ .url = "http://localhost/mcp", .problem = .url_needs_port },
         .{ .url = "https://u:p@x.example/mcp", .problem = .url_credentials },
         .{ .url = "https://x.example/mcp#part", .problem = .url_fragment },
         .{ .url = "https:///mcp", .problem = .url_no_host },
@@ -1249,6 +1244,20 @@ test "the skip note for an entry whose URL fx won't use says why, and the strict
         try std.testing.expectEqualStrings(want, said);
         try std.testing.expectError(error.McpConfigInvalidUrl, parseProfileJson(alloc, json));
     }
+}
+
+test "a plain http loopback URL with no port is an entry the reader loads, with no skip note" {
+    const alloc = std.testing.allocator;
+    const json = "{\"mcpServers\":{\"web\":{\"type\":\"http\",\"url\":\"http://localhost/mcp\"}}}";
+    var notes: std.ArrayList(WorkspaceDiagnostic) = .empty;
+    defer {
+        for (notes.items) |*note| note.deinit(alloc);
+        notes.deinit(alloc);
+    }
+    var configs = try parseProfileServers(alloc, json, &notes);
+    defer deinitConfigs(alloc, &configs);
+    try std.testing.expectEqual(@as(usize, 1), configs.items.len);
+    try std.testing.expectEqual(@as(usize, 0), notes.items.len);
 }
 
 test "entryProblemIn names why the reader skips an entry, and holds back none for a variable that isn't set" {

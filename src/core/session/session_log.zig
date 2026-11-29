@@ -1481,6 +1481,17 @@ pub const ConversationTurnBuilder = struct {
         return true;
     }
 
+    /// Gives the `read_tool_result` result of `call_id`, already appended in
+    /// this turn, what the saved call it reopened did (D105). Copies
+    /// `record`. False, keeping nothing, when the turn has no such result or
+    /// it already has one.
+    pub fn attachOpenedRecord(self: *ConversationTurnBuilder, call_id: []const u8, record: types.OpenedRecord) !bool {
+        const result = self.findResult(call_id) orelse return false;
+        if (!std.mem.eql(u8, result.tool_name, "read_tool_result") or result.opened_record != null) return false;
+        result.opened_record = try types.dupeOpenedRecord(self.alloc, record);
+        return true;
+    }
+
     /// The result of `call_id` in the open step or in a step this turn
     /// already finished.
     fn findResult(self: *ConversationTurnBuilder, call_id: []const u8) ?*types.PersistedToolResult {
@@ -1542,12 +1553,7 @@ pub const ConversationTurnBuilder = struct {
     /// The runtime context a turn captured comes right after its user message,
     /// once (D94).
     pub fn setRuntimeContext(self: *ConversationTurnBuilder, messages: []const []const u8) !void {
-        if (self.user == null or self.runtime_context != null or self.steps.items.len != 0 or
-            self.calls.items.len != 0 or self.results.items.len != 0 or self.pending_assistant != null or
-            self.pending_replay != null or self.steering.items.len != 0 or self.context_notes.items.len != 0)
-        {
-            return error.InvalidConversationFrame;
-        }
+        if (!self.holdsOnlyTurnStart() or self.runtime_context != null) return error.InvalidConversationFrame;
         if (messages.len == 0) return error.InvalidConversationFrame;
         self.runtime_context = try types.dupeRuntimeContext(self.alloc, messages);
     }
@@ -2063,6 +2069,7 @@ fn dupeConversationToolResult(
         usize,
         value.output_bytes orelse value.stored_bytes,
     ) orelse return error.ConversationSizeOverflow;
+    const opened_record = try types.dupeOpenedRecord(alloc, value.opened_record);
     return .{
         .tool_call_id = call_id,
         .tool_name = tool_name,
@@ -2083,6 +2090,7 @@ fn dupeConversationToolResult(
         .command_process_presentation = value.command_process_presentation,
         .terminal_action_presentation = value.terminal_action_presentation,
         .subagent_started = value.subagent_started,
+        .opened_record = opened_record,
     };
 }
 
@@ -2105,6 +2113,7 @@ fn freeConversationToolResult(
     if (result.command_output_replay) |replay| {
         types.freeCommandOutputReplay(alloc, replay);
     }
+    types.freeOpenedRecord(alloc, result.opened_record);
 }
 
 fn latestConversationCheckpointIndex(history: []const session.HistoryTurn) usize {
