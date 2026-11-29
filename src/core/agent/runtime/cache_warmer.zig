@@ -13,10 +13,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const cache_warming = @import("cache_warming.zig");
 const gateway_step = @import("gateway_step.zig");
-const credential_renewal = @import("credential_renewal.zig");
-const runtime_deps = @import("deps.zig");
-const auth_transition = @import("../../auth/auth_transition.zig");
-const credentials = @import("../../auth/credentials.zig");
+const auth_runtime = @import("../../auth/auth_runtime.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const types = @import("../../shared/types.zig");
 const io_mod = @import("../../shared/io.zig");
@@ -38,10 +35,6 @@ pub const ArmInput = struct {
     /// When the request started; the provider keeps the entry for its
     /// lifetime from then.
     started_ms: i64,
-    /// Renews the credential when the gateway refuses a ping for it, as a
-    /// login another fx renewed or one that expired while fx waited. Its
-    /// context outlives the warmer.
-    refresher: ?runtime_deps.GatewayCredentialRefresher = null,
 };
 
 /// One armed request, owned by the warmer.
@@ -54,7 +47,6 @@ const Snapshot = struct {
     credential_source: ?types.CredentialSource,
     account_id: ?[]u8,
     gateway_team: ?[]u8,
-    refresher: ?runtime_deps.GatewayCredentialRefresher,
 
     fn create(alloc: Allocator, input: ArmInput) !*Snapshot {
         const ping_body = try pingBody(alloc, input.body) orelse return error.NoReplyLimit;
@@ -82,7 +74,6 @@ const Snapshot = struct {
             .credential_source = input.credential_source,
             .account_id = account_id,
             .gateway_team = gateway_team,
-            .refresher = input.refresher,
         };
         return snapshot;
     }
@@ -265,7 +256,7 @@ pub const Warmer = struct {
         const started_ms = self.state.in_flight_started_ms;
         debug_trace.logf("cache_warming", "event=ping model={s} generation={d} ping={d}", .{ snapshot.model, generation, self.state.pings });
         self.mutex.unlock(io);
-        const answer = sendPingRenewingCredential(snapshot, &self.cancel);
+        const answer = sendPingWithStoredCredential(snapshot, &self.cancel);
         self.mutex.lockUncancelable(io);
         self.sending = null;
         if (snapshot != self.armed) snapshot.destroy(std.heap.c_allocator);
@@ -337,66 +328,43 @@ fn sendPing(snapshot: *const Snapshot, cancel: *std.atomic.Value(bool)) Answer {
     };
 }
 
-/// Sends a ping, and when the gateway refuses its credential, renews it as
-/// the agent's own request does and sends the ping once more. The renewed
-/// credential replaces the snapshot's, so later pings send it. Runs without
-/// the warmer's mutex: only the ping task reads or writes the snapshot on the
-/// wire.
-fn sendPingRenewingCredential(snapshot: *Snapshot, cancel: *std.atomic.Value(bool)) Answer {
+/// Sends a ping, and when the gateway refuses its credential, sends it once
+/// more with the login another fx stored after renewing it. The ping only
+/// reads the store, as a session title does, and never calls the issuer: only
+/// the main turn renews the login every fx shares, so a login that expired
+/// with no fx to renew it stops warming. The stored token replaces the
+/// snapshot's, so later pings send it. Runs without the warmer's mutex: only
+/// the ping task reads or writes the snapshot on the wire.
+fn sendPingWithStoredCredential(snapshot: *Snapshot, cancel: *std.atomic.Value(bool)) Answer {
     const first = sendPing(snapshot, cancel);
-    const replay = auth_transition.decideAuthReplay(.{
-        .authentication_rejected = first.unauthorized,
-        .refreshable = if (snapshot.credential_source) |source| credentials.sourceRefreshable(source) else false,
-        // A ping streams no tool call and shows nothing, so sending it again
-        // is safe.
-        .delivery_safe = true,
-        .already_replayed = false,
-    });
-    if (replay != .refresh_and_replay or !renewCredential(snapshot)) return first;
+    if (!first.unauthorized or cancel.load(.acquire)) return first;
+    if (!adoptStoredCredential(snapshot)) return first;
+    if (cancel.load(.acquire)) return first;
     return sendPing(snapshot, cancel);
 }
 
-/// Replaces the snapshot's credential with the sign-in's newest one: the one
-/// another fx stored, or a forced refresh while the store still holds the
-/// refused token. False when there is none to send.
-fn renewCredential(snapshot: *Snapshot) bool {
+/// Replaces the snapshot's token with the stored one of the same sign-in:
+/// the same source, account, and team. False when the store holds none, the
+/// refused token, or another team's sign-in.
+fn adoptStoredCredential(snapshot: *Snapshot) bool {
     const alloc = std.heap.c_allocator;
-    const renewal = credential_renewal.renewRejectedWith(
-        snapshot.refresher,
-        alloc,
-        .{ .source = snapshot.credential_source, .account_id = snapshot.account_id },
-        snapshot.api_key,
-        .{},
-    ) catch |err| {
-        debug_trace.logf("cache_warming", "event=credential_not_renewed err={s}", .{@errorName(err)});
+    const sign_in = auth_runtime.SharedSignIn.forSource(snapshot.credential_source, snapshot.account_id, snapshot.gateway_team) orelse {
+        debug_trace.logf("cache_warming", "event=credential_not_renewed reason=not_shared", .{});
         return false;
     };
-    defer {
-        if (renewal.stored) |stored| credential_renewal.free(alloc, stored);
-        if (renewal.forced) |forced| credential_renewal.free(alloc, forced);
-    }
-    const newest = renewal.newest() orelse {
-        debug_trace.logf("cache_warming", "event=credential_not_renewed err=none_stored", .{});
+    var stored = (auth_runtime.storedReplacement(alloc, sign_in, snapshot.api_key) catch |err| {
+        debug_trace.logf("cache_warming", "event=credential_not_renewed reason={s}", .{@errorName(err)});
+        return false;
+    }) orelse {
+        debug_trace.logf("cache_warming", "event=credential_not_renewed reason=no_stored_replacement", .{});
         return false;
     };
-    if (!renewal.resend) {
-        debug_trace.logf("cache_warming", "event=credential_not_renewed err=same_token", .{});
-        return false;
-    }
-    const api_key = alloc.dupe(u8, newest.token) catch return false;
-    const gateway_team = if (newest.gateway_team) |team| alloc.dupe(u8, team) catch {
-        std.crypto.secureZero(u8, api_key);
-        alloc.free(api_key);
-        return false;
-    } else null;
+    defer stored.deinit(alloc);
+    const api_key = alloc.dupe(u8, stored.token) catch return false;
     std.crypto.secureZero(u8, snapshot.api_key);
     alloc.free(snapshot.api_key);
     snapshot.api_key = api_key;
-    if (gateway_team) |team| {
-        if (snapshot.gateway_team) |old| alloc.free(old);
-        snapshot.gateway_team = team;
-    }
-    debug_trace.logf("cache_warming", "event=credential_renewed forced={s}", .{if (renewal.forced != null) "yes" else "no"});
+    debug_trace.logf("cache_warming", "event=credential_renewed from=store", .{});
     return true;
 }
 

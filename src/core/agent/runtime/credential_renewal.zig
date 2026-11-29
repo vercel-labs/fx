@@ -14,13 +14,7 @@ const Allocator = std.mem.Allocator;
 const AgentRuntimeDeps = runtime_deps.AgentRuntimeDeps;
 const CredentialRefreshMode = runtime_deps.CredentialRefreshMode;
 const RefreshedGatewayCredential = runtime_deps.RefreshedGatewayCredential;
-const GatewayCredentialRefresher = runtime_deps.GatewayCredentialRefresher;
 const TraceContext = debug_trace.TraceContext;
-
-fn depsRefresher(deps: *const AgentRuntimeDeps) ?GatewayCredentialRefresher {
-    const refresh = deps.refresh_gateway_credential orelse return null;
-    return .{ .context = deps.ctx, .refresh_fn = refresh };
-}
 
 /// The sign-in a request sent. Borrowed.
 pub const SignIn = struct {
@@ -69,11 +63,11 @@ pub fn load(
     trace_ctx: TraceContext,
 ) Allocator.Error!?RefreshedGatewayCredential {
     var unused = false;
-    return loadCheckingSignIn(depsRefresher(deps), alloc, sign_in, mode, rejected_token, trace_ctx, &unused);
+    return loadCheckingSignIn(deps, alloc, sign_in, mode, rejected_token, trace_ctx, &unused);
 }
 
 fn loadCheckingSignIn(
-    refresher: ?GatewayCredentialRefresher,
+    deps: *const AgentRuntimeDeps,
     alloc: Allocator,
     sign_in: SignIn,
     mode: CredentialRefreshMode,
@@ -83,8 +77,8 @@ fn loadCheckingSignIn(
 ) Allocator.Error!?RefreshedGatewayCredential {
     const source = sign_in.source orelse return null;
     if (!credentials.sourceRefreshable(source)) return null;
-    const refresh = refresher orelse return null;
-    return refresh.refresh_fn(refresh.context, alloc, source, mode, sign_in.account_id, rejected_token) catch |err| {
+    const refresh = deps.refresh_gateway_credential orelse return null;
+    return refresh(deps.ctx, alloc, source, mode, sign_in.account_id, rejected_token) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (err == error.GoogleSignInRequired) google_sign_in_required.* = true;
         debug_trace.eventf(
@@ -114,26 +108,14 @@ pub fn renewRejected(
     rejected: []const u8,
     trace_ctx: TraceContext,
 ) Allocator.Error!Renewal {
-    return renewRejectedWith(depsRefresher(deps), alloc, sign_in, rejected, trace_ctx);
-}
-
-/// `renewRejected` through `refresher`, for a caller outside a turn, such as
-/// the cache warmer. Null renews nothing.
-pub fn renewRejectedWith(
-    refresher: ?GatewayCredentialRefresher,
-    alloc: Allocator,
-    sign_in: SignIn,
-    rejected: []const u8,
-    trace_ctx: TraceContext,
-) Allocator.Error!Renewal {
     var google_sign_in_required = false;
-    const stored = (try loadCheckingSignIn(refresher, alloc, sign_in, .reload, null, trace_ctx, &google_sign_in_required)) orelse {
+    const stored = (try loadCheckingSignIn(deps, alloc, sign_in, .reload, null, trace_ctx, &google_sign_in_required)) orelse {
         debug_trace.eventf("gateway", "credential_renewal_skipped", trace_ctx, "reason=no_usable_stored_credential", .{});
         return .{ .google_sign_in_required = google_sign_in_required };
     };
     errdefer free(alloc, stored);
     if (!std.mem.eql(u8, stored.token, rejected)) return .{ .stored = stored, .resend = true };
-    const forced = (try loadCheckingSignIn(refresher, alloc, sign_in, .force, rejected, trace_ctx, &google_sign_in_required)) orelse
+    const forced = (try loadCheckingSignIn(deps, alloc, sign_in, .force, rejected, trace_ctx, &google_sign_in_required)) orelse
         return .{ .stored = stored, .google_sign_in_required = google_sign_in_required };
     return .{ .stored = stored, .forced = forced, .resend = true };
 }

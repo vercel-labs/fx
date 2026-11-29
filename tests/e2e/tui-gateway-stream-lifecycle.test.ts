@@ -19,7 +19,7 @@ import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
-import { bearer, rotateFxLogin, startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
+import { bearer, rotateFxLogin, signInFxLoginToTeam, startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { FX_BIN, fxChildEnv, REPO_ROOT } from "../evals/eval-helpers";
 import { closePanel, waitForPanel } from "./info-panel";
 import {
@@ -10640,29 +10640,52 @@ test.skipIf(!tmuxAvailable())("a ping refused for a login another fx renewed is 
   }
 }, 60_000);
 
-// The copied token expired while fx waited and no other fx renewed the login:
-// the ping refreshes it, as the agent's own request would, and keeps warming.
-test.skipIf(!tmuxAvailable())("a ping refused for an expired login refreshes it once and keeps warming", async () => {
+// A ping only reads the login every fx shares and never renews it: only the
+// main turn does. When the store still holds the refused token, as for a login
+// that expired with no fx to renew it, warming stops and the next prompt
+// renews the login.
+test.skipIf(!tmuxAvailable())("a ping refused for a login no fx renewed stops warming without refreshing it", async () => {
   const { issuer, trace, stderr, pings } = await startFxLoginWarmingSession(
     "expired-login",
-    () => "refreshed-token",
+    () => "unexpected-refresh",
     (token) => token === "launch-token" ? unauthorized() : null,
   );
   try {
     await session!.sendText("warm this up");
     await session!.waitForText("WARM_REPLY_DONE", TIMEOUT);
-    await waitForCondition(
-      () => pings.length >= 3 || readFileSync(trace, "utf8").includes("event=stopped"),
-      "three pings or a stop",
-      WARM_TTL_MS * 6,
-    );
-    expect(readFileSync(trace, "utf8")).not.toMatch(/event=stopped reason=failed/);
-    expect(pings.slice(0, 3)).toEqual([
-      { token: "launch-token", status: 401 },
-      { token: "refreshed-token", status: 200 },
-      { token: "refreshed-token", status: 200 },
-    ]);
-    expect(issuer.refreshes).toHaveLength(1);
+    await waitForCondition(() => readFileSync(trace, "utf8").includes("event=stopped"), "warming stops", WARM_TTL_MS * 6);
+    const log = readFileSync(trace, "utf8");
+    expect(log).toMatch(/event=credential_not_renewed reason=no_stored_replacement/);
+    expect(log).toMatch(/event=stopped reason=failed/);
+    expect(pings).toEqual([{ token: "launch-token", status: 401 }]);
+    expect(issuer.refreshes).toHaveLength(0);
+    await session!.sendText("/quit");
+    await waitForCondition(() => session!.paneStatus().dead, "fx exit");
+    expect(session!.paneStatus().status).toBe(0);
+    session = null;
+    expect(readFileSync(stderr, "utf8")).toBe("");
+  } finally {
+    issuer.stop();
+  }
+}, 60_000);
+
+// Another fx can sign in to another team. Its token must not carry this
+// session's pings, so warming stops instead.
+test.skipIf(!tmuxAvailable())("a ping refused after another fx signed in to another team does not send that team's login", async () => {
+  const { issuer, trace, stderr, pings } = await startFxLoginWarmingSession("other-team", () => "unexpected-refresh", (token, home) => {
+    if (token !== "launch-token") return null;
+    signInFxLoginToTeam(home, "other-team-token", "team-b");
+    return unauthorized();
+  });
+  try {
+    await session!.sendText("warm this up");
+    await session!.waitForText("WARM_REPLY_DONE", TIMEOUT);
+    await waitForCondition(() => readFileSync(trace, "utf8").includes("event=stopped"), "warming stops", WARM_TTL_MS * 6);
+    const log = readFileSync(trace, "utf8");
+    expect(log).toMatch(/event=credential_not_renewed reason=no_stored_replacement/);
+    expect(log).toMatch(/event=stopped reason=failed/);
+    expect(pings).toEqual([{ token: "launch-token", status: 401 }]);
+    expect(issuer.refreshes).toHaveLength(0);
     await session!.sendText("/quit");
     await waitForCondition(() => session!.paneStatus().dead, "fx exit");
     expect(session!.paneStatus().status).toBe(0);

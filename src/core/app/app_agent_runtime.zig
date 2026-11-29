@@ -1296,8 +1296,6 @@ pub fn Runtime(comptime App: type) type {
             var deps = app_callbacks.Bindings(App).agentRuntimeDeps(app, agent);
             if (comptime @hasDecl(App, "providerSet")) deps.agent_stream_provider = app.providerSet().select(job.provider).agent_stream_or_unavailable();
             deps.cache_warmer = cacheWarmerFor(app, agent);
-            // The agent owns the session and its warmer, so it outlives them.
-            if (deps.refresh_gateway_credential) |refresh| deps.cache_warming_refresher = .{ .context = deps.ctx, .refresh_fn = refresh };
             deps.compaction_failure = failure_provenance;
             // Hiding a tool does not stop a call to it: a subagent's calls are
             // decided against its admission, so `subagent` and any tool or
