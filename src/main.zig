@@ -8901,7 +8901,7 @@ test "a subagent's record in /trace says failed or stopped as its row does" {
 
     var rows: std.ArrayList(app_agents_runtime.TraceRow) = .empty;
     defer rows.deinit(alloc);
-    try runtime.traceRows(app, alloc, &rows);
+    try runtime.traceRows(app, alloc, &rows, false);
     defer for (rows.items) |row| if (row.status.len > 0) alloc.free(row.status);
     try std.testing.expectEqual(@as(usize, 3), rows.items.len);
     // The record and the list say the same of each subagent.
@@ -8909,6 +8909,184 @@ test "a subagent's record in /trace says failed or stopped as its row does" {
     try std.testing.expectEqualStrings("failed", rows.items[0].state);
     try std.testing.expectEqualStrings("stopped", rows.items[1].state);
     try std.testing.expectEqualStrings("idle", rows.items[2].state);
+}
+
+test "a crash report's subagent rows say what the agent list says while each worker lock is free" {
+    const alloc = std.testing.allocator;
+    var fixture: EndsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const app = &fixture.app;
+    const runtime = App.AgentsAppRuntime;
+    const failing = try addTestChildAgent(app, "failing");
+    const working = try addTestChildAgent(app, "working");
+    const applying = try addTestChildAgent(app, "applying");
+    const fine = try addTestChildAgent(app, "fine");
+    runtime.noteChildTurnFinished(app, &failing.agent, .{ .turn_id = 1, .outcome = .failed });
+    runtime.noteChildTurnFinished(app, &applying.agent, .{ .turn_id = 1, .outcome = .failed });
+    runtime.noteChildTurnFinished(app, &fine.agent, .{ .turn_id = 1, .outcome = .completed });
+    working.agent.worker.worker_processing = true;
+    defer working.agent.worker.worker_processing = false;
+    // A turn that ended with its events still waiting for the loop works on.
+    try applying.agent.worker.pushEvent(alloc, .{ .assistant_presentation = .{ .text = @constCast("queued") } });
+    defer {
+        var events = applying.agent.worker.takeEvents();
+        for (events.items) |event| worker_runtime.freeWorkerEvent(alloc, event);
+        events.deinit(alloc);
+    }
+    try runtime.openMenu(app);
+    const list = runtime.menuProjection(app);
+
+    var rows: std.ArrayList(app_agents_runtime.TraceRow) = .empty;
+    defer rows.deinit(alloc);
+    try runtime.traceRows(app, alloc, &rows, true);
+    defer for (rows.items) |row| if (row.status.len > 0) alloc.free(row.status);
+    try std.testing.expectEqual(@as(usize, 4), rows.items.len);
+    for (rows.items) |row| try std.testing.expectEqualStrings(try menuRowState(list, row.id), row.state);
+    try std.testing.expectEqualStrings("failed", rows.items[0].state);
+    try std.testing.expectEqualStrings("working", rows.items[1].state);
+    try std.testing.expectEqualStrings("working", rows.items[2].state);
+    try std.testing.expectEqualStrings("idle", rows.items[3].state);
+}
+
+/// A crash save while another thread holds a subagent's worker lock and its
+/// host's admission lock, as a busy turn and a host call do.
+const BusySubagentCrash = struct {
+    app: *App,
+    child: *app_agents_runtime.ChildAgent,
+    host: *subagent_tool_host.Runtime,
+    held: std.Io.Event = .unset,
+    release: std.Io.Event = .unset,
+    finished: std.Io.Event = .unset,
+    saved: ?trace_report.SavedCrashReport = null,
+    failure: ?anyerror = null,
+
+    fn hold(self: *BusySubagentCrash) void {
+        const io = io_mod.getIo();
+        self.child.agent.worker.worker_mutex.lockUncancelable(io);
+        defer self.child.agent.worker.worker_mutex.unlock(io);
+        self.host.admission_mutex.lockUncancelable(io);
+        defer self.host.admission_mutex.unlock(io);
+        self.held.set(io);
+        self.release.waitUncancelable(io);
+    }
+
+    fn save(self: *BusySubagentCrash) void {
+        defer self.finished.set(io_mod.getIo());
+        self.saved = self.app.writeCrashReport(error.Unexpected) catch |err| {
+            self.failure = err;
+            return;
+        };
+    }
+};
+
+/// Saves a crash report while subagent `busy-child`, on screen or not, and
+/// its host are busy, and checks that the save does not wait for them and
+/// says what it could not read.
+fn expectCrashReportSkipsBusySubagent(on_screen: bool) !void {
+    const alloc = std.testing.allocator;
+    const child_state = @import("core/subagent/child_state.zig");
+    const authority = @import("core/subagent/authority.zig");
+    const testing_event = @import("core/shared/testing_event.zig");
+    // A host whose children never run: only its locks are used.
+    const Idle = struct {
+        fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
+            return authority.HostAuthority.capture(a, &.{}, &.{}, .{}, &.{});
+        }
+
+        fn run(_: ?*anyopaque, _: *subagent_execution.TurnContext, _: subagent_domain.QueuedMessage, _: subagent_domain.AdmissionSnapshot, _: *std.atomic.Value(bool)) subagent_execution.ServiceError!subagent_execution.RunOutcome {
+            return error.ProviderFailed;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const test_home = try TestHome.install(alloc, home);
+    defer test_home.deinit();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const parent_host = try subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Idle.resolve }, .{ .run_fn = Idle.run });
+    defer parent_host.deinit();
+
+    var fixture: EndsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const app = &fixture.app;
+    const child = try addTestChildAgent(app, "busy-child");
+    child.parent_host = parent_host;
+    if (on_screen) try App.AgentsAppRuntime.show(app, child);
+
+    var crash: BusySubagentCrash = .{ .app = app, .child = child, .host = parent_host };
+    const holder = try std.Thread.spawn(.{}, BusySubagentCrash.hold, .{&crash});
+    const held = testing_event.setInTime(&crash.held);
+    const saver = try std.Thread.spawn(.{}, BusySubagentCrash.save, .{&crash});
+    const finished = testing_event.setInTime(&crash.finished);
+    crash.release.set(io_mod.getIo());
+    holder.join();
+    saver.join();
+    defer if (crash.saved) |saved| alloc.free(saved.path);
+    try std.testing.expect(held);
+    if (!finished) return error.CrashReportWaitedOnBusySubagent;
+    if (crash.failure) |err| return err;
+
+    const report_max_bytes: usize = 16 * 1024 * 1024;
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), crash.saved.?.path, .{});
+    defer file.close(io_mod.getIo());
+    const report = try io_mod.readFileToEnd(alloc, &file, report_max_bytes);
+    defer alloc.free(report);
+    var worker_seen = false;
+    var registry_seen = false;
+    var row_seen = false;
+    var lines = std.mem.splitScalar(u8, report, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
+        defer parsed.deinit();
+        const record = parsed.value.object;
+        const kind = try crashReportText(record, "type");
+        if (std.mem.eql(u8, kind, "current_state")) {
+            // The screen's worker is the subagent's when it is on screen.
+            const worker = (record.get("worker") orelse return error.TestExpectedWorker).object;
+            if (on_screen) {
+                try std.testing.expectEqualStrings("unavailable", try crashReportText(worker, "status"));
+            } else {
+                try std.testing.expect(worker.get("processing") != null);
+            }
+            worker_seen = true;
+        } else if (std.mem.eql(u8, kind, "subagents")) {
+            const registry = (record.get("registry") orelse return error.TestExpectedRegistry).object;
+            try std.testing.expectEqualStrings("skipped", try crashReportText(registry, "status"));
+            try std.testing.expectEqualStrings("crash_report", try crashReportText(registry, "reason"));
+            registry_seen = true;
+        } else if (std.mem.eql(u8, kind, "subagent") and std.mem.eql(u8, try crashReportText(record, "session_id"), "busy-child")) {
+            try std.testing.expectEqualStrings("unavailable", try crashReportText(record, "state"));
+            try std.testing.expectEqualStrings("unknown", try crashReportText(record, "activity"));
+            try std.testing.expectEqualStrings("unknown", try crashReportText(record, "last_outcome"));
+            row_seen = true;
+        }
+    }
+    try std.testing.expect(worker_seen);
+    try std.testing.expect(registry_seen);
+    try std.testing.expect(row_seen);
+}
+
+/// Field `name` of a crash report record, which must be a string.
+fn crashReportText(record: std.json.ObjectMap, name: []const u8) ![]const u8 {
+    const value = record.get(name) orelse return error.TestExpectedField;
+    return switch (value) {
+        .string => |text| text,
+        else => error.TestExpectedString,
+    };
+}
+
+test "a crash report does not wait on a busy subagent that is not on screen" {
+    try expectCrashReportSkipsBusySubagent(false);
+}
+
+test "a crash report does not wait on a busy subagent on screen" {
+    try expectCrashReportSkipsBusySubagent(true);
 }
 
 test "an instance's row keeps its states whatever its turns did" {
