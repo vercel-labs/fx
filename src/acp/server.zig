@@ -2908,7 +2908,10 @@ fn namedSessionIdOf(root: std.json.Value) ?[]const u8 {
 /// session, or none, keeps the busy answer. Params that do not parse keep it too.
 fn answerUnknownSessionWhileBusy(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Message) !bool {
     const params = msg.params_raw orelse return false;
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch return false;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
     defer parsed.deinit();
     if (parsedSessionTargetDecision(state, parsed.value) != .mismatch) return false;
     try writeSessionTargetError(state, alloc, msg.id, .mismatch, namedSessionIdOf(parsed.value));
@@ -4465,30 +4468,13 @@ fn handleCloseSession(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messa
             .message = "Invalid params",
         });
     defer parsed.deinit();
-    const requested_id = if (parsed.value == .object)
-        if (parsed.value.object.get("sessionId")) |value|
-            if (value == .string and value.string.len > 0) value.string else null
-        else
-            null
-    else
-        null;
-    const session_id = requested_id orelse
+    const session_id = namedSessionIdOf(parsed.value) orelse
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
             .message = "Missing sessionId",
         });
-    const active = if (state.active_session) |*session| session else return state.writer.writeError(alloc, msg.id, .{
-        .code = ErrorCode.resource_not_found,
-        .message = "Session is not active",
-        .session_id = session_id,
-    });
-    if (!std.mem.eql(u8, active.session_id, session_id)) {
-        return state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.resource_not_found,
-            .message = "Session is not active",
-            .session_id = session_id,
-        });
-    }
+    const open = if (state.active_session) |*session| std.mem.eql(u8, session.session_id, session_id) else false;
+    if (!open) return writeSessionTargetError(state, alloc, msg.id, .mismatch, session_id);
 
     cancelAndReapActivePrompt(state);
     stopSubagentsForSwitch(state);
@@ -6585,4 +6571,25 @@ test "a session-targeted request that names a session not open is a mismatch" {
     try std.testing.expectEqual(SessionTargetDecision.exact, decideSessionTarget("s1", std.json.Value{ .string = "s1" }));
     try std.testing.expectEqual(SessionTargetDecision.missing, decideSessionTarget("s1", null));
     try std.testing.expectEqual(SessionTargetDecision.inactive, decideSessionTarget(null, null));
+}
+
+test "the busy check for a session not open reports running out of memory, not the busy answer" {
+    const Sink = struct {
+        frames: usize = 0,
+        fn write(raw: ?*anyopaque, _: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.frames += 1;
+        }
+    };
+    var sink: Sink = .{};
+    var state: ServerState = undefined;
+    state.writer = jsonrpc.Writer.initCallback(&sink, Sink.write);
+    state.active_session = null;
+    const msg: jsonrpc.Message = .{ .id = .{ .integer = 1 }, .params_raw = "{\"sessionId\":\"never-opened\"}" };
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, answerUnknownSessionWhileBusy(&state, failing.allocator(), &msg));
+    try std.testing.expectEqual(@as(usize, 0), sink.frames);
+    // With memory, the same request gets its -32002 answer.
+    try std.testing.expect(try answerUnknownSessionWhileBusy(&state, std.testing.allocator, &msg));
+    try std.testing.expectEqual(@as(usize, 1), sink.frames);
 }

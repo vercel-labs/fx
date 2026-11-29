@@ -10615,6 +10615,7 @@ describe("acp: model-independent", () => {
         for (const [sessionId] of notOpen) {
           for (const [method, params] of [
             ["session/prompt", { sessionId, prompt: [{ type: "text", text: "hello" }] }],
+            ["session/prompt", { sessionId, prompt: [{ type: "text", text: "steer" }], _meta: { fx: { steer: true } } }],
             ["session/set_config_option", { sessionId, configId: "provider", value: "codex" }],
           ] as const) {
             const response = await client.request(method, params, id++) as any;
@@ -10644,7 +10645,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "while a prompt runs, requests naming the open session keep the busy answer",
+    "while a prompt runs, requests naming the open session or no session keep the busy answer",
     async () => {
       const root = createIsolatedRoot("fx-acp-busy-open-session-");
       const heldResponse = deferred<Response>();
@@ -10682,6 +10683,17 @@ describe("acp: model-independent", () => {
           code: -32600,
           message: "Prompt already in progress",
         });
+
+        // send() fills in an absent sessionId, so write that frame directly.
+        const hello = [{ type: "text", text: "hello" }];
+        (client as any).proc.stdin!.write(JSON.stringify({ jsonrpc: "2.0", id: 99, method: "session/prompt", params: { prompt: hello } }) + "\n");
+        client.send({ jsonrpc: "2.0", id: 100, method: "session/prompt", params: { sessionId: "", prompt: hello } });
+        for (const id of [99, 100]) {
+          expect((await readResponse(client, id)).error).toEqual({
+            code: -32600,
+            message: "Prompt already in progress",
+          });
+        }
 
         heldResponse.resolve(finalText("held prompt complete"));
         const prompt = await readResponse(client, 96);

@@ -619,6 +619,23 @@ test "Writer Frame formats protocol lines" {
     {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
+        try (Writer.Frame{ .error_response = .{
+            .id = .{ .integer = 9 },
+            .err = .{
+                .code = ErrorCode.resource_not_found,
+                .message = "Session is not active",
+                .session_id = "s\"1\\x\x01\n",
+            },
+        } }).write(&out.writer);
+        try std.testing.expectEqualStrings(
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32002,\"message\":\"Session is not active\",\"data\":{\"sessionId\":\"s\\\"1\\\\x\\u0001\\n\"}}}\n",
+            out.writer.buffered(),
+        );
+    }
+
+    {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
         try (Writer.Frame{ .notification = .{
             .method = "session/update",
             .params_json = "{\"ok\":true}",
@@ -832,11 +849,21 @@ fn expectFuzzFrame(alloc: Allocator, smith: *std.testing.Smith) !void {
     defer sink.out.deinit(alloc);
     var writer = Writer.initCallback(&sink, FuzzFrameSink.write);
     const kind = smith.valueRangeAtMost(u8, 0, 3);
+    var session_text: std.Io.Writer.Allocating = .init(alloc);
+    defer session_text.deinit();
+    const session_id: ?[]const u8 = if (kind == 3 and smith.value(bool)) named: {
+        try appendFuzzText(smith, &session_text.writer);
+        break :named session_text.written();
+    } else null;
     switch (kind) {
         0 => try writer.writeRequest(alloc, id, text.written(), json.written()),
         1 => try writer.writeNotification(alloc, text.written(), json.written()),
         2 => try writer.writeResponse(alloc, id, json.written()),
-        else => try writer.writeError(alloc, id, .{ .code = ErrorCode.invalid_params, .message = text.written() }),
+        else => try writer.writeError(alloc, id, .{
+            .code = if (session_id == null) ErrorCode.invalid_params else ErrorCode.resource_not_found,
+            .message = text.written(),
+            .session_id = session_id,
+        }),
     }
 
     // One frame is one line of JSON.
@@ -851,7 +878,15 @@ fn expectFuzzFrame(alloc: Allocator, smith: *std.testing.Smith) !void {
     // It carries what the caller wrote.
     if (kind != 1) try expectFuzzId(id, object.get("id").?);
     if (kind <= 1) try std.testing.expectEqualStrings(text.written(), object.get("method").?.string);
-    if (kind == 3) try std.testing.expectEqualStrings(text.written(), object.get("error").?.object.get("message").?.string);
+    if (kind == 3) {
+        const err = object.get("error").?.object;
+        try std.testing.expectEqualStrings(text.written(), err.get("message").?.string);
+        if (session_id) |named| {
+            try std.testing.expectEqualStrings(named, err.get("data").?.object.get("sessionId").?.string);
+        } else {
+            try std.testing.expect(err.get("data") == null);
+        }
+    }
     if (kind <= 2) {
         const field = if (kind == 2) "result" else "params";
         const expected = try std.json.parseFromSlice(std.json.Value, alloc, json.written(), .{});
