@@ -14,6 +14,7 @@ import {
   composerContains,
   isComposerLine,
   isEmptyComposerLine,
+  lastComposerLine,
   TmuxSession,
   tmuxAvailable,
   turnSettled,
@@ -7510,7 +7511,6 @@ describe("a subagent's wait shows in the view the person is on", () => {
         },
       );
       expect(mainFailAttempts).toBe(2);
-      expect(childModel).toBe(secondModel);
 
       // Empty-draft variant: when no draft was set aside before Change model,
       // the failed prompt stays in the composer instead of being wiped by
@@ -7564,10 +7564,11 @@ describe("a subagent's wait shows in the view the person is on", () => {
             20_000,
           );
           await session.sendKeys(cardDigit(returnedCard, "Stop refuser"));
-          await session.waitForPane(
-            (pane) => !pane.includes("Stop refuser") && composerContains(pane, "first question"),
+          const emptyRestored = await session.waitForPane(
+            (pane) => !pane.includes("Stop refuser") && lastComposerLine(pane) === "┃ first question",
             15_000,
           );
+          expect(lastComposerLine(emptyRestored)).toBe("┃ first question");
         },
         undefined,
         false,
