@@ -405,7 +405,9 @@ fn rewindResponseHasPosition(allocator: std.mem.Allocator, doc: []const u8) !boo
         if (id == .integer and id.integer == 6) {
             if (field(parsed.value, "result")) |result| {
                 if (field(result, "_meta")) |meta| {
-                    if (field(meta, "sh.fx/position") != null) return true;
+                    if (stringField(meta, "sh.fx/position")) |position| {
+                        if (position.len > 0) return true;
+                    }
                 }
             }
         }
