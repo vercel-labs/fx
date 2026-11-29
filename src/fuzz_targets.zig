@@ -15,12 +15,16 @@ test {
     _ = @import("core/auth/google_session.zig");
     _ = @import("core/auth/pending_revocation.zig");
     _ = @import("core/auth/oauth_session.zig");
+    _ = @import("core/auth/command_helper.zig");
+    _ = @import("core/mods/manifest.zig");
+    _ = @import("core/mods/source.zig");
     _ = @import("core/agent/runtime/execution_memory.zig");
     _ = @import("core/agent/runtime/orchestrator.zig");
     _ = @import("core/agent/runtime/parallel_execution.zig");
     _ = @import("core/agent/runtime/vision_contracts.zig");
     _ = @import("core/agent/worker_runtime.zig");
     _ = @import("core/auth/grok_oauth.zig");
+    _ = @import("core/auth/oauth.zig");
     _ = @import("core/cli/cli_flags.zig");
     _ = @import("core/config/configured_provider.zig");
     _ = @import("core/execution/process_tree.zig");
@@ -88,6 +92,7 @@ test {
     _ = @import("gateway/client.zig");
     _ = @import("gateway/gemini_errors.zig");
     _ = @import("gateway/gemini_interactions_protocol.zig");
+    _ = @import("gateway/google_gemini_models.zig");
     _ = @import("gateway/openai_codex.zig");
     _ = @import("gateway/responses_protocol.zig");
     _ = @import("gateway/sse.zig");

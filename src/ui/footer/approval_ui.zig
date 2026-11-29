@@ -1711,10 +1711,17 @@ fn requestChoiceLabel(request: permission_request.PermissionRequest, choice: u8)
     };
 }
 
+/// The Program Status message for `request`: the action that waits for
+/// approval, with the prompt's choices.
+pub fn programStatusMessage(request: permission_request.PermissionRequest, message: *program_status.MessageBuilder) []const u8 {
+    addProgramStatusChoices(request, message);
+    return message.finish(null, request.label);
+}
+
 /// Adds `request`'s choices to a Program Status message as the prompt
 /// numbers them, without the person's draft, so the report does not change
 /// while they type.
-pub fn addProgramStatusChoices(request: permission_request.PermissionRequest, message: *program_status.MessageBuilder) void {
+fn addProgramStatusChoices(request: permission_request.PermissionRequest, message: *program_status.MessageBuilder) void {
     const choice_count: u8 = if (request.confirmation_only) 2 else 3;
     for (0..choice_count) |index| {
         const choice: u8 = @intCast(index);
@@ -1722,8 +1729,16 @@ pub fn addProgramStatusChoices(request: permission_request.PermissionRequest, me
             // Longer than the cap, so the message marks a cut label with "...".
             var buffer: [2 * program_status.max_choice_label_bytes]u8 = undefined;
             var label: std.Io.Writer = .fixed(&buffer);
-            // A label cut here is cut further by the message.
-            writeFileApprovalChoiceLabel(&label, file, choice) catch {};
+            writeFileApprovalChoiceLabel(&label, file, choice) catch {
+                // A label longer than the buffer ends with "..." here, so the
+                // cut still shows when collapsed whitespace brings it under
+                // the cap.
+                const written = label.buffered();
+                const end = text_utils.utf8BackwardBoundary(written, written.len -| program_status.cut_marker.len);
+                @memcpy(buffer[end..][0..program_status.cut_marker.len], program_status.cut_marker);
+                message.addChoice(buffer[0 .. end + program_status.cut_marker.len], false);
+                continue;
+            };
             message.addChoice(label.buffered(), false);
             continue;
         }
@@ -2052,8 +2067,7 @@ fn firstUrlHost(text: []const u8) ?[]const u8 {
 
 fn expectProgramStatusChoices(request: permission_request.PermissionRequest, expected: []const u8) !void {
     var message: program_status.MessageBuilder = .{};
-    addProgramStatusChoices(request, &message);
-    try std.testing.expectEqualStrings(expected, message.finish(null, request.label));
+    try std.testing.expectEqualStrings(expected, programStatusMessage(request, &message));
 }
 
 test "program status permission choices match the prompt's numbered choices" {
@@ -2082,6 +2096,16 @@ test "program status permission choices match the prompt's numbered choices" {
     try expectProgramStatusChoices(
         .{ .label = "write_file …/external/a.txt", .file = .{ .kind = .write, .intent = .equality_disclosure, .preview = preview, .scope = .{ .external_tree = "…/external" } } },
         "write_file …/external/a.txt [1] Reveal once [2] Reveal + allow file changes under …/external for this session [3] Don't reveal",
+    );
+    // A folder name longer than the label buffer is cut there with "...",
+    // which stays even when its whitespace collapses below the label cap.
+    try expectProgramStatusChoices(
+        .{ .label = "write_file /sp/a.txt", .file = .{ .kind = .write, .intent = .mutation, .preview = preview, .scope = .{ .external_tree = text_utils.repeat(" ", 290) ++ "dir" } } },
+        "write_file /sp/a.txt [1] Apply once [2] Apply + allow file changes under ... [3] Don't apply",
+    );
+    try expectProgramStatusChoices(
+        .{ .label = "write_file /sp/a.txt", .file = .{ .kind = .write, .intent = .mutation, .preview = preview, .scope = .{ .external_tree = "/sp/" ++ text_utils.repeat("é", 200) } } },
+        "write_file /sp/a.txt [1] Apply once [2] Apply + allow file changes under /sp/" ++ text_utils.repeat("é", 60) ++ "... [3] Don't apply",
     );
 
     // The labels are the ones the prompt draws, without their numbers.

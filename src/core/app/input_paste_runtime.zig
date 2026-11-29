@@ -482,6 +482,10 @@ pub fn PasteEditRuntime(comptime App: type) type {
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 if (agents.screenAgentOf(app).session_persistence.session_picker.active) return true;
             }
+            // The agent list sets the draft aside and filters by the composer.
+            if (comptime @hasField(App, "instances")) {
+                if (app.instances.agents_menu.open) return true;
+            }
             return false;
         }
 

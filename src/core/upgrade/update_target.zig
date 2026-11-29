@@ -4,6 +4,8 @@ const text_utils = @import("../shared/text_utils.zig");
 const Allocator = std.mem.Allocator;
 
 pub const max_manifest_bytes: usize = 4096;
+/// The most bytes fx reads from a stable `latest.txt`.
+pub const max_latest_version_bytes: usize = 128;
 pub const max_version_bytes: usize = 32;
 pub const max_revision_bytes: usize = 64;
 pub const display_revision_bytes: usize = 7;
@@ -435,8 +437,7 @@ fn fuzzDevManifest(_: void, smith: *std.testing.Smith) anyerror!void {
 
 fn fuzzStableTarget(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
-    // `latest.txt` is read with a 128-byte bound (`upgrade_helpers.zig`).
-    var buffer: [128]u8 = undefined;
+    var buffer: [max_latest_version_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     var target = Target.initStable(alloc, bytes) catch |err| switch (err) {
         error.InvalidVersion => return,

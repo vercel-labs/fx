@@ -1381,22 +1381,18 @@ pub const Runtime = struct {
     pub const cancel_poll: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } };
 
     /// For a runtime that finishes only once its tree is quiet, as `fx ask`
-    /// does: blocks until mail is queued for `worker`, nothing in this host
-    /// can still post, or `worker` is stopped. A child posts its report
-    /// before it stops counting as working, so `quiet` never leaves one
-    /// behind.
-    /// A set `cancel` stops it too. It is rechecked every `cancel_poll`, so
-    /// a signal handler may set it without waking anything.
-    /// `ask_unanswered` is true for callers that settle unanswered approvals
-    /// when main's turn ends (`fx ask` refuses them as `Fallback`, and ACP
-    /// asks the client as `AskClient` in
-    /// `tests/tla/subagent/ParentApproval.tla`): when the only work left is
-    /// noted approval requests, returns `.approvals_unanswered`.
+    /// and `fx acp` do: blocks until mail is queued for `worker`, nothing in
+    /// this host can still post, `worker` is stopped, or the only work left is
+    /// noted approval requests (`fx ask` refuses them as `Fallback`, and ACP
+    /// asks the client as `AskClient` in `tests/tla/subagent/ParentApproval.tla`).
+    /// A child posts its report before it stops counting as working, so `quiet`
+    /// never leaves one behind. A set `cancel` stops it too. It is rechecked
+    /// every `cancel_poll`, so a signal handler may set it without waking
+    /// anything.
     pub fn awaitMailOrQuiet(
         self: *Runtime,
         worker: *worker_runtime.WorkerRuntime,
         cancel: ?*const std.atomic.Value(bool),
-        ask_unanswered: bool,
     ) TreeWake {
         self.setWaiter(worker);
         defer self.setWaiter(null);
@@ -1406,14 +1402,10 @@ pub const Runtime = struct {
             if (!self.anyWorking()) return .quiet;
             // The registry check is cheap and the phase read loads the state
             // store, so the cheap one decides first.
-            if (ask_unanswered and self.approvals.allPendingNoted(self.root_id) and self.onlyApprovalWaits()) return .approvals_unanswered;
-            // With unanswered checks on, the timed wait is the wake: the mark
-            // after `PostNote` wakes nobody, and each re-check finds it
-            // (`ParentApproval.tla` `Wake`).
-            const wake = if (cancel != null or ask_unanswered)
-                worker.waitForPostOrNudgeTimeout(cancel_poll) orelse continue
-            else
-                worker.waitForPostOrNudge();
+            if (self.approvals.allPendingNoted(self.root_id) and self.onlyApprovalWaits()) return .approvals_unanswered;
+            // The timed wait is the wake: the mark after `PostNote` wakes
+            // nobody, and each re-check finds it (`ParentApproval.tla` `Wake`).
+            const wake = worker.waitForPostOrNudgeTimeout(cancel_poll) orelse continue;
             switch (wake) {
                 .posted => return .mail,
                 .nudged => continue,
@@ -1472,17 +1464,24 @@ pub const Runtime = struct {
         cancel: ?*const std.atomic.Value(bool),
         check: UnansweredApprovalCheck,
     ) usize {
+        var snapshot_arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer snapshot_arena.deinit();
+        const request_ids = self.approvals.notedRequestIds(snapshot_arena.allocator(), self.root_id) catch |err| {
+            debug_trace.logf("subagent", "unanswered approval snapshot failed owner={s} err={s}", .{ self.ownerName(), @errorName(err) });
+            return 0;
+        };
+
         var answered: usize = 0;
         var gone: usize = 0;
         var cancelled = if (cancel) |flag| flag.load(.seq_cst) else false;
-        while (true) {
+        for (request_ids) |request_id| {
             var arena = std.heap.ArenaAllocator.init(self.alloc);
             defer arena.deinit();
             const a = arena.allocator();
-            var pending = (self.approvals.firstNotedRequest(a, self.root_id) catch |err| {
-                debug_trace.logf("subagent", "unanswered approval fetch failed owner={s} err={s}", .{ self.ownerName(), @errorName(err) });
+            var pending = (self.approvals.pendingNotedById(a, self.root_id, request_id) catch |err| {
+                debug_trace.logf("subagent", "unanswered approval fetch failed owner={s} request_id={s} err={s}", .{ self.ownerName(), request_id, @errorName(err) });
                 break;
-            }) orelse break;
+            }) orelse continue;
             defer pending.deinit(a);
 
             const agent = self.agentNameForChild(a, pending.child_id) catch |err| blk: {
@@ -1490,47 +1489,13 @@ pub const Runtime = struct {
                 break :blk pending.child_id;
             };
 
-            if (cancel) |flag| if (flag.load(.seq_cst)) {
-                cancelled = true;
-            };
-
-            var decision: types.ToolPermissionDecision = .once;
-            var feedback: ?[]const u8 = null;
-            var reason_tag: []const u8 = "allow";
-            if (cancelled) {
-                decision = .deny;
-                feedback = unanswered_cancelled_approval_feedback;
-                reason_tag = "cancelled";
-            } else {
-                const denial = check.check_fn(check.context, a, agent, pending.call) catch |err| blk: {
-                    if (err == error.Cancelled or (if (cancel) |flag| flag.load(.seq_cst) else false)) {
-                        cancelled = true;
-                        reason_tag = "cancelled";
-                        break :blk unanswered_cancelled_approval_feedback;
-                    }
-                    debug_trace.logf("subagent", "unanswered approval check failed agent={s} err={s}", .{ agent, @errorName(err) });
-                    reason_tag = "check_error";
-                    break :blk unchecked_approval_feedback;
-                };
-                if (cancel) |flag| if (flag.load(.seq_cst)) {
-                    cancelled = true;
-                };
-                if (denial) |why| {
-                    decision = .deny;
-                    feedback = if (cancelled) unanswered_cancelled_approval_feedback else why;
-                    if (cancelled) reason_tag = "cancelled" else if (std.mem.eql(u8, reason_tag, "allow")) reason_tag = "deny";
-                } else if (cancelled) {
-                    decision = .deny;
-                    feedback = unanswered_cancelled_approval_feedback;
-                    reason_tag = "cancelled";
-                }
-            }
+            const outcome = decideUnansweredApproval(cancel, &cancelled, check, a, agent, pending.call);
 
             const resolution = self.approvals.resolve(
                 pending.request_id,
                 pending.child_id,
-                decision,
-                feedback,
+                outcome.decision,
+                outcome.feedback,
                 io_mod.milliTimestamp(),
             ) catch |err| switch (err) {
                 error.RequestNotFound => {
@@ -1539,14 +1504,14 @@ pub const Runtime = struct {
                     continue;
                 },
                 else => |other| {
-                    debug_trace.logf("subagent", "unanswered approval resolve failed agent={s} err={s}", .{ agent, @errorName(other) });
-                    continue;
+                    debug_trace.logf("subagent", "unanswered approval resolve failed request_id={s} agent={s} err={s}", .{ pending.request_id, agent, @errorName(other) });
+                    break;
                 },
             };
             switch (resolution) {
                 .accepted => {
                     answered += 1;
-                    debug_trace.eventf("mailbox", "approvals_asked_unanswered", .{}, "owner={s} agent={s} decision={s} reason={s}", .{ self.ownerName(), agent, @tagName(decision), reason_tag });
+                    debug_trace.eventf("mailbox", "approvals_asked_unanswered", .{}, "owner={s} agent={s} decision={s} reason={s}", .{ self.ownerName(), agent, @tagName(outcome.decision), outcome.reason_tag });
                 },
                 .rejected => {
                     gone += 1;
@@ -1555,6 +1520,49 @@ pub const Runtime = struct {
             }
         }
         return answered + gone;
+    }
+
+    const UnansweredDecision = struct {
+        decision: types.ToolPermissionDecision,
+        feedback: ?[]const u8,
+        reason_tag: []const u8,
+    };
+
+    fn decideUnansweredApproval(
+        cancel: ?*const std.atomic.Value(bool),
+        cancelled: *bool,
+        check: UnansweredApprovalCheck,
+        arena: Allocator,
+        agent: []const u8,
+        call: types.ToolCall,
+    ) UnansweredDecision {
+        if (cancel) |flag| if (flag.load(.seq_cst)) {
+            cancelled.* = true;
+        };
+        if (cancelled.*) {
+            return .{ .decision = .deny, .feedback = unanswered_cancelled_approval_feedback, .reason_tag = "cancelled" };
+        }
+        var reason_tag: []const u8 = "allow";
+        const denial = check.check_fn(check.context, arena, agent, call) catch |err| blk: {
+            if (err == error.Cancelled or (if (cancel) |flag| flag.load(.seq_cst) else false)) {
+                cancelled.* = true;
+                reason_tag = "cancelled";
+                break :blk unanswered_cancelled_approval_feedback;
+            }
+            debug_trace.logf("subagent", "unanswered approval check failed agent={s} err={s}", .{ agent, @errorName(err) });
+            reason_tag = "check_error";
+            break :blk unchecked_approval_feedback;
+        };
+        if (cancel) |flag| if (flag.load(.seq_cst)) {
+            cancelled.* = true;
+        };
+        if (cancelled.*) {
+            return .{ .decision = .deny, .feedback = unanswered_cancelled_approval_feedback, .reason_tag = "cancelled" };
+        }
+        if (denial) |why| {
+            return .{ .decision = .deny, .feedback = why, .reason_tag = if (std.mem.eql(u8, reason_tag, "allow")) "deny" else reason_tag };
+        }
+        return .{ .decision = .once, .feedback = null, .reason_tag = reason_tag };
     }
 
     /// How trace lines name this host's owner: `main` for a root host, as the
@@ -3345,14 +3353,15 @@ pub const Runtime = struct {
         agent: []const u8,
         child_id: ?[]const u8,
         err: anyerror,
-    ) void {
+    ) Allocator.Error!void {
         if (state.first_err == null) state.first_err = err;
         debug_trace.logf(
             "mailbox",
             "close failed child={s} agent={s} err={s}",
             .{ child_id orelse "unknown", agent, @errorName(err) },
         );
-        writer.print("The close of {s} failed, so it is still open.\n", .{agent}) catch return;
+        // An allocating writer fails only when it cannot grow.
+        writer.print("The close of {s} failed, so it is still open.\n", .{agent}) catch return error.OutOfMemory;
         state.lines_written += 1;
     }
 
@@ -3392,10 +3401,8 @@ pub const Runtime = struct {
                 state.any_not_saved = true;
                 return;
             },
-            else => {
-                recordBatchCloseError(writer, state, agent, id, err);
-                return;
-            },
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return recordBatchCloseError(writer, state, agent, id, err),
         };
         const closed = closed_opt orelse {
             try recordBatchNotOpen(writer, state, agent);
@@ -3448,7 +3455,7 @@ pub const Runtime = struct {
                 // Once close_fn closed the child, never report it as failed/open.
                 if (state.closed_count > closed_before) return error.OutOfMemory;
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                recordBatchCloseError(&out.writer, &state, agent, null, err);
+                try recordBatchCloseError(&out.writer, &state, agent, null, err);
             };
         }
 
@@ -3832,22 +3839,16 @@ pub const Runtime = struct {
 
     /// Resolves a creation-time model override against the model catalog before
     /// any child session exists, so an unknown or ambiguous name fails fast
-    /// with actionable guidance instead of dying in the child after a wasted
-    /// gateway request. Without a resolver (or a ready catalog) the raw
-    /// override passes through and the gateway remains the final arbiter.
+    /// with actionable guidance instead of failing in the child after a model
+    /// request. The surface's resolver answers `no_catalog` when the active
+    /// provider's catalog is not authoritative (`Bundle.Capabilities`) or not
+    /// ready; the raw override then passes through and the provider decides.
     fn resolveOverrideModel(
         alloc: Allocator,
         override: model_contract.Override,
         options: ExecuteOptions,
     ) !OverrideModelResolution {
         const raw_model = override.model orelse return .{ .accepted = null };
-        // Only the gateway catalog is an authoritative model list. Configured
-        // providers (OpenAI-compatible endpoints) accept arbitrary model IDs,
-        // so overrides for those children pass through to the provider.
-        if (options.defaults.provider != .gateway) {
-            debug_trace.logf("subagent", "model override resolution skipped raw={s} reason=non_gateway_provider", .{raw_model});
-            return .{ .accepted = null };
-        }
         const resolver = options.model_override_resolver orelse {
             debug_trace.logf("subagent", "model override resolution skipped raw={s} reason=no_resolver", .{raw_model});
             return .{ .accepted = null };
@@ -4274,9 +4275,7 @@ pub const Runtime = struct {
         return .{
             .success = result.ok,
             .pending = result.pending,
-            .body = model_contract.encodeResultAlloc(alloc, result) catch |err| switch (err) {
-                error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
-            },
+            .body = try model_contract.encodeResultAlloc(alloc, result),
         };
     }
 
@@ -9958,6 +9957,8 @@ const OverrideResolverFixture = struct {
     runs: usize = 0,
     observed_model: ?[]u8 = null,
     catalog: []const []const u8 = &.{ "openai/gpt-5.6-terra", "openai/gpt-5.6-terra-fast", "openai/gpt-6-astra" },
+    /// False answers as a surface does when its active provider has no authoritative catalog.
+    catalog_authoritative: bool = true,
 
     fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
         return authority.HostAuthority.capture(alloc, &.{}, &.{}, .{}, &.{});
@@ -9980,6 +9981,7 @@ const OverrideResolverFixture = struct {
 
     fn resolveModel(raw: ?*anyopaque, alloc: Allocator, raw_model: []const u8) Allocator.Error!model_contract.ModelCatalogMatch {
         const self: *@This() = @ptrCast(@alignCast(raw.?));
+        if (!self.catalog_authoritative) return .no_catalog;
         return model_contract.matchCatalogModel(alloc, self.catalog, raw_model);
     }
 };
@@ -10073,32 +10075,129 @@ test "unknown and ambiguous model overrides reject before any child session" {
     try std.testing.expectEqual(@as(usize, 0), registry.children.len);
 }
 
-test "model override passes through for non-gateway providers" {
+/// The catalog a Codex account lists, as the Codex provider serves it.
+const codex_catalog = [_][]const u8{ "gpt-5.6-luna", "gpt-5.4-mini" };
+
+/// Sends one message that names `model` (or none) as `provider`, through `fixture`'s resolver.
+fn executeOverrideMessage(
+    arena: Allocator,
+    alloc: Allocator,
+    runtime: *Runtime,
+    parent: *child_state.TestParent,
+    fixture: *OverrideResolverFixture,
+    provider: model_provider.ProviderId,
+    model: ?[]const u8,
+    invocation_id: []const u8,
+) !ManagedExecutionResult {
+    var request = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "probe", .message = "probe", .model = model } });
+    defer request.deinit(alloc);
+    return runtime.executeManaged(arena, &request, .{
+        .caller_id = parent.parent.id(),
+        .invocation_id = invocation_id,
+        .defaults = .{ .provider = provider, .model = "parent-model", .effort = .auto, .conversation_language = session.ConversationLanguage.literal("en") },
+        .max_result_bytes = 4096,
+        .timestamp_ms = 1,
+        .model_override_resolver = .{ .context = fixture, .resolve_fn = OverrideResolverFixture.resolveModel },
+    });
+}
+
+test "a Codex model override is checked against the catalog before child creation" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const arena = arena_state.allocator();
     var parent: child_state.TestParent = undefined;
     try parent.init(alloc);
     defer parent.deinit();
-    var fixture = OverrideResolverFixture{};
+    var fixture = OverrideResolverFixture{ .catalog = &codex_catalog };
     defer if (fixture.observed_model) |model| alloc.free(model);
     const runtime = try overrideResolverFixtureRuntime(alloc, &fixture, &parent);
     defer runtime.deinit();
 
-    var request = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "probe", .message = "probe", .model = "unknown-model" } });
-    defer request.deinit(alloc);
-    const result = try runtime.executeManaged(arena, &request, .{
-        .caller_id = parent.parent.id(),
-        .invocation_id = "override-non-gateway",
-        .defaults = .{ .provider = .codex, .model = "parent-model", .effort = .auto, .conversation_language = session.ConversationLanguage.literal("en") },
-        .max_result_bytes = 4096,
-        .timestamp_ms = 1,
-        .model_override_resolver = .{ .context = &fixture, .resolve_fn = OverrideResolverFixture.resolveModel },
-    });
+    const result = try executeOverrideMessage(arena_state.allocator(), alloc, runtime, &parent, &fixture, .codex, "gpt-5.4-unlisted", "codex-unlisted");
+    try std.testing.expect(!result.success);
+    try std.testing.expect(std.mem.find(u8, result.body, "\"error_code\":\"unknown_model\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.body, "gpt-5.4-unlisted") != null);
+    try std.testing.expectEqual(@as(usize, 0), fixture.runs);
+    var lock = runtime.managed.state_store.acquireLock();
+    defer lock.release();
+    var registry = try runtime.managed.state_store.load(alloc);
+    defer registry.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), registry.children.len);
+}
 
-    // The configured provider accepts arbitrary model IDs, so the raw override
-    // reaches the child even though the gateway catalog lacks it.
+test "a Codex model override resolves to the catalog's model ID" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = OverrideResolverFixture{ .catalog = &codex_catalog };
+    defer if (fixture.observed_model) |model| alloc.free(model);
+    const runtime = try overrideResolverFixtureRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    const result = try executeOverrideMessage(arena_state.allocator(), alloc, runtime, &parent, &fixture, .codex, "GPT-5.4-MINI", "codex-listed");
+    try std.testing.expect(result.success);
+    try waitUntilQuiet(runtime);
+    try std.testing.expectEqual(@as(usize, 1), fixture.runs);
+    try std.testing.expectEqualStrings("gpt-5.4-mini", fixture.observed_model.?);
+}
+
+test "a Codex model override passes through when the catalog is unavailable" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = OverrideResolverFixture{ .catalog = &.{} };
+    defer if (fixture.observed_model) |model| alloc.free(model);
+    const runtime = try overrideResolverFixtureRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    const result = try executeOverrideMessage(arena_state.allocator(), alloc, runtime, &parent, &fixture, .codex, "any-codex-model", "codex-unavailable");
+    try std.testing.expect(result.success);
+    try waitUntilQuiet(runtime);
+    try std.testing.expectEqual(@as(usize, 1), fixture.runs);
+    try std.testing.expectEqualStrings("any-codex-model", fixture.observed_model.?);
+}
+
+test "a Codex subagent without a model override keeps the parent's model" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = OverrideResolverFixture{ .catalog = &codex_catalog };
+    defer if (fixture.observed_model) |model| alloc.free(model);
+    const runtime = try overrideResolverFixtureRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    const result = try executeOverrideMessage(arena_state.allocator(), alloc, runtime, &parent, &fixture, .codex, null, "codex-inherit");
+    try std.testing.expect(result.success);
+    try waitUntilQuiet(runtime);
+    try std.testing.expectEqual(@as(usize, 1), fixture.runs);
+    try std.testing.expectEqualStrings("parent-model", fixture.observed_model.?);
+}
+
+test "a configured provider's model override passes through without a catalog check" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = OverrideResolverFixture{ .catalog = &codex_catalog, .catalog_authoritative = false };
+    defer if (fixture.observed_model) |model| alloc.free(model);
+    const runtime = try overrideResolverFixtureRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    // A configured connection accepts arbitrary model IDs, so the raw override reaches the child.
+    var provider = model_provider.parse("fixture-provider").?;
+    provider.configured.binding = @splat(0);
+    const result = try executeOverrideMessage(arena_state.allocator(), alloc, runtime, &parent, &fixture, provider, "unknown-model", "configured-passthrough");
     try std.testing.expect(result.success);
     try waitUntilQuiet(runtime);
     try std.testing.expectEqual(@as(usize, 1), fixture.runs);
@@ -10800,10 +10899,20 @@ fn modelOverrideFailureMessage(
     comptime kind: enum { ambiguous, unknown },
     raw_model: []const u8,
     candidates: []const []const u8,
-) ![]u8 {
+) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    const writer = &out.writer;
+    // An allocating writer fails only when it cannot grow.
+    writeModelOverrideFailureMessage(&out.writer, kind, raw_model, candidates) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+fn writeModelOverrideFailureMessage(
+    writer: *std.Io.Writer,
+    comptime kind: anytype,
+    raw_model: []const u8,
+    candidates: []const []const u8,
+) std.Io.Writer.Error!void {
     switch (kind) {
         .ambiguous => {
             try writer.print("model override '{s}' matches multiple catalog models: ", .{raw_model});
@@ -10828,7 +10937,6 @@ fn modelOverrideFailureMessage(
             try writer.writeAll(" Run `fx models ls --json` to list the exact IDs, or omit model to inherit the parent's model.");
         },
     }
-    return out.toOwnedSlice();
 }
 
 /// Resolves the defaults used to seed a new child session. When the override
@@ -13442,7 +13550,7 @@ test "the waiting loop answers the fallback after a request is marked noted" {
     var done: std.Io.Event = .unset;
     const Runner = struct {
         fn run(rt: *Runtime, w: *worker_runtime.WorkerRuntime, c: *std.atomic.Value(bool), out: *?Runtime.TreeWake, event: *std.Io.Event) void {
-            out.* = rt.awaitMailOrQuiet(w, c, true);
+            out.* = rt.awaitMailOrQuiet(w, c);
             event.set(io_mod.getIo());
         }
     };
@@ -13740,6 +13848,115 @@ test "askUnansweredApprovals resolves each noted approval through the check and 
     try std.testing.expectEqual(@as(usize, 2), check.calls);
     try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), worker3.decision);
     try expectAnswerHas(worker3.feedbackText(), "The prompt was cancelled before this request was answered.");
+}
+
+test "askUnansweredApprovals stops on non-RequestNotFound resolve error without looping" {
+    var t: ApprovalFixture = undefined;
+    try t.init();
+    defer t.deinit();
+
+    try t.register("run touch one");
+    t.runtime.approvals.markNoted("approval-1");
+
+    const orig_alloc = t.runtime.approvals.alloc;
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    t.runtime.approvals.alloc = failing.allocator();
+    defer t.runtime.approvals.alloc = orig_alloc;
+
+    const Check = struct {
+        approvals: *approval_registry.Registry,
+        calls: usize = 0,
+
+        fn ask(raw: *anyopaque, _: Allocator, _: []const u8, _: types.ToolCall) anyerror!?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.calls >= 3) {
+                self.approvals.withdraw("approval-1");
+                return null;
+            }
+            return error.OutOfMemory;
+        }
+    };
+    var check = Check{ .approvals = &t.runtime.approvals };
+    var cancel = std.atomic.Value(bool).init(false);
+
+    const resolved = t.runtime.askUnansweredApprovals(&cancel, .{
+        .context = &check,
+        .check_fn = Check.ask,
+    });
+    try std.testing.expectEqual(@as(usize, 0), resolved);
+    try std.testing.expectEqual(@as(usize, 1), check.calls);
+    try std.testing.expect((try t.runtime.approvals.firstPendingForChild(t.arena(), "child-1")) != null);
+}
+
+test "askUnansweredApprovals only asks approvals noted on entry and leaves new ones for main" {
+    var t: ApprovalFixture = undefined;
+    try t.init();
+    defer t.deinit();
+
+    var registry = try t.runtime.managed.state_store.load(t.arena());
+    try registry.appendPersistent(t.arena(), "child-2", "planner", "", .{ .id = @constCast("work-2"), .message = @constCast("plan"), .created_at_ms = 2 });
+    try registry.finish(t.arena(), "child-2", "work-2", .completed, null);
+    try t.parent.stateStore().save(t.arena(), registry);
+
+    const Notes = struct {
+        posts: usize = 0,
+        fn post(raw: ?*anyopaque, _: *Runtime, delivery: Delivery) PostReportError!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            switch (delivery) {
+                .report => return,
+                .message => self.posts += 1,
+            }
+        }
+    };
+    var notes: Notes = .{};
+    t.runtime.report_sink = .{ .context = &notes, .post_fn = Notes.post };
+
+    try t.register("run touch one");
+    t.runtime.approvals.markNoted("approval-1");
+
+    var worker2 = ApprovalWorker{};
+
+    const Check = struct {
+        runtime: *Runtime,
+        worker2: *ApprovalWorker,
+        calls: usize = 0,
+
+        fn ask(raw: *anyopaque, _: Allocator, agent: []const u8, _: types.ToolCall) anyerror!?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (std.mem.eql(u8, agent, "reviewer")) {
+                try self.runtime.approvals.registerTool(
+                    "approval-2",
+                    "child-2",
+                    self.runtime.root_id,
+                    "work-2",
+                    .{ .id = 8, .label = "write two" },
+                    .{ .id = "call-2", .name = "write_file", .arguments_json = "{\"path\":\"two.txt\"}" },
+                    &.{},
+                    self.worker2.route(),
+                    2,
+                );
+                _ = self.runtime.noteChildApproval("child-2", "planner", "write two");
+                self.runtime.approvals.markNoted("approval-2");
+                return null;
+            }
+            return error.TestUnexpectedResult;
+        }
+    };
+    var check = Check{ .runtime = t.runtime, .worker2 = &worker2 };
+    var cancel = std.atomic.Value(bool).init(false);
+
+    const resolved = t.runtime.askUnansweredApprovals(&cancel, .{
+        .context = &check,
+        .check_fn = Check.ask,
+    });
+    try std.testing.expectEqual(@as(usize, 1), resolved);
+    try std.testing.expectEqual(@as(usize, 1), check.calls);
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .once), t.worker.decision);
+    try std.testing.expect(worker2.decision == null);
+    try std.testing.expectEqual(@as(usize, 1), notes.posts);
+    try std.testing.expect((try t.runtime.approvals.firstPendingForChild(t.arena(), "child-2")) != null);
 }
 
 /// Posts a note to the owner as child `child_id`'s own message, and traces one
@@ -14354,4 +14571,109 @@ test "batch close propagates roster error when closed_count is zero" {
     const status = try callTool(runtime, arena, .{ .status = .{} }, "call-2", null);
     try expectBodyHas(status, "alpha");
     try std.testing.expect(std.mem.find(u8, status, "Closed") == null);
+}
+
+test "FXC-1882: recordBatchCloseError propagates OutOfMemory on writer failure instead of dropping line" {
+    const alloc = testing_allocator.no_resize;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "beta", .message = "two" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+
+    const StubFailClose = struct {
+        fn close(rt: *Runtime, child_id: []const u8, by: Runtime.CloseBy) anyerror!?Runtime.Closed {
+            _ = rt;
+            _ = child_id;
+            _ = by;
+            return error.Unexpected;
+        }
+    };
+
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    var out: std.Io.Writer.Allocating = .init(failing.allocator());
+    defer out.deinit();
+    var direct_state: Runtime.BatchCloseState = .{};
+    try std.testing.expectError(
+        error.OutOfMemory,
+        runtime.closeManyAgent(arena, "beta", &out.writer, &direct_state, StubFailClose.close),
+    );
+    try std.testing.expectEqual(@as(usize, 0), direct_state.lines_written);
+}
+
+test "FXC-1882: closeManyAgent and closeManyWith propagate close_fn OutOfMemory" {
+    const alloc = testing_allocator.no_resize;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "alpha", .message = "one" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+
+    const StubOomClose = struct {
+        fn close(rt: *Runtime, child_id: []const u8, by: Runtime.CloseBy) anyerror!?Runtime.Closed {
+            _ = rt;
+            _ = child_id;
+            _ = by;
+            var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+            _ = try failing.allocator().alloc(u8, 32);
+            unreachable;
+        }
+    };
+
+    var direct_out: std.Io.Writer.Allocating = .init(arena);
+    var direct_state: Runtime.BatchCloseState = .{};
+    try std.testing.expectError(
+        error.OutOfMemory,
+        runtime.closeManyAgent(arena, "alpha", &direct_out.writer, &direct_state, StubOomClose.close),
+    );
+    try std.testing.expectError(
+        error.OutOfMemory,
+        runtime.closeManyWith(arena, &.{"alpha"}, StubOomClose.close),
+    );
+}
+
+test "FXC-1882: modelOverrideFailureMessage returns OutOfMemory instead of WriteFailed on writer OOM" {
+    const alloc = testing_allocator.no_resize;
+    var saw_ambiguous_oom = false;
+    var saw_unknown_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 16) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        if (modelOverrideFailureMessage(failing.allocator(), .ambiguous, "model", &.{ "m1", "m2" })) |msg| {
+            alloc.free(msg);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_ambiguous_oom = true;
+        }
+    }
+    fail_index = 0;
+    while (fail_index < 16) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        if (modelOverrideFailureMessage(failing.allocator(), .unknown, "model", &.{ "m1", "m2" })) |msg| {
+            alloc.free(msg);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_unknown_oom = true;
+        }
+    }
+    try std.testing.expect(saw_ambiguous_oom);
+    try std.testing.expect(saw_unknown_oom);
 }

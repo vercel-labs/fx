@@ -12,6 +12,7 @@ const ui_render = @import("../../ui/render.zig");
 const ui_terminal = @import("../../ui/terminal/terminal.zig");
 const app_runtime_setup = @import("../app/app_runtime_setup.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
+const command_auth = @import("../auth/command_auth.zig");
 const credentials = @import("../auth/credentials.zig");
 const secret = @import("../auth/secret.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
@@ -27,6 +28,7 @@ const host = @import("../hosts/host.zig");
 const pathing = @import("../workspace/pathing.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const process_group = @import("../shared/process_group.zig");
 const diff_mod = @import("../output/diff.zig");
 const file_mutation = @import("../tooling/file_mutation.zig");
 const gateway_error_format = @import("../shared/gateway_error_format.zig");
@@ -210,6 +212,10 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
             }
             if (redeliver and cancel_requested.load(.seq_cst)) {
                 const signal: std.posix.SIG = @fromBackingInt(@intCast(requested_signal.load(.seq_cst)));
+                // A cancelled sign-in helper may still be stopping in its own
+                // process group (`tests/tla/process_group/ProcessGroup.tla`
+                // `OwnerStop`).
+                process_group.stopAll();
                 _ = std.c.raise(signal);
             }
             coordinator_active = false;
@@ -1752,6 +1758,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             options.settings_overrides,
         );
     defer startup.deinit(alloc);
+    defer command_auth.shutdown();
     applyAskThemeChoice(startup.theme);
     cfg.provider_set.definitions = startup.configured_providers.definitions;
     // Bind gateway chat traffic to a per-process connection pool and warm one
@@ -2183,7 +2190,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             tree.closeTree();
             break;
         }
-        switch (tree.awaitMailOrQuiet(&ctx.worker, ctx.cancelFlag(), true)) {
+        switch (tree.awaitMailOrQuiet(&ctx.worker, ctx.cancelFlag())) {
             .quiet, .stopped => break,
             .mail => {},
             // fx ask cannot show an approval, and main had its turn: refuse
@@ -2637,6 +2644,7 @@ fn availableModelCapabilities(raw_ctx: *anyopaque, model: []const u8) model_capa
 fn resolveModelOverride(raw_ctx: ?*anyopaque, alloc: Allocator, raw_model: []const u8) Allocator.Error!subagent_model_contract.ModelCatalogMatch {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx.?));
     const bundle = ctx.cfg.provider_set.select(ctx.provider);
+    if (!bundle.capabilities.authoritative_model_catalog) return .no_catalog;
     const catalog_provider = bundle.model_catalog orelse return .no_catalog;
     _ = ctx.capability_resolver.resolveWithin(
         ctx.alloc,

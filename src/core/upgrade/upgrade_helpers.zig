@@ -8,7 +8,6 @@ const text_utils = @import("../shared/text_utils.zig");
 const Allocator = std.mem.Allocator;
 
 const recv_timeout_sec: i64 = 30;
-const latest_version_max_bytes: usize = 128;
 const checksum_max_bytes: usize = 4096;
 
 const Channel = update_target.Channel;
@@ -105,7 +104,7 @@ fn fetchLatestVersion(alloc: Allocator, base_url: []const u8, control: TransferC
         &client,
         alloc,
         url,
-        latest_version_max_bytes,
+        update_target.max_latest_version_bytes,
         control,
     );
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");

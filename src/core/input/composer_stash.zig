@@ -62,6 +62,31 @@ pub const State = struct {
         return self.edit.input.items.len > 0;
     }
 
+    /// True when the stash holds something the person typed or attached,
+    /// including a draft that history browsing set aside behind an empty
+    /// composer, which Down would bring back.
+    pub fn holdsInput(self: *const State) bool {
+        if (self.hasDraft()) return true;
+        if (self.entities.pasted_blocks.items.len > 0 or
+            self.entities.image_tokens.items.len > 0 or
+            self.entities.skill_tokens.items.len > 0) return true;
+        const browsed = self.history_nav.draft orelse return false;
+        return browsed.text.items.len > 0 or
+            browsed.images.items.len > 0 or
+            browsed.skill_tokens.items.len > 0;
+    }
+
+    /// Puts `text` into a stash that holds no input as one fresh edit, as
+    /// `composer_text_replacement.State.replace` does on screen: Undo, Down,
+    /// and the next typed key find nothing from before it.
+    pub fn fillEmpty(self: *State, alloc: Allocator, text: []const u8) Allocator.Error!void {
+        try self.edit.setText(alloc, text);
+        self.edit_history.reset(alloc);
+        self.vertical_navigation.reset();
+        self.history_nav.deinit(alloc);
+        self.entities.discardPendingAutoSeparator();
+    }
+
     pub fn deinit(self: *State, alloc: Allocator) void {
         self.edit.deinit(alloc);
         self.entities.deinit(alloc);
