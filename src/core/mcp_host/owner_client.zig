@@ -14,6 +14,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
+const child_wait = @import("../shared/child_wait.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const net_connect = @import("../shared/net_connect.zig");
 const self_exe = @import("../shared/self_exe.zig");
@@ -286,15 +287,8 @@ pub const Client = struct {
     /// and one already reaped, or that no longer waits for its parent, is
     /// dropped: either way nothing waits for it any more.
     fn reapSpawned(c: *Client) void {
-        var i: usize = 0;
-        while (i < c.spawned.items.len) {
-            const pid: std.c.pid_t = @intCast(c.spawned.items[i]);
-            if (std.c.waitpid(pid, null, std.c.W.NOHANG) == 0) {
-                i += 1;
-                continue;
-            }
-            _ = c.spawned.swapRemove(i);
-        }
+        var system: child_wait.SystemWaitpid = .{};
+        dropReaped(&c.spawned, &system);
     }
 
     /// Connects, sends hello, and checks the owner's welcome version. The
@@ -479,7 +473,83 @@ fn readExact(io: std.Io, stream: std.Io.net.Stream, buffer: []u8) !void {
     }
 }
 
+/// Drops from `spawned` each owner that is no longer running: one the wait
+/// reaped, or one that no longer waits for this process. An interrupted wait
+/// is asked again (`child_wait.pollExit`), so a running owner stays.
+/// `waiter.waitpid` makes one non-blocking call; tests pass a fake.
+fn dropReaped(spawned: *std.ArrayList(std.c.pid_t), waiter: anytype) void {
+    var i: usize = 0;
+    while (i < spawned.items.len) {
+        var status: c_int = undefined;
+        switch (child_wait.pollExit(spawned.items[i], &status, waiter)) {
+            .still_running => i += 1,
+            .exited, .failed => _ = spawned.swapRemove(i),
+        }
+    }
+}
+
 const testing = std.testing;
+
+/// Replays one owner's waitpid replies in order and counts the calls. Past
+/// the end it reports ECHILD, so a loop that asks too often shows in `calls`.
+const FakeOwnerWaitpid = struct {
+    replies: []const child_wait.WaitpidResult,
+    calls: usize = 0,
+
+    pub fn waitpid(self: *FakeOwnerWaitpid, _: std.posix.pid_t, _: *c_int) child_wait.WaitpidResult {
+        self.calls += 1;
+        if (self.calls > self.replies.len) return .{ .waited = -1, .err = .CHILD };
+        return self.replies[self.calls - 1];
+    }
+};
+
+/// Runs `dropReaped` on one spawned owner, pid 7, against `replies`, and
+/// returns the owners it keeps. The caller frees the list.
+fn ownersKeptAfter(fake: *FakeOwnerWaitpid) !std.ArrayList(std.c.pid_t) {
+    var spawned: std.ArrayList(std.c.pid_t) = .empty;
+    errdefer spawned.deinit(testing.allocator);
+    try spawned.append(testing.allocator, 7);
+    dropReaped(&spawned, fake);
+    return spawned;
+}
+
+test "an owner wait that a signal interrupted asks again and keeps a running owner" {
+    var fake = FakeOwnerWaitpid{ .replies = &.{
+        .{ .waited = -1, .err = .INTR },
+        .{ .waited = 0, .err = .SUCCESS },
+    } };
+    var kept = try ownersKeptAfter(&fake);
+    defer kept.deinit(testing.allocator);
+    try testing.expectEqualSlices(std.c.pid_t, &.{7}, kept.items);
+    try testing.expectEqual(@as(usize, 2), fake.calls);
+}
+
+test "an owner wait that a signal interrupted asks again and drops an exited owner" {
+    var fake = FakeOwnerWaitpid{ .replies = &.{
+        .{ .waited = -1, .err = .INTR },
+        .{ .waited = 7, .err = .SUCCESS },
+    } };
+    var kept = try ownersKeptAfter(&fake);
+    defer kept.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), kept.items.len);
+    try testing.expectEqual(@as(usize, 2), fake.calls);
+}
+
+test "an owner wait that finds no child to wait for drops the owner" {
+    var fake = FakeOwnerWaitpid{ .replies = &.{.{ .waited = -1, .err = .CHILD }} };
+    var kept = try ownersKeptAfter(&fake);
+    defer kept.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), kept.items.len);
+    try testing.expectEqual(@as(usize, 1), fake.calls);
+}
+
+test "an owner wait that finds the owner still running keeps it" {
+    var fake = FakeOwnerWaitpid{ .replies = &.{.{ .waited = 0, .err = .SUCCESS }} };
+    var kept = try ownersKeptAfter(&fake);
+    defer kept.deinit(testing.allocator);
+    try testing.expectEqualSlices(std.c.pid_t, &.{7}, kept.items);
+    try testing.expectEqual(@as(usize, 1), fake.calls);
+}
 
 /// The most a session queues from the owner: two frames of the largest size
 /// the owner can send, as the owner's own per-connection queue holds. Past it

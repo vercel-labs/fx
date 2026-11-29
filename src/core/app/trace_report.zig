@@ -51,7 +51,8 @@
 //!   `memory_lines` with the `ps` output when it has another shape. A crash
 //!   report writes `memory` as {`status`: `unavailable`} and runs no `ps`}; `worker`
 //!   {`processing`, `queued`, `cancel_requested`, `pending_permission`
-//!   (masked)}; `pending_questions` {`count`, `questions`: the first 3 as
+//!   (masked)}, or {`status`: `unavailable`} in a crash report whose worker lock
+//!   was busy; `pending_questions` {`count`, `questions`: the first 3 as
 //!   {`question` (masked), `options`, a count}}; `pending_images` {`count`,
 //!   `images`: the first 3 as {`media_type`, `path` (masked)}};
 //!   `project_context` {`enabled`, `loaded`, `bytes`}; `fx_trace`, whether
@@ -76,7 +77,9 @@
 //!   the newest reason in the `mcp_sign_in_event` records, left out when none
 //!   is kept}; `model_catalog` {`event`,
 //!   `detail`}, for the newest 3 failures; `sign_in` {`at`, `event`,
-//!   `detail`}, for the newest 3 failed `sign_in_event` records.
+//!   `detail`}, for the newest 3 failed `sign_in_event` records;
+//!   `worker_unavailable` {`reason`: `lock_busy`}, in place of `active_turn`
+//!   in a crash report whose worker lock was busy.
 //! - `last_shutdown`: `status` (`recorded`, `none`, or `unreadable`),
 //!   `total_ms`, `recorded_at`, and `stages`, a list of {`name`, `step_ms`}.
 //! - `last_crash`: `status` (`recorded`, `none`, `too_large`, `unreadable`, `stale`, `future`, or `undated`), the crash
@@ -199,17 +202,20 @@
 //!   `rotated` or `saved_login_used` with `saved_expired` and `ms`,
 //!   `failed` with the `step` and `err` where it stopped and `ms`, or
 //!   `no_saved_login` with only the `step`, `lock` or `load`, that found no
-//!   login); `issuer`, its request to the issuer (`outcome`, `step`, `err`,
-//!   `ms`, `login_deleted`, whether fx deleted the saved login after the
-//!   request failed); or `prompt`, a prompt that stopped for its credential
-//!   or went on after a sign-in (`outcome`, `screen` `main` or `subagent`,
-//!   `turn_id`; for a failure `source`, `reason`, `retryable`, `err`, and
-//!   `notice` `shown` or `not_shown`; for `resumed`, `trigger`:
-//!   `auth_completion` after a sign-in, `submit` when Enter found the
-//!   credential current, or `retry` when Enter started a new refresh). A
-//!   `detail` holds only these names, counts, and durations, never a token
-//!   or an account. Sign-in events are recorded
-//!   even when `FX_TRACE` is off.
+//!   login); `issuer`, its request to the issuer (`outcome` `rotated` with
+//!   `ms`, or `failed` with the `step` and `err` where it stopped, `ms`, and
+//!   `login_deleted`, whether fx deleted the saved login after the request
+//!   failed); or `prompt`, a prompt that stopped for its credential or went
+//!   on after a sign-in (`outcome`, then `screen` `main` or `subagent`:
+//!   `credential_failed` with `source`, `reason`, `retryable`, `err`, and
+//!   `notice` `shown` or `not_shown`, but no `turn_id`; `waits_for_sign_in`
+//!   with `turn_id`, when fx holds the prompt for a sign-in after a failed
+//!   credential or a failed or cancelled provider or team preparation; or
+//!   `resumed` with `turn_id` and `trigger`: `auth_completion` after a
+//!   sign-in, `submit` when Enter found the credential current, or `retry`
+//!   when Enter started a new refresh). A `detail` holds only these names,
+//!   counts, and durations, never a token or an account. Sign-in events are
+//!   recorded even when `FX_TRACE` is off.
 //! - `tool_calls`: `retained`, `outcomes` {`succeeded`, `rejected`,
 //!   `command_failed`, `tool_failed`, `runtime_failed`}, `total_ms`, `session`
 //!   {`calls`, `outcomes`, `total_ms`}, `complete`, `web_search_retained`,
@@ -267,7 +273,8 @@
 //!   1024 bytes), `rationale_bytes`, `rationale_omitted_bytes`. Reviews are
 //!   recorded even when `FX_TRACE` is off.
 //! - `git`: the workspace's git state, read through safe git within 3
-//!   seconds in all. `refused`, why fx won't run git here; or `error`:
+//!   seconds in all. A crash report writes only {`status`: `skipped`, `reason`:
+//!   `crash_report`} and runs no git. `refused`, why fx won't run git here; or `error`:
 //!   `timeout` when the 3 seconds passed (with `timeout_ms`), `signal` when
 //!   a signal ended a git command (with `signal`, its number), or why git
 //!   could not run. With `timeout` or `signal`, `unfinished` maps each field
@@ -376,6 +383,7 @@ const provider_runtime = @import("provider_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const subagent_tool_host = @import("../subagent/tool_host.zig");
 const io_mod = @import("../shared/io.zig");
+const testing_event = @import("../shared/testing_event.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const local_time = @import("../shared/local_time.zig");
 const diagnostics = @import("../workspace/diagnostics.zig");
@@ -396,6 +404,7 @@ const tool_presentation = @import("../tooling/tool_presentation.zig");
 const types = @import("../shared/types.zig");
 const assistant_presentation = @import("../agent/assistant_presentation.zig");
 const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
+const question_resolution = @import("../../ui/render_engine/question_resolution.zig");
 const crash_panic = @import("crash_panic.zig");
 
 pub const format_version: u32 = 1;
@@ -623,6 +632,7 @@ fn buildReport(app: anytype, fatal: ?anyerror) !BuiltTrace {
     const r = &records;
 
     const agent = agents.screenAgentOf(app);
+    // Only the UI loop thread writes the history; workers read copies, so this read needs no lock.
     const history = agent.session.agent.history.items;
     const permission_view = app_permission_runtime.Runtime(App).viewOf(app, agent);
     // A copy: a subagent's worker can add approvals while the report is built.
@@ -635,7 +645,7 @@ fn buildReport(app: anytype, fatal: ?anyerror) !BuiltTrace {
     if (fatal) |err| try writeFatalError(r, err);
     try writeSummary(r, app, permissions.permissionModeLabel(permission_view.mode));
     try writeCurrentState(r, app, fatal != null);
-    try writeProblems(r, app);
+    try writeProblems(r, app, fatal != null);
     try writeLastShutdownRead(r, app_lifecycle.readLastShutdownReport(arena));
     // A crash report never embeds an older crash report, so the file cannot grow on each crash.
     if (fatal == null) try writeLastCrashRead(r, readLastCrashReport(arena), now_ms);
@@ -649,7 +659,7 @@ fn buildReport(app: anytype, fatal: ?anyerror) !BuiltTrace {
     try writeToolCalls(r, history, shell_view);
     try writePermissions(r, permission_grants);
     try writeAutoReviews(r);
-    try writeGit(r, app.workspace_root);
+    try writeGit(r, app.workspace_root, fatal != null);
     try writeSettings(r, app.workspace_root);
     try writeSkills(r, app);
     try writeRuntimeContext(r, app);
@@ -729,6 +739,53 @@ fn writeSummary(r: *Records, app: anytype, permission_mode: []const u8) !void {
     try r.end();
 }
 
+/// The worker's state for the report. A crash report reads it only while the
+/// worker lock is free, so the save never waits on a worker (`RULES.md` R2.3).
+/// Null means the state is unavailable.
+fn workerStateForReport(worker: *worker_runtime.WorkerRuntime, alloc: std.mem.Allocator, crash_report: bool) ?worker_runtime.StateSnapshot {
+    if (crash_report) return worker.trySnapshotState(alloc) catch null;
+    return worker.snapshotState(alloc) catch null;
+}
+
+/// The worker's pending questions for the report, read the same way.
+fn pendingQuestionsForReport(worker: *worker_runtime.WorkerRuntime, alloc: std.mem.Allocator, crash_report: bool) ?worker_runtime.PendingQuestionBatchSnapshot {
+    if (crash_report) return worker.trySnapshotPendingQuestionBatch(alloc) catch null;
+    return worker.snapshotPendingQuestionBatch(alloc) catch null;
+}
+
+/// Writes the `worker` and `pending_questions` objects of `current_state`. A
+/// crash report whose worker lock is busy writes `worker` as unavailable and
+/// leaves the questions out.
+fn writeWorkerState(r: *Records, worker: *worker_runtime.WorkerRuntime, crash_report: bool) !void {
+    if (workerStateForReport(worker, r.arena, crash_report)) |state| {
+        defer state.deinit(r.arena);
+        try r.beginObject("worker");
+        try r.boolean("processing", state.processing);
+        try r.number("queued", state.queued_count);
+        try r.boolean("cancel_requested", state.cancel_requested);
+        if (state.pending_permission_request) |request| try r.masked("pending_permission", request.label);
+        try r.endObject();
+    } else if (crash_report) {
+        try r.beginObject("worker");
+        try r.text("status", "unavailable");
+        try r.endObject();
+    }
+    if (pendingQuestionsForReport(worker, r.arena, crash_report)) |questions| {
+        defer questions.deinit(r.arena);
+        try r.beginObject("pending_questions");
+        try r.number("count", questions.entries.len);
+        try r.beginArray("questions");
+        for (questions.entries[0..@min(questions.entries.len, pending_items_shown)]) |entry| {
+            try r.beginItem();
+            try r.masked("question", entry.question);
+            try r.number("options", entry.options.len);
+            try r.endItem();
+        }
+        try r.endArray();
+        try r.endObject();
+    }
+}
+
 noinline fn writeCurrentState(r: *Records, app: anytype, crash_report: bool) !void {
     const App = @TypeOf(app.*);
     const agent = agents.screenAgentOf(app);
@@ -749,31 +806,7 @@ noinline fn writeCurrentState(r: *Records, app: anytype, crash_report: bool) !vo
     }
     try writeAuthState(r, app);
     try writeProcess(r, crash_report);
-    if (comptime agents.hasAgentField(App, "worker")) {
-        if (agent.worker.snapshotState(r.arena) catch null) |state| {
-            defer state.deinit(r.arena);
-            try r.beginObject("worker");
-            try r.boolean("processing", state.processing);
-            try r.number("queued", state.queued_count);
-            try r.boolean("cancel_requested", state.cancel_requested);
-            if (state.pending_permission_request) |request| try r.masked("pending_permission", request.label);
-            try r.endObject();
-        }
-        if (agent.worker.snapshotPendingQuestionBatch(r.arena) catch null) |questions| {
-            defer questions.deinit(r.arena);
-            try r.beginObject("pending_questions");
-            try r.number("count", questions.entries.len);
-            try r.beginArray("questions");
-            for (questions.entries[0..@min(questions.entries.len, pending_items_shown)]) |entry| {
-                try r.beginItem();
-                try r.masked("question", entry.question);
-                try r.number("options", entry.options.len);
-                try r.endItem();
-            }
-            try r.endArray();
-            try r.endObject();
-        }
-    }
+    if (comptime agents.hasAgentField(App, "worker")) try writeWorkerState(r, &agent.worker, crash_report);
     if (comptime agents.hasAgentField(App, "pending_images")) {
         const images = agent.pending_images.items;
         if (images.len > 0) {
@@ -955,10 +988,10 @@ fn processMemorySnapshot(alloc: std.mem.Allocator, pid: std.c.pid_t) ![]u8 {
 }
 
 /// Writes the `problems` record and a `problem` record for each problem.
-noinline fn writeProblems(r: *Records, app: anytype) !void {
+noinline fn writeProblems(r: *Records, app: anytype, crash_report: bool) !void {
     const later = try Buffer.create(r.arena);
     const p = &later.records;
-    try writeActiveTurnProblem(p, app);
+    try writeActiveTurnProblem(p, app, crash_report);
     try writeInterruptedTurnProblem(p, agents.screenAgentOf(app).session.agent.history.items);
     try writeSessionTitleProblem(p, app);
     try writeNetworkProblems(p);
@@ -981,9 +1014,19 @@ fn beginProblem(p: *Records, comptime kind: []const u8) !void {
     try p.text("kind", kind);
 }
 
-fn writeActiveTurnProblem(p: *Records, app: anytype) !void {
+/// A crash report whose worker lock is busy says so, in place of the active turn.
+fn writeWorkerUnavailableProblem(p: *Records) !void {
+    try beginProblem(p, "worker_unavailable");
+    try p.text("reason", "lock_busy");
+    try p.end();
+}
+
+fn writeActiveTurnProblem(p: *Records, app: anytype, crash_report: bool) !void {
     const agent = agents.screenAgentOf(app);
-    const snapshot = agent.worker.snapshotState(p.arena) catch return;
+    const snapshot = workerStateForReport(&agent.worker, p.arena, crash_report) orelse {
+        if (crash_report) try writeWorkerUnavailableProblem(p);
+        return;
+    };
     defer snapshot.deinit(p.arena);
     if (!snapshot.processing and !agent.stream.active) return;
     try beginProblem(p, "active_turn");
@@ -2229,7 +2272,7 @@ fn writeToolPayload(r: *Records, comptime name: []const u8, body: []const u8, bo
     if (total_bytes == 0) return;
     // The ring cuts at a byte count; a character it cut in two is left out.
     const kept = if (total_bytes > body_len) withoutCutCharacter(body) else body;
-    const masked = try text_utils.maskSecretsCutShort(r.arena, std.mem.trim(u8, kept, " \t\r\n"));
+    const masked = try maskToolText(r.arena, std.mem.trim(u8, kept, " \t\r\n"));
     const trimmed = std.mem.trim(u8, masked, " \t\r\n");
     if (trimmed.len == 0) return;
     try r.text(name, trimmed);
@@ -2251,9 +2294,16 @@ fn withoutCutCharacter(text: []const u8) []const u8 {
     return text;
 }
 
+/// A tool payload with its secrets masked, also the part of one after a line
+/// break, real or JSON-escaped (`trace tool payloads mask a secret that a line
+/// break splits`).
+fn maskToolText(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    return text_utils.maskSecretsCutShort(arena, try text_utils.maskSecretTailsAfterBreaks(arena, text));
+}
+
 fn writeToolResultPreview(r: *Records, body: []const u8, total_bytes: u32) !void {
     if (total_bytes == 0) return;
-    const masked = try text_utils.maskSecretsCutShort(r.arena, std.mem.trim(u8, body, " \t\r\n"));
+    const masked = try maskToolText(r.arena, std.mem.trim(u8, body, " \t\r\n"));
     const trimmed = std.mem.trim(u8, masked, " \t\r\n");
     if (trimmed.len == 0) return;
     try r.text("result_preview", text_utils.utf8PrefixByBytes(firstUsefulPreviewLine(trimmed), result_preview_max_bytes));
@@ -2378,7 +2428,15 @@ fn setupLine(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
     return arena.print("{s} ... ({d} bytes)", .{ kept, masked.len });
 }
 
-fn writeGit(r: *Records, workspace_root: []const u8) !void {
+fn writeGit(r: *Records, workspace_root: []const u8, crash_report: bool) !void {
+    // A crash report runs no git: git may use its whole budget while the terminal
+    // is still raw, and the report is written before the terminal is released.
+    if (crash_report) {
+        try r.begin("git");
+        try r.text("status", "skipped");
+        try r.text("reason", "crash_report");
+        return r.end();
+    }
     // The arena owns the parts.
     const parts = git_context.queryParts(r.arena, workspace_root, git_budget_ms) catch |err| {
         try r.begin("git");
@@ -2898,6 +2956,7 @@ fn writeTranscriptEntry(
         .assistant_table => "assistant_table",
         .assistant_code_block => "assistant_code_block",
         .assistant_thematic_rule => "assistant_thematic_rule",
+        .question_answers => "question_answers",
         .semantic_notice => "semantic_notice",
     };
     const text = try entryText(arena, entry);
@@ -2908,8 +2967,8 @@ fn writeTranscriptEntry(
         .raw_bytes => |e| if (e.class == .command_output)
             try commandOutputBody(arena, e.id, text, command_lines, secrets, masking)
         else
-            try timelineText(arena, text, secrets, null),
-        else => try timelineText(arena, text, secrets, null),
+            try entryBody(arena, e.id, text, secrets, masking),
+        else => try entryBody(arena, entry.id(), text, secrets, masking),
     };
     if (body.len == 0) return;
 
@@ -2919,6 +2978,11 @@ fn writeTranscriptEntry(
     try r.text("text", body);
     try r.end();
 }
+
+/// The width an answered question block is laid out at in a report. A
+/// Markdown rule or code block in a question fills the width, so it is not
+/// unbounded.
+const question_answers_cols: u16 = 80;
 
 /// The text one transcript entry holds, before it is masked.
 fn entryText(arena: std.mem.Allocator, entry: anytype) ![]const u8 {
@@ -2941,6 +3005,7 @@ fn entryText(arena: std.mem.Allocator, entry: anytype) ![]const u8 {
             try assistant_presentation.writeHorizontalRule(arena, &rule_text);
             break :blk rule_text.items;
         },
+        .question_answers => |e| try question_resolution.compose(arena, e.answers, question_answers_cols),
         .semantic_notice => |e| try transcript_blocks.renderSemanticNotice(
             arena,
             .{
@@ -2994,6 +3059,38 @@ fn commandOutputBody(
         return "[redacted]";
     };
     return body;
+}
+
+/// The body of an entry that is not command output. A line break in its text
+/// can split a key or token, and masking reads one line at a time, so the
+/// values also come from the text with those breaks taken out, and their
+/// pieces are masked in each line, as `commandOutputBody` masks wrapped rows
+/// (`trace transcript masks a secret that a line break splits`). The entry
+/// reads `[redacted]` when it holds more than `max_values` distinct secrets or
+/// the compare budget runs out while its lines are masked.
+fn entryBody(
+    arena: std.mem.Allocator,
+    id: u32,
+    text: []const u8,
+    secrets: *text_utils.SecretValues,
+    masking: *PieceMasking,
+) ![]const u8 {
+    const stripped = if (std.mem.findScalar(u8, text, 0x1b) == null) text else try stripAnsiEscapes(arena, text);
+    const joined = try text_utils.joinLinesInsideSecrets(arena, stripped);
+    if (joined.ptr == stripped.ptr) return timelineText(arena, text, secrets, null);
+    var own: text_utils.SecretValues = .{};
+    try own.collect(arena, joined);
+    if (own.values.items.len == 0) return timelineText(arena, text, secrets, null);
+    try secrets.collect(arena, joined);
+    if (own.overflow) {
+        masking.log(.own_values_overflow, "transcript entry {d} written as [redacted]: it holds more than {d} distinct secret values", .{ id, text_utils.SecretValues.max_values });
+        return "[redacted]";
+    }
+    return timelineText(arena, text, secrets, .{ .values = own.values.items, .masking = masking }) catch |err| {
+        if (err != error.SecretPieceBudgetSpent) return err;
+        masking.log(.budget_spent, "secret piece compare budget spent at transcript entry {d}: it reads [redacted]", .{id});
+        return "[redacted]";
+    };
 }
 
 /// The values that mask the pieces of a command output entry's rows, and the
@@ -4421,6 +4518,53 @@ test "trace transcript keeps semantic table, code block, and thematic rule conte
     const rule_entry = try trace.nth("transcript_entry", 2);
     try std.testing.expectEqualStrings("assistant_thematic_rule", try testString(rule_entry, "kind"));
     try std.testing.expectEqual(@as(usize, 60), std.mem.count(u8, try testString(rule_entry, "text"), "\xe2\x94\x80"));
+}
+
+test "trace transcript masks a secret that a line break splits" {
+    // The person typed a line break inside each secret, so no line holds one whole.
+    const api_head = "sk-ant-api03-" ++ text_utils.repeat("A", 40);
+    const api_tail = text_utils.repeat("B", 30) ++ "LEAKTAIL123";
+    var typed = ("Here is the key " ++ api_head ++ "\n" ++ api_tail ++ " thanks").*;
+    // The same secrets on a line of their own, after a line that ends in a word.
+    var own_line = ("Here is my key\n" ++ api_head ++ "\n" ++ api_tail ++ " thanks").*;
+    var entries = [_]TestTranscriptEntry{
+        .{ .user_turn = .{ .id = 1, .turn = .{ .text = &typed } } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "Authorization: Bearer HEADPART1234567890\nLEAKBEARERTAIL987 done" } },
+        .{ .user_turn = .{ .id = 3, .turn = .{ .text = &own_line } } },
+        .{ .raw_bytes = .{ .id = 4, .bytes = "Use this header\nBearer HEADPART1234567890\nLEAKBEARERTAIL987 done" } },
+        // A notice draws its body's later lines indented.
+        .{ .semantic_notice = .{
+            .id = 5,
+            .topic = "Key",
+            .tone = .information,
+            .body = "Saved key " ++ api_head ++ "\n" ++ api_tail ++ " ok",
+            .visibility = .compact_and_full,
+        } },
+    };
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var command_lines: CommandLines = .empty;
+    var secrets: text_utils.SecretValues = .{};
+    var masking: PieceMasking = .{};
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+    var trace = try w.trace();
+    defer trace.deinit();
+    const user = try testString(try trace.nth("transcript_entry", 0), "text");
+    try std.testing.expect(std.mem.find(u8, user, "LEAK") == null);
+    try std.testing.expect(std.mem.find(u8, user, "BBBB") == null);
+    try std.testing.expect(std.mem.find(u8, user, "Here is the key") != null);
+    try std.testing.expect(std.mem.find(u8, user, " thanks") != null);
+    const raw = try testString(try trace.nth("transcript_entry", 1), "text");
+    try std.testing.expect(std.mem.find(u8, raw, "LEAK") == null);
+    try std.testing.expect(std.mem.find(u8, raw, "HEADPART") == null);
+    try std.testing.expect(std.mem.find(u8, raw, " done") != null);
+    for ([_]usize{ 2, 3, 4 }) |index| {
+        const own = try testString(try trace.nth("transcript_entry", index), "text");
+        try std.testing.expect(std.mem.find(u8, own, "LEAK") == null);
+        try std.testing.expect(std.mem.find(u8, own, "BBBB") == null);
+        try std.testing.expect(std.mem.find(u8, own, "HEADPART") == null);
+    }
+    try std.testing.expect(std.mem.find(u8, try testString(try trace.nth("transcript_entry", 2), "text"), "Here is my key") != null);
 }
 
 test "trace transcript strips escapes, drops banner lines, masks secrets, and counts empty entries" {
@@ -5855,6 +5999,33 @@ test "trace successful tool calls keep only a short result preview" {
     try std.testing.expect(std.unicode.utf8ValidateSlice(preview));
     try std.testing.expectEqual(@as(i64, 400), try testInt(long_record, "result_bytes"));
     try expectAbsent(long_record, "args");
+}
+
+test "trace tool payloads mask a secret that a line break splits" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    // JSON text writes each line break as the two characters `\n`.
+    var asked: diagnostics.ToolCallMetric = .{ .started_at_ms = 3000, .duration_ms = 1, .outcome = .succeeded };
+    asked.setName("ask_user_question");
+    asked.setResult("[{\"question\":\"Paste it?\",\"answer\":\"sk-ant-api03-" ++ text_utils.repeat("A", 40) ++
+        "\\nLIVEQKEY6677 ok\"},{\"question\":\"Header?\",\"answer\":\"Authorization: Bearer HEADPART1234567890\\nLIVEQBEAR0011 end\"}]");
+    diagnostics.recordToolCall(asked);
+    var shell: diagnostics.ToolCallMetric = .{ .started_at_ms = 3001, .duration_ms = 1, .outcome = .succeeded };
+    shell.setName("shell");
+    shell.setArgs("{\"command\":\"curl -H 'Authorization: Bearer HEADPART1234567890\\nLIVEQARGS2233' x\"}");
+    shell.setResult("ok");
+    diagnostics.recordToolCall(shell);
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeToolCalls(&w.records, &.{}, null);
+    var trace = try w.trace();
+    defer trace.deinit();
+    try expectNotIn(w.out.written(), "LIVEQ");
+    try expectNotIn(w.out.written(), "HEADPART");
+    const preview = try testString(try trace.nth("tool_call", 0), "result_preview");
+    try std.testing.expect(std.mem.find(u8, preview, " ok") != null);
+    try std.testing.expect(std.mem.find(u8, preview, " end") != null);
 }
 
 test "trace tool payloads cut at the ring's bound keep whole characters" {
@@ -7726,7 +7897,7 @@ test "trace stays well formed with every ring full and a long transcript" {
     const w = try TestWriter.create();
     defer w.destroy();
     try writeHeader(&w.records, "stress", started);
-    try writeProblems(&w.records, &app);
+    try writeProblems(&w.records, &app, false);
     try writeCompaction(&w.records);
     try writeNetwork(&w.records);
     try writeModelCatalog(&w.records, &struct {}{});
@@ -7762,6 +7933,100 @@ test "trace stays well formed with every ring full and a long transcript" {
     try expectStartsWith(last_text, "AI_GATEWAY_API_KEY=[redacted]");
     try std.testing.expect(std.mem.find(u8, last_text, "\\xff\\xc3") != null);
     try expectEndsWith(last_text, "\nred line");
+}
+
+/// The first `problem` record of `kind`, or null.
+fn problemOfKind(trace: *const TestTrace, kind: []const u8) ?std.json.ObjectMap {
+    for (trace.records) |record| {
+        if (!std.mem.eql(u8, record.get("type").?.string, "problem")) continue;
+        const found = record.get("kind") orelse continue;
+        if (std.mem.eql(u8, found.string, kind)) return record;
+    }
+    return null;
+}
+
+test "crash-mode problems do not wait while a worker holds its lock" {
+    const busy_wait_ms: u32 = 500;
+    const FakeApp = struct {
+        main_agent: struct {
+            worker: worker_runtime.WorkerRuntime = .{},
+            stream: struct { active: bool = false } = .{},
+            session: struct { agent: struct { history: std.ArrayList(types.HistoryTurn) = .empty } = .{} } = .{},
+        } = .{},
+
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
+    };
+    var app: FakeApp = .{};
+    defer app.agent().worker.deinit(std.testing.allocator);
+    const Probe = struct {
+        app: *FakeApp,
+        records: *TestWriter,
+        held: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        finished: std.Io.Event = .unset,
+        failure: ?anyerror = null,
+
+        fn hold(self: *@This()) void {
+            self.app.main_agent.worker.worker_mutex.lockUncancelable(io_mod.getIo());
+            self.held.set(io_mod.getIo());
+            self.release.waitUncancelable(io_mod.getIo());
+            self.app.main_agent.worker.worker_mutex.unlock(io_mod.getIo());
+        }
+
+        fn report(self: *@This()) void {
+            defer self.finished.set(io_mod.getIo());
+            const r = &self.records.records;
+            self.run(r) catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn run(self: *@This(), r: *Records) !void {
+            try r.begin("current_state");
+            try writeWorkerState(r, &self.app.main_agent.worker, true);
+            try r.end();
+            try writeProblems(r, self.app, true);
+        }
+    };
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var probe: Probe = .{ .app = &app, .records = w };
+    const holder = try std.Thread.spawn(.{}, Probe.hold, .{&probe});
+    const held = testing_event.setInTime(&probe.held);
+    const reporter = try std.Thread.spawn(.{}, Probe.report, .{&probe});
+    const finished = testing_event.setWithin(&probe.finished, busy_wait_ms);
+    probe.release.set(io_mod.getIo());
+    holder.join();
+    reporter.join();
+    try std.testing.expect(held);
+    try std.testing.expect(finished);
+    try std.testing.expect(probe.failure == null);
+
+    var trace = try w.trace();
+    defer trace.deinit();
+    const current = try trace.one("current_state");
+    const worker = (current.get("worker") orelse return error.TestExpectedWorkerStatus).object;
+    try std.testing.expectEqualStrings("unavailable", try testString(worker, "status"));
+    try expectAbsent(current, "pending_questions");
+    try std.testing.expect(problemOfKind(&trace, "active_turn") == null);
+    const busy = problemOfKind(&trace, "worker_unavailable") orelse return error.TestExpectedWorkerUnavailable;
+    try std.testing.expectEqualStrings("lock_busy", try testString(busy, "reason"));
+}
+
+test "crash-mode git record is skipped and runs no git" {
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeGit(&w.records, "/nonexistent-fx-2172", true);
+    var trace = try w.trace();
+    defer trace.deinit();
+    const git = try trace.one("git");
+    try std.testing.expectEqualStrings("skipped", try testString(git, "status"));
+    try std.testing.expectEqualStrings("crash_report", try testString(git, "reason"));
+    try expectAbsent(git, "repository");
+    try expectAbsent(git, "branch");
+    try expectAbsent(git, "error");
 }
 
 test "trace log path for a report never falls back to a refused FX_TRACE_LOG" {

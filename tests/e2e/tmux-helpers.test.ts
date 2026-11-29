@@ -24,6 +24,7 @@ import {
   REPO_ROOT,
   runFx,
 } from "../evals/eval-helpers";
+import { liveVercelChildEnv } from "../evals/live-vercel-runner";
 import { savedSessionIds, storeRoot } from "./saved-sessions";
 import {
   buildObservedCommand,
@@ -41,18 +42,19 @@ import {
   TmuxSession,
   tmuxAvailable,
   tmuxReportsServerGone,
+  turnSettled,
 } from "./tmux-helpers";
 
 const tmuxTest = test.skipIf(!tmuxAvailable());
 const TMUX_DEFAULT_TEST_SWITCHES = new Set<string>([
   "FX_TEST_SKIP_ONBOARDING",
-  "FX_TEST_SKIP_WORKSPACE_TRUST",
   "FX_TEST_INPUT_LOOP_NETWORK_GUARD",
 ]);
 const UNIT_ONLY_TEST_ENV_KEYS = new Set<string>([
   "FX_TEST_AI_GATEWAY_API_KEY",
   "FX_TEST_C04_STREAM_ANSI_OSC8_FIXTURE",
   "FX_TEST_MCP_OAUTH_CREDENTIALS_V1",
+  "FX_TEST_SETTINGS_TEAM",
   "FX_TEST_SHELL_PARITY_ALL_SHELLS",
   "FX_TEST_SNAPSHOT_MARKER",
   "FX_TEST_TERM",
@@ -876,6 +878,42 @@ test("buildEvalProcessEnv drops inherited test switches while keeping credential
   }
 });
 
+test("liveVercelChildEnv strips ambient fx test switches while keeping VERCEL_TOKEN and FX_SOUND=0", () => {
+  const previous = {
+    FX_HOME: process.env.FX_HOME,
+    FX_RECORD: process.env.FX_RECORD,
+    FX_DEBUG_RECORD: process.env.FX_DEBUG_RECORD,
+    FX_TEST_FAIL_ON_DURABLE_MUTATION: process.env.FX_TEST_FAIL_ON_DURABLE_MUTATION,
+    FX_TEST_VERCEL_API_URL: process.env.FX_TEST_VERCEL_API_URL,
+  };
+  process.env.FX_HOME = "/Users/example/profile";
+  process.env.FX_RECORD = "/tmp/ambient.fxtape";
+  process.env.FX_DEBUG_RECORD = "1";
+  process.env.FX_TEST_FAIL_ON_DURABLE_MUTATION = "1";
+  process.env.FX_TEST_VERCEL_API_URL = "http://127.0.0.1:9999";
+
+  try {
+    const childEnv = liveVercelChildEnv("vca_test_token");
+    expect(childEnv).not.toHaveProperty("FX_HOME");
+    expect(childEnv).not.toHaveProperty("FX_RECORD");
+    expect(childEnv).not.toHaveProperty("FX_DEBUG_RECORD");
+    expect(childEnv).not.toHaveProperty("FX_TEST_FAIL_ON_DURABLE_MUTATION");
+    expect(childEnv).not.toHaveProperty("FX_TEST_VERCEL_API_URL");
+    expect(childEnv.VERCEL_TOKEN).toBe("vca_test_token");
+    expect(childEnv.FX_SOUND).toBe("0");
+
+    const probeEnv = { ...childEnv, VERCEL_TOKEN: "vca_probe" };
+    expect(probeEnv.VERCEL_TOKEN).toBe("vca_probe");
+    expect(probeEnv.FX_SOUND).toBe("0");
+    expect(probeEnv).not.toHaveProperty("FX_HOME");
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
 test("runFx takes the process snapshot after a timeout or a signal", () => {
   expect(needsProcessSnapshot({ code: 0, signal: null, timedOut: false })).toBe(false);
   expect(needsProcessSnapshot({ code: 2, signal: null, timedOut: false })).toBe(false);
@@ -920,3 +958,43 @@ test.skipIf(!existsSync(FX_BIN))(
     }
   },
 );
+
+test("FXC-1250: turnSettled is false for every live turn row and true once settled or on post-turn rows", () => {
+  const unsettledPanes = [
+    "• Running (0s) (↑6 ↓5)\n\n┃",
+    "  Running (0s) (↑6 ↓5)\n\n┃",
+    "• Generating (12s) (↑50k ↓1.2k)\n\n┃",
+    "  Generating (0s)\n\n┃",
+    "Generating (1s)\n\n┃",
+    "• Thinking\n\n┃",
+    "  Thinking\n\n┃",
+    "• Thinking (3s)\n\n┃",
+    "  Thinking (10m15s) (↑10 ↓20)\n\n┃",
+    "• Compacting 66% (12s)\n\n┃",
+    "  Compacting 0% (0s)\n\n┃",
+    "• Stopping compaction (2s)\n\n┃",
+    "  Stopping compaction (2s)\n\n┃",
+    "• Gateway error · retrying · attempt 2 · 3s\n\n┃",
+    "  Gateway error · retrying · attempt 2 · 3s\n\n┃",
+    "• Gateway error · retrying · attempt 4 · 1m 20s\n\n┃",
+    "⚠ Connection lost · next try in 4s · attempt 1 · 3s\n\n┃",
+  ];
+  for (const pane of unsettledPanes) {
+    expect({ pane, settled: turnSettled(pane) }).toEqual({ pane, settled: false });
+  }
+
+  const settledPanes = [
+    "● Ran ./command-output-controls.sh ✓\n\n  CONTROL_OUTPUT_DONE\n\n  Ran 1 command · 0s (↑6 ↓5)\n\n┃",
+    "  Ran 1 command · 0s (↑6 ↓5)\n\n┃",
+    "  ANSWER\n\n  (↑6 ↓5)\n\n┃",
+    "• waiting on 2 subagents (5s) · ctrl+x to view\n\n┃",
+    "• waiting on 3 subagents (12s) · ↓ to view\n\n┃",
+    "  waiting on 1 subagent (2s) · ↓ to view\n\n┃",
+    "● Running sleep 5\n\n  STARTED\n\n┃",
+    "⚠ Provider unavailable · stopped after 3 attempts\n\n┃",
+    "  Thinking about Running a test.\n\n┃",
+  ];
+  for (const pane of settledPanes) {
+    expect(turnSettled(pane)).toBe(true);
+  }
+});

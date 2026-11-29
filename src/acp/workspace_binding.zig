@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const server = @import("server.zig");
+const host_target = @import("../core/hosts/target.zig");
 const app_runtime_setup = @import("../core/app/app_runtime_setup.zig");
 const builtin_skills = @import("../builtins/skills.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
@@ -56,7 +57,7 @@ pub fn prepareErrorMessage(err: PrepareError) []const u8 {
 /// Stages the workspace named by `cwd`. Returns null when `cwd` is absent,
 /// names the current workspace, or the host pins the workspace root.
 pub fn prepare(state: *const server.ServerState, alloc: Allocator, params_raw: ?[]const u8) PrepareError!?Binding {
-    if (state.cfg.minimal_kernel or state.cfg.workspace_root_override != null) return null;
+    if (state.cfg.minimalKernel() or state.cfg.workspace_root_override != null) return null;
     const raw = params_raw orelse return null;
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -130,6 +131,11 @@ pub fn commit(state: *server.ServerState, binding: *Binding) Allocator.Error!voi
     if (state.workspace_root.len > 0) state.alloc.free(state.workspace_root);
     state.workspace_root = binding.root;
     binding.root = &.{};
+    if (comptime !host_target.is_wasm) {
+        if (state.user_hooks) |*rt| rt.setWorkspace(state.workspace_root) catch |err| {
+            debug_trace.logf("hooks", "could not move hooks to the new workspace: {s}", .{@errorName(err)});
+        };
+    }
     state.workspace_access.deinit(state.alloc);
     state.workspace_access = binding.access;
     binding.access = .{};

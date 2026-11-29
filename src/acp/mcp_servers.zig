@@ -649,19 +649,22 @@ test "ACP MCP parser takes the same addresses as before: every one the endpoint 
         "http://example.com/mcp",
         "http://localhost.:8080/mcp",
         "http://127.0.0.2:8080/mcp",
-        "http://localhost/mcp",
         "https://u:p@x.example/mcp",
         "https://x.example/mcp#part",
         "https:///mcp",
         "ftp://x.example/mcp",
         "https://",
+        "https://[]/mcp",
+        "https://[::1]evil.test/mcp",
+        "https://[::1]:foo]/mcp",
+        "https://[::1]::1]/mcp",
     };
     for (refused) |url| {
         const json = try alloc.print("{{\"mcpServers\":[{{\"type\":\"http\",\"name\":\"remote\",\"url\":\"{s}\",\"headers\":[]}}]}}", .{url});
         defer alloc.free(json);
         try std.testing.expectError(error.InvalidUrl, parse(alloc, json));
     }
-    for ([_][]const u8{ "https://x.example/mcp", "HTTPS://x.example/mcp", "http://localhost:4321/mcp", "http://127.0.0.1:4321/mcp", "http://[::1]:4321/mcp" }) |url| {
+    for ([_][]const u8{ "https://x.example/mcp", "HTTPS://x.example/mcp", "http://localhost:4321/mcp", "http://127.0.0.1:4321/mcp", "http://[::1]:4321/mcp", "http://localhost/mcp", "http://127.0.0.1/mcp", "http://[::1]/mcp" }) |url| {
         const json = try alloc.print("{{\"mcpServers\":[{{\"type\":\"http\",\"name\":\"remote\",\"url\":\"{s}\",\"headers\":[]}}]}}", .{url});
         defer alloc.free(json);
         var configs = try parse(alloc, json);
