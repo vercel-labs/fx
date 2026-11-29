@@ -9318,7 +9318,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "a session-targeted request with no sessionId still answers -32602 Missing sessionId",
+    "a session-targeted request that names no session still answers -32602",
     async () => {
       const root = createIsolatedRoot("fx-acp-missing-session-id-");
       const gateway = startFakeGateway([]);
@@ -9328,12 +9328,21 @@ describe("acp: model-independent", () => {
           env: fakeGatewayEnv(root, gateway),
         });
         await client.request("initialize", { protocolVersion: 1 }, 1);
-        await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2);
+        const noSession = await client.request(
+          "session/prompt",
+          { prompt: [{ type: "text", text: "hello" }] },
+          2,
+        ) as any;
+        expect(noSession.error).toEqual({ code: -32602, message: "No active session" });
+
+        await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 3);
         await client.readLine();
 
+        // The client fills in the open session's id only when a field is absent,
+        // so an empty sessionId sends a request that names no session.
         for (const [id, method, params] of [
-          [3, "session/prompt", { prompt: [{ type: "text", text: "hello" }] }],
-          [4, "session/set_mode", { modeId: "auto" }],
+          [4, "session/prompt", { sessionId: "", prompt: [{ type: "text", text: "hello" }] }],
+          [5, "session/set_mode", { sessionId: "", modeId: "auto" }],
         ] as const) {
           const response = await client.request(method, params, id) as any;
           expect(response.error).toEqual({ code: -32602, message: "Missing sessionId" });
