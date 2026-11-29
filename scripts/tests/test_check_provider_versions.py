@@ -10,9 +10,19 @@ import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "check-provider-versions.sh"
+# How the script must call curl: fail on an HTTP error (-f), print no
+# progress but print errors (-sS), and give up after 20 s.
+REQUIRED_CURL_ARGS = ("-fsS", "--max-time", "20")
+URLS = ("https://registry.npmjs.org/@openai/codex/latest", "https://x.ai/cli/stable")
 
+# curl keeps the last of a repeated option and has --no-<name> and short
+# forms, so only the exact call counts.
 FAKE_CURL = """#!/bin/sh
-for arg in "$@"; do url="$arg"; done
+if [ "$#" -ne 4 ] || [ "$1 $2 $3" != "$FAKE_CURL_REQUIRED" ]; then
+  echo "fake curl refuses $*: the script must call curl $FAKE_CURL_REQUIRED <url>" >&2
+  exit 2
+fi
+url="$4"
 case "$url" in
   https://registry.npmjs.org/@openai/codex/latest) answer="$FAKE_CODEX" ;;
   https://x.ai/cli/stable) answer="$FAKE_GROK" ;;
@@ -52,6 +62,7 @@ class CheckProviderVersionsTests(unittest.TestCase):
             PATH=f"{self.bin}:{os.environ['PATH']}",
             FAKE_CODEX=codex,
             FAKE_GROK=grok,
+            FAKE_CURL_REQUIRED=" ".join(REQUIRED_CURL_ARGS),
         )
         return subprocess.run(
             ["bash", str(self.root / "scripts" / SCRIPT_PATH.name)],
@@ -85,6 +96,28 @@ class CheckProviderVersionsTests(unittest.TestCase):
         result = self.run_check('{"version":"0.172.0"}', "1.0.92")
         self.assertEqual(1, result.returncode, result.stdout + result.stderr)
         self.assertIn("Could not read codex_client_version", result.stdout)
+
+    def test_each_fetch_fails_without_the_required_curl_flags(self) -> None:
+        script_path = self.root / "scripts" / SCRIPT_PATH.name
+        script = script_path.read_text()
+        for url in URLS:
+            call = " ".join(("curl", *REQUIRED_CURL_ARGS, url))
+            self.assertEqual(script.count(call), 1, f"the script must call {call} once")
+            edits = {
+                "no -f": call.replace("-fsS", "-sS"),
+                "no -S": call.replace("-fsS", "-fs"),
+                "no deadline": call.replace(" --max-time 20", ""),
+                "longer deadline": call.replace("--max-time 20", "--max-time 200"),
+                "later deadline": call.replace(url, f"--max-time 600 {url}"),
+                "short deadline option": call.replace(url, f"-m 600 {url}"),
+                "no-fail": call.replace(url, f"--no-fail {url}"),
+            }
+            for edit, wrong in edits.items():
+                with self.subTest(url=url, edit=edit):
+                    script_path.write_text(script.replace(call, wrong))
+                    result = self.run_check('{"version":"0.172.0"}', "1.0.92")
+                    self.assertIn("fake curl refuses", result.stderr, result.stdout + result.stderr)
+        script_path.write_text(script)
 
     def test_upstream_text_reaches_the_log_short_and_printable(self) -> None:
         hostile = "1.0.92\x1b]8;;https://example.com\x07" + "x" * 200

@@ -64,6 +64,49 @@ pub fn bindsReasoning(model: []const u8) bool {
     return providerCompaction(model) != null;
 }
 
+/// `bindsReasoning` for a model id that a route other than the Gateway names
+/// its own way: with or without the `anthropic/` or `openai/` prefix, and in
+/// Anthropic's own `claude-opus-4-6` form, with a date after it or not. Codex
+/// and custom connections ask this, so fx's own summary keeps none of their
+/// bound replies after it.
+pub fn bindsReasoningAnyForm(model: []const u8) bool {
+    const bare = withoutVendor(model);
+    if (std.mem.startsWith(u8, bare, "claude-")) {
+        const version = claudeVersionAnyForm(bare["claude-".len..]) orelse return false;
+        return version.atLeast(first_claude_compaction);
+    }
+    if (std.mem.startsWith(u8, bare, "gpt-")) {
+        const version = leadingVersion(bare["gpt-".len..]) orelse return false;
+        return version.atLeast(first_gpt_compaction);
+    }
+    return false;
+}
+
+fn withoutVendor(model: []const u8) []const u8 {
+    for ([_][]const u8{ "anthropic/", "openai/" }) |prefix| {
+        if (std.mem.startsWith(u8, model, prefix)) return model[prefix.len..];
+    }
+    return model;
+}
+
+/// "opus-4-6", "opus-4.6", "sonnet-4-5-20250929" and "3-7-sonnet" read 4.6,
+/// 4.6, 4.5 and 3.7: the first part that starts with a digit is the major
+/// version, and a part of one or two digits right after it is the minor. A
+/// date after the major, as in "opus-4-20250514", is not a minor.
+fn claudeVersionAnyForm(rest: []const u8) ?ModelVersion {
+    var parts = std.mem.splitScalar(u8, rest, '-');
+    while (parts.next()) |part| {
+        if (part.len == 0 or !std.ascii.isDigit(part[0])) continue;
+        if (std.mem.findScalar(u8, part, '.') != null) return leadingVersion(part);
+        const major = std.fmt.parseUnsigned(u32, part, 10) catch return null;
+        const next = parts.peek() orelse return .{ .major = major, .minor = 0 };
+        if (next.len == 0 or next.len > 2) return .{ .major = major, .minor = 0 };
+        const minor = std.fmt.parseUnsigned(u32, next, 10) catch return .{ .major = major, .minor = 0 };
+        return .{ .major = major, .minor = minor };
+    }
+    return null;
+}
+
 const first_claude_compaction: ModelVersion = .{ .major = 4, .minor = 6 };
 const first_gpt_compaction: ModelVersion = .{ .major = 6, .minor = 0 };
 
@@ -136,6 +179,19 @@ test "only GPT-6 and later take effort changes as messages" {
     }
     for ([_][]const u8{ "openai/gpt-5.5", "openai/gpt-5.6-sol", "openai/gpt-5", "openai/gpt-oss-120b", "openai/gpt-", "anthropic/claude-fable-5.2", "anthropic/claude-opus-4.8", "xai/gpt-6" }) |model| {
         try std.testing.expect(!effortUpdates(model));
+    }
+}
+
+test "a route's own model ids bind their reasoning from Claude 4.6 and GPT-6 on, in every form" {
+    for ([_][]const u8{ "claude-opus-4-6", "claude-opus-4-6-20260115", "claude-sonnet-4.6", "anthropic/claude-opus-4.6", "anthropic/claude-opus-4.8-fast", "claude-fable-5", "claude-haiku-5-5", "gpt-6", "gpt-6.1-sol", "openai/gpt-7" }) |model| {
+        try std.testing.expect(bindsReasoningAnyForm(model));
+    }
+    for ([_][]const u8{ "claude-sonnet-4-5-20250929", "claude-opus-4-20250514", "claude-3-7-sonnet-20250219", "claude-opus-4-1", "claude-sonnet", "claude-", "gpt-5.4-mini", "gpt-5.6-luna", "gpt-oss-120b", "gpt-", "o3", "grok-4.5", "google/gemini-3-pro", "local-model" }) |model| {
+        try std.testing.expect(!bindsReasoningAnyForm(model));
+    }
+    // Every Gateway id gets the same answer in either form.
+    for ([_][]const u8{ "anthropic/claude-opus-4.6", "anthropic/claude-haiku-5.5", "anthropic/claude-opus-5.5-batch", "anthropic/claude-sonnet-4.5", "openai/gpt-6.1-terra-fast", "openai/gpt-5.6-sol", "openai/gpt-oss-120b", "zai/glm-5.3" }) |model| {
+        try std.testing.expectEqual(bindsReasoning(model), bindsReasoningAnyForm(model));
     }
 }
 
