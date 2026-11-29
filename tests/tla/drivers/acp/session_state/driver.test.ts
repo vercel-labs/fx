@@ -67,7 +67,7 @@ function scratch(options: MockOptions = {}): { root: string; bin: string; out: s
 
 async function runDriver(args: string[], fxBin: string, out: string): Promise<{ exit: number; output: string }> {
   const proc = Bun.spawn(["bun", driver, ...args], {
-    env: { ...process.env, FX_BIN: fxBin, FX_SOUND: "0", FX_TLA_OUT: out },
+    env: { ...process.env, FX_BIN: fxBin, FX_SOUND: "0", FX_TLA_CASE: "driver", FX_TLA_OUT: out },
     stdout: "pipe",
     stderr: "pipe",
   });

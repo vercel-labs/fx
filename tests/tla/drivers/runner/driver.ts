@@ -36,6 +36,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { binary, targetHelpers, testEnvironment, worktree } from "../lib/context";
 import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
+import { onlyValue } from "../lib/only-flag";
 
 const SPEC_DIR = join(TLA_ROOT, "runner");
 const FIXTURES = join(import.meta.dirname, "fixtures");
@@ -1392,6 +1393,16 @@ function option(name: string): string | null {
   return at < 0 ? null : process.argv[at + 1] ?? null;
 }
 
+/// The --only fixture name, or null when --only is absent. A refused value exits before any fixture runs.
+function onlyFlag(): string | null {
+  try {
+    return onlyValue(process.argv, "a fixture name") ?? null;
+  } catch (error) {
+    console.error((error as Error).message);
+    process.exit(2);
+  }
+}
+
 const mode = process.argv.includes("--next") ? "next" : process.argv.includes("--self-check") ? "self-check" : null;
 if (!mode) {
   console.error("usage: bun tests/tla/drivers/runner/driver.ts --self-check | --next [--only NAME] [--jobs N]");
@@ -1402,8 +1413,9 @@ if (!Number.isInteger(jobsOption) || jobsOption < 1) {
   console.error("--jobs takes a whole number above 0");
   process.exit(2);
 }
+const only = onlyFlag();
 try {
-  process.exit(mode === "next" ? await next(option("--only"), jobsOption) : await selfCheck(option("--only"), jobsOption));
+  process.exit(mode === "next" ? await next(only, jobsOption) : await selfCheck(only, jobsOption));
 } catch (error) {
   if (error instanceof FixtureError || error instanceof HarnessError) {
     console.error(`${error instanceof FixtureError ? "fixture error" : "harness error"}: ${error.message}`);

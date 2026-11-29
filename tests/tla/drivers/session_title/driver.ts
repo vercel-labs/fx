@@ -49,6 +49,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { join } from "node:path";
 import { binary, targetHelpers, targetModule, testEnvironment } from "../lib/context";
 import { TLA_ROOT, outDir, runTlc, tlcToolchain, writeJson } from "../lib/tlc";
+import { onlyValue } from "../lib/only-flag";
 
 type Surface = "ask" | "tui" | "catalog" | "acp";
 type EnvEvent = "rotate_keep" | "rotate_revoke" | "revoke" | "team_switch";
@@ -108,6 +109,16 @@ function stringOption(name: string): string | null {
   return at < 0 ? null : process.argv[at + 1] ?? null;
 }
 
+/// The --only surface list, or null when --only is absent. Read with the other options, so a refused value exits before main creates the output folder.
+function onlyFlag(): string | null {
+  try {
+    return onlyValue(process.argv, "a surface name") ?? null;
+  } catch (error) {
+    console.error((error as Error).message);
+    process.exit(2);
+  }
+}
+
 const options = {
   selfCheck: process.argv.includes("--self-check"),
   base: process.argv.includes("--base"),
@@ -116,7 +127,7 @@ const options = {
   seed: option("--seed", 1),
   jobs: option("--jobs", 4),
   replay: stringOption("--replay"),
-  only: (stringOption("--only") ?? "ask,tui,catalog,acp").split(",") as Surface[],
+  only: (onlyFlag() ?? "ask,tui,catalog,acp").split(",") as Surface[],
 };
 
 // mulberry32: a small seeded generator, so a failing random schedule replays.

@@ -23,8 +23,9 @@ export async function runRefusal(
   log: string,
   bound = 60_000,
 ): Promise<Refusal> {
+  // An ambient FX_TLA_CASE would name the driver's report folder fx-tla-<case>-*, which acpReports could count.
   const proc = Bun.spawn(["sh", "-c", `log="$1"; shift; exec bun "$0" "$@" > "$log" 2>&1`, driver, log, ...args], {
-    env: { ...process.env, FX_SOUND: "0", ...env },
+    env: { ...process.env, FX_SOUND: "0", FX_TLA_CASE: "driver", ...env },
   });
   const exit = await Promise.race([proc.exited, Bun.sleep(bound).then(() => null)]);
   if (exit === null) proc.kill();
