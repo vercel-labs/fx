@@ -4466,7 +4466,9 @@ pub const Session = struct {
         prompt: []u8,
     };
 
-    /// Every turn's prompt in the log, oldest first, for `fork` (D58).
+    /// Every prompt in the log, oldest first, for `fork` (D58): the turns the
+    /// user or a parent agent opened. A turn a subagent's report or message
+    /// opened is no prompt to fork before (D103).
     /// Caller owns the slice and each prompt; free with `freeForkPoints`.
     pub fn forkPoints(self: *Session, alloc: Allocator) ![]ForkPoint {
         const Sink = struct {
@@ -4480,6 +4482,7 @@ pub const Session = struct {
                     .interrupted => |entry| entry.user,
                     .compacted_summary => return,
                 };
+                if (user.author == .child) return;
                 const prompt = try sink.alloc.dupe(u8, user.text);
                 errdefer sink.alloc.free(prompt);
                 try sink.points.append(sink.alloc, .{ .turn = number orelse return error.InvalidConversationFrame, .prompt = prompt });
@@ -11424,6 +11427,39 @@ test "fork points list every turn's prompt, an interrupted one included (D58)" {
     try testing.expectEqualStrings("second", points[1].prompt);
     try testing.expectEqualStrings("third\nwith a second line", points[2].prompt);
     try testing.expect(points[0].turn < points[1].turn and points[1].turn < points[2].turn);
+}
+
+test "fork points leave out turns a subagent's report or message opened, also after a resume (D103)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try commitPrompt(s, "first");
+    const report: types.UserTurn = .{ .text = @constCast(agent_frame.report_header ++ "{\"agent\":\"reviewer\"}\n"), .author = .child };
+    try s.commitTurn(.{ .assistant = .{ .user = report, .assistant = @constCast("noted") } }, types.ConversationLanguage.default());
+    const message: types.UserTurn = .{ .text = @constCast(agent_frame.message_header ++ "{\"agent\":\"reviewer\"}\n"), .author = .child };
+    try s.commitTurn(.{ .interrupted = .{ .user = message, .terminal_reason = .cancelled } }, types.ConversationLanguage.default());
+    try commitPrompt(s, "second");
+
+    const live = try s.forkPoints(testing.allocator);
+    defer Session.freeForkPoints(testing.allocator, live);
+    try testing.expectEqual(@as(usize, 2), live.len);
+    try testing.expectEqualStrings("first", live[0].prompt);
+    try testing.expectEqualStrings("second", live[1].prompt);
+    // "second" keeps its own turn, so a fork before it still holds the report's turns.
+    try testing.expect(live[1].turn > live[0].turn + 2);
+
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    const resumed = try r.forkPoints(testing.allocator);
+    defer Session.freeForkPoints(testing.allocator, resumed);
+    try testing.expectEqual(@as(usize, 2), resumed.len);
+    try testing.expectEqual(live[0].turn, resumed[0].turn);
+    try testing.expectEqual(live[1].turn, resumed[1].turn);
 }
 
 test "a fork holds the turns before its prompt under a new id and leaves the source as it was (D58)" {
