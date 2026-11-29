@@ -1306,7 +1306,7 @@ const SchemaFailure = struct {
 
 /// Checks the Schema section of sh-fx.md: each row whose first cell is a type name must name a `$defs`
 /// entry of sh-fx.schema.json, once, and every type must be listed. Returns how many rows it lists. It
-/// prints nothing: `checkSchemaSection` says why a check failed.
+/// prints nothing: the Schema section test says why a check failed.
 fn scanSchemaSection(
     table: []const u8,
     defs: std.json.Value,
@@ -1428,6 +1428,11 @@ test "scanSchemaSection fails with DefsNotObject when $defs is not an object, wi
     var failure: SchemaFailure = .{};
     try std.testing.expectError(error.DefsNotObject, scanSchemaSection("", defs, &listed, &failure));
     try std.testing.expectError(error.DefsNotObject, scanSchemaSection("| `Alpha` | Meaning |\n", defs, &listed, &failure));
+
+    const text = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"$defs\": \"x\"}", .{});
+    defer text.deinit();
+    const text_defs = field(text.value, "$defs") orelse return error.TestUnexpectedResult;
+    try std.testing.expectError(error.DefsNotObject, scanSchemaSection("| `Alpha` | Meaning |\n", text_defs, &listed, &failure));
 }
 
 test "scanSchemaSection fails with UnknownType on a name that $defs does not define, and names it" {
@@ -1511,9 +1516,9 @@ fn tableValuesMessage(
     line: []const u8,
 ) ![]const u8 {
     return switch (err) {
-        error.NoTable => std.fmt.bufPrint(buffer, "sh-fx.md has no table that starts with {s}\n", .{header}),
-        error.MalformedRow => std.fmt.bufPrint(buffer, "the table under {s} has a malformed row: {s}\n", .{ header, line }),
-        error.TableTooLong => std.fmt.bufPrint(
+        error.NoTable => std.mem.print(buffer, "sh-fx.md has no table that starts with {s}\n", .{header}),
+        error.MalformedRow => std.mem.print(buffer, "the table under {s} has a malformed row: {s}\n", .{ header, line }),
+        error.TableTooLong => std.mem.print(
             buffer,
             "the table under {s} has more rows than its buffer holds ({d}); the first row that does not fit is: {s}\n",
             .{ header, out_len, line },
