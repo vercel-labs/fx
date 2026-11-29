@@ -391,6 +391,43 @@ test "every JSON example in sh-fx.md parses as a JSON object with sh.fx _meta ke
     try std.testing.expect(examples > 0);
 }
 
+test "the rewind response example puts sh.fx/position in the _meta of its result" {
+    // The rewind request is example id 6, so its response is the example with the same id.
+    const fence = "```json\n";
+    var found = false;
+    var rest = fx_spec.bytes;
+    while (std.mem.find(u8, rest, fence)) |start| {
+        const body = rest[start + fence.len ..];
+        const end = std.mem.find(u8, body, "\n```") orelse return error.TestUnexpectedResult;
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body[0..end], .{});
+        defer parsed.deinit();
+        const id = field(parsed.value, "id") orelse .null;
+        if (id == .integer and id.integer == 6) {
+            if (field(parsed.value, "result")) |result| {
+                if (field(result, "_meta")) |meta| {
+                    if (field(meta, "sh.fx/position") != null) found = true;
+                }
+            }
+        }
+        rest = body[end..];
+    }
+    try std.testing.expect(found);
+}
+
+test "sh-fx.md says the history_replaced message is a notification with no id and no reply" {
+    const sentence = "`_sh.fx/session/history_replaced` notification, which has no `id` and gets no reply";
+    try std.testing.expect(std.mem.find(u8, fx_spec.bytes, sentence) != null);
+}
+
+test "the List changes rule names a rewind and a fork" {
+    const rule = "A list changes when";
+    const at = std.mem.find(u8, fx_spec.bytes, rule) orelse return error.TestUnexpectedResult;
+    const end = std.mem.findScalarPos(u8, fx_spec.bytes, at, '\n') orelse fx_spec.bytes.len;
+    const sentence = fx_spec.bytes[at..end];
+    try std.testing.expect(std.mem.find(u8, sentence, "rewound") != null);
+    try std.testing.expect(std.mem.find(u8, sentence, "fork") != null);
+}
+
 /// Returns the text of the `## ` section of `doc` titled `title`, up to the next `## ` heading.
 fn section(doc: []const u8, comptime title: []const u8) ?[]const u8 {
     const heading = "\n## " ++ title ++ "\n";
