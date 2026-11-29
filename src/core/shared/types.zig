@@ -3199,6 +3199,10 @@ pub const CompactedSummaryHistoryTurn = struct {
     permission_feedback: [][]u8 = &.{},
     /// Legacy completeness marker retained for storage compatibility.
     permission_feedback_complete: bool = true,
+    /// The raw turns right after this summary that its compaction kept: the
+    /// log held them before it. Set when a session is restored from its log,
+    /// and never saved.
+    kept_turns: usize = 0,
 };
 
 pub const HistoryTurn = union(enum) {
@@ -3608,6 +3612,7 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
                 .root_user_messages_complete = entry.root_user_messages_complete,
                 .permission_feedback = permission_feedback,
                 .permission_feedback_complete = entry.permission_feedback_complete,
+                .kept_turns = entry.kept_turns,
             } };
         },
         .assistant => |entry| blk: {

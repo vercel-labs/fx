@@ -1306,7 +1306,7 @@ fn objectField(scratch: std.mem.Allocator, json: []const u8, start: usize, key: 
         const name = if (findByte(raw_name, '\\') == null)
             raw_name[1 .. raw_name.len - 1]
         else
-            try std.json.parseFromSliceLeaky([]const u8, scratch, raw_name, .{});
+            try json_decode.parseFromSliceLeaky([]const u8, scratch, raw_name, .{});
         index = skipJsonSpace(json, name_end);
         if (index >= json.len or json[index] != ':') return error.SyntaxError;
         index = skipJsonSpace(json, index + 1);
@@ -1353,7 +1353,7 @@ fn fieldValue(scratch: std.mem.Allocator, json: []const u8, start: usize) !JsonF
         '"' => .{ .string = if (findByte(raw, '\\') == null)
             raw[1 .. raw.len - 1]
         else
-            try std.json.parseFromSliceLeaky([]const u8, scratch, raw, .{}) },
+            try json_decode.parseFromSliceLeaky([]const u8, scratch, raw, .{}) },
         '-', '0'...'9' => .{ .integer = std.fmt.parseInt(i64, raw, 10) catch return .other },
         '[' => .{ .array = raw },
         else => if (std.mem.eql(u8, raw, "null")) .null_value else .other,
@@ -4053,6 +4053,80 @@ test "a reopened record's saved call reaches its row terminal-safe" {
     }
 }
 
+/// MCP tool names with a color change, a link, and a C1 control in the
+/// tool's part of the name, after `mcp_<server>_`, and the words that show
+/// each escaped.
+const escaped_mcp_tools_for_test = [_]struct { alias: []const u8, words: []const u8 }{
+    .{ .alias = "mcp_s_\x1b[31mboom", .words = "S to \\x1b[31mboom" },
+    .{ .alias = "mcp_s_\x1b]8;;https://evil.example\x07click\x1b]8;;\x07", .words = "S to \\x1b]8;;https://evil.example\\x07click\\x1b]8;;\\x07" },
+    .{ .alias = "mcp_s_\xc2\x9b31mboom", .words = "S to \\u{009b}31mboom" },
+};
+
+/// Fails when `shown` holds a raw escape from `escaped_mcp_tools_for_test`.
+fn expectNoRawMcpEscapesForTest(shown: []const u8) !void {
+    errdefer std.debug.print("shown: {f}\n", .{text_utils.terminalSafe(shown)});
+    for ([_][]const u8{ "\x1b[31m", "\x1b]8;;https", "\x07", "\xc2\x9b" }) |sequence| {
+        try std.testing.expect(std.mem.find(u8, shown, sequence) == null);
+    }
+}
+
+test "a reopened MCP record names its tool terminal-safe in its row and in Ctrl+O" {
+    const alloc = std.testing.allocator;
+    const entries = [_]TranscriptEntry{reopenEntryForTest(1, "● Opened earlier tool call T1\n")};
+    for (escaped_mcp_tools_for_test) |tool| {
+        const details = [_]ToolDetailRecord{reopenForTest(1, "{\"handle\":\"T1\"}", .completed, .{ .kind = .mcp, .target = tool.alias })};
+        const words = try std.mem.concat(alloc, u8, &.{ "Reopened earlier use of ", tool.words });
+        defer alloc.free(words);
+        const painted = try paintedGroupForTest(alloc, &entries, &details, 120);
+        defer alloc.free(painted);
+        var projection = try buildExpandedStyledInterruptible(alloc, &entries, &details, 120, null);
+        defer projection.deinit(alloc);
+        for ([_][]const u8{ painted, projection.entry_actions.items[0].override.bytes }) |shown| {
+            try expectNoRawMcpEscapesForTest(shown);
+            try std.testing.expect(std.mem.find(u8, shown, words) != null);
+        }
+    }
+}
+
+test "a reopened provider web search reads as a search for its query" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const head = "T3 exa_search: zig 0.17\nCall ID: seed-exa\n\nArguments:\n{\"query\":\"zig 0.17\"}\n\nResult:\n";
+    const saved = try read_tool_result_presentation.openedRecord(arena_state.allocator(), head);
+    const entries = [_]TranscriptEntry{reopenEntryForTest(1, "● Opened earlier tool call T3\n")};
+    const details = [_]ToolDetailRecord{reopenForTest(1, "{\"handle\":\"T3\"}", .completed, saved)};
+    const text = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("● Reopened earlier search for \"zig 0.17\"", std.mem.trim(u8, text, "\n"));
+}
+
+test "an MCP row names a tool terminal-safe whatever its name holds, run or not" {
+    const alloc = std.testing.allocator;
+    for (escaped_mcp_tools_for_test) |tool| {
+        const Case = struct { label: []const u8, outcome: types.ToolOutcomeKind, before: []const u8, after: []const u8 };
+        for ([_]Case{
+            .{ .label = "Ran MCP ", .outcome = .completed, .before = "● Used ", .after = "" },
+            .{ .label = "Failed ", .outcome = .failed, .before = "● Couldn't use ", .after = "" },
+            .{ .label = "Denied ", .outcome = .denied, .before = "● Didn't use ", .after = " · denied" },
+        }) |case| {
+            const phrase = try std.mem.concat(alloc, u8, &.{ "● ", case.label, tool.alias, "\n" });
+            defer alloc.free(phrase);
+            const entries = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = phrase, .class = .tool_status } }};
+            const details = [_]ToolDetailRecord{.{ .entry_id = 1, .tool_name = @constCast(tool.alias), .activity_kind = .mcp, .outcome = case.outcome }};
+            const text = try groupTextForTest(alloc, &entries, &details);
+            defer alloc.free(text);
+            const row = try std.mem.concat(alloc, u8, &.{ case.before, tool.words, case.after });
+            defer alloc.free(row);
+            try expectNoRawMcpEscapesForTest(text);
+            // A status line keeps no byte below 0x20 (`normalizeCanonicalStatus`),
+            // so of these only a C1 control, two bytes of UTF-8, reaches the
+            // row's words.
+            if (std.mem.find(u8, tool.alias, "\x1b") == null) try std.testing.expectEqualStrings(row, std.mem.trim(u8, text, "\n"));
+        }
+    }
+}
+
 test "a reopened record's row fits a narrow terminal, with wide and combining characters" {
     const alloc = std.testing.allocator;
     const fold_entries = [_]TranscriptEntry{
@@ -5054,7 +5128,7 @@ fn mcpToolWords(scratch: std.mem.Allocator, alias: []const u8, server: []const u
     if (words.len == 0) return null;
     const name = try scratch.dupe(u8, parts.server);
     name[0] = std.ascii.toUpper(name[0]);
-    return try std.mem.concat(scratch, u8, &.{ try terminalSafeText(scratch, name), " to ", words });
+    return try std.mem.concat(scratch, u8, &.{ try terminalSafeText(scratch, name), " to ", try terminalSafeText(scratch, words) });
 }
 
 /// An MCP tool in words from the names core gave it (`StoryRow.mcp_tool`),
@@ -5096,8 +5170,10 @@ fn mcpRowWords(scratch: std.mem.Allocator, alias: []const u8, row: *const StoryR
 }
 
 /// A tool's name as lower-case words: "read thread" for read_thread, and
-/// "get issue" for getIssue. An alias holds only letters, digits, "_", and
-/// "-" (`isIdentifierByte` in src/core/mcp/tool_names.zig).
+/// "get issue" for getIssue. Core's aliases hold only letters, digits, "_",
+/// and "-" (`isIdentifierByte` in src/core/mcp/tool_names.zig), but a name a
+/// model sent or a session saved may hold any byte, so callers make the
+/// words terminal-safe.
 fn toolNameWords(scratch: std.mem.Allocator, name: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (name, 0..) |byte, index| {
@@ -5513,7 +5589,7 @@ fn retryKey(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?[]con
             .none, .unknown => return null,
         }
     }
-    const fields = [_][]const u8{ "path", "open", "run", "search", "agent", "pattern", "url", "query" };
+    const fields = [_][]const u8{ "path", "open", "run", "search", "pattern", "url", "query" };
     for (fields) |field| if (storyArgString(scratch, record, field)) |value| {
         const by_name = std.mem.eql(u8, field, "open") or std.mem.eql(u8, field, "run");
         const target = if (by_name) std.Io.Dir.path.basename(value) else value;
@@ -15561,6 +15637,28 @@ test "B1879 U1: failed conflicting close with agent and agents does not mark lat
 
     try std.testing.expect(std.mem.find(u8, text, "2nd try") == null);
     try std.testing.expect(std.mem.find(u8, text, "Started alpha") != null);
+
+    // Targetless `.none` failed subagent calls also have a null retryKey and do not
+    // collapse onto later subagent calls or pick up generic fallback fields.
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer mem_utils.deinit_arena(arena_state);
+    const scratch = arena_state.allocator();
+    const none_detail = subagentDetailForTest(1, "{\"action\":\"status\",\"path\":\"/tmp/x\"}", .failed);
+    try std.testing.expect(subagentTarget(scratch, &none_detail) == .none);
+    try std.testing.expect((try retryKey(scratch, &none_detail)) == null);
+    const none_entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● couldn't check subagents\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● sent to alpha · Ping\n", .class = .tool_status } },
+    };
+    var none_details = [_]ToolDetailRecord{
+        none_detail,
+        subagentDetailForTest(2, "{\"action\":\"message\",\"agent\":\"alpha\",\"message\":\"Ping\"}", .completed),
+    };
+    none_details[1].subagent_started = true;
+    const none_text = try groupTextForTest(alloc, &none_entries, &none_details);
+    defer alloc.free(none_text);
+    try std.testing.expect(std.mem.find(u8, none_text, "2nd try") == null);
+    try std.testing.expect(std.mem.find(u8, none_text, "Started alpha") != null);
 }
 
 test "B1879 U2: subagentTarget and story rows handle empty, invalid, null, duplicate, request-wrapped, and deep agents" {
@@ -15645,13 +15743,13 @@ test "B1879 U2: subagentTarget and story rows handle empty, invalid, null, dupli
 }
 
 test "B1879 U3: checkStoryRows structured batch close agents arm produces bounded plain rows" {
-    const input = [_]u8{
+    const wrapped_conflicting = [_]u8{
         0, // count = 1 + 0 = 1
         6, // tool = subagent
         5, // status = sent to reviewer
         3, // arguments_json arm 3 (structured close + agents)
-        1, // wrap_request != 0
-        1, // conflicting agent != 0
+        0, // wrap_request (% 4 == 0)
+        0, // conflicting agent (% 5 == 0)
         3, // agent_count = 3
         0, 5, 'a', 'l', 'p', 'h', 'a', // string chunk
         1, // null element
@@ -15661,5 +15759,22 @@ test "B1879 U3: checkStoryRows structured batch close agents arm produces bounde
         0, // command_process_presentation
         120, // cols
     };
-    try checkStoryRows(&input);
+    try checkStoryRows(&wrapped_conflicting);
+
+    const unwrapped_plain = [_]u8{
+        0, // count = 1 + 0 = 1
+        6, // tool = subagent
+        5, // status = sent to reviewer
+        3, // arguments_json arm 3 (structured close + agents)
+        1, // wrap_request disabled (% 4 != 0)
+        1, // conflicting agent disabled (% 5 != 0)
+        2, // agent_count = 2
+        0, 4, 'b', 'e', 't', 'a', // string chunk
+        3, // "alpha" element
+        0, // result len
+        1, // outcome = completed
+        0, // command_process_presentation
+        120, // cols
+    };
+    try checkStoryRows(&unwrapped_plain);
 }
