@@ -287,6 +287,14 @@ fn bodyCutShort(content_length: ?u64, chunked: bool, received: u64) bool {
     return received < expected;
 }
 
+/// These readers use the bytes as sent, so std must refuse an answer whose
+/// Content-Encoding is anything but identity.
+const identity_only_accept_encoding = blk: {
+    var accept: @FieldType(std.http.Client.Request, "accept_encoding") = @splat(false);
+    accept[@backingInt(std.http.ContentEncoding.identity)] = true;
+    break :blk accept;
+};
+
 fn fetchTextBounded(
     client: *std.http.Client,
     alloc: Allocator,
@@ -297,7 +305,10 @@ fn fetchTextBounded(
     if (controlCancelled(control)) return error.Cancelled;
     const uri = std.Uri.parse(url) catch return error.FetchFailed;
 
-    var req = client.request(.GET, uri, .{ .headers = .{ .accept_encoding = .omit } }) catch return error.FetchFailed;
+    var req = client.request(.GET, uri, .{
+        .headers = .{ .accept_encoding = .{ .override = "identity" } },
+    }) catch return error.FetchFailed;
+    req.accept_encoding = identity_only_accept_encoding;
     defer req.deinit();
 
     if (req.connection) |conn| setRecvTimeout(conn);
@@ -349,7 +360,10 @@ pub fn downloadFileStreamingWithProgress(client: *std.http.Client, url: []const 
     var file_writer: std.Io.File.Writer = .initStreaming(file, io_mod.getIo(), &write_buf);
 
     const uri = std.Uri.parse(url) catch return error.DownloadFailed;
-    var req = client.request(.GET, uri, .{ .headers = .{ .accept_encoding = .omit } }) catch return error.DownloadFailed;
+    var req = client.request(.GET, uri, .{
+        .headers = .{ .accept_encoding = .{ .override = "identity" } },
+    }) catch return error.DownloadFailed;
+    req.accept_encoding = identity_only_accept_encoding;
     defer req.deinit();
 
     if (req.connection) |conn| setRecvTimeout(conn);
@@ -655,6 +669,8 @@ const OneAnswerServer = struct {
     server: std.Io.net.Server = undefined,
     serving: testing_listener.ServerThread = .{},
     answer: []const u8 = "",
+    head: [4096]u8 = undefined,
+    head_len: usize = 0,
 
     fn start(self: *OneAnswerServer, answer: []const u8) !void {
         const zio = io_mod.getIo();
@@ -680,26 +696,38 @@ const OneAnswerServer = struct {
         const z = io_mod.getIo();
         const conn = (self.serving.accept(&self.server, z) catch return) orelse return;
         defer self.serving.close(z, conn);
-        readRequestHead(z, conn) catch return;
+        self.readRequestHead(z, conn) catch return;
         var write_buffer: [4096]u8 = undefined;
         var writer = conn.writer(z, &write_buffer);
         writer.interface.writeAll(self.answer) catch return;
         writer.interface.flush() catch return;
     }
 
-    fn readRequestHead(zio: std.Io, conn: std.Io.net.Stream) !void {
+    fn readRequestHead(self: *OneAnswerServer, zio: std.Io, conn: std.Io.net.Stream) !void {
         var read_buffer: [1024]u8 = undefined;
         var reader = conn.reader(zio, &read_buffer);
-        var head: [4096]u8 = undefined;
-        var len: usize = 0;
-        while (len < head.len) {
-            head[len] = try reader.interface.takeByte();
-            len += 1;
-            if (std.mem.endsWith(u8, head[0..len], "\r\n\r\n")) return;
+        while (self.head_len < self.head.len) {
+            self.head[self.head_len] = try reader.interface.takeByte();
+            self.head_len += 1;
+            if (std.mem.endsWith(u8, self.head[0..self.head_len], "\r\n\r\n")) return;
         }
         return error.TestRequestTooLarge;
     }
+
+    /// Waits for the server thread to finish, then returns the request head it read.
+    fn requestHead(self: *OneAnswerServer) ![]const u8 {
+        try self.serving.stop(&self.server, 5_000);
+        return self.head[0..self.head_len];
+    }
 };
+
+/// The `accept-encoding` line of a request head, or empty when there is none.
+fn acceptEncodingLine(head: []const u8) []const u8 {
+    const start = std.mem.find(u8, head, "\r\naccept-encoding: ") orelse return "";
+    const line = head[start + 2 ..];
+    const end = std.mem.find(u8, line, "\r\n") orelse return "";
+    return line[0..end];
+}
 
 const sha256_of_x_hex = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
 
@@ -811,6 +839,122 @@ test "upgrade checksum fetch refuses a digest cut short inside its Content-Lengt
     const alloc = std.testing.allocator;
     const whole = sha256_of_x_hex ++ "  fx.tar.gz\n";
     const answer = try alloc.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ whole.len, whole[0..40] });
+    defer alloc.free(answer);
+    var server: OneAnswerServer = .{};
+    try server.start(answer);
+    defer server.deinit();
+    const base = try server.url(alloc);
+    defer alloc.free(base);
+    const url = try alloc.print("{s}/fx.tar.gz.sha256", .{base});
+    defer alloc.free(url);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTempFile(tmp.dir, "fx.tar.gz", "x");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const archive_path = try std.Io.Dir.path.join(alloc, &.{ root, "fx.tar.gz" });
+    defer alloc.free(archive_path);
+    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+    defer client.deinit();
+
+    try std.testing.expectError(error.ChecksumFetchFailed, verifyChecksum(&client, archive_path, url, .{}));
+}
+
+test "upgrade check asks for identity encoding only" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var server: OneAnswerServer = .{};
+    try server.start("HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n0.4.10\n");
+    defer server.deinit();
+    const base = try server.url(alloc);
+    defer alloc.free(base);
+
+    var target = try fetchTarget(alloc, .stable, base, .{});
+    defer target.deinit(alloc);
+    try std.testing.expectEqualStrings("accept-encoding: identity", acceptEncodingLine(try server.requestHead()));
+}
+
+test "upgrade download asks for identity encoding only" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const payload = try alloc.alloc(u8, 500);
+    defer alloc.free(payload);
+    @memset(payload, 'x');
+    const answer = try alloc.print("HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{s}", .{payload});
+    defer alloc.free(answer);
+    var server: OneAnswerServer = .{};
+    try server.start(answer);
+    defer server.deinit();
+    const base = try server.url(alloc);
+    defer alloc.free(base);
+    const url = try alloc.print("{s}/fx.tar.gz", .{base});
+    defer alloc.free(url);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const dest = try std.Io.Dir.path.join(alloc, &.{ root, "fx.tar.gz" });
+    defer alloc.free(dest);
+    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+    defer client.deinit();
+
+    try downloadFileStreaming(&client, url, dest, .{});
+    try std.testing.expectEqualStrings("accept-encoding: identity", acceptEncodingLine(try server.requestHead()));
+}
+
+test "upgrade check refuses a latest.txt sent with Content-Encoding gzip" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var server: OneAnswerServer = .{};
+    try server.start("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 7\r\nConnection: close\r\n\r\n0.4.10\n");
+    defer server.deinit();
+    const base = try server.url(alloc);
+    defer alloc.free(base);
+
+    var target = fetchTarget(alloc, .stable, base, .{}) catch |err| {
+        try std.testing.expectEqual(error.FetchFailed, err);
+        return;
+    };
+    defer target.deinit(alloc);
+    std.debug.print("expected error.FetchFailed, found version {s}\n", .{target.version()});
+    return error.TestExpectedFetchFailed;
+}
+
+test "upgrade download refuses an archive sent with Content-Encoding gzip" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const payload = try alloc.alloc(u8, 500);
+    defer alloc.free(payload);
+    @memset(payload, 'x');
+    const answer = try alloc.print("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{s}", .{payload});
+    defer alloc.free(answer);
+    var server: OneAnswerServer = .{};
+    try server.start(answer);
+    defer server.deinit();
+    const base = try server.url(alloc);
+    defer alloc.free(base);
+    const url = try alloc.print("{s}/fx.tar.gz", .{base});
+    defer alloc.free(url);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const dest = try std.Io.Dir.path.join(alloc, &.{ root, "fx.tar.gz" });
+    defer alloc.free(dest);
+    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+    defer client.deinit();
+
+    try std.testing.expectError(error.DownloadFailed, downloadFileStreaming(&client, url, dest, .{}));
+}
+
+test "upgrade checksum fetch refuses a digest sent with Content-Encoding gzip" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const whole = sha256_of_x_hex ++ "  fx.tar.gz\n";
+    const answer = try alloc.print("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ whole.len, whole });
     defer alloc.free(answer);
     var server: OneAnswerServer = .{};
     try server.start(answer);
