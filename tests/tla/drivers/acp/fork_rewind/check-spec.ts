@@ -48,6 +48,13 @@ const MUTANTS: Mutant[] = [
     expect: "RewindLeavesPrefix",
   },
   {
+    id: "rewind-notifies-caller",
+    note: "a rewind also sends history_replaced to the client that rewinds",
+    from: `               /\\ chan' = [d \\in Conns |-> IF open[d] /\\ d # c THEN Append(chan[d], Replaced) ELSE chan[d]]`,
+    to: `               /\\ chan' = [d \\in Conns |-> IF open[d] THEN Append(chan[d], Replaced) ELSE chan[d]]`,
+    expect: "CallerNoNotice",
+  },
+  {
     id: "rewind-without-notice",
     note: "a rewind doesn't tell the other clients",
     from: `               /\\ chan' = [d \\in Conns |-> IF open[d] /\\ d # c THEN Append(chan[d], Replaced) ELSE chan[d]]`,
