@@ -357,10 +357,20 @@ function refusingGateway(): ReturnType<typeof startDynamicFakeGateway> {
   }));
 }
 
+const LOGIN_PROVIDER_QUESTION = "Select a provider to sign in to:";
+
 async function startFxLogin(testHome: string, testStderrPath: string, tracePath?: string): Promise<TmuxSession> {
-  return startFx(testHome, testStderrPath, gateway!, oauth!.issuerUrl, tracePath, {
+  const login = await startFx(testHome, testStderrPath, gateway!, oauth!.issuerUrl, tracePath, {
     AI_GATEWAY_API_KEY: undefined,
   }, undefined, undefined, ["login"]);
+  await chooseVercelLogin(login);
+  return login;
+}
+
+/** `fx login` in a terminal first asks which provider; Enter keeps Vercel. */
+async function chooseVercelLogin(login: TmuxSession): Promise<void> {
+  await login.waitForPane((pane) => pane.includes(LOGIN_PROVIDER_QUESTION) && pane.includes("› 1. vercel"), TIMEOUT);
+  await login.sendKeys("Enter");
 }
 
 function writeSeededFxLogin(
@@ -2695,6 +2705,7 @@ tmuxTest(
     session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, {
       AI_GATEWAY_API_KEY: undefined,
     }, undefined, undefined, ["login"]);
+    await chooseVercelLogin(session);
     await session.waitForText("Select a Vercel team for AI Gateway", TIMEOUT);
     const picker = await session.waitForPane((pane) => pane.includes("› 2. Other Team (other-team) (current)"), TIMEOUT);
     expect(picker).not.toContain("Vercel Labs (vercel-labs) (current)");
@@ -2727,6 +2738,7 @@ for (const [label, savedTeam] of [
       session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, {
         AI_GATEWAY_API_KEY: undefined,
       }, undefined, undefined, ["login"]);
+      await chooseVercelLogin(session);
       await session.waitForText("Select a Vercel team for AI Gateway", TIMEOUT);
       const picker = await session.waitForPane((pane) => pane.includes("› 1. Vercel Labs (vercel-labs)"), TIMEOUT);
       expect(picker).not.toContain("(current)");
@@ -2738,6 +2750,58 @@ for (const [label, savedTeam] of [
     60_000,
   );
 }
+
+tmuxTest(
+  "fx login in a terminal asks which provider and signs in to none when the question is left",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-login-provider-question-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    gateway = startFakeGateway([]);
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN);
+
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, {
+      AI_GATEWAY_API_KEY: undefined,
+    }, undefined, undefined, ["login"]);
+    const question = await session.waitForPane(
+      (pane) => pane.includes(LOGIN_PROVIDER_QUESTION) && pane.includes("› 1. vercel"),
+      TIMEOUT,
+    );
+    for (const row of ["2. codex", "3. grok", "4. google"]) expect(question).toContain(row);
+    expect(question).not.toContain("Code:");
+
+    await session.sendKeys("Down");
+    await session.waitForPane((pane) => pane.includes("› 2. codex"), TIMEOUT);
+    await session.sendKeys("Escape");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("fx login: no provider selected\n");
+    expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+  },
+  60_000,
+);
+
+tmuxTest(
+  "fx login in a terminal signs in to the provider picked by its number",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-login-provider-number-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    gateway = startFakeGateway([]);
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN);
+
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, {
+      AI_GATEWAY_API_KEY: undefined,
+      // Any test issuer makes the Codex sign-in listen on a free port.
+      FX_TEST_CHATGPT_ISSUER_URL: oauth.issuerUrl,
+    }, undefined, undefined, ["login"]);
+    await session.waitForText(LOGIN_PROVIDER_QUESTION, TIMEOUT);
+    await session.sendKeys("2");
+    const codex = await session.waitForText("Open this URL to sign in with Codex:", TIMEOUT);
+    expect(codex).not.toContain("Code:");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
 
 tmuxTest(
   "fx login after another fx process removed the login starts on that login's team",

@@ -51,6 +51,7 @@ const pending_revocation = @import("../auth/pending_revocation.zig");
 const oauth = @import("../auth/oauth.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
+const provider_picker_catalog = @import("../auth/provider_picker_catalog.zig");
 const gemini_api_key = @import("../auth/gemini_api_key.zig");
 const google_gemini_models = @import("../../gateway/google_gemini_models.zig");
 const secret = @import("../auth/secret.zig");
@@ -349,6 +350,32 @@ fn parseLoginArgs(rest: []const [:0]const u8) error{ InvalidLoginProviderArgs, A
     return parsed;
 }
 
+/// The provider `fx login` signs in to. With none named, fx asks in a terminal,
+/// as `/login` does in the TUI. `--api-key`, pipes, and scripts keep Vercel,
+/// so a run with no terminal never waits on the question (R5.2). Null when
+/// the person leaves the question without a choice.
+fn loginProvider(alloc: Allocator, deps: RunDeps, args: LoginArgs) !?model_provider.ProviderId {
+    if (args.provider) |provider| return provider;
+    if (args.api_key) return .gateway;
+    return switch (try deps.pick_login_provider(deps.setup_ctx, alloc)) {
+        .no_terminal => .gateway,
+        .cancelled => null,
+        .chosen => |provider| provider,
+    };
+}
+
+fn pickLoginProviderDefault(_: ?*anyopaque, alloc: Allocator) !LoginProviderChoice {
+    if (builtin.is_test) return .no_terminal;
+    var slugs: [provider_picker_catalog.max_provider_options][]const u8 = undefined;
+    const count = provider_picker_catalog.providerOptions(&slugs);
+    const picked = login_flow.pickRow(alloc, "Select a provider to sign in to:\n", slugs[0..count], 0) catch |err| switch (err) {
+        error.NotATerminal => return .no_terminal,
+        else => return err,
+    };
+    const index = picked orelse return .cancelled;
+    return .{ .chosen = provider_catalog.parse(slugs[index]).? };
+}
+
 const LogoutArgs = struct {
     provider: ?model_provider.ProviderId = null,
     disconnect: bool = false,
@@ -523,6 +550,12 @@ const LoadStartupStatusWithAuthModeFn = *const fn (Allocator, host.SecretStore, 
 const EnvironMapFn = *const fn (?*anyopaque) ?*const std.process.Environ.Map;
 const ReadMaskedKeyFn = *const fn (?*anyopaque, Allocator, WriteFn, ?*anyopaque) anyerror![]u8;
 const SetupTerminalAvailableFn = *const fn (?*anyopaque) bool;
+const LoginProviderChoice = union(enum) {
+    no_terminal,
+    cancelled,
+    chosen: model_provider.ProviderId,
+};
+const PickLoginProviderFn = *const fn (?*anyopaque, Allocator) anyerror!LoginProviderChoice;
 const StoreGeminiInteractiveFn = *const fn (?*anyopaque) host.SecretStoreWriteError!bool;
 const RunDeps = struct {
     stdout_ctx: ?*anyopaque = null,
@@ -544,6 +577,7 @@ const RunDeps = struct {
     environ_map: EnvironMapFn = environMapDefault,
     read_masked_key: ReadMaskedKeyFn = readMaskedKeyDefault,
     setup_terminal_available: SetupTerminalAvailableFn = setupTerminalAvailableDefault,
+    pick_login_provider: PickLoginProviderFn = pickLoginProviderDefault,
     store_gemini_interactive: StoreGeminiInteractiveFn = storeGeminiInteractiveDefault,
     stdout_is_tty: ?bool = null,
 };
@@ -1916,7 +1950,10 @@ fn runNonInteractiveWithDeps(
                 try writeHostManagedAuthResult(deps);
                 return .handled_success;
             }
-            const login_provider = login_args.provider orelse .gateway;
+            const login_provider = try loginProvider(alloc, deps, login_args) orelse {
+                try writeStderr(deps, "fx login: no provider selected\n");
+                return .handled_failure;
+            };
             if (login_args.api_key) {
                 const saved = if (login_provider == .google)
                     try runGeminiPasteSetup(alloc, deps, "fx login google")
@@ -7432,6 +7469,37 @@ test "login arguments take one provider and --api-key only for vercel and google
     try std.testing.expectError(error.InvalidLoginProviderArgs, parseLoginArgs(&.{"--bogus"}));
 }
 
+test "fx login asks for a provider only when none is named and no key is pasted" {
+    var capture = CaptureOutput.init(std.testing.allocator);
+    defer capture.deinit();
+    const deps = capture.deps();
+
+    capture.login_choice = .{ .chosen = .grok };
+    try std.testing.expectEqual(model_provider.ProviderId.codex, (try loginProvider(std.testing.allocator, deps, .{ .provider = .codex })).?);
+    try std.testing.expectEqual(model_provider.ProviderId.gateway, (try loginProvider(std.testing.allocator, deps, .{ .api_key = true })).?);
+    try std.testing.expectEqual(@as(usize, 0), capture.login_pick_calls);
+
+    try std.testing.expectEqual(model_provider.ProviderId.grok, (try loginProvider(std.testing.allocator, deps, .{})).?);
+    capture.login_choice = .no_terminal;
+    try std.testing.expectEqual(model_provider.ProviderId.gateway, (try loginProvider(std.testing.allocator, deps, .{})).?);
+    capture.login_choice = .cancelled;
+    try std.testing.expect((try loginProvider(std.testing.allocator, deps, .{})) == null);
+    try std.testing.expectEqual(@as(usize, 3), capture.login_pick_calls);
+}
+
+test "fx login stops without signing in when the provider question is left" {
+    var capture = CaptureOutput.init(std.testing.allocator);
+    defer capture.deinit();
+    capture.login_choice = .cancelled;
+
+    const result = try runIfRequestedWithDeps(std.testing.allocator, &.{"login"}, testConfig(), capture.deps());
+
+    try std.testing.expectEqual(RunResult.handled_failure, result);
+    try std.testing.expectEqual(@as(usize, 1), capture.login_pick_calls);
+    try std.testing.expectEqualStrings("", capture.stdout.written());
+    try std.testing.expectEqualStrings("fx login: no provider selected\n", capture.stderr.written());
+}
+
 fn putGeminiTestHome(environ: *std.process.Environ.Map, home: []const u8) !void {
     try environ.put("HOME", home);
     try environ.put("PATH", "");
@@ -8596,6 +8664,8 @@ const CaptureOutput = struct {
     setup_terminal: bool = true,
     gemini_interactive: bool = false,
     gemini_interactive_calls: usize = 0,
+    login_choice: LoginProviderChoice = .no_terminal,
+    login_pick_calls: usize = 0,
 
     fn init(alloc: Allocator) CaptureOutput {
         return .{
@@ -8620,6 +8690,7 @@ const CaptureOutput = struct {
             .status_hooks = statusHooksNotChecked,
             .summarize_hooks = summarizeHooksNone,
             .setup_terminal_available = captureSetupTerminalAvailable,
+            .pick_login_provider = capturePickLoginProvider,
             .store_gemini_interactive = captureStoreGeminiInteractive,
         };
     }
@@ -8649,6 +8720,12 @@ fn captureStderr(ctx: ?*anyopaque, text: []const u8) !void {
 fn captureSetupTerminalAvailable(ctx: ?*anyopaque) bool {
     const capture: *CaptureOutput = @ptrCast(@alignCast(ctx.?));
     return capture.setup_terminal;
+}
+
+fn capturePickLoginProvider(ctx: ?*anyopaque, _: Allocator) !LoginProviderChoice {
+    const capture: *CaptureOutput = @ptrCast(@alignCast(ctx.?));
+    capture.login_pick_calls += 1;
+    return capture.login_choice;
 }
 
 fn captureStoreGeminiInteractive(ctx: ?*anyopaque) host.SecretStoreWriteError!bool {

@@ -1566,34 +1566,20 @@ fn selectTeamByLine(alloc: Allocator, teams: []const Team, default_index: usize)
 /// `current_index` is the team the login already uses, labeled "(current)";
 /// null when it has none in `teams`.
 fn selectTeamInteractive(alloc: Allocator, teams: []const Team, default_index: usize, current_index: ?usize) !usize {
-    var raw = try TeamPickerRawMode.enable();
-    defer raw.disable();
-
-    try writeStdout("\nSelect a Vercel team for AI Gateway:\n");
-    try writeStdout("Model requests will use the selected team; Gateway access may still require billing or API setup.\n\n");
-
-    var selected = default_index;
-    var first_render = true;
-    try renderTeamPicker(alloc, teams, selected, current_index, &first_render);
-
-    while (true) {
-        switch (try readTeamPickerKey()) {
-            .up => {
-                selected = if (selected == 0) teams.len - 1 else selected - 1;
-                try renderTeamPicker(alloc, teams, selected, current_index, &first_render);
-            },
-            .down => {
-                selected = if (selected + 1 == teams.len) 0 else selected + 1;
-                try renderTeamPicker(alloc, teams, selected, current_index, &first_render);
-            },
-            .enter => return selected,
-            .cancel => return LoginError.InvalidTeamSelection,
-            .number => |number| {
-                if (number >= 1 and number <= teams.len) return number - 1;
-            },
-            .ignored => {},
-        }
+    const rows = try alloc.alloc([]const u8, teams.len);
+    var filled: usize = 0;
+    defer {
+        for (rows[0..filled]) |row| alloc.free(row);
+        alloc.free(rows);
     }
+    for (teams, 0..) |team, i| {
+        const marker = if (current_index == i) " (current)" else "";
+        rows[i] = try alloc.print("{s} ({s}){s}", .{ team.name, team.slug, marker });
+        filled += 1;
+    }
+    const heading = "\nSelect a Vercel team for AI Gateway:\n" ++
+        "Model requests will use the selected team; Gateway access may still require billing or API setup.\n\n";
+    return try pickRow(alloc, heading, rows, default_index) orelse LoginError.InvalidTeamSelection;
 }
 
 fn canUseInteractiveTeamPicker() bool {
@@ -1601,23 +1587,56 @@ fn canUseInteractiveTeamPicker() bool {
     return stdin_tty and std.c.isatty(std.posix.STDOUT_FILENO) != 0;
 }
 
-fn renderTeamPicker(
+/// Writes `heading`, then `rows` as a numbered list, and returns the row the
+/// person picks with the arrow keys and Enter, or by its number. Returns null
+/// on Ctrl+C, Ctrl+D, or Esc, and `error.NotATerminal` when stdin or stdout is
+/// not a terminal. The team and provider pickers of `fx login` share it.
+pub fn pickRow(alloc: Allocator, heading: []const u8, rows: []const []const u8, default_index: usize) !?usize {
+    if (rows.len == 0) return null;
+    var raw = try TeamPickerRawMode.enable();
+    defer raw.disable();
+
+    try writeStdout(heading);
+
+    var selected = @min(default_index, rows.len - 1);
+    var first_render = true;
+    try renderPickerRows(alloc, rows, selected, &first_render);
+
+    while (true) {
+        switch (try readTeamPickerKey()) {
+            .up => {
+                selected = if (selected == 0) rows.len - 1 else selected - 1;
+                try renderPickerRows(alloc, rows, selected, &first_render);
+            },
+            .down => {
+                selected = if (selected + 1 == rows.len) 0 else selected + 1;
+                try renderPickerRows(alloc, rows, selected, &first_render);
+            },
+            .enter => return selected,
+            .cancel => return null,
+            .number => |number| {
+                if (number >= 1 and number <= rows.len) return number - 1;
+            },
+            .ignored => {},
+        }
+    }
+}
+
+fn renderPickerRows(
     alloc: Allocator,
-    teams: []const Team,
+    rows: []const []const u8,
     selected: usize,
-    current_index: ?usize,
     first_render: *bool,
 ) !void {
     if (!first_render.*) {
-        const move_up = try alloc.print("\x1b[{d}A\r", .{teams.len});
+        const move_up = try alloc.print("\x1b[{d}A\r", .{rows.len});
         defer alloc.free(move_up);
         try writeStdout(move_up);
     }
 
-    for (teams, 0..) |team, i| {
+    for (rows, 0..) |row, i| {
         const prefix = if (i == selected) "  › " else "    ";
-        const marker = if (current_index == i) " (current)" else "";
-        try writeStdoutFmt("\x1b[2K{s}{d}. {s} ({s}){s}\n", .{ prefix, i + 1, team.name, team.slug, marker });
+        try writeStdoutFmt("\x1b[2K{s}{d}. {s}\n", .{ prefix, i + 1, row });
     }
     first_render.* = false;
 }
