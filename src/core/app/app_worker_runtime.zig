@@ -34,6 +34,7 @@ const interaction_state = @import("../../ui/footer/interaction_state.zig");
 const render_request = @import("../../ui/render_request.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const program_status = @import("../../ui/terminal/program_status.zig");
+const approval_ui = @import("../../ui/footer/approval_ui.zig");
 
 const WorkerEvent = worker_runtime.WorkerEvent;
 const HeadSegmentScan = worker_runtime.HeadSegmentScan;
@@ -1032,13 +1033,11 @@ pub fn Runtime(comptime App: type) type {
         fn reportProgramStatus(app: *App, agent: *AppAgent, busy: bool, compaction: compaction_activity.Snapshot) void {
             if (offScreen(app, agent)) return;
             app.program_status.noteCompaction(compaction);
+            var message: program_status.MessageBuilder = .{};
             const activity: program_status.Activity = if (agent.approval_prompt.isActive())
-                .{ .blocked = .{
-                    .kind = .permission,
-                    .message = if (agent.approval_prompt.request) |*request| request.view().label else "",
-                } }
+                .{ .blocked = .{ .kind = .permission, .message = permissionMessage(agent, &message) } }
             else if (agent.question_prompt.isActive())
-                .{ .blocked = .{ .kind = .question, .message = activeQuestionText(app, agent) } }
+                .{ .blocked = .{ .kind = .question, .message = questionMessage(agent, &message) } }
             else if (busy or screenSubagentsWorking(app))
                 .working
             else
@@ -1051,10 +1050,20 @@ pub fn Runtime(comptime App: type) type {
             app.writeProgramStatus(report);
         }
 
-        fn activeQuestionText(_: *const App, agent: *const AppAgent) []const u8 {
+        /// The action that waits for approval, with the prompt's choices.
+        fn permissionMessage(agent: *const AppAgent, message: *program_status.MessageBuilder) []const u8 {
+            const owned = if (agent.approval_prompt.request) |*request| request else return "";
+            const request = owned.view();
+            approval_ui.addProgramStatusChoices(request, message);
+            return message.finish(null, request.label);
+        }
+
+        /// The question on screen, with its place in the batch and its choices.
+        fn questionMessage(agent: *const AppAgent, message: *program_status.MessageBuilder) []const u8 {
             const projection = agent.question_prompt.projection() orelse return "";
             const entry = projection.current_entry orelse return "";
-            return entry.question;
+            for (entry.options) |option| message.addChoice(option.label, option.is_freeform_slot);
+            return message.finish(.{ .number = projection.current_index + 1, .count = projection.entry_count }, entry.question);
         }
 
         /// A turn began with `author`'s prompt.
@@ -2296,16 +2305,30 @@ const FakeApprovalPrompt = struct {
     }
 };
 
+const question_prompt = @import("../agent/question_prompt.zig");
+
 const FakeQuestionPrompt = struct {
     active: bool = false,
     activate_on_sync: bool = true,
     sync_count: usize = 0,
     clear_count: usize = 0,
     question: []const u8 = "",
+    options: []const question_prompt.OwnedQuestionOption = &.{},
+    entry_count: usize = 1,
 
-    fn projection(self: *const FakeQuestionPrompt) ?struct { current_entry: ?struct { question: []const u8 } } {
+    fn projection(self: *const FakeQuestionPrompt) ?question_prompt.Projection {
         if (!self.active) return null;
-        return .{ .current_entry = .{ .question = self.question } };
+        return .{
+            .current_entry = .{
+                .question = self.question,
+                .options = self.options,
+                .choice_index = 0,
+                .freeform_buffer = "",
+                .freeform_cursor = 0,
+            },
+            .current_index = 0,
+            .entry_count = self.entry_count,
+        };
     }
 
     fn syncFrom(self: *FakeQuestionPrompt, alloc: std.mem.Allocator, entries: anytype) !void {
@@ -2680,15 +2703,22 @@ test "core.app_worker_runtime program status follows decision prompts to the tur
     try tickNoop(&app);
     try expectProgramStatusReports(
         &app,
-        "\x1b]7501;state=blocked:kind=permission:app=fx:msg=c2hlbGwucnVuIGdpdCBwdXNo\x1b\\",
+        // shell.run git push [1] Yes [2] Yes, and don't ask again for this exact command [3] No
+        "\x1b]7501;state=blocked:kind=permission:app=fx:msg=c2hlbGwucnVuIGdpdCBwdXNoIFsxXSBZZXMgWzJdIFllcywgYW5kIGRvbid0IGFzayBhZ2FpbiBmb3IgdGhpcyBleGFjdCBjb21tYW5kIFszXSBObw==\x1b\\",
     );
 
     app.agent().worker.pending_permission_request = null;
     app.agent().worker.pending_question = true;
     app.agent().question_prompt.question = "Which branch?";
+    app.agent().question_prompt.options = &.{
+        .{ .label = "main" },
+        .{ .label = question_prompt.freeform_option_label, .is_freeform_slot = true },
+    };
+    app.agent().question_prompt.entry_count = 2;
     try app.agent().worker.pushEvent(std.heap.c_allocator, .question_requested);
     try tickNoop(&app);
-    try expectProgramStatusReports(&app, "\x1b]7501;state=blocked:kind=question:app=fx:msg=V2hpY2ggYnJhbmNoPw==\x1b\\");
+    // Q1 of 2: Which branch? [1] main [2] Other (free text)
+    try expectProgramStatusReports(&app, "\x1b]7501;state=blocked:kind=question:app=fx:msg=UTEgb2YgMjogV2hpY2ggYnJhbmNoPyBbMV0gbWFpbiBbMl0gT3RoZXIgKGZyZWUgdGV4dCk=\x1b\\");
 
     app.agent().worker.pending_question = false;
     try tickNoop(&app);
@@ -2745,7 +2775,7 @@ test "core.app_worker_runtime program status follows decision prompts to the tur
     try tickNoop(&app);
     try expectProgramStatusReports(
         &app,
-        "\x1b]7501;state=blocked:kind=permission:app=fx:msg=UmVtZW1iZXIgYWxsb3cgZm9yIHRoaXMgc2F2ZWQgc2Vzc2lvbg==\x1b\\" ++
+        "\x1b]7501;state=blocked:kind=permission:app=fx:msg=UmVtZW1iZXIgYWxsb3cgZm9yIHRoaXMgc2F2ZWQgc2Vzc2lvbiBbMV0gWWVzIFsyXSBZZXMsIGFuZCBkb24ndCBhc2sgYWdhaW4gZm9yIHRoaXMgcmVxdWVzdCBbM10gTm8=\x1b\\" ++
             "\x1b]7501;state=idle:app=fx\x1b\\",
     );
 }

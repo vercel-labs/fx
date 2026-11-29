@@ -10,6 +10,7 @@ const agents = @import("../agents/agents.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
 const wait_card = @import("../agent/wait_card.zig");
 const composer_stash = @import("../input/composer_stash.zig");
+const image_attachments = @import("../images/image_attachments.zig");
 const input_action = @import("../input/input_action.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const assistant_pacer = @import("../../ui/assistant/pacer.zig");
@@ -4259,7 +4260,11 @@ pub fn Runtime(comptime App: type) type {
         fn freeInContext(_: void, app: *App, agent: *agents.Agent) anyerror!void {
             agent.managed_executions.deinit();
             agent.worker.deinit(std.heap.c_allocator);
-            app.clearPendingImages(agent);
+            // Only `agent`'s own images. The composer's image tokens are the
+            // draft of the agent on screen, never this one's: a close shows
+            // another agent first. `app.clearPendingImages` would clear them.
+            image_attachments.discardImageSnapshots(app.alloc, agent.pending_images.items);
+            for (agent.pending_images.items) |image| types.freeImageAttachment(app.alloc, image);
             agent.pending_images.deinit(app.alloc);
             agent.session_title.deinit(app.alloc);
             app_session_runtime.Runtime(App).deinitPersistence(app, agent);

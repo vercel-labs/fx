@@ -342,15 +342,16 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.sendHexBytes(["12"]);
       await session.waitForPane(() => fake.reportRanges().length > beforeReload, TIMEOUT);
 
-      // Esc 1: clear query while staying in detail
+      // Esc 1: leave the detail for the table, which keeps the query.
       await session.sendKeys("Escape");
-      await session.waitForText("3 of 14", TIMEOUT);
-      // Esc 2: leave detail back to table
+      const back = await session.waitForPane(
+        (pane) => pane.includes("Usage 4  today  7d  [month]") && !pane.includes("model 3 of 4"),
+        TIMEOUT,
+      );
+      expect(back).toContain("┃ op");
+      // Esc 2: close /usage and clear the query.
       await session.sendKeys("Escape");
-      await session.waitForText("Usage 14  today  7d  [month]", TIMEOUT);
-      // Esc 3: close /usage
-      await session.sendKeys("Escape");
-      await session.waitForPane((pane) => !pane.includes("Usage 14"), TIMEOUT);
+      await session.waitForPane((pane) => !pane.includes("Usage 4") && !pane.includes("┃ op"), TIMEOUT);
     },
     TIMEOUT * 2,
   );
@@ -445,6 +446,38 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
   );
 
   test(
+    "FXC-1930: one Esc closes /usage with a typed query and gives back the draft it set aside",
+    async () => {
+      const { home, env } = start("fx-tui-usage-one-esc-", { report: (from) => rows(from) });
+      const fxDir = join(home, ".fx");
+      mkdirSync(fxDir, { recursive: true });
+      writeFileSync(
+        join(fxDir, "settings.json"),
+        JSON.stringify({ session_titles: false, shortcuts: { "ctrl+f": "/usage" } }),
+      );
+      session = await TmuxSession.create({
+        env: { ...env, AI_GATEWAY_API_KEY: "e2e-usage-key" },
+      });
+      await session.waitForComposer(TIMEOUT);
+
+      const draft = "please fix the login bug";
+      await session.sendLiteralText(draft);
+      await session.waitForText(draft, TIMEOUT);
+      await session.sendHexBytes(["06"]);
+      await session.waitForText("tab period", TIMEOUT);
+      await session.sendLiteralText("prov");
+      await session.waitForText("┃ prov", TIMEOUT);
+
+      await session.sendKeys("Escape");
+      const closed = await session.waitForPane((pane) => !pane.includes("tab period"), 5_000);
+      const composer = closed.split("\n").find((line) => line.includes("┃")) ?? "";
+      expect(composer).toContain(draft);
+      expect(composer).not.toContain("prov");
+    },
+    TIMEOUT,
+  );
+
+  test(
     "E1: Right arrow on /provider codex under /usage keeps /usage open and leaves query unchanged",
     async () => {
       const { env } = start("fx-tui-usage-right-", { report: (from) => rows(from) });
@@ -518,9 +551,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       expect(during).not.toContain("[Image 1]");
 
       await session.sendKeys("Escape");
-      await session.waitForPane((pane) => !pane.includes("tiny.png"), 5_000);
-      await session.sendKeys("Escape");
-      await session.waitForPane((pane) => !pane.includes("tab period"), 5_000);
+      await session.waitForPane((pane) => !pane.includes("tiny.png") && !pane.includes("tab period"), 5_000);
       await session.sendLiteralText("after");
       const after = await session.waitForText("┃ after", 5_000);
       expect(after).not.toContain("[Image 1]");
@@ -696,5 +727,76 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       expect(restored).toContain("restore my failed prompt");
     },
     TIMEOUT,
+  );
+
+  test(
+    "1874_E1: /usage keeps cached 7d and month from an earlier UTC day when today arrives and 7d/month fail",
+    async () => {
+      const DAY_MS = 24 * 60 * 60 * 1000;
+      const YESTERDAY_MS = USAGE_NOW_MS - DAY_MS;
+      const YESTERDAY = utcDate(YESTERDAY_MS);
+      const root = mkdtempSync(join(tmpdir(), "fx-tui-usage-keep-cached-"));
+      const home = join(root, "home");
+      mkdirSync(home);
+      const clock = join(root, "clock");
+      writeUsageClock(clock, YESTERDAY_MS);
+
+      let failDay2 = false;
+      const fake = usageFake({
+        report: (from) => {
+          if (!failDay2) {
+            if (from === YESTERDAY) {
+              return [{ model: "provider/yday", request_count: 1, input_tokens: 10, output_tokens: 5, total_cost: 1.0 }];
+            }
+            if (from === "2026-10-05") {
+              return [{ model: "provider/week-cached", request_count: 5, input_tokens: 50, output_tokens: 20, total_cost: 10.0 }];
+            }
+            if (from === "2026-10-01") {
+              return [{ model: "provider/month-cached", request_count: 15, input_tokens: 150, output_tokens: 60, total_cost: 30.0 }];
+            }
+          } else {
+            if (from === TODAY) {
+              return [{ model: "provider/today", request_count: 2, input_tokens: 10, output_tokens: 5, total_cost: 0.5 }];
+            }
+            return new Response("gateway error", { status: 500 });
+          }
+          return [];
+        },
+      });
+      const gateway = startFakeGateway([], { usage: fake.handler });
+      stop = () => {
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      };
+      const env = {
+        ...usageEnv(gateway.baseUrl, clock),
+        HOME: realpathSync(home),
+        AI_GATEWAY_API_KEY: "e2e-usage-key",
+        VERCEL_OIDC_TOKEN: undefined,
+      };
+
+      const seedProc = Bun.spawn([FX_BIN, "usage", "--period", "month"], {
+        env,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [seedOut, seedCode] = await Promise.all([new Response(seedProc.stdout).text(), seedProc.exited]);
+      expect(seedCode).toBe(0);
+      expect(seedOut).toContain("provider/month-cached");
+
+      writeUsageClock(clock, USAGE_NOW_MS);
+      failDay2 = true;
+
+      session = await TmuxSession.create({ env });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/usage");
+      const pane = await session.waitForText("AI Gateway error", TIMEOUT);
+      expect(pane).toMatch(/today\s+\$0\.5000\s+2\s/);
+      expect(pane).toMatch(/7d\s+\$10\.00\s+5\s/);
+      expect(pane).toMatch(/month\s+\$30\.00\s+15\s/);
+      expect(pane).toContain("provider/month-cached");
+      expect(pane).not.toContain("month usage unavailable");
+    },
+    TIMEOUT * 2,
   );
 });

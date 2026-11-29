@@ -346,6 +346,16 @@ describe("fx mcp", () => {
     const flat = '{"name":"flat","inputSchema":{}}';
     const noSchema = '{"name":"noSchema"}';
     const listSchema = '{"name":"listSchema","inputSchema":[]}';
+    // fx leaves out a name written with an escape and does not decode it: a tool's name is a slice of the server's own
+    // bytes. It says so, which is not "a name or schema is missing": the name is there. An empty or missing name, or a
+    // schema that is no object, keeps those words.
+    const escapedLetter = '{"name":"ec\\u0068o","inputSchema":{"type":"object"}}';
+    const escapedAccent = '{"name":"\\u00e9","inputSchema":{"type":"object"}}';
+    const escapedQuote = '{"name":"a\\"b","inputSchema":{"type":"object"}}';
+    const escapedGood = '{"name":"go\\u006fd","description":"the escaped one","inputSchema":{"type":"object"}}';
+    const emptyName = '{"name":"","inputSchema":{"type":"object"}}';
+    const noName = '{"inputSchema":{"type":"object"}}';
+    const escapedNoSchema = '{"name":"ec\\u0068o","inputSchema":null}';
     const cases: { tools: string[]; listed: number; text: string | null; json: { count: number; reason: string } | null }[] = [
       { tools: [good], listed: 1, text: null, json: null },
       { tools: [good, twice], listed: 1, text: "1 tool: a field is written twice", json: { count: 1, reason: "a field is written twice" } },
@@ -356,6 +366,14 @@ describe("fx mcp", () => {
       { tools: [good, noSchema], listed: 1, text: "1 tool: a name or schema is missing", json: { count: 1, reason: "a name or schema is missing" } },
       { tools: [good, listSchema], listed: 1, text: "1 tool: a name or schema is missing", json: { count: 1, reason: "a name or schema is missing" } },
       { tools: [good, twice, sameName, tooDeep, odd], listed: 1, text: "4 tools: more than one reason", json: { count: 4, reason: "more than one reason" } },
+      { tools: [good, escapedLetter], listed: 1, text: "1 tool: a name is written with an escape", json: { count: 1, reason: "a name is written with an escape" } },
+      { tools: [good, escapedAccent, escapedQuote], listed: 1, text: "2 tools: a name is written with an escape", json: { count: 2, reason: "a name is written with an escape" } },
+      { tools: [escapedGood, good], listed: 1, text: "1 tool: a name is written with an escape", json: { count: 1, reason: "a name is written with an escape" } },
+      { tools: [good, escapedGood], listed: 1, text: "1 tool: a name is written with an escape", json: { count: 1, reason: "a name is written with an escape" } },
+      { tools: [good, emptyName], listed: 1, text: "1 tool: a name or schema is missing", json: { count: 1, reason: "a name or schema is missing" } },
+      { tools: [good, noName], listed: 1, text: "1 tool: a name or schema is missing", json: { count: 1, reason: "a name or schema is missing" } },
+      { tools: [good, escapedNoSchema], listed: 1, text: "1 tool: a name or schema is missing", json: { count: 1, reason: "a name or schema is missing" } },
+      { tools: [good, escapedLetter, noSchema], listed: 1, text: "2 tools: more than one reason", json: { count: 2, reason: "more than one reason" } },
     ];
     for (const one of cases) {
       const reply = `"result":{"resultType":"complete","tools":[${one.tools.join(",")}]}`;
@@ -412,6 +430,52 @@ describe("fx mcp", () => {
       expect(told).toContain("mcp_fixture_a");
       expect(told).toContain("the good one");
       expect(told).toContain("MODERN_MCP_TOOL_RESULT");
+      expect(told).not.toContain("No tool named mcp_fixture_a");
+    }, 90_000);
+  }
+
+  // A tool whose name is written with an escape is left out and takes no name, so a good tool whose name is the decoded
+  // one is the one that is listed, counted, and given to the model, whatever the order.
+  const escapedFirstTools = [
+    { form: "before the good tool", order: (escaped: string, good: string) => `${escaped},${good}` },
+    { form: "after the good tool", order: (escaped: string, good: string) => `${good},${escaped}` },
+  ];
+  for (const { form, order } of escapedFirstTools) {
+    test(`a tool named a with an escape, ${form}, does not hide the good tool named a: show lists it, and the model gets it`, async () => {
+      const escapedA = '{"name":"\\u0061","description":"the escaped one","inputSchema":{"type":"object"}}';
+      const goodA = '{"name":"a","description":"the good one","inputSchema":{"type":"object"}}';
+      const reply = `"result":{"resultType":"complete","tools":[${order(escapedA, goodA)}]}`;
+      const root = createRoot({ mcpServers: { fixture: fixtureServer({ env: { FX_MCP_LIST_REPLY: reply } }) } });
+      const text = await mcp(root, "show", "fixture");
+      expect(text.stderr).toBe("");
+      expect(text.code).toBe(0);
+      expect(text.stdout).toContain("  status     ready, 1 tool\n");
+      expect(text.stdout).toContain("  left out   1 tool: a name is written with an escape\n");
+      const shown = JSON.parse((await mcp(root, "show", "fixture", "--json")).stdout);
+      expect(shown).toMatchObject({ status: "ready", tools_left_out: { count: 1, reason: "a name is written with an escape" } });
+      expect(shown.tools).toEqual([{ name: "a", description: "the good one" }]);
+
+      const activeGateway = startFakeGateway([
+        fakeGatewayToolCall("list_fixture", "shell", { action: "run", command: `"${FX_BIN}" mcp call list fixture` }),
+        fakeGatewayToolCall("search_a", "toolbox", { search: "good", server: "fixture" }),
+        fakeGatewayToolCall("run_a", "toolbox", { run: "mcp_fixture_a", arguments: {} }),
+        fakeGatewayFinalText("TOOL_A_GIVEN"),
+      ], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+      gateway = activeGateway;
+      const asked = await runFx(["ask", "--json", "--full-access", "--no-save", "Use tool a."], {
+        cwd: root.workspace,
+        env: { ...root.env, FX_GATEWAY_BASE_URL: activeGateway.baseUrl, FX_GATEWAY_CHAT_URL: activeGateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+        timeoutMs: 60_000,
+      });
+      expect(asked.code).toBe(0);
+      // The search found the good tool, and only it.
+      const searched = activeGateway.requests[2]?.body ?? "";
+      expect(searched).toContain("mcp_fixture_a");
+      expect(searched).toContain("the good one");
+      expect(searched).not.toContain("the escaped one");
+      const told = activeGateway.requests[3]?.body ?? "";
+      expect(told).toContain("MODERN_MCP_TOOL_RESULT");
+      expect(told).not.toContain("the escaped one");
       expect(told).not.toContain("No tool named mcp_fixture_a");
     }, 90_000);
   }
