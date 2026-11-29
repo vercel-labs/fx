@@ -46,3 +46,27 @@ test("a run stopped with states on the queue gives them", () => {
 test("a run with only a progress line gives no summary", () => {
   expect(summaryCountsOf(LARGE.split("\n")[0]!)).toBeNull();
 });
+
+// A run that prints its summary twice, the second after more work.
+const TWO_SUMMARIES = [
+  "100 states generated, 90 distinct states found, 0 states left on queue.",
+  "Model checking completed. No error has been found.",
+  "1,234 states generated, 1,000 distinct states found, 0 states left on queue.",
+].join("\n");
+
+test("with two summaries that differ, the last one is read", () => {
+  expect(summaryCountsOf(TWO_SUMMARIES)).toEqual({ generated: 1234, distinct: 1000, left: 0 });
+});
+
+test("a comma with no digits is no summary count", () => {
+  expect(summaryCountsOf(", states generated, , distinct states found, , states left on queue.")).toBeNull();
+});
+
+test("a bare-comma line before a summary is skipped", () => {
+  const output = [", states generated, , distinct states found, , states left on queue.", "7 states generated, 5 distinct states found, 0 states left on queue."].join("\n");
+  expect(summaryCountsOf(output)).toEqual({ generated: 7, distinct: 5, left: 0 });
+});
+
+test("an empty string gives no summary", () => {
+  expect(summaryCountsOf("")).toBeNull();
+});
