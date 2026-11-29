@@ -101,7 +101,7 @@ export class Acp {
     (async () => {
       const decoder = new TextDecoder();
       for await (const chunk of proc.stdout as ReadableStream<Uint8Array>) {
-        this.buffer += decoder.decode(chunk);
+        this.buffer += decoder.decode(chunk, { stream: true });
         const parts = this.buffer.split("\n");
         this.buffer = parts.pop() ?? "";
         for (const line of parts) {
@@ -111,10 +111,12 @@ export class Acp {
           else this.lines.push(line);
         }
       }
+      this.buffer += decoder.decode();
     })();
     (async () => {
       const decoder = new TextDecoder();
-      for await (const chunk of proc.stderr as ReadableStream<Uint8Array>) this.stderr += decoder.decode(chunk);
+      for await (const chunk of proc.stderr as ReadableStream<Uint8Array>) this.stderr += decoder.decode(chunk, { stream: true });
+      this.stderr += decoder.decode();
     })();
   }
 
