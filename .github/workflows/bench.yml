@@ -139,8 +139,9 @@ jobs:
           fetch-depth: 2
 
       # A pull request runs this benchmark only when it changes the shell
-      # tool, the command runner, the fx mcp call bridge the MCP run counts,
-      # the benchmark, or the build. Every push to main runs it.
+      # tool, the command runner, the tooling runtime, the fx mcp call bridge
+      # the MCP run counts, the benchmark, or the build. Every push to main
+      # runs it. benchmarks/shell_command_overhead_test.py runs this step.
       - name: Decide whether this change needs the benchmark
         id: need
         run: |
@@ -247,14 +248,14 @@ jobs:
           zig build -Dwasm-surface=core -Doptimize=ReleaseSmall
 
       - name: Install pinned Pi benchmark target
-        run: npm install --prefix /tmp/libfx-pi @earendil-works/pi-coding-agent@0.84.4
+        run: npm install --prefix "$RUNNER_TEMP/libfx-pi" @earendil-works/pi-coding-agent@0.84.4
 
       - name: Build external inference fixture
         run: zig build-exe benchmarks/libfx/fake-inference-server.zig -O ReleaseSafe -femit-bin=${{ runner.temp }}/libfx-fake-inference-server
 
       - name: Measure libfx and Pi
         run: |
-          node benchmarks/libfx/bench-suite.mjs --samples 100 --pi-root /tmp/libfx-pi --out benchmarks/results/libfx
+          node benchmarks/libfx/bench-suite.mjs --samples 100 --pi-root "$RUNNER_TEMP/libfx-pi" --out benchmarks/results/libfx
           node benchmarks/libfx/bench-bridge.mjs --backend native --samples 100 > benchmarks/results/libfx/bridge-node-native.json
           node --experimental-wasm-jspi benchmarks/libfx/bench-bridge.mjs --backend wasm --samples 100 > benchmarks/results/libfx/bridge-node-wasm.json
           bun benchmarks/libfx/bench-bridge.mjs --backend native --samples 100 > benchmarks/results/libfx/bridge-bun-native.json
@@ -267,7 +268,7 @@ jobs:
           node --experimental-wasm-jspi --expose-gc benchmarks/libfx/bench-capacity.mjs --backend wasm --count 25 > benchmarks/results/libfx/capacity-node-wasm.json
           bun benchmarks/libfx/bench-capacity.mjs --backend native --count 25 > benchmarks/results/libfx/capacity-bun-native.json
           bun benchmarks/libfx/bench-capacity.mjs --backend wasm --count 25 > benchmarks/results/libfx/capacity-bun-wasm.json
-          node benchmarks/libfx/bench-competitive.mjs --server ${{ runner.temp }}/libfx-fake-inference-server --pi-root /tmp/libfx-pi --out benchmarks/results/libfx --samples 100 --warmups 3 --rounds 3
+          node benchmarks/libfx/bench-competitive.mjs --server ${{ runner.temp }}/libfx-fake-inference-server --pi-root "$RUNNER_TEMP/libfx-pi" --out benchmarks/results/libfx --samples 100 --warmups 3 --rounds 3
 
       - name: Enforce deterministic libfx contracts
         run: node benchmarks/libfx/check-results.mjs --dir benchmarks/results/libfx

@@ -654,6 +654,10 @@ test "ACP MCP parser takes the same addresses as before: every one the endpoint 
         "https:///mcp",
         "ftp://x.example/mcp",
         "https://",
+        "https://[]/mcp",
+        "https://[::1]evil.test/mcp",
+        "https://[::1]:foo]/mcp",
+        "https://[::1]::1]/mcp",
     };
     for (refused) |url| {
         const json = try alloc.print("{{\"mcpServers\":[{{\"type\":\"http\",\"name\":\"remote\",\"url\":\"{s}\",\"headers\":[]}}]}}", .{url});

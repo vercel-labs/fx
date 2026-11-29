@@ -81,8 +81,8 @@ live session as a whole.
   until the turn is resolved (`session_log.zig:38` comment).
 - **Resume by id, by `--resume last` and through the picker.** `--resume last`
   means the newest session of any host.
-- **`-c` returns to the session the interactive app last opened.** `fx ask`
-  and ACP runs never change it.
+- **`-c` returns to the session the interactive app last worked in (D104).**
+  `fx ask` and ACP runs never change it.
 - **Portability.** Sessions are global and portable, and each tracks
   `workspace_root` (fx `AGENTS.md`, Configuration and State).
 - **Children.** Child sessions stay out of discovery and cannot be resumed
@@ -406,7 +406,7 @@ reused as ideas; no v1 code is shared.
 | Module `session-manager` (L0 to L4) | One owner for session storage and the live-session lifecycle across all hosts | `session_store.zig::Store`, `session_log.zig::LoadedWritableSession`, `app_session_runtime.zig::Persistence` | State spans five files, the open turn is truncated on reopen, and nothing owns the live session | A host opens a Session per log; `close()` or process exit ends it | Coexists with v1 behind the switch, then replaces v1 |
 | fx file `session_adapter.zig` | fx types become events; the persistence callbacks are implemented once | The four host copies in Repository Evidence | Each copy embeds host state and host-specific side effects | fx core; each host creates one adapter per open session | Replaces the four host copies |
 | Callback `append_turn_piece` in `AgentRuntimeDeps` | Streaming each completed piece (D10) | `propagate_history_turn` (whole turn at the end), `recovery_checkpoint.set` (full rebuild at 13 boundaries) | The first arrives too late; the second is quadratic and misses pieces between checkpoints | Called by the agent loop; implemented by the adapter | Shrinks the recovery checkpoint to fx recovery details |
-| Derived file `index.jsonl` | Listing and `.last` or `.last_opened` without opening every session | `session_catalog_cache.zig` (`.resume-catalog`), v1 `continue/` files | Keyed to stat fingerprints of v1 files; the remembered session lives in a separate file | Written by the manager on create, open, title, workspace or language change, close and delete; rebuilt by scanning logs | Replaces `.resume-catalog` and `continue/` |
+| Derived file `index.jsonl` | Listing and `.last` or `.last_opened` without opening every session | `session_catalog_cache.zig` (`.resume-catalog`), v1 `continue/` files | Keyed to stat fingerprints of v1 files; the remembered session lives in a separate file | Written by the manager on create, open, each turn's start, title, workspace or language change, close and delete; rebuilt by scanning logs | Replaces `.resume-catalog` and `continue/` |
 | Folder `blobs/` per session | Large bodies kept out of the log and shared with forks through hard links | `result_store.zig`, `command_replay_store.zig`, the `images/` dir, `web_fetch_artifacts.zig` | Four stores with their own formats, and no fork rule | Written before the line that references it; removed with its session | Replaces those four stores (D6) |
 | L0 `storage_js` | wasm persistence without changing the SDK (D9) | `js_host_session_store.zig` | It stores whole v1 state snapshots, not a log | Created by the wasm host profile; commits at durability points | Replaces `js_host_session_store.zig` |
 | fx v1 converter | Carry v1 sessions into v2 under the same ids (D8) | `session_store.zig::migrateLegacyStorageOnly` | It migrates only between v1 formats | Converts a v1 family when it is first opened, or every family through `fx sessions convert` (D59, D61); writes through `open(.import)` | Kept with v1's read path, with no release set for its removal (D65) |
@@ -2319,8 +2319,10 @@ cached prompt prefix):
     an activity line. An index write gives the host using the session that
     time as its `opened` entry only when that host worked in it through the
     handle: it created the session with its first turn or a fork, or wrote
-    an activity line. An import's own lines are no host's work; a host that
-    works through the import handle after its publish is credited. Each
+    an activity line itself. An import's own lines and the manager's, such
+    as the close that interrupts an imported turn, move the time but are no
+    host's work; a host that works through the import handle after its
+    publish is credited. Each
     turn's start writes the entry at once, one index line per turn, so the
     credit survives a crash before the close even when another window
     worked meanwhile. Opening a session, even another host's newer one, and
@@ -2362,7 +2364,9 @@ as the live row did):
   - **Reading:** the replay gives the item to the turn's `read_tool_result`
     result of that call. An item it can't read, with a kind it does not
     know, or one that names no such result of the turn, is left out with a
-    trace line, and the row reads `Reopened an earlier tool call`.
+    trace line, and the row reads `Reopened an earlier tool call`. Only the
+    item names a call: a `tool_result` piece that holds `opened_record`, or
+    D101's `subagent_started`, fails as a piece with any unknown key does.
   - **Older sessions:** a session saved before D105 has no item, so its rows
     read `Reopened an earlier tool call`; fx reads no record on resume.
   - **Not in the journal or checkpoints:** their codec rejects a key it

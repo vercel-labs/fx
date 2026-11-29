@@ -103,7 +103,7 @@ async function buildSession(cycles: number, replyBytes: number) {
       await session.waitForComposer(TIMEOUT);
     }
   }
-  return { session, gateway, home, workspace, env };
+  return { session, gateway, root, home, workspace, env };
 }
 
 /// Sends one key and returns the pane once it changes, or after 3 s.
@@ -176,6 +176,7 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
       } finally {
         await session?.kill();
         built.gateway.stop();
+        rmSync(built.root, { recursive: true, force: true });
       }
     },
     300_000,
@@ -228,6 +229,7 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
       } finally {
         await session?.kill();
         built.gateway.stop();
+        rmSync(built.root, { recursive: true, force: true });
       }
     },
     300_000,
@@ -382,6 +384,7 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
       } finally {
         await session.kill();
         gateway.stop();
+        rmSync(root, { recursive: true, force: true });
       }
     },
     300_000,
@@ -503,6 +506,7 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
       } finally {
         await session.kill();
         gateway.stop();
+        rmSync(root, { recursive: true, force: true });
       }
     },
     180_000,
