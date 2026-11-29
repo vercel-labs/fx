@@ -1563,11 +1563,13 @@ fn pickTeamFromLines(alloc: Allocator, teams: []const Team, default_index: usize
         try sink.write(sink.ctx, text);
     }
 
+    var read_buf: [1024]u8 = undefined;
+    var reader = file.readerStreaming(io_mod.getIo(), &read_buf);
     while (true) {
         const prompt = try std.fmt.allocPrint(alloc, "Team [{d}]: ", .{default_index + 1});
         defer alloc.free(prompt);
         try sink.write(sink.ctx, prompt);
-        const input = try readLineFromFile(alloc, file);
+        const input = try readTeamLine(alloc, file, &reader);
         defer alloc.free(input);
         const trimmed = std.mem.trim(u8, input, " \t\r\n");
         if (trimmed.len == 0) return default_index;
@@ -2019,13 +2021,13 @@ test "login session transfer cleans up allocation failures" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, check_take_login_session_allocation_failures, .{});
 }
 
-fn readLine(alloc: Allocator) ![]u8 {
-    return readLineFromFile(alloc, std.Io.File.stdin());
-}
-
 fn readLineFromFile(alloc: Allocator, file: std.Io.File) ![]u8 {
     var read_buf: [1024]u8 = undefined;
-    var reader = file.reader(io_mod.getIo(), &read_buf);
+    var reader = file.readerStreaming(io_mod.getIo(), &read_buf);
+    return readTeamLine(alloc, file, &reader);
+}
+
+fn readTeamLine(alloc: Allocator, file: std.Io.File, reader: *std.Io.File.Reader) ![]u8 {
     const line = reader.interface.takeDelimiter('\n') catch |err| {
         if (ui_terminal.lineReadGone(file.handle, err, reader.err) or
             ui_terminal.terminalInputGone(file.handle))
