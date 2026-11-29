@@ -1916,9 +1916,15 @@ pub fn Bindings(comptime App: type) type {
                 if (app.skills.menu.active and !app.skills.menu.origin.isMention()) app.skills.closeMenu();
             }
             if (comptime agents.hasAgentField(App, "session_persistence")) {
-                const screen_agent = agents.screenAgentOf(app);
-                if (screen_agent.session_persistence.session_picker.active) {
-                    app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, screen_agent);
+                // The session picker is the composer's agent's. A hidden
+                // subagent's events run with that subagent as the screen's
+                // owner (`visitScreen`), so `screenAgentOf` would name it.
+                const composer_agent: *AppAgent = if (comptime @hasField(App, "agent_on_screen"))
+                    (if (app.agent_on_screen) |child| &child.agent else &app.main_agent)
+                else
+                    agents.screenAgentOf(app);
+                if (composer_agent.session_persistence.session_picker.active) {
+                    app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, composer_agent);
                 }
             }
             if (comptime @hasDecl(App, "openAgentsMenu")) _ = app_agents_runtime.Runtime(App).closeMenu(app);
