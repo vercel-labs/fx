@@ -14,6 +14,10 @@ the edges whose target exists. It prints one JSON document:
   crossings  the first crossings: edges from a file libfx reaches through
              engine files only into a CLI-side file
 
+The reader refuses a tree whose src/ holds a symlink, or a .zig file that is
+not a regular file, and exits 2: the compiler follows a symlink, so skipping
+one could hide an edge, and following one could read outside the tree.
+
 The walk stops at the CLI side, so an engine file that libfx reaches only
 through a CLI file is not walked, and cutting a crossing removes everything
 libfx reached through it. tests/tla/import_rules/ImportRules.tla states the
@@ -31,6 +35,7 @@ import os
 import pathlib
 import posixpath
 import re
+import stat
 import sys
 from collections.abc import Iterable, Iterator, Sequence
 
@@ -99,11 +104,27 @@ def import_targets(text: str) -> Iterator[str]:
         start = text.find("@import", start + 1)
 
 
+class TreeError(Exception):
+    """src/ holds something the reader refuses to read."""
+
+
 def zig_files(repo_root: pathlib.Path) -> list[str]:
-    found = []
-    for folder, _, names in os.walk(repo_root / "src"):
+    found: list[str] = []
+    refused: list[str] = []
+    if (repo_root / "src").is_symlink():
+        refused.append("src")
+    for folder, folders, names in os.walk(repo_root / "src"):
         relative = pathlib.Path(folder).relative_to(repo_root).as_posix()
-        found.extend(f"{relative}/{name}" for name in names if name.endswith(".zig"))
+        refused.extend(f"{relative}/{name}" for name in folders if os.path.islink(os.path.join(folder, name)))
+        for name in names:
+            if not name.endswith(".zig"):
+                continue
+            if stat.S_ISREG(os.lstat(os.path.join(folder, name)).st_mode):
+                found.append(f"{relative}/{name}")
+            else:
+                refused.append(f"{relative}/{name}")
+    if refused:
+        raise TreeError(f"not a regular file or folder (a symlink, pipe, or device): {', '.join(sorted(refused))}")
     return sorted(found)
 
 
@@ -177,7 +198,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not (repo_root / "src").is_dir():
         sys.stderr.write(f"{repo_root}: no src/ folder\n")
         return 2
-    json.dump(graph(repo_root), sys.stdout, indent=1)
+    try:
+        data = graph(repo_root)
+    except TreeError as error:
+        sys.stderr.write(f"{repo_root}: {error}\n")
+        return 2
+    json.dump(data, sys.stdout, indent=1)
     sys.stdout.write("\n")
     return 0
 
