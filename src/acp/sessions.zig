@@ -26,6 +26,7 @@ const session_runtime = @import("../core/session/session.zig");
 const agent_execution_memory = @import("../core/agent/execution_memory.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
 const tool_call_presentation = @import("tool_call_presentation.zig");
+const read_targets = @import("read_targets.zig");
 const runtime_tool_presentation = @import("../core/agent/runtime/tool_presentation.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
 const mcp_contract = @import("../core/mcp/mcp_contract.zig");
@@ -976,7 +977,13 @@ fn handleRestoreSession(
         history,
     );
     // The reply is out; the model's history is restored before fx reads another request.
-    if (tail_first) try restoreActiveHistory(state, alloc, workspace_root);
+    if (tail_first) {
+        try restoreActiveHistory(state, alloc, workspace_root);
+        // The newest page's read rows, as the page itself sent them: a cut turn's rows wait for its older page.
+        if (history) |page| {
+            try sendReadTitleUpdates(state, alloc, session_id, page.title_from, page.title_until);
+        } else try sendReadTitleUpdates(state, alloc, session_id, 0, null);
+    }
 }
 
 /// Adds the project's MCP servers after the request's own, and the user's profile servers too when the client sets
@@ -1274,6 +1281,9 @@ const LoadHistory = struct {
     /// log's start or a damaged line.
     next: ?history_pages.Cursor,
     damaged: bool,
+    /// The read rows whose titles the restore sends (`history_pages.Page`).
+    title_from: u64,
+    title_until: ?u64,
 };
 
 fn writeHistoryCursor(w: *std.Io.Writer, cursor: history_pages.Cursor) !void {
@@ -1296,7 +1306,7 @@ fn sendNewestHistoryPage(state: *server.ServerState, alloc: Allocator, arena: Al
     const page = try history_pages.build(state, arena, session_id, null, history_pages.newest_budget);
     for (page.updates) |update| try state.writer.writeNotification(alloc, "session/update", update);
     try sendHistoryMarker(state, alloc, session_id, "\"historyNewestEnd\":true");
-    return .{ .next = page.next, .damaged = page.damaged };
+    return .{ .next = page.next, .damaged = page.damaged, .title_from = page.title_from, .title_until = page.title_until };
 }
 
 /// The model's history, after the bottom screen went out with the settings
@@ -1305,11 +1315,45 @@ fn sendNewestHistoryPage(state: *server.ServerState, alloc: Allocator, arena: Al
 fn restoreActiveHistory(state: *server.ServerState, alloc: Allocator, workspace_root: []const u8) !void {
     const active = &state.active_session.?;
     const v2 = active.v2.?;
-    var full = try v2.durableState(alloc, workspace_root);
+    if (active.read_targets) |*old| old.deinit();
+    active.read_targets = try read_targets.ReadTargets.init(state.alloc, tool_call_presentation.activeToolRegistry(state), workspace_root);
+    const targets = &active.read_targets.?;
+    var full = try v2.durableStateWith(alloc, workspace_root, targets.toolSink());
     defer full.deinit(alloc);
+    const counts = targets.counts();
+    debug_trace.logf("acp", "event=history_read_targets rows={d} labels={d} bytes={d}", .{ counts.rows, counts.labels, targets.used });
     try active.session_rt.restoreWithPermissionState(alloc, full.state.conversation_language, full.state.history, full.state.permission_state);
     // The restore clears the downloads' blobs, which the load set up first (D44).
     active.session_rt.configureWebFetchArtifactBlobs(alloc, try v2.childCapability(), v2.id());
+}
+
+/// The active session's read-row targets, once its restore has recorded them.
+fn activeReadTargets(state: *server.ServerState) ?*const read_targets.ReadTargets {
+    const active = if (state.active_session) |*a| a else return null;
+    return if (active.read_targets) |*targets| targets else null;
+}
+
+/// After the restore, each read row at or after `from` (the newest page's
+/// first turn) gets its title as a title-only `tool_call_update`. The newest
+/// page was built before the restore, so a row whose saving call is outside the
+/// page had the generic title. The title is the one a whole load shows.
+fn sendReadTitleUpdates(state: *server.ServerState, alloc: Allocator, session_id: []const u8, from: u64, until: ?u64) !void {
+    const targets = activeReadTargets(state) orelse return;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const titles = try targets.titlesFrom(arena_state.allocator(), from, until);
+    for (titles) |row| {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try out.writer.writeAll("{\"sessionId\":");
+        try writeJsonStr(session_id, &out.writer);
+        try out.writer.writeAll(",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
+        try writeJsonStr(row.id, &out.writer);
+        try out.writer.writeAll(",\"title\":");
+        try writeJsonStr(row.title, &out.writer);
+        try out.writer.writeAll("}}");
+        try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
+    }
 }
 
 /// `_fx/session/history` with `{"sessionId", "cursor": {"offset", "seq", "part"}}`: the page
@@ -1976,6 +2020,7 @@ pub fn sendExecutionHistory(
             .alloc = alloc,
             .workspace_root = if (state.active_session) |*active| active.workspace_root else state.workspace_root,
             .sources = sources,
+            .targets = activeReadTargets(state),
         },
         execution,
     );
@@ -2040,6 +2085,8 @@ const ReplaySources = struct {
     alloc: Allocator,
     workspace_root: []const u8,
     sources: *runtime_tool_presentation.ReplayedSavedOutputSources,
+    /// The saved-output targets the restore recorded, when this session has them.
+    targets: ?*const read_targets.ReadTargets = null,
 };
 
 fn planToolCallFrame(
@@ -2052,12 +2099,22 @@ fn planToolCallFrame(
     result: ?types.PersistedToolResult,
 ) !ReplayToolCall {
     var call = replayed_call;
-    call.resolved_display_target = try runtime_tool_presentation.readToolResultDisplayTarget(
-        arena,
-        registry,
-        call,
-        replay_sources.sources,
-    );
+    // A session the restore indexed names each read row's target from the index,
+    // which is the target a whole load shows at that row (`read_targets.zig`).
+    call.resolved_display_target = if (replay_sources.targets) |targets|
+        targets.targetOf(call.id) orelse try runtime_tool_presentation.readToolResultDisplayTarget(
+            arena,
+            registry,
+            call,
+            replay_sources.sources,
+        )
+    else
+        try runtime_tool_presentation.readToolResultDisplayTarget(
+            arena,
+            registry,
+            call,
+            replay_sources.sources,
+        );
     if (result) |saved| try replay_sources.sources.record(
         replay_sources.alloc,
         registry,

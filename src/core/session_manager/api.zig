@@ -485,6 +485,14 @@ pub const Manager = struct {
         return session_mod.readBlob(&m.env, gpa, id, hash);
     }
 
+    /// The size of a durable blob of session `id`, without reading its bytes.
+    pub fn blobSize(m: *Manager, id: []const u8, hash: []const u8) BlobError!u64 {
+        try checkId(id);
+        if (!schema.validBlobHash(hash)) return error.InvalidArgument;
+        if (!try readyToRead(m)) return error.NotFound;
+        return session_mod.blobSize(&m.env, id, hash);
+    }
+
     /// The path of a durable blob of session `id`, for a tool that opens
     /// files by path, such as a web-fetch download (D49). The file is
     /// read-only; only `getBlob` checks its bytes. The caller frees it.

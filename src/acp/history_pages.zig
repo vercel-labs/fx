@@ -3,8 +3,9 @@
 //! which holds the bottom screen, and `_fx/session/history` sends each older
 //! one. A page holds whole turns, newest first back to a budget of update
 //! bytes, except a turn that alone passes the budget: its final reply is cut
-//! at a paragraph start, and the cursor's `part` says where, so the bottom
-//! screen stays small whatever the size of the chat or of one reply.
+//! at a paragraph start near the budget, or else at the budget on a character
+//! boundary, and the cursor's `part` says where. So a page stays near the
+//! budget whatever the size of the chat or of one reply.
 //! `tests/tla/session/HistoryLoad.tla` models it (BottomBounded, LoadBounded,
 //! TranscriptExact).
 
@@ -54,6 +55,12 @@ pub const Page = struct {
     next: ?Cursor,
     /// A damaged line stopped the read: older history can't be read.
     damaged: bool,
+    /// The read rows whose titles the client gets after the restore: those at or
+    /// after `title_from`, and before `title_until` when it is set. A cut turn's
+    /// head goes with the older page that sends its reply's start, so its rows are
+    /// left out here.
+    title_from: u64 = 0,
+    title_until: ?u64 = null,
     /// Its last update continues the message the client shows right below.
     continues: bool,
 };
@@ -89,7 +96,7 @@ pub fn build(
     } else null;
     const found = try v2.historyPage(arena, before, budget);
     const continues = if (end) |c| c.part > 0 else false;
-    if (found.turns.len == 0) return .{ .updates = &.{}, .next = null, .damaged = found.damaged, .continues = false };
+    if (found.turns.len == 0) return .{ .updates = &.{}, .next = null, .damaged = found.damaged, .continues = false, .title_until = 0 };
 
     var capture: Capture = .{ .arena = arena };
     var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
@@ -109,7 +116,7 @@ pub fn build(
         var all: std.ArrayList([]const u8) = .empty;
         for (turns) |turn| try all.appendSlice(arena, turn.whole);
         const next: ?Cursor = if (found.older) .{ .offset = found.turns[0].offset, .seq = found.turns[0].seq } else null;
-        return .{ .updates = all.items, .next = next, .damaged = found.damaged, .continues = continues };
+        return .{ .updates = all.items, .next = next, .damaged = found.damaged, .continues = continues, .title_from = found.turns[0].offset };
     }
 
     // The newest turn may be cut short by the cursor's `part`: only inside its reply, and
@@ -131,6 +138,7 @@ pub fn build(
     var next: ?Cursor = if (first > 0 or found.older) .{ .offset = found.turns[first].offset, .seq = found.turns[first].seq } else null;
 
     const newest_start = found.turns[turns.len - 1];
+    var title_until: ?u64 = null;
     if (newest.reply) |reply| {
         const reply_end = limit orelse reply.len;
         const cut = if (sizes[turns.len - 1] > budget) paragraphCut(reply, reply_end, budget) else 0;
@@ -139,12 +147,20 @@ pub fn build(
             // the next page.
             try out.appendSlice(arena, try collector.chunk(reply[cut..reply_end]));
             next = .{ .offset = newest_start.offset, .seq = newest_start.seq, .part = cut };
+            title_until = newest_start.offset;
         } else if (limit != null) {
             try out.appendSlice(arena, newest.head);
             try out.appendSlice(arena, try collector.chunk(reply[0..reply_end]));
         } else try out.appendSlice(arena, newest.whole);
     } else try out.appendSlice(arena, newest.whole);
-    return .{ .updates = out.items, .next = next, .damaged = found.damaged, .continues = continues };
+    return .{
+        .updates = out.items,
+        .next = next,
+        .damaged = found.damaged,
+        .continues = continues,
+        .title_from = found.turns[first].offset,
+        .title_until = title_until,
+    };
 }
 
 /// Encodes each turn of a page as it is replayed.
@@ -214,23 +230,29 @@ pub fn fitting(sizes: []const usize, budget: usize) usize {
     return count;
 }
 
-/// Where to cut `text[0..end]` so about `budget` bytes follow the cut: the
-/// first paragraph start at or past `end - budget`, else the last one before
-/// it, so a long paragraph goes whole. 0, no cut, when `end` fits or there
-/// is no paragraph start.
+/// Where to cut `text[0..end]` so at most `budget` bytes follow the cut: the
+/// first paragraph start at or past `end - budget`, else the first character
+/// start at or past it, so a long paragraph is cut inside it and the tail
+/// still fits. 0, no cut, when `end` fits.
 pub fn paragraphCut(text: []const u8, end: usize, budget: usize) usize {
     if (end <= budget) return 0;
     const lowest = end - budget;
-    var last_before: usize = 0;
     var from: usize = 0;
     while (std.mem.findPos(u8, text[0..end], from, "\n\n")) |at| {
         const start = at + 2;
         if (start >= end) break;
         if (start >= lowest) return start;
-        last_before = start;
         from = at + 1;
     }
-    return last_before;
+    return characterAtOrAfter(text, lowest, end);
+}
+
+/// The first byte at or after `at` that starts a UTF-8 character, or 0 (no
+/// cut) when no such byte is before `end`.
+fn characterAtOrAfter(text: []const u8, at: usize, end: usize) usize {
+    var index = at;
+    while (index < end and text[index] & 0xC0 == 0x80) index += 1;
+    return if (index < end) index else 0;
 }
 
 test "fitting takes the newest turns that fit, and at least one" {
@@ -247,12 +269,21 @@ test "paragraphCut leaves about the budget after the cut, at a paragraph start" 
     // The first paragraph start at or past end - 10 is the one before "cccc".
     try std.testing.expectEqual(@as(usize, 12), paragraphCut(text, text.len, 10));
     try std.testing.expectEqualStrings("cccc\n\ndddd", text[paragraphCut(text, text.len, 10)..]);
-    // Inside a long paragraph: the last start before it, so it goes whole.
+    // Inside a long paragraph: no start at or past the budget, so the cut is
+    // in the paragraph, at the budget, and the tail fits it.
     const long = "aa\n\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    try std.testing.expectEqual(@as(usize, 4), paragraphCut(long, long.len, 5));
-    // No paragraph start at all: no cut.
+    try std.testing.expectEqual(long.len - 5, paragraphCut(long, long.len, 5));
+    try std.testing.expectEqualStrings("bbbbb", long[long.len - 5 ..]);
+    // No paragraph start at all: the cut is at the budget too.
     const one_paragraph: [64]u8 = @splat('x');
-    try std.testing.expectEqual(@as(usize, 0), paragraphCut(&one_paragraph, 64, 8));
+    try std.testing.expectEqual(@as(usize, 56), paragraphCut(&one_paragraph, 64, 8));
+    // A cut never splits a UTF-8 character: each "é" is two bytes, and the budget
+    // point (13) is inside one, so the cut moves to the next character start.
+    const accents = "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}";
+    const cut = paragraphCut(accents, accents.len, 7);
+    try std.testing.expectEqual(@as(usize, 14), cut);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(accents[cut..]));
+    try std.testing.expect(accents.len - cut <= 7);
     // A cut inside an earlier part, as a cursor's `part` makes.
     try std.testing.expectEqual(@as(usize, 6), paragraphCut(text, 12, 6));
 }

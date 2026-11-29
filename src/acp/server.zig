@@ -68,6 +68,7 @@ const libfx_steering = @import("libfx_steering.zig");
 const journal_events = @import("../core/agent/runtime/journal.zig");
 const libfx_journal = @import("libfx_journal.zig");
 const tool_call_identities = @import("../core/mcp/tool_call_identities.zig");
+const read_targets = @import("read_targets.zig");
 
 const Allocator = std.mem.Allocator;
 const ErrorCode = jsonrpc.ErrorCode;
@@ -286,6 +287,8 @@ pub const ActiveSessionState = struct {
     client_system_prompt: []u8 = &.{},
     /// MCP identities shown for earlier tool calls, for session/load replay.
     tool_identities: tool_call_identities.Record = .{},
+    /// The saved-output targets of the session's read rows, for the history pages; set by its restore.
+    read_targets: ?read_targets.ReadTargets = null,
     cancel_flag: std.atomic.Value(bool),
     /// Set with `cancel_flag` only by a cancel that stops the turn: the
     /// client's `session/cancel`, its closed steering, or a host tool it
@@ -979,6 +982,7 @@ fn destroyActiveSession(state: *ServerState) void {
     state.alloc.free(active.model);
     if (active.client_system_prompt.len > 0) state.alloc.free(active.client_system_prompt);
     active.tool_identities.deinit(state.alloc);
+    if (active.read_targets) |*targets| targets.deinit();
     active.steering.deinit(state.alloc);
     if (active.journal) |*journal| journal.deinit(state.alloc);
     active.staged_images.deinit(state.alloc);

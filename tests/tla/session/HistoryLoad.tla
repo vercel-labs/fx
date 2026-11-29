@@ -52,9 +52,15 @@ CONSTANTS
     Other,       \* a second fx on the session: "none" | "closes" (holds the lock, then closes) | "keeps"
     MaxOther,    \* turns the other fx may append while it holds the lock
     Design,      \* "current" | "a" | "b"
+    BlobTurn,    \* the turn whose reply is a blob (its content is BlobWeight); 0 for none
+    BlobWeight,  \* that reply's content, in budget units; 1 when BlobTurn is 0
+    CompactAfter, \* the turn a compaction line follows; 0 for none
+    ReadTurn,    \* the turn whose read_tool_result names ReadSource's saved output; 0 for none
+    ReadSource,  \* the turn whose save ReadTurn reads; 0 for none
     Cut,         \* where a real fx started each page: page end piece -> its first
                  \* piece, for the trace check (`HistoryLoadTrace.tla`); <<>> otherwise
     Mutant       \* "none" | "no_split" | "no_tag" | "past_damage" | "split_continuation"
+                 \* | "whole_window" | "walk_past" | "lose_label" | "lost_title" | "title_head"
                  \* | "prompt_before_restore" | "no_generation" | "ignore_capability"
                  \* | "read_before_lock" | "send_before_lock"
 
@@ -63,21 +69,27 @@ ASSUME BigTurn \in 0..Turns /\ Damaged \in 0..(Turns - 1) /\ Continued \in 0..Tu
 ASSUME Continued /= 1 /\ (Continued > 0 => Damaged \notin {Continued - 1, Continued} /\ BigTurn \notin {Continued - 1, Continued})
 ASSUME Design \in {"current", "a", "b"}
 ASSUME Mutant \in {"none", "no_split", "no_tag", "past_damage", "split_continuation",
+                   "whole_window", "walk_past", "lose_label", "lost_title", "title_head",
                    "prompt_before_restore", "no_generation", "ignore_capability",
                    "read_before_lock", "send_before_lock"}
 ASSUME Other \in {"none", "closes", "keeps"} /\ MaxOther \in Nat
+ASSUME BlobTurn \in 0..Turns /\ CompactAfter \in 0..Turns /\ ReadTurn \in 0..Turns /\ ReadSource \in 0..Turns
+ASSUME BlobWeight \in Nat /\ BlobWeight >= 1
+ASSUME ReadTurn = 0 \/ ReadSource < ReadTurn
 
 Mode == IF Design = "current" \/ (OldClient /\ Mutant /= "ignore_capability") THEN "current" ELSE Design
 
 Pieces(t) == IF t = BigTurn THEN Big ELSE 1
 RECURSIVE FlatLog(_)
+CompactTurn == 1000
 FlatLog(t) == IF t = 0 THEN <<>> ELSE FlatLog(t - 1) \o [i \in 1..Pieces(t) |-> [t |-> t, i |-> i]]
+              \o (IF t = CompactAfter /\ t > 0 THEN <<[t |-> CompactTurn, i |-> 0]>> ELSE <<>>)
 SavedLog == FlatLog(Turns)
 
 \* A page bounds what fx reads and sends before the client has its bottom
 \* screen: Budget pieces, and one more turn when a continuation needs the
 \* turn it continues.
-Bound == Budget + 1
+Bound == Budget + IF BlobTurn = 0 THEN 1 ELSE BlobWeight
 
 VARIABLES
     log,        \* every piece, oldest first; a live turn is appended when it starts
@@ -104,11 +116,12 @@ VARIABLES
     started, crashes, reloads,
     holder,     \* who holds the session's flock: "none" | "fx" | "other"
     busy,       \* the client got Busy for its load
-    otherTurns  \* turns the other fx appended
+    otherTurns, \* turns the other fx appended
+    aux         \* what the client shows of read rows' labels, and whether the bottom read past a compaction
 
 vars == <<log, fx, plan, req, pending, chan, restored, sentBottom, loadEnd, gen, view, live, bottom,
           replied, cursor, inflight, notice, workBefore, loadWork, tags, unrestoredPrompt, started,
-          crashes, reloads, holder, busy, otherTurns>>
+          crashes, reloads, holder, busy, otherTurns, aux>>
 lockVars == <<holder, busy, otherTurns>>
 
 Last(s) == s[Len(s)]
@@ -128,13 +141,31 @@ ForwardEnd(e) == IF Damaged = 0 THEN e ELSE FirstOf(Damaged) - 1
 \* Floor; inside a turn, forward to the next turn's start, unless the page is
 \* all one turn, which is cut at a paragraph start (the "no_split" mutant
 \* sends that turn whole); then back to the turn a continuation continues.
+\* Content, in budget units: a reply blob counts BlobWeight, every other piece one.
+Wt(p) == IF BlobTurn > 0 /\ log[p].t = BlobTurn THEN BlobWeight ELSE 1
+RECURSIVE SumW(_, _)
+SumW(p, q) == IF q < p THEN 0 ELSE Wt(q) + SumW(p, q - 1)
+RECURSIVE SeqW(_)
+SeqW(s) == IF s = <<>> THEN 0 ELSE Wt(Head(s)) + SeqW(Tail(s))
+\* The content a message reads before the bottom screen, and the pieces it sends.
+WorkOf(m) == IF m.kind = "piece" THEN Wt(m.p) ELSE IF m.kind = "block" THEN SeqW(m.ps) ELSE 0
+Sent(m) == IF m.kind = "piece" THEN {m.p} ELSE IF m.kind = "block" THEN Range(m.ps) ELSE {}
+\* The compaction line's place in the saved log; 0 for none.
+RECURSIVE Count(_)
+Count(t) == IF t = 0 THEN 0 ELSE Count(t - 1) + Pieces(t) + (IF t = CompactAfter THEN 1 ELSE 0)
+CompactPos == IF CompactAfter = 0 THEN 0 ELSE Count(CompactAfter)
+
 NextStart(p, e) == CHOOSE q \in p..e : TurnStart(q) /\ \A r \in p..(q - 1) : ~TurnStart(r)
 BudgetStart(e) ==
-    LET s0 == IF e + 1 > Budget /\ e + 1 - Budget > Floor THEN e + 1 - Budget ELSE Floor
-        s1 == IF TurnStart(s0) THEN s0
-              ELSE IF TurnOf(s0) = TurnOf(e)
-                   THEN (IF Mutant = "no_split" /\ FirstOf(TurnOf(e)) >= Floor THEN FirstOf(TurnOf(e)) ELSE s0)
-              ELSE NextStart(s0, e)
+    LET s0 == IF Mutant = "whole_window" THEN Floor
+              ELSE IF SumW(Floor, e) < Budget THEN Floor
+              ELSE CHOOSE s \in Floor..e : SumW(s, e) >= Budget /\ SumW(s + 1, e) < Budget
+        s0c == IF CompactPos > 0 /\ e > CompactPos /\ s0 <= CompactPos /\ Mutant /= "walk_past"
+               THEN CompactPos + 1 ELSE s0
+        s1 == IF TurnStart(s0c) THEN s0c
+              ELSE IF TurnOf(s0c) = TurnOf(e)
+                   THEN (IF Mutant = "no_split" /\ FirstOf(TurnOf(e)) >= Floor THEN FirstOf(TurnOf(e)) ELSE s0c)
+              ELSE NextStart(s0c, e)
         s2 == IF Mutant /= "split_continuation" /\ TurnStart(s1) /\ TurnOf(s1) = Continued /\ FirstOf(Continued - 1) >= Floor
               THEN FirstOf(Continued - 1) ELSE s1
     IN s2
@@ -145,13 +176,38 @@ PageStart(e) == IF e \in DOMAIN Cut THEN Cut[e] ELSE BudgetStart(e)
 \* The model's own configs give no cut (`Cut <- NoCut`): a config file can't write <<>>.
 NoCut == <<>>
 
-Piece(p, tag, g) == [kind |-> "piece", p |-> p, ps |-> <<>>, tag |-> tag, g |-> g, c |-> 0]
-Mark(kind, g, c) == [kind |-> kind, p |-> 0, ps |-> <<>>, tag |-> "none", g |-> g, c |-> c]
+Piece(p, tag, g) == [kind |-> "piece", p |-> p, ps |-> <<>>, tag |-> tag, g |-> g, c |-> 0, ix |-> FALSE]
+Mark(kind, g, c) == [kind |-> kind, p |-> 0, ps |-> <<>>, tag |-> "none", g |-> g, c |-> c, ix |-> FALSE]
 Up(p, q, tag, g) == [k \in 1..(IF q >= p THEN q - p + 1 ELSE 0) |-> Piece(p + k - 1, tag, g)]
 Run(p, q) == [k \in 1..(IF q >= p THEN q - p + 1 ELSE 0) |-> p + k - 1]
 \* A page above the client's view: its pieces in order, put above as one block.
-Block(kind, p, q, g, c) == [kind |-> kind, p |-> 0, ps |-> Run(p, q), tag |-> IF Mutant = "no_tag" THEN "replay" ELSE "older", g |-> g, c |-> c]
+Block(kind, p, q, g, c) == [kind |-> kind, p |-> 0, ps |-> Run(p, q), tag |-> IF Mutant = "no_tag" THEN "replay" ELSE "older", g |-> g, c |-> c, ix |-> FALSE]
 Restore == Mark("restore", 0, 0)
+\* The bottom's titles: a title-only update for each read row of the newest page, after the restore.
+\* A cut page (it starts inside its newest turn, whose head went with an older page)
+\* titles nothing: that turn's rows are titled with the older page, which the client
+\* has not received yet. The title_head mutant titles the cut turn from its start, so
+\* it names a call that is not on the page.
+TitlesOf(s, e, g) ==
+    IF Mutant = "title_head" THEN Block("titles", FirstOf(TurnOf(e)), e, g, 0)
+    ELSE IF FirstOf(TurnOf(e)) < s THEN Block("titles", e + 1, e, g, 0)
+    ELSE Block("titles", s, e, g, 0)
+Titles(s, e, g) == [TitlesOf(s, e, g) EXCEPT !.ix = TRUE]
+
+\* A read row's label is a save's label; the pieces of the save and the row are
+\* in the log. `Pos` bounds the pieces a client can have shown.
+IsReadPiece(p) == ReadTurn > 0 /\ p <= Len(log) /\ log[p].t = ReadTurn
+IsSourcePiece(p) == ReadSource > 0 /\ p <= Len(log) /\ log[p].t = ReadSource
+Pos == 1..(Len(SavedLog) + MaxLive + 1)
+AuxInit == [lab |-> [p \in Pos |-> 0], past |-> FALSE, bad |-> FALSE]
+CarriedPieces(m) == IF m.kind \in {"block", "page", "titles"} THEN Range(m.ps) ELSE IF m.kind = "piece" THEN {m.p} ELSE {}
+\* The label a message gives a read row: the save's label when the message is
+\* built after the index (`ix`), or when the message carries the save too; else
+\* the row is generic (0).
+LabelFor(p, m) == IF ~IsReadPiece(p) THEN 0
+                  ELSE IF m.ix THEN ReadSource
+                  ELSE IF \E q \in CarriedPieces(m) : IsSourcePiece(q) THEN ReadSource
+                  ELSE 0
 
 \* "a": every page older than the one ending at `e`, newest first.
 RECURSIVE OlderPages(_, _)
@@ -167,11 +223,12 @@ LoadPlan(e, g) ==
          [] Mode = "b" -> Up(s, e, "newest", g) \o <<Mark("bottom", g, 0)>>
                           \o (IF older = 0 THEN gap ELSE <<>>) \o <<Mark("reply", g, older)>>
                           \o (IF Mutant = "prompt_before_restore" THEN <<>> ELSE <<Restore>>)
+                          \o (IF Mutant = "lost_title" \/ ReadTurn = 0 THEN <<>> ELSE <<Titles(s, e, g)>>)
 
 PagePlan(c, g) ==
     LET s == PageStart(c - 1)
         older == IF s > Floor THEN s ELSE 0
-    IN (IF older = 0 /\ Floor > 1 THEN <<Mark("notice", g, 0)>> ELSE <<>>) \o <<Block("page", s, c - 1, g, older)>>
+    IN (IF older = 0 /\ Floor > 1 THEN <<Mark("notice", g, 0)>> ELSE <<>>) \o <<[Block("page", s, c - 1, g, older) EXCEPT !.ix = Mutant /= "lose_label"]>>
 
 Init ==
     /\ log = SavedLog /\ fx = "idle" /\ plan = <<>> /\ req = <<>> /\ pending = <<>> /\ chan = <<>>
@@ -180,12 +237,14 @@ Init ==
     /\ notice = FALSE /\ workBefore = 0 /\ loadWork = 0 /\ tags = {} /\ unrestoredPrompt = FALSE
     /\ started = 0 /\ crashes = 0 /\ reloads = 0
     /\ holder = (IF Other = "none" THEN "none" ELSE "other") /\ busy = FALSE /\ otherTurns = 0
+    /\ aux = AuxInit
 
 \* The client sends `session/load`. With the lock free or its own, fx takes
 \* it and plans what it sends; while the other fx holds it, fx waits.
 Load ==
     /\ fx = "idle" /\ ~replied /\ ~busy /\ view = <<>>
     /\ sentBottom' = FALSE /\ workBefore' = 0 /\ loadWork' = 0 /\ tags' = {}
+    /\ aux' = [aux EXCEPT !.past = FALSE]
     /\ IF holder = "other"
        THEN /\ fx' = "waiting"
             /\ plan' = IF Mutant = "read_before_lock" THEN LoadPlan(Len(log), gen) ELSE <<>>
@@ -203,7 +262,7 @@ Load ==
 OtherAppend ==
     /\ holder = "other" /\ otherTurns < MaxOther
     /\ log' = Append(log, [t |-> 100 + otherTurns, i |-> 1]) /\ otherTurns' = otherTurns + 1
-    /\ UNCHANGED <<fx, plan, req, pending, chan, restored, sentBottom, loadEnd, gen, view, live, bottom,
+    /\ UNCHANGED <<aux, fx, plan, req, pending, chan, restored, sentBottom, loadEnd, gen, view, live, bottom,
                    replied, cursor, inflight, notice, workBefore, loadWork, tags, unrestoredPrompt, started,
                    crashes, reloads, holder, busy>>
 
@@ -211,7 +270,7 @@ OtherAppend ==
 OtherRelease ==
     /\ holder = "other" /\ Other = "closes"
     /\ holder' = "none"
-    /\ UNCHANGED <<log, fx, plan, req, pending, chan, restored, sentBottom, loadEnd, gen, view, live, bottom,
+    /\ UNCHANGED <<log, aux, fx, plan, req, pending, chan, restored, sentBottom, loadEnd, gen, view, live, bottom,
                    replied, cursor, inflight, notice, workBefore, loadWork, tags, unrestoredPrompt, started,
                    crashes, reloads, busy, otherTurns>>
 
@@ -220,7 +279,7 @@ LockTaken ==
     /\ fx = "waiting" /\ holder = "none"
     /\ holder' = "fx" /\ fx' = "loading" /\ loadEnd' = Len(log)
     /\ plan' = IF Mutant = "read_before_lock" THEN plan ELSE LoadPlan(Len(log), gen)
-    /\ UNCHANGED <<log, req, pending, chan, restored, sentBottom, gen, view, live, bottom, replied, cursor,
+    /\ UNCHANGED <<log, aux, req, pending, chan, restored, sentBottom, gen, view, live, bottom, replied, cursor,
                    inflight, notice, workBefore, loadWork, tags, unrestoredPrompt, started, crashes, reloads,
                    busy, otherTurns>>
 
@@ -229,7 +288,7 @@ LockTaken ==
 GiveUp ==
     /\ fx = "waiting" /\ holder = "other"
     /\ fx' = "failed" /\ plan' = <<>> /\ chan' = Append(chan, Mark("busy", gen, 0))
-    /\ UNCHANGED <<log, req, pending, restored, sentBottom, loadEnd, gen, view, live, bottom, replied, cursor,
+    /\ UNCHANGED <<log, aux, req, pending, restored, sentBottom, loadEnd, gen, view, live, bottom, replied, cursor,
                    inflight, notice, workBefore, loadWork, tags, unrestoredPrompt, started, crashes, reloads,
                    holder, busy, otherTurns>>
 
@@ -242,8 +301,9 @@ Send ==
        /\ chan' = IF m.kind = "restore" THEN chan ELSE Append(chan, m)
        /\ fx' = IF m.kind = "reply" THEN "loaded" ELSE fx
        /\ sentBottom' = (sentBottom \/ m.kind \in {"bottom", "reply"})
-       /\ workBefore' = workBefore + (IF m.kind \in {"piece", "block"} /\ ~sentBottom /\ fx = "loading" THEN Len(m.ps) + (IF m.kind = "piece" THEN 1 ELSE 0) ELSE 0)
-       /\ loadWork' = loadWork + (IF m.kind \in {"piece", "block"} /\ fx = "loading" THEN Len(m.ps) + (IF m.kind = "piece" THEN 1 ELSE 0) ELSE 0)
+       /\ workBefore' = workBefore + (IF m.kind \in {"piece", "block"} /\ ~sentBottom /\ fx = "loading" THEN WorkOf(m) ELSE 0)
+       /\ aux' = [aux EXCEPT !.past = aux.past \/ (~sentBottom /\ Mode = "b" /\ fx = "loading" /\ CompactPos > 0 /\ loadEnd > CompactPos /\ \E q \in Sent(m) : q <= CompactPos)]
+       /\ loadWork' = loadWork + (IF m.kind \in {"piece", "block"} /\ fx = "loading" THEN WorkOf(m) ELSE 0)
        /\ tags' = IF m.kind \in {"piece", "block"} /\ fx = "loading" THEN tags \cup {m.tag} ELSE tags
     /\ UNCHANGED <<log, req, pending, loadEnd, gen, view, live, bottom, replied, cursor, inflight, notice,
                    unrestoredPrompt, started, crashes, reloads>> /\ UNCHANGED lockVars
@@ -255,7 +315,7 @@ Receive ==
     /\ LET m == Head(chan) IN
        /\ chan' = Tail(chan)
        /\ IF m.g /= gen /\ Mutant /= "no_generation"
-          THEN UNCHANGED <<view, live, bottom, replied, cursor, inflight, notice>>
+          THEN UNCHANGED <<view, live, bottom, replied, cursor, inflight, notice, aux>>
           ELSE /\ view' = CASE m.kind = "piece" -> Append(view, m.p)
                             [] m.kind \in {"block", "page"} /\ m.tag = "older" -> m.ps \o view
                             [] m.kind \in {"block", "page"} -> view \o m.ps
@@ -266,6 +326,9 @@ Receive ==
                /\ cursor' = IF m.kind \in {"reply", "page"} THEN m.c ELSE cursor
                /\ inflight' = IF m.kind = "page" THEN FALSE ELSE inflight
                /\ notice' = (notice \/ m.kind = "notice")
+               /\ aux' = [lab |-> [p \in Pos |-> IF p \in CarriedPieces(m) THEN LabelFor(p, m) ELSE aux.lab[p]],
+                          past |-> aux.past,
+                          bad |-> aux.bad \/ (m.kind = "titles" /\ \E q \in Range(m.ps) : q \notin Range(view))]
     /\ busy' = (busy \/ (Head(chan).kind = "busy" /\ Head(chan).g = gen))
     /\ UNCHANGED <<log, fx, plan, req, pending, restored, sentBottom, loadEnd, gen, workBefore, loadWork,
                    tags, unrestoredPrompt, started, crashes, reloads, holder, otherTurns>>
@@ -275,17 +338,17 @@ Receive ==
 Prompt ==
     /\ fx = "loaded" /\ replied /\ plan = <<>> /\ started < MaxLive
     /\ log' = Append(log, [t |-> Turns + started + 1, i |-> 1])
-    /\ pending' = Append(pending, [kind |-> "live", p |-> Len(log) + 1, ps |-> <<>>, tag |-> "live", g |-> gen, c |-> 0])
+    /\ pending' = Append(pending, [kind |-> "live", p |-> Len(log) + 1, ps |-> <<>>, tag |-> "live", g |-> gen, c |-> 0, ix |-> FALSE])
     /\ unrestoredPrompt' = (unrestoredPrompt \/ ~restored)
     /\ started' = started + 1
-    /\ UNCHANGED <<fx, plan, req, chan, restored, sentBottom, loadEnd, gen, view, live, bottom, replied,
+    /\ UNCHANGED <<aux, fx, plan, req, chan, restored, sentBottom, loadEnd, gen, view, live, bottom, replied,
                    cursor, inflight, notice, workBefore, loadWork, tags, crashes, reloads>> /\ UNCHANGED lockVars
 
 LiveSend ==
     /\ fx \in {"loading", "loaded"} /\ pending /= <<>>
     /\ chan' = Append(chan, Head(pending))
     /\ pending' = Tail(pending)
-    /\ UNCHANGED <<log, fx, plan, req, restored, sentBottom, loadEnd, gen, view, live, bottom, replied,
+    /\ UNCHANGED <<log, aux, fx, plan, req, restored, sentBottom, loadEnd, gen, view, live, bottom, replied,
                    cursor, inflight, notice, workBefore, loadWork, tags, unrestoredPrompt, started, crashes, reloads>>
     /\ UNCHANGED lockVars
 
@@ -293,14 +356,14 @@ LiveSend ==
 ScrollTop ==
     /\ Mode = "b" /\ replied /\ cursor > 0 /\ ~inflight /\ fx = "loaded"
     /\ req' = Append(req, [c |-> cursor, g |-> gen]) /\ inflight' = TRUE
-    /\ UNCHANGED <<log, fx, plan, pending, chan, restored, sentBottom, loadEnd, gen, view, live, bottom,
+    /\ UNCHANGED <<log, aux, fx, plan, pending, chan, restored, sentBottom, loadEnd, gen, view, live, bottom,
                    replied, cursor, notice, workBefore, loadWork, tags, unrestoredPrompt, started, crashes, reloads>>
     /\ UNCHANGED lockVars
 
 Page ==
     /\ fx = "loaded" /\ plan = <<>> /\ req /= <<>>
     /\ plan' = PagePlan(Head(req).c, Head(req).g) /\ req' = Tail(req)
-    /\ UNCHANGED <<log, fx, pending, chan, restored, sentBottom, loadEnd, gen, view, live, bottom, replied,
+    /\ UNCHANGED <<log, aux, fx, pending, chan, restored, sentBottom, loadEnd, gen, view, live, bottom, replied,
                    cursor, inflight, notice, workBefore, loadWork, tags, unrestoredPrompt, started, crashes, reloads>>
     /\ UNCHANGED lockVars
 
@@ -310,7 +373,7 @@ Crash ==
     /\ fx \in {"loading", "loaded", "waiting"} /\ crashes < MaxCrashes
     /\ fx' = "dead" /\ plan' = <<>> /\ req' = <<>> /\ pending' = <<>> /\ crashes' = crashes + 1
     /\ holder' = IF holder = "fx" THEN "none" ELSE holder
-    /\ UNCHANGED <<log, chan, restored, sentBottom, loadEnd, gen, view, live, bottom, replied, cursor,
+    /\ UNCHANGED <<log, aux, chan, restored, sentBottom, loadEnd, gen, view, live, bottom, replied, cursor,
                    inflight, notice, workBefore, loadWork, tags, unrestoredPrompt, started, reloads, busy, otherTurns>>
 
 \* The pane loads the chat again: through the same fx, whose pipe still holds
@@ -323,7 +386,7 @@ Reload ==
     /\ IF fx = "dead"
        THEN fx' = "idle" /\ chan' = <<>> /\ restored' = FALSE
        ELSE fx' = "idle" /\ chan' = chan /\ restored' = restored
-    /\ UNCHANGED <<log, plan, req, pending, sentBottom, loadEnd, workBefore, loadWork, tags,
+    /\ UNCHANGED <<log, aux, plan, req, pending, sentBottom, loadEnd, workBefore, loadWork, tags,
                    unrestoredPrompt, started, crashes, holder, otherTurns>>
 
 Next == Load \/ Send \/ Receive \/ Prompt \/ LiveSend \/ ScrollTop \/ Page \/ Crash \/ Reload
@@ -378,6 +441,18 @@ OldClientUnchanged == OldClient => tags \subseteq {"replay"}
 \* A load that gets Busy shows no history: none was read before the lock.
 BusyShowsNothing == busy => view = <<>>
 
+\* A read row shows its output's label, as a whole load does, once the client has
+\* everything fx will send. A row that loads before its save names no label in the
+\* window, so its title waits for the restore's update.
+LabelsEqual == Done => \A p \in Range(view) : IsReadPiece(p) => aux.lab[p] = ReadSource
+
+\* A load reads nothing before a compaction line that the bottom screen ends at.
+CompactionUnread == ~aux.past
+
+\* A title goes only to a read row the client already shows: no title names a call
+\* that is not on the page.
+TitlesShown == ~aux.bad
+
 -----------------------------------------------------------------------------
 (* Witnesses, each violated, so the designs' configs are not vacuous *)
 
@@ -393,5 +468,8 @@ NeverLockedBottom == ~(otherTurns > 0 /\ holder = "fx" /\ bottom /\ view /= <<>>
 
 \* A load gets Busy.
 NeverBusy == ~busy
+
+\* A read row shows generic on the bottom screen before the restore's title update.
+NeverGenericBottom == ~(bottom /\ \E p \in Range(view) : IsReadPiece(p) /\ aux.lab[p] = 0)
 
 =============================================================================

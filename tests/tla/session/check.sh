@@ -82,7 +82,7 @@ if [ "$#" -gt 0 ]; then
     expanded=""
     for arg in "$@"; do
         if [ "$arg" = "history" ]; then
-            expanded="$expanded history-current-bottom history-current-damage history-design-a history-design-a-core history-design-a-damage history-design-b history-design-b-damage history-design-b-old-client history-design-a-lock history-design-b-lock history-design-b-keeps history-mutant-no-split history-mutant-no-tag history-mutant-past-damage history-mutant-split-continuation history-mutant-prompt-before-restore history-mutant-no-generation history-mutant-ignore-capability history-mutant-read-before-lock history-mutant-send-before-lock history-witness-paged-to-top history-witness-live-during-page history-witness-locked-bottom history-witness-busy history-simulate-ideal history-simulate-nonideal"
+            expanded="$expanded history-current-bottom history-current-damage history-design-a history-design-a-core history-design-a-damage history-design-b history-design-b-damage history-design-b-old-client history-design-a-lock history-design-b-lock history-design-b-keeps history-mutant-no-split history-mutant-no-tag history-mutant-past-damage history-mutant-split-continuation history-mutant-prompt-before-restore history-mutant-no-generation history-mutant-ignore-capability history-mutant-read-before-lock history-mutant-send-before-lock history-witness-paged-to-top history-witness-live-during-page history-witness-locked-bottom history-witness-busy history-design-b-blob history-design-b-compact history-design-b-reads history-design-b-reads-bottom history-design-b-cut-titles history-mutant-title-head history-mutant-whole-window history-mutant-walk-past history-mutant-lose-label history-mutant-lost-title history-witness-generic-bottom history-simulate-ideal history-simulate-nonideal"
         elif [ "$arg" = "accepted" ]; then
             expanded="$expanded accepted-current-survives accepted-design-a accepted-design-a2 accepted-design-b accepted-mutant-a-two-lines accepted-mutant-a-show-before-write accepted-mutant-b-no-dedupe accepted-mutant-a-withdraw-after-drop accepted-mutant-a2-marker-later accepted-mutant-a2-withdraw-before-composer accepted-simulate-ideal accepted-simulate-nonideal"
         else
@@ -195,6 +195,17 @@ HistoryLoad history-witness-paged-to-top NeverPagedToTop
 HistoryLoad history-witness-live-during-page NeverLiveDuringPage
 HistoryLoad history-witness-locked-bottom NeverLockedBottom
 HistoryLoad history-witness-busy NeverBusy
+HistoryLoad history-design-b-blob -
+HistoryLoad history-design-b-compact -
+HistoryLoad history-design-b-reads -
+HistoryLoad history-design-b-reads-bottom -
+HistoryLoad history-design-b-cut-titles -
+HistoryLoad history-mutant-title-head TitlesShown
+HistoryLoad history-mutant-whole-window BottomBounded
+HistoryLoad history-mutant-walk-past CompactionUnread
+HistoryLoad history-mutant-lose-label LabelsEqual
+HistoryLoad history-mutant-lost-title LabelsEqual
+HistoryLoad history-witness-generic-bottom NeverGenericBottom
 HistoryLoad history-simulate-ideal simulate $sim_accepted
 HistoryLoad history-simulate-nonideal simulate $sim_accepted
 EOF

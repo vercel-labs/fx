@@ -4375,6 +4375,13 @@ pub const Session = struct {
     /// and keeps what later appends compare against: the last turn, the turn
     /// behind each history entry, and the stored usage and language.
     pub fn restore(self: *Session, alloc: Allocator) !Restored {
+        return self.restoreWith(alloc, null);
+    }
+
+    /// `restore`, with `tool_sink` handed each tool call and result of the log.
+    /// The log before the restore's start is read first, for tool pieces only
+    /// (`visitToolPrefix`), so each line is read once: the prefix, then the restore.
+    pub fn restoreWith(self: *Session, alloc: Allocator, tool_sink: ?ToolSink) !Restored {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         var scratch = std.heap.ArenaAllocator.init(alloc);
@@ -4383,7 +4390,10 @@ pub const Session = struct {
         const state = try self.handle.state(sa);
         self.last_turn = state.last_turn;
         self.turn_numbers.clearRetainingCapacity();
-        var restored = try restoreFrom(self.source(), alloc, sa, state, .{ .alloc = self.alloc, .list = &self.turn_numbers, .trim = &self.trim });
+        var src = self.source();
+        src.tool_sink = tool_sink;
+        if (tool_sink) |sink| try visitToolPrefix(src, alloc, try restoreStart(src, sa, state), sink);
+        var restored = try restoreFrom(src, alloc, sa, state, .{ .alloc = self.alloc, .list = &self.turn_numbers, .trim = &self.trim });
         errdefer restored.deinit(alloc);
         if (self.first_title) |value| self.alloc.free(value);
         self.first_title = null;
@@ -4432,9 +4442,10 @@ pub const Session = struct {
     const page_scan_lines: usize = 16;
 
     /// The turns that start before `before`, or before the log's end when it
-    /// is null: newest first back to `budget_bytes` of log, and at least one
-    /// turn. It reads backward through the manager's handle and takes no
-    /// lock, as `visitHistory` does. Caller frees with `deinit`.
+    /// is null: newest first back to `budget_bytes` of content (the log bytes,
+    /// and each reply blob's bytes), and at least one turn. It reads backward
+    /// through the manager's handle and takes no lock, as `visitHistory` does.
+    /// Caller frees with `deinit`.
     pub fn historyPage(self: *Session, alloc: Allocator, before: ?sm.Cursor, budget_bytes: u64) !HistoryPage {
         const src = self.source();
         var newest_first: std.ArrayList(sm.Cursor) = .empty;
@@ -4442,6 +4453,10 @@ pub const Session = struct {
         var from: sm.From = if (before) |c| .{ .at = c } else .end;
         var newest: ?u64 = if (before) |c| c.offset else null;
         var newer_continues = false;
+        // The page's content so far: the log bytes from the newest line, and the
+        // bytes of each reply blob passed. A reply blob's bytes are read from its size,
+        // so a page reads only the replies it sends, and one past the budget.
+        var reply_bytes: u64 = 0;
         const ended: struct { older: bool, damaged: bool } = scan: {
             while (true) {
                 var page = try src.readTo(alloc, from, .backward, page_scan_lines);
@@ -4457,11 +4472,20 @@ pub const Session = struct {
                         .turn_started => {
                             if (!newer_continues) {
                                 try newest_first.append(alloc, .{ .offset = entry.offset, .seq = entry.seq });
-                                if (newest.? - entry.offset >= budget_bytes) break :scan .{ .older = true, .damaged = false };
+                                if (newest.? - entry.offset + reply_bytes >= budget_bytes) break :scan .{ .older = true, .damaged = false };
                             }
                             newer_continues = false;
                         },
-                        .item => |piece| newer_continues = std.mem.eql(u8, piece.type, continued_type),
+                        .item => |piece| {
+                            if (std.mem.eql(u8, piece.type, "assistant")) reply_bytes += try src.replyBytes(piece);
+                            newer_continues = std.mem.eql(u8, piece.type, continued_type);
+                        },
+                        // A compaction ends a page like a turn start does, once a turn is in the page
+                        // and no turn continues over it: the turns in the page all began after it.
+                        .compacted => {
+                            if (newest_first.items.len > 0 and !newer_continues) break :scan .{ .older = true, .damaged = false };
+                            newer_continues = false;
+                        },
                         else => newer_continues = false,
                     }
                 }
@@ -4786,7 +4810,13 @@ pub const Session = struct {
     /// The session as v1's `DurableSessionState`, for hosts that restore
     /// through it, and its stored title. Caller owns both.
     pub fn durableState(self: *Session, alloc: Allocator, workspace: []const u8) !Resumed {
-        var restored = try self.restore(alloc);
+        return self.durableStateWith(alloc, workspace, null);
+    }
+
+    /// `durableState`, with `tool_sink` handed every tool call and result of the
+    /// log (`restoreWith`).
+    pub fn durableStateWith(self: *Session, alloc: Allocator, workspace: []const u8, tool_sink: ?ToolSink) !Resumed {
+        var restored = try self.restoreWith(alloc, tool_sink);
         defer restored.deinit(alloc);
         return resumedOf(alloc, &restored, self.id(), workspace);
     }
@@ -5141,6 +5171,8 @@ const Source = struct {
     files_path: ?[]const u8 = null,
     /// A forward read ends before the line at this offset, for `visitHistoryRange`.
     stop_offset: ?u64 = null,
+    /// Takes each tool call and result a restore reads (`restoreWith`).
+    tool_sink: ?ToolSink = null,
 
     fn read(src: Source, sa: Allocator, from: sm.From, limit: usize) !sm.Page {
         var page = try src.readTo(sa, from, .forward, limit);
@@ -5263,6 +5295,24 @@ const Source = struct {
                 return error.InvalidSessionFormat;
             },
             else => |e| e,
+        };
+    }
+
+    /// The bytes of an assistant piece's reply blob, from the blob's size, without
+    /// reading it. Zero for a reply kept in the line, or a reference the item does
+    /// not list (`pieceData` reads it inline then).
+    fn replyBytes(src: Source, piece: sm.Body.Piece) !u64 {
+        const hash = blobRefOf(piece.data) orelse return 0;
+        const listed = for (piece.blobs) |ref| {
+            if (std.mem.eql(u8, ref, hash)) break true;
+        } else false;
+        if (!listed) return 0;
+        return src.store.manager.blobSize(src.id, hash) catch |err| switch (err) {
+            error.NotFound, error.Corrupt => {
+                debug_trace.logf("session", "event=sessions_v2_blob_unreadable session={s} err={s}", .{ src.id, @errorName(err) });
+                return error.InvalidSessionFormat;
+            },
+            else => |e| return e,
         };
     }
 
@@ -6526,6 +6576,55 @@ const TurnNumbers = struct {
 /// kept). A turn a crash or close ended has no `interruption` item and
 /// comes back interrupted: `failed` after a crash, `cancelled` after a
 /// close. Caller owns the result.
+/// Where `restoreFrom` starts reading the log: the turn the compaction keeps
+/// from, else the compaction line, else the log's start.
+fn restoreStart(src: Source, sa: Allocator, state: sm.State) !u64 {
+    const offset = state.compaction_offset orelse return 0;
+    const cursor: sm.Cursor = .{ .offset = offset, .seq = state.last_compaction_seq.? };
+    var page = try src.read(sa, .{ .at = cursor }, 1);
+    defer page.deinit();
+    const data = compactedData(&page) orelse return error.InvalidSessionFormat;
+    const compacted = try json_decode.parseFromSliceLeaky(CompactedData, sa, data, .{});
+    if (compacted.keep_from_turn) |turn| return (try src.findTurnStart(sa, cursor, turn)).offset;
+    return offset;
+}
+
+/// Hands `sink` each tool call and result before `stop`, in log order, decoding
+/// only those two kinds. `stop` is where `restoreFrom` starts reading, so the two
+/// reads cover each line once. Stops at a damaged line, as the replay does.
+fn visitToolPrefix(src: Source, alloc: Allocator, stop: u64, sink: ToolSink) !void {
+    if (stop == 0) return;
+    var piece_arena = std.heap.ArenaAllocator.init(alloc);
+    defer piece_arena.deinit();
+    var from: sm.From = .start;
+    while (true) {
+        var page = try src.read(alloc, from, replay_page_lines);
+        defer page.deinit();
+        for (page.entries) |entry| {
+            if (entry.offset >= stop) return;
+            _ = piece_arena.reset(.retain_capacity);
+            const pa = piece_arena.allocator();
+            const piece = switch (entry.body orelse continue) {
+                .item => |item| item,
+                else => continue,
+            };
+            const kind: PieceKind = if (std.mem.eql(u8, piece.type, "tool_call"))
+                .tool_call
+            else if (std.mem.eql(u8, piece.type, "tool_result"))
+                .tool_result
+            else
+                continue;
+            switch (try decodePiece(pa, kind, try src.pieceData(pa, piece), .alloc_if_needed)) {
+                .tool_call => |value| try sink.piece(entry.offset, .{ .call = value }),
+                .tool_result => |value| try sink.piece(entry.offset, .{ .result = value }),
+                else => {},
+            }
+        }
+        if (page.damaged) return;
+        from = .{ .at = page.next orelse return };
+    }
+}
+
 fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, numbers: ?TurnNumbers) !Restored {
     var restored = try settingsFrom(alloc, sa, state);
     errdefer restored.deinit(alloc);
@@ -6758,6 +6857,23 @@ const ReplaySink = struct {
 
     fn summary(sink: ReplaySink, data: []const u8) anyerror!void {
         return sink.summary_fn(sink.context, data);
+    }
+};
+
+/// One tool call or result of a log, as the restore and the prefix scan decode it.
+pub const ToolPiece = union(enum) {
+    call: session_event.ConversationToolCall,
+    result: session_event.ConversationToolResult,
+};
+
+/// Takes each tool piece with the offset of its line, in log order. The values
+/// are valid only during the call.
+pub const ToolSink = struct {
+    context: *anyopaque,
+    piece_fn: *const fn (*anyopaque, u64, ToolPiece) anyerror!void,
+
+    pub fn piece(sink: ToolSink, offset: u64, value: ToolPiece) anyerror!void {
+        return sink.piece_fn(sink.context, offset, value);
     }
 };
 
@@ -7129,10 +7245,12 @@ noinline fn replay(
                             try builder.appendAssistant(value);
                         },
                         .tool_call => |value| {
+                            if (src.tool_sink) |tool| try tool.piece(entry.offset, .{ .call = value });
                             try builder.appendToolCall(value);
                             try represented.append(ta, try ta.dupe(u8, value.call_id));
                         },
                         .tool_result => |value| {
+                            if (src.tool_sink) |tool| try tool.piece(entry.offset, .{ .result = value });
                             try builder.appendToolResult(value);
                             try represented.append(ta, try ta.dupe(u8, value.call_id));
                         },
@@ -11808,18 +11926,21 @@ test "historyPage finds turn starts back to a budget, oldest first, and turnAfte
     try testing.expectEqual(@as(usize, 1), newest.turns.len);
     try testing.expect(newest.older and !newest.damaged);
 
+    // The bottom page ends at the compaction: turns three and four, with more older.
     var all = try s.historyPage(testing.allocator, null, 1 << 20);
     defer all.deinit(testing.allocator);
-    try testing.expectEqual(@as(usize, 4), all.turns.len);
-    try testing.expect(!all.older and !all.damaged);
+    try testing.expectEqual(@as(usize, 2), all.turns.len);
+    try testing.expect(all.older and !all.damaged);
     for (all.turns[1..], all.turns[0 .. all.turns.len - 1]) |later, earlier| try testing.expect(later.offset > earlier.offset);
-    try testing.expectEqualDeep(newest.turns[0], all.turns[3]);
+    try testing.expectEqualDeep(newest.turns[0], all.turns[1]);
 
     // The page before turn three holds turns one and two; the compaction
     // line between is no turn of its own.
-    var before = try s.historyPage(testing.allocator, all.turns[2], 1 << 20);
+    var before = try s.historyPage(testing.allocator, all.turns[0], 1 << 20);
     defer before.deinit(testing.allocator);
-    try testing.expectEqualDeep(@as([]const sm.Cursor, all.turns[0..2]), @as([]const sm.Cursor, before.turns));
+    try testing.expectEqual(@as(usize, 2), before.turns.len);
+    try testing.expect(!before.older and !before.damaged);
+    try testing.expect(before.turns[1].offset < all.turns[0].offset);
 
     const Visitor = struct {
         prompts: std.ArrayList([]u8) = .empty,
@@ -11833,16 +11954,161 @@ test "historyPage finds turn starts back to a budget, oldest first, and turnAfte
         for (visitor.prompts.items) |prompt| testing.allocator.free(prompt);
         visitor.prompts.deinit(testing.allocator);
     }
-    try s.visitHistoryRange(testing.allocator, all.turns[1], all.turns[3].offset, &visitor);
+    try s.visitHistoryRange(testing.allocator, before.turns[1], all.turns[1].offset, &visitor);
     try testing.expectEqual(@as(usize, 2), visitor.prompts.items.len);
     try testing.expectEqualStrings("two", visitor.prompts.items[0]);
     try testing.expectEqualStrings("three", visitor.prompts.items[1]);
 
-    try testing.expectEqualDeep(@as(?sm.Cursor, all.turns[1]), try s.turnAfter(testing.allocator, all.turns[0]));
-    try testing.expectEqual(@as(?sm.Cursor, null), try s.turnAfter(testing.allocator, all.turns[3]));
+    try testing.expectEqualDeep(@as(?sm.Cursor, before.turns[1]), try s.turnAfter(testing.allocator, before.turns[0]));
+    try testing.expectEqual(@as(?sm.Cursor, null), try s.turnAfter(testing.allocator, all.turns[1]));
     // A cursor that isn't a turn's first line is refused.
-    try testing.expectError(error.InvalidCursor, s.turnAfter(testing.allocator, .{ .offset = all.turns[1].offset + 1, .seq = all.turns[1].seq }));
-    try testing.expectError(error.InvalidCursor, s.turnAfter(testing.allocator, .{ .offset = all.turns[1].offset, .seq = all.turns[1].seq + 1 }));
+    try testing.expectError(error.InvalidCursor, s.turnAfter(testing.allocator, .{ .offset = before.turns[1].offset + 1, .seq = before.turns[1].seq }));
+    try testing.expectError(error.InvalidCursor, s.turnAfter(testing.allocator, .{ .offset = before.turns[1].offset, .seq = before.turns[1].seq + 1 }));
+}
+
+/// Turn offsets of every page from the bottom back to the log's start at one budget, oldest first.
+/// The caller frees the slice.
+fn pagedTurnOffsets(alloc: Allocator, s: *Session, budget: u64) ![]u64 {
+    var newest_first: std.ArrayList(u64) = .empty;
+    errdefer newest_first.deinit(alloc);
+    var before: ?sm.Cursor = null;
+    while (true) {
+        var page = try s.historyPage(alloc, before, budget);
+        defer page.deinit(alloc);
+        var i = page.turns.len;
+        while (i > 0) {
+            i -= 1;
+            try newest_first.append(alloc, page.turns[i].offset);
+        }
+        if (!page.older) break;
+        if (page.turns.len == 0) return error.TestPageMadeNoProgress;
+        before = page.turns[0];
+    }
+    std.mem.reverse(u64, newest_first.items);
+    return newest_first.toOwnedSlice(alloc);
+}
+
+test "paging a compacted session at every budget gives the same turns, once each" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+    const language = types.ConversationLanguage.default();
+    try s.commitTurn(assistantTurn("one", "1"), language);
+    try s.commitTurn(assistantTurn("two", "2"), language);
+    var summary = "turns one and two".*;
+    try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 2, .compaction_count = 1 }, false, null);
+    try s.commitTurn(assistantTurn("three", "3"), language);
+    try s.commitTurn(assistantTurn("four", "4"), language);
+
+    const whole = try pagedTurnOffsets(testing.allocator, s, 1 << 20);
+    defer testing.allocator.free(whole);
+    try testing.expectEqual(@as(usize, 4), whole.len);
+    for (whole[1..], whole[0 .. whole.len - 1]) |later, earlier| try testing.expect(later > earlier);
+
+    // Budgets from one byte past every turn's size to a whole session: the splits fall at each
+    // turn edge, at the compaction, and inside the bottom page.
+    var budget: u64 = 1;
+    while (budget <= 4096) : (budget += 37) {
+        const paged = try pagedTurnOffsets(testing.allocator, s, budget);
+        defer testing.allocator.free(paged);
+        try testing.expectEqualSlices(u64, whole, paged);
+    }
+}
+
+test "a restore with a tool sink hands it each tool call and result once, in log order, before and after a compaction" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+    const language = types.ConversationLanguage.default();
+    const Recorder = struct {
+        alloc: Allocator,
+        pieces: std.ArrayList([]u8) = .empty,
+
+        fn piece(context: *anyopaque, offset: u64, value: ToolPiece) anyerror!void {
+            _ = offset;
+            const self: *@This() = @ptrCast(@alignCast(context));
+            const text = switch (value) {
+                .call => |call| try self.alloc.print("call:{s}", .{call.call_id}),
+                .result => |result| try self.alloc.print("result:{s}", .{result.call_id}),
+            };
+            try self.pieces.append(self.alloc, text);
+        }
+
+        fn deinit(self: *@This()) void {
+            for (self.pieces.items) |text| self.alloc.free(text);
+            self.pieces.deinit(self.alloc);
+        }
+    };
+    for ([_][]const u8{ "c1", "c2" }) |call_id| {
+        const user: types.UserTurn = .{ .text = @constCast("read it") };
+        var calls = [_]types.ToolCall{.{ .id = call_id, .name = "read_file", .arguments_json = "{}" }};
+        var results = [_]types.PersistedToolResult{readResult(call_id, "contents", 100)};
+        var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+        const execution: types.ExecutionMemory = .{ .tool_steps = &steps };
+        try s.appendProgress(user, execution, .{});
+        var turn: types.HistoryTurn = .{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = execution } };
+        try s.prepareTurn(&turn);
+        defer if (results[0].output_handle) |handle| testing.allocator.free(handle);
+        defer if (results[0].preview) |preview| testing.allocator.free(preview);
+        try s.commitTurn(turn, language);
+        if (std.mem.eql(u8, call_id, "c1")) {
+            var summary = "turn one".*;
+            try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, false, null);
+        }
+    }
+    var recorder: Recorder = .{ .alloc = testing.allocator };
+    defer recorder.deinit();
+    var restored = try s.restoreWith(testing.allocator, .{ .context = &recorder, .piece_fn = Recorder.piece });
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 4), recorder.pieces.items.len);
+    try testing.expectEqualStrings("call:c1", recorder.pieces.items[0]);
+    try testing.expectEqualStrings("result:c1", recorder.pieces.items[1]);
+    try testing.expectEqualStrings("call:c2", recorder.pieces.items[2]);
+    try testing.expectEqualStrings("result:c2", recorder.pieces.items[3]);
+}
+
+test "the bottom page of a compacted chat reads nothing before the compaction line" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+    const language = types.ConversationLanguage.default();
+    // Eight turns before the compaction put turn one far back: the bottom page's first read of
+    // 16 lines stops short of it, so a page that ends at the compaction never reads it.
+    try s.commitTurn(assistantTurn("one", "1"), language);
+    try s.commitTurn(assistantTurn("two", "2"), language);
+    try s.commitTurn(assistantTurn("three", "3"), language);
+    try s.commitTurn(assistantTurn("four", "4"), language);
+    try s.commitTurn(assistantTurn("five", "5"), language);
+    try s.commitTurn(assistantTurn("six", "6"), language);
+    try s.commitTurn(assistantTurn("seven", "7"), language);
+    try s.commitTurn(assistantTurn("eight", "8"), language);
+    var summary = "turns one to eight".*;
+    try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 8, .compaction_count = 1 }, false, null);
+    try s.commitTurn(assistantTurn("nine", "9"), language);
+    // Turn one's line gets one changed byte, so its checksum fails.
+    const io = io_mod.getIo();
+    const log_path = try std.Io.Dir.path.join(testing.allocator, &.{ ".fx", "sessions", "v2", s.id(), "log.jsonl" });
+    defer testing.allocator.free(log_path);
+    const bytes = try t.tmp.dir.readFileAlloc(io, log_path, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(bytes);
+    const at = std.mem.find(u8, bytes, "\"one\"").? + 1;
+    var log_file = try t.tmp.dir.openFile(io, log_path, .{ .mode = .read_write });
+    defer log_file.close(io);
+    try log_file.writePositionalAll(io, &.{bytes[at] ^ 0x01}, at);
+
+    var page = try s.historyPage(testing.allocator, null, 1 << 20);
+    defer page.deinit(testing.allocator);
+    try testing.expect(page.older and !page.damaged);
+    try testing.expectEqual(@as(usize, 1), page.turns.len);
 }
 
 test "historyPage stops at a damaged line and says so, with the turns after it" {

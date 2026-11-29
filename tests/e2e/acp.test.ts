@@ -679,6 +679,9 @@ class AcpClient {
   private pendingSessionTargets = new Map<number | string, string>();
   private pendingNewSessions = new Set<number | string>();
   readonly rawLines: string[] = [];
+  get pid(): number | undefined {
+    return this.proc.pid;
+  }
   /// Woken on each chunk read from stdout, so a wait resumes on the line, not on a timer.
   private arrivals = new Set<() => void>();
   private permissionOptionId: "allow_once" | "allow_always" | "reject_once" = "reject_once";
@@ -15912,13 +15915,27 @@ function historyParagraphs(label: string, count: number, size: number): string {
   return Array.from({ length: count }, (_, i) => `${label} paragraph ${i} ${"x".repeat(size)}`).join("\n\n");
 }
 
+/// The reply of `configuredCompletion`, streamed in 64 KiB deltas, for a reply too large for one
+/// delta (fx refuses a single event over about 1 MB with EventTooLarge).
+function streamedHistoryReply(model: string, text: string): Response {
+  const chunks: unknown[] = [];
+  for (let i = 0; i < text.length; i += 64 * 1024) {
+    const delta = i === 0 ? { role: "assistant", content: text.slice(i, i + 64 * 1024) } : { content: text.slice(i, i + 64 * 1024) };
+    chunks.push({ id: "chat-local", model, choices: [{ index: 0, delta, finish_reason: null }] });
+  }
+  chunks.push({ id: "chat-local", model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] });
+  chunks.push({ id: "chat-local", model, choices: [], usage: { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15 } });
+  return new Response(chunks.map(value => `data: ${JSON.stringify(value)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
+}
+
 /// A saved chat whose turns get `replies` in order, made through fx acp against the fake provider.
 async function savedHistoryChat(replies: string[], later?: (body: any) => Response | Promise<Response> | undefined) {
   let turn = 0;
+  const reply = (model: string, text: string) => (text.length > 512 * 1024 ? streamedHistoryReply(model, text) : configuredCompletion(model, text));
   const fixture = createConfiguredProviderFixture(body => {
     if (JSON.stringify(body).includes("short title")) return configuredCompletion(body.model, "History pages");
     if (turn >= replies.length && later) return later(body) ?? configuredCompletion(body.model, "later reply");
-    return configuredCompletion(body.model, replies[Math.min(turn++, replies.length - 1)]);
+    return reply(body.model, replies[Math.min(turn++, replies.length - 1)]);
   });
   const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
   try {
@@ -16053,6 +16070,49 @@ test("ACP history pages: a reply past the page is cut at a paragraph start, and 
   }
 }, 180000);
 
+// A 2 MB reply with no paragraph start is a blob, and its older page is cut to the budget like any other reply,
+// not sent whole: every page's text fits 256 KiB, the pages say `continues` where they cut, and they join to the whole.
+test("ACP history pages: an older page of a 2 MB blob-backed reply with no paragraph start is cut to the budget, and its parts join into the reply", async () => {
+  const oneLine = "one long line of prose with no paragraph start, so the cut has to be inside it. ".repeat(30_000).slice(0, 2_000_000);
+  const { fixture, sessionId } = await savedHistoryChat([oneLine, "short reply"]);
+  try {
+    const whole = await loadHistoryChat(fixture, sessionId);
+    const wholeHistory = historyOf(whole.updates);
+    await whole.client.close();
+    const paged = await loadHistoryChat(fixture, sessionId, { fx: { historyPages: true } });
+    try {
+      let cursor = paged.loaded.result._meta.fx.historyCursor;
+      let shown = historyOf(paged.updates.slice(0, newestEnd(paged.updates)));
+      let pages = 0;
+      let cuts = 0;
+      while (cursor) {
+        const page = await paged.client.request("_fx/session/history", { sessionId, cursor }, 700 + pages) as any;
+        if (page.error) throw new Error(JSON.stringify(page.error));
+        const updates = historyOf(page.result.updates);
+        const text = updates.reduce((total: number, u: any) => total + (u.sessionUpdate === "agent_message_chunk" ? u.content.text.length : 0), 0);
+        expect(text).toBeLessThanOrEqual(256 * 1024);
+        if (page.result.continues) {
+          const last = updates[updates.length - 1];
+          expect(last.sessionUpdate).toBe("agent_message_chunk");
+          expect(shown[0].sessionUpdate).toBe("agent_message_chunk");
+          shown = [...updates.slice(0, -1), { ...last, content: { ...last.content, text: last.content.text + shown[0].content.text } }, ...shown.slice(1)];
+          cuts += 1;
+        } else shown = [...updates, ...shown];
+        cursor = page.result.cursor;
+        pages += 1;
+        expect(pages).toBeLessThan(40);
+      }
+      expect(pages).toBeGreaterThanOrEqual(2);
+      expect(cuts).toBeGreaterThan(0);
+      expect(shown).toEqual(wholeHistory);
+    } finally {
+      await paged.client.close();
+    }
+  } finally {
+    fixture.close();
+  }
+}, 180000);
+
 // The last reply is past the newest page's 64 KiB but inside an older page's 256 KiB, so the
 // newest page cuts it and the next page must send only the part before the cut.
 test("ACP history pages: a multi-turn chat whose last reply is over one newest page joins back into the whole history", async () => {
@@ -16092,6 +16152,201 @@ test("ACP history pages: a multi-turn chat whose last reply is over one newest p
     fixture.close();
   }
 }, 180000);
+
+/// Bytes this process has read so far (Linux `/proc/<pid>/io`), or null where that file is missing.
+function bytesRead(pid: number | undefined): number | null {
+  if (pid === undefined) return null;
+  try {
+    const match = /^rchar: (\d+)$/m.exec(readFileSync(`/proc/${pid}/io`, "utf8"));
+    return match ? Number(match[1]) : null;
+  } catch {
+    return null;
+  }
+}
+
+test.skipIf(process.platform !== "linux")("ACP history pages: a blob-backed bottom reads its newest reply once, not every reply in the window", async () => {
+  // Each reply is 2 MB, so each one is a blob and its turn's log line is short: the log window
+  // holds every turn. The bottom screen needs only the newest reply.
+  const replyBytes = 2_000_000;
+  const replies = Array.from({ length: 12 }, (_, i) => historyParagraphs(`blob reply ${i}`, 1, replyBytes));
+  const { fixture, sessionId } = await savedHistoryChat(replies);
+  const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+  try {
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const before = bytesRead(client.pid);
+    expect(before).not.toBeNull();
+    const loading = client.request(
+      "session/load",
+      { sessionId, cwd: fixture.workspace, mcpServers: [], _meta: { fx: { historyPages: true } } },
+      2,
+    ) as Promise<any>;
+    await client.waitForRawLine((line) => line.includes("historyNewestEnd"), TIMEOUT);
+    const atMarker = bytesRead(client.pid);
+    expect(atMarker).not.toBeNull();
+    const loaded = await loading;
+    expect(loaded.error).toBeUndefined();
+    const readForBottom = atMarker! - before!;
+    // One reply is read: at least one blob. Twelve blobs, as the whole window reads, is about 25 MB.
+    // The bound allows a few more reads, since the model's restore after the reply can start first.
+    expect(readForBottom).toBeGreaterThanOrEqual(replyBytes);
+    expect(readForBottom).toBeLessThan(6 * replyBytes);
+  } finally {
+    await client.close();
+    fixture.close();
+  }
+}, 180000);
+
+/// One scripted turn of a cross-turn chat. A `shell` turn runs `command`; a `read` turn reads the
+/// output the first turn's shell call saved, then answers with `bytes` of text; a `text` turn answers
+/// with `bytes` of text.
+type CrossTurn = { kind: "shell"; command: string } | { kind: "read"; bytes: number } | { kind: "text"; bytes: number };
+
+function crossTurnFinal(model: string, text: string): Response {
+  return text.length > 512 * 1024 ? streamedHistoryReply(model, text) : configuredCompletion(model, text);
+}
+
+/// The fake provider's answer to one request of a cross-turn chat. The current turn is the last
+/// `cross turn <n>` prompt in the request.
+function crossTurnReply(model: string, requestText: string, turns: CrossTurn[]): Response {
+  const i = Number([...requestText.matchAll(/cross turn (\d+)/g)].at(-1)![1]);
+  const turn = turns[i]!;
+  if (turn.kind === "shell") {
+    if (requestText.includes(`cross-call-${i}`)) return crossTurnFinal(model, `shell turn ${i} done`);
+    return configuredToolCompletion(model, "shell", { request: { yield_time_ms: 30_000, action: "run", command: turn.command } }, `cross-call-${i}`);
+  }
+  if (turn.kind === "read") {
+    if (requestText.includes(`cross-read-${i}`)) return crossTurnFinal(model, historyParagraphs(`cross reply ${i}`, 1, turn.bytes));
+    const handle = /result-[a-f0-9]{64}\.txt|fx-command-replay-[a-f0-9]{12}-[a-f0-9]{64}\.bin/.exec(requestText)?.[0] ?? "missing-handle";
+    return configuredToolCompletion(model, "read_tool_result", { request: { handle } }, `cross-read-${i}`);
+  }
+  return crossTurnFinal(model, historyParagraphs(`cross reply ${i}`, 1, turn.bytes));
+}
+
+/// A saved chat whose turns run `turns` in order, made through fx acp against the fake provider.
+async function savedCrossTurnChat(turns: CrossTurn[]) {
+  const fixture = createConfiguredProviderFixture(body => {
+    if (JSON.stringify(body).includes("short title")) return configuredCompletion(body.model, "Cross turn");
+    return crossTurnReply(body.model, JSON.stringify(body), turns);
+  });
+  // Full access, so the shell turn runs and its output is saved.
+  const client = await AcpClient.create({ cwd: fixture.workspace, env: { ...fixture.env, FX_PERMISSION_MODE: "full-access" } });
+  try {
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    for (let i = 0; i < turns.length; i++) {
+      const prompt = await runPrompt(client, `cross turn ${i}`, TIMEOUT);
+      expect(prompt.promptResult.result?.stopReason).toBe("end_turn");
+    }
+    client.endStdin();
+    expect(await client.waitForExit()).toBe(0);
+    return { fixture, sessionId: created.result.sessionId as string };
+  } finally {
+    await client.close();
+  }
+}
+
+/// The transcript a client holds after paging to the top from the bottom screen, oldest first.
+async function pagedHistoryOf(fixture: ReturnType<typeof createConfiguredProviderFixture>, sessionId: string): Promise<any[]> {
+  const paged = await loadHistoryChat(fixture, sessionId, { fx: { historyPages: true } });
+  try {
+    const marker = newestEnd(paged.updates);
+    expect(marker).toBeGreaterThan(0);
+    let shown = historyOf(paged.updates.slice(0, marker));
+    let cursor = paged.loaded.result._meta?.fx?.historyCursor;
+    let pages = 0;
+    while (cursor) {
+      // fx sends the newest page's title updates after the reply and before it reads the next request,
+      // so the notifications that arrive before this first answer are those updates.
+      const sentFrom = paged.client.rawLines.length;
+      const page = await paged.client.request("_fx/session/history", { sessionId, cursor }, 100 + pages) as any;
+      if (page.error) throw new Error(JSON.stringify(page.error));
+      if (pages === 0) shown = applyTitleUpdates(shown, notificationsSince(paged.client, sentFrom));
+      const updates = historyOf(page.result.updates);
+      if (page.result.continues) {
+        // The page ends inside a reply: its last message and the one below are one message.
+        const last = updates[updates.length - 1];
+        shown = [...updates.slice(0, -1), { ...last, content: { ...last.content, text: last.content.text + shown[0].content.text } }, ...shown.slice(1)];
+      } else shown = [...updates, ...shown];
+      cursor = page.result.cursor;
+      pages += 1;
+      // A 2 MB reply is about eight pages of 256 KiB, so the blob-backed chat has about ninety.
+      expect(pages).toBeLessThan(200);
+    }
+    return shown;
+  } finally {
+    await paged.client.close();
+  }
+}
+
+/// The `session/update` params the client received from `from` on, in order.
+function notificationsSince(client: AcpClient, from: number): any[] {
+  return client.rawLines.slice(from).map((line) => JSON.parse(line)).filter((m: any) => m.method === "session/update").map((m: any) => m.params);
+}
+
+/// Applies title-only `tool_call_update`s to the calls a client shows, as the client draws them. A title
+/// for a call the client does not show is a failure.
+function applyTitleUpdates(shown: any[], notifications: any[]): any[] {
+  for (const params of notifications) {
+    const update = params.update;
+    if (update?.sessionUpdate !== "tool_call_update" || update.title === undefined || update.status !== undefined) continue;
+    const call = shown.find((u: any) => u.sessionUpdate === "tool_call" && u.toolCallId === update.toolCallId);
+    if (!call) throw new Error(`title update for a call the client does not show: ${update.toolCallId}`);
+    call.title = update.title;
+  }
+  return shown;
+}
+
+/// The updates of the one read row, by its call id, as JSON.
+function readRowOf(history: any[], callId: string): string {
+  return JSON.stringify(history.filter((u: any) => u.toolCallId === callId));
+}
+
+test("ACP history pages: a read_tool_result on another page keeps the call that saved its output, with log-backed turns", async () => {
+  // Each turn's reply is 200 KB, so it stays in the log: a page's window is one turn (64 KiB of log),
+  // and the saving call's turn is on the page before the read's turn.
+  const { fixture, sessionId } = await savedCrossTurnChat([
+    // Past the inline limit, so the output is saved and the read names it by handle.
+    { kind: "shell", command: "echo CROSS_SOURCE_LOG; seq 1 200000" },
+    { kind: "read", bytes: 200_000 },
+  ]);
+  try {
+    const whole = await loadHistoryChat(fixture, sessionId);
+    const wholeHistory = historyOf(whole.updates);
+    await whole.client.close();
+    const wholeRow = readRowOf(wholeHistory, "cross-read-1");
+    expect(wholeRow).toContain("CROSS_SOURCE_LOG");
+
+    const shown = await pagedHistoryOf(fixture, sessionId);
+    expect(readRowOf(shown, "cross-read-1")).toEqual(wholeRow);
+    expect(shown).toEqual(wholeHistory);
+  } finally {
+    fixture.close();
+  }
+}, 180000);
+
+test("ACP history pages: a read_tool_result on another page keeps the call that saved its output, with blob-backed turns", async () => {
+  // Each reply is 2 MB, a blob, so the log window reaches every turn: the read's page has the saving call.
+  const turns: CrossTurn[] = [
+    { kind: "shell", command: "echo CROSS_SOURCE_BLOB; seq 1 200000" },
+    ...Array.from({ length: 10 }, (): CrossTurn => ({ kind: "text", bytes: 2_000_000 })),
+    { kind: "read", bytes: 2_000_000 },
+  ];
+  const { fixture, sessionId } = await savedCrossTurnChat(turns);
+  try {
+    const whole = await loadHistoryChat(fixture, sessionId);
+    const wholeHistory = historyOf(whole.updates);
+    await whole.client.close();
+    const wholeRow = readRowOf(wholeHistory, "cross-read-11");
+    expect(wholeRow).toContain("CROSS_SOURCE_BLOB");
+
+    const shown = await pagedHistoryOf(fixture, sessionId);
+    expect(readRowOf(shown, "cross-read-11")).toEqual(wholeRow);
+    expect(shown).toEqual(wholeHistory);
+  } finally {
+    fixture.close();
+  }
+}, 300000);
 
 test("ACP history pages: a cursor whose part is past the reply is refused", async () => {
   const { fixture, sessionId } = await savedHistoryChat(["short reply", historyParagraphs("huge", 60, 5000)]);

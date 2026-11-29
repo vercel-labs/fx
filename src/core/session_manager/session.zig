@@ -1702,6 +1702,20 @@ fn readBlobIn(s: storage.Storage, blobs: storage.Dir, gpa: std.mem.Allocator, ha
     return bytes;
 }
 
+/// The size of session `id_`'s blob `hash`, from the open file's length; the
+/// bytes are not read.
+pub fn blobSize(env: *const Env, id_: []const u8, hash: []const u8) BlobError!u64 {
+    const s = env.s;
+    if (!schema.validId(id_) or !schema.validBlobHash(hash)) return error.NotFound;
+    const dir = s.openDir(env.root, id_) catch |err| return notFoundOr(err);
+    defer s.closeDir(dir);
+    const blobs = s.openDir(dir, "blobs") catch |err| return notFoundOr(err);
+    defer s.closeDir(blobs);
+    const file = s.openFile(blobs, hash, .read_only) catch |err| return notFoundOr(err);
+    defer s.closeFile(file);
+    return s.length(file) catch |io_err| storage.ioFault(io_err);
+}
+
 /// Whether session `id_` holds a regular blob file named `hash`; its bytes
 /// are not read (D49).
 pub fn blobExists(env: *const Env, id_: []const u8, hash: []const u8) (error{NotFound} || storage.IoFault)!void {
