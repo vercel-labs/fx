@@ -3049,7 +3049,7 @@ test "FXC-1882: child_state JSON writers return OutOfMemory instead of WriteFail
     }
 }
 
-test "FXC-2112: V2Children.closedName returns OutOfMemory on parse OOM and null on malformed JSON" {
+test "FXC-2112: V2Children.closedName returns OutOfMemory on parse OOM and null on invalid spawn data" {
     var tp: TestParent = undefined;
     try tp.init(std.testing.allocator);
     defer tp.deinit();
@@ -3058,6 +3058,9 @@ test "FXC-2112: V2Children.closedName returns OutOfMemory on parse OOM and null 
     const bad_id = "1786460757753-kid2";
     const valid_spawn =
         "{\"agent\":\"reviewer\",\"fingerprint\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"purpose\":\"a\\nb\"}";
+    // session_manager validates child_spawned.data as JSON on write and when
+    // reading stored lines, so broken JSON syntax cannot reach closedName;
+    // "{}" exercises invalid SpawnData decoding (missing required fields).
     try tp.parent.appendChildLines(&.{
         .{ .spawned = .{ .child = good_id, .work_id = "w1", .data = valid_spawn } },
         .{ .finished = .{ .child = good_id, .work_id = "w1", .outcome = .cancelled, .data = "{\"closed\":true}" } },
