@@ -24,6 +24,7 @@ import { pathToFileURL } from "node:url";
 import { binary, targetHelpers, testEnvironment, worktree } from "../lib/context";
 // runFx runs FX_BIN, which defaults to the same zig-out/bin/fx as `binary`.
 import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
+import { onlyValue } from "../lib/only-flag";
 
 const helpers = await targetHelpers();
 const { fakeGatewayFinalText, fakeGatewayToolCall, fakeShellRun, startFakeGateway, FAKE_GATEWAY_MODEL } = helpers;
@@ -44,9 +45,13 @@ const TICK_MS = 250;
 function flag(name: string): boolean {
   return process.argv.includes(name);
 }
-function option(name: string): string | undefined {
-  const at = process.argv.indexOf(name);
-  return at >= 0 ? process.argv[at + 1] : undefined;
+/// The --only scenario name, or undefined when --only is absent. A refused value exits before any scenario runs.
+function onlyFlag(): string | undefined {
+  try {
+    return onlyValue(process.argv, "a scenario name");
+  } catch (error) {
+    return fail(2, (error as Error).message);
+  }
 }
 function fail(code: number, message: string): never {
   console.error(message);
@@ -413,7 +418,7 @@ function tampered(o: Observation): Observation | null {
 }
 
 if (!existsSync(binary)) fail(2, `missing ${binary}; run zig build first`);
-const only = option("--only");
+const only = onlyFlag();
 const selected = scenarios.filter((s) => !only || s.name === only);
 if (selected.length === 0) fail(2, `no scenario named ${only}`);
 const out = outDir("sandbox-driver");
