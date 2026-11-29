@@ -283,6 +283,7 @@ pub fn formatResetDuration(alloc: Allocator, seconds: u64) Allocator.Error![]u8 
 pub const HttpFailurePlan = struct {
     kind: stream_provider.FailureKind,
     daily_limit: bool = false,
+    needs_account_change: bool = false,
     message: []u8,
     interactive_message: ?[]u8 = null,
     retry_after_seconds: ?u64,
@@ -437,6 +438,7 @@ fn planRouteNotEntitledFailure(
     );
     return .{
         .kind = .forbidden,
+        .needs_account_change = true,
         .message = message,
         .interactive_message = interactive_message,
         .retry_after_seconds = retry_after_seconds,
@@ -449,6 +451,7 @@ fn refusedApiKeyFailure(alloc: Allocator, retry_after_seconds: ?u64) Allocator.E
     const interactive_message = try alloc.dupe(u8, refused_api_key_tui_message);
     return .{
         .kind = .forbidden,
+        .needs_account_change = true,
         .message = message,
         .interactive_message = interactive_message,
         .retry_after_seconds = retry_after_seconds,
@@ -668,6 +671,7 @@ pub fn streamPrepared(
             .failed = .{
                 .kind = plan.kind,
                 .daily_limit = plan.daily_limit,
+                .needs_account_change = plan.needs_account_change,
                 .http_status = response.head.status,
                 .detail = detail,
                 .interactive_detail = interactive_detail,
@@ -1268,6 +1272,7 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
         forbidden_needle: ?[]const u8 = null,
         interactive_forbidden_needle: ?[]const u8 = null,
         expected_retry_after: ?u64 = null,
+        needs_account_change: bool = false,
     }{
         .{
             .status = .too_many_requests,
@@ -1312,6 +1317,7 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
             .kind = .forbidden,
             .needle = "Your Google account needs an active Google AI Pro or Google AI Ultra subscription to use your plan in fx. Upgrade: https://one.google.com/",
             .interactive_needle = "Use a Gemini API key: /provider google api-key",
+            .needs_account_change = true,
         },
         .{
             .route = .api_key,
@@ -1408,6 +1414,7 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
             .kind = .forbidden,
             .needle = "Google refused this Gemini API key. Paste a valid key: fx login google --api-key.",
             .interactive_needle = "Google refused this Gemini API key. Paste a valid key: /provider google api-key",
+            .needs_account_change = true,
             .forbidden_needle = "API key not valid",
         },
         .{
@@ -1417,6 +1424,7 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
             .kind = .forbidden,
             .needle = "Your Google account needs an active Google AI Pro or Google AI Ultra subscription to use your plan in fx. Upgrade: https://one.google.com/",
             .interactive_needle = "Use a Gemini API key: /provider google api-key",
+            .needs_account_change = true,
         },
     };
 
@@ -1425,6 +1433,7 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
         defer alloc.free(plan.message);
         defer if (plan.interactive_message) |msg| alloc.free(msg);
         try std.testing.expectEqual(case.kind, plan.kind);
+        try std.testing.expectEqual(case.needs_account_change, plan.needs_account_change);
         try std.testing.expectEqual(case.expected_retry_after, plan.retry_after_seconds);
         try std.testing.expect(std.mem.find(u8, plan.message, case.needle) != null);
         if (case.forbidden_needle) |forbidden| {
@@ -1463,6 +1472,7 @@ test "Google Gemini refused API key 400 tells the person which key to paste" {
     defer result.deinit(alloc);
 
     try std.testing.expectEqual(stream_provider.FailureKind.forbidden, result.failed.kind);
+    try std.testing.expect(result.failed.needs_account_change);
     try std.testing.expectEqual(std.http.Status.bad_request, result.failed.http_status.?);
     try std.testing.expectEqualStrings(
         "Google refused this Gemini API key. Paste a valid key: fx login google --api-key.",
