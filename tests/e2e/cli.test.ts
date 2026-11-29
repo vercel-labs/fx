@@ -9487,6 +9487,10 @@ describe("cli: ask stream events", () => {
         fakeGatewayFinalText("DONE_AFTER_WRITE_FAIL"),
       ]);
       try {
+        // The file-size limit below also cuts off an instrumented build's
+        // profile, so LLVM_PROFILE_FILE points into this test's home: the
+        // broken profile then stays out of the PGSO training profiles, as in
+        // tui-startup.test.ts "a debug recording that cannot start says why".
         const env = fxChildEnv({
           HOME: home,
           AI_GATEWAY_API_KEY: "test-key",
@@ -9495,6 +9499,7 @@ describe("cli: ask stream events", () => {
           FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
           FX_TRACE_STDERR: "1",
           FX_TRACE_SCOPES: "cli_ask,core",
+          LLVM_PROFILE_FILE: join(home, "limited-%p.profraw"),
         });
         const pyScript = [
           "import resource, signal, subprocess, sys",
