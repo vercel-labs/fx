@@ -334,17 +334,62 @@ class ZigImportsTests(unittest.TestCase):
             self.skipTest("this process reads a folder of mode 000 (root, or CAP_DAC_OVERRIDE)")
         except PermissionError:
             pass
+        self.assert_both_stop("src/noaccess: Permission denied")
+
+    def assert_both_stop(self, message: str) -> None:
+        """The import list and the import graph reader each exit 2, print
+        nothing, and name what they could not read, with no traceback."""
         listed = list_imports(self.root, "src")
-        self.assertEqual(2, listed.returncode, listed.stdout)
-        self.assertEqual("", listed.stdout)
-        self.assertIn("src/noaccess: Permission denied", listed.stderr)
         graph = subprocess.run(
             [sys.executable, str(REPO_ROOT / "scripts" / "import_graph.py"), str(self.root)],
             capture_output=True, text=True, timeout=30, check=False,
         )
-        self.assertEqual(2, graph.returncode, graph.stdout[:200])
-        self.assertEqual("", graph.stdout)
-        self.assertIn("src/noaccess: Permission denied", graph.stderr)
+        for result in (listed, graph):
+            self.assertEqual(2, result.returncode, result.stderr[-400:])
+            self.assertEqual("", result.stdout)
+            self.assertIn(message, result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+
+    def test_a_folder_it_can_list_but_not_search_stops_it_with_exit_2(self) -> None:
+        # Mode 444: the walk lists the folder's names but cannot look any of
+        # them up, so it cannot tell a file from a symlinked folder.
+        self.write("src/a.zig", 'const std = @import("std");\n')
+        self.write("outside/x.zig", 'const std = @import("std");\n')
+        cases = {
+            "nox_file": lambda folder: (folder / "hidden.zig").write_text('const x = @import("x.zig");\n'),
+            "nox_link": lambda folder: os.symlink(self.root / "outside", folder / "link"),
+        }
+        for name, fill in cases.items():
+            with self.subTest(name):
+                folder = self.root / "src" / name
+                folder.mkdir()
+                fill(folder)
+                folder.chmod(0o444)
+                try:
+                    try:
+                        # A string path: pathlib drops the "." of folder / ".".
+                        os.lstat(os.path.join(folder, "."))
+                        self.skipTest("this process searches a folder of mode 444 (root, or CAP_DAC_OVERRIDE)")
+                    except PermissionError:
+                        pass
+                    self.assert_both_stop(f"src/{name}: Permission denied")
+                finally:
+                    folder.chmod(0o755)
+
+    def test_a_zig_file_it_cannot_read_stops_it_with_exit_2(self) -> None:
+        self.write("src/a.zig", 'const std = @import("std");\n')
+        self.write("src/hidden.zig", 'const x = @import("x.zig");\n')
+        hidden = self.root / "src/hidden.zig"
+        hidden.chmod(0)
+        try:
+            try:
+                hidden.read_bytes()
+                self.skipTest("this process reads a file of mode 000 (root, or CAP_DAC_OVERRIDE)")
+            except PermissionError:
+                pass
+            self.assert_both_stop("src/hidden.zig: Permission denied")
+        finally:
+            hidden.chmod(0o644)
 
     def test_refuses_what_it_cannot_read_or_show(self) -> None:
         self.write("src/outside/real.zig", "")
