@@ -5730,36 +5730,64 @@ test "the exit close traces why it did not end a launcher's session" {
     process_identity.process_token_match_for_test = &LauncherIdentity.match;
     defer process_identity.process_token_match_for_test = null;
 
-    const trace_path = try std.Io.Dir.path.join(alloc, &.{ fixture.home, "trace.log" });
+    // Each answer that leaves the session alone for want of an identity says
+    // so, in a line of its own that names the terminal and that answer's reason.
+    const skipped = "terminal session not ended at exit id=terminal-launcher-skip reason=";
+    const answers = [_]struct { answer: process_identity.TokenMatch, line: []const u8 }{
+        .{ .answer = .unavailable, .line = skipped ++ "launcher_identity_unavailable\n" },
+        .{ .answer = .mismatched, .line = skipped ++ "launcher_identity_mismatched\n" },
+    };
+    for (answers) |expected| {
+        const trace = try traceOfExitClose(alloc, &session, fixture.home, expected.answer);
+        defer alloc.free(trace);
+        try expectOneTraceLine(trace, expected.line);
+    }
+
+    // A launcher that is gone and collected has left nothing to end, so the
+    // trace stays empty.
+    const missing = try traceOfExitClose(alloc, &session, fixture.home, .missing);
+    defer alloc.free(missing);
+    try std.testing.expectEqualStrings("", missing);
+
+    // A launcher that is still the process it was goes on to end its session,
+    // which is not a skip.
+    const matched = try traceOfExitClose(alloc, &session, fixture.home, .matched);
+    defer alloc.free(matched);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, matched, "terminal session not ended"));
+}
+
+/// Runs the exit close once, with `answer` as the result of the launcher's
+/// identity check, and returns what that run traced. Every run traces to a
+/// file of its own, so no line of an earlier run is in the result.
+fn traceOfExitClose(
+    alloc: Allocator,
+    session: *Session,
+    dir: []const u8,
+    answer: process_identity.TokenMatch,
+) ![]u8 {
+    var name_buffer: [48]u8 = undefined;
+    const name = try std.mem.print(&name_buffer, "trace-{s}.log", .{@tagName(answer)});
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ dir, name });
     defer alloc.free(trace_path);
     debug_trace.resetForTest();
     defer debug_trace.resetForTest();
     try debug_trace.configureForTestWithScopes(alloc, trace_path, "terminal");
-
-    for ([_]process_identity.TokenMatch{ .unavailable, .mismatched, .missing, .matched }) |answer| {
-        LauncherIdentity.answer = answer;
-        session.endLauncherSession();
-    }
-
+    LauncherIdentity.answer = answer;
+    session.endLauncherSession();
     debug_trace.shutdown();
     var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
     defer trace_file.close(io_mod.getIo());
-    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 1 << 20);
-    defer alloc.free(trace);
-    // Each answer that leaves the session alone for want of an identity says so,
-    // with the terminal's id. A launcher that is gone and collected has left
-    // nothing to end, so it says nothing, and neither does a match.
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(
-        u8,
-        trace,
-        "terminal session not ended at exit id=terminal-launcher-skip reason=launcher_identity_unavailable\n",
-    ));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(
-        u8,
-        trace,
-        "terminal session not ended at exit id=terminal-launcher-skip reason=launcher_identity_mismatched\n",
-    ));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "terminal session not ended at exit"));
+    return io_mod.readFileToEnd(alloc, &trace_file, 1 << 20);
+}
+
+/// Checks that `trace` is exactly one terminal line, a time stamp and then
+/// `message`, which ends in a newline.
+fn expectOneTraceLine(trace: []const u8, message: []const u8) !void {
+    const scope = " [terminal] ";
+    const at = std.mem.indexOf(u8, trace, scope) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(at > 0);
+    for (trace[0..at]) |digit| try std.testing.expect(std.ascii.isDigit(digit));
+    try std.testing.expectEqualStrings(message, trace[at + scope.len ..]);
 }
 
 test "only an on value fails the next terminal cancellation open" {
