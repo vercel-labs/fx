@@ -4,6 +4,7 @@ const browser_callback = @import("browser_callback.zig");
 const io_mod = @import("../shared/io.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const secret = @import("secret.zig");
+const url_authority = @import("../shared/url_authority.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -166,6 +167,7 @@ pub fn pkceChallengeAlloc(alloc: Allocator, verifier: []const u8) ![]u8 {
 }
 
 pub fn isLoopbackHttpUrl(url: []const u8) bool {
+    if (url_authority.bracketedAuthorityIsBad(url)) return false;
     const uri = std.Uri.parse(url) catch return false;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") or
         uri.user != null or
@@ -698,6 +700,19 @@ fn requiredPositiveInteger(object: std.json.ObjectMap, key: []const u8) !i64 {
     const value = try requiredInteger(object, key);
     if (value <= 0) return OAuthError.InvalidOAuthResponse;
     return value;
+}
+
+test "a loopback endpoint override refuses a bracketed host with text after it, and keeps a loopback one" {
+    // `std.Uri.parse` reads the first as host `[::1]` and port 43123, dropping `evil.test`.
+    for ([_][]const u8{ "http://[::1]evil.test:43123/token", "http://[::1]x:43123/token", "http://[::1]:43123]x/token", "http://[]:43123/token" }) |url| {
+        std.testing.expect(!isLoopbackHttpUrl(url)) catch |err| {
+            std.debug.print("url {s}\n", .{url});
+            return err;
+        };
+    }
+    for ([_][]const u8{ "http://[::1]:43123/token", "http://127.0.0.1:43123/token", "http://localhost:43123/token" }) |url| {
+        try std.testing.expect(isLoopbackHttpUrl(url));
+    }
 }
 
 test "OAuth form codec preserves encoding and first-value query semantics" {

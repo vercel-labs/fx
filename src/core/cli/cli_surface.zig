@@ -75,7 +75,10 @@ const mcp_host = @import("../mcp_host/host.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
 const mod_verbs = if (build_options.libfx) struct {} else @import("../mods/verbs.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
+const hooks_host = @import("../hooks_host/hooks_host.zig");
+const hook_verbs = @import("hook_verbs.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const workspace_commands = @import("../workspace/workspace_commands.zig");
@@ -99,6 +102,7 @@ pub const Command = union(enum) {
     status: []const [:0]const u8,
     permissions: []const [:0]const u8,
     mcp: []const [:0]const u8,
+    hook: []const [:0]const u8,
     mod: []const [:0]const u8,
     slack: []const [:0]const u8,
     models: []const [:0]const u8,
@@ -511,6 +515,8 @@ const WriteFn = *const fn (?*anyopaque, []const u8) anyerror!void;
 const LoadStartupStateFn = *const fn (Allocator, oauth_transport.Provider, host.SecretStore, []const u8, usize) anyerror!app_lifecycle.StartupState;
 const LoadStartupStateWithoutCredentialsFn = *const fn (Allocator, []const u8, usize) anyerror!app_lifecycle.StartupState;
 const LoadStartupStatusFn = *const fn (Allocator, host.SecretStore, []const u8, usize) anyerror!app_lifecycle.StartupStatus;
+const LoadHookSettingsFn = *const fn (Allocator, []const u8) anyerror!config_runtime.DetailedSettings;
+const StatusHooksFn = *const fn (Allocator, bool, ?[]const u8, []const u8) output_contracts.HooksStatus;
 const LoadStartupStateWithAuthModeFn = *const fn (Allocator, oauth_transport.Provider, host.SecretStore, []const u8, usize, credentials.AuthMode) anyerror!app_lifecycle.StartupState;
 const LoadCatalogStartupStateWithAuthModeFn = *const fn (Allocator, host.SecretStore, []const u8, usize, credentials.AuthMode, ?model_provider.ProviderId, ?[]const u8) anyerror!app_lifecycle.StartupState;
 const LoadStartupStatusWithAuthModeFn = *const fn (Allocator, host.SecretStore, []const u8, usize, credentials.AuthMode) anyerror!app_lifecycle.StartupStatus;
@@ -530,6 +536,11 @@ const RunDeps = struct {
     load_startup_state_with_auth_mode: LoadStartupStateWithAuthModeFn = app_lifecycle.loadStartupStateWithAuthMode,
     load_catalog_startup_state_with_auth_mode: LoadCatalogStartupStateWithAuthModeFn = app_lifecycle.loadCatalogStartupStateWithAuthMode,
     load_startup_status_with_auth_mode: LoadStartupStatusWithAuthModeFn = app_lifecycle.loadStartupStatusWithAuthMode,
+    load_hook_settings: LoadHookSettingsFn = config_runtime.loadMergedSettingsDetailed,
+    /// The hooks `fx status` shows. Tests stand in for it, so no test reads a real profile.
+    status_hooks: StatusHooksFn = hook_verbs.statusHooks,
+    /// The hooks `fx doctor` checks. Tests stand in for it, so no test reads a real profile.
+    summarize_hooks: doctor_runtime.HookSummaryFn = hook_verbs.loadSummary,
     environ_map: EnvironMapFn = environMapDefault,
     read_masked_key: ReadMaskedKeyFn = readMaskedKeyDefault,
     setup_terminal_available: SetupTerminalAvailableFn = setupTerminalAvailableDefault,
@@ -824,6 +835,7 @@ pub fn parse(command_catalog: CommandCatalog, args: []const [:0]const u8) Comman
     switch (command[0]) {
         '-', 'h' => {
             if (command_specs.matchesTopLevel(command_catalog, command, .help)) return .help;
+            if (command_specs.matchesTopLevel(command_catalog, command, .hook)) return .{ .hook = args[1..] };
             if (command_specs.matchesTopLevel(command_catalog, command, .@"resume") or
                 std.mem.startsWith(u8, command, resume_inline_prefix) or
                 std.mem.startsWith(u8, command, resume_id_alias_prefix))
@@ -2173,6 +2185,10 @@ fn runNonInteractiveWithDeps(
             const fx_home = try profile_paths.activeRoot(alloc, io_mod.homeDir());
             defer if (fx_home) |path| alloc.free(path);
             snapshot.fx_home = fx_home;
+            // The hooks line reads the same files `fx hook list` reads. Its strings live until this command returns.
+            var hooks_arena = std.heap.ArenaAllocator.init(alloc);
+            defer hooks_arena.deinit();
+            snapshot.hooks = deps.status_hooks(hooks_arena.allocator(), startup.experimental_hooks, io_mod.homeDir(), startup.workspace_root);
             if (opts.format == .json) {
                 try writeStatusJsonLine(alloc, deps, snapshot);
                 return .handled_success;
@@ -2229,6 +2245,9 @@ fn runNonInteractiveWithDeps(
         },
         .mcp => |rest| {
             return runTopLevelMcp(alloc, rest, cfg, deps);
+        },
+        .hook => |rest| {
+            return runTopLevelHook(alloc, rest, cfg, deps);
         },
         .mod => |rest| {
             if (comptime build_options.libfx) return .handled_failure;
@@ -2559,7 +2578,7 @@ fn runNonInteractiveWithDeps(
             const upgrade_runtime = @import("../upgrade/upgrade_runtime.zig");
             var rejected_channel: ?[]const u8 = null;
             const opts = parseUpgradeArgs(rest, &rejected_channel) catch |err| {
-                if (rejected_channel) |value| if (!argsContainJson(rest)) {
+                if (rejected_channel) |value| if (!argsContainJson(.upgrade, rest)) {
                     const line = try alloc.print("fx upgrade: invalid value for --channel: {f}\n", .{text_utils.terminalSafe(value)});
                     defer alloc.free(line);
                     try writeStderr(deps, line);
@@ -2649,13 +2668,13 @@ fn runNonInteractiveWithDeps(
             var problem: ?[]const u8 = null;
             const opts = cli_config.parseArgs(rest, &unknown_key, &problem) catch |err| {
                 if (problem) |text| {
-                    if (argsContainJson(rest)) {
+                    if (argsContainJson(.config, rest)) {
                         try writeJsonCommandFailure(alloc, deps, "config", err, text);
                         return usage_failure;
                     }
                     try writeStderrLine(alloc, deps, "fx config: {s}\n", text);
                 }
-                if (!argsContainJson(rest)) {
+                if (!argsContainJson(.config, rest)) {
                     if (unknown_key) |part| {
                         const message = try settings_messages.formatUnknownPath(alloc, part);
                         defer alloc.free(message);
@@ -3362,6 +3381,125 @@ fn localMcpView(
     };
 }
 
+/// `fx hook`: runs the verbs in `hook_verbs.zig`, the same code the TUI's `/hook` runs. The settings and
+/// the workspace are read only when a verb runs. A usage error, and fx's own agent asking for a refused
+/// trust change, read nothing. A settings file that does not parse is ignored with its diagnostic, as
+/// `fx status` ignores it: hooks stay off and the verb still runs.
+fn runTopLevelHook(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, deps: RunDeps) !RunResult {
+    _ = cfg;
+    const agent_is_fx = hooks_host.trust.refusedForAgent(io_mod.getenv("AI_AGENT"));
+    if (!hook_verbs.needsSettings(rest, agent_is_fx)) {
+        return printHookRun(alloc, deps, rest, false, "", agent_is_fx);
+    }
+    const workspace_root = try io_mod.realpathAlloc(alloc, ".");
+    defer alloc.free(workspace_root);
+    debug_trace.configureFromEnv(alloc, workspace_root);
+    // The same loader and the same `experimental.hooks` value `fx status` reads. Unlike the startup state
+    // loader, it has no guard for a rejected profile, so a malformed file is a diagnostic, not a failure.
+    var detailed = deps.load_hook_settings(alloc, workspace_root) catch |err| {
+        try writeStderrLine(alloc, deps, "fx hook: could not read settings: {s}\n", @errorName(err));
+        return .handled_failure;
+    };
+    defer detailed.deinit(alloc);
+    try writeConfigDiagnostics(alloc, deps, detailed.diagnostics);
+    return printHookRun(alloc, deps, rest, detailed.settings.experimental_hooks orelse false, workspace_root, agent_is_fx);
+}
+
+/// Runs the verbs with buffered output, then writes that output to the terminal.
+fn printHookRun(
+    alloc: Allocator,
+    deps: RunDeps,
+    rest: []const [:0]const u8,
+    hooks_enabled: bool,
+    workspace_root: []const u8,
+    agent_is_fx: bool,
+) !RunResult {
+    var stdout_text: std.Io.Writer.Allocating = .init(alloc);
+    defer stdout_text.deinit();
+    var stderr_text: std.Io.Writer.Allocating = .init(alloc);
+    defer stderr_text.deinit();
+    // A signal ends the hook group too (R3.9). Only this command-line path installs the handlers: the TUI runs the same
+    // verbs on its job thread, and a handler there would replace the TUI's own signal closer (R2.5).
+    const code = blk: {
+        hooks_host.installExitSignals(&hooks_host.surface_exit_signals);
+        defer hooks_host.restoreExitSignals(&hooks_host.surface_exit_signals);
+        break :blk hook_verbs.run(.{
+            .gpa = alloc,
+            .out = &stdout_text.writer,
+            .err = &stderr_text.writer,
+            .home = io_mod.homeDir(),
+            .workspace_root = workspace_root,
+            .hooks_enabled = hooks_enabled,
+            .agent_is_fx = agent_is_fx,
+        }, rest);
+    };
+    try writeStdout(deps, stdout_text.written());
+    try writeStderr(deps, stderr_text.written());
+    return switch (code) {
+        0 => .handled_success,
+        1 => .handled_failure,
+        else => .{ .handled_exit = code },
+    };
+}
+
+test "fx hook with a malformed settings file treats hooks as off, names the problem, and still lists" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+    const settings_path = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "settings.json" });
+    defer alloc.free(settings_path);
+    try io_mod.writeFileAtomic(alloc, settings_path, "{not json}");
+
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    const deps = capture.deps();
+    const result = try runIfRequestedWithDeps(
+        alloc,
+        &.{ @constCast("hook"), @constCast("list") },
+        testConfig(),
+        deps,
+    );
+    try std.testing.expectEqual(RunResult.handled_success, result);
+    try std.testing.expect(std.mem.find(u8, capture.stdout.written(), "experimental.hooks is off") != null);
+    try std.testing.expect(std.mem.find(u8, capture.stderr.written(), "malformed_settings") != null);
+}
+
+test "fx hook reads list, ls, and show with --json" {
+    switch (parse(testCommandCatalog(), &.{ @constCast("hooks"), @constCast("ls"), @constCast("--json") })) {
+        .hook => |rest| try std.testing.expectEqual(@as(usize, 2), rest.len),
+        else => return error.TestExpectedEqual,
+    }
+    const listed = try hook_verbs.parseHookArgs(&.{ "ls", "--json" });
+    try std.testing.expect(listed.json);
+    try std.testing.expect(listed.command == .list);
+    const shown = try hook_verbs.parseHookArgs(&.{ "show", "lint" });
+    try std.testing.expectEqualStrings("lint", shown.command.show);
+    try std.testing.expect(!shown.json);
+    try std.testing.expectError(error.HookNeedsId, hook_verbs.parseHookArgs(&.{"show"}));
+    try std.testing.expectError(error.HookNeedsCommand, hook_verbs.parseHookArgs(&.{"--json"}));
+    try std.testing.expectError(error.UnknownHookCommand, hook_verbs.parseHookArgs(&.{"frob"}));
+    try std.testing.expectError(error.TooManyHookArgs, hook_verbs.parseHookArgs(&.{ "list", "extra" }));
+    try std.testing.expectError(error.InvalidHookFlag, hook_verbs.parseHookArgs(&.{ "list", "--nope" }));
+    try std.testing.expectEqualStrings("list", hook_verbs.hookWordSuggestion("lst").?);
+    try std.testing.expect(hook_verbs.hookWordSuggestion("frob") == null);
+}
+
+test "a typo of any hook verb suggests that verb" {
+    try std.testing.expectEqualStrings("test", hook_verbs.hookWordSuggestion("tet").?);
+    try std.testing.expectEqualStrings("log", hook_verbs.hookWordSuggestion("lg").?);
+    try std.testing.expectEqualStrings("disable", hook_verbs.hookWordSuggestion("dsable").?);
+    try std.testing.expect(hook_verbs.hookWordSuggestion("frob") == null);
+}
+
 fn runTopLevelMcp(
     alloc: Allocator,
     rest: []const [:0]const u8,
@@ -3486,7 +3624,7 @@ const DepsWriter = struct {
             .stderr => writeStderr(self.deps, bytes),
         };
         written catch |err| {
-            self.failure = err;
+            if (!self.hungUp()) self.failure = err;
             return error.WriteFailed;
         };
     }
@@ -3526,6 +3664,24 @@ test "a deps writer whose pipe broke is not a hang-up" {
     var writer: DepsWriter = .init(.{ .write_stdout = writeStdoutBrokenPipe }, .stdout, &buffer);
     try std.testing.expectError(error.WriteFailed, writer.emit("hello"));
     try std.testing.expect(!writer.hungUp());
+}
+
+var deps_writer_calls: usize = 0;
+
+fn writeStdoutHangUpThenBrokenPipe(_: ?*anyopaque, _: []const u8) anyerror!void {
+    deps_writer_calls += 1;
+    if (deps_writer_calls == 1) return error.TerminalHungUp;
+    return error.BrokenPipe;
+}
+
+test "a deps writer keeps a hang-up when a later write breaks" {
+    deps_writer_calls = 0;
+    var buffer: [64]u8 = undefined;
+    var writer: DepsWriter = .init(.{ .write_stdout = writeStdoutHangUpThenBrokenPipe }, .stdout, &buffer);
+    try std.testing.expectError(error.WriteFailed, writer.emit("hello"));
+    try std.testing.expectError(error.WriteFailed, writer.emit("again"));
+    try std.testing.expectEqual(@as(usize, 2), deps_writer_calls);
+    try std.testing.expect(writer.hungUp());
 }
 
 const McpCliAuthorization = struct {
@@ -3595,7 +3751,7 @@ fn writeUsageOrJsonError(
     err: anyerror,
     args: anytype,
 ) !void {
-    if (argsContainJson(args)) {
+    if (argsContainJson(usage_kind, args)) {
         if (try flagProblem(alloc, usage_kind, args)) |problem| {
             defer alloc.free(problem);
             return writeJsonCommandFailure(alloc, deps, output_kind, err, problem);
@@ -3621,6 +3777,7 @@ fn parsedOptions(kind: TopLevelKind) ?[]const command_specs.OptionDoc {
         .usage => &builtin_commands.usage_options,
         .upgrade => &builtin_commands.upgrade_options,
         .workspace => &builtin_commands.workspace_options,
+        .hook => &builtin_commands.hook_parse_options,
         .config => &builtin_commands.config_parse_options,
         .session => &builtin_commands.session_options,
         .acp => &builtin_commands.acp_options,
@@ -3710,7 +3867,7 @@ fn writeWorkspaceCommandError(
     args: []const [:0]const u8,
     err: anyerror,
 ) !void {
-    if (!argsContainJson(args)) {
+    if (!argsContainJson(.workspace, args)) {
         if (output_contracts.workspaceErrorMessage(err)) |message| {
             try writeStderr(deps, "fx workspace: ");
             try writeStderr(deps, message);
@@ -3744,7 +3901,7 @@ fn writeWorkspaceIndeterminateError(
         .previous => "settings durability is uncertain; reloaded settings match the previous state, so the update was not applied",
         .unconfirmed => "settings durability is uncertain; reloaded settings match neither the requested nor previous state",
     };
-    if (!argsContainJson(args)) {
+    if (!argsContainJson(.workspace, args)) {
         try writeStderr(deps, "fx workspace: ");
         try writeStderr(deps, message);
         try writeStderr(deps, "\n");
@@ -3759,11 +3916,21 @@ fn writeWorkspaceIndeterminateError(
     try writeJsonLine(deps, out.writer.buffered());
 }
 
-fn argsContainJson(args: anytype) bool {
-    for (args) |arg| {
-        if (std.mem.eql(u8, arg, "--json")) return true;
-    }
-    return false;
+fn argsContainJson(kind: TopLevelKind, args: []const [:0]const u8) bool {
+    const docs = parsedOptions(kind) orelse return false;
+    return cli_flags.hasJsonFlag(switch (kind) {
+        .session, .config => .initDashOperands(docs, args),
+        else => .init(docs, args),
+    });
+}
+
+test "argsContainJson uses cli_flags and skips flag values and operands after --" {
+    try std.testing.expect(!argsContainJson(.upgrade, &.{ "--channel", "--json" }));
+    try std.testing.expect(argsContainJson(.upgrade, &.{ "--channel", "dev", "--json" }));
+    try std.testing.expect(!argsContainJson(.upgrade, &.{ "--", "--json" }));
+    try std.testing.expect(!argsContainJson(.sessions, &.{ "--cursor", "--json" }));
+    try std.testing.expect(argsContainJson(.config, &.{ "list", "--json" }));
+    try std.testing.expect(!argsContainJson(.config, &.{ "set", "model", "--", "--json" }));
 }
 
 fn workflowLanguagePlaceholder() types.ConversationLanguage {
@@ -5275,6 +5442,7 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
             .version = cfg.version,
             .channel = cfg.build_channel.label(),
             .skill_root_policy = cfg.skill_root_policy,
+            .summarize_hooks = deps.summarize_hooks,
         },
     );
     defer snapshot.deinit(alloc);
@@ -8276,6 +8444,27 @@ test "runIfRequested local json success appends exactly one newline" {
     try std.testing.expect(!std.mem.endsWith(u8, capture.stdout.written(), "\n\n"));
 }
 
+test "status JSON carries the hooks state the seam reports" {
+    const alloc = std.testing.allocator;
+    var status_capture = CaptureOutput.init(alloc);
+    defer status_capture.deinit();
+    var status_deps = status_capture.deps();
+    status_deps.load_startup_status = stubLoadStartupStatus;
+    status_deps.status_hooks = statusHooksTwoWaiting;
+    const result = try runIfRequestedWithDeps(
+        alloc,
+        &.{ @constCast("status"), @constCast("--json") },
+        testConfig(),
+        status_deps,
+    );
+    try std.testing.expectEqual(RunResult.handled_success, result);
+    try std.testing.expect(std.mem.find(
+        u8,
+        status_capture.stdout.written(),
+        ",\"hooks\":{\"enabled\":true,\"count\":2,\"trusted\":1,\"waiting\":1,\"changed\":0,\"disabled\":0,\"problems\":0,\"trust_refused\":false}}",
+    ) != null);
+}
+
 test "status and doctor inspect MCP configuration once per command" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -8428,6 +8617,8 @@ const CaptureOutput = struct {
             .write_stdout = captureStdout,
             .write_stderr = captureStderr,
             .read_masked_key = captureReadMaskedKey,
+            .status_hooks = statusHooksNotChecked,
+            .summarize_hooks = summarizeHooksNone,
             .setup_terminal_available = captureSetupTerminalAvailable,
             .store_gemini_interactive = captureStoreGeminiInteractive,
         };
@@ -8617,6 +8808,19 @@ fn stubLoadStartupStateWithoutCredentials(
     errdefer state.deinit(alloc);
     state.workspace_root = try alloc.dupe(u8, "/tmp/fx");
     return state;
+}
+
+/// Test stand-ins for the hook reads: the default test deps report nothing read, so no test reads a real profile.
+fn statusHooksNotChecked(_: Allocator, _: bool, _: ?[]const u8, _: []const u8) output_contracts.HooksStatus {
+    return .not_checked;
+}
+
+fn summarizeHooksNone(_: Allocator, enabled: bool, _: []const u8, _: []const u8) anyerror!output_contracts.HooksSummary {
+    return .{ .enabled = enabled, .count = 0, .trusted = 0, .waiting = 0, .disabled = 0, .trust_refused = false, .problems = &.{} };
+}
+
+fn statusHooksTwoWaiting(_: Allocator, _: bool, _: ?[]const u8, _: []const u8) output_contracts.HooksStatus {
+    return .{ .summary = .{ .enabled = true, .count = 2, .trusted = 1, .waiting = 1, .disabled = 0, .trust_refused = false, .problems = &.{} } };
 }
 
 fn failingStartupStateWithoutCredentials(
