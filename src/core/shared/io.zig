@@ -1084,7 +1084,7 @@ fn defaultLockSleep(_: ?*anyopaque, millis: u64) void {
 }
 
 fn lockSleepNanos(millis: u64) u64 {
-    return millis * std.time.ns_per_ms;
+    return millis *| std.time.ns_per_ms;
 }
 
 test "a lock sleep of the largest millisecond count saturates instead of overflowing" {
