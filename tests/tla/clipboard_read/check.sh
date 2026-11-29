@@ -16,12 +16,15 @@
 #   no-forget        a new agent at a closed one's address takes it    ImageToRequester
 #   no-borrow-check  the image goes into the picker's composer         PickerComposerUntouched
 #   silent-drop      shutdown frees a read without logging it          EveryReadSettles
+#   text-to-screen   Ctrl+V's text goes to the agent on screen         ImageToRequester
+#   paste-reads-text /paste pastes clipboard text with no image        PasteStaysImageOnly
 #
 # The trace-*.cfg configs check TraceClipboardRead, the checker the driver
-# uses, on the sample runs in ClipboardTraces.tla: three runs of the design
-# are accepted, and two runs of fx before this change are rejected with a
-# deadlock. tests/tla/drivers/clipboard_read/driver.ts checks runs of the
-# built fx the same way.
+# uses, on the sample runs in ClipboardTraces.tla: four runs of the design
+# are accepted, two runs of fx before this change and a /paste that pastes
+# clipboard text are rejected with a deadlock.
+# tests/tla/drivers/clipboard_read/driver.ts checks runs of the built fx the
+# same way.
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
@@ -44,9 +47,13 @@ ClipboardRead clipboard-read-mutation-drop-hidden DropOnlyWhenClosed
 ClipboardRead clipboard-read-mutation-no-forget ImageToRequester
 ClipboardRead clipboard-read-mutation-no-borrow-check PickerComposerUntouched
 ClipboardRead clipboard-read-mutation-silent-drop EveryReadSettles
+ClipboardRead clipboard-read-mutation-text-to-screen ImageToRequester
+ClipboardRead clipboard-read-mutation-paste-reads-text PasteStaysImageOnly
 TraceClipboardRead trace-image -
 TraceClipboardRead trace-timeout -
 TraceClipboardRead trace-quit -
+TraceClipboardRead trace-no-image -
+TraceClipboardRead trace-paste-text deadlock
 TraceClipboardRead trace-silent-paste deadlock
 TraceClipboardRead trace-stalled deadlock
 VERDICTS

@@ -334,6 +334,11 @@ function writeClipboardStub(binDir: string, stubDir: string): void {
     ].join("\n"),
   );
   chmodSync(stub, 0o755);
+  // Ctrl+V pastes the clipboard text when the read finds no image; this keeps
+  // that read off the developer's clipboard too.
+  const pbpaste = join(binDir, "pbpaste");
+  writeFileSync(pbpaste, "#!/bin/sh\nexit 0\n");
+  chmodSync(pbpaste, 0o755);
 }
 
 function clipboardStubLog(stubDir: string): string[] {

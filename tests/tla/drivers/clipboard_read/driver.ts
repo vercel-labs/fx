@@ -1,14 +1,16 @@
 // Drives the built fx along tests/tla/clipboard_read/ClipboardRead.tla.
 //
 // Each scenario starts zig-out/bin/fx (or FX_BIN) in tmux with a stub
-// osascript first on PATH, an isolated HOME and FX_HOME, and a local fake
-// gateway. The stub logs its pid, then waits for the driver to release it
-// and writes a PNG or exits 1 as osascript does for an empty clipboard; it
-// never reads the real clipboard. The driver presses keys, watches the pane
-// and the stub's log, and records what fx did as steps of the design: the
-// key it sent, the notice a paste showed, how osascript ended, and what
-// reached the screen when the read was collected. A key fx does not read
-// within WAIT_MS while osascript runs is recorded as Stalled.
+// osascript and a stub pbpaste first on PATH, an isolated HOME and FX_HOME,
+// and a local fake gateway. The osascript stub logs its pid, then waits for
+// the driver to release it and writes a PNG or exits 1 as osascript does for
+// an empty clipboard. The pbpaste stub prints CLIPBOARD_TEXT, which Ctrl+V
+// pastes when the read finds no image. Neither reads the real clipboard.
+// The driver presses keys, watches the pane and the stub's log, and records
+// what fx did as steps of the design: the key it sent, the notice a paste
+// showed, how osascript ended, and what reached the screen when the read was
+// collected. A key fx does not read within WAIT_MS while osascript runs is
+// recorded as Stalled.
 //
 // TLC then checks each run with TraceClipboardRead.tla: a run that is not a
 // behavior of the design ends in a deadlock. fx before the clipboard read
@@ -17,7 +19,8 @@
 //
 //   bun tests/tla/drivers/clipboard_read/driver.ts [scenario...]
 //
-// Scenarios: image, no-image, timeout, quit. macOS only: fx reads clipboard
+// Scenarios: image, no-image (Ctrl+V pastes the text), paste-no-image
+// (/paste shows the notice), timeout, quit. macOS only: fx reads clipboard
 // images only there. Output goes to FX_TLA_OUT or a new temp folder.
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -30,7 +33,8 @@ const WAIT_MS = 3_000;
 const TIMEOUT_WAIT_MS = 16_000;
 const SPEC_DIR = join(TLA_ROOT, "clipboard_read");
 const PNG = join(REPO_ROOT, "tests", "e2e", "fixtures", "placeholder-logo.png");
-const SCENARIOS = ["image", "no-image", "timeout", "quit"] as const;
+const SCENARIOS = ["image", "no-image", "paste-no-image", "timeout", "quit"] as const;
+const CLIPBOARD_TEXT = "CLIPBOARD_DRIVER_TEXT";
 type Scenario = (typeof SCENARIOS)[number];
 
 if (process.platform !== "darwin") {
@@ -68,6 +72,9 @@ function writeStub(binDir: string, stubDir: string) {
     ].join("\n"),
   );
   chmodSync(stub, 0o755);
+  const pbpaste = join(binDir, "pbpaste");
+  writeFileSync(pbpaste, `#!/bin/sh\nprintf '%s' '${CLIPBOARD_TEXT}'\n`);
+  chmodSync(pbpaste, 0o755);
 }
 
 function alive(pid: number): boolean {
@@ -167,14 +174,16 @@ class Run {
     return await this.session.captureFullScrollback();
   }
 
-  async paste() {
+  // Ctrl+V by default; "paste" types /paste.
+  async paste(key: "ctrlv" | "paste" = "ctrlv") {
     if (this.broken) return;
     const before = await this.screen();
     this.beforePaste = before;
     const busyBefore = count(before, "already reading clipboard");
     const readingBefore = count(before, "reading clipboard") - busyBefore;
-    await this.session.sendKeys("C-v");
-    this.steps.push({ name: "Press", key: "paste" });
+    if (key === "ctrlv") await this.session.sendKeys("C-v");
+    else await this.session.sendText("/paste");
+    this.steps.push({ name: "Press", key });
     const seen = await until(async () => {
       const now = await this.screen();
       const busy = count(now, "already reading clipboard");
@@ -227,12 +236,12 @@ class Run {
     this.steps.push({ name: "TimeOut" });
   }
 
-  async collected(expect: "inserted" | "no_image" | "timed_out", imageNumber = 1) {
+  async collected(expect: "inserted" | "text" | "no_image" | "timed_out", imageNumber = 1) {
     if (this.broken) return;
     // Compared with the screen before the paste that started this read: the
-    // notice can land before this call takes a look.
+    // notice or the text can land before this call takes a look.
     const before = this.beforePaste;
-    const needle = { no_image: "no image found on clipboard", timed_out: "clipboard read timed out" } as const;
+    const needle = { text: CLIPBOARD_TEXT, no_image: "no image found on clipboard", timed_out: "clipboard read timed out" } as const;
     const seen = await until(async () => {
       if (expect === "inserted") return (await this.session.capturePane()).includes(`[Image ${imageNumber}]`);
       const key = needle[expect];
@@ -287,6 +296,13 @@ async function drive(run: Run) {
       await run.paste();
       const pid = await run.childStarted(0);
       if (pid !== null) await run.release("no_image", pid);
+      await run.collected("text");
+      break;
+    }
+    case "paste-no-image": {
+      await run.paste("paste");
+      const pid = await run.childStarted(0);
+      if (pid !== null) await run.release("no_image", pid);
       await run.collected("no_image");
       break;
     }
@@ -298,7 +314,7 @@ async function drive(run: Run) {
       await run.paste();
       const second = await run.childStarted(1);
       if (second !== null) await run.release("no_image", second);
-      await run.collected("no_image");
+      await run.collected("text");
       break;
     }
     case "quit": {

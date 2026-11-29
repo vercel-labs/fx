@@ -20,13 +20,13 @@ EXTENDS Naturals, Sequences, ClipboardTraces
 
 CONSTANT Trace
 
-VARIABLES app, loop, job, alive, cancel, result, req, gone, screen, open, gen, borrowed, key,
-          pastes, started, settled, wrong, misdropped, clobbered, waited, out, i
+VARIABLES app, loop, job, alive, cancel, result, req, mode, gone, screen, open, gen, borrowed,
+          key, pastes, started, settled, wrong, misdropped, clobbered, textForPaste, waited, out, i
 
 CR == INSTANCE ClipboardRead WITH Variant <- "fixed", MaxPastes <- 6, MaxGen <- 2
 
-model == <<app, loop, job, alive, cancel, result, req, gone, screen, open, gen, borrowed, key,
-           pastes, started, settled, wrong, misdropped, clobbered, waited, out>>
+model == <<app, loop, job, alive, cancel, result, req, mode, gone, screen, open, gen, borrowed,
+           key, pastes, started, settled, wrong, misdropped, clobbered, textForPaste, waited, out>>
 
 Step(e) ==
     CASE e.name = "Press" -> CR!Press(e.key)
@@ -57,5 +57,6 @@ Spec == Init /\ [][Next]_<<model, i>>
 Safe ==
     /\ CR!TypeOK /\ CR!LoopNeverWaits /\ CR!OneChild /\ CR!ChildOnlyWhileReading
     /\ CR!ImageToRequester /\ CR!DropOnlyWhenClosed /\ CR!PickerComposerUntouched
-    /\ CR!ShutdownNeverWaitsForDeadline /\ CR!EveryReadSettles /\ CR!NoReadAfterExit
+    /\ CR!PasteStaysImageOnly /\ CR!ShutdownNeverWaitsForDeadline /\ CR!EveryReadSettles
+    /\ CR!NoReadAfterExit
 =============================================================================
