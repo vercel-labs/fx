@@ -126,7 +126,7 @@ describe("prompt cache A/B helpers", () => {
     try {
       const response = await fetch(`${proxy.url}/v4/ai/language-model`, { method: "POST", body: JSON.stringify({ prompt: [], tools: [] }) });
       expect(await response.text()).toContain('"finish"');
-      await Bun.sleep(50);
+      await proxy.flush();
       expect(proxy.requests).toHaveLength(1);
       expect(proxy.requests[0].path).toBe("/v4/ai/language-model");
       expect(proxy.requests[0].body).toEqual({ prompt: [], tools: [] });
