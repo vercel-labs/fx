@@ -318,6 +318,91 @@ function gatewayPromptText(body: string): string {
   return request.prompt.map((message) => nestedText(message.content)).join("\n");
 }
 
+function sandboxSetupPrompt(options: {
+  fxBin: string;
+  sandboxTeam?: string;
+  sandboxProject?: string;
+  lastDestination?: { teamSlug: string; projectName: string };
+}): string {
+  const last = options.lastDestination
+    ? `${options.lastDestination.teamSlug} / ${options.lastDestination.projectName}`
+    : "none yet";
+  return [
+    "Help me choose where fx runs remote shell commands: the Vercel team and project of fx's remote runner.",
+    "Current settings:",
+    `- sandbox_team: ${options.sandboxTeam ?? "not set"}`,
+    `- sandbox_project: ${options.sandboxProject ?? "not set"}`,
+    `- Last destination used: ${last}`,
+    "When sandbox_team is not set, fx finds the team itself (from the Vercel CLI's current team or the account's default team) and uses project fx-sandbox when sandbox_project is not set; do not guess the CLI's current team or inspect Vercel CLI files yourself.",
+    "1. Show my current choice from the facts above.",
+    "2. If the Vercel CLI is installed, list my teams with `vercel teams ls`, and ask me with the ask tool which team to use, with keeping the current choice as one option.",
+    "3. Then list the projects of that one team with `vercel project ls --scope <team>`, and ask me which project to use, with fx-sandbox as one option. If a Vercel command waits for a login, stop it and ask me instead.",
+    `4. Save my answer with \`${options.fxBin} config set sandbox_team <slug>\` and \`${options.fxBin} config set sandbox_project <name>\`, or go back to the defaults with \`${options.fxBin} config unset sandbox_team\` and \`${options.fxBin} config unset sandbox_project\`.`,
+    "fx asks me again before it first copies a repository to a team or project I have not used.",
+  ].join("\n");
+}
+
+// Starts fx in a fresh profile whose settings set experimental.sandbox_execution
+// to `sandboxExecution`, and points it at the module's `gateway`.
+async function launchSandboxSession(
+  sandboxExecution: boolean,
+  extras: {
+    sandboxTeam?: string;
+    sandboxProject?: string;
+    lastDestination?: { teamSlug: string; projectName: string };
+  } = {},
+): Promise<string> {
+  const root = mkdtempSync(join(tmpdir(), "fx-sandbox-setup-"));
+  workDirs.push(root);
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  const stderrPath = join(root, "stderr.log");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  writeFileSync(
+    join(home, ".fx", "settings.json"),
+    JSON.stringify({
+      experimental: { sandbox_execution: sandboxExecution },
+      ...(extras.sandboxTeam ? { sandbox_team: extras.sandboxTeam } : {}),
+      ...(extras.sandboxProject ? { sandbox_project: extras.sandboxProject } : {}),
+    }),
+  );
+  if (extras.lastDestination) {
+    mkdirSync(join(home, ".fx", "sandbox"), { recursive: true });
+    writeFileSync(
+      join(home, ".fx", "sandbox", "config.json"),
+      JSON.stringify({
+        remote: {
+          backend: "vercel",
+          team_id: "team_1",
+          team_slug: extras.lastDestination.teamSlug,
+          project_id: "prj_1",
+          project_name: extras.lastDestination.projectName,
+          user_id: "usr_1",
+          confirmed_at: "2026-11-28T10:00:00Z",
+        },
+      }),
+    );
+  }
+  session = await TmuxSession.create({
+    cwd: workspace,
+    env: {
+      HOME: home,
+      AI_GATEWAY_API_KEY: "fake-sandbox-setup-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_GATEWAY_BASE_URL: gateway!.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway!.chatUrl,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_AUTO_UPGRADE: "0",
+    },
+    width: 160,
+    height: 40,
+    stderrPath,
+  });
+  await session.waitForComposer(10_000);
+  return stderrPath;
+}
+
 function countOccurrences(text: string, needle: string): number {
   return text.split(needle).length - 1;
 }
@@ -977,7 +1062,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       );
       await session.sendLiteralText(" apply it");
       await session.sendKeys("Enter");
-      await session.waitForPane((pane) => pane.includes("LINKED_MENU_COMPLETE") && turnSettled(pane), 10_000);
+      await session.waitForReplyAndTurnEnd("LINKED_MENU_COMPLETE", 10_000);
 
       expect(gateway.requests).toHaveLength(1);
       expect(gatewayPromptText(gateway.requests[0]!.body)).toContain(
@@ -988,6 +1073,87 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "sandbox setup sends the setup prompt with running fx path, settings, and last destination",
+    async () => {
+      const fxBin = realpathSync(FX_BIN);
+      gateway = startFakeGateway([fakeGatewayFinalText("SANDBOX_SETUP_SENT")]);
+      const stderrPath = await launchSandboxSession(true);
+
+      await session!.sendText("/sandbox setup");
+      await session!.waitForReplyAndTurnEnd("SANDBOX_SETUP_SENT", 10_000);
+
+      expect(gateway.requests).toHaveLength(1);
+      expect(gatewayPromptText(gateway.requests[0]!.body)).toContain(sandboxSetupPrompt({ fxBin }));
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await session!.sendText("/quit");
+      expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+
+      gateway.stop();
+      gateway = startFakeGateway([fakeGatewayFinalText("SANDBOX_SETUP_CONFIGURED")]);
+      const stderrPath2 = await launchSandboxSession(true, {
+        sandboxTeam: "acme",
+        sandboxProject: "web",
+        lastDestination: { teamSlug: "old-team", projectName: "fx-sandbox" },
+      });
+
+      await session!.sendText("/sandbox setup");
+      await session!.waitForReplyAndTurnEnd("SANDBOX_SETUP_CONFIGURED", 10_000);
+
+      expect(gateway.requests).toHaveLength(1);
+      expect(gatewayPromptText(gateway.requests[0]!.body)).toContain(
+        sandboxSetupPrompt({
+          fxBin,
+          sandboxTeam: "acme",
+          sandboxProject: "web",
+          lastDestination: { teamSlug: "old-team", projectName: "fx-sandbox" },
+        }),
+      );
+      expect(readFileSync(stderrPath2, "utf8")).toBe("");
+
+      await session!.sendText("/quit");
+      expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "sandbox setup with remote commands off names the setting and sends no turn",
+    async () => {
+      gateway = startFakeGateway([]);
+      await launchSandboxSession(false);
+
+      await session!.sendText("/sandbox setup");
+      await session!.waitForText("Remote commands are off", 5_000);
+      await session!.waitForText("fx config set experimental.sandbox_execution true", 5_000);
+
+      expect(gateway.requests).toHaveLength(0);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "sandbox without a known word shows its usage and sends no turn",
+    async () => {
+      gateway = startFakeGateway([]);
+      await launchSandboxSession(true);
+
+      await session!.sendText("/sandbox");
+      await session!.waitForText("usage: /sandbox setup", 5_000);
+      await session!.sendText("/sandbox other");
+      await session!.waitForPane(
+        (pane) => countOccurrences(pane, "usage: /sandbox setup") >= 2,
+        5_000,
+      );
+
+      expect(gateway.requests).toHaveLength(0);
     },
     TEST_TIMEOUT,
   );
@@ -1028,7 +1194,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       );
       await session.sendLiteralText(" apply it");
       await session.sendKeys("Enter");
-      await session.waitForPane((pane) => pane.includes("LINKED_METADATA_COMPLETE") && turnSettled(pane), 10_000);
+      await session.waitForReplyAndTurnEnd("LINKED_METADATA_COMPLETE", 10_000);
 
       expect(gateway.requests).toHaveLength(1);
       expect(gatewayPromptText(gateway.requests[0]!.body)).toContain(
@@ -1244,7 +1410,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       // The first prompt's derived title becomes the tab title.
       await session.sendText("generate the release notes");
-      await session.waitForPane((pane) => pane.includes("TITLE_RENAME_COMPLETE") && turnSettled(pane), 30_000);
+      await session.waitForReplyAndTurnEnd("TITLE_RENAME_COMPLETE", 30_000);
       await session.waitForStableComposer();
       await waitForPaneTitle(session, "generate the release notes", 5_000);
 
@@ -1417,7 +1583,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       ).toBe(69);
       expect(closedComposerRow).toBe(73);
       await session.sendLiteralText("/");
-      await session.waitForText("Commands 40", 5_000);
+      await session.waitForText("Commands 41", 5_000);
       const afterSlash = await capture("after-slash");
       expect(visibleTranscriptTailRow(afterSlash)).toBe(60);
       expect(composerRow(afterSlash)).toBe(64);
@@ -1439,9 +1605,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         5_000,
       );
       const afterDismiss = await capture("after-dismiss");
-      expect(visibleTranscriptTailRow(afterDismiss)).toBe(60);
-      expect(composerRow(afterDismiss)).toBe(64);
-      expect(footerStatusRow(afterDismiss)).toBe(66);
+      expect(visibleTranscriptTailRow(afterDismiss)).toBe(visibleTranscriptTailRow(afterResponse));
+      expect(composerRow(afterDismiss)).toBe(closedComposerRow);
+      expect(footerStatusRow(afterDismiss)).toBe(75);
       await session.sendLiteralText("x");
       await session.waitForPane(
         (pane) =>
@@ -1450,9 +1616,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         5_000,
       );
       const afterDismissEdit = await capture("after-dismiss-edit");
-      expect(visibleTranscriptTailRow(afterDismissEdit)).toBe(60);
-      expect(composerRow(afterDismissEdit)).toBe(64);
-      expect(footerStatusRow(afterDismissEdit)).toBe(66);
+      expect(visibleTranscriptTailRow(afterDismissEdit)).toBe(visibleTranscriptTailRow(afterResponse));
+      expect(composerRow(afterDismissEdit)).toBe(closedComposerRow);
+      expect(footerStatusRow(afterDismissEdit)).toBe(75);
 
       await session.sendKeys("C-u");
       await session.waitForPane(hasEmptyComposer, 5_000);
@@ -1473,10 +1639,10 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(new Set(openComposerRows).size).toBe(1);
       expect(new Set(openFooterRows).size).toBe(1);
       expect(openComposerRows[0]).toBeLessThan(composerRow(afterResponse));
-      expect(composerRow(afterDismiss)).toBeLessThan(closedComposerRow);
+      expect(composerRow(afterDismiss)).toBe(closedComposerRow);
       expect(composerRow(afterDismissEdit)).toBe(composerRow(afterDismiss));
       expect(composerRow(afterClear)).toBe(composerRow(afterDismiss));
-      expect(footerStatusRow(afterDismiss)).toBeLessThan(footerStatusRow(afterResponse));
+      expect(footerStatusRow(afterDismiss)).toBe(footerStatusRow(afterResponse));
       expect(footerStatusRow(afterDismissEdit)).toBe(footerStatusRow(afterDismiss));
       expect(footerStatusRow(afterClear)).toBe(footerStatusRow(afterDismiss));
 
@@ -1942,7 +2108,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(10_000);
 
       await session.sendText("/help");
-      let grid = await waitForHelpMenu(session, 40);
+      let grid = await waitForHelpMenu(session, 41);
       let pane = grid.join("\n");
       expect(pane).toContain("𝒇x");
       expect(pane).toContain("Run /help for commands");
@@ -1958,7 +2124,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       grid = await waitForHelpMenu(session, 5);
       expect(grid.join("\n")).toContain("[General]");
       await session.sendKeys("BTab");
-      grid = await waitForHelpMenu(session, 40);
+      grid = await waitForHelpMenu(session, 41);
       expect(grid.join("\n")).toContain("[All]");
 
       await session.sendLiteralText("clipboard");
@@ -1969,11 +2135,11 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(pane).not.toContain("/clear");
 
       await session.sendKeys("C-u");
-      await waitForHelpMenu(session, 40);
+      await waitForHelpMenu(session, 41);
       await session.sendKeys("Down");
       await session.sendKeys("Enter");
       pane = await session.waitForPane(
-        (current) => hasEmptyComposer(current) && !current.includes("Commands 40"),
+        (current) => hasEmptyComposer(current) && !current.includes("Commands 41"),
         5_000,
       );
       expect(composerContains(pane, "/clear")).toBe(false);
@@ -1982,7 +2148,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("C-u");
       await session.sendText("/help");
-      await waitForHelpMenu(session, 40);
+      await waitForHelpMenu(session, 41);
       await session.sendLiteralText("additional directories");
       await waitForHelpMenu(session, 1);
       await session.sendKeys("Enter");
@@ -1999,7 +2165,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("C-u");
       await session.sendText("/help");
-      await waitForHelpMenu(session, 40);
+      await waitForHelpMenu(session, 41);
       await session.sendLiteralText("no command can match this query");
       await session.waitForText("No commands found.", 5_000);
       await session.sendKeys("Escape");
@@ -2577,7 +2743,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
 
       await session.sendText("/help");
-      grid = await waitForHelpMenu(session, 40);
+      grid = await waitForHelpMenu(session, 41);
       expect(grid.join("\n")).toContain("Run /help for commands");
       expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
       expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
@@ -3482,7 +3648,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       // The session starts on the built-in default.
       await session.sendText("Hello.");
-      await session.waitForPane((pane) => pane.includes("PLAIN_REPLY") && turnSettled(pane), 10_000);
+      await session.waitForReplyAndTurnEnd("PLAIN_REPLY", 10_000);
       expect(gateway.requests.map(chatModelOf)).toEqual(["spacexai/grok-4.7"]);
 
       // The catalog's order, no headings, no tags, and Fast mode.
@@ -3557,7 +3723,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       // not mark GLM 5.3 Flash, fx's Token Pass title model, so the title
       // keeps fx's usual model.
       await session.sendText("Use Token Pass.");
-      await session.waitForPane((pane) => pane.includes("TOKEN_PASS_REPLY") && turnSettled(pane), 10_000);
+      await session.waitForReplyAndTurnEnd("TOKEN_PASS_REPLY", 10_000);
       expect(gateway.requests.map(chatModelOf)).toEqual(["deepseek/deepseek-v4.1-flash"]);
       const titleDeadline = Date.now() + 5_000;
       while (gateway.titleRequests.length === 0 && Date.now() < titleDeadline) await Bun.sleep(50);
@@ -3655,7 +3821,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       // The saved answer decides the model while the check is still out.
       await session.sendText("Use the saved answer.");
-      await session.waitForPane((pane) => pane.includes("SAVED_REPLY") && turnSettled(pane), 10_000);
+      await session.waitForReplyAndTurnEnd("SAVED_REPLY", 10_000);
       expect(creditsAnsweredAt).toBe(0);
       expect(gateway.requests.map(chatModelOf)).toEqual(["deepseek/deepseek-v4.1-flash"]);
 
@@ -3669,7 +3835,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendKeys("Escape");
       await session.waitForPane((pane) => !pane.includes("tab provider"), 5_000);
       await session.sendText("Keep going.");
-      await session.waitForPane((pane) => pane.includes("AFTER_CHECK_REPLY") && turnSettled(pane), 10_000);
+      await session.waitForReplyAndTurnEnd("AFTER_CHECK_REPLY", 10_000);
       expect(gateway.requests.map(chatModelOf)).toEqual(["deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash"]);
       // Only a saved answer ever said the team has Token Pass, so the
       // transcript never did.
@@ -3710,7 +3876,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await waitForTokenPassAnswer(tracePath, "no_pass");
       await session.waitForPane((pane) => pane.includes("grok-4.7"), 10_000);
       await session.sendText("Use the built-in default.");
-      await session.waitForPane((pane) => pane.includes("ENDED_PASS_REPLY") && turnSettled(pane), 10_000);
+      await session.waitForReplyAndTurnEnd("ENDED_PASS_REPLY", 10_000);
       expect(gateway.requests.map(chatModelOf)).toEqual(["spacexai/grok-4.7"]);
       expect(savedTokenPassAnswer(fixture.home, apiKey)).toBe("no_pass");
       expect(await session.captureFullScrollback()).not.toContain("Token Pass is active");
@@ -3749,7 +3915,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await waitForTokenPassAnswer(tracePath, "has_pass");
       await session.waitForText(notice, 10_000);
       await session.sendText("Use the Token Pass default.");
-      await session.waitForPane((pane) => pane.includes("CONFIRMED_PASS_REPLY") && turnSettled(pane), 10_000);
+      await session.waitForReplyAndTurnEnd("CONFIRMED_PASS_REPLY", 10_000);
       expect(gateway.requests.map(chatModelOf)).toEqual(["deepseek/deepseek-v4.1-flash"]);
       expect((await session.captureFullScrollback()).split(notice).length - 1).toBe(1);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
@@ -3786,7 +3952,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       });
       await session.waitForComposer(10_000);
       await session.sendText("Do not wait long.");
-      await session.waitForPane((pane) => pane.includes("UNWAITED_REPLY") && turnSettled(pane), 10_000);
+      await session.waitForReplyAndTurnEnd("UNWAITED_REPLY", 10_000);
       // The prompt waited about two seconds from the check's start, then
       // went out on the built-in default before the check answered.
       expect(creditsRequestedAt).toBeGreaterThan(0);
@@ -3850,7 +4016,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(trace).toContain("start model settled reason=model_choice");
       expect(trace).not.toContain("start model=");
       await session.sendText("Use the picked model.");
-      await session.waitForPane((pane) => pane.includes("PICKED_REPLY") && turnSettled(pane), 10_000);
+      await session.waitForReplyAndTurnEnd("PICKED_REPLY", 10_000);
       expect(gateway.requests.map(chatModelOf)).toEqual([picked]);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       await session.sendText("/quit");
@@ -3937,7 +4103,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       // The marks start the session on the Token Pass default without
       // waiting for the credits check.
       await session.sendText("Use the catalog's answer.");
-      await session.waitForPane((pane) => pane.includes("CATALOG_PASS_REPLY") && turnSettled(pane), 10_000);
+      await session.waitForReplyAndTurnEnd("CATALOG_PASS_REPLY", 10_000);
       expect(gateway.requests.map(chatModelOf)).toEqual(["deepseek/deepseek-v4.1-flash"]);
       expect(readFileSync(tracePath, "utf8")).not.toContain("first prompt sent before the check answered");
       await session.sendKeys("C-p");
@@ -4135,7 +4301,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendText(`/model ${chosen}`);
       await session.waitForText(`Switched to ${chosen}`, 10_000);
       await session.sendText("remember this model");
-      await session.waitForPane((pane) => pane.includes("RESUME_MODEL_REPLY") && turnSettled(pane), 15_000);
+      await session.waitForReplyAndTurnEnd("RESUME_MODEL_REPLY", 15_000);
       await session.waitForStableComposer();
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
@@ -4354,7 +4520,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(stream.cancelled).toBe(false);
 
       stream.release?.();
-      await session.waitForPane((pane) => pane.includes("catalog stream completed") && turnSettled(pane), 10_000);
+      await session.waitForReplyAndTurnEnd("catalog stream completed", 10_000);
       expect(stream.cancelled).toBe(false);
       expect(gateway.requests).toHaveLength(1);
 
@@ -4468,7 +4634,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(session.isAlive()).toBe(true);
 
       await session.sendKeys("C-[");
-      await session.waitForPane((pane) => pane.includes("catalog approval completed") && turnSettled(pane), 10_000);
+      await session.waitForReplyAndTurnEnd("catalog approval completed", 10_000);
       expect(existsSync(target)).toBe(false);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
@@ -4581,7 +4747,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         expect(await session.capturePane()).not.toContain("Space details");
 
         await session.sendKeys("Enter");
-        await session.waitForPane((pane) => pane.includes("raw variable prompt complete") && turnSettled(pane), 10_000);
+        await session.waitForReplyAndTurnEnd("raw variable prompt complete", 10_000);
         expect(gateway.requests).toHaveLength(1);
         expect(gateway.requests[0]!.body).toContain("Explain echo $HOME please");
 
@@ -4623,7 +4789,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         expect(await session.capturePane()).not.toContain("Space details");
 
         await session.sendKeys("Enter");
-        await session.waitForPane((pane) => pane.includes("mention space prompt complete") && turnSettled(pane), 10_000);
+        await session.waitForReplyAndTurnEnd("mention space prompt complete", 10_000);
         expect(gateway.requests).toHaveLength(1);
         expect(gateway.requests[0]!.body).toContain("$man now");
 
@@ -4763,7 +4929,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(10_000);
 
       await session.sendLiteralText("/");
-      await session.waitForText("Commands 40", 5_000);
+      await session.waitForText("Commands 41", 5_000);
 
       for (let i = 0; i < 5; i += 1) {
         await session.sendKeys("Down");
@@ -4985,6 +5151,29 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
       });
       expect(session.isAlive()).toBe(true);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test.each([
+    { earlier: {}, outcome: "no shortcuts are active", wrong: "previous shortcuts stay active" },
+    { earlier: { "ctrl+f": "/fast" }, outcome: "your previous shortcuts stay active", wrong: "no shortcuts are active" },
+  ])(
+    "custom shortcut edit that does not parse says '$outcome' at the turn end",
+    async ({ earlier, outcome, wrong }) => {
+      const fixture = createModelsMenuFixture();
+      writeProfile(fixture.settingsPath, { shortcuts: earlier });
+      const fake = startFakeGateway([fakeGatewayFinalText("EDIT_REPLY")], { models: CATALOG });
+      session = await openShell(fixture, fake);
+
+      // The broken edit lands while fx runs; the next turn end reads it.
+      writeProfile(fixture.settingsPath, { shortcuts: { ...earlier, "ctrl+not-a-key": "/fast" } });
+      await session.sendText("un pedido");
+      await session.waitForPane(replySettled("EDIT_REPLY"), TIMEOUT);
+      const notice = `profile shortcut "ctrl+not-a-key" is invalid; ${outcome}`;
+      await session.waitForPane((pane) => pane.includes(notice), TIMEOUT);
+      expect(await session.capturePane()).not.toContain(wrong);
+      expect(session.isAlive()).toBe(true);
     },
     TEST_TIMEOUT,
   );

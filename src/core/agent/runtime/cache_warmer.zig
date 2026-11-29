@@ -93,9 +93,13 @@ const Snapshot = struct {
 /// such as libfx's WebAssembly core, keeps nothing warm.
 const threads = !builtin.single_threaded;
 
-/// The longest a ping may take before it counts as failed. A ping reads a
-/// cached prefix and writes one token, so it answers in about a second.
-const max_ping_ms: i64 = 15_000;
+/// The longest a ping may take before it counts as failed, which stops
+/// warming. A ping reads a cached prefix and writes one token, but on a
+/// conversation of several hundred thousand tokens the provider can take
+/// 10 to 15 seconds or more to answer it. The deadline stays far below the
+/// 270-second interval, so a slow ping still answers before the next is due
+/// (`tests/tla/cache_warming/CacheWarming.tla` NoDeadlineOnLivePing).
+const max_ping_ms: i64 = 60_000;
 
 pub const Warmer = struct {
     mutex: std.Io.Mutex = .init,

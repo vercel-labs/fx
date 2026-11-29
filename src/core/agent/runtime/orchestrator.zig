@@ -23,7 +23,6 @@ const gateway_error_format = @import("../../shared/gateway_error_format.zig");
 const diagnostics = @import("../../workspace/diagnostics.zig");
 const mem_utils = @import("../../shared/mem_utils.zig");
 const text_utils = @import("../../shared/text_utils.zig");
-const model_context_encoding = @import("../../shared/model_context_encoding.zig");
 const file_mutation_contract = @import("../../tooling/file_mutation_contract.zig");
 const io_mod = @import("../../shared/io.zig");
 const quiesce = @import("../../quiesce/quiesce.zig");
@@ -3040,7 +3039,7 @@ fn rejectPermissionForLiveAuthority(
     outcome.denial_reason = .policy_denied;
     outcome.execution_authority = null;
     outcome.feedback = null;
-    outcome.human_approval = .none;
+    outcome.human_approval = command_admission.no_human_approval;
 }
 
 const PreparationClassifierContext = struct {
@@ -3210,15 +3209,13 @@ fn prepareDeferredDynamicCandidate(
 
 fn preparedTerminalModelOutput(
     alloc: Allocator,
+    tool_registry: tool_dispatch.Registry,
     call: ToolCall,
     terminal: tool_preparation.Terminal,
 ) Allocator.Error![]const u8 {
     if (terminal.model_output) |model_output| return model_output;
     return switch (terminal.kind) {
-        .unsupported => try alloc.print(
-            "Unsupported tool: {f}",
-            .{model_context_encoding.scalar(call.name)},
-        ),
+        .unsupported => try tool_dispatch.unsupportedToolOutput(alloc, tool_registry, call.name),
         else => unreachable,
     };
 }
@@ -3227,6 +3224,7 @@ test "a prepared call of a tool fx does not know names it as visible text" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const empty_registry = tool_dispatch.Registry{};
 
     const cases = [_]struct { name: []const u8, shown: []const u8 }{
         .{ .name = "missing_tool", .shown = "Unsupported tool: missing_tool" },
@@ -3237,6 +3235,7 @@ test "a prepared call of a tool fx does not know names it as visible text" {
     for (cases) |case| {
         const shown = try preparedTerminalModelOutput(
             arena,
+            empty_registry,
             .{ .id = "odd-tool", .name = case.name, .arguments_json = "{}" },
             .{ .kind = .unsupported },
         );
@@ -3246,6 +3245,7 @@ test "a prepared call of a tool fx does not know names it as visible text" {
     const kept = try arena.dupe(u8, "Tool arguments are invalid.");
     try std.testing.expectEqualStrings("Tool arguments are invalid.", try preparedTerminalModelOutput(
         arena,
+        empty_registry,
         .{ .id = "x", .name = "read_file", .arguments_json = "{}" },
         .{ .kind = .validation_failure, .model_output = kept },
     ));
@@ -3275,6 +3275,55 @@ fn preparedFileMutationTargetMatches(
     };
 }
 
+const PreparedCallFreshness = enum {
+    fresh,
+    target_changed,
+    target_unavailable,
+    file_mutation_target_changed,
+    non_file_mutation,
+    file_mutation_decode_failed,
+};
+
+fn fileMutationAdmissionFreshness(
+    admission: tooling_tool_admission.FileMutationExecutionPreparation,
+    preparation: ?*tool_preparation.Result,
+) PreparedCallFreshness {
+    return switch (admission) {
+        .tool_failure => .file_mutation_decode_failed,
+        .target_resolution_failure => .target_unavailable,
+        .not_file_mutation => .non_file_mutation,
+        .prepared => |prepared| if (preparedFileMutationTargetMatches(preparation, prepared))
+            .fresh
+        else
+            .file_mutation_target_changed,
+    };
+}
+
+fn preparedCallApplicableTargetsFreshness(
+    arena: Allocator,
+    deps: *const AgentRuntimeDeps,
+    config: Config,
+    call: ToolCall,
+    maybe_preparation: ?*tool_preparation.Result,
+) Allocator.Error!PreparedCallFreshness {
+    const preparation = maybe_preparation orelse return .fresh;
+    return switch (preparation.*) {
+        .terminal => .fresh,
+        .candidate => |*candidate| switch (try tool_preparation.ordinaryApplicableTargetFreshnessInScope(
+            arena,
+            call,
+            deps.tool_registry,
+            config.workspace_root,
+            config.access_scope,
+            candidate,
+        )) {
+            .fresh => .fresh,
+            .target_changed => .target_changed,
+            .target_unavailable => .target_unavailable,
+        },
+    };
+}
+
 fn preparedCallApplicableTargetsFresh(
     arena: Allocator,
     deps: *const AgentRuntimeDeps,
@@ -3282,24 +3331,23 @@ fn preparedCallApplicableTargetsFresh(
     call: ToolCall,
     maybe_preparation: ?*tool_preparation.Result,
 ) Allocator.Error!bool {
-    const preparation = maybe_preparation orelse return true;
-    return switch (preparation.*) {
-        .terminal => true,
-        .candidate => |*candidate| tool_preparation.ordinaryApplicableTargetsFreshInScope(
-            arena,
-            call,
-            deps.tool_registry,
-            config.workspace_root,
-            config.access_scope,
-            candidate,
-        ),
-    };
+    return (try preparedCallApplicableTargetsFreshness(
+        arena,
+        deps,
+        config,
+        call,
+        maybe_preparation,
+    )) == .fresh;
 }
 
 const LateTargetResolution = enum {
     may_run,
     scoped_instructions_pending,
-    stale,
+    target_changed,
+    target_unavailable,
+    file_mutation_target_changed,
+    non_file_mutation,
+    file_mutation_decode_failed,
 };
 
 const NotExecutedReason = struct {
@@ -3314,10 +3362,37 @@ fn lateTargetNotExecutedReason(resolution: LateTargetResolution) ?NotExecutedRea
             .result_kind = "scoped_instructions_pending",
             .model_output = types.scoped_instructions_pending_tool_result_output,
         },
-        .stale => .{
+        .target_changed => .{
             .result_kind = "applicable_targets_changed",
+            .model_output = types.target_changed_tool_result_output,
+        },
+        .target_unavailable => .{
+            .result_kind = "applicable_targets_unavailable",
+            .model_output = types.target_unavailable_tool_result_output,
+        },
+        .file_mutation_target_changed => .{
+            .result_kind = "file_mutation_target_changed",
+            .model_output = types.file_mutation_target_changed_tool_result_output,
+        },
+        .non_file_mutation => .{
+            .result_kind = "not_file_mutation",
+            .model_output = types.non_file_mutation_tool_result_output,
+        },
+        .file_mutation_decode_failed => .{
+            .result_kind = "file_mutation_decode_failed",
             .model_output = types.deferred_tool_result_output,
         },
+    };
+}
+
+fn staleLateTargetResolution(freshness: PreparedCallFreshness) LateTargetResolution {
+    return switch (freshness) {
+        .fresh => unreachable,
+        .target_changed => .target_changed,
+        .target_unavailable => .target_unavailable,
+        .file_mutation_target_changed => .file_mutation_target_changed,
+        .non_file_mutation => .non_file_mutation,
+        .file_mutation_decode_failed => .file_mutation_decode_failed,
     };
 }
 
@@ -3339,11 +3414,13 @@ fn lateTargetResolution(
     step_ctx: TraceContext,
     tool_call: ToolCall,
     maybe_preparation: ?tool_preparation.Result,
+    stale_freshness: PreparedCallFreshness,
 ) !LateTargetResolution {
-    const context_registry = deps.context_registry orelse return .stale;
-    const preparation = maybe_preparation orelse return .stale;
+    const stale = staleLateTargetResolution(stale_freshness);
+    const context_registry = deps.context_registry orelse return stale;
+    const preparation = maybe_preparation orelse return stale;
     const stale_candidate = switch (preparation) {
-        .terminal => return .stale,
+        .terminal => return stale,
         .candidate => |*candidate| candidate,
     };
     const late_targets = (try tool_preparation.lateResolvedApplicableTargets(
@@ -3353,7 +3430,7 @@ fn lateTargetResolution(
         config.workspace_root,
         config.access_scope,
         stale_candidate,
-    )) orelse return .stale;
+    )) orelse return stale;
     // The probe is only a question to the registry.
     var resolved_candidate: tool_preparation.Candidate = .{
         .kind = .registered,
@@ -4103,6 +4180,7 @@ fn finishPreparedCallsOnCancellation(
                             },
                             .model_output = try preparedTerminalModelOutput(
                                 arena,
+                                deps.tool_registry,
                                 call,
                                 terminal,
                             ),
@@ -5405,6 +5483,7 @@ fn needsUserFailureKind(
     failure: agent_stream_provider.Failure,
     credential_source: ?types.CredentialSource,
 ) ?runtime_request_recovery.Failure.Kind {
+    if (failure.daily_limit) return .daily_limit;
     if (failure.kind == .quota_exhausted or
         gateway_error_format.namesOutOfCredits(alloc, failure.detail orelse ""))
     {
@@ -5437,9 +5516,24 @@ fn gatewayLogin(credential_source: ?types.CredentialSource) bool {
 fn signInRepairs(credential_source: ?types.CredentialSource) bool {
     const source = credential_source orelse return false;
     return switch (source) {
-        .fx_login, .chatgpt_subscription, .grok_subscription => true,
-        .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .host_managed, .configured => false,
+        .fx_login, .chatgpt_subscription, .grok_subscription, .google_subscription => true,
+        .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured => false,
     };
+}
+
+test "signInRepairs enables sign-in repair for Google AI Pro or Ultra plan and disables it for Gemini API key" {
+    try std.testing.expect(signInRepairs(.google_subscription));
+    try std.testing.expect(!signInRepairs(.gemini_api_key));
+    try std.testing.expect(!signInRepairs(null));
+    const unauthorized = agent_stream_provider.Failure{ .kind = .unauthorized };
+    try std.testing.expectEqual(
+        @as(?runtime_request_recovery.Failure.Kind, .sign_in),
+        needsUserFailureKind(std.testing.allocator, unauthorized, .google_subscription),
+    );
+    try std.testing.expectEqual(
+        @as(?runtime_request_recovery.Failure.Kind, null),
+        needsUserFailureKind(std.testing.allocator, unauthorized, .gemini_api_key),
+    );
 }
 
 /// The provider's HTTP error detail, clipped, as fx shows it.
@@ -5448,8 +5542,10 @@ fn httpFailureDetail(
     failure: agent_stream_provider.Failure,
     job: QueuedPrompt,
     request_capabilities: model_capabilities.Capabilities,
+    prefer_interactive: bool,
 ) ![]const u8 {
-    const detail = if (failure.detail) |body| std.mem.trim(u8, body, " \r\n\t") else "";
+    const raw = if (prefer_interactive) (failure.interactive_detail orelse failure.detail) else failure.detail;
+    const detail = if (raw) |body| std.mem.trim(u8, body, " \r\n\t") else "";
     const clipped = detail[0..@min(detail.len, http_error_detail_max_bytes)];
     return runtime_gateway_step.gatewayHttpErrorDetail(
         arena,
@@ -5469,7 +5565,7 @@ fn pushWaitingHttpFailureReason(
     job: QueuedPrompt,
     request_capabilities: model_capabilities.Capabilities,
 ) !void {
-    const detail = try httpFailureDetail(arena, failure, job, request_capabilities);
+    const detail = try httpFailureDetail(arena, failure, job, request_capabilities, true);
     if (deps.push_interactive_notice) |push| {
         const notice = try gateway_error_format.formatHttpErrorNotice(arena, failureStatus(failure), detail);
         try push(deps.ctx, .{
@@ -5503,7 +5599,7 @@ fn pushRefusedTeamHint(deps: *const AgentRuntimeDeps, arena: Allocator, job: Que
     try deps.pushWarningNotice(message);
 }
 
-const UserAnswer = enum { resend, cancelled, switch_model };
+const UserAnswer = enum { resend, cancelled, switch_model, use_gemini_api_key };
 
 /// Reads the provider, model and capabilities a subagent's continued request
 /// runs with: the pick its worker holds for this one wait, taken so no later
@@ -5546,8 +5642,13 @@ fn waitForUser(
     request_recovery: *runtime_request_recovery.RequestRecovery,
     deps: *const AgentRuntimeDeps,
     kind: runtime_request_recovery.Failure.Kind,
+    failure: agent_stream_provider.Failure,
+    job: QueuedPrompt,
 ) !UserAnswer {
-    var send = try request_recovery.failed(.{ .kind = kind });
+    var send = try request_recovery.failed(.{
+        .kind = kind,
+        .retry_after_ms = if (kind == .daily_limit) retryAfterMs(failure.retry_after_seconds) else null,
+    });
     // fx compacts a request that is too long before it reports one, so the
     // module's compacted send would repeat the same request. That send fails
     // the same way without going out, and the module asks the user.
@@ -5561,6 +5662,15 @@ fn waitForUser(
         return switch (choice) {
             .retry => if (try request_recovery.userContinue() != null) .resend else .cancelled,
             .switch_model => .switch_model,
+            .cancel => .cancelled,
+        };
+    };
+    if (kind == .daily_limit) if (deps.ask_daily_limit) |ask| {
+        const choice = try ask(deps.ctx, job.model, job.credential_source == .google_subscription);
+        debug_trace.logf("recovery", "daily limit choice={s}", .{@tagName(choice)});
+        return switch (choice) {
+            .switch_model => .switch_model,
+            .use_api_key => .use_gemini_api_key,
             .cancel => .cancelled,
         };
     };
@@ -6263,6 +6373,7 @@ fn renewRejectedCredentialForJob(
     job_arena: Allocator,
     active_api_key: *[]const u8,
     owned_api_key: *?[]u8,
+    google_sign_in_required: *bool,
     trace_ctx: TraceContext,
 ) !bool {
     // A host can free the active key while it loads the stored one, such as
@@ -6271,6 +6382,7 @@ fn renewRejectedCredentialForJob(
     const rejected = try alloc.dupe(u8, active_api_key.*);
     defer secret.zeroAndFree(alloc, rejected);
     const renewal = try credential_renewal.renewRejected(deps, alloc, jobSignIn(job.*), rejected, trace_ctx);
+    google_sign_in_required.* = renewal.google_sign_in_required;
     // Adopt the stored one even when it is the rejected token: the job then
     // owns the bytes it holds if the forced refresh gives nothing.
     if (renewal.stored) |stored| adoptJobCredential(alloc, job, job_arena, .reload, stored, active_api_key, owned_api_key, trace_ctx) catch |err| {
@@ -6299,6 +6411,7 @@ fn pushTerminalProviderFailureStatus(
     if (reason == .content_filter) {
         try request.replaceStatus(.{
             .kind = .content_filter,
+            .attempt = request.attempt(),
             .diagnostic = diagnostic,
         });
         return;
@@ -6332,6 +6445,7 @@ fn finishUncertainToolReview(
     );
     try request.replaceStatus(.{
         .kind = .unsafe_tool_start,
+        .attempt = request.attempt(),
         .diagnostic = diagnostic,
     });
     try finalization.finish(.paused, null, null);
@@ -6348,6 +6462,7 @@ fn pushUnsafeNoRetryStatus(
             .assistant_output => .unsafe_assistant_output,
             .tool_start => .unsafe_tool_start,
         },
+        .attempt = request.attempt(),
         .diagnostic = diagnostic,
     });
 }
@@ -6772,19 +6887,30 @@ fn prepareSkillCatalog(
 }
 
 /// The toolbox menu for this request: the one this conversation sent first,
-/// or, on its first request, one rendered from the visible skills, the
-/// configured MCP servers, and the built-in tools behind toolbox. Null when
-/// toolbox isn't advertised. The result lives in `agent`.
+/// saved with the turn that sent it so a resume sends it too, or, on its
+/// first request, one rendered from the visible skills, the configured MCP
+/// servers, and the built-in tools behind toolbox. Null when toolbox isn't
+/// advertised. The result lives in `agent`; what the turn keeps or notes
+/// goes in `finalization`, so every save of the turn records it (D103).
 fn toolboxMenu(
     arena: Allocator,
     deps: *const AgentRuntimeDeps,
     config: Config,
     agent: *runtime_agent.Agent,
+    job: QueuedPrompt,
+    finalization: *TurnFinalizationGuard,
     skill_section: ?*const skill_runtime.BoundedPromptSection,
     context_window: ?u32,
     turn_notes: *std.ArrayList(ChatMessage),
 ) !?[]const u8 {
+    const attempt = if (job.recovery_checkpoint) |checkpoint| checkpoint.execution else null;
+    // A recovered turn keeps what its first attempt saved.
+    if (attempt) |execution| {
+        if (execution.toolbox_menu) |menu| finalization.saved_toolbox_menu = .{ .text = try arena.dupe(u8, menu.text), .entries_hash = menu.entries_hash };
+        finalization.toolbox_noted = execution.toolbox_noted;
+    }
     if (!toolbox.isAdvertised(config.advertised_tool_names)) return null;
+    try agent.restoreToolboxMenu(arena, job.history, attempt);
     // Once the conversation keeps its menu, each entry's kind and name are
     // all a request needs: the change hash and the change note read only
     // those, so the descriptions and the shared-name scan are skipped.
@@ -6814,7 +6940,9 @@ fn toolboxMenu(
         skill_runtime.writeListShortened(&notice.writer, config.context_limits, context_window) catch return error.OutOfMemory;
         try deps.pushContextNotice(notice.written());
     }
+    if (!kept) finalization.saved_toolbox_menu = .{ .text = try arena.dupe(u8, decided.menu), .entries_hash = agent.toolbox_menu.entries_hash };
     if (decided.note) |note| {
+        finalization.toolbox_noted = .{ .entries_hash = agent.toolbox_menu.noted_hash, .compaction_count = runtime_agent.compactionCount(job.history) };
         // A note in the turn, saved with it, so the model learns of the
         // change while the menu and everything earlier requests sent stay as
         // they were (D93).
@@ -7221,7 +7349,7 @@ fn processQueuedPromptInner(
             debug_trace.logf("skills", "explicit skill note queued index={d} bytes={d}", .{ explicit_note_index.?, section.text.len });
         }
     }
-    const toolbox_menu = try toolboxMenu(arena, deps, config, agent, if (skill_section) |*section| section else null, request_capabilities.context_window, &within_turn_suffix);
+    const toolbox_menu = try toolboxMenu(arena, deps, config, agent, job, finalization, if (skill_section) |*section| section else null, request_capabilities.context_window, &within_turn_suffix);
     try appendStablePromptContext(arena, deps, config, toolbox_menu orelse if (skill_section) |section| section.text else null, &stable_prefix);
     const active_history = job.history;
     const history_messages_before = stable_prefix.items.len;
@@ -7268,7 +7396,7 @@ fn processQueuedPromptInner(
         .{ active_history.len, stable_prefix.items.len + history_messages.items.len, history_messages.items.len, interrupted_turns, history_turn_kinds, projected_roles, partial_interrupted_closures },
     );
     for (job.grants) |grant| {
-        try local_grants.append(arena, .{ .tool_name = grant.tool_name, .target_path = grant.target_path });
+        try local_grants.append(arena, .{ .tool_name = grant.tool_name, .target_path = grant.target_path, .shell_epoch = grant.shell_epoch });
     }
 
     // The turn's images are saved before any request is built, so a note
@@ -8913,6 +9041,7 @@ fn processQueuedPromptLoop(
         // The next send reads the stored credential again, after a sign-in.
         var credential_reload_pending = false;
         var auth_retry_used = false;
+        var google_sign_in_required = false;
         // The gateway's reason for refusing this request's login is on
         // screen; its resends do not repeat it.
         var auth_reason_shown = false;
@@ -8938,6 +9067,8 @@ fn processQueuedPromptLoop(
         var request_recovery = runtime_request_recovery.RequestRecovery.init(deps, config.cancel_flag, step_ctx);
         request_recovery.continue_flag = config.recovery_continue_flag;
         request_recovery.sign_in_closed_flag = config.recovery_sign_in_closed_flag;
+        request_recovery.retry_budget_ms = config.recovery_retry_budget_ms;
+        if (config.recovery_retry_budget_exhausted) |out| out.* = false;
         // `deinit` clears a status still shown on every exit; an error exit
         // reports `failed` first.
         defer request_recovery.deinit();
@@ -9209,15 +9340,15 @@ fn processQueuedPromptLoop(
             provider_opts.provider_strict = config.provider_strict;
             runtime_telemetry.traceGatewayProviderOptions(step_ctx, gateway_model, attempt_fast_mode, step_effort, provider_opts);
             // A custom connection sends an effort level only when the model's
-            // settings declare it, and the Gateway only when its catalog lists
-            // it. One the person set and the model does not declare is left
-            // out, and the session says so once
-            // (`tests/tla/configured_provider/ConfiguredRequest.tla`
-            // IgnoredEffortNoticed, NoticeOncePerSession). A Gateway catalog
-            // that failed cannot say what it lists, so its drop stays quiet
+            // settings declare it, and providers whose catalog declares effort
+            // levels only when that catalog lists it. One the person set and
+            // the model does not declare is left out, and the session says so
+            // once (`tests/tla/configured_provider/ConfiguredRequest.tla`
+            // IgnoredEffortNoticed, NoticeOncePerSession). A catalog that
+            // failed cannot say what it lists, so its drop stays quiet
             // (`deps.zig` model_catalog_failure).
             const effort_catalog_known = job.provider == .configured or
-                (job.provider == .gateway and deps.model_catalog_failure != null and request_catalog_failure == null);
+                (config.provider_capabilities.declares_effort_levels and deps.model_catalog_failure != null and request_catalog_failure == null);
             if (effort_catalog_known and !step_effort.isDefault() and provider_opts.reasoning == null and !ignored_effort_notified) {
                 ignored_effort_notified = true;
                 if (deps.push_session_notice) |push| {
@@ -9455,6 +9586,15 @@ fn processQueuedPromptLoop(
                             .cancel_flag = config.cancel_flag,
                             .trace_ctx = step_ctx,
                             .runtime_context = try runtimeContextTexts(arena, runtime_context.messages()),
+                            // fx's summary starts a new prefix; a turn that sent
+                            // an earlier turn's copy sends the current one after
+                            // it, saved with the summary, unless a kept turn
+                            // holds its own copy (D94).
+                            .summary_runtime_context = if (runtime_context.captured == null)
+                                try runtimeContextTexts(arena, current_runtime_context.items)
+                            else
+                                &.{},
+                            .toolbox_menu = try agent.compactionToolboxMenu(arena, compaction_history),
                         },
                     });
                     // The turn's duration leaves out the compaction, as its
@@ -9515,6 +9655,15 @@ fn processQueuedPromptLoop(
                         trace_count_after_compaction = true;
                         active_compaction_history_tail = compacted_messages.items[1..];
                         compaction_history = next_history;
+                        if (try runtime_context.restartAfterSummary(arena, overlay_arena, next_history, within_turn_suffix.items[compacted_suffix_len..], current_runtime_context.items)) |restart| {
+                            ephemeral_overlay.clearRetainingCapacity();
+                            try ephemeral_overlay.appendSlice(overlay_arena, runtime_context.messages());
+                            if (restart.update) |note| {
+                                const update = [_]ChatMessage{.{ .role = .system, .content = note, .context_note = true }};
+                                try insertBoundaryNotes(arena, &within_turn_suffix, compacted_suffix_len, &update);
+                            }
+                            debug_trace.logf("context", "runtime context from summary step={d} messages={d} update={}", .{ current_step_index, runtime_context.messages().len, restart.update != null });
+                        }
                         finalization.compacted_execution = .{
                             .tool_steps = finalization.compacted_execution.tool_steps + active_cut.tool_steps,
                             .steering = finalization.compacted_execution.steering + active_cut.steering,
@@ -9791,9 +9940,12 @@ fn processQueuedPromptLoop(
                 var delay_completed = true;
                 if (will_auto_retry) {
                     _ = try request_recovery.failed(.{ .kind = failure_kind.? });
-                    delay_completed = try request_recovery.waitForSend() != null;
+                    if (!request_recovery.budgetExhausted()) {
+                        delay_completed = try request_recovery.waitForSend() != null;
+                    }
                 }
-                if (cancel_requested or !delay_completed) {
+                const cancelled_now = cancel_requested or config.cancel_flag.load(.seq_cst);
+                if (cancelled_now or (!request_recovery.budgetExhausted() and !delay_completed)) {
                     runtime_telemetry.traceCancelObserved(step_ctx, false);
                     try request_recovery.cancel();
                     try stream_ctx.provisional_statuses.finishTrackedCancelled(
@@ -9827,7 +9979,7 @@ fn processQueuedPromptLoop(
                     finish_trace.finish("interrupted");
                     return;
                 }
-                if (will_auto_retry) {
+                if (will_auto_retry and !request_recovery.budgetExhausted()) {
                     preserved_tool_evidence = failure_tool_evidence;
                     recovery_strategy = next_strategy;
                     recovery_cause = failure_cause;
@@ -9894,6 +10046,9 @@ fn processQueuedPromptLoop(
                         );
                     }
                 }
+                if (request_recovery.budgetExhausted()) {
+                    if (config.recovery_retry_budget_exhausted) |out| out.* = true;
+                }
                 return err;
             };
             stream_result_set = true;
@@ -9915,6 +10070,7 @@ fn processQueuedPromptLoop(
                     arena,
                     &active_api_key,
                     &owned_refreshed_api_key,
+                    &google_sign_in_required,
                     step_ctx,
                 )) {
                     auth_retry_used = true;
@@ -10183,7 +10339,7 @@ fn processQueuedPromptLoop(
                 continue;
             }
 
-            if (response_failure) |failure| if (isRetryableModelFailure(failure.kind)) {
+            if (response_failure) |failure| if (isRetryableModelFailure(failure.kind) and !failure.daily_limit) {
                 // 429 and 5xx wait and resend through the recovery module,
                 // which honors the server's Retry-After. Esc during the wait
                 // falls through to the cancel path below.
@@ -10202,7 +10358,9 @@ fn processQueuedPromptLoop(
                         .kind = runtime_request_recovery.failureKind(cause).?,
                         .retry_after_ms = retryAfterMs(failure.retry_after_seconds),
                     });
-                    if (try request_recovery.waitForSend() != null) {
+                    if (!request_recovery.budgetExhausted() and
+                        try request_recovery.waitForSend() != null)
+                    {
                         preserved_tool_evidence = failure_tool_evidence;
                         stream_result.deinit(arena);
                         stream_result_set = false;
@@ -10275,7 +10433,7 @@ fn processQueuedPromptLoop(
                         request_recovery.sign_in_renewed = .{ .ctx = &stored_sign_in, .check = StoredSignInWatch.renewed };
                     }
                     defer request_recovery.sign_in_renewed = null;
-                    switch (try waitForUser(&request_recovery, deps, kind)) {
+                    switch (try waitForUser(&request_recovery, deps, kind, failure, job)) {
                         .resend => {
                             stream_result.deinit(arena);
                             stream_result_set = false;
@@ -10312,6 +10470,10 @@ fn processQueuedPromptLoop(
                                 reset_stream_for_next_attempt = true;
                                 continue;
                             }
+                        },
+                        .use_gemini_api_key => {
+                            restorePromptAfterTerminalFailure(deps, job, config);
+                            try deps.push_event(deps.ctx, .open_google_api_key_picker);
                         },
                         .cancelled => {},
                     }
@@ -10631,7 +10793,9 @@ fn processQueuedPromptLoop(
                     // the turn ends on the content-filter error further
                     // down, as it did before the resends.
                     if (content_filtered and !resend_now and !request_recovery.canAskUser()) break :retry;
-                    if (resend_now or try request_recovery.waitForSend() != null) {
+                    if (!request_recovery.budgetExhausted() and
+                        (resend_now or try request_recovery.waitForSend() != null))
+                    {
                         preserved_tool_evidence = failure_tool_evidence;
                         recovery_strategy = resend_strategy.select(.possibly_sent, failure_tool_evidence);
                         recovery_cause = cause;
@@ -10640,6 +10804,10 @@ fn processQueuedPromptLoop(
                         }
                         reset_stream_for_next_attempt = true;
                         continue;
+                    }
+                    if (request_recovery.budgetExhausted() and !config.cancel_flag.load(.seq_cst)) {
+                        if (config.recovery_retry_budget_exhausted) |out| out.* = true;
+                        break :retry;
                     }
                     runtime_telemetry.traceCancelObserved(step_ctx, false);
                     try request_recovery.cancel();
@@ -10816,8 +10984,14 @@ fn processQueuedPromptLoop(
             // Every exit below returns normally, so the request reports its
             // end here rather than through the step's errdefer.
             request_recovery.endWithError();
+            if (request_recovery.budgetExhausted()) {
+                if (config.recovery_retry_budget_exhausted) |out| out.* = true;
+            }
             if (!http_failure_notice_shown) {
-                const http_detail = try httpFailureDetail(arena, failure, job, request_capabilities);
+                const http_detail = if (google_sign_in_required)
+                    credentials.google_sign_in_required_message
+                else
+                    try httpFailureDetail(arena, failure, job, request_capabilities, request_recovery.canAskUser());
                 try deps.push_http_error(deps.ctx, failureStatus(failure), http_detail, job.credential_source);
             }
             if (stop_state.retained_candidate != null) {
@@ -12032,6 +12206,7 @@ fn processQueuedPromptLoop(
                             .terminal => |terminal| {
                                 const model_output = try preparedTerminalModelOutput(
                                     arena,
+                                    deps.tool_registry,
                                     parallel_call,
                                     terminal,
                                 );
@@ -12188,7 +12363,7 @@ fn processQueuedPromptLoop(
 
                     if (decision == .always) {
                         const target_path = try deps.permission_target_for_call(deps.ctx, arena, parallel_call, advertised_dynamic_tool_names);
-                        try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, parallel_call, target_path);
+                        try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, parallel_call, target_path, permission_outcome.human_approval.shell_epoch);
                     }
 
                     if (!parallel_status_started[group_index]) {
@@ -12559,6 +12734,7 @@ fn processQueuedPromptLoop(
                     .terminal => |terminal| {
                         const model_output = try preparedTerminalModelOutput(
                             arena,
+                            deps.tool_registry,
                             tool_call,
                             terminal,
                         );
@@ -12865,10 +13041,10 @@ fn processQueuedPromptLoop(
             var prepared_file_mutation: ?tooling_tool_admission.PreparedFileMutationCall = null;
             defer if (prepared_file_mutation) |*prepared| prepared.deinit(arena);
 
-            const applicable_targets_fresh = if (is_file_mutation and
+            const call_freshness: PreparedCallFreshness = if (is_file_mutation and
                 preparation_batch.preparations[tool_call_index] != null)
             fresh: {
-                const admission = tooling_tool_admission.prepareFileMutationCall(
+                const admission = tooling_tool_admission.prepareFileMutationCallForExecution(
                     arena,
                     tool_call,
                     .{
@@ -12887,24 +13063,18 @@ fn processQueuedPromptLoop(
                         err,
                     );
                 };
+                const maybe_prep = if (preparation_batch.preparations[tool_call_index]) |*preparation|
+                    preparation
+                else
+                    null;
+                const freshness = fileMutationAdmissionFreshness(admission, maybe_prep);
                 switch (admission) {
-                    .tool_failure => break :fresh false,
-                    // A host tool reuses a reserved mutation name; it has no
-                    // builtin mutation targets to keep fresh.
-                    .not_file_mutation => break :fresh false,
-                    .prepared => |prepared| {
-                        prepared_file_mutation = prepared;
-                        break :fresh preparedFileMutationTargetMatches(
-                            if (preparation_batch.preparations[tool_call_index]) |*preparation|
-                                preparation
-                            else
-                                null,
-                            prepared,
-                        );
-                    },
+                    .prepared => |prepared| prepared_file_mutation = prepared,
+                    .target_resolution_failure, .tool_failure, .not_file_mutation => {},
                 }
+                break :fresh freshness;
             } else if (preparation_batch.preparations[tool_call_index]) |*preparation|
-                preparedCallApplicableTargetsFresh(
+                preparedCallApplicableTargetsFreshness(
                     arena,
                     deps,
                     config,
@@ -12922,8 +13092,8 @@ fn processQueuedPromptLoop(
                     );
                 }
             else
-                true;
-            const late_resolution: LateTargetResolution = if (applicable_targets_fresh)
+                .fresh;
+            const late_resolution: LateTargetResolution = if (call_freshness == .fresh)
                 .may_run
             else
                 lateTargetResolution(
@@ -12934,6 +13104,7 @@ fn processQueuedPromptLoop(
                     step_ctx,
                     tool_call,
                     preparation_batch.preparations[tool_call_index],
+                    call_freshness,
                 ) catch |err| {
                     return settleFailedContextGate(
                         deps,
@@ -13044,6 +13215,9 @@ fn processQueuedPromptLoop(
                 resolved.authority.grants
             else
                 local_grants.items;
+            if (deps.resolve_command_placement) |resolve| {
+                tool_call.command_placement = try resolve(deps.ctx, arena, tool_call);
+            }
             var status_started = false;
             const defer_auto_command_lifecycle = try runtime_tool_admission.deferCapturedCommandLifecycleForAutoPermissionNotice(
                 deps.tool_registry,
@@ -13067,7 +13241,7 @@ fn processQueuedPromptLoop(
                 file_call_arena_state.allocator()
             else
                 arena;
-            const execution_call = if (is_file_mutation)
+            var execution_call = if (is_file_mutation)
                 try types.dupeToolCall(call_allocator, tool_call)
             else
                 tool_call;
@@ -13280,7 +13454,7 @@ fn processQueuedPromptLoop(
                     return;
                 }
                 permission_result = maybe_revalidated.?;
-                if (exact_human_approval != .once) {
+                if (permission_result.human_approval.kind != .none) {
                     exact_human_approval = permission_result.human_approval;
                 }
             }
@@ -13293,6 +13467,7 @@ fn processQueuedPromptLoop(
             }
             if (permission_result.tool_failure) |failure_output| {
                 if (!status_started) {
+                    execution_call.command_placement = null;
                     status_started = try runtime_tool_presentation.startToolVisibleLifecycle(
                         deps,
                         call_allocator,
@@ -13483,6 +13658,9 @@ fn processQueuedPromptLoop(
             if (file_display_path) |display_path| {
                 tool_display_target = display_path;
             }
+            if (runtime_tool_presentation.commandPlacementFromAuthority(execution_authority)) |approved_placement| {
+                execution_call.command_placement = approved_placement;
+            }
 
             if (!status_started) {
                 status_started = try runtime_tool_presentation.startToolVisibleLifecycle(
@@ -13510,6 +13688,7 @@ fn processQueuedPromptLoop(
                         deps,
                         &local_grants,
                         offer.grants,
+                        permission_outcome.human_approval.shell_epoch,
                     );
                 } else if (execution_authority == .vision_paths) {
                     for (execution_authority.vision_paths.targets) |target| {
@@ -13520,11 +13699,12 @@ fn processQueuedPromptLoop(
                             config.workspace_root,
                             tool_call,
                             target.canonical_path,
+                            permission_outcome.human_approval.shell_epoch,
                         );
                     }
                 } else {
                     const target_path = try deps.permission_target_for_call(deps.ctx, arena, tool_call, advertised_dynamic_tool_names);
-                    try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, tool_call, target_path);
+                    try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, tool_call, target_path, permission_outcome.human_approval.shell_epoch);
                 }
             }
 
@@ -14686,4 +14866,121 @@ test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and
     try std.testing.expectEqual(@as(usize, 1), notice_fake.history_turns.items.len);
     try std.testing.expectEqual(@as(?u64, 64), notice_fake.history_turns.items[0].assistant.user.input_id);
     try std.testing.expectEqual(@as(?u64, 64), notice_fake.finish_user_input_id);
+}
+
+test "pushUnsafeNoRetryStatus records request.attempt() on unsafe_assistant_output and unsafe_tool_start" {
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    var fake = support.FakeAgentRuntimeDeps.init(alloc);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var fixture = support.PromptFixture{};
+    var request = runtime_request_recovery.RequestRecovery.init(&deps, &fixture.cancel_flag, .{});
+    defer request.deinit();
+
+    _ = try request.start(false, null);
+    try pushUnsafeNoRetryStatus(&request, .assistant_output, types.ModelFailureDiagnostic.init("provider_error"));
+    const first = fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1];
+    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.unsafe_assistant_output, first.kind);
+    try std.testing.expectEqual(@as(usize, 1), first.attempt);
+
+    _ = try request.failed(.{ .kind = .content_filter });
+    try pushUnsafeNoRetryStatus(&request, .tool_start, types.ModelFailureDiagnostic.init("provider_error"));
+    const second = fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1];
+    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.unsafe_tool_start, second.kind);
+    try std.testing.expectEqual(@as(usize, 2), second.attempt);
+}
+
+test "file mutation execution freshness gives true reasons for host tools and decode failures" {
+    const builtin_tools = @import("../../../builtins/tools.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const builtin_registry: tool_dispatch.Registry = .{
+        .tools = &.{ builtin_tools.write_file, builtin_tools.edit_file },
+    };
+    const HostHooks = struct {
+        fn deinitInput(_: *anyopaque, _: Allocator) void {}
+        fn decode(_: tool_dispatch.DispatchContext, _: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
+            return .{ .input = .{ .ptr = @ptrFromInt(1), .deinit_fn = deinitInput } };
+        }
+        fn call(_: tool_dispatch.DispatchContext, _: tool_dispatch.ToolInput) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+            return error.InvalidToolArguments;
+        }
+        fn readsOnly(_: tool_dispatch.ToolInput) bool {
+            return false;
+        }
+        fn irreversible(_: tool_dispatch.ToolInput) bool {
+            return false;
+        }
+    };
+    const host_tools = [_]tool_dispatch.Tool{.{
+        .name = "write_file",
+        .description = "",
+        .model_schema = .{ .name = "write_file", .description = "" },
+        .model_visible = false,
+        .executor_kind = .host,
+        .activity_kind = .command,
+        .action_label = "Running",
+        .completed_action_label = "Ran",
+        .decode = HostHooks.decode,
+        .call = HostHooks.call,
+        .reads_only_fn = HostHooks.readsOnly,
+        .irreversible_fn = HostHooks.irreversible,
+    }};
+
+    const host_admission = try tooling_tool_admission.prepareFileMutationCallForExecution(arena, .{
+        .id = "host_write",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\"ignored.txt\"}",
+    }, .{
+        .tool_registry = .{ .tools = &host_tools },
+        .workspace_root = workspace,
+    });
+    const host_reason = lateTargetNotExecutedReason(
+        staleLateTargetResolution(fileMutationAdmissionFreshness(host_admission, null)),
+    ).?;
+    try std.testing.expectEqualStrings(
+        types.non_file_mutation_tool_result_output,
+        host_reason.model_output,
+    );
+
+    const parse_admission = try tooling_tool_admission.prepareFileMutationCallForExecution(arena, .{
+        .id = "bad_json",
+        .name = "write_file",
+        .arguments_json = "{",
+    }, .{
+        .tool_registry = builtin_registry,
+        .workspace_root = workspace,
+    });
+    const parse_reason = lateTargetNotExecutedReason(
+        staleLateTargetResolution(fileMutationAdmissionFreshness(parse_admission, null)),
+    ).?;
+    try std.testing.expectEqualStrings(
+        types.deferred_tool_result_output,
+        parse_reason.model_output,
+    );
+
+    const missing_admission = try tooling_tool_admission.prepareFileMutationCallForExecution(arena, .{
+        .id = "missing_edit",
+        .name = "edit_file",
+        .arguments_json = "{\"path\":\"missing.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}",
+    }, .{
+        .tool_registry = builtin_registry,
+        .workspace_root = workspace,
+    });
+    const missing_reason = lateTargetNotExecutedReason(
+        staleLateTargetResolution(fileMutationAdmissionFreshness(missing_admission, null)),
+    ).?;
+    try std.testing.expectEqualStrings(
+        types.target_unavailable_tool_result_output,
+        missing_reason.model_output,
+    );
 }

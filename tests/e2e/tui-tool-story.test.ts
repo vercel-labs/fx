@@ -26,7 +26,6 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
-  turnSettled,
 } from "./tmux-helpers";
 
 const TIMEOUT = 90_000;
@@ -341,7 +340,7 @@ async function runStory(
   await session.sendText(options.prompt);
   // The reply's last words show before its turn ends, and the turn-end rows
   // and the saved turn come after them.
-  await session.waitForPane((pane) => pane.includes(options.finalText) && turnSettled(pane), TIMEOUT);
+  await session.waitForReplyAndTurnEnd(options.finalText, TIMEOUT);
   const pane = await session.waitForComposer(TIMEOUT);
   return { root, gateway, session, pane, tape };
 }
@@ -678,7 +677,7 @@ test.skipIf(!tmuxAvailable())(
     sessions.push(session);
     await session.waitForComposer();
     await session.sendText("Edit the readme.");
-    await session.waitForPane((pane) => pane.includes("STORY_BAD_REQUEST") && turnSettled(pane), TIMEOUT);
+    await session.waitForReplyAndTurnEnd("STORY_BAD_REQUEST", TIMEOUT);
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Read it again.");
     await session.waitForText("The readme says hello.", TIMEOUT);
@@ -889,7 +888,7 @@ test.skipIf(!tmuxAvailable())(
     const running = "● Running +6, tail, sh check.sh, sh wait.sh · 12 calls";
     expect(paneLines(await session.waitForText(running, TIMEOUT))).toContain(running);
     writeFileSync(join(root.workspace, "released"), "");
-    await session.waitForPane((pane) => pane.includes("The desktop app has two source files.") && turnSettled(pane), TIMEOUT);
+    await session.waitForReplyAndTurnEnd("The desktop app has two source files.", TIMEOUT);
     const ran = "● Ran +6, tail, sh check.sh, sh wait.sh · 12 calls ✓";
     const expectRow = (pane: string, row: string) => {
       expect(paneLines(pane).filter((line) => line.includes(" calls"))).toEqual([row]);
@@ -1032,7 +1031,7 @@ test.skipIf(!tmuxAvailable())(
     await session.sendText("save the notes in a session");
     // While the wait runs, its row names the same programs.
     await session.waitForText("Waiting for cat, sleep, printf", TIMEOUT);
-    await session.waitForPane((pane) => pane.includes("The session saved the notes.") && turnSettled(pane), TIMEOUT);
+    await session.waitForReplyAndTurnEnd("The session saved the notes.", TIMEOUT);
     const expectNames = (lines: string[]) => {
       // The session's row names the programs of its launch command, and says
       // it ran once the check found the command ended; the document's text
@@ -1091,7 +1090,7 @@ test.skipIf(!tmuxAvailable())(
     sessions.push(session);
     await session.waitForComposer();
     await session.sendText("write the files");
-    await session.waitForPane((pane) => pane.includes("The files are written.") && turnSettled(pane), TIMEOUT);
+    await session.waitForReplyAndTurnEnd("The files are written.", TIMEOUT);
     const expectNames = (lines: string[]) => {
       // Each row names its file, and two files with one name stay two rows.
       expect(treeRows(group(lines, /^● Wrote files/))).toEqual([
@@ -1339,7 +1338,7 @@ test.skipIf(!tmuxAvailable())(
     await session.sendText("ask the reviewer");
     await session.waitForPane(() => /event=mail_posted .*mail=report delivery=joined/.test(trace()), TIMEOUT);
     sendRead!();
-    await session.waitForPane((pane) => pane.includes("The reviewer is done.") && turnSettled(pane), TIMEOUT);
+    await session.waitForReplyAndTurnEnd("The reviewer is done.", TIMEOUT);
 
     const expectOwnLine = (lines: string[]) => {
       // Main's calls share a group; the report is a line of its own after
@@ -1546,6 +1545,75 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "a message to a subagent after a batch close shows Starting while running and the close turn tallies subagents",
+  async () => {
+    const head = '{"action":"message","agent":"alpha","message":"';
+    const reopen = heldToolCall("reopen_alpha", "subagent", { action: "message", agent: "alpha", message: `${CHILD_MARKER} Second run.` }, head);
+    let session: TmuxSession | undefined;
+    let alphaCalls = 0;
+    const gateway = startDynamicFakeGateway(async (body) => {
+      const prompt = storyPrompt(body);
+      if (body.includes("You are the subagent")) {
+        alphaCalls += 1;
+        return fakeGatewayFinalText(`CHILD_DONE_${alphaCalls}`);
+      }
+      if (latestUserText(prompt).startsWith("Subagent report")) {
+        return fakeGatewayFinalText("REPORT_SEEN");
+      }
+      if (toolResultsAfter(prompt, "REOPEN_ALPHA") === 0 && latestUserText(prompt).includes("REOPEN_ALPHA")) {
+        return reopen.response();
+      }
+      if (latestUserText(prompt).includes("REOPEN_ALPHA")) return fakeGatewayFinalText("REOPEN_DONE");
+      if (latestUserText(prompt).includes("BATCH_CLOSE")) {
+        const step = toolResultsAfter(prompt, "BATCH_CLOSE");
+        if (step === 0) return fakeGatewayToolCall("check_ws", "read_file", { path: "desktop/src/main.ts" });
+        if (step === 1) return fakeGatewayToolCall("close_both", "subagent", { action: "close", agents: ["alpha", "beta"] });
+        return fakeGatewayFinalText("CLOSED_BOTH");
+      }
+      const startStep = toolResultsAfter(prompt, "START_BOTH");
+      if (startStep === 0) {
+        return fakeGatewayToolCall("start_a", "subagent", { action: "message", agent: "alpha", message: `${CHILD_MARKER} Task A.` });
+      }
+      if (startStep === 1) {
+        return fakeGatewayToolCall("start_b", "subagent", { action: "message", agent: "beta", message: `${CHILD_MARKER} Task B.` });
+      }
+      if (startStep === 2) return fakeGatewayToolCall("wait_both", "subagent", { action: "wait" });
+      return fakeGatewayFinalText("BOTH_READY");
+    });
+    gateways.push(gateway);
+    const root = createStoryRoot();
+    roots.push(root);
+    session = await TmuxSession.create({ cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
+    sessions.push(session);
+    await session.waitForComposer();
+
+    await session.sendText("START_BOTH");
+    await session.waitForText("beta finished", TIMEOUT);
+    await session.waitForText("REPORT_SEEN", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+
+    await session.sendText("BATCH_CLOSE");
+    await session.waitForText("CLOSED_BOTH", TIMEOUT);
+    const closePane = paneLines(await session.waitForComposer(TIMEOUT));
+    const closeGroup = group(closePane, /^● Used subagents, read a file$/);
+    expect(treeRows(closeGroup)).toEqual(["├ Read main.ts", "└ Closed alpha, beta"]);
+
+    await session.sendText("REOPEN_ALPHA");
+    await reopen.streaming;
+    const reopenFrames: string[][] = [];
+    await rowFrames(session, () => true, reopenFrames, 15);
+    reopen.release();
+    await rowFrames(session, (pane) => pane.includes("REOPEN_DONE"), reopenFrames);
+    await session.waitForComposer(TIMEOUT);
+    const alphaRows = reopenFrames.flat().filter((line) => line.includes("alpha"));
+    expect(alphaRows).toContain("● Starting alpha");
+    expect(alphaRows).not.toContain("● Messaging alpha");
+    expect(reopenFrames.at(-1)).toContain("● Started alpha");
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
   "waits and the messages a subagent sends while main waits read as one line, also after resume",
   async () => {
     const root = createStoryRoot();
@@ -1580,7 +1648,7 @@ test.skipIf(!tmuxAvailable())(
     sessions.push(session);
     await session.waitForComposer();
     await session.sendText("LAND_IT");
-    await session.waitForPane((pane) => pane.includes("LANDED") && turnSettled(pane), TIMEOUT);
+    await session.waitForReplyAndTurnEnd("LANDED", TIMEOUT);
     const live = paneLines(await session.waitForComposer(TIMEOUT)).filter((line) => /^(●|├|└) /.test(line));
     // One line for the waits and the messages they took; the report keeps
     // a line of its own.
@@ -1641,7 +1709,7 @@ async function landerWaitStory(prompt: string, calls: Array<() => Response>) {
   sessions.push(session);
   await session.waitForComposer();
   await session.sendText(prompt);
-  await session.waitForPane((pane) => pane.includes("LANDED") && turnSettled(pane), TIMEOUT);
+  await session.waitForReplyAndTurnEnd("LANDED", TIMEOUT);
   const live = paneLines(await session.waitForComposer(TIMEOUT)).filter((line) => /^(●|├|└) /.test(line));
   expect(waitsBegun()).toBe(3);
 
@@ -1755,7 +1823,7 @@ test.skipIf(!tmuxAvailable())(
     await session.sendInterruptEscapePair(TIMEOUT);
     await session.waitForPane(() => readFileSync(trace, "utf8").includes("event=interrupt_persisted"), TIMEOUT);
     releaseReport();
-    await session.waitForPane((pane) => pane.includes("LANDED") && turnSettled(pane), TIMEOUT);
+    await session.waitForReplyAndTurnEnd("LANDED", TIMEOUT);
     const live = toolLines(await session.waitForComposer(TIMEOUT));
     const liveTranscript = await fullTranscriptOf(session);
 
@@ -1829,7 +1897,7 @@ test.skipIf(!tmuxAvailable())(
     sessions.push(session);
     await session.waitForComposer();
     await session.sendText("TWO_AGENTS");
-    await session.waitForPane((pane) => pane.includes("LANDED") && turnSettled(pane), TIMEOUT);
+    await session.waitForReplyAndTurnEnd("LANDED", TIMEOUT);
     const live = paneLines(await session.waitForComposer(TIMEOUT)).filter((line) => /^(●|├|└) /.test(line));
     // The last wait's row waits for scout only, so it counts scout's
     // message, and lander's keeps its own line.

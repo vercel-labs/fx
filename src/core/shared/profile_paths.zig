@@ -6,7 +6,9 @@ pub const root_dir_name = ".fx";
 pub const auth_file_name = "auth.json";
 pub const chatgpt_auth_file_name = "chatgpt-auth.json";
 pub const grok_auth_file_name = "grok-auth.json";
+pub const google_auth_file_name = "google-auth.json";
 pub const api_key_file_name = "api-key";
+pub const gemini_api_key_file_name = "gemini-api-key";
 pub const sessions_dir_name = "sessions";
 const hosts_dir_name = "hosts";
 /// Side folders older v2 sessions kept (D27): v1's per-session layout, one
@@ -16,6 +18,8 @@ pub const session_files_dir_name = "session-files";
 pub const terminal_dir_name = "terminal";
 pub const prompt_history_file_name = "history.jsonl";
 pub const backups_dir_name = "backups";
+/// Workspace file index snapshots, one `<sha256>.idx` per listing.
+pub const file_index_dir_name = "file-index";
 pub const mcp_credentials_dir_name = "mcp-credentials";
 pub const mcp_credentials_file_name = "credentials.json";
 
@@ -44,6 +48,11 @@ pub fn useFxHome(value: []const u8, home: ?[]const u8) FxHomeError!void {
     if (trimmed.len == 0) return error.FxHomeIsRoot;
     if (home) |path| if (std.mem.eql(u8, trimmed, std.mem.trimEnd(u8, path, "/"))) return error.FxHomeIsHome;
     fx_home = trimmed;
+}
+
+/// Clears the FX_HOME override for tests, which must restore the default.
+pub fn resetFxHomeForTest() void {
+    fx_home = null;
 }
 
 /// The folder that holds `$FX_HOME`, or null when it isn't set. fx uses it
@@ -176,8 +185,16 @@ pub fn chatgptAuthPath(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{chatgpt_auth_file_name});
 }
 
+pub fn googleAuthPath(alloc: Allocator, home: []const u8) ![]u8 {
+    return rootPath(alloc, home, &.{google_auth_file_name});
+}
+
 pub fn apiKeyPath(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{api_key_file_name});
+}
+
+pub fn geminiApiKeyPath(alloc: Allocator, home: []const u8) ![]u8 {
+    return rootPath(alloc, home, &.{gemini_api_key_file_name});
 }
 
 pub fn sessionsDir(alloc: Allocator, home: []const u8) ![]u8 {
@@ -196,6 +213,11 @@ pub fn promptHistoryPath(alloc: Allocator, home: []const u8) ![]u8 {
 
 pub fn backupsDir(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{backups_dir_name});
+}
+
+/// Workspace file index snapshots. Follows `FX_HOME` like every fx folder.
+pub fn fileIndexDir(alloc: Allocator, home: []const u8) ![]u8 {
+    return rootPath(alloc, home, &.{file_index_dir_name});
 }
 
 pub fn logsDir(alloc: Allocator, home: []const u8) ![]u8 {
@@ -263,9 +285,17 @@ test "profile path helpers preserve current default locations" {
     defer alloc.free(chatgpt_auth);
     try std.testing.expectEqualStrings("/tmp/fake-home/.fx/chatgpt-auth.json", chatgpt_auth);
 
+    const google_auth = try googleAuthPath(alloc, "/tmp/fake-home");
+    defer alloc.free(google_auth);
+    try std.testing.expectEqualStrings("/tmp/fake-home/.fx/google-auth.json", google_auth);
+
     const api_key = try apiKeyPath(alloc, "/tmp/fake-home");
     defer alloc.free(api_key);
     try std.testing.expectEqualStrings("/tmp/fake-home/.fx/api-key", api_key);
+
+    const gemini_api_key = try geminiApiKeyPath(alloc, "/tmp/fake-home");
+    defer alloc.free(gemini_api_key);
+    try std.testing.expectEqualStrings("/tmp/fake-home/.fx/gemini-api-key", gemini_api_key);
 
     const sessions = try sessionsDir(alloc, "/tmp/fake-home");
     defer alloc.free(sessions);
@@ -335,4 +365,19 @@ test "FX_HOME moves every profile path and how messages name it" {
     try useFxHome("/fx", null);
     try std.testing.expectEqualStrings("/", rootParent("/tmp/fake-home"));
     try std.testing.expectEqualStrings("fx", rootName());
+}
+
+test "file index folder follows FX_HOME" {
+    const alloc = std.testing.allocator;
+    defer resetFxHomeForTest();
+
+    resetFxHomeForTest();
+    const default_dir = try fileIndexDir(alloc, "/home/u");
+    defer alloc.free(default_dir);
+    try std.testing.expectEqualStrings("/home/u/.fx/file-index", default_dir);
+
+    try useFxHome("/tmp/fx-profile", "/home/u");
+    const moved_dir = try fileIndexDir(alloc, "/home/u");
+    defer alloc.free(moved_dir);
+    try std.testing.expectEqualStrings("/tmp/fx-profile/file-index", moved_dir);
 }

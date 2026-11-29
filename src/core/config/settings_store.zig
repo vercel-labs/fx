@@ -116,7 +116,6 @@ pub const UserSettingsPatch = struct {
     slash_menu_categories: ?bool = null,
     collapse_tool_calls: ?bool = null,
     update_channel: ?update_target.Channel = null,
-    startup_scrollback: ?bool = null,
     prompt_history_enabled: ?bool = null,
     statusline_item: ?StatuslineItemPatch = null,
     session_titles: ?bool = null,
@@ -125,6 +124,9 @@ pub const UserSettingsPatch = struct {
     notification_max: ?bool = null,
     /// `light`, `dark`, or a theme file name under ~/.fx/themes.
     theme: ?[]const u8 = null,
+    /// `sandbox_team` and `sandbox_project`, Vercel names the remote runner copies to.
+    sandbox_team: ?[]const u8 = null,
+    sandbox_project: ?[]const u8 = null,
     auto_upgrade: ?bool = null,
     max_agent_steps: ?u32 = null,
     max_tool_result_bytes: ?u32 = null,
@@ -132,6 +134,9 @@ pub const UserSettingsPatch = struct {
     provider_strict: ?bool = null,
     context: ?bool = null,
     cache_warming: ?bool = null,
+    rex_session_rename: ?bool = null,
+    /// `experimental.sandbox_execution`, the profile-only switch for sandboxed shell runs.
+    experimental_sandbox_execution: ?bool = null,
     /// One `tool_placement.<tool>` entry.
     tool_placement: ?ToolPlacementPatch = null,
     /// One `shortcuts.<key>` entry: added, or removed when `action_json` is null.
@@ -154,7 +159,6 @@ pub const UserSettingsPatch = struct {
             self.slash_menu_categories == null and
             self.collapse_tool_calls == null and
             self.update_channel == null and
-            self.startup_scrollback == null and
             self.prompt_history_enabled == null and
             self.statusline_item == null and
             self.session_titles == null and
@@ -162,6 +166,8 @@ pub const UserSettingsPatch = struct {
             self.notification_attention_required == null and
             self.notification_max == null and
             self.theme == null and
+            self.sandbox_team == null and
+            self.sandbox_project == null and
             self.auto_upgrade == null and
             self.max_agent_steps == null and
             self.max_tool_result_bytes == null and
@@ -169,6 +175,8 @@ pub const UserSettingsPatch = struct {
             self.provider_strict == null and
             self.context == null and
             self.cache_warming == null and
+            self.rex_session_rename == null and
+            self.experimental_sandbox_execution == null and
             self.tool_placement == null and
             self.shortcut == null and
             self.remove == null;
@@ -287,7 +295,6 @@ const UserPreferenceField = enum(u4) {
     slash_menu_categories,
     collapse_tool_calls,
     update_channel,
-    startup_scrollback,
     prompt_history_enabled,
     statusline_context,
     statusline_session,
@@ -307,7 +314,6 @@ const UserPreferenceField = enum(u4) {
             .slash_menu_categories => "settings.json.preference-migration.slash_menu_categories.json",
             .collapse_tool_calls => "settings.json.preference-migration.collapse_tool_calls.json",
             .update_channel => "settings.json.preference-migration.update_channel.json",
-            .startup_scrollback => "settings.json.preference-migration.startup_scrollback.json",
             .prompt_history_enabled => "settings.json.preference-migration.prompt_history_enabled.json",
             .statusline_context => "settings.json.preference-migration.statusline_context.json",
             .statusline_session => "settings.json.preference-migration.statusline_session.json",
@@ -325,7 +331,6 @@ const user_preference_fields = [_]UserPreferenceField{
     .slash_menu_categories,
     .collapse_tool_calls,
     .update_channel,
-    .startup_scrollback,
     .prompt_history_enabled,
     .statusline_context,
     .statusline_session,
@@ -1035,6 +1040,12 @@ fn validateUserPatch(patch: UserSettingsPatch) !void {
             .custom => |name| if (!theme_mod.validThemeName(name)) return error.InvalidSettingsFormat,
         } else return error.InvalidSettingsFormat;
     }
+    if (patch.sandbox_team) |team| {
+        if (!settings_keys.fitsText(.resource_name, team)) return error.InvalidSettingsFormat;
+    }
+    if (patch.sandbox_project) |project| {
+        if (!settings_keys.fitsText(.resource_name, project)) return error.InvalidSettingsFormat;
+    }
     if (patch.max_tool_result_bytes) |bytes| {
         if (bytes < tool_result_limits.min_configured_tool_result_bytes) return error.InvalidSettingsFormat;
     }
@@ -1401,7 +1412,6 @@ fn applyUserPatchToRoot(
     if (patch.slash_menu_categories) |value| application.changed = try putBool(arena, &root.object, "slash_menu_categories", value) or application.changed;
     if (patch.collapse_tool_calls) |value| application.changed = try putBool(arena, &root.object, "collapse_tool_calls", value) or application.changed;
     if (patch.update_channel) |value| application.changed = try putString(arena, &root.object, "update_channel", value.label()) or application.changed;
-    if (patch.startup_scrollback) |value| application.changed = try putBool(arena, &root.object, "startup_scrollback", value) or application.changed;
     if (patch.session_titles) |value| application.changed = try putBool(arena, &root.object, "session_titles", value) or application.changed;
 
     if (patch.prompt_history_enabled) |enabled| {
@@ -1413,6 +1423,17 @@ fn applyUserPatchToRoot(
             break :blk root.object.getPtr("prompt_history").?;
         };
         application.changed = try putBool(arena, &prompt_history.object, "enabled", enabled) or application.changed;
+    }
+
+    if (patch.experimental_sandbox_execution) |enabled| {
+        var experimental = if (root.object.getPtr("experimental")) |value| blk: {
+            if (value.* != .object) return error.InvalidSettingsFormat;
+            break :blk value;
+        } else blk: {
+            try root.object.put(arena, "experimental", .{ .object = .empty });
+            break :blk root.object.getPtr("experimental").?;
+        };
+        application.changed = try putBool(arena, &experimental.object, "sandbox_execution", enabled) or application.changed;
     }
 
     if (patch.statusline_item) |item_patch| {
@@ -1436,6 +1457,8 @@ fn applyUserPatchToRoot(
         }
     }
     if (patch.theme) |value| application.changed = try putString(arena, &root.object, "theme", value) or application.changed;
+    if (patch.sandbox_team) |value| application.changed = try putString(arena, &root.object, "sandbox_team", value) or application.changed;
+    if (patch.sandbox_project) |value| application.changed = try putString(arena, &root.object, "sandbox_project", value) or application.changed;
     if (patch.auto_upgrade) |value| application.changed = try putBool(arena, &root.object, "auto_upgrade", value) or application.changed;
     if (patch.max_agent_steps) |value| application.changed = try putInteger(arena, &root.object, "max_agent_steps", value) or application.changed;
     if (patch.max_tool_result_bytes) |value| application.changed = try putInteger(arena, &root.object, "max_tool_result_bytes", value) or application.changed;
@@ -1443,6 +1466,7 @@ fn applyUserPatchToRoot(
     if (patch.provider_strict) |value| application.changed = try putBool(arena, &root.object, "provider_strict", value) or application.changed;
     if (patch.context) |value| application.changed = try putBool(arena, &root.object, "context", value) or application.changed;
     if (patch.cache_warming) |value| application.changed = try putBool(arena, &root.object, "cache_warming", value) or application.changed;
+    if (patch.rex_session_rename) |value| application.changed = try putBool(arena, &root.object, "rex_session_rename", value) or application.changed;
     if (patch.tool_placement) |entry| {
         const placements = if (root.object.getPtr("tool_placement")) |value| blk: {
             if (value.* != .object) return error.InvalidSettingsFormat;
@@ -1563,13 +1587,6 @@ fn cleanupLegacyWorkspacePreferences(
         );
         removeLegacyLeaf(
             &entry.value_ptr.object,
-            "startup_scrollback",
-            .startup_scrollback,
-            patch.startup_scrollback != null,
-            application,
-        );
-        removeLegacyLeaf(
-            &entry.value_ptr.object,
             "session_titles",
             .session_titles,
             patch.session_titles != null,
@@ -1626,9 +1643,11 @@ fn cleanupLegacyWorkspacePreferences(
 
 /// The settings paths a patch from `fx config set` or `unset` writes that the
 /// `/settings` cleanup above doesn't already cover.
-fn configWrittenPaths(patch: UserSettingsPatch) [9]?[]const u8 {
+fn configWrittenPaths(patch: UserSettingsPatch) [12]?[]const u8 {
     return .{
         if (patch.theme != null) "theme" else null,
+        if (patch.sandbox_team != null) "sandbox_team" else null,
+        if (patch.sandbox_project != null) "sandbox_project" else null,
         if (patch.auto_upgrade != null) "auto_upgrade" else null,
         if (patch.max_agent_steps != null) "max_agent_steps" else null,
         if (patch.max_tool_result_bytes != null) "max_tool_result_bytes" else null,
@@ -1636,6 +1655,7 @@ fn configWrittenPaths(patch: UserSettingsPatch) [9]?[]const u8 {
         if (patch.provider_strict != null) "provider_strict" else null,
         if (patch.context != null) "context" else null,
         if (patch.cache_warming != null) "cache_warming" else null,
+        if (patch.rex_session_rename != null) "rex_session_rename" else null,
         patch.remove,
     };
 }
@@ -2037,7 +2057,7 @@ fn putModelPreference(
         .gateway => "model",
         .codex => "codex_model",
         .grok => "grok_model",
-        .configured => return changed,
+        .google, .configured => return changed,
     };
     if (root.contains(legacy_key)) {
         _ = root.orderedRemove(legacy_key);
@@ -2376,7 +2396,7 @@ fn validateKnownSettingsObject(
             }
         }
     }
-    inline for (&.{ "context", "fast_mode", "ultrafast_mode", "auto_upgrade", "slash_menu_categories", "startup_scrollback", "yolo_acknowledged", "provider_strict" }) |key| {
+    inline for (&.{ "context", "fast_mode", "ultrafast_mode", "auto_upgrade", "slash_menu_categories", "yolo_acknowledged", "provider_strict" }) |key| {
         if (object.get(key)) |value| {
             if (value != .bool) return error.InvalidSettingsFormat;
         }
@@ -2613,7 +2633,7 @@ test "user patch writes user preferences at top level" {
         .fast_mode = true,
         .slash_menu_categories = false,
         .update_channel = .dev,
-        .startup_scrollback = false,
+        .auto_upgrade = false,
         .prompt_history_enabled = false,
         .statusline_item = .{ .item = .context, .enabled = true },
         .notification_turn_end = true,
@@ -2634,7 +2654,7 @@ test "user patch writes user preferences at top level" {
     try std.testing.expect(std.mem.find(u8, bytes, "\"fast_mode\":true") != null);
     try std.testing.expect(std.mem.find(u8, bytes, "\"slash_menu_categories\":false") != null);
     try std.testing.expect(std.mem.find(u8, bytes, "\"update_channel\":\"dev\"") != null);
-    try std.testing.expect(std.mem.find(u8, bytes, "\"startup_scrollback\":false") != null);
+    try std.testing.expect(std.mem.find(u8, bytes, "\"auto_upgrade\":false") != null);
     try std.testing.expect(std.mem.find(u8, bytes, "\"prompt_history\":{\"enabled\":false}") != null);
     try std.testing.expect(std.mem.find(u8, bytes, "\"status_line\":{\"context\":true}") != null);
     try std.testing.expect(std.mem.find(u8, bytes, "\"sound\":{\"turn_end\":true,\"attention_required\":false}") != null);
@@ -2761,7 +2781,7 @@ test "durable validation rejects malformed workspace statusline" {
 
     try std.testing.expectError(
         error.InvalidSettingsFormat,
-        store.applyUserPatch(alloc, .{ .startup_scrollback = false }),
+        store.applyUserPatch(alloc, .{ .fast_mode = false }),
     );
 }
 
@@ -3043,7 +3063,7 @@ test "user patch preserves unknown fields in unrelated workspaces" {
 
     var outcome = try store.applyUserPatch(
         alloc,
-        .{ .startup_scrollback = false },
+        .{ .fast_mode = false },
     );
     defer outcome.deinit(alloc);
     try std.testing.expect(outcome == .committed);
@@ -3493,7 +3513,7 @@ test "missing user settings is created through private durable commit" {
     var store = try Store.initFromHome(alloc, home, .writable);
     defer store.deinit(alloc);
 
-    var outcome = try store.applyUserPatch(alloc, .{ .startup_scrollback = false });
+    var outcome = try store.applyUserPatch(alloc, .{ .fast_mode = false });
     defer outcome.deinit(alloc);
     const stat = try store.primaryStatForTest();
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
@@ -3563,48 +3583,6 @@ test "oversized candidate leaves prior primary unchanged" {
     try std.testing.expectEqualStrings("{}\n", primary);
 }
 
-test "startup scrollback false is a present user patch" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", "{\"startup_scrollback\":false}\n");
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    var store = try Store.initFromHome(alloc, home, .writable);
-    defer store.deinit(alloc);
-
-    var outcome = try store.applyUserPatch(alloc, .{ .startup_scrollback = false });
-    defer outcome.deinit(alloc);
-    try std.testing.expect(outcome == .unchanged);
-}
-
-test "startup scrollback user patch removes matching legacy workspace value" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    const fixture = try alloc.print("{{\"startup_scrollback\":true,\"workspaces\":{{\"{s}\":{{\"startup_scrollback\":false}}}}}}\n", .{workspace});
-    defer alloc.free(fixture);
-    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", fixture);
-    var store = try Store.initFromHome(alloc, home, .writable);
-    defer store.deinit(alloc);
-
-    var outcome = try store.applyUserPatch(alloc, .{ .startup_scrollback = false });
-    defer outcome.deinit(alloc);
-    try std.testing.expect(outcome == .committed);
-    try std.testing.expectEqual(@as(usize, 1), outcome.committed.cleanup.fields_removed);
-    try std.testing.expectEqual(@as(usize, 1), outcome.committed.cleanup.workspaces_changed);
-}
-
 test "unrelated user patch preserves inert output level values" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3624,7 +3602,7 @@ test "unrelated user patch preserves inert output level values" {
     var store = try Store.initFromHome(alloc, home, .writable);
     defer store.deinit(alloc);
 
-    var outcome = try store.applyUserPatch(alloc, .{ .startup_scrollback = false });
+    var outcome = try store.applyUserPatch(alloc, .{ .fast_mode = false });
     defer outcome.deinit(alloc);
     try std.testing.expect(outcome == .committed);
     try std.testing.expectEqual(@as(usize, 0), outcome.committed.cleanup.fields_removed);
@@ -3636,7 +3614,7 @@ test "unrelated user patch preserves inert output level values" {
     try std.testing.expect(std.mem.find(u8, primary, "\"output_level\":{\"legacy\":true}") != null);
     try std.testing.expect(std.mem.find(u8, primary, "\"output_level\":[\"quiet\",7]") != null);
     try std.testing.expect(std.mem.find(u8, primary, "\"future\":true") != null);
-    try std.testing.expect(std.mem.find(u8, primary, "\"startup_scrollback\":false") != null);
+    try std.testing.expect(std.mem.find(u8, primary, "\"fast_mode\":false") != null);
 }
 
 test "second settings commit creates a sequenced private backup" {
@@ -3901,7 +3879,7 @@ test "post-rename failure returns SettingsCommitIndeterminate" {
 
     try std.testing.expectError(
         error.SettingsCommitIndeterminate,
-        store.applyUserPatch(alloc, .{ .startup_scrollback = false }),
+        store.applyUserPatch(alloc, .{ .fast_mode = false }),
     );
 }
 

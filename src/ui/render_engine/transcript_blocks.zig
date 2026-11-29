@@ -11,6 +11,7 @@ const assistant_wrap = @import("assistant_wrap.zig");
 const assistant_pacer = @import("../assistant/pacer.zig");
 const transcript_measure = @import("transcript_measure.zig");
 const user_message_card = @import("../assistant/user_message_card.zig");
+const question_resolution = @import("question_resolution.zig");
 const input_visual_layout = @import("../input/visual_layout.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
@@ -64,6 +65,9 @@ pub const ToolDetailRecord = struct {
     command_display: ?[]u8 = null,
     command_action_label: ?[]u8 = null,
     result: ?[]u8 = null,
+    /// The notice lines of a shell run's result, joined by newlines, as the person sees them
+    /// (`ToolResultMemory.notice`). Only the call's own end sets it.
+    notice: ?[]u8 = null,
     result_handle: ?[]u8 = null,
     command_artifact_handle: ?[]u8 = null,
     command_output_replay: ?types.CommandOutputReplay = null,
@@ -96,12 +100,22 @@ pub const ToolDetailRecord = struct {
     /// A `subagent` message that made a new subagent, as its host said
     /// live and its session saved (D101).
     subagent_started: bool = false,
+    /// Where an admitted shell command ran, from admission's placement
+    /// (`ToolLifecycleEvent.authoritative_started.command_placement` and
+    /// `ToolResultMemory.command_placement`). Null for any other call or a
+    /// row restored from a saved session (R3.5).
+    command_placement: ?types.CommandPlacement = null,
     /// The MCP server a call's tool is on and the tool's own name, as core
     /// knew them when the call started or the session recorded them
     /// (`types.McpToolName`); null for any other call, or one core could not
     /// name. Only the compact rows read them.
     mcp_server: ?[]u8 = null,
     mcp_tool: ?[]u8 = null,
+    failure_reason: ?[]u8 = null,
+    command_session_id: ?[]u8 = null,
+    stopped_question: bool = false,
+    toolbox_opened_skill: bool = false,
+    invalid_field_count: u16 = 0,
 
     pub fn isCapturedCommand(self: ToolDetailRecord) bool {
         // Hand-built details and restored records may predate the explicit
@@ -115,6 +129,7 @@ pub const ToolDetailRecord = struct {
         if (self.command_display) |value| alloc.free(value);
         if (self.command_action_label) |value| alloc.free(value);
         if (self.result) |value| alloc.free(value);
+        if (self.notice) |value| alloc.free(value);
         if (self.result_handle) |value| alloc.free(value);
         if (self.command_artifact_handle) |value| alloc.free(value);
         if (self.command_output_replay) |replay| {
@@ -124,6 +139,8 @@ pub const ToolDetailRecord = struct {
         if (self.lifecycle_id) |id| alloc.free(@constCast(id.call_id));
         if (self.mcp_server) |value| alloc.free(value);
         if (self.mcp_tool) |value| alloc.free(value);
+        if (self.failure_reason) |value| alloc.free(value);
+        if (self.command_session_id) |value| alloc.free(value);
         self.* = undefined;
     }
 };
@@ -264,6 +281,7 @@ fn blockKindForEntry(entry: TranscriptEntry) TranscriptBlockKind {
         .assistant_table => .assistant_table,
         .assistant_code_block => .assistant_code_block,
         .assistant_thematic_rule => .assistant_thematic_rule,
+        .question_answers => .unknown_raw,
     };
 }
 
@@ -281,6 +299,7 @@ pub fn entryClassForEntry(entry: TranscriptEntry) TranscriptEntryClass {
         .assistant_table => .assistant_table,
         .assistant_code_block => .assistant_code_block,
         .assistant_thematic_rule => .assistant_thematic_rule,
+        .question_answers => .unknown_raw,
         .semantic_notice => |notice| switch (notice.tone) {
             .information, .success, .warning, .neutral => if (std.ascii.eqlIgnoreCase(notice.topic, "context"))
                 .context_notice
@@ -333,6 +352,14 @@ pub const EntryRenderAction = union(enum) {
 
 pub const default_block_gap_policy: BlockGapPolicy = .{};
 
+pub const TurnRecap = union(enum) {
+    /// A turn summary made without `appendTurnSummaryEntry` has no stored
+    /// recap, so projection computes it from the entries before it.
+    uncomputed,
+    empty,
+    text: []const u8,
+};
+
 pub const TranscriptEntry = union(enum) {
     /// Banners, command-output summaries, system notices, spinners:
     /// content with a fixed byte shape that does not reshape across
@@ -357,6 +384,9 @@ pub const TranscriptEntry = union(enum) {
     /// One completed Markdown thematic rule, retained semantically so it
     /// can fill the active terminal width.
     assistant_thematic_rule: AssistantThematicRuleEntry,
+    /// One answered question batch, retained as its question and answer
+    /// pairs so the block re-wraps at the active terminal width.
+    question_answers: QuestionAnswersEntry,
 
     pub const RawBytesEntry = struct {
         id: u32,
@@ -365,6 +395,8 @@ pub const TranscriptEntry = union(enum) {
         bytes: []const u8,
         class: RawEntryClass = .unknown_raw,
         lifecycle_pinned: bool = false,
+        tail_trimmed: bool = false,
+        turn_recap: TurnRecap = .uncomputed,
     };
 
     pub const SemanticNoticeEntry = struct {
@@ -421,6 +453,14 @@ pub const TranscriptEntry = union(enum) {
         inline_hidden: bool = false,
     };
 
+    pub const QuestionAnswersEntry = struct {
+        id: u32,
+        created_at_ms: i64 = 0,
+        inline_hidden: bool = false,
+        /// Owned by the entry, strings included (`question_resolution.dupeAnswers`).
+        answers: []const types.QuestionAnswer,
+    };
+
     pub fn hideInline(self: *TranscriptEntry) void {
         switch (self.*) {
             inline else => |*payload| payload.inline_hidden = true,
@@ -436,6 +476,7 @@ pub const TranscriptEntry = union(enum) {
             .assistant_table => |e| e.id,
             .assistant_code_block => |e| e.id,
             .assistant_thematic_rule => |e| e.id,
+            .question_answers => |e| e.id,
         };
     }
 
@@ -448,6 +489,7 @@ pub const TranscriptEntry = union(enum) {
             .assistant_table => |e| e.created_at_ms,
             .assistant_code_block => |e| e.created_at_ms,
             .assistant_thematic_rule => |e| e.created_at_ms,
+            .question_answers => |e| e.created_at_ms,
         };
     }
 
@@ -455,6 +497,10 @@ pub const TranscriptEntry = union(enum) {
         switch (self.*) {
             .raw_bytes => |e| {
                 alloc.free(e.bytes);
+                switch (e.turn_recap) {
+                    .text => |recap| alloc.free(recap),
+                    .uncomputed, .empty => {},
+                }
             },
             .semantic_notice => |e| {
                 alloc.free(e.topic);
@@ -473,6 +519,7 @@ pub const TranscriptEntry = union(enum) {
             .assistant_table => |*e| e.table.deinit(alloc),
             .assistant_code_block => |*e| e.block.deinit(alloc),
             .assistant_thematic_rule => {},
+            .question_answers => |e| question_resolution.freeAnswers(alloc, e.answers),
         }
     }
 };
@@ -2324,6 +2371,10 @@ fn renderEntryToBlockForPresentationInterruptible(
                 .owned = true,
             };
         },
+        .question_answers => |e| blk: {
+            const rendered = try question_resolution.compose(alloc, e.answers, cols);
+            break :blk try normalizeOwnedRenderedBlock(alloc, kind, rendered);
+        },
     };
 }
 
@@ -2520,7 +2571,7 @@ pub fn leadingWelcomeCutLine(alloc: Allocator, entries: []const TranscriptEntry,
     for (entries[1..]) |entry| {
         switch (entry) {
             .user_turn, .assistant_turn, .assistant_table, .assistant_code_block, .assistant_thematic_rule => return null,
-            .raw_bytes, .semantic_notice => {},
+            .raw_bytes, .semantic_notice, .question_answers => {},
         }
     }
     const boundary = try leadingWelcomeBoundary(alloc, entries, cols, styles) orelse return null;
@@ -3510,6 +3561,7 @@ fn tailVisibleBlockKindOmittingEntries(
             .assistant_table => return .assistant_table,
             .assistant_code_block => return .assistant_code_block,
             .assistant_thematic_rule => return .assistant_thematic_rule,
+            .question_answers => return .unknown_raw,
         }
     }
     return null;
@@ -3722,7 +3774,7 @@ test "semantic notice glyph grid regression locks tone markers and lowercase top
     }{
         .{ .tone = .neutral, .topic = "session", .body = "renamed to \"custom models\"", .row_text = "* session: renamed to \"custom models\"", .label_fg = 7 },
         .{ .tone = .information, .topic = "background", .body = "command #7 started", .row_text = "i background: command #7 started", .label_fg = 6 },
-        .{ .tone = .success, .topic = "upgrade", .body = "fx has been updated to v9.9.9", .row_text = "✓ upgrade: fx has been updated to v9.9.9", .label_fg = 2 },
+        .{ .tone = .success, .topic = "update", .body = "fx has been updated to v9.9.9", .row_text = "✓ update: fx has been updated to v9.9.9", .label_fg = 2 },
         .{ .tone = .warning, .topic = "skills", .body = "1 discovery issue", .row_text = "⚠ skills: 1 discovery issue", .label_fg = 3 },
         .{ .tone = .@"error", .topic = "session", .body = "usage: /rename <title>", .row_text = "✗ session: usage: /rename <title>", .label_fg = 1 },
         .{ .tone = .cancelled, .topic = "system", .body = "cancelled", .row_text = "⊘ system: cancelled", .label_fg = 8 },

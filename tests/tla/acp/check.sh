@@ -4,7 +4,15 @@
 #
 # AcpPermissionModes: the ACP permission-mode contract, which matches the CLI's
 # /permissions. AcpSpeed: the per-session Standard, Fast, and Ultrafast speed
-# contract. Both configs must pass.
+# contract. AcpPromptDelivery: steering and queued prompts as the sh.fx spec
+# defines them, which haven't landed in src/acp/ yet. AcpFollow: following a
+# session on several connections and catching up by log position, likewise
+# not landed. AcpSessionState: session state, session/status, and list
+# change hints, likewise not landed. AcpSharedSession: what the clients of
+# one session see of each other's prompts, approvals, cancels, and presence,
+# likewise not landed. AcpSubagents: child sessions in the shape of ACP's
+# Subagent Sessions, likewise not landed. Their Today configs show fx now, and each
+# must fail on the rule it names. The other configs must pass.
 #
 # The planted bugs and the runs of the real `fx acp` binary are in
 # ../drivers/acp/:
@@ -12,15 +20,78 @@
 #   bun ../drivers/acp/permission_modes/driver.ts
 #   bun ../drivers/acp/speed/check-spec.ts
 #   bun ../drivers/acp/speed/driver.ts
+#   bun ../drivers/acp/prompt_delivery/check-spec.ts
+#   bun ../drivers/acp/prompt_delivery/driver.ts   # today's fx acp; --model rules fails until the rules land
+#   bun ../drivers/acp/follow/check-spec.ts
+#   bun ../drivers/acp/session_state/check-spec.ts
+#   bun ../drivers/acp/session_state/driver.ts   # today's fx acp; --model rules fails until the rules land
+#   bun ../drivers/acp/shared_session/check-spec.ts
+#   bun ../drivers/acp/subagents/check-spec.ts
 #
-# Needs Java 11+ and tla2tools.jar, as ../README.md describes.
+# With --ci it also runs every ../drivers/acp/*/driver.ts against
+# zig-out/bin/fx, as CI does; the planted bugs stay local, since they measure
+# the checks, not the code. Name configs to check only those.
+#
+# Needs Java 11+ and tla2tools.jar, as ../README.md describes, and Bun and a
+# built fx for --ci.
 set -eu
 
+ci=false
+if [ "${1:-}" = "--ci" ]; then
+    ci=true
+    shift
+fi
+
 cd "$(dirname "$0")"
-# shellcheck source=../lib/tlc.sh
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
-tlc_verdicts "$@" <<'EOF'
+status=0
+tlc_verdicts "$@" <<'EOF' || status=1
 MCAcpPermissionModes MCAcpPermissionModes -
 MCAcpSpeed MCAcpSpeed -
+MCAcpPromptDelivery MCAcpPromptDelivery -
+MCAcpPromptDelivery MCAcpPromptDeliveryRefusals -
+MCAcpPromptDelivery AcpPromptDeliveryToday-interrupt NoSteerWaitsOnReply
+MCAcpPromptDelivery AcpPromptDeliveryToday-lost NothingLost
+MCAcpPromptDelivery AcpPromptDeliveryToday-dropped DeliveryValues
+MCAcpPromptDelivery AcpPromptDeliveryToday-late LateRunTogether
+MCAcpPromptDelivery AcpPromptDeliveryToday-withdraw PendingRefused
+MCAcpFollow MCAcpFollow -
+MCAcpFollow AcpFollowToday-busy JoinWorks
+MCAcpFollow AcpFollowToday-ids StableIds
+MCAcpFollow AcpFollowToday-position PositionCurrent
+MCAcpFollow AcpFollowToday-replay ReplaySaid
+MCAcpSessionState MCAcpSessionState -
+MCAcpSessionState MCAcpSessionStateLists -
+MCAcpSessionState AcpSessionStateToday-state StateCurrent
+MCAcpSessionState AcpSessionStateToday-order UpdatesWhileRunning
+MCAcpSessionState AcpSessionStateToday-list ListFresh
+MCAcpSessionState AcpSessionStateToday-busy ListAnswered
+MCAcpSessionState AcpSessionStateToday-status StatusTruthful
+MCAcpSharedSession MCAcpSharedSession -
+MCAcpSharedSession MCAcpSharedSessionThree -
+MCAcpSharedSession AcpSharedSessionToday-request RequestReachesAll
+MCAcpSharedSession AcpSharedSessionToday-prompts EchoComplete
+MCAcpSharedSession AcpSharedSessionToday-clients RosterCurrent
+MCAcpSharedSession AcpSharedSessionToday-cancel CancelStops
+MCAcpSharedSession AcpSharedSessionToday-stop StopEffect
+MCAcpSubagents MCAcpSubagents -
+MCAcpSubagents AcpSubagentsToday-ids WorkReachesClient
+MCAcpSubagents AcpSubagentsToday-replay ReplayComplete
+MCAcpSubagents AcpSubagentsToday-stop ParentStopStopsChildren
+MCAcpSubagents AcpSubagentsToday-request RequestShown
+MCAcpSubagents AcpSubagentsToday-cancel ChildCancelWorks
+MCAcpSubagents AcpSubagentsToday-prompt ChildPromptsWork
 EOF
+
+if [ "$ci" = true ]; then
+    for driver in ../drivers/acp/*/driver.ts; do
+        echo "driver ${driver#../drivers/acp/}"
+        if ! bun "$driver"; then
+            echo "FAIL  ${driver#../drivers/acp/}"
+            status=1
+        fi
+    done
+fi
+exit "$status"

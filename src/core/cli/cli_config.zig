@@ -130,17 +130,20 @@ const Writable = enum {
     collapse_tool_calls,
     context,
     effort,
+    @"experimental.sandbox_execution",
     fast_mode,
     max_agent_steps,
     max_tool_result_bytes,
     @"prompt_history.enabled",
     provider_strict,
+    rex_session_rename,
+    sandbox_project,
+    sandbox_team,
     session_titles,
     slash_menu_categories,
     @"sound.attention_required",
     @"sound.max",
     @"sound.turn_end",
-    startup_scrollback,
     @"status_line.context",
     @"status_line.session",
     @"status_line.workspace",
@@ -197,6 +200,16 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
             patch.update_channel = update_target.Channel.parse(raw) orelse return invalid(problem, "stable or dev");
             return .{ .patch = patch, .value = .{ .string = patch.update_channel.?.label() } };
         },
+        .sandbox_team => {
+            if (!settings_keys.fitsText(.resource_name, raw)) return invalid(problem, resource_name_values);
+            patch.sandbox_team = raw;
+            return .{ .patch = patch, .value = .{ .string = raw } };
+        },
+        .sandbox_project => {
+            if (!settings_keys.fitsText(.resource_name, raw)) return invalid(problem, resource_name_values);
+            patch.sandbox_project = raw;
+            return .{ .patch = patch, .value = .{ .string = raw } };
+        },
         .theme => {
             const saved: []const u8 = switch (theme.classifyValue(raw) orelse return invalid(problem, profile_paths.displayText(theme_values))) {
                 .pin_light => "light",
@@ -235,25 +248,27 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
         .cache_warming => patch.cache_warming = enabled,
         .collapse_tool_calls => patch.collapse_tool_calls = enabled,
         .context => patch.context = enabled,
+        .@"experimental.sandbox_execution" => patch.experimental_sandbox_execution = enabled,
         .fast_mode => patch.fast_mode = enabled,
         .@"prompt_history.enabled" => patch.prompt_history_enabled = enabled,
         .provider_strict => patch.provider_strict = enabled,
+        .rex_session_rename => patch.rex_session_rename = enabled,
         .session_titles => patch.session_titles = enabled,
         .slash_menu_categories => patch.slash_menu_categories = enabled,
         .@"sound.attention_required" => patch.notification_attention_required = enabled,
         .@"sound.max" => patch.notification_max = enabled,
         .@"sound.turn_end" => patch.notification_turn_end = enabled,
-        .startup_scrollback => patch.startup_scrollback = enabled,
         .@"status_line.context" => patch.statusline_item = .{ .item = .context, .enabled = enabled },
         .@"status_line.session" => patch.statusline_item = .{ .item = .session, .enabled = enabled },
         .@"status_line.workspace" => patch.statusline_item = .{ .item = .workspace, .enabled = enabled },
         .ultrafast_mode => patch.ultrafast_mode = enabled,
-        .effort, .update_channel, .theme, .max_agent_steps, .max_tool_result_bytes, .auto_compact_percent => unreachable,
+        .effort, .update_channel, .theme, .max_agent_steps, .max_tool_result_bytes, .auto_compact_percent, .sandbox_team, .sandbox_project => unreachable,
     }
     return .{ .patch = patch, .value = .{ .bool = enabled } };
 }
 
 const theme_values = "light, dark, or the name of a theme file in ~/.fx/themes";
+const resource_name_values = "1 to 100 letters, digits, -, _, or .";
 
 fn invalid(problem: *WriteProblem, expected: []const u8) error{InvalidConfigValue} {
     problem.* = .{ .invalid_value = expected };
@@ -557,15 +572,16 @@ pub const Effective = union(enum) {
 /// The keys `fx config` reads from the resolved state instead of the files.
 /// A test checks that each plain key is here or in `files_only_keys`.
 pub const resolved_keys = [_][]const u8{
-    "auto_compact_percent",           "auto_upgrade",             "cache_warming",
-    "collapse_tool_calls",            "context",                  "effort",
-    "experimental.workspace_capture", "fast_mode",                "first_call_tool_choice",
-    "max_agent_steps",                "max_tool_result_bytes",    "permission_mode",
-    "prompt_history.enabled",         "provider",                 "provider_order",
-    "provider_strict",                "review_model",             "session_titles",
-    "slash_menu_categories",          "sound.attention_required", "sound.max",
-    "sound.turn_end",                 "startup_scrollback",       "status_line.context",
-    "status_line.session",            "status_line.workspace",    "theme",
+    "auto_compact_percent",           "auto_upgrade",                   "cache_warming",
+    "collapse_tool_calls",            "context",                        "effort",
+    "experimental.sandbox_execution", "experimental.workspace_capture", "fast_mode",
+    "first_call_tool_choice",         "max_agent_steps",                "max_tool_result_bytes",
+    "permission_mode",                "prompt_history.enabled",         "provider",
+    "provider_order",                 "provider_strict",                "review_model",
+    "rex_session_rename",             "sandbox_project",                "sandbox_team",
+    "session_titles",                 "slash_menu_categories",          "sound.attention_required",
+    "sound.max",                      "sound.turn_end",                 "status_line.context",
+    "status_line.session",            "status_line.workspace",          "theme",
     "ultrafast_mode",                 "update_channel",
 };
 
@@ -596,6 +612,7 @@ pub fn effectiveValue(
     if (eql(u8, key, "collapse_tool_calls")) return boolean(state.collapse_tool_calls);
     if (eql(u8, key, "context")) return boolean(state.context_enabled);
     if (eql(u8, key, "effort")) return string(state.effort.label());
+    if (eql(u8, key, "experimental.sandbox_execution")) return boolean(state.sandbox_execution);
     if (eql(u8, key, "experimental.workspace_capture")) return boolean(state.workspace_capture);
     if (eql(u8, key, "fast_mode")) return boolean(state.fast_mode);
     if (eql(u8, key, "first_call_tool_choice")) return string(state.first_call_tool_choice.label());
@@ -614,11 +631,11 @@ pub fn effectiveValue(
     if (eql(u8, key, "review_model")) return if (state.review_model.len == 0) .none else string(state.review_model);
     if (eql(u8, key, "session_titles")) return boolean(state.session_title_generation);
     if (eql(u8, key, "cache_warming")) return boolean(state.cache_warming);
+    if (eql(u8, key, "rex_session_rename")) return boolean(state.rex_session_rename);
     if (eql(u8, key, "slash_menu_categories")) return boolean(state.slash_menu_categories);
     if (eql(u8, key, "sound.attention_required")) return boolean(state.notification_attention_required);
     if (eql(u8, key, "sound.max")) return boolean(state.notification_max);
     if (eql(u8, key, "sound.turn_end")) return boolean(state.notification_turn_end);
-    if (eql(u8, key, "startup_scrollback")) return boolean(state.startup_scrollback);
     if (eql(u8, key, "status_line.context")) return boolean(state.statusline_context);
     if (eql(u8, key, "status_line.session")) return boolean(state.statusline_session);
     if (eql(u8, key, "status_line.workspace")) return boolean(state.statusline_workspace);
@@ -927,6 +944,12 @@ test "config set turns each value into the patch the save path writes" {
     try std.testing.expectEqual(false, fast.patch.fast_mode.?);
     try std.testing.expect(!fast.value.?.bool);
 
+    const sandbox_on = try changeForTest(&.{ "set", "experimental.sandbox_execution", "true" }, &problem);
+    try std.testing.expectEqual(true, sandbox_on.patch.experimental_sandbox_execution.?);
+    try std.testing.expect(sandbox_on.value.?.bool);
+    const sandbox_off = try changeForTest(&.{ "set", "experimental.sandbox_execution", "false" }, &problem);
+    try std.testing.expectEqual(false, sandbox_off.patch.experimental_sandbox_execution.?);
+
     const status = try changeForTest(&.{ "set", "status_line.workspace", "true" }, &problem);
     try std.testing.expectEqual(settings_store.StatuslineItem.workspace, status.patch.statusline_item.?.item);
 
@@ -944,10 +967,41 @@ test "config set turns each value into the patch the save path writes" {
     try std.testing.expect(removed.value == null);
 }
 
+test "experimental.sandbox_execution resolves from settings.json as the boolean it holds" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cases = [_]struct { text: []const u8, expected: bool }{
+        .{ .text = "{\"experimental\":{\"sandbox_execution\":true}}", .expected = true },
+        .{ .text = "{\"experimental\":{\"sandbox_execution\":false}}", .expected = false },
+    };
+    for (cases) |case| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "settings.json", .data = case.text });
+        var paths: config_runtime.Paths = .{
+            .user_settings = try @import("../shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, "settings.json"),
+            .workspace_settings = try alloc.dupe(u8, "/nonexistent/.fx.json"),
+            .workspace_root = try alloc.dupe(u8, "/w"),
+        };
+        defer paths.deinit(alloc);
+        var failed: ?[]const u8 = null;
+        var global = try load(alloc, paths, "/w", .global, &failed);
+        defer global.deinit(alloc);
+        var found = false;
+        for (global.entries.items) |entry| {
+            if (!std.mem.eql(u8, entry.key, "experimental.sandbox_execution")) continue;
+            try std.testing.expectEqual(case.expected, entry.value.bool);
+            found = true;
+        }
+        try std.testing.expect(found);
+    }
+}
+
 test "config set explains a bad value or a key it doesn't change" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { args: []const [:0]const u8, err: anyerror, message: []const u8 }{
         .{ .args = &.{ "set", "fast_mode", "maybe" }, .err = error.InvalidConfigValue, .message = "invalid value for fast_mode: maybe (use true or false)" },
+        .{ .args = &.{ "set", "experimental.sandbox_execution", "maybe" }, .err = error.InvalidConfigValue, .message = "invalid value for experimental.sandbox_execution: maybe (use true or false)" },
+        .{ .args = &.{ "set", "experimental.workspace_capture", "true" }, .err = error.RefusedConfigSetting, .message = "can't change experimental.workspace_capture with fx config; edit ~/.fx/settings.json" },
         .{ .args = &.{ "set", "max_tool_result_bytes", "12" }, .err = error.InvalidConfigValue, .message = "invalid value for max_tool_result_bytes: 12 (use a whole number of bytes, at least 1024)" },
         .{ .args = &.{ "set", "permission_mode", "full-access" }, .err = error.RefusedConfigSetting, .message = "can't change permission_mode with fx config; use /permissions in a session, or --permission-mode for one run" },
         .{ .args = &.{ "unset", "review_model" }, .err = error.RefusedConfigSetting, .message = "can't change review_model with fx config; edit ~/.fx/settings.json, or set FX_REVIEW_MODEL for one run" },
@@ -1129,6 +1183,78 @@ test "fx config set writes each key with the type the settings list gives it" {
         };
         try std.testing.expectEqual(want, std.meta.activeTag(planned.value.?));
     }
+}
+
+test "sandbox names set, unset, and read as plain strings" {
+    var problem: WriteProblem = .none;
+    const team = try changeForTest(&.{ "set", "sandbox_team", "acme" }, &problem);
+    try std.testing.expectEqualStrings("acme", team.patch.sandbox_team.?);
+    try std.testing.expectEqualStrings("acme", team.value.?.string);
+    const project = try changeForTest(&.{ "set", "sandbox_project", "fx.sandbox-2_b" }, &problem);
+    try std.testing.expectEqualStrings("fx.sandbox-2_b", project.patch.sandbox_project.?);
+    const removed = try changeForTest(&.{ "unset", "sandbox_team" }, &problem);
+    try std.testing.expectEqualStrings("sandbox_team", removed.patch.remove.?);
+    try std.testing.expect(removed.value == null);
+}
+
+test "a sandbox name that is not a Vercel name is refused with the rule" {
+    const alloc = std.testing.allocator;
+    const too_long = text_utils.repeat("a", 101);
+    for ([_][]const u8{ "", "acme corp", "acme/corp", "acme;rm", too_long }) |value| {
+        var problem: WriteProblem = .none;
+        try std.testing.expectError(error.InvalidConfigValue, change(.{ .action = .set, .key = "sandbox_project", .value = value }, &problem));
+    }
+    var problem: WriteProblem = .none;
+    try std.testing.expectError(error.InvalidConfigValue, change(.{ .action = .set, .key = "sandbox_team", .value = "acme corp" }, &problem));
+    const message = try formatWriteProblem(alloc, "sandbox_team", "acme corp", problem, "fx config");
+    defer alloc.free(message);
+    try std.testing.expectEqualStrings("invalid value for sandbox_team: acme corp (use 1 to 100 letters, digits, -, _, or .)", message);
+}
+
+fn saveForTest(alloc: Allocator, store: *settings_store.Store, planned: Change) !void {
+    var outcome = try store.applyUserPatch(alloc, planned.patch);
+    defer outcome.deinit(alloc);
+    try std.testing.expect(outcome == .committed);
+}
+
+fn loadGlobalForTest(alloc: Allocator, paths: config_runtime.Paths) !Loaded {
+    var failed: ?[]const u8 = null;
+    return load(alloc, paths, "/w", .global, &failed);
+}
+
+test "sandbox names round trip through settings.json: set, list, get, unset" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = "{}\n" });
+    const io_mod = @import("../shared/io.zig");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const settings_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/settings.json");
+    defer alloc.free(settings_path);
+    var paths: config_runtime.Paths = .{
+        .user_settings = try alloc.dupe(u8, settings_path),
+        .workspace_settings = try alloc.dupe(u8, "/nonexistent/.fx.json"),
+        .workspace_root = try alloc.dupe(u8, "/w"),
+    };
+    defer paths.deinit(alloc);
+    var store = try settings_store.Store.initFromHome(alloc, home, .writable);
+    defer store.deinit(alloc);
+    var problem: WriteProblem = .none;
+
+    try saveForTest(alloc, &store, try change(.{ .action = .set, .key = "sandbox_team", .value = "acme" }, &problem));
+    var saved = try loadGlobalForTest(alloc, paths);
+    defer saved.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), saved.entries.items.len);
+    try std.testing.expectEqualStrings("sandbox_team", saved.entries.items[0].key);
+    try std.testing.expectEqualStrings("acme", saved.entries.items[0].value.string);
+
+    try saveForTest(alloc, &store, try change(.{ .action = .unset, .key = "sandbox_team" }, &problem));
+    var removed = try loadGlobalForTest(alloc, paths);
+    defer removed.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), removed.entries.items.len);
 }
 
 test "fx config schema takes only --project" {

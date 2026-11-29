@@ -153,11 +153,12 @@ pub const agent_stream_provider = agent_stream_provider_contract.Provider{
     .build_request_fn = buildAgentRequestForProvider,
     .project_replay_fn = vercel_protocol.selectReplayParts,
     .provider_compaction_fn = vercel_model_policy.providerCompaction,
+    .binds_reasoning_fn = vercel_model_policy.bindsReasoning,
     .holds_compaction_block_fn = vercel_protocol.holdsCompactionBlock,
 };
 
 pub const provider_bundle = provider_set.Bundle{
-    .capabilities = .{ .gateway_prompt_caching = true, .fx_search = true, .vision_fallback = true },
+    .capabilities = .{ .gateway_prompt_caching = true, .fx_search = true, .vision_fallback = true, .declares_effort_levels = true },
     .presentation = provider_catalog.find(.gateway),
     .auth_strategy = .vercel,
     .title_model = title_model,
@@ -378,6 +379,15 @@ fn finalizeAgentRequestBody(
     );
     alloc.free(body);
     return identified;
+}
+
+test "the Gateway stream says which replies bind their reasoning, as it says which compact" {
+    const binds = agent_stream_provider.binds_reasoning_fn.?;
+    for ([_][]const u8{ "anthropic/claude-opus-5.1", "openai/gpt-6.1-sol", "google/gemini-3-pro", "anthropic/claude-sonnet-4.5", "xai/grok-4" }) |model| {
+        try std.testing.expectEqual(agent_stream_provider.providerCompaction(model) != null, binds(model));
+    }
+    try std.testing.expect(binds("anthropic/claude-opus-5.1"));
+    try std.testing.expect(!binds("google/gemini-3-pro"));
 }
 
 test "configured credentials cannot authorize the Gateway transport" {
@@ -684,7 +694,11 @@ fn streamAgentCompletion(
     const shared_pool: ?*http_pool.HttpPool = if (context) |ctx| @ptrCast(@alignCast(ctx)) else null;
     const credential_source = request.credential.credentialSource();
     if (credential_source == .configured) return agent_stream_provider_contract.failResult(error.ConfiguredCredentialCannotAuthorizeGateway);
-    if (credential_source == .chatgpt_subscription or credential_source == .grok_subscription) {
+    if (credential_source == .chatgpt_subscription or
+        credential_source == .grok_subscription or
+        credential_source == .google_subscription or
+        credential_source == .gemini_api_key)
+    {
         return agent_stream_provider_contract.failResult(
             error.SubscriptionCredentialCannotAuthorizeGateway,
         );
@@ -806,6 +820,12 @@ fn fetchCredits(
     if (input.credential_source == .grok_subscription) {
         return creditsErrorSnapshot(alloc, "AI Gateway credits are unavailable for a Grok subscription.");
     }
+    if (input.credential_source == .google_subscription) {
+        return creditsErrorSnapshot(alloc, "AI Gateway credits are unavailable for a Google AI Pro or Ultra plan.");
+    }
+    if (input.credential_source == .gemini_api_key) {
+        return creditsErrorSnapshot(alloc, "AI Gateway credits are unavailable for a Gemini API key.");
+    }
     var local_cancel = std.atomic.Value(bool).init(false);
     return fetchCreditsWithFetch(
         alloc,
@@ -813,7 +833,35 @@ fn fetchCredits(
         input.tenant,
         input.cancel_flag orelse &local_cancel,
         gateway_client.fetchGatewayGetResultCancellable,
+        gateway_client.sleepGatewayRetry,
     );
+}
+
+/// Waits `delay_ns` before the next try, or ends early with `error.Cancelled`.
+const CreditsRetryWaitFn = *const fn (delay_ns: u64, cancel_flag: *std.atomic.Value(bool)) (std.Io.Cancelable || error{Cancelled})!void;
+
+/// Fetches the credits answer. After each failed try, the plan in
+/// `catalog_fetch_failure.retryWaitNs` says whether to wait and try again;
+/// `retried` records that a retry ran.
+fn fetchCreditsAnswer(
+    alloc: Allocator,
+    api_key: ?[]const u8,
+    path: []const u8,
+    cancel_flag: *std.atomic.Value(bool),
+    fetch_fn: FetchGatewayGetResultFn,
+    wait_fn: CreditsRetryWaitFn,
+    retried: *bool,
+) !gateway_client.GetResult {
+    var tries_made: u32 = 0;
+    while (true) {
+        tries_made += 1;
+        const err = if (fetch_fn(alloc, api_key, path, cancel_flag)) |result| return result else |fetch_err| fetch_err;
+        const wait_ns = catalog_fetch_failure.retryWaitNs(err, tries_made) orelse return err;
+        if (cancel_flag.load(.seq_cst)) return err;
+        debug_trace.logf("credits", "retrying cut-off answer err={s}", .{@errorName(err)});
+        retried.* = true;
+        try wait_fn(wait_ns, cancel_flag);
+    }
 }
 
 /// An fx login can reach several teams, so `/v1/credits` rejects it outright
@@ -827,6 +875,7 @@ fn fetchCreditsWithFetch(
     gateway_team: ?[]const u8,
     cancel_flag: *std.atomic.Value(bool),
     fetch_fn: FetchGatewayGetResultFn,
+    wait_fn: CreditsRetryWaitFn,
 ) output_contracts.CreditsSnapshot {
     var team_path: ?[]u8 = null;
     defer if (team_path) |path| alloc.free(path);
@@ -840,8 +889,11 @@ fn fetchCreditsWithFetch(
         }
     }
 
-    var result = fetch_fn(alloc, api_key, team_path orelse credits_path, cancel_flag) catch {
-        return creditsErrorSnapshot(alloc, "failed to fetch credits from gateway");
+    var retried = false;
+    var result = fetchCreditsAnswer(alloc, api_key, team_path orelse credits_path, cancel_flag, fetch_fn, wait_fn, &retried) catch |err| {
+        const malformed = catalog_fetch_failure.classify(err).category == .malformed_response;
+        debug_trace.logf("credits", "fetch failed err={s} retried={}", .{ @errorName(err), retried });
+        return creditsErrorSnapshot(alloc, if (malformed) "unexpected response from gateway" else "failed to fetch credits from gateway");
     };
     defer result.deinit(alloc);
 
@@ -1057,7 +1109,13 @@ const OAuthHttpOperation = struct {
         defer secret.zeroAndFree(self.alloc, response_buffer);
         var response_writer = std.Io.Writer.fixed(response_buffer);
 
-        const result = gateway_client.fetchOnOpenJob(.{
+        var extra_headers_buf: [1]std.http.Header = undefined;
+        const extra_headers: []const std.http.Header = if (self.request.dpop) |proof| blk: {
+            extra_headers_buf[0] = .{ .name = "DPoP", .value = proof };
+            break :blk extra_headers_buf[0..1];
+        } else &.{};
+
+        var result = gateway_client.fetchOnOpenJobWithResponseHeaders(self.alloc, .{
             .location = .{ .url = self.request.url },
             .method = switch (self.request.method) {
                 .get => .GET,
@@ -1077,19 +1135,29 @@ const OAuthHttpOperation = struct {
                 else
                     .default,
             },
+            .extra_headers = extra_headers,
             .redirect_behavior = .unhandled,
             .response_writer = &response_writer,
         }) catch |err| switch (err) {
             error.WriteFailed => return error.OAuthResponseTooLarge,
             else => return err,
         };
+        errdefer result.deinit(self.alloc);
         const body = response_writer.buffered();
         if (body.len > max_bytes) return error.OAuthResponseTooLarge;
 
+        const body_copy = try self.alloc.dupe(u8, body);
+        const dpop_nonce = result.dpop_nonce;
+        result.dpop_nonce = null;
+        const date_header = result.date_header;
+        result.date_header = null;
+
         return .{
             .disposition = if (result.status == .ok) .accepted else .rejected,
-            .body = try self.alloc.dupe(u8, body),
+            .body = body_copy,
             .status = @backingInt(result.status),
+            .dpop_nonce = dpop_nonce,
+            .date_header = date_header,
         };
     }
 };
@@ -2266,6 +2334,7 @@ test "built-in credits provider names the team query only when valid" {
             case.team,
             &test_credits_never_cancelled,
             stubCaptureCreditsPath,
+            stubRecordCreditsWait,
         );
         defer snapshot.deinit(std.testing.allocator);
         try std.testing.expectEqualStrings(
@@ -2282,6 +2351,7 @@ test "built-in credits provider maps fetch failure" {
         null,
         &test_credits_never_cancelled,
         stubFetchCreditsError,
+        stubRecordCreditsWait,
     );
     defer snapshot.deinit(std.testing.allocator);
 
@@ -2294,6 +2364,133 @@ test "built-in credits provider maps fetch failure" {
     );
 }
 
+var test_credits_calls: usize = 0;
+var test_credits_waits: usize = 0;
+var test_credits_wait_ns: u64 = 0;
+
+fn stubRecordCreditsWait(delay_ns: u64, _: *std.atomic.Value(bool)) (std.Io.Cancelable || error{Cancelled})!void {
+    test_credits_waits += 1;
+    test_credits_wait_ns = delay_ns;
+}
+
+fn stubFetchCutOffOnceThenCredits(
+    alloc: Allocator,
+    _: ?[]const u8,
+    _: []const u8,
+    _: *std.atomic.Value(bool),
+) anyerror!gateway_client.GetResult {
+    test_credits_calls += 1;
+    if (test_credits_calls == 1) return error.HttpBodyCutOff;
+    return .{
+        .status = .ok,
+        .body = try alloc.dupe(u8, "{\"balance\":\"12.50\",\"total_used\":\"1.25\",\"plan\":\"pro\"}"),
+    };
+}
+
+fn stubFetchAlwaysCutOff(
+    _: Allocator,
+    _: ?[]const u8,
+    _: []const u8,
+    _: *std.atomic.Value(bool),
+) anyerror!gateway_client.GetResult {
+    test_credits_calls += 1;
+    return error.HttpBodyCutOff;
+}
+
+fn stubFetchBrokenAnswer(
+    _: Allocator,
+    _: ?[]const u8,
+    _: []const u8,
+    _: *std.atomic.Value(bool),
+) anyerror!gateway_client.GetResult {
+    test_credits_calls += 1;
+    return error.BadGzipHeader;
+}
+
+fn stubFetchRefusedConnection(
+    _: Allocator,
+    _: ?[]const u8,
+    _: []const u8,
+    _: *std.atomic.Value(bool),
+) anyerror!gateway_client.GetResult {
+    test_credits_calls += 1;
+    return error.ConnectionRefused;
+}
+
+fn stubFetchCutOffThenCancel(
+    _: Allocator,
+    _: ?[]const u8,
+    _: []const u8,
+    cancel_flag: *std.atomic.Value(bool),
+) anyerror!gateway_client.GetResult {
+    test_credits_calls += 1;
+    cancel_flag.store(true, .seq_cst);
+    return error.HttpBodyCutOff;
+}
+
+test "built-in credits provider retries a cut-off answer once and shows the whole answer" {
+    test_credits_calls = 0;
+    test_credits_waits = 0;
+    var cancel = std.atomic.Value(bool).init(false);
+    var snapshot = fetchCreditsWithFetch(std.testing.allocator, null, null, &cancel, stubFetchCutOffOnceThenCredits, stubRecordCreditsWait);
+    defer snapshot.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 2), test_credits_calls);
+    try std.testing.expectEqual(@as(usize, 1), test_credits_waits);
+    try std.testing.expectEqual(@as(u64, 250 * std.time.ns_per_ms), test_credits_wait_ns);
+    try std.testing.expect(snapshot.err_message == null);
+    try std.testing.expectEqualStrings("12.50", snapshot.balance.?);
+    try std.testing.expectEqualStrings("1.25", snapshot.used.?);
+}
+
+test "built-in credits provider reports a cut-off answer that fails again as an unexpected response" {
+    test_credits_calls = 0;
+    test_credits_waits = 0;
+    var cancel = std.atomic.Value(bool).init(false);
+    var snapshot = fetchCreditsWithFetch(std.testing.allocator, null, null, &cancel, stubFetchAlwaysCutOff, stubRecordCreditsWait);
+    defer snapshot.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 2), test_credits_calls);
+    try std.testing.expectEqual(@as(usize, 1), test_credits_waits);
+    try std.testing.expectEqual(@as(u64, 250 * std.time.ns_per_ms), test_credits_wait_ns);
+    try std.testing.expectEqualStrings("unexpected response from gateway", snapshot.err_message.?);
+}
+
+test "built-in credits provider reports a broken answer as an unexpected response without retrying" {
+    test_credits_calls = 0;
+    test_credits_waits = 0;
+    var cancel = std.atomic.Value(bool).init(false);
+    var snapshot = fetchCreditsWithFetch(std.testing.allocator, null, null, &cancel, stubFetchBrokenAnswer, stubRecordCreditsWait);
+    defer snapshot.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), test_credits_calls);
+    try std.testing.expectEqual(@as(usize, 0), test_credits_waits);
+    try std.testing.expectEqualStrings("unexpected response from gateway", snapshot.err_message.?);
+}
+
+test "built-in credits provider does not retry a refused connection" {
+    test_credits_calls = 0;
+    test_credits_waits = 0;
+    var cancel = std.atomic.Value(bool).init(false);
+    var snapshot = fetchCreditsWithFetch(std.testing.allocator, null, null, &cancel, stubFetchRefusedConnection, stubRecordCreditsWait);
+    defer snapshot.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), test_credits_calls);
+    try std.testing.expectEqual(@as(usize, 0), test_credits_waits);
+    try std.testing.expectEqualStrings("failed to fetch credits from gateway", snapshot.err_message.?);
+}
+
+test "built-in credits provider does not retry a cut-off answer after cancellation" {
+    test_credits_calls = 0;
+    test_credits_waits = 0;
+    var cancel = std.atomic.Value(bool).init(false);
+    var snapshot = fetchCreditsWithFetch(std.testing.allocator, null, null, &cancel, stubFetchCutOffThenCancel, stubRecordCreditsWait);
+    defer snapshot.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), test_credits_calls);
+    try std.testing.expectEqual(@as(usize, 0), test_credits_waits);
+}
+
 test "built-in credits provider maps Gateway HTTP denial" {
     var snapshot = fetchCreditsWithFetch(
         std.testing.allocator,
@@ -2301,6 +2498,7 @@ test "built-in credits provider maps Gateway HTTP denial" {
         null,
         &test_credits_never_cancelled,
         stubFetchForbiddenCredits,
+        stubRecordCreditsWait,
     );
     defer snapshot.deinit(std.testing.allocator);
 
@@ -2320,6 +2518,7 @@ test "built-in credits provider rejects malformed JSON" {
         null,
         &test_credits_never_cancelled,
         stubFetchInvalidCreditsJson,
+        stubRecordCreditsWait,
     );
     defer snapshot.deinit(std.testing.allocator);
 
@@ -2351,6 +2550,7 @@ test "built-in credits provider returns owned string fields" {
         null,
         &test_credits_never_cancelled,
         stubFetchCreditsObject,
+        stubRecordCreditsWait,
     );
     defer snapshot.deinit(std.testing.allocator);
 
@@ -3649,6 +3849,158 @@ test "an OAuth request stops at once when cancelled during a lookup that hangs" 
     try std.testing.expect(stuck_lookup_testing.elapsedMsSince(started) < 1_000);
 }
 
+test "OAuthHttpOperation sends DPoP header and reads DPoP-Nonce and Date headers only when present" {
+    const alloc = std.testing.allocator;
+    const testing_listener = @import("../core/shared/testing_listener.zig");
+
+    const Probe = struct {
+        io_backend: std.Io.Threaded = .init_single_threaded,
+        server: std.Io.net.Server,
+        send_response_headers: bool,
+        captured_headers: ?[]u8 = null,
+        failure: ?anyerror = null,
+        stopping: std.atomic.Value(bool) = .init(false),
+        thread: ?std.Thread = null,
+
+        fn init(send_response_headers: bool) !@This() {
+            var self: @This() = .{
+                .server = undefined,
+                .send_response_headers = send_response_headers,
+            };
+            var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+            self.server = try address.listen(self.io(), .{ .reuse_address = true });
+            return self;
+        }
+
+        fn io(self: *@This()) std.Io {
+            return self.io_backend.io();
+        }
+
+        fn start(self: *@This()) !void {
+            self.thread = try std.Thread.spawn(.{}, run, .{self});
+        }
+
+        fn deinit(self: *@This(), a: Allocator) void {
+            self.stopping.store(true, .seq_cst);
+            if (self.thread) |thread| {
+                thread.join();
+                self.thread = null;
+            }
+            self.server.deinit(self.io());
+            if (self.captured_headers) |h| a.free(h);
+        }
+
+        fn run(self: *@This()) void {
+            self.runFallible() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn runFallible(self: *@This()) !void {
+            const zio = self.io();
+            var stream = (try testing_listener.acceptUnlessStopping(&self.server, zio, &self.stopping)) orelse return;
+            defer stream.close(zio);
+
+            var read_buf: [4096]u8 = undefined;
+            var reader = stream.reader(zio, &read_buf);
+            var head_buf: [8192]u8 = undefined;
+            var head_len: usize = 0;
+            while (head_len < head_buf.len) {
+                head_buf[head_len] = try reader.interface.takeByte();
+                head_len += 1;
+                if (std.mem.endsWith(u8, head_buf[0..head_len], "\r\n\r\n")) break;
+            }
+            const raw_head = head_buf[0..head_len];
+            var content_length: usize = 0;
+            var lines = std.mem.splitSequence(u8, raw_head, "\r\n");
+            while (lines.next()) |line| {
+                const prefix = "content-length:";
+                if (line.len >= prefix.len and std.ascii.eqlIgnoreCase(line[0..prefix.len], prefix)) {
+                    content_length = try std.fmt.parseInt(usize, std.mem.trim(u8, line[prefix.len..], " \t"), 10);
+                }
+            }
+            if (content_length > 0) {
+                const discard = try std.heap.c_allocator.alloc(u8, content_length);
+                defer std.heap.c_allocator.free(discard);
+                try reader.interface.readSliceAll(discard);
+            }
+            self.captured_headers = try std.heap.c_allocator.dupe(u8, raw_head);
+
+            var write_buf: [4096]u8 = undefined;
+            var writer = stream.writer(zio, &write_buf);
+            if (self.send_response_headers) {
+                const body = "{\"error\":\"use_dpop_nonce\"}";
+                try writer.interface.print(
+                    "HTTP/1.1 400 Bad Request\r\n" ++
+                        "Content-Type: application/json\r\n" ++
+                        "DPoP-Nonce: server-nonce-1\r\n" ++
+                        "Date: Tue, 29 Feb 2000 12:34:56 GMT\r\n" ++
+                        "Content-Length: {d}\r\n" ++
+                        "Connection: close\r\n\r\n{s}",
+                    .{ body.len, body },
+                );
+            } else {
+                const body = "{\"access_token\":\"ok\"}";
+                try writer.interface.print(
+                    "HTTP/1.1 200 OK\r\n" ++
+                        "Content-Type: application/json\r\n" ++
+                        "Content-Length: {d}\r\n" ++
+                        "Connection: close\r\n\r\n{s}",
+                    .{ body.len, body },
+                );
+            }
+            try writer.interface.flush();
+        }
+    };
+
+    {
+        var probe = try Probe.init(true);
+        defer probe.deinit(std.heap.c_allocator);
+        try probe.start();
+
+        const url = try alloc.print("http://127.0.0.1:{d}/token", .{probe.server.socket.address.getPort()});
+        defer alloc.free(url);
+
+        var response = try executeOAuthRequest(null, alloc, .{
+            .method = .post_form,
+            .url = url,
+            .payload = "grant_type=refresh_token",
+            .dpop = "dpop-proof-jwt",
+        });
+        defer response.deinit(alloc);
+        if (probe.failure) |err| return err;
+
+        try std.testing.expectEqual(oauth_transport.Disposition.rejected, response.disposition);
+        try std.testing.expectEqual(@as(u16, 400), response.status);
+        try std.testing.expectEqualStrings("server-nonce-1", response.dpop_nonce.?);
+        try std.testing.expectEqualStrings("Tue, 29 Feb 2000 12:34:56 GMT", response.date_header.?);
+        try std.testing.expect(std.mem.find(u8, probe.captured_headers.?, "DPoP: dpop-proof-jwt\r\n") != null);
+    }
+
+    {
+        var probe = try Probe.init(false);
+        defer probe.deinit(std.heap.c_allocator);
+        try probe.start();
+
+        const url = try alloc.print("http://127.0.0.1:{d}/token", .{probe.server.socket.address.getPort()});
+        defer alloc.free(url);
+
+        var response = try executeOAuthRequest(null, alloc, .{
+            .method = .post_form,
+            .url = url,
+            .payload = "grant_type=refresh_token",
+        });
+        defer response.deinit(alloc);
+        if (probe.failure) |err| return err;
+
+        try std.testing.expectEqual(oauth_transport.Disposition.accepted, response.disposition);
+        try std.testing.expectEqual(@as(u16, 200), response.status);
+        try std.testing.expect(response.dpop_nonce == null);
+        try std.testing.expect(response.date_header == null);
+        try std.testing.expect(std.mem.find(u8, probe.captured_headers.?, "DPoP:") == null);
+    }
+}
+
 test "gateway catalog reads the Token Pass marks and nothing else as one" {
     const json =
         \\{"object":"list","data":[
@@ -3665,5 +4017,40 @@ test "gateway catalog reads the Token Pass marks and nothing else as one" {
     for (catalog.items) |entry| {
         const marked = std.mem.eql(u8, entry.id, "zai/glm-5.3") or std.mem.eql(u8, entry.id, "acme/new-pass-model");
         try std.testing.expectEqual(marked, entry.token_pass);
+    }
+}
+
+test "Gateway stream and credits refuse Google subscription and Gemini API key credentials" {
+    var cancelled = std.atomic.Value(bool).init(false);
+    var delivery: agent_stream_provider_contract.DeliveryCertainty = .{};
+    var evidence: agent_stream_provider_contract.AttemptEvidence = .{};
+    const Ignore = struct {
+        fn event(_: *anyopaque, _: agent_stream_provider_contract.Event) void {}
+    };
+
+    for ([_]credentials.Source{ .google_subscription, .gemini_api_key }) |source| {
+        try std.testing.expectError(error.SubscriptionCredentialCannotAuthorizeGateway, streamAgentCompletion(null, std.testing.allocator, .{
+            .credential = .{ .direct = .{ .secret_bytes = "google-secret", .source = source } },
+            .model = "google/gemini-2.5-pro",
+            .retry_count = 1,
+            .messages = &.{},
+            .tool_choice = .auto,
+            .provider_options = .{},
+            .trace_ctx = .{},
+            .content_capture_limit = null,
+            .delivery = &delivery,
+            .attempt_evidence = &evidence,
+            .events = .{ .context = &cancelled, .emit_fn = Ignore.event },
+            .cancel_flag = &cancelled,
+        }));
+
+        var snapshot = fetchCredits(null, std.testing.allocator, .{
+            .credential = "google-secret",
+            .credential_source = source,
+            .tenant = null,
+        });
+        defer snapshot.deinit(std.testing.allocator);
+        try std.testing.expect(snapshot.err_message != null);
+        try std.testing.expect(std.mem.startsWith(u8, snapshot.err_message.?, "AI Gateway credits are unavailable for a "));
     }
 }
