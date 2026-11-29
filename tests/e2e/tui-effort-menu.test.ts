@@ -1096,6 +1096,75 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   expect(readFileSync(current.trace, "utf8")).toContain("menu closed and its query cleared reason=failed_prompt_restored menu=help query_bytes=0");
 }, TIMEOUT);
 
+test.skipIf(!tmuxAvailable())("in the agent list, Space after a model name switches no model", async () => {
+  const current = await launch();
+  const { session } = current;
+  await session.sendText("/agents");
+  await session.waitForText("Agents ", 5_000);
+  await session.sendLiteral(`/model ${PLAIN_MODEL}`);
+  await session.waitForPane((pane) => pane.includes(`┃ /model ${PLAIN_MODEL}`), 5_000);
+  await session.sendLiteral(" x");
+  await session.waitForPane((pane) => pane.includes(`┃ /model ${PLAIN_MODEL} x`) && pane.includes("Agents "), 5_000);
+  // The first Esc clears the search, the second closes the list.
+  await session.sendKeys("Escape");
+  await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
+  await session.sendKeys("Escape");
+  await session.waitForPane((pane) => !pane.includes("Agents "), 5_000);
+  const pane = await session.capturePane();
+  expect(pane).not.toContain("Switched to");
+  expect(pane).toMatch(/^auto · thinker/m);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("in the agent list, a typed $skill opens no skill list, so none shows once the list closes", async () => {
+  const current = await launch({
+    prepare: (workspace) => {
+      const dir = join(workspace, ".agents", "skills", "demo");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "SKILL.md"), "---\nname: demo\ndescription: A skill for the menu test\n---\n\nbody\n");
+    },
+  });
+  const { session } = current;
+  await session.sendText("/agents");
+  await session.waitForText("Agents ", 5_000);
+  await session.sendLiteral("$demo");
+  await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ \$demo$/m.test(pane), 5_000);
+  await session.sendKeys("Escape");
+  await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
+  await session.sendKeys("Escape");
+  await session.waitForPane((pane) => !pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
+  expect(await session.capturePane()).not.toContain("Skills ");
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the open agent list instead of becoming its search", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let attempts = 0;
+  const current = await launch({
+    respond: (body) => {
+      if (!body.includes("first question")) return fakeGatewayFinalText("ANSWER");
+      attempts += 1;
+      // A dropped stream, which fx resends, then a reply no retry can fix.
+      if (attempts === 1) return held.then(() => new Response("", { headers: { "content-type": "text/event-stream" } }));
+      return new Response(`data: ${"[".repeat(300)}${"]".repeat(300)}\n\n`, { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  const { session } = current;
+  await session.sendText("first question");
+  await session.waitForText("Thinking", 10_000);
+  await session.sendText("/agents");
+  await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
+  release();
+  await session.waitForPane((pane) => /^┃ first question$/m.test(pane) && !pane.includes("Agents "), 20_000);
+  expect(attempts).toBe(2);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await session.sendKeys("C-u");
+  await quit(current);
+}, TIMEOUT);
+
 /// The menus whose query box is the composer, each with the command that
 /// opens it and what shows while it is open. `/effort` and `/usage` have
 /// their own tests.

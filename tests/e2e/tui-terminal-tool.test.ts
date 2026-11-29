@@ -563,14 +563,19 @@ test.skipIf(!tmuxAvailable())(
       fakeGatewayToolCall("shell_stubborn_run", "shell", {
         request: {
           action: "run",
-          command: `printf '%s' "$$" > ${JSON.stringify(pidPath)}; trap '' TERM; while :; do sleep 1; done`,
+          command: `trap '' TERM; printf '%s' "$$" > ${JSON.stringify(pidPath)}; while :; do sleep 1; done`,
           profile: "clean",
           yield_time_ms: 0,
         },
       }),
-      (body) => {
+      async (body) => {
         sessionId = findSessionId(JSON.parse(body)) ?? "";
         if (!sessionId) return new Response("missing session id", { status: 500 });
+        // The run returns before its shell starts. Stop only once the shell
+        // ignores TERM, so the stop must force it; a stop before the start is
+        // "a force stop that lands before its command starts reports it
+        // stopped" in src/core/execution/managed_execution.zig.
+        await waitForFile(pidPath);
         return fakeGatewayToolCall("shell_stubborn_stop", "shell", {
           request: {
             action: "stop",

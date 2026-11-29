@@ -283,11 +283,24 @@ fn plainInit(config_dir: []const u8, permissions: std.Io.File.Permissions, bytes
 }
 
 fn observeFxLua(a: std.mem.Allocator, path: []const u8) !plan.FxLuaState {
+    return (try readFxLuaNow(a, path)).state;
+}
+
+const FxLuaNow = struct {
+    state: plan.FxLuaState,
+    /// fx.lua's text when fx owns it, so an undo can put it back.
+    own_bytes: ?[]const u8 = null,
+};
+
+fn readFxLuaNow(a: std.mem.Allocator, path: []const u8) !FxLuaNow {
     return switch (try readPlain(a, path, max_small_file_bytes)) {
-        .missing => .missing,
-        .not_plain => .not_plain,
-        .too_big => .foreign,
-        .file => |file| if (plan.isOurFxLua(file.bytes)) .ours else .foreign,
+        .missing => .{ .state = .missing },
+        .not_plain => .{ .state = .not_plain },
+        .too_big => .{ .state = .foreign },
+        .file => |file| if (plan.isOurFxLua(file.bytes))
+            .{ .state = .ours, .own_bytes = file.bytes }
+        else
+            .{ .state = .foreign },
     };
 }
 
@@ -363,6 +376,10 @@ const Edit = struct {
     /// init.lua's bytes before fx touched it; null when the file was missing.
     original: ?[]const u8,
     fx_lua_created: bool = false,
+    /// fx replaced its own fx.lua: `fx_lua_prior` is the text it held, `fx_lua_text` what fx wrote.
+    fx_lua_replaced: bool = false,
+    fx_lua_prior: []const u8 = &.{},
+    fx_lua_text: []const u8 = &.{},
     init_written: bool = false,
     /// This attempt's backup of init.lua, if it made one.
     backup_path: ?[]const u8 = null,
@@ -379,7 +396,7 @@ fn addRule(
 ) Outcome {
     var edit: Edit = .{ .alloc = a, .rex = rex, .files = files, .original = observed.init.bytes };
     return addRuleEdits(&edit, paths, pid, observed, state) catch |err| {
-        if (!edit.fx_lua_created and !edit.init_written) return traced(.skipped, @errorName(err));
+        if (!edit.fx_lua_created and !edit.fx_lua_replaced and !edit.init_written) return traced(.skipped, @errorName(err));
         rollback(&edit);
         return traced(.rolled_back, @errorName(err));
     };
@@ -390,17 +407,25 @@ fn addRuleEdits(edit: *Edit, paths: Paths, pid: u32, observed: Observed, state: 
     const files = edit.files;
     try std.Io.Dir.cwd().createDirPath(io_mod.getIo(), files.config_dir);
     // The person may have made their own fx.lua since fx looked, so look again before
-    // writing: fx never writes over a file it does not own.
-    if (try observeFxLua(a, files.fx_lua_path) != observed.fx_lua) {
+    // writing: fx never writes over a file it does not own. fx's own old text is kept,
+    // so an undo can put it back.
+    const fx_lua_now = try readFxLuaNow(a, files.fx_lua_path);
+    if (fx_lua_now.state != observed.fx_lua) {
         return traced(.skipped, "fx.lua changed while fx worked");
     }
-    try writeFxLua(a, files, paths);
+    const text = try writeFxLua(a, files, paths);
     edit.fx_lua_created = observed.fx_lua == .missing;
+    if (fx_lua_now.own_bytes) |prior| {
+        edit.fx_lua_replaced = true;
+        edit.fx_lua_prior = prior;
+        edit.fx_lua_text = text;
+    }
     if (edit.original) |bytes| edit.backup_path = try writeBackup(a, files.state_dir, bytes);
 
     const unchanged = try initUnchanged(a, files.init_path, edit.original);
     if (!unchanged) {
         if (edit.fx_lua_created) _ = deleteOwnFxLua(a, files.fx_lua_path, "undo fx.lua");
+        _ = restoreFxLua(edit);
         // fx did not write init.lua, so this attempt's backup is not needed.
         if (edit.backup_path) |path| deleteIfPresent(path) catch |err| traceStep("delete backup", err);
         return traced(.skipped, "init.lua changed while fx worked");
@@ -473,6 +498,7 @@ fn rollback(edit: *Edit) void {
     if (edit.fx_lua_created and !deleteOwnFxLua(edit.alloc, edit.files.fx_lua_path, "delete fx.lua")) {
         files_restored = false;
     }
+    if (!restoreFxLua(edit)) files_restored = false;
     _ = reloadRex(edit.rex, "rollback");
     if (files_restored) {
         if (edit.backup_path) |path| deleteIfPresent(path) catch |err| traceStep("delete backup", err);
@@ -551,10 +577,39 @@ fn withRuleLine(a: std.mem.Allocator, original: ?[]const u8) ![]const u8 {
     return plan.addLine(text, buf);
 }
 
-fn writeFxLua(a: std.mem.Allocator, files: Files, paths: Paths) !void {
+/// Writes fx.lua and returns the text it wrote.
+fn writeFxLua(a: std.mem.Allocator, files: Files, paths: Paths) ![]const u8 {
     const buf = try a.alloc(u8, max_small_file_bytes);
     const text = plan.fxLua(buf, paths.exe_path, paths.sessions_dir) orelse return error.FxLuaTooLarge;
     try io_mod.writeFileAtomic(a, files.fx_lua_path, text);
+    return text;
+}
+
+/// Puts back the fx.lua text that fx replaced, but only while the file still holds
+/// the text this attempt wrote. Any other change since then stays. Returns false
+/// only when the restore write fails.
+fn restoreFxLua(edit: *Edit) bool {
+    if (!edit.fx_lua_replaced) return true;
+    const path = edit.files.fx_lua_path;
+    const now = readPlain(edit.alloc, path, max_small_file_bytes) catch |err| {
+        traceStep("read fx.lua for restore", err);
+        return true;
+    };
+    const holds_our_text = switch (now) {
+        .file => |file| std.mem.eql(u8, file.bytes, edit.fx_lua_text),
+        else => false,
+    };
+    if (!holds_our_text) {
+        debug_trace.logf(trace_scope, "kept fx.lua: changed since fx wrote it", .{});
+        return true;
+    }
+    // The same writer as writeFxLua, so fx.lua keeps the mode it had.
+    io_mod.writeFileAtomic(edit.alloc, path, edit.fx_lua_prior) catch |err| {
+        traceStep("restore fx.lua", err);
+        return false;
+    };
+    edit.fx_lua_replaced = false;
+    return true;
 }
 
 /// Copies init.lua's bytes to a new, private file and returns its path.
@@ -649,6 +704,8 @@ const FakeRex = struct {
     user_edit: UserEdit = .none,
     /// A path where the next check writes the person's own fx.lua, once.
     foreign_fx_lua_at: ?[]const u8 = null,
+    /// The check call from which the person's file is written: the first one by default.
+    foreign_fx_lua_on_check: usize = 1,
     null_answers: NullAnswers = .never,
     reload_ok: bool = true,
     /// Makes each pause after a successful reload report a cancel.
@@ -658,7 +715,7 @@ const FakeRex = struct {
     reload_calls: usize = 0,
     pause_calls: usize = 0,
 
-    const CheckMode = enum { always_ok, always_fail, fail_on_broken_text, fail_on_our_line };
+    const CheckMode = enum { always_ok, always_fail, fail_on_broken_text, fail_on_our_line, pass_first_check };
     const UserEdit = enum { none, append_line, append_line_before_edit, remove_our_line };
     /// When Rex gives no answer: never, always, or only after a successful reload.
     const NullAnswers = enum { never, always, after_reload };
@@ -698,11 +755,14 @@ const FakeRex = struct {
             .always_fail => false,
             .fail_on_broken_text => std.mem.find(u8, text, "BROKEN") == null,
             .fail_on_our_line => std.mem.find(u8, text, plan.require_line) == null,
+            .pass_first_check => self.check_calls == 1,
         };
         self.editDuringCheck(init_path, text);
         if (self.foreign_fx_lua_at) |path| {
-            writeTestFile(path, foreign_fx_lua_text) catch @panic("foreign fx.lua failed to write");
-            self.foreign_fx_lua_at = null;
+            if (self.check_calls >= self.foreign_fx_lua_on_check) {
+                writeTestFile(path, foreign_fx_lua_text) catch @panic("foreign fx.lua failed to write");
+                self.foreign_fx_lua_at = null;
+            }
         }
         return verdict;
     }
@@ -1421,4 +1481,98 @@ test "rex apply: an fx.lua that cannot be written skips the run without a reload
     try expectFile(a, init, original_text);
     try testing.expect(!fileExists(fx_lua));
     try testing.expectEqual(@as(usize, 0), rex_state.reload_calls);
+}
+
+/// fx.lua as an older fx wrote it: fx's own first line, for another exe path.
+fn olderFxLua(buf: []u8, sessions_dir: []const u8) []const u8 {
+    return plan.fxLua(buf, "/Users/example/old/fx", sessions_dir).?;
+}
+
+test "rex apply: a failed check after fx replaces its own fx.lua puts the old text back" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    const a = fx.alloc();
+    const p = fx.paths;
+    const init = try pathIn(a, p.config_dir, init_name);
+    const fx_lua = try pathIn(a, p.config_dir, fx_lua_name);
+    var old_buf: [4096]u8 = undefined;
+    const old_text = olderFxLua(&old_buf, p.sessions_dir);
+    try makeDir(p.config_dir);
+    try writeTestFile(init, plan.require_line ++ "\n");
+    try writeTestFile(fx_lua, old_text);
+    var rex_state: FakeRex = .{ .pid = test_pid, .before = .no_rule, .after = .trusted, .check_mode = .pass_first_check };
+
+    try testing.expectEqual(Outcome.rolled_back, run(a, rex_state.rex(), p, test_pid, true));
+    try expectFile(a, fx_lua, old_text);
+    try expectFile(a, init, plan.require_line ++ "\n");
+}
+
+test "rex apply: an fx.lua fx replaced is put back when init.lua changes during the attempt" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    const a = fx.alloc();
+    const p = fx.paths;
+    const init = try pathIn(a, p.config_dir, init_name);
+    const fx_lua = try pathIn(a, p.config_dir, fx_lua_name);
+    var old_buf: [4096]u8 = undefined;
+    const old_text = olderFxLua(&old_buf, p.sessions_dir);
+    try makeDir(p.config_dir);
+    try writeTestFile(init, plan.require_line ++ "\n");
+    try writeTestFile(fx_lua, old_text);
+    var rex_state: FakeRex = .{
+        .pid = test_pid,
+        .before = .no_rule,
+        .after = .trusted,
+        .check_mode = .pass_first_check,
+        .user_edit = .append_line,
+    };
+
+    try testing.expectEqual(Outcome.skipped, run(a, rex_state.rex(), p, test_pid, true));
+    try expectFile(a, fx_lua, old_text);
+    try expectFile(a, init, plan.require_line ++ "\n" ++ user_line);
+}
+
+test "rex apply: an fx.lua fx replaced is put back when the verify stays no_rule" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    const a = fx.alloc();
+    const p = fx.paths;
+    const init = try pathIn(a, p.config_dir, init_name);
+    const fx_lua = try pathIn(a, p.config_dir, fx_lua_name);
+    var old_buf: [4096]u8 = undefined;
+    const old_text = olderFxLua(&old_buf, p.sessions_dir);
+    try makeDir(p.config_dir);
+    try writeTestFile(init, plan.require_line ++ "\n");
+    try writeTestFile(fx_lua, old_text);
+    var rex_state: FakeRex = .{ .pid = test_pid, .before = .no_rule, .after = .no_rule };
+
+    try testing.expectEqual(Outcome.rolled_back, run(a, rex_state.rex(), p, test_pid, true));
+    try expectFile(a, fx_lua, old_text);
+    try expectFile(a, init, plan.require_line ++ "\n");
+}
+
+test "rex apply: a rollback keeps an fx.lua the person wrote over fx's replacement" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    const a = fx.alloc();
+    const p = fx.paths;
+    const init = try pathIn(a, p.config_dir, init_name);
+    const fx_lua = try pathIn(a, p.config_dir, fx_lua_name);
+    var old_buf: [4096]u8 = undefined;
+    const old_text = olderFxLua(&old_buf, p.sessions_dir);
+    try makeDir(p.config_dir);
+    try writeTestFile(init, plan.require_line ++ "\n");
+    try writeTestFile(fx_lua, old_text);
+    var rex_state: FakeRex = .{
+        .pid = test_pid,
+        .before = .no_rule,
+        .after = .trusted,
+        .check_mode = .pass_first_check,
+        .foreign_fx_lua_at = fx_lua,
+        .foreign_fx_lua_on_check = 2,
+    };
+
+    try testing.expectEqual(Outcome.rolled_back, run(a, rex_state.rex(), p, test_pid, true));
+    try expectFile(a, fx_lua, foreign_fx_lua_text);
+    try expectFile(a, init, plan.require_line ++ "\n");
 }

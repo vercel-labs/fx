@@ -217,6 +217,8 @@ function startAuthFixture(
     rejectCodeExchange?: boolean;
     /** The token endpoint answers a code with this, in place of tokens. */
     codeExchangeAnswer?: { status: number; body: unknown };
+    /** The raw JSON text of `token_type` in the answers that carry tokens, such as `"Be\u0061rer"`; `null` leaves it out. */
+    tokenTypeJson?: string | null;
     /** The authorization server publishes no metadata, so a sign-in can't find where to go. */
     omitAuthorizationMetadata?: boolean;
     /** With `registration`, the registration endpoint refuses every client. */
@@ -292,6 +294,16 @@ function startAuthFixture(
   let protectedToolCalls = 0;
   let expectedChallenge = "";
   let expectedScope = "tools.read offline_access";
+
+  // The answer that carries tokens; `tokenTypeJson` writes its `token_type` as raw text, which
+  // JSON.stringify can't, since it never escapes a letter.
+  const tokenAnswer = (answer: Record<string, unknown>) => {
+    if (options.tokenTypeJson === undefined) return Response.json(answer);
+    const { token_type: _, ...rest } = answer;
+    const fields = Object.entries(rest).map(([key, value]) => `${JSON.stringify(key)}:${JSON.stringify(value)}`);
+    if (options.tokenTypeJson !== null) fields.push(`"token_type":${options.tokenTypeJson}`);
+    return new Response(`{${fields.join(",")}}`, { headers: { "content-type": "application/json" } });
+  };
 
   const server = Bun.serve({
     port: 0,
@@ -468,7 +480,7 @@ function startAuthFixture(
             );
           }
           if (options.refreshAnswer) return Response.json(options.refreshAnswer.body, { status: options.refreshAnswer.status });
-          return Response.json({
+          return tokenAnswer({
             access_token: ACCESS_REFRESHED,
             refresh_token: REFRESH_ROTATED,
             token_type: "Bearer",
@@ -499,7 +511,7 @@ function startAuthFixture(
           .update(verifier)
           .digest("base64url");
         expect(actualChallenge).toBe(expectedChallenge);
-        return Response.json({
+        return tokenAnswer({
           access_token: (options.rotateAuthorizationToken
             ? ACCESS_REFRESHED
             : ACCESS_INITIAL) + (options.accessTokenSuffix ?? ""),
@@ -1307,6 +1319,52 @@ describe("MCP login", () => {
     expect(auth.tokenExchanges).toBe(1);
     expect(await statusOf(root)).not.toBe("saved_login");
   }, 30_000);
+
+  // A token endpoint may write `token_type` with a JSON escape, which is the same string. The
+  // sign-in and the refresh both take it, and the type is still compared without regard to case.
+  for (const spelling of ['"Be\\u0061rer"', '"\\u0062EARER"', '"\\u0075ser"']) {
+    test(`fx mcp login signs in when the token endpoint writes token_type as ${spelling}`, async () => {
+      upstream = startModernMcpHttpFixture("json");
+      auth = startAuthFixture(upstream.url, { tokenTypeJson: spelling });
+      const root = createRoot(auth);
+      const env = v2Env(root);
+      const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 });
+      expect(login.stderr).toBe("");
+      expectExit0(login);
+      expect(login.stdout).toContain("Signed in to fixture.");
+      expect(await statusOf(root)).toBe("saved_login");
+    }, 60_000);
+  }
+
+  test("a refresh whose answer writes token_type with a JSON escape keeps the login", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { tokenTypeJson: '"Be\\u0061rer"' });
+    const root = createRoot(auth);
+    seedV2Credential(root, auth, { expires_at_ms: 0 });
+    const show = await runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(JSON.parse(show.stdout).status).toBe("ready");
+    expect(auth.refreshes).toBe(1);
+  }, 60_000);
+
+  // A token_type that isn't a usable string still refuses the sign-in, and the words say which way.
+  for (const [what, spelling, words] of [
+    ["missing", null, "its token response has no token_type"],
+    ["a number", "7", "its token_type isn't a string"],
+    ["null", "null", "its token_type isn't a string"],
+    ["a lone surrogate, which spoils the answer", '"\\ud800"', "its token endpoint's answer isn't a JSON object"],
+    ["DPoP, written with an escape", '"DP\\u006fP"', "its token is of type DPoP, which can't be sent as a Bearer token"],
+  ] as const) {
+    test(`fx mcp login refuses a token_type that is ${what}, and says so`, async () => {
+      upstream = startModernMcpHttpFixture("json");
+      auth = startAuthFixture(upstream.url, { tokenTypeJson: spelling });
+      const root = createRoot(auth);
+      const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+      expect(login.code).toBe(1);
+      expect(login.stderr).toBe(`Couldn't sign in to fixture: it didn't accept the sign-in (${words}).\n`);
+      expect(auth.tokenExchanges).toBe(1);
+      expect(await statusOf(root)).not.toBe("saved_login");
+    }, 60_000);
+  }
 
   // ---- A server that refuses a login says so ----
   //
