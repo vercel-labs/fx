@@ -1413,6 +1413,96 @@ test "joinLinesInsideSecrets stops joining past the longest secret it needs whol
     try std.testing.expect(first_break < 2 * max_cut_short_secret_len);
 }
 
+/// `text` with the part of a secret after a line break masked: where a secret
+/// that masking finds before the break ends at it, the run of secret bytes
+/// that starts the next line, after its indent, reads `[redacted]`, and so does
+/// each further line the run reaches whole, up to `max_cut_short_secret_len`
+/// bytes. A break is a line feed, with or without a carriage return, or its
+/// JSON escape (`\n`, `\r\n`), since tool payloads keep JSON text. The part
+/// before the break is left to `maskSecrets`, and a secret whose part before
+/// the break is too short to be found is not masked here. Returns `text` when
+/// it masks nothing; otherwise the result is allocated in `arena`.
+pub fn maskSecretTailsAfterBreaks(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var copied: usize = 0;
+    var line_start: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const break_len = lineBreakLen(text, i);
+        if (break_len == 0) {
+            i += 1;
+            continue;
+        }
+        const next = indentEnd(text, i + break_len);
+        if (next < text.len and inSecretRun(text[next]) and secretEndsLine(text[line_start..i])) {
+            try out.appendSlice(arena, text[copied..next]);
+            var run_start = next;
+            var masked_bytes: usize = 0;
+            while (true) {
+                var run_end = run_start;
+                while (run_end < text.len and inSecretRun(text[run_end])) run_end += 1;
+                try out.appendSlice(arena, "[redacted]");
+                masked_bytes += run_end - run_start;
+                copied = run_end;
+                const chain_break = lineBreakLen(text, run_end);
+                if (chain_break == 0 or masked_bytes > max_cut_short_secret_len) break;
+                const chain_next = indentEnd(text, run_end + chain_break);
+                if (chain_next >= text.len or !inSecretRun(text[chain_next])) break;
+                try out.appendSlice(arena, text[run_end..chain_next]);
+                run_start = chain_next;
+            }
+            i = copied;
+            line_start = copied;
+            continue;
+        }
+        i += break_len;
+        line_start = i;
+    }
+    if (copied == 0) return text;
+    try out.appendSlice(arena, text[copied..]);
+    return out.items;
+}
+
+/// The length of the line break at `at` in `text`: a line feed, a carriage
+/// return and line feed, or the JSON escape of either; 0 when none starts there.
+fn lineBreakLen(text: []const u8, at: usize) usize {
+    const rest = text[at..];
+    if (std.mem.startsWith(u8, rest, "\n")) return 1;
+    if (std.mem.startsWith(u8, rest, "\r\n")) return 2;
+    if (std.mem.startsWith(u8, rest, "\\n")) return 2;
+    if (std.mem.startsWith(u8, rest, "\\r\\n")) return 4;
+    return 0;
+}
+
+/// The first byte at or after `at` that is not a space or a tab.
+fn indentEnd(text: []const u8, at: usize) usize {
+    var end = at;
+    while (end < text.len and (text[end] == ' ' or text[end] == '\t')) end += 1;
+    return end;
+}
+
+test "maskSecretTailsAfterBreaks masks the part of a secret after a line break" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = "sk-ant-api03-" ++ repeat("A", 40);
+    try std.testing.expectEqualStrings(
+        "{\"answer\":\"" ++ head ++ "\\n[redacted] ok\"}",
+        try maskSecretTailsAfterBreaks(arena, "{\"answer\":\"" ++ head ++ "\\nTAIL6677 ok\"}"),
+    );
+    try std.testing.expectEqualStrings(
+        head ++ "\r\n   [redacted] ok",
+        try maskSecretTailsAfterBreaks(arena, head ++ "\r\n   TAIL6677 ok"),
+    );
+    try std.testing.expectEqualStrings(
+        "Bearer HEADPART1234567890\\r\\n[redacted]\\n[redacted] end",
+        try maskSecretTailsAfterBreaks(arena, "Bearer HEADPART1234567890\\r\\nTAIL1\\nTAIL2 end"),
+    );
+    // A break after text that is not a secret, or an escaped backslash, stays.
+    const kept = "one line\nnext line\\nmore\\\\nTAIL";
+    try std.testing.expectEqual(kept.ptr, (try maskSecretTailsAfterBreaks(arena, kept)).ptr);
+}
+
 /// How far back from a cut marker `maskSecretsCutShort` looks for the start
 /// of a secret: longer than any key or token `maskSecrets` needs whole.
 const max_cut_short_secret_len = 512;

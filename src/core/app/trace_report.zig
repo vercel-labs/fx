@@ -2233,7 +2233,7 @@ fn writeToolPayload(r: *Records, comptime name: []const u8, body: []const u8, bo
     if (total_bytes == 0) return;
     // The ring cuts at a byte count; a character it cut in two is left out.
     const kept = if (total_bytes > body_len) withoutCutCharacter(body) else body;
-    const masked = try text_utils.maskSecretsCutShort(r.arena, std.mem.trim(u8, kept, " \t\r\n"));
+    const masked = try maskToolText(r.arena, std.mem.trim(u8, kept, " \t\r\n"));
     const trimmed = std.mem.trim(u8, masked, " \t\r\n");
     if (trimmed.len == 0) return;
     try r.text(name, trimmed);
@@ -2255,9 +2255,16 @@ fn withoutCutCharacter(text: []const u8) []const u8 {
     return text;
 }
 
+/// A tool payload with its secrets masked, also the part of one after a line
+/// break, real or JSON-escaped (`trace tool payloads mask a secret that a line
+/// break splits`).
+fn maskToolText(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    return text_utils.maskSecretsCutShort(arena, try text_utils.maskSecretTailsAfterBreaks(arena, text));
+}
+
 fn writeToolResultPreview(r: *Records, body: []const u8, total_bytes: u32) !void {
     if (total_bytes == 0) return;
-    const masked = try text_utils.maskSecretsCutShort(r.arena, std.mem.trim(u8, body, " \t\r\n"));
+    const masked = try maskToolText(r.arena, std.mem.trim(u8, body, " \t\r\n"));
     const trimmed = std.mem.trim(u8, masked, " \t\r\n");
     if (trimmed.len == 0) return;
     try r.text("result_preview", text_utils.utf8PrefixByBytes(firstUsefulPreviewLine(trimmed), result_preview_max_bytes));
@@ -5945,6 +5952,33 @@ test "trace successful tool calls keep only a short result preview" {
     try std.testing.expect(std.unicode.utf8ValidateSlice(preview));
     try std.testing.expectEqual(@as(i64, 400), try testInt(long_record, "result_bytes"));
     try expectAbsent(long_record, "args");
+}
+
+test "trace tool payloads mask a secret that a line break splits" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    // JSON text writes each line break as the two characters `\n`.
+    var asked: diagnostics.ToolCallMetric = .{ .started_at_ms = 3000, .duration_ms = 1, .outcome = .succeeded };
+    asked.setName("ask_user_question");
+    asked.setResult("[{\"question\":\"Paste it?\",\"answer\":\"sk-ant-api03-" ++ text_utils.repeat("A", 40) ++
+        "\\nLIVEQKEY6677 ok\"},{\"question\":\"Header?\",\"answer\":\"Authorization: Bearer HEADPART1234567890\\nLIVEQBEAR0011 end\"}]");
+    diagnostics.recordToolCall(asked);
+    var shell: diagnostics.ToolCallMetric = .{ .started_at_ms = 3001, .duration_ms = 1, .outcome = .succeeded };
+    shell.setName("shell");
+    shell.setArgs("{\"command\":\"curl -H 'Authorization: Bearer HEADPART1234567890\\nLIVEQARGS2233' x\"}");
+    shell.setResult("ok");
+    diagnostics.recordToolCall(shell);
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeToolCalls(&w.records, &.{}, null);
+    var trace = try w.trace();
+    defer trace.deinit();
+    try expectNotIn(w.out.written(), "LIVEQ");
+    try expectNotIn(w.out.written(), "HEADPART");
+    const preview = try testString(try trace.nth("tool_call", 0), "result_preview");
+    try std.testing.expect(std.mem.find(u8, preview, " ok") != null);
+    try std.testing.expect(std.mem.find(u8, preview, " end") != null);
 }
 
 test "trace tool payloads cut at the ring's bound keep whole characters" {
