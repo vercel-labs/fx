@@ -67,7 +67,7 @@ export async function runAskGate(options: { quick: boolean; seed: number; out: s
 
     at = performance.now();
     bin = await buildAskHarness(join(out, "harness"));
-    stage("ask harness", true, `built from src/ with the real bridge, runBridgeAsk, worker slot, and managed execution in ${elapsed(at)}`);
+    stage("ask harness", true, `built from src/ with the real bridge, runBridgeAsk, requestMcpElicitationAnswerBlocking, worker slot, and managed execution in ${elapsed(at)}`);
 
     at = performance.now();
     const sweep: WalkResult = await specToCode(bin, graph, (n) => join(out, "homes", "walk", String(n)));

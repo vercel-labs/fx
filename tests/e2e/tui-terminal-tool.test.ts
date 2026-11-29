@@ -2607,6 +2607,93 @@ describe("TUI bash ask", () => {
     },
     60_000,
   );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI bash ask: concurrent fx mcp call elicitation and fx tool ask serialize without crashing",
+    async () => {
+      const fixture = createFixture("fx-tui-bash-ask-mcp-", { experimental: { bash_tool: true } });
+      const mcpFixture = join(import.meta.dir, "fixtures", "mcp-modern-stdio.mjs");
+      const askStartedFile = join(fixture.root, "ask.started");
+      writeFileSync(
+        join(fixture.home, ".fx", "mcp.json"),
+        JSON.stringify({
+          mcp: {
+            fixture: {
+              type: "local",
+              command: [process.execPath, mcpFixture],
+              enabled: true,
+              environment: {
+                FX_MCP_MODE: "mrtr_input_required",
+              },
+            },
+          },
+        }),
+      );
+      const command = [
+        `${JSON.stringify(FX_BIN)} mcp call mcp_fixture_echo '{"text":"hi"}' &`,
+        `sleep 1`,
+        `touch ${JSON.stringify(askStartedFile)}`,
+        `${askCommand("From bash?", ["ALPHA", "BETA"])}; echo "ASK_EXIT=$?"`,
+        `wait`,
+      ].join("\n");
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("tui_ask_mcp_race", "bash", { command }),
+        fakeGatewayFinalText("ASK_MCP_RACE_DONE"),
+      ]);
+      gateways.push(gateway);
+      const active = await launch(fixture, gateway, FX_BIN, { FX_TRACE_SCOPES: `${ASK_TRACE_SCOPES},mcp,worker` });
+
+      await active.sendText("Run concurrent MCP elicitation and ask.");
+      const firstPane = await active.waitForPane(
+        (pane) => pane.includes("MCP server fixture requests confirmed") || pane.includes("1) ALPHA"),
+        TIMEOUT,
+      );
+      if (firstPane.includes("MCP server fixture requests confirmed")) {
+        // Hold answering until the concurrent `fx tool ask` has started while elicitation holds the slot.
+        await active.waitForPane(() => existsSync(askStartedFile), TIMEOUT);
+      } else {
+        await active.waitForPane((pane) => pane.includes("Using Fixture to echo"), TIMEOUT);
+      }
+
+      let answeredConfirm = false;
+      let answeredReview = false;
+      let answeredAsk = false;
+      for (let step = 0; step < 4; step += 1) {
+        const pane = await active.waitForPane(
+          (text) =>
+            text.includes("ASK_MCP_RACE_DONE") ||
+            (!answeredConfirm && text.includes("MCP server fixture requests confirmed")) ||
+            (!answeredReview && text.includes("Current values:")) ||
+            (!answeredAsk && text.includes("1) ALPHA")),
+          TIMEOUT,
+        );
+        if (pane.includes("ASK_MCP_RACE_DONE")) break;
+        if (!answeredConfirm && pane.includes("MCP server fixture requests confirmed")) {
+          answeredConfirm = true;
+          await active.sendKeys("1");
+        } else if (!answeredReview && pane.includes("Current values:")) {
+          answeredReview = true;
+          await active.sendKeys("1");
+        } else if (!answeredAsk && pane.includes("1) ALPHA")) {
+          answeredAsk = true;
+          await active.sendLiteralText("1");
+        }
+      }
+      expect(answeredConfirm).toBe(true);
+      expect(answeredReview).toBe(true);
+      expect(answeredAsk).toBe(true);
+      await active.waitForText("ASK_MCP_RACE_DONE", TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      expect(gateway.requests).toHaveLength(2);
+      const output = toolResultText(gateway.requests[1]!.body, "tui_ask_mcp_race");
+      expect(output).toContain("continued after elicitation");
+      expect(output).toContain("ASK_EXIT=0");
+      expect(countOf(output, "ALPHA")).toBe(1);
+    },
+    60_000,
+  );
 });
 
 describe("TUI bash tty", () => {

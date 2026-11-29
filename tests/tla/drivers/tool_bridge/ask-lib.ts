@@ -35,8 +35,10 @@ const EVENT_OF: Record<string, string> = {
   Answer: "answer",
   Esc: "esc",
   Withdraw: "withdraw",
+  Timeout: "timeout",
 };
 const WITHOUT_REQUEST = new Set(["Run", "Yield", "Return", "Gone"]);
+const ENDS_REQUEST = new Set(["GiveUp", "Answer", "Esc", "Withdraw", "Timeout"]);
 
 export const EVENT_NAMES = Object.values(EVENT_OF);
 
@@ -59,7 +61,13 @@ export function eventFor(label: string, from: Vars, to: Vars): Input {
   const event = EVENT_OF[label];
   if (!event) throw new Error(`no harness event for model step ${label}`);
   if (WITHOUT_REQUEST.has(label)) return { event };
-  const changed = [0, 1].filter((k) => from.req[k] !== to.req[k]);
+  const indices = [0, 1, 2];
+  if (ENDS_REQUEST.has(label)) {
+    const ended = indices.filter((k) => from.req[k] !== "done" && to.req[k] === "done");
+    if (ended.length !== 1) throw new Error(`${label}: expected one request to end, found ${ended.length}`);
+    return { event, i: ended[0]! + 1 };
+  }
+  const changed = indices.filter((k) => from.req[k] !== to.req[k]);
   if (changed.length !== 1) throw new Error(`${label}: expected one request to change, found ${changed.length}`);
   return { event, i: changed[0]! + 1 };
 }
