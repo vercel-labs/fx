@@ -128,6 +128,13 @@ class ImportGraphTests(unittest.TestCase):
         )
         self.assertEqual(["a.zig", "b.zig", "c.zig", "d.zig", "e.zig"], list(import_targets(text)))
 
+    def test_an_import_text_inside_a_string_literal_is_not_a_call(self) -> None:
+        text = (
+            'const a = std.mem.eql(u8, "@import(", ")"); const b = @import("b.zig");\n'
+            'const c = "x @import(\\"no.zig\\")"; const d = \'"\'; const e = @import(\n    "e.zig",\n);\n'
+        )
+        self.assertEqual([(1, 1, "b.zig"), (2, 4, "e.zig")], [tuple(call) for call in reader.import_calls(text)])
+
     def test_char_literals_before_an_import(self) -> None:
         text = "\n".join(
             [

@@ -119,6 +119,14 @@ class BoundaryCheckTests(unittest.TestCase):
                 result = tree.check(module)
                 self.assertEqual(0, result.returncode, result.stderr)
 
+    def test_an_import_text_inside_a_string_is_not_an_import(self) -> None:
+        for module in MODULES:
+            with self.subTest(module=module):
+                tree = self.tree(f"string-{module}")
+                tree.write(f"src/core/{module}/plant.zig", 'const std = @import("std");\nconst same = std.mem.eql(u8, "@import(", ")");\n')
+                result = tree.check(module)
+                self.assertEqual(0, result.returncode, result.stderr)
+
     def test_an_import_past_the_door_over_several_lines_is_refused(self) -> None:
         for module, (_, door, _) in MODULES.items():
             with self.subTest(module=module):
