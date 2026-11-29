@@ -148,6 +148,8 @@ class ImportGraphTests(unittest.TestCase):
             "an open call and 100,000 comment lines": ("const a = @import(\n" + "    // a comment\n" * 100_000, []),
             "a call closed after 100,000 blank lines": ("const a = @import(\n" + "\n" * 100_000 + '"a.zig")\n', ["a.zig"]),
             "an open string and 100,000 blank lines": ('const a = @import("' + "a" * 10_000 + "\n" * 100_000, []),
+            "a string and 100,000 spaces with no end": ('const a = @import("a.zig"' + " " * 100_000 + "x\n", []),
+            "a string and a line of 100,000 spaces with no end": ('const a = @import("a.zig"\n' + " " * 100_000 + "x\n", []),
             "1,000 calls on one line": ('const a = @import("a.zig");' * 1_000 + "\n", ["a.zig"] * 1_000),
             "1,000 open calls on one line": ("@import(" * 1_000 + "\n", []),
         }
