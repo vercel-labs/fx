@@ -1095,3 +1095,86 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   await quit(current);
   expect(readFileSync(current.trace, "utf8")).toContain("menu closed and its query cleared reason=failed_prompt_restored menu=help query_bytes=0");
 }, TIMEOUT);
+
+/// The menus whose query box is the composer, each with the command that
+/// opens it and what shows while it is open. `/effort` and `/usage` have
+/// their own tests.
+const COMPOSER_MENUS: { menu: string; open: string; shown: (pane: string) => boolean }[] = [
+  { menu: "help", open: "/help", shown: (pane) => pane.includes("Commands ") },
+  { menu: "settings", open: "/settings", shown: (pane) => pane.includes("←→ change") },
+  { menu: "model", open: "/model", shown: (pane) => pane.includes("Models ") },
+  { menu: "skills", open: "/skills", shown: (pane) => pane.includes("Skills ") },
+  { menu: "sessions", open: "/resume", shown: (pane) => pane.includes("Sessions") },
+  { menu: "mcp", open: "/mcp", shown: (pane) => pane.includes("MCP servers") },
+];
+
+/// A demo skill for `/skills`, and a project MCP server for `/mcp` that
+/// waits for approval, so it never starts.
+function prepareComposerMenus(workspace: string): void {
+  const dir = join(workspace, ".agents", "skills", "demo");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "SKILL.md"), "---\nname: demo\ndescription: A skill for the menu test\n---\n\nbody\n");
+  writeFileSync(join(workspace, ".mcp.json"), JSON.stringify({ mcpServers: { proj: { command: "node", args: ["proj.js"] } } }));
+}
+
+test.skipIf(!tmuxAvailable())("Ctrl+C closes each menu that borrows the composer and clears its query, and a later Ctrl+C still arms the exit", async () => {
+  const current = await launch({ prepare: prepareComposerMenus });
+  const { session } = current;
+  // A saved turn gives /resume a session to list.
+  await session.sendText("hello");
+  await session.waitForText("ANSWER", 10_000);
+  await session.waitForComposer(10_000);
+  for (const { menu, open, shown } of COMPOSER_MENUS) {
+    await session.sendText(open);
+    await session.waitForPane(shown, 10_000);
+    await session.sendLiteral("zq");
+    await session.waitForPane((pane) => shown(pane) && /^┃ zq$/m.test(pane), 5_000);
+    await session.sendKeys("C-c");
+    try {
+      await session.waitForPane((pane) => !shown(pane) && /^┃ *$/m.test(pane), 5_000);
+    } catch (error) {
+      throw new Error(`Ctrl+C left the ${menu} menu open:\n${await session.capturePane()}`, { cause: error });
+    }
+    expect(await session.capturePane()).not.toContain("press ctrl+c again to exit");
+    expect(session.isAlive()).toBe(true);
+  }
+  // With no menu open, Ctrl+C arms the exit as before, and Ctrl+D on the
+  // empty composer exits.
+  await session.sendKeys("C-c");
+  await session.waitForText("press ctrl+c again to exit", 5_000);
+  await session.sendKeys("C-d");
+  expect(await session.waitForSessionEnd(10_000)).toBe(true);
+  current.gateway.stop();
+  shell = null;
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  const trace = readFileSync(current.trace, "utf8");
+  for (const { menu } of COMPOSER_MENUS) {
+    expect(trace).toContain(`menu closed and its query cleared reason=ctrl_c menu=${menu} query_bytes=2`);
+  }
+  expect(trace).not.toContain("draft cleared reason=ctrl_c");
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("Ctrl+D on an empty query closes each menu that borrows the composer instead of exiting fx", async () => {
+  const current = await launch({ prepare: prepareComposerMenus });
+  const { session } = current;
+  await session.sendText("hello");
+  await session.waitForText("ANSWER", 10_000);
+  await session.waitForComposer(10_000);
+  for (const { menu, open, shown } of COMPOSER_MENUS) {
+    await session.sendText(open);
+    await session.waitForPane(shown, 10_000);
+    await session.sendKeys("C-d");
+    try {
+      await session.waitForPane((pane) => !shown(pane) && /^┃ *$/m.test(pane), 5_000);
+    } catch (error) {
+      throw new Error(`Ctrl+D did not close the ${menu} menu (alive=${session.isAlive()}):\n${await session.capturePane()}`, { cause: error });
+    }
+    expect(session.isAlive()).toBe(true);
+  }
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+  const trace = readFileSync(current.trace, "utf8");
+  for (const { menu } of COMPOSER_MENUS) {
+    expect(trace).toContain(`menu closed and its query cleared reason=ctrl_d menu=${menu} query_bytes=0`);
+  }
+}, TIMEOUT);
