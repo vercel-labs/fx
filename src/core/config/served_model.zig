@@ -10,6 +10,11 @@ const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
+/// The topic that labels the served-model notice where a host shows it.
+/// `model` is the topic of the model-switch notice, and `effort` the effort
+/// one, so the served name gets its own label.
+pub const notice_topic = "served model";
+
 /// The name a reply carries, as a copy fx may save and show: terminal-safe
 /// and at most `types.model_call_text_max_bytes` long. A longer name is cut
 /// and ends with `...`. An empty reply names no model and returns null.

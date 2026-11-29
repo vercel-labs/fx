@@ -491,6 +491,8 @@ pub const FakeAgentRuntimeDeps = struct {
     /// Notices the core pushes as session notices, such as an effort the
     /// model does not offer. The CLI shows each one as a system notice.
     session_notices: std.ArrayList([]u8) = .empty,
+    /// The topic of each session notice, in the same order.
+    session_notice_topics: std.ArrayList([]u8) = .empty,
     interactive_notices: std.ArrayList(types.SemanticNotice) = .empty,
     context_notices: std.ArrayList([]u8) = .empty,
     route_recovery_statuses: std.ArrayList(types.RouteRecoveryStatus) = .empty,
@@ -780,6 +782,7 @@ pub const FakeAgentRuntimeDeps = struct {
         freeStringList(self.alloc, &self.assistant_sources);
         freeStringList(self.alloc, &self.system_notices);
         freeStringList(self.alloc, &self.session_notices);
+        freeStringList(self.alloc, &self.session_notice_topics);
         freeStringList(self.alloc, &self.restored_prompts);
         for (self.interactive_notices.items) |notice| types.freeSemanticNotice(self.alloc, notice);
         self.interactive_notices.deinit(self.alloc);
@@ -2023,8 +2026,9 @@ pub const FakeAgentRuntimeDeps = struct {
         try self.record("system_notice:{s}", .{text});
     }
 
-    fn sessionNotice(raw: *anyopaque, text: []const u8) !void {
+    fn sessionNotice(raw: *anyopaque, topic: []const u8, text: []const u8) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        try self.session_notice_topics.append(self.alloc, try self.alloc.dupe(u8, topic));
         try self.session_notices.append(self.alloc, try self.alloc.dupe(u8, text));
     }
 

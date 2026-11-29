@@ -4857,6 +4857,7 @@ test "processQueuedPrompt traces why stale controls are omitted" {
         "Effort stale-tier is not available for provider/no-live-controls, so it is not sent.",
         hooks.session_notices.items[0],
     );
+    try std.testing.expectEqualStrings("effort", hooks.session_notice_topics.items[0]);
 
     // A reachable catalog that simply lacks fast metadata stays quiet; the
     // notice is reserved for a catalog that failed outright.
@@ -5799,6 +5800,7 @@ test "a custom connection's reply naming another model reaches the session notic
         "requested model \"anthropic/claude-opus-4.6\", but the server answered with \"llama3\"",
         hooks.session_notices.items[0],
     );
+    try std.testing.expectEqualStrings("served model", hooks.session_notice_topics.items[0]);
     try std.testing.expectEqualStrings("llama3", hooks.model_calls.items[0].served_model.?);
 }
 

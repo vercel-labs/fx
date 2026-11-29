@@ -5270,7 +5270,7 @@ fn noteServedModel(deps: *const AgentRuntimeDeps, record: types.ModelCallRecord)
         return;
     };
     defer std.heap.c_allocator.free(text);
-    push(deps.ctx, text) catch |err| {
+    push(deps.ctx, served_model.notice_topic, text) catch |err| {
         debug_trace.logf("agent", "served model notice dropped err={s}", .{@errorName(err)});
     };
 }
@@ -9387,7 +9387,7 @@ fn processQueuedPromptLoop(
                         try overlay_arena.print("{s}{s}", .{ sentence, custom_effort_hint })
                     else
                         sentence;
-                    try push(deps.ctx, notice);
+                    try push(deps.ctx, "effort", notice);
                 }
             }
             // Fast drops silently when the catalog cannot confirm support.

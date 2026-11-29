@@ -4134,7 +4134,7 @@ fn primeModelCalls(ctx: *AskContext, calls: []const types.ModelCallRecord) !void
     }
 }
 
-fn pushSessionNotice(raw_ctx: *anyopaque, text: []const u8) !void {
+fn pushSessionNotice(raw_ctx: *anyopaque, _: []const u8, text: []const u8) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (!try ctx.session.claimContextNotice(ctx.alloc, text)) return;
     try pushSystemNotice(raw_ctx, text);
