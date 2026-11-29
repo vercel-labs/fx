@@ -343,10 +343,10 @@ fn scanScriptFolder(
 
     var it = session.dir.iterate();
     while (try it.next(session.io)) |entry| {
-        if (!fr.segment.mayBeRegularFile(entry.kind)) continue;
         if (fr.segment.parseSegmentName(entry.name)) |meta| {
             // A segment the summary counts is not live, even while its file remains.
             if (summary.skips(meta.instance, meta.index)) continue;
+            if (fr.segment.regularFileStat(session.dir, session.io, entry.name, entry.kind) == null) continue;
             const bytes = try fr.segment.readFileBounded(session.gpa, session.dir, session.io, entry.name, fr.segment.max_file_bytes);
             defer session.gpa.free(bytes);
 
@@ -439,16 +439,16 @@ fn writeScriptObservation(
     var total_overflowed: u64 = 0;
     var total_dropped: u64 = 0;
     for (segments.items) |seg| {
-        total_frames += seg.frames;
-        total_torn += seg.torn;
-        total_holes += seg.holes;
-        total_missing += seg.missing;
-        total_overflowed += seg.overflowed;
-        total_dropped += seg.dropped;
+        total_frames +|= seg.frames;
+        total_torn +|= seg.torn;
+        total_holes +|= seg.holes;
+        total_missing +|= seg.missing;
+        total_overflowed +|= seg.overflowed;
+        total_dropped +|= seg.dropped;
     }
 
     var total_gap_events: u64 = 0;
-    for (gaps.items) |g| total_gap_events += g.events;
+    for (gaps.items) |g| total_gap_events +|= g.events;
 
     const next_ready = next_index != null;
     const obs: ScriptObservation = .{
