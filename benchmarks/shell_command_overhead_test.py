@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import subprocess
 import tempfile
 import unittest
@@ -230,6 +231,26 @@ class ShellBenchmarkFilterTests(unittest.TestCase):
         for event in ("push", "schedule", "workflow_dispatch"):
             with self.subTest(event):
                 self.assert_decision(self.write("docs/guide.md"), run=True, event=event)
+
+    def test_the_job_fetches_the_base_and_gates_every_later_step(self) -> None:
+        workflow = BENCH_WORKFLOW.read_text(encoding="utf-8")
+        start = workflow.index("  shell-command-overhead:\n")
+        end = workflow.index("\n  libfx-ttft:\n", start)
+        steps = workflow[start:end].split("\n      - ")[1:]
+        checkout = steps[0]
+        # The step diffs the merge commit against its first parent, which a
+        # depth-1 checkout leaves out.
+        self.assertIn("uses: actions/checkout@v4", checkout)
+        self.assertIn("fetch-depth: 2", checkout)
+        self.assertIn("id: need", steps[1])
+        later = steps[2:]
+        self.assertGreater(len(later), 5)
+        for step in later:
+            name = step.splitlines()[0]
+            with self.subTest(name):
+                gate = re.search(r"^        if: (.+)$", step, re.MULTILINE)
+                self.assertIsNotNone(gate)
+                self.assertIn("steps.need.outputs.run == 'true'", gate.group(1))
 
     def test_a_git_failure_stops_the_step_without_a_decision(self) -> None:
         clone = self.root / "shallow"
