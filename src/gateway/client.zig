@@ -714,7 +714,7 @@ const max_gateway_json_bytes: usize = 16 * 1024 * 1024;
 /// std's zstd decoder asserts that its buffer holds a window and one block.
 const zstd_decompress_buffer_bytes: usize = std.compress.zstd.default_window_len + std.compress.zstd.block_size_max;
 
-/// The zstd decoder peeks up to 2048 bytes of FSE tables from its input, so 64 bytes fails with InputBufferUndersize. Matches decodeGatewayJsonBody.
+/// The zstd decoder peeks up to 2048 bytes of FSE tables from its input, so 64 bytes fails with InputBufferUndersize. Matches the transfer buffer in fetchGatewayJsonAtUrlCore.
 const zstd_transfer_buffer_bytes: usize = 64 * 1024;
 
 fn decodeGatewayJsonBody(
@@ -11783,16 +11783,12 @@ test "fetchWholeBodyOnOpenJob accepts a complete chunked answer whose Content-Le
     try std.testing.expectEqual(std.http.Status.ok, result.status);
 }
 
-test "fetchOnRequest decodes a zstd answer into the caller's writer" {
-    const alloc = std.testing.allocator;
-    // A raw-block zstd frame for {"data":[]}: magic, a single-segment header, then one last raw block.
-    const answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: zstd\r\nContent-Length: 20\r\nConnection: close\r\n\r\n" ++
-        "\x28\xb5\x2f\xfd\x20\x0b\x59\x00\x00{\"data\":[]}";
+fn fetchZstdLoopbackAnswer(alloc: std.mem.Allocator, answer: []const u8, out: *std.Io.Writer.Allocating) !std.http.Client.FetchResult {
     var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+    var finished = false;
+    errdefer if (!finished) server.abandon();
     const url = try server.url(alloc, "/v1/models");
     defer alloc.free(url);
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
     const options: std.http.Client.FetchOptions = .{
         .location = .{ .url = url },
         .method = .GET,
@@ -11805,8 +11801,19 @@ test "fetchOnRequest decodes a zstd answer into the caller's writer" {
     // std refuses a zstd answer unless the request itself accepts zstd; the Accept-Encoding header alone does not.
     opened.request.accept_encoding[@backingInt(std.http.ContentEncoding.zstd)] = true;
     const result = fetchOnRequest(&opened.request, options, false);
+    finished = true;
     try server.finish();
-    const fetched = try result;
+    return result;
+}
+
+test "fetchOnRequest decodes a zstd answer into the caller's writer" {
+    const alloc = std.testing.allocator;
+    // A raw-block zstd frame for {"data":[]}: magic, a single-segment header, then one last raw block.
+    const answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: zstd\r\nContent-Length: 20\r\nConnection: close\r\n\r\n" ++
+        "\x28\xb5\x2f\xfd\x20\x0b\x59\x00\x00{\"data\":[]}";
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    const fetched = try fetchZstdLoopbackAnswer(alloc, answer, &out);
     try std.testing.expectEqual(std.http.Status.ok, fetched.status);
     try std.testing.expectEqualStrings("{\"data\":[]}", out.written());
 }
@@ -11836,24 +11843,9 @@ test "fetchOnRequest decodes a multi-block zstd answer with FSE tables" {
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: zstd\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
         .{zstd_models_multiblock.len},
     ) ++ zstd_models_multiblock;
-    var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
-    const url = try server.url(alloc, "/v1/models");
-    defer alloc.free(url);
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    const options: std.http.Client.FetchOptions = .{
-        .location = .{ .url = url },
-        .method = .GET,
-        .headers = .{ .accept_encoding = .omit },
-        .redirect_behavior = .unhandled,
-        .response_writer = &out.writer,
-    };
-    var opened = try openRequestOnJob(fetchMethod(options), try fetchUri(options), fetchRequestOptions(options));
-    defer opened.deinit();
-    opened.request.accept_encoding[@backingInt(std.http.ContentEncoding.zstd)] = true;
-    const result = fetchOnRequest(&opened.request, options, false);
-    try server.finish();
-    const fetched = try result;
+    const fetched = try fetchZstdLoopbackAnswer(alloc, answer, &out);
     try std.testing.expectEqual(std.http.Status.ok, fetched.status);
 
     var expected: std.Io.Writer.Allocating = .init(alloc);
