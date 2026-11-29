@@ -133,6 +133,13 @@ const MUTANTS: Mutant[] = [
     expect: "ClosedNoStop",
   },
   {
+    id: "closed-cancel-resolves-request",
+    note: "a session/cancel from a client that closed the session leaves the turn but cancels the waiting request",
+    from: `    /\\ open[c] /\\ turn # None\n    /\\ IF Rules \\/ c = turn\n       THEN /\\ turn' = None`,
+    to: `    /\\ turn # None\n    /\\ IF Rules \\/ c = turn\n       THEN /\\ turn' = IF open[c] THEN None ELSE turn`,
+    expect: "ClosedNoStop",
+  },
+  {
     id: "close-keeps-turn",
     note: "the last client to close the session during a turn leaves the turn, and a request it waits for, in place",
     from: `LastDuringTurn(c) == turn # None /\\ \\A d \\in Conns \\ {c} : ~open[d]`,
