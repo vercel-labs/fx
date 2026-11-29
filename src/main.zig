@@ -5966,6 +5966,7 @@ test {
     _ = @import("core/slash_commands/command_router.zig");
     _ = @import("core/slash_commands/command_specs.zig");
     _ = @import("core/config/config_runtime.zig");
+    _ = @import("core/config/settings_keys.zig");
     _ = @import("core/config/settings_store.zig");
     _ = @import("core/config/settings_schema.zig");
     _ = @import("core/cli/cli_config.zig");
