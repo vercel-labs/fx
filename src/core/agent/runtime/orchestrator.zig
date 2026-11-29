@@ -5360,6 +5360,16 @@ const RouteBinds = struct {
     }
 };
 
+/// The model whose reasoning `provider`'s route binds in a raw turn fx's own
+/// summary kept in `history`, or null. A compaction of such a history
+/// summarizes every turn (`compactor.Request.fold_every_turn`), whether the
+/// next turn or `/compact` starts it.
+pub fn keptReasoningToRefold(arena: Allocator, provider: agent_stream_provider.Provider, history: []const types.HistoryTurn) !?[]const u8 {
+    const model = (try compactor.keptReasoningToRefold(arena, history, RouteBinds{ .provider = provider })) orelse return null;
+    compactor.traceLog(false, "kept turns after fx's summary hold reasoning that model={s} binds; fx compacts them first", .{model});
+    return model;
+}
+
 fn projectEmptyHistoryReplay(
     arena: Allocator,
     provider: agent_stream_provider.Provider,
@@ -8651,8 +8661,7 @@ fn processQueuedPromptLoop(
     // A session saved with raw turns after fx's own summary whose reasoning
     // the route binds compacts them all before its first request
     // (`tests/tla/compaction/ProviderCompaction.tla` Refold).
-    var refold_kept = try compactor.keptReasoningToRefold(arena, compaction_history, RouteBinds{ .provider = deps.agent_stream_provider });
-    if (refold_kept) |model| compactor.traceLog(false, "kept turns after fx's summary hold reasoning that model={s} binds; the turn compacts them first", .{model});
+    var refold_kept = try keptReasoningToRefold(arena, deps.agent_stream_provider, compaction_history);
     var compacted_suffix_len: usize = 0;
     // Where the named skills' note sits in `within_turn_suffix` (D95).
     var explicit_note_index = skills.explicit_note_index;
