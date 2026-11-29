@@ -3598,11 +3598,7 @@ fn pushEvent(raw_ctx: *anyopaque, event: WorkerEvent) !void {
             if (ctx.resolved_provider) |old| ctx.alloc.free(old);
             ctx.resolved_provider = try ctx.alloc.dupe(u8, slug);
         },
-        .model_call => |record| if (record.served_model) |served| {
-            noteServedModel(ctx, served) catch |err| {
-                debug_trace.logf("cli_ask", "served model kept dropped err={s}", .{@errorName(err)});
-            };
-        },
+        .model_call => |record| try noteServedModel(ctx, record.served_model),
         .turn_phase_update => |update| {
             if (ctx.presenter) |presenter| {
                 presenter.setThinking(update.phase == .thinking) catch |err| {
@@ -4105,10 +4101,11 @@ fn pushSystemNotice(raw_ctx: *anyopaque, text: []const u8) !void {
 }
 
 /// Keeps the model that answered in place of the requested one for
-/// `fx ask --json`. The person's notice comes from the agent's session
-/// notice path.
-fn noteServedModel(ctx: *AskContext, served: []const u8) !void {
-    const kept = try ctx.alloc.dupe(u8, served);
+/// `fx ask --json`. The last model call of the run decides: a call that
+/// matched the requested model clears what an earlier call kept. The
+/// person's notice comes from the agent's session notice path.
+fn noteServedModel(ctx: *AskContext, served: ?[]const u8) !void {
+    const kept: ?[]u8 = if (served) |name| try ctx.alloc.dupe(u8, name) else null;
     if (ctx.served_model) |old| ctx.alloc.free(old);
     ctx.served_model = kept;
 }

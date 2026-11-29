@@ -1798,6 +1798,39 @@ describe("served model on openai-chat-completions", () => {
       expect(result.stderr).not.toContain("\u001b");
     } finally { f.close(); }
   });
+
+  test("a reply naming another model of the same family is noticed", async () => {
+    const f = fixture(body => completion(`${body.model}-mini`, "local reply"));
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(JSON.parse(result.stdout).served_model).toBe("local-model-mini");
+      expect(occurrences(result.stderr, servedNotice("local-model", "local-model-mini"))).toBe(1);
+    } finally { f.close(); }
+  });
+
+  // The JSON names the model of the run's last model call only.
+  test.each([
+    ["a matching last call clears an earlier mismatch", "served-model-AAA", undefined],
+    ["a mismatched last call is reported after a matching one", undefined, "served-model-AAA"],
+  ])("served_model follows the last model call of a run: %s", async (_label, firstAnswer, lastAnswer) => {
+    let calls = 0;
+    const f = fixture(body => {
+      calls++;
+      const answer = calls === 1 ? firstAnswer ?? body.model : lastAnswer ?? body.model;
+      return calls === 1
+        ? toolCompletion(answer, "read_file", { path: "note.txt" })
+        : completion(answer, "read complete");
+    });
+    try {
+      writeFileSync(join(f.workspace, "note.txt"), "fixture contents");
+      const result = await runFx(["ask", "--json", "--no-save", "Read note.txt"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(f.requests).toHaveLength(2);
+      expect(JSON.parse(result.stdout).served_model).toBe(lastAnswer);
+      expect(occurrences(result.stderr, servedNotice("local-model", "served-model-AAA"))).toBe(1);
+    } finally { f.close(); }
+  }, 30000);
 });
 
 describe.each(OTHER_PROTOCOLS)("served model on $protocol", ({ protocol, fake }) => {
