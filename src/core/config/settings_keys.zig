@@ -455,6 +455,7 @@ test "a resource name is 1 to 100 bytes of letters, digits, dash, underscore, an
     for ([_][]const u8{ "a.b", ".a", "..." }) |good| {
         try std.testing.expect(fitsText(.resource_name, good));
     }
+    try std.testing.expectEqualStrings("^(?:[.]*[A-Za-z0-9_-][A-Za-z0-9._-]*|[.]{3,})$", resource_name_pattern);
     try std.testing.expect(fitsText(.any, ""));
     try std.testing.expect(fitsText(.any, "anything at all"));
 }
