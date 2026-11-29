@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const mcp_contract = @import("mcp_contract.zig");
+const url_authority = @import("../shared/url_authority.zig");
 
 /// Why `validateEndpoint` refuses a URL. Every caller refuses on any of them;
 /// the config reader names the reason in its skip note (`project_config.zig`).
@@ -27,6 +28,13 @@ pub const HeaderError = error{
 };
 
 pub fn validateEndpoint(url: []const u8) EndpointError!void {
+    try validateEndpointParts(url);
+    // `std.Uri.parse` takes some bracketed hosts that are no IPv6 literal; they come last, so a URL that was refused
+    // for another reason keeps that reason.
+    if (url_authority.bracketedAuthorityIsBad(url)) return error.InvalidEndpoint;
+}
+
+fn validateEndpointParts(url: []const u8) EndpointError!void {
     const uri = std.Uri.parse(url) catch return error.InvalidEndpoint;
     if (uri.user != null or uri.password != null) return error.EndpointHasCredentials;
     if (uri.fragment != null) return error.EndpointHasFragment;
@@ -60,6 +68,7 @@ pub fn validateOAuthResource(url: []const u8) error{InvalidOAuthResource}!void {
 /// An `oauth.client_metadata_url`: an HTTPS document with a path, and no
 /// credentials or fragment.
 pub fn validateClientMetadataUrl(url: []const u8) error{InvalidClientMetadataUrl}!void {
+    if (url_authority.bracketedAuthorityIsBad(url)) return error.InvalidClientMetadataUrl;
     const uri = std.Uri.parse(url) catch return error.InvalidClientMetadataUrl;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "https") or uri.host == null or
         uri.user != null or uri.password != null or uri.fragment != null)
@@ -179,6 +188,32 @@ test "an OAuth resource and client metadata URL follow fx's URL rules" {
     try std.testing.expectError(error.InvalidClientMetadataUrl, validateClientMetadataUrl("http://fx.example.com/client.json"));
     try std.testing.expectError(error.InvalidClientMetadataUrl, validateClientMetadataUrl("https://fx.example.com/"));
     try std.testing.expectError(error.InvalidClientMetadataUrl, validateClientMetadataUrl("https://fx.example.com/client.json#part"));
+}
+
+test "an endpoint, an OAuth resource and a client metadata URL refuse a bracketed host that is no IPv6 literal and a port" {
+    // `std.Uri.parse` takes each of these: it finds the last `]` and the last `:`, and reads the last as host `[::1]` and port 8080.
+    const refused = [_][]const u8{
+        "https://[]/mcp",                 "https://[]:443/mcp", "https://[::1]:foo]/mcp",
+        "https://[::1]::1]/mcp",          "https://[::1]]/mcp", "https://[::1]:80]/mcp",
+        "http://[::1]evil.test:8080/mcp", "https://[]:80/mcp",  "https://[::1]]:80/mcp",
+        "https://[::1]evil.test/mcp",     "https://[::1]:/mcp", "https://[::1]:65536/mcp",
+    };
+    for (refused) |url| {
+        std.testing.expectError(error.InvalidEndpoint, validateEndpoint(url)) catch |err| {
+            std.debug.print("url {s}\n", .{url});
+            return err;
+        };
+        try std.testing.expectError(error.InvalidOAuthResource, validateOAuthResource(url));
+    }
+    for ([_][]const u8{ "https://[]/client.json", "https://[::1]:foo]/client.json", "https://[::1]evil.test/client.json", "https://[::1]::1]/client.json" }) |url| {
+        try std.testing.expectError(error.InvalidClientMetadataUrl, validateClientMetadataUrl(url));
+    }
+    // A bracketed host with a port that `std.Uri` and `parseInt` read stays as it was.
+    for ([_][]const u8{ "https://[::1]/mcp", "https://[fe80::1]:443/mcp", "http://[::1]:8080/mcp", "http://[::1]/mcp", "https://[::1]:+80/mcp" }) |url| {
+        try validateEndpoint(url);
+        try validateOAuthResource(url);
+    }
+    try validateClientMetadataUrl("https://[::1]:8443/client.json");
 }
 
 test "MCP static headers reject malformed duplicate and protocol-owned names" {
