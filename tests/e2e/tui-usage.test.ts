@@ -652,6 +652,45 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
   );
 
   test(
+    "Ctrl+C that closes /usage disarms an exit armed before a shortcut opened it",
+    async () => {
+      const { home, env } = start("fx-tui-usage-ctrlc-armed-", { report: (from) => rows(from) });
+      const fxDir = join(home, ".fx");
+      mkdirSync(fxDir, { recursive: true });
+      writeFileSync(
+        join(fxDir, "settings.json"),
+        JSON.stringify({ session_titles: false, shortcuts: { "ctrl+f": "/usage" } }),
+      );
+      const tracePath = join(home, "trace.log");
+      session = await TmuxSession.create({
+        env: {
+          ...env,
+          AI_GATEWAY_API_KEY: "e2e-usage-key",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "input",
+        },
+      });
+      await session.waitForComposer(TIMEOUT);
+
+      await session.sendHexBytes(["03"]);
+      await session.waitForText("press ctrl+c again to exit", 5_000);
+      await session.sendHexBytes(["06"]);
+      await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
+
+      await session.sendHexBytes(["03"]);
+      const closed = await session.waitForPane(
+        (pane) => !pane.includes("Usage 2  today") && !pane.includes("press ctrl+c again to exit"),
+        5_000,
+      );
+      expect(closed).toContain("┃");
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("event=ctrl_c_exit_disarmed reason=usage_menu");
+      expect(trace).toContain("usage menu closed and its query cleared reason=ctrl_c ");
+    },
+    TIMEOUT,
+  );
+
+  test(
     "B1828 E1: Ctrl+C keeps /usage selection when opening detail with Enter",
     async () => {
       const { env } = start("fx-tui-usage-ctrlc-sel-", {

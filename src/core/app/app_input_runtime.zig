@@ -1839,9 +1839,11 @@ pub fn Runtime(comptime App: type) type {
         /// Ctrl+C under `/usage` clears a typed search first and keeps the
         /// selection; on an empty search it closes `/usage` and gives the
         /// draft back, as Ctrl+D and `/effort` do, instead of arming the exit
-        /// behind a menu that stays open.
+        /// behind a menu that stays open. The press is used up here, so it
+        /// also disarms an exit a shortcut opened `/usage` over.
         fn exitUsageMenuIfActive(app: *App) bool {
             if (!usageMenuActive(app)) return false;
+            disarmCtrlCExit(app, "usage_menu");
             const query = app.input_runtime.edit_state.input.items;
             if (query.len > 0 or app.input_runtime.entities.pasted_blocks.items.len > 0) {
                 const prev_name = app.input_runtime.usage_menu.selectedModelName(query);
@@ -8902,6 +8904,25 @@ test "U1: Ctrl+C under /usage clears search first, then closes /usage and restor
     try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 200);
     try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
     try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expect(!app.should_exit);
+}
+
+test "Ctrl+C that closes /usage also disarms an exit armed before /usage opened" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+
+    // A personal shortcut can open /usage while the exit hint is armed.
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
+    app.input_runtime.usage_menu.active = true;
+
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 150);
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
+    try std.testing.expect(!app.should_exit);
+
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 200);
     try std.testing.expect(!app.should_exit);
 }
 
