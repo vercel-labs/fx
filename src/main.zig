@@ -713,6 +713,7 @@ const App = struct {
     /// A setting change waiting for its ConfigChange hooks (app_hook_gate_runtime.zig).
     hook_gate: app_hook_gate_runtime.State = .{},
     mods: if (build_options.libfx) struct {} else app_mods_runtime.State = .{},
+    theme_source: @import("core/shared/theme.zig").PinnedSource = .{},
     /// The profiles `/launch` completes.
     launch_completion: app_profile_runtime.LaunchCompletion = .{},
     skills: skill_runtime.Runtime = .{},
@@ -1198,7 +1199,10 @@ const App = struct {
         self.auth.deinit(self.alloc);
         shutdown_trace.mark("credentials_saved");
         self.mcp.deinitForProcessExit();
-        if (comptime !build_options.libfx) self.mods.deinit();
+        if (comptime !build_options.libfx) {
+            self.mods.deinit();
+            self.theme_source.deinit(self.alloc);
+        }
         shutdown_trace.mark("mcp_children_terminated");
         self.hook_gate.deinit();
         self.hook_job.deinit();
@@ -1301,7 +1305,10 @@ const App = struct {
         self.hook_job.deinit();
         shutdown_trace.mark("hook_job_joined");
         self.mcp.deinit();
-        if (comptime !build_options.libfx) self.mods.deinit();
+        if (comptime !build_options.libfx) {
+            self.mods.deinit();
+            self.theme_source.deinit(self.alloc);
+        }
         shutdown_trace.mark("mcp_deinit");
         self.launch_completion.deinit();
         self.skills.deinit(std.heap.c_allocator);
@@ -2204,6 +2211,20 @@ const App = struct {
     pub fn takeModNotices(self: *App) if (build_options.libfx) []struct { text: []u8, warning: bool } else []app_mods_runtime.ModNotice {
         if (comptime build_options.libfx or !host_profile.mods) return &.{};
         return self.mods.takeNotices();
+    }
+
+    pub fn takeModSkillsRefresh(self: *App) bool {
+        if (comptime build_options.libfx or !host_profile.mods) return false;
+        return self.mods.takeSkillsRefresh();
+    }
+
+    pub fn takeModMcpReload(self: *App) bool {
+        if (comptime build_options.libfx or !host_profile.mods) return false;
+        return self.mods.takeMcpReload();
+    }
+
+    pub fn requestMcpHostReload(self: *App) void {
+        self.mcp.requestHostReload();
     }
 
     pub fn refreshMcpCompletion(self: *App) void {
@@ -3661,9 +3682,9 @@ const App = struct {
         if (try app_commands.Handlers(App).collectInfoPanelFacts(self)) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
+        if (comptime !build_options.libfx) try app_commands.Handlers(App).collectModFacts(self);
         try app_commands.Handlers(App).collectMcpHostFacts(self, self.screenAgent());
         try app_commands.Handlers(App).collectHookVerbFacts(self);
-        if (comptime !build_options.libfx) try app_commands.Handlers(App).collectModFacts(self);
         if (self.launch_completion.refresh(self.alloc, self.input_runtime.edit_state.input.items, io_mod.homeDir(), self.workspace_root, self.instances.seed.launchDefaults())) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
@@ -6006,6 +6027,8 @@ test {
     _ = @import("core/auth/command_helper.zig");
     _ = @import("core/auth/command_auth.zig");
     _ = @import("core/mods/manifest.zig");
+    _ = @import("core/mods/mod_pins.zig");
+    _ = @import("core/mods/pins.zig");
     _ = @import("core/mods/source.zig");
     _ = @import("core/mods/mods.zig");
     _ = @import("core/mods/verbs.zig");
@@ -6126,6 +6149,7 @@ test {
     _ = @import("core/auth/subscription_session.zig");
     _ = @import("core/auth/browser_callback.zig");
     _ = @import("core/shared/testing_allocator.zig");
+    _ = @import("core/shared/testing_threads.zig");
     _ = @import("core/workspace/file_index.zig");
     _ = @import("core/workspace/workspace_capture.zig");
     _ = @import("core/workspace/capture_store.zig");
@@ -7122,6 +7146,31 @@ test "main's failed prompt on screen leaves a draft its history browsing set asi
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "event=restore_failed_prompt_skipped reason=composer_occupied prompt_bytes=18") != null);
     try std.testing.expect(std.mem.find(u8, trace, "main failed prompt") == null);
+}
+
+test "main's failed prompt over /usage leaves a draft its history browsing set aside for Down" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+
+    try app.input_runtime.composer_history.installTextEntries(alloc, &.{"history entry"});
+    try app.input_runtime.insertionState().insertSlice(alloc, "kept draft", .preserve);
+    try input_completion_runtime.CompletionRuntime(App).navigatePromptHistory(&app, &app.main_agent, -1);
+    try app.input_runtime.textReplacementState().replace(alloc, "");
+    // A personal shortcut opens /usage over the empty composer.
+    app.input_runtime.stashUsageDraft();
+    app.input_runtime.usage_menu.active = true;
+
+    try failPromptOnScreen(&app, "main failed prompt");
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+
+    try input_completion_runtime.CompletionRuntime(App).navigatePromptHistory(&app, &app.main_agent, 1);
+    try std.testing.expectEqualStrings("kept draft", app.input_runtime.edit_state.input.items);
 }
 
 test "main's failed prompt on screen drops a separator left pending from before" {
@@ -11261,6 +11310,30 @@ test "the agent list holds the composer as its search, so a typed $ opens no ski
 
     try std.testing.expect(App.AgentsAppRuntime.menuActive(&app));
     try std.testing.expect(!app.skills.menu.active);
+}
+
+test "Ctrl+C that closes the agent list ends an exit armed before the list opened" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    _ = try addTestChildAgent(&app, "first");
+    try App.AgentsAppRuntime.openMenu(&app);
+    // The list can open while the exit hint shows.
+    app.input_runtime.gestures.ctrl_c_exit_armed_ms = io_mod.milliTimestamp();
+
+    try sendTerminalBytes(&app, "\x03");
+    try std.testing.expect(!App.AgentsAppRuntime.menuActive(&app));
+    try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
+    try std.testing.expect(!app.should_exit);
+
+    try sendTerminalBytes(&app, "\x03");
+    try std.testing.expect(!app.should_exit);
 }
 
 test "wait card: the Enter after Change model reaches the /model picker the card opened" {

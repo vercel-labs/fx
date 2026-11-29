@@ -59,6 +59,12 @@ pub fn shutdown(state: *State) Plan {
     return .stop_run;
 }
 
+/// ConfiguredAuth.tla Collect. A woken request takes the token its connection
+/// holds only while that token is not marked expired. Otherwise it plans again.
+pub fn deliverable(state: *const State, has_token: bool) bool {
+    return has_token and state.cached != 0 and !state.cached_expired;
+}
+
 /// ConfiguredAuth.tla HelperPrints.
 pub fn printed(state: *State) Plan {
     if (!state.running) return .none;

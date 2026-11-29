@@ -11,6 +11,7 @@ const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const model_provider = @import("../config/model_provider.zig");
 const credential_authority = @import("../auth/credential_authority.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
+const request_deadlines = @import("../../gateway/request_deadlines.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -159,10 +160,74 @@ pub const NetworkFailureEvidence = struct {
     delivery: DeliveryCertainty.State,
 };
 
+/// A wait that a custom connection's own bound ended, and the bound that
+/// applied. `connection` is the connection's name in settings and is borrowed
+/// only until the attempt's failure is handled.
+pub const ExpiredWait = struct {
+    wait: request_deadlines.Wait,
+    connection: []const u8,
+    bound_ms: u64,
+};
+
 pub const AttemptEvidence = struct {
     provider_admitted: bool = false,
     network_failure: ?NetworkFailureEvidence = null,
+    expired_wait: ?ExpiredWait = null,
 };
+
+/// The words that name the connection, the bound, and the setting to raise,
+/// written to `buf`: the retry status shows them, and the failure text
+/// starts with them. Null for a wait that has no such words yet, and when
+/// they do not fit `buf`. A connection's name holds only letters, digits,
+/// `_`, and `-` (`configured_provider.validate_id`), so they are
+/// terminal-safe.
+pub fn expiredWaitCause(buf: []u8, expired: ExpiredWait) ?[]const u8 {
+    if (expired.wait != .awaiting_head) return null;
+    var bound_buf: [32]u8 = undefined;
+    const bound = if (expired.bound_ms % 1000 == 0)
+        std.mem.print(&bound_buf, "{d} s", .{expired.bound_ms / 1000}) catch return null
+    else
+        std.mem.print(&bound_buf, "{d} ms", .{expired.bound_ms}) catch return null;
+    return std.mem.print(
+        buf,
+        "{s} did not send a first response within {s}; raise {s}",
+        .{ expired.connection, bound, expired.wait.setting() },
+    ) catch null;
+}
+
+/// The failure text: `expiredWaitCause` and where the setting lives. Null
+/// when `expiredWaitCause` is, so the caller falls back to the error's own
+/// name.
+pub fn expiredWaitDiagnostic(expired: ExpiredWait) ?types.ModelFailureDiagnostic {
+    var cause_buf: [types.ModelFailureDiagnostic.max_bytes]u8 = undefined;
+    const cause = expiredWaitCause(&cause_buf, expired) orelse return null;
+    var text_buf: [types.ModelFailureDiagnostic.max_bytes]u8 = undefined;
+    const text = std.mem.print(&text_buf, "{s} for this connection in settings", .{cause}) catch return null;
+    return types.ModelFailureDiagnostic.init(text);
+}
+
+test "the retry status and the failure text name a first response that ran out in the same words" {
+    const expired: ExpiredWait = .{ .wait = .awaiting_head, .connection = "local", .bound_ms = 120_000 };
+    var cause_buf: [types.ModelFailureDiagnostic.max_bytes]u8 = undefined;
+    const cause = expiredWaitCause(&cause_buf, expired) orelse return error.TestExpectedNamedWait;
+    try std.testing.expectEqualStrings("local did not send a first response within 120 s; raise timeouts.first_response_ms", cause);
+    const failure = expiredWaitDiagnostic(expired) orelse return error.TestExpectedNamedWait;
+    try std.testing.expect(std.mem.startsWith(u8, failure.view(), cause));
+
+    var small_buf: [16]u8 = undefined;
+    try std.testing.expect(expiredWaitCause(&small_buf, expired) == null);
+    try std.testing.expect(expiredWaitCause(&cause_buf, .{ .wait = .streaming, .connection = "local", .bound_ms = 30_000 }) == null);
+}
+
+test "a connection whose first response ran out is named with its setting and bound" {
+    const default_bound = expiredWaitDiagnostic(.{ .wait = .awaiting_head, .connection = "local", .bound_ms = 120_000 }) orelse return error.TestExpectedNamedWait;
+    try std.testing.expectEqualStrings("local did not send a first response within 120 s; raise timeouts.first_response_ms for this connection in settings", default_bound.view());
+
+    const user_bound = expiredWaitDiagnostic(.{ .wait = .awaiting_head, .connection = "ollama", .bound_ms = 500 }) orelse return error.TestExpectedNamedWait;
+    try std.testing.expectEqualStrings("ollama did not send a first response within 500 ms; raise timeouts.first_response_ms for this connection in settings", user_bound.view());
+
+    try std.testing.expect(expiredWaitDiagnostic(.{ .wait = .connecting, .connection = "local", .bound_ms = 30_000 }) == null);
+}
 
 /// Gives a cooperative single-threaded host a chance to publish UI and runtime
 /// state while provider transport remains pending.
@@ -541,6 +606,11 @@ pub const Completed = struct {
 pub const Failure = struct {
     kind: FailureKind,
     daily_limit: bool = false,
+    /// No request on this credential can work until the person changes the
+    /// account or credential, as `detail` says, such as a plan the account
+    /// lacks. A wait to resend cannot help and would block the `/provider`
+    /// switch that fixes it, so the turn ends on the provider's message.
+    needs_account_change: bool = false,
     detail: ?[]u8 = null,
     interactive_detail: ?[]u8 = null,
     diagnostics: FailureDiagnostics = .{},

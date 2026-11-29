@@ -5552,6 +5552,7 @@ fn needsUserFailureKind(
     failure: agent_stream_provider.Failure,
     credential_source: ?types.CredentialSource,
 ) ?runtime_request_recovery.Failure.Kind {
+    if (failure.needs_account_change) return null;
     if (failure.daily_limit) return .daily_limit;
     if (failure.kind == .quota_exhausted or
         gateway_error_format.namesOutOfCredits(alloc, failure.detail orelse ""))
@@ -5626,7 +5627,8 @@ fn httpFailureDetail(
 }
 
 /// Shows the provider's reason in the transcript while a request waits for
-/// the user, since the status line holds what the user can do. The CLI and ACP keep the codes inline.
+/// the user, since the status line holds what the user can do, or when a
+/// failure the account must fix ends the turn. The CLI and ACP keep the codes inline.
 fn pushWaitingHttpFailureReason(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -10015,7 +10017,11 @@ fn processQueuedPromptLoop(
                 else
                     false;
                 // Its name says nothing; /trace has the errno (`os_errors.zig`).
-                const failure_diagnostic = types.ModelFailureDiagnostic.init(if (unnamed_os_error) "OS error, see /trace" else @errorName(err));
+                const named_wait = if (gateway_attempt_evidence.expired_wait) |expired| agent_stream_provider.expiredWaitDiagnostic(expired) else null;
+                const failure_diagnostic = named_wait orelse types.ModelFailureDiagnostic.init(if (unnamed_os_error) "OS error, see /trace" else @errorName(err));
+                // The retry status names the wait in the same words.
+                var cause_text_buf: [runtime_request_recovery.max_cause_text_bytes]u8 = undefined;
+                const cause_text = if (gateway_attempt_evidence.expired_wait) |expired| agent_stream_provider.expiredWaitCause(&cause_text_buf, expired) else null;
                 const failure_tool_evidence = settledAttemptToolEvidence(
                     deps.tool_registry,
                     preserved_tool_evidence,
@@ -10091,7 +10097,7 @@ fn processQueuedPromptLoop(
                 );
                 var delay_completed = true;
                 if (will_auto_retry) {
-                    _ = try request_recovery.failed(.{ .kind = failure_kind.? });
+                    _ = try request_recovery.failed(.{ .kind = failure_kind.?, .cause_text = cause_text });
                     if (!request_recovery.budgetExhausted()) {
                         delay_completed = try request_recovery.waitForSend() != null;
                     }
@@ -10569,6 +10575,15 @@ fn processQueuedPromptLoop(
             if (response_failure) |failure| if (request_recovery.canAskUser() and
                 !config.cancel_flag.load(.seq_cst))
             {
+                // A failure the account must fix ends the turn without a wait
+                // (`needsUserFailureKind`). The root view shows its reason as
+                // a waiting request does, so its link stays whole; a
+                // subagent's goes through `push_http_error`, which tells its
+                // parent why it failed.
+                if (failure.needs_account_change and config.origin == .root and deps.push_interactive_notice != null) {
+                    try pushWaitingHttpFailureReason(deps, arena, failure, job, request_capabilities);
+                    http_failure_notice_shown = true;
+                }
                 if (needsUserFailureKind(arena, failure, job.credential_source)) |kind| {
                     // The provider's reason stays visible while fx waits, and
                     // after Esc, so the user knows what to change. A wait for
