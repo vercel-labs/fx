@@ -5,6 +5,7 @@ const tool_provider = @import("../../core/subagent/tool_provider.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -519,6 +520,34 @@ test "decode accepts the seven actions and nothing else" {
     try expectDecodeFailure("{\"request\":{\"action\":\"run\",\"task\":\"do it\"}}", "invalid_enum");
     try expectDecodeFailure("{\"request\":{\"action\":\"stop\",\"child_id\":\"01J00000000000000000000000\"}}", "unknown_field");
     try expectDecodeFailure("{\"request\":{\"action\":\"cancel\",\"child_id\":\"01J00000000000000000000000\"}}", "invalid_enum");
+}
+
+test "decode parses in the scratch allocator and leaves only the request in the turn" {
+    const line = "line\n";
+    const line_count = 32 * 1024 / line.len;
+    var args: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer args.deinit();
+    try args.writer.writeAll("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"");
+    for (0..line_count) |_| try args.writer.writeAll("line\\n");
+    try args.writer.writeAll("\"}");
+
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const decoded = try decode(.{
+        .allocator = turn.allocator(),
+        .scratch_allocator = std.testing.allocator,
+    }, args.written());
+    const input = switch (decoded) {
+        .input => |value| value,
+        .failure => return error.TestUnexpectedResult,
+    };
+    defer input.deinit(turn.allocator());
+    const message = input.as(Input).request.message.message;
+    try std.testing.expectEqual(line_count, std.mem.count(u8, message, line));
+    try std.testing.expectEqual(line_count * line.len, message.len);
+    // The turn keeps the validated request, one copy of the message. The
+    // parse of the arguments, another copy, went back when decode returned.
+    try std.testing.expect(turn.requested_bytes < message.len + 4096);
 }
 
 fn expectCorrection(args_json: []const u8, code: []const u8, correction: []const u8) !void {
