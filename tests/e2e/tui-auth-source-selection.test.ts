@@ -10834,7 +10834,15 @@ tmuxTest("provider preparation resumes a held prompt after explicit provider ret
   try {
     writeSeededChatGptLogin(home, chatgptOauth.accessToken);
     const trace = join(home, "trace.log");
-    session = await startFx(home, stderrPath, gateway, undefined, trace, { ...chatgptOauth.env, FX_MODEL: undefined, FX_SOUND: "0", FX_TRACE_SCOPES: "auth,provider,input,prompt" });
+    const traceDir = join(home, "tmp");
+    mkdirSync(traceDir, { recursive: true });
+    session = await startFx(home, stderrPath, gateway, undefined, trace, {
+      ...chatgptOauth.env,
+      FX_MODEL: undefined,
+      FX_SOUND: "0",
+      FX_TRACE_SCOPES: "auth,provider,input,prompt",
+      TMPDIR: traceDir,
+    });
     await session.waitForComposer(TIMEOUT);
     await openProviderPicker(session);
     await session.sendLiteral("codex");
@@ -10852,6 +10860,22 @@ tmuxTest("provider preparation resumes a held prompt after explicit provider ret
     expect(requests).toHaveLength(1);
     expect(requests[0]!.body).toContain("Retain this prompt across the explicit provider retry.");
     expect(gateway.requests).toHaveLength(0);
+
+    // /trace says the failed preparation held the prompt for a sign-in, and
+    // that the same turn went on after the retry.
+    await session.waitForComposer(TIMEOUT);
+    const before = new Set(traceReportNames(traceDir));
+    await session.sendText("/trace");
+    const report = await waitForNewTraceReport(traceDir, before);
+    const prompts = report.all("sign_in_event").filter((record) => record.event === "prompt");
+    const held = prompts.filter((record) => String(record.detail).startsWith("outcome=waits_for_sign_in screen=main turn_id="));
+    expect(held).toHaveLength(1);
+    expect(held[0]!.failed).toBe(true);
+    const turn = String(held[0]!.detail).match(/turn_id=(\d+)/)![1];
+    const resumed = prompts.find((record) => String(record.detail).startsWith(`outcome=resumed screen=main turn_id=${turn} `));
+    expect(resumed).toBeDefined();
+    expect(Number(resumed!.sequence)).toBeGreaterThan(Number(held[0]!.sequence));
+    expect(report.all("failed_sign_in_event").some((record) => record.detail === held[0]!.detail)).toBe(true);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   } finally { release(); }
 }, TIMEOUT);
