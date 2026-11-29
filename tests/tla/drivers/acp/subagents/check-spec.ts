@@ -279,6 +279,21 @@ const MUTANTS: Mutant[] = [
     edits: [{ from: String.raw`childTurns' = childTurns + Cardinality({k \in running : waiting[k] > 0})`, to: String.raw`childTurns' = childTurns` }],
     expect: "SteerRunsNext",
   },
+  {
+    id: "history-after-loaded",
+    note: "a reload sends a child's history after the loaded response, so the client hears it after the freshness boundary",
+    edits: [
+      {
+        from: String.raw`replay(k) == ToClient(<<Msg("announce", k, 0), Work(k)>>)`,
+        to: String.raw`replay(k) == ToClient(<<Msg("announce", k, 0)>>)`,
+      },
+      {
+        from: String.raw`after == Cat([i \in 1..Len(ordered) |-> asksOut(ordered[i])])`,
+        to: String.raw`after == Cat([i \in 1..Len(ordered) |-> ToClient(<<Work(ordered[i])>>) \o asksOut(ordered[i])])`,
+      },
+    ],
+    expect: "ReplayHasHistory",
+  },
 ];
 
 const SPEC_FILES = ["AcpSubagents.tla", "MCAcpSubagents.tla", "MCAcpSubagents.cfg"];
