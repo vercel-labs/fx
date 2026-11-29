@@ -48,8 +48,6 @@ const input_submit_runtime = @import("core/app/input_submit_runtime.zig");
 const core_input_runtime = @import("core/input/runtime.zig");
 const app_bootstrap_runtime = @import("core/app/app_bootstrap_runtime.zig");
 const sandbox_policy = @import("core/runner/runner.zig");
-const app_trust_runtime = @import("core/app/app_trust_runtime.zig");
-const workspace_trust = @import("core/workspace_trust/workspace_trust.zig");
 const rex_rename = @import("core/rex_rename/rex_rename.zig");
 const app_notification_runtime = @import("core/app/app_notification_runtime.zig");
 const app_permission_runtime = @import("core/app/app_permission_runtime.zig");
@@ -589,8 +587,6 @@ const App = struct {
         app_oauth_transport,
         app_secret_store,
     ),
-    /// Folder access gate state; `Gate` owns its state and `app_trust_runtime` owns the app glue.
-    trust: workspace_trust.gate.Gate = .{},
     /// Names the Rex session after the main chat's title, in a Rex tab.
     rex_rename: rex_rename.Renamer = .{},
     provider_selection: provider_runtime.Runtime = provider_runtime.Runtime.init(std.heap.c_allocator),
@@ -1163,7 +1159,6 @@ const App = struct {
 
         // Waits for an in-flight API key or credential save to land.
         self.auth.deinit(self.alloc);
-        self.trust.deinit(self.alloc);
         shutdown_trace.mark("credentials_saved");
         self.mcp.deinitForProcessExit();
         shutdown_trace.mark("mcp_children_terminated");
@@ -1270,7 +1265,6 @@ const App = struct {
         self.lifecycle_runtime.deinit();
 
         self.auth.deinit(self.alloc);
-        self.trust.deinit(self.alloc);
         WorkspaceAppRuntime.deinit(self);
         self.workspace_identity.deinit(self.alloc);
         if (self.workspace_root.len > 0) self.alloc.free(self.workspace_root);
@@ -2135,6 +2129,10 @@ const App = struct {
         return self.mcp.takeHostNotices();
     }
 
+    pub fn takeStartupTrustNotice(self: *App) Allocator.Error!?[]const u8 {
+        return self.mcp.takeStartupTrustNotice(self.alloc, self.workspace_root);
+    }
+
     pub fn refreshMcpCompletion(self: *App) void {
         self.mcp.refreshCompletion();
     }
@@ -2186,7 +2184,7 @@ const App = struct {
         self.mcp.signInAfterAdd();
     }
 
-    fn refreshMcpHostFromFiles(self: *App, agent: *agents.Agent) bool {
+    pub fn refreshMcpHostFromFiles(self: *App, agent: *agents.Agent) bool {
         return self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.toolRegistry(agent), .files);
     }
 
@@ -5828,11 +5826,8 @@ test {
     _ = @import("core/mcp/tool_lookup.zig");
     _ = @import("core/recovery/recovery.zig");
     _ = @import("core/flight_recorder/flight_recorder.zig");
-    _ = @import("core/workspace_trust/workspace_trust.zig");
     _ = @import("core/rex_rename/rex_rename.zig");
-    _ = @import("core/app/app_trust_runtime.zig");
     _ = @import("core/app/personal_shortcut_runtime.zig");
-    _ = @import("ui/footer/trust_prompt_ui.zig");
     _ = @import("core/quiesce/quiesce.zig");
     _ = @import("napi_fetch_state.zig");
     _ = @import("core/config/model_provider.zig");
@@ -6014,6 +6009,7 @@ test {
     _ = @import("core/execution/command_runner.zig");
     _ = @import("core/permissions/direct_command.zig");
     _ = @import("core/permissions/auto_classifier.zig");
+    _ = @import("core/permissions/review_record.zig");
     _ = @import("core/permissions/command_admission.zig");
     _ = @import("core/mcp/tool_result.zig");
     _ = @import("core/mcp/tool_search.zig");

@@ -5087,6 +5087,8 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
             { id: "ended_again_cut", agent: "cut", message: "ENDED_AGAIN start over" },
           ]);
         }
+        // The prompt a fork test sends after the three ended, to fork before it.
+        if (latestUserText(body).includes("SWITCH_USER fork before this")) return text("main_fork_point", "ENDED_MAIN_FORK_POINT");
         unexpectedMainReplies += 1;
         return text("main_unexpected", "ENDED_MAIN_UNEXPECTED");
       }, async (session, context) => {
@@ -5389,11 +5391,19 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await stopCut(session);
         await showAgent(session, "main");
         await session.waitForComposer(15_000);
+        // /fork lists only the user's prompts, not the reports' turns (D103),
+        // so fork before a prompt sent after the three ended.
+        await session.sendText("SWITCH_USER fork before this");
+        await session.waitForPane((pane) => pane.includes("ENDED_MAIN_FORK_POINT") && turnSettled(pane), 30_000);
+        await session.waitForComposer(15_000);
         await session.sendText("/fork");
         await session.waitForPane((pane) => pane.includes("enter fork"), 15_000);
         await session.sendKeys("Enter");
-        await session.waitForPane((pane) => !pane.includes("enter fork"), 15_000);
-        await session.waitForComposer(30_000);
+        await session.waitForPane((pane) => pane.includes("Bring 3 subagents into the fork?"), 15_000);
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => pane.includes("session forked"), 30_000);
+        // The fork puts the prompt it was made before back in the composer (D58).
+        await session.waitForPane((pane) => /^┃ SWITCH_USER fork before this\s*$/m.test(pane), 30_000);
         await session.sendKeys("C-x");
         const list = await session.waitForPane((pane) => pane.includes(LIST_HINT) && subagentRow("broken").test(pane)
           && subagentRow("cut").test(pane) && subagentRow("fine").test(pane), 30_000);
