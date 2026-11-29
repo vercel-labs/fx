@@ -473,8 +473,10 @@ pub fn PasteEditRuntime(comptime App: type) type {
             if (comptime @hasField(App, "model_cache")) {
                 if (app.model_cache.menu.active) return true;
             }
-            if (comptime @hasDecl(App, "mcpHostMenuKey")) {
-                if (app.mcp.hostMenuActive()) return true;
+            if (comptime @hasField(App, "mcp")) {
+                if (comptime @hasDecl(@TypeOf(app.mcp), "hostMenuActive")) {
+                    if (app.mcp.hostMenuActive()) return true;
+                }
             }
             if (comptime @hasField(App, "skills")) {
                 if (app.skills.menu.active and !app.skills.menu.origin.isMention()) return true;

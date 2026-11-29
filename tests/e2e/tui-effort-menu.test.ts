@@ -1371,39 +1371,8 @@ test.skipIf(!tmuxAvailable())("Right on /provider codex opens no picker under /e
     await quit(current);
   }
   {
-    const root = mkdtempSync(join(tmpdir(), "fx-right-agent-list-"));
-    roots.push(root);
-    const home = join(root, "home");
-    const workspace = join(root, "workspace");
-    mkdirSync(home);
-    mkdirSync(workspace);
-    const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("ANSWER"), {
-      models: () => catalog,
-    });
-    const stderrPath = join(root, "stderr.log");
-    const session = await TmuxSession.create({
-      cmd: `${FX_BIN} --instances 2`,
-      cwd: workspace,
-      stderrPath,
-      isolated: true,
-      width: 80,
-      height: 24,
-      env: {
-        HOME: home,
-        AI_GATEWAY_API_KEY: "effort-menu-key",
-        VERCEL_OIDC_TOKEN: undefined,
-        FX_MODEL: MODEL,
-        FX_GATEWAY_BASE_URL: gateway.baseUrl,
-        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
-        FX_SOUND: "0",
-        FX_AUTO_UPGRADE: "0",
-        FX_DISABLE_KEYCHAIN: "1",
-        FX_PERMISSION_MODE: "auto",
-      },
-    });
-    shell = { session, gateway, root, home, tape: join(root, "unused.fxtape"), trace: join(root, "unused.trace"), stderrPath };
-    await session.waitForComposer(10_000);
+    const current = await launch({ args: "--instances 2" });
+    const { session } = current;
     await session.sendHexBytes(["18"]);
     await session.waitForText("Agents 2", 5_000);
     await session.sendLiteral("/provider codex");
@@ -1419,7 +1388,59 @@ test.skipIf(!tmuxAvailable())("Right on /provider codex opens no picker under /e
     await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
     await session.sendKeys("Escape");
     await session.waitForPane((pane) => !pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
-    expect(readFileSync(stderrPath, "utf8")).toBe("");
-    await quit(shell);
+    expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+    await quit(current);
   }
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("/mcp filter stays literal on inline slash text, Tab, and @file queries", async () => {
+  const current = await launch({
+    prepare: (workspace) => {
+      prepareComposerMenus(workspace);
+      writeFileSync(join(workspace, "mcp-filter-note.txt"), "hello\n");
+    },
+  });
+  const { session } = current;
+  const composerLine = (pane: string) => pane.split("\n").find((line) => line.startsWith("┃")) ?? "";
+  await session.sendText("/mcp");
+  await session.waitForPane((pane) => pane.includes("MCP servers"), 10_000);
+  await session.sendLiteral("explain /he");
+  const typed = await session.waitForPane(
+    (pane) => pane.includes("MCP servers") && /^┃ explain \/he$/m.test(pane),
+    5_000,
+  );
+  expect(composerLine(typed)).toBe("┃ explain /he");
+
+  await session.sendKeys("Tab");
+  await session.sendLiteral("!");
+  const afterExplainTab = await session.waitForPane(
+    (pane) => pane.includes("MCP servers") && /^┃ explain \/he!$/m.test(pane),
+    5_000,
+  );
+  expect(composerLine(afterExplainTab)).toBe("┃ explain /he!");
+
+  await session.sendKeys("C-u");
+  await session.waitForPane((pane) => pane.includes("MCP servers") && /^┃ *$/m.test(pane), 5_000);
+  await session.sendLiteral("/he");
+  await session.waitForPane((pane) => pane.includes("MCP servers") && /^┃ \/he$/m.test(pane), 5_000);
+  await session.sendKeys("Tab");
+  await session.sendLiteral("!");
+  const afterSlashTab = await session.waitForPane(
+    (pane) => pane.includes("MCP servers") && /^┃ \/he!$/m.test(pane),
+    5_000,
+  );
+  expect(composerLine(afterSlashTab)).toBe("┃ /he!");
+
+  await session.sendKeys("C-u");
+  await session.waitForPane((pane) => pane.includes("MCP servers") && /^┃ *$/m.test(pane), 5_000);
+  await session.sendLiteral("@mcp-filter");
+  const afterAt = await session.waitForPane(
+    (pane) => pane.includes("MCP servers") && /^┃ @mcp-filter$/m.test(pane),
+    5_000,
+  );
+  expect(afterAt).not.toContain("mcp-filter-note.txt");
+  await session.sendKeys("Escape");
+  await session.waitForPane((pane) => !pane.includes("MCP servers") && /^┃ *$/m.test(pane), 5_000);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
 }, TIMEOUT);
