@@ -199,11 +199,6 @@ test "two threads emit 10000 events each across small segments without loss" {
         .max_session_bytes = 64 * 1024 * 1024,
         .sync_interval_ms = 20,
     });
-    // Wait until seg0 is active so startup buffer does not drop small-segment overflows.
-    while (rec.inner.current.load(.acquire) == null) {
-        try std.Thread.yield();
-    }
-
     const Worker = struct {
         fn run(r: *Recorder, tid: u32) void {
             var buf: [payload_len]u8 = undefined;
@@ -221,11 +216,24 @@ test "two threads emit 10000 events each across small segments without loss" {
         }
     };
 
-    const t1 = try std.Thread.spawn(.{}, Worker.run, .{ rec, 1 });
-    const t2 = try std.Thread.spawn(.{}, Worker.run, .{ rec, 2 });
-    t1.join();
-    t2.join();
-    rec.stop();
+    // The recorder's writer runs until this block ends: the workers join first,
+    // then it stops once, on every path, before the folder is removed or an
+    // assertion fails. Nothing below uses `rec`.
+    {
+        defer rec.stop();
+        // Wait until seg0 is active so startup buffer does not drop small-segment overflows.
+        while (rec.inner.current.load(.acquire) == null) {
+            try std.Thread.yield();
+        }
+        // Both workers join once when this block ends, so a failing step below
+        // cannot join one twice.
+        {
+            const t1 = try std.Thread.spawn(.{}, Worker.run, .{ rec, 1 });
+            defer t1.join();
+            const t2 = try std.Thread.spawn(.{}, Worker.run, .{ rec, 2 });
+            defer t2.join();
+        }
+    }
 
     var seen_1 = try testing.allocator.alloc(bool, events_per_thread);
     defer testing.allocator.free(seen_1);
@@ -436,10 +444,6 @@ test "four producers stress tiny segments and fast sealing" {
         .max_session_bytes = 128 * 1024 * 1024,
         .sync_interval_ms = 1,
     });
-    while (rec.inner.current.load(.acquire) == null) {
-        try std.Thread.yield();
-    }
-
     const thread_count = 4;
     const emits_per_thread = 50_000;
 
@@ -456,11 +460,25 @@ test "four producers stress tiny segments and fast sealing" {
     };
 
     var threads: [thread_count]std.Thread = undefined;
-    for (&threads, 0..) |*t, idx| {
-        t.* = try std.Thread.spawn(.{}, Worker.run, .{ rec, @as(u32, @intCast(idx)) });
+    // The recorder's writer runs until this block ends: the workers join first,
+    // then it stops once, on every path, before the folder is removed or an
+    // assertion fails. Nothing below uses `rec`.
+    {
+        defer rec.stop();
+        while (rec.inner.current.load(.acquire) == null) {
+            try std.Thread.yield();
+        }
+        // Every worker joins once when this block ends, so a failing step below
+        // cannot join one twice.
+        {
+            var started: usize = 0;
+            defer for (threads[0..started]) |t| t.join();
+            for (&threads, 0..) |*t, idx| {
+                t.* = try std.Thread.spawn(.{}, Worker.run, .{ rec, @as(u32, @intCast(idx)) });
+                started += 1;
+            }
+        }
     }
-    for (&threads) |*t| t.join();
-    rec.stop();
 
     var seen: [thread_count][]bool = undefined;
     for (&seen) |*s| {

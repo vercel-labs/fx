@@ -4544,17 +4544,23 @@ test "the cancel a run's wait repeats ends the question that run waits on" {
 
     var answered = std.atomic.Value(bool).init(false);
     var returned: std.Io.Event = .unset;
-    const asker = try std.Thread.spawn(.{}, Side.ask, .{ &worker, &entries, &answered, &returned });
     var outcome: agents.ChildRunCompletion.Outcome = .completed;
-    const waiter = try std.Thread.spawn(.{}, Side.wait, .{ &completion, &cancel, &worker, &outcome });
-    const opened = Side.questionOpens(&worker);
-    cancel.store(true, .seq_cst);
-    const ended = opened and testing_event.setInTime(&returned);
-    // A question that stayed open is released, so the test fails instead of hanging.
-    if (!ended) worker.requestStop();
-    completion.finish(.cancelled);
-    waiter.join();
-    asker.join();
+    var opened = false;
+    var ended = false;
+    // Both threads join once when this block ends, so a failing assertion below
+    // cannot join one twice.
+    {
+        const asker = try std.Thread.spawn(.{}, Side.ask, .{ &worker, &entries, &answered, &returned });
+        defer asker.join();
+        const waiter = try std.Thread.spawn(.{}, Side.wait, .{ &completion, &cancel, &worker, &outcome });
+        defer waiter.join();
+        opened = Side.questionOpens(&worker);
+        cancel.store(true, .seq_cst);
+        ended = opened and testing_event.setInTime(&returned);
+        // A question that stayed open is released, so the test fails instead of hanging.
+        if (!ended) worker.requestStop();
+        completion.finish(.cancelled);
+    }
     try std.testing.expect(opened);
     try std.testing.expect(ended);
     try std.testing.expect(!answered.load(.acquire));
