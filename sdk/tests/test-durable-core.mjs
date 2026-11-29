@@ -1784,15 +1784,17 @@ test("a failed image write rejects a steer before it is sent", async () => {
 });
 
 if (durabilityKind === "memory") {
-  test("a steer joins the running turn when the log read in flight as it is stored fails", async () => {
-    const steerText = "keep it short";
-    const steerId = "steer-during-failed-read";
-    // Each log read the turn made, in order.
+  const steerText = "keep it short";
+
+  // An agent on memory() whose log reads a test can fail, and whose turns
+  // record the steers they take, as fx's engine takes them. With
+  // `faults.holdNext`, the next read waits for `faults.failHeld()` and then
+  // fails; with `faults.failAll`, every read fails.
+  const agentWithFailingReads = (steerId) => {
     const reads = [];
-    // The next read waits until `failHeldRead` is called, then fails.
-    let holdNextRead = false;
-    let failHeldRead;
-    const failing = new Promise((resolve) => { failHeldRead = resolve; });
+    const steers = [];
+    const faults = { holdNext: false, failAll: false };
+    const failing = new Promise((resolve) => { faults.failHeld = resolve; });
     const base = memory();
     const durability = {
       ...base,
@@ -1807,8 +1809,15 @@ if (durabilityKind === "memory") {
               async readSince(cursor) {
                 const read = { failed: false, foundSteer: false };
                 reads.push(read);
-                if (holdNextRead) {
-                  holdNextRead = false;
+                if (faults.failAll) {
+                  // Fails after a turn of the event loop, as I/O does, so a
+                  // read loop that never stops still lets the test time out.
+                  await new Promise((resolve) => setImmediate(resolve));
+                  read.failed = true;
+                  throw new Error("the log is unreachable");
+                }
+                if (faults.holdNext) {
+                  faults.holdNext = false;
                   await failing;
                   read.failed = true;
                   throw new Error("the log is unreachable");
@@ -1822,8 +1831,6 @@ if (durabilityKind === "memory") {
         };
       },
     };
-    // The steers the running turn took, as fx's engine takes them.
-    const steers = [];
     const create = createDurableAgentFactory({
       harness: () => ({
         async open(args) {
@@ -1845,16 +1852,24 @@ if (durabilityKind === "memory") {
       }),
       defaultDurability: async () => memory(),
     });
-    const agent = create({ durability });
+    return { agent: create({ durability }), store: base.create().store, reads, steers, faults };
+  };
+
+  // The steer readers of the turns running for `session` in this process.
+  const runningSteerReaders = (store, session) => globalThis[Symbol.for("libfx.runningSteerReaders")].get(JSON.stringify([store, session.id]));
+
+  test("a steer joins the running turn when the log read in flight as it is stored fails", async () => {
+    const steerId = "steer-during-failed-read";
+    const { agent, store, reads, steers, faults } = agentWithFailingReads(steerId);
     const session = agent.session();
     const mark = prompted.length;
     const held = holdStep("steady-0");
     const turn = session.prompt("steady", { messageId: "steady" });
-    const failAfterTurnReader = async () => { failHeldRead(); };
+    const failAfterTurnReader = async () => { faults.failHeld(); };
     let readers;
     try {
       await held.holding;
-      readers = globalThis[Symbol.for("libfx.runningSteerReaders")].get(JSON.stringify([base.create().store, session.id]));
+      readers = runningSteerReaders(store, session);
       assert.equal(readers?.size, 1, "the running turn has one steer reader");
       // A read through the turn's own reader ends every read in flight, so
       // the next read is the one the steer starts.
@@ -1863,7 +1878,7 @@ if (durabilityKind === "memory") {
       // steer() calls this right after the turn's reader, which has asked
       // for one more read by then; the read in flight then fails.
       readers.add(failAfterTurnReader);
-      holdNextRead = true;
+      faults.holdNext = true;
       const readsBefore = reads.length;
       await session.steer(steerText, { messageId: steerId });
       assert.deepEqual(steers, [steerText], "the steer missed the running turn");
@@ -1876,6 +1891,38 @@ if (durabilityKind === "memory") {
       assert.deepEqual(prompted.slice(mark), ["steady"], "the steer ran as no turn of its own");
     } finally {
       readers?.delete(failAfterTurnReader);
+      held.release();
+      await agent.close();
+    }
+  });
+
+  test("a steer whose log reads all fail still resolves, and the next read that works gives it to the turn", async () => {
+    const steerId = "steer-while-reads-fail";
+    const { agent, store, reads, steers, faults } = agentWithFailingReads(steerId);
+    const session = agent.session();
+    const mark = prompted.length;
+    const held = holdStep("stalled-0");
+    const turn = session.prompt("stalled", { messageId: "stalled" });
+    try {
+      await held.holding;
+      const [turnReader] = runningSteerReaders(store, session);
+      await turnReader();
+      faults.failAll = true;
+      const readsBefore = reads.length;
+      // A read loop that kept going after its reads failed would never let
+      // steer() resolve.
+      await session.steer(steerText, { messageId: steerId });
+      const readsSinceSteer = reads.slice(readsBefore);
+      assert.ok(readsSinceSteer.length > 0 && readsSinceSteer.every((read) => read.failed), "every read since the steer failed");
+      assert.deepEqual(steers, [], "no read gave the turn the steer");
+      faults.failAll = false;
+      await turnReader();
+      assert.deepEqual(steers, [steerText], "the steer stayed in the log for the next read");
+      held.release();
+      assert.equal((await turn.result).stopReason, "end_turn");
+      await untilIdle(agent);
+      assert.deepEqual(prompted.slice(mark), ["stalled"], "the steer ran as no turn of its own");
+    } finally {
       held.release();
       await agent.close();
     }
