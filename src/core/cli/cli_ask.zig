@@ -2375,7 +2375,9 @@ fn runAskTurn(
     ctx.takeTurnUsage();
     processed catch |err| switch (err) {
         error.NonInteractivePermissionRequired => {
-            try flushUnclosedStreamToolEnds(ctx, .denied, "NonInteractivePermissionRequired");
+            if (ctx.output_mode.streamsEvents() and !ctx.processInterruptRequested()) {
+                try flushUnclosedStreamToolEnds(ctx, .denied, "NonInteractivePermissionRequired");
+            }
             var result = try takePromptRunResult(ctx, alloc);
             result.exit_code = 1;
             result.error_code = "NonInteractivePermissionRequired";
@@ -3880,15 +3882,33 @@ fn resolvePathOrParent(alloc: Allocator, path: []const u8) Allocator.Error!?[]u8
         // Unresolvable targets stay unchanged at their original path.
         else => {},
     }
-    const dir = std.Io.Dir.path.dirname(path) orelse return null;
-    const base = std.Io.Dir.path.basename(path);
-    if (base.len == 0 or std.mem.eql(u8, base, ".") or std.mem.eql(u8, base, "..")) return null;
-    const resolved_parent = io_mod.realpathAlloc(alloc, dir) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        // Unresolvable parent folders keep the original model path.
-        else => return null,
-    };
-    return try std.Io.Dir.path.join(alloc, &.{ resolved_parent, base });
+    var suffix_parts: std.ArrayList([]const u8) = .empty;
+    defer suffix_parts.deinit(alloc);
+
+    var cur = path;
+    while (true) {
+        const dir = std.Io.Dir.path.dirname(cur) orelse return null;
+        const base = std.Io.Dir.path.basename(cur);
+        if (base.len == 0 or std.mem.eql(u8, base, ".") or std.mem.eql(u8, base, "..")) return null;
+        try suffix_parts.append(alloc, base);
+        if (io_mod.realpathAlloc(alloc, dir)) |resolved_ancestor| {
+            defer alloc.free(resolved_ancestor);
+            var joined = try alloc.dupe(u8, resolved_ancestor);
+            errdefer alloc.free(joined);
+            var idx = suffix_parts.items.len;
+            while (idx > 0) {
+                idx -= 1;
+                const next = try std.Io.Dir.path.join(alloc, &.{ joined, suffix_parts.items[idx] });
+                alloc.free(joined);
+                joined = next;
+            }
+            return joined;
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // Walk up to the nearest existing ancestor; keep original path if none resolves.
+            else => cur = dir,
+        }
+    }
 }
 
 fn resolveStreamTargetInWorkspace(
@@ -11403,6 +11423,63 @@ test "NonInteractivePermissionRequired closes started stream tools and fills mod
     try std.testing.expectEqualStrings("NonInteractivePermissionRequired", p4.value.object.get("error").?.string);
 }
 
+fn testProcessQueuedPromptPermissionDeniedWhenInterrupted(
+    agent: *agent_runtime.Agent,
+    deps: *const agent_runtime.AgentRuntimeDeps,
+    _: ?agent_runtime.SemanticPresentationSink,
+    _: agent_runtime.LifecycleContext,
+    _: agent_runtime.Config,
+    _: worker_runtime.QueuedPrompt,
+) !void {
+    agent.startTurn();
+    agent.observeUsage(.{ .input_tokens = 11, .output_tokens = 2 });
+    const ctx: *AskContext = @ptrCast(@alignCast(deps.ctx));
+    try ctx.tool_call_records.append(ctx.alloc, .{
+        .name = try ctx.alloc.dupe(u8, "write_file"),
+        .status = try ctx.alloc.dupe(u8, "error"),
+    });
+    try pushToolLifecycle(deps.ctx, .{ .authoritative_started = .{
+        .id = .{ .turn_id = 1, .call_id = "call_perm_int_1" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "write_file",
+        .activity_kind = .write,
+        .arguments_json = "{\"path\":\"out.txt\",\"content\":\"hi\"}",
+    } });
+    ctx.use_process_interrupt_flag = true;
+    headless_interrupt.cancel_requested.store(true, .seq_cst);
+    return error.NonInteractivePermissionRequired;
+}
+
+test "NonInteractivePermissionRequired skips flushUnclosedStreamToolEnds when interrupt requested" {
+    const alloc = std.testing.allocator;
+    headless_interrupt.cancel_requested.store(false, .seq_cst);
+    defer headless_interrupt.cancel_requested.store(false, .seq_cst);
+
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+
+    const deps = testPromptRunDepsWithProcess(&stdout_capture, &stderr_capture, testProcessQueuedPromptPermissionDeniedWhenInterrupted);
+    const exit_code = try runWithDeps(alloc, &.{ "--stream-events", "--no-save", "hello" }, testConfig(), deps);
+    try std.testing.expectEqual(interruptStreamResultExitCode(true), exit_code);
+
+    const out = std.mem.trimEnd(u8, stdout_capture.bytes.items, "\n");
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    const l1 = lines.next() orelse return error.TestExpectedEqual;
+    const l2 = lines.next() orelse return error.TestExpectedEqual;
+    try std.testing.expect(lines.next() == null);
+
+    var p1 = try std.json.parseFromSlice(std.json.Value, alloc, l1, .{});
+    defer p1.deinit();
+    try std.testing.expectEqualStrings("turn_start", p1.value.object.get("type").?.string);
+
+    var p2 = try std.json.parseFromSlice(std.json.Value, alloc, l2, .{});
+    defer p2.deinit();
+    try std.testing.expectEqualStrings("tool_start", p2.value.object.get("type").?.string);
+    try std.testing.expectEqualStrings("call_perm_int_1", p2.value.object.get("call_id").?.string);
+}
+
 test "pushRouteRecoveryStatus suppresses content_filter and safety notices in stream_events like json" {
     const alloc = std.testing.allocator;
     for ([_]OutputMode{ .json, .stream_events }) |mode| {
@@ -11559,4 +11636,33 @@ test "formatStreamStartTarget resolves symlinked workspace paths and keeps outsi
     }, null);
     defer alloc.free(unresolvable_target);
     try std.testing.expectEqualStrings(unresolvable_path, unresolvable_target);
+}
+
+test "formatStreamStartTarget abbreviates nested new files under symlinked workspace" {
+    const alloc = std.testing.allocator;
+    const registry = builtin_tools.advertisement_set.registry;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "real/a");
+    try tmp.dir.symLink(io_mod.getIo(), "real", "link", .{ .is_directory = true });
+
+    const tmp_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "real");
+    defer alloc.free(workspace_root);
+    const link_root = try std.Io.Dir.path.join(alloc, &.{ tmp_root, "link" });
+    defer alloc.free(link_root);
+
+    const nested_new = try std.Io.Dir.path.join(alloc, &.{ link_root, "a", "b", "c", "new.txt" });
+    defer alloc.free(nested_new);
+    const nested_args = try std.json.Stringify.valueAlloc(alloc, .{ .path = nested_new, .content = "hi" }, .{});
+    defer alloc.free(nested_args);
+    const target = try formatStreamStartTarget(alloc, registry, workspace_root, .{
+        .id = "w_nested",
+        .name = "write_file",
+        .arguments_json = nested_args,
+    }, null);
+    defer alloc.free(target);
+    try std.testing.expectEqualStrings("a/b/c/new.txt", target);
 }
