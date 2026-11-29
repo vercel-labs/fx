@@ -307,6 +307,8 @@ type Plant = {
 
 const PLANT_LINE = (target: string) => `const import_rules_plant = @import("${target}");\n`;
 const PLANT_LINES = (target: string) => `const import_rules_plant = @import(\n    "${target}",\n);\n`;
+const PLANT_LINES_WITH_COMMENT = (target: string) =>
+  `const import_rules_plant = @import(\n    // the planted import\n    "${target}",\n);\n`;
 
 function firstZigFile(tree: string, folder: string): string {
   const name = readdirSync(join(tree, folder)).filter((entry) => entry.endsWith(".zig")).sort()[0];
@@ -347,6 +349,23 @@ function addNewCrossing(tree: string) {
 
 function addNewCrossingOverLines(tree: string) {
   appendFileSync(join(tree, NEW_CROSSING[0]), PLANT_LINES("../../ui/render.zig"));
+}
+
+/// A plant that adds `lines` to `edge[0]` and removes the import of `edge[1]`
+/// again, which must give back the file byte for byte.
+function addedAndRemoved(name: string, edge: Edge, lines: string): Plant {
+  return {
+    name: `${name}, added and removed again`,
+    verdict: "ACCEPTED",
+    count: "same",
+    plant: (copy) => {
+      const path = join(copy, edge[0]);
+      const before = readFileSync(path);
+      appendFileSync(path, lines);
+      removeImport(copy, edge);
+      if (!readFileSync(path).equals(before)) throw new ToolError(`removeImport did not give back ${edge[0]} byte for byte`);
+    },
+  };
 }
 
 function plants(tree: string, graph: Graph): Plant[] {
@@ -406,18 +425,15 @@ function plants(tree: string, graph: Graph): Plant[] {
   } else {
     console.log("self-check: the tree has no crossing left to remove or swap");
   }
-  list.push({
-    name: "a crossing over several lines, added and removed again",
-    verdict: "ACCEPTED",
-    count: "same",
-    plant: (copy) => {
-      const path = join(copy, NEW_CROSSING[0]);
-      const before = readFileSync(path);
-      addNewCrossingOverLines(copy);
-      removeImport(copy, NEW_CROSSING);
-      if (!readFileSync(path).equals(before)) throw new ToolError(`removeImport did not give back ${NEW_CROSSING[0]} byte for byte`);
-    },
-  });
+  list.push(
+    addedAndRemoved("a crossing over several lines", NEW_CROSSING, PLANT_LINES("../../ui/render.zig")),
+    addedAndRemoved("a crossing over several lines with a comment in it", NEW_CROSSING, PLANT_LINES_WITH_COMMENT("../../ui/render.zig")),
+    addedAndRemoved(
+      "an import of the session_manager module",
+      [NEW_CROSSING[0], "src/core/session_manager/api.zig"],
+      'const import_rules_plant = @import("session_manager");\n',
+    ),
+  );
   return list;
 }
 
