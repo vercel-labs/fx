@@ -2517,7 +2517,8 @@ describe("effect-aware command permissions", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText(rootPrompt);
-      await activeSession.waitForReplyAndTurnEnd("AAAAAA", 120_000);
+      // The command is held open by the gate file, so the turn cannot end here.
+      await activeSession.waitForText("AAAAAA", 120_000);
 
       await activeSession.sendText("/trace");
       await activeSession.waitForText(
