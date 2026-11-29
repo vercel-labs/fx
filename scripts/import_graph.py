@@ -71,7 +71,7 @@ BUILD_MODULES = {
 # The named imports whose module build.zig generates (build options, fuzz
 # inputs, test paths) or translates from C, so no file in src/ is their root.
 GENERATED_MODULES = ("build_options", "fuzz_corpus", "node_api", "test_paths")
-IMPORT_PATTERN = re.compile(r'@import\s*\(\s*"((?:[^"\\\n]|\\.)+)"\s*,?\s*\)')
+IMPORT_PATTERN = re.compile(r'@import\s*\(\s*"((?:[^"\\\n]|\\.)+)"\s*(?:,\s*)?\)')
 # The start of an @import call whose end is on a later line.
 IMPORT_PREFIX = re.compile(r'@import\s*(?:\(\s*(?:"(?:[^"\\\n]|\\.)*(?:"\s*(?:,\s*)?)?)?)?')
 # The escapes a Zig string literal allows; any other is a compile error.
