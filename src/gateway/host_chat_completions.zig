@@ -60,7 +60,7 @@ pub fn bundle(raw: ?*anyopaque, definition: *const definitions.Definition) provi
             .build_request_fn = buildRequest,
             .project_replay_fn = chat_completions.project_replay,
         },
-        .model_catalog = chat_completions.model_catalog_provider(own),
+        .model_catalog = chat_completions.declared_model_catalog_provider(own),
     };
 }
 

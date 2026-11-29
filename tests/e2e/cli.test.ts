@@ -1568,6 +1568,55 @@ describe("cli: status", () => {
   );
 
   test(
+    "status lists a plain http loopback entry with no port, and reports no configuration issue",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-mcp-loopback-no-port-")));
+      const gateway = startFakeGateway([]);
+      try {
+        const home = join(root, "home");
+        const workspace = join(root, "workspace");
+        mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+        mkdirSync(workspace);
+        // Disabled, so status makes no connection: the entry shows as configured.
+        writeFileSync(
+          join(home, ".fx", "mcp.json"),
+          JSON.stringify({ mcp: { local: { type: "http", url: "http://localhost/mcp", enabled: false } } }) + "\n",
+          { mode: 0o600 },
+        );
+        const env = {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "mcp-loopback-no-port-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        };
+        const statusText = await runFx(["status"], { cwd: workspace, env });
+        const statusJson = await runFx(["status", "--json"], { cwd: workspace, env });
+
+        expect(statusText.code, statusText.stderr).toBe(0);
+        expect(statusText.stderr).toBe("");
+        expect(statusText.stdout).toContain("[status] mcp_servers=1 mcp_configuration_issues=0\n");
+        expect(statusText.stdout).not.toContain("mcp_configuration_issue=");
+
+        expect(statusJson.code, statusJson.stderr).toBe(0);
+        const status = JSON.parse(statusJson.stdout);
+        expect(status.mcp.servers.map((server: { source: string; name: string }) => `${server.source}:${server.name}`)).toEqual([
+          "profile:local",
+        ]);
+        expect(status.mcp.configuration_issues).toEqual([]);
+        expect(status.mcp.inspection_error).toBeNull();
+      } finally {
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "doctor names unknown settings keys while status stays quiet",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-unknown-settings-")));
@@ -3036,6 +3085,69 @@ describe("cli: usage", () => {
         const json = await runFx(["usage", "--json"], { env });
         expect(JSON.parse(json.stdout)).toMatchObject({ source: "grok", status: "ready" });
       } finally {
+        fixture.stop();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "1874_E2: fx usage keeps cached month on failed day-2 refresh and omits updated/fetched_at_ms when uncached month fails",
+    async () => {
+      const yesterday = utcDate(USAGE_NOW_MS - DAY_MS);
+      let failDay2 = false;
+      const fixture = usageFixture("fx-e2e-usage-1874-", {
+        report: (from) => {
+          if (!failDay2) {
+            if (from === yesterday) {
+              return [{ model: "provider/yday", request_count: 1, input_tokens: 10, output_tokens: 5, total_cost: 1.0 }];
+            }
+            if (from === "2026-10-05") {
+              return [{ model: "provider/week-cached", request_count: 5, input_tokens: 50, output_tokens: 20, total_cost: 10.0 }];
+            }
+            if (from === "2026-10-01") {
+              return [{ model: "provider/month-cached", request_count: 15, input_tokens: 150, output_tokens: 60, total_cost: 30.0 }];
+            }
+          } else {
+            if (from === today) {
+              return [{ model: "provider/today", request_count: 2, input_tokens: 10, output_tokens: 5, total_cost: 0.5 }];
+            }
+            return new Response("gateway error", { status: 500 });
+          }
+          return [];
+        },
+      });
+      writeUsageClock(fixture.clock, USAGE_NOW_MS - DAY_MS);
+      const env = { ...fixture.env, AI_GATEWAY_API_KEY: "e2e-usage-key" };
+      const emptyHome = createIsolatedTestHome();
+      try {
+        const seed = await runFx(["usage", "--period", "month"], { env });
+        expect(seed.code).toBe(0);
+        expect(seed.stdout).toContain("provider/month-cached");
+
+        writeUsageClock(fixture.clock, USAGE_NOW_MS);
+        failDay2 = true;
+
+        const cachedJson = await runFx(["usage", "--period", "month", "--json"], { env });
+        expect(cachedJson.code).toBe(1);
+        const cachedParsed = JSON.parse(cachedJson.stdout);
+        expect(cachedParsed.status).toBe("failed");
+        expect(cachedParsed.totals.spend).toBeCloseTo(30.0, 6);
+        expect(cachedParsed.models.map((m: { model: string }) => m.model)).toEqual(["provider/month-cached"]);
+
+        const noCacheEnv = { ...env, HOME: emptyHome };
+        const noCacheText = await runFx(["usage", "--period", "month"], { env: noCacheEnv });
+        expect(noCacheText.code).toBe(1);
+        expect(noCacheText.stdout).not.toContain(", updated ");
+        expect(noCacheText.stdout).toContain("Usage (month, UTC) from AI Gateway\n");
+
+        const noCacheJson = await runFx(["usage", "--period", "month", "--json"], { env: noCacheEnv });
+        expect(noCacheJson.code).toBe(1);
+        const noCacheParsed = JSON.parse(noCacheJson.stdout);
+        expect(noCacheParsed.status).toBe("failed");
+        expect(noCacheParsed.fetched_at_ms).toBeNull();
+      } finally {
+        cleanupIsolatedTestHome(emptyHome);
         fixture.stop();
       }
     },
@@ -9487,6 +9599,10 @@ describe("cli: ask stream events", () => {
         fakeGatewayFinalText("DONE_AFTER_WRITE_FAIL"),
       ]);
       try {
+        // The file-size limit below also cuts off an instrumented build's
+        // profile, so LLVM_PROFILE_FILE points into this test's home: the
+        // broken profile then stays out of the PGSO training profiles, as in
+        // tui-startup.test.ts "a debug recording that cannot start says why".
         const env = fxChildEnv({
           HOME: home,
           AI_GATEWAY_API_KEY: "test-key",
@@ -9495,6 +9611,7 @@ describe("cli: ask stream events", () => {
           FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
           FX_TRACE_STDERR: "1",
           FX_TRACE_SCOPES: "cli_ask,core",
+          LLVM_PROFILE_FILE: join(home, "limited-%p.profraw"),
         });
         const pyScript = [
           "import resource, signal, subprocess, sys",

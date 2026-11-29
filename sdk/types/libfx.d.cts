@@ -245,11 +245,23 @@ export type FxAgentTools = readonly FxAgentTool[] | { readonly [name: string]: F
 export type FxTurnEvent =
   | { type: "text_delta"; delta: string }
   | { type: "reasoning_delta"; delta: string }
-  /** Steering entering the turn as its model request carries it; `id` is the steer's id. */
-  | { type: "user_message"; text: string; id?: string }
+  | {
+      /** `user_message`: steering entering the turn as its model request carries it. */
+      type: "user_message";
+      text: string;
+      /** The steer's id. */
+      id?: string;
+    }
   | { type: "tool_start"; id: string; name: string; input?: JsonValue; inputTruncated?: undefined; inputPreview?: undefined }
-  /** A tool input over 64 KiB of JSON arrives as a prefix. The tool still receives complete arguments. */
-  | { type: "tool_start"; id: string; name: string; input?: undefined; inputTruncated: true; inputPreview: string }
+  | {
+      type: "tool_start";
+      id: string;
+      name: string;
+      input?: undefined;
+      /** A tool input over 64 KiB of JSON arrives as a prefix in `inputPreview`. The tool still receives complete arguments. */
+      inputTruncated: true;
+      inputPreview: string;
+    }
   | { type: "tool_end"; id: string; name: string; content?: string; isError: boolean };
 
 /** Token usage. Each count is present when the provider reported it. */
@@ -299,18 +311,33 @@ export type FxEngineEvent = FxEventBase & (
   }
   | { type: "transport.error"; attempt: number; elapsedMs: number; error: string }
   | { type: "transport.retry"; attempt: number; nextAttempt: number; elapsedMs: number; error: string }
-  /** Liveness while a response body streams, at most once per 250 ms. */
-  | { type: "transport.activity"; attempt: number; chunkBytes: number; totalBytes: number }
+  | {
+      /** `transport.activity`: liveness while a response body streams, at most once per 250 ms. */
+      type: "transport.activity";
+      attempt: number;
+      chunkBytes: number;
+      totalBytes: number;
+    }
   | { type: "permission.request"; request: unknown }
   | { type: "permission.resolve"; optionId: unknown }
   | { type: "journal.open"; events: number; checkpoint: boolean; turns: unknown; resumable: boolean }
-  /** `barrier`: the record's `barrier`, as `Persistence.append` receives it. */
-  | { type: "journal.append"; events: number; barrier: boolean }
+  | {
+      type: "journal.append";
+      events: number;
+      /** The record's `barrier`, as `Persistence.append` receives it. */
+      barrier: boolean;
+    }
   | { type: "journal.error"; error: string }
   | { type: "checkpoint.save"; through: string; bytes: number }
   | { type: "checkpoint.error"; error: string; message: string }
-  /** A checkpoint saved under a different libfx version, tool set, or model still loaded. */
-  | { type: "checkpoint.mismatch"; sessionId: string; changed: Array<keyof FxCheckpointMeta>; saved: unknown; current: FxCheckpointMeta }
+  | {
+      /** `checkpoint.mismatch`: a checkpoint saved under a different libfx version, tool set, or model still loaded. */
+      type: "checkpoint.mismatch";
+      sessionId: string;
+      changed: Array<keyof FxCheckpointMeta>;
+      saved: unknown;
+      current: FxCheckpointMeta;
+    }
   | { type: "output.backpressure"; bufferedBytes: number; bufferedEvents: number }
   | { type: "output.discarded"; reason: "cancelled"; bytes: number }
 );
@@ -319,12 +346,26 @@ export type FxEngineEvent = FxEventBase & (
 export type FxSessionEvent = FxEventBase & (
   | { type: "session.error"; sessionId: string; error: FxErrorSummary }
   | { type: "session.fenced"; sessionId: string; epoch: number }
-  /** A message for a session of the agent `agent` reached this one, which sent it on. */
-  | { type: "session.forwarded"; sessionId: string; agent: string }
-  /** A queue delivery named an input the session's log does not hold, or none at all, so it ran nothing. */
-  | { type: "session.refused"; sessionId?: string; messageId?: string; reason: "unknown message" | "malformed message" }
-  /** `cutoffs`: the times in a row the deadline cut off the same step, this one included. */
-  | { type: "session.deadline"; sessionId: string; epoch: number; cutoffs: number }
+  | {
+      /** `session.forwarded`: a message for a session of the agent `agent` reached this one, which sent it on. */
+      type: "session.forwarded";
+      sessionId: string;
+      agent: string;
+    }
+  | {
+      /** `session.refused`: a queue delivery named an input the session's log does not hold, or none at all, so it ran nothing. */
+      type: "session.refused";
+      sessionId?: string;
+      messageId?: string;
+      reason: "unknown message" | "malformed message";
+    }
+  | {
+      type: "session.deadline";
+      sessionId: string;
+      epoch: number;
+      /** The times in a row the deadline cut off the same step, this one included. */
+      cutoffs: number;
+    }
   | { type: "session.handoff"; sessionId: string; epoch: number; cutoffs: number }
   | { type: "ui.error"; sessionId: string; error: string }
 );
@@ -416,20 +457,39 @@ export type FxHookEvent = FxHookEnvelope & (
     call: FxHookToolCall; output?: string | null; status: "success" | "failure" | "cancelled"; error: string | null;
     usage?: { inputTokens: number; outputTokens: number; webSearchRequests: number };
   } }
-  /** Acceptance into conversation memory, not proof of durable storage. */
-  | { type: "tool.result"; data: { call: FxHookToolCall; output?: string | null; status: "success" | "failure" } }
-  /** Permission evaluation can complete without a human prompt. */
-  | { type: "permission.end"; data: { call: FxHookToolCall; decision: "once" | "always" | "deny" | "policy_denied" | "permission_required" | null; error: string | null } }
+  | {
+      /** `tool.result`: acceptance into conversation memory, not proof of durable storage. */
+      type: "tool.result";
+      data: { call: FxHookToolCall; output?: string | null; status: "success" | "failure" };
+    }
+  | {
+      /** `permission.end`: permission evaluation can complete without a human prompt. */
+      type: "permission.end";
+      data: { call: FxHookToolCall; decision: "once" | "always" | "deny" | "policy_denied" | "permission_required" | null; error: string | null };
+    }
   | { type: "wait.start"; data: { requestId: number | string; kind: FxWaitRequest["kind"]; callId: string | null; externalId: string | number | null; server: string | null; prompt?: string | null; schemaJson?: string | null; questionCount: number; questions?: { question: string; submission?: "none" | "input" | "choice"; options: { label: string; description?: string | null }[] }[] } }
   | { type: "wait.end"; data: { requestId: number | string; outcome: FxWaitResponse["outcome"]; error: string | null; answers?: string[] } }
   | { type: "mcp.start"; data: { operationId: number | string; callId: string | null; server: string | null; tool: string; transport: string | null } }
   | { type: "mcp.request"; data: { operationId: number | string; requestId: number | string; requestIdKind: "jsonrpc" | "engine" | "correlation" } }
-  /** The `status` value `input_required` is deprecated: fx no longer sends it, because its engine answers an `input_required` round itself. The value stays in this type only so that existing checks still compile. */
-  | { type: "mcp.end"; data: { operationId: number | string; status: "success" | "failure" | "cancelled" | "input_required" | "unavailable" | "unknown"; error: string | null } }
-  /** Work the subagent tool starts: its dispatch, outcome, and feedback. A session made by `createFxAgent()` or `createFxEngine()` isn't offered that tool and never emits this event; ACP sessions that set `_meta.fx.hooks` emit it when the model delegates work. */
-  | { type: "delegation"; data: { callId: string; childSessionId: string; workId: string; operationId: string | null; phase: "dispatched" | "completed" | "replayed" | "failed" | "cancelled" | "feedback_queued" | "feedback_applied" | "feedback_not_applied" } }
-  /** Emitted only after append resolves and its cursor validates. */
-  | { type: "journal.commit"; data: { cursor: string; firstSeq: number | null; lastSeq: number | null; eventCount: number } }
+  | {
+      type: "mcp.end";
+      data: {
+        operationId: number | string;
+        /** The value `input_required` is deprecated: fx no longer sends it, because its engine answers an `input_required` round itself. The value stays in this type only so that existing checks still compile. */
+        status: "success" | "failure" | "cancelled" | "input_required" | "unavailable" | "unknown";
+        error: string | null;
+      };
+    }
+  | {
+      /** `delegation`: the dispatch, outcome, and feedback of work that the subagent tool starts. A session made by `createFxAgent()` or `createFxEngine()` isn't offered that tool and never emits this event; ACP sessions that set `_meta.fx.hooks` emit it when the model delegates work. */
+      type: "delegation";
+      data: { callId: string; childSessionId: string; workId: string; operationId: string | null; phase: "dispatched" | "completed" | "replayed" | "failed" | "cancelled" | "feedback_queued" | "feedback_applied" | "feedback_not_applied" };
+    }
+  | {
+      /** `journal.commit`: emitted only after append resolves and its cursor validates. */
+      type: "journal.commit";
+      data: { cursor: string; firstSeq: number | null; lastSeq: number | null; eventCount: number };
+    }
   | { type: "journal.restore"; data: { cursor: string | null; lastSeq: number; resumable: boolean; openTurnId: string | null; lastTurnId: string | null } }
   | { type: "journal.error"; data: { error: string; fenced: boolean } }
 );
