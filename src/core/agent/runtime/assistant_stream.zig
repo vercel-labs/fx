@@ -941,7 +941,7 @@ const NoticeCapture = struct {
     }
 
     fn propagateHistory(_: *anyopaque, _: HistoryTurn) !void {}
-    fn propagateGrant(_: *anyopaque, _: []const u8, _: []const u8) !void {}
+    fn propagateGrant(_: *anyopaque, _: []const u8, _: []const u8, _: u64) !void {}
     fn pushEvent(_: *anyopaque, _: WorkerEvent) !void {}
     fn pushText(_: *anyopaque, _: runtime_deps.TextEmission) !void {}
     fn pushDiff(_: *anyopaque, _: DiffEntryPayload) !void {}
@@ -1055,7 +1055,7 @@ const StreamCapture = struct {
         return .{ .diff = .skipped, .tracker = .skipped };
     }
     fn noopPropagateHistory(_: *anyopaque, _: HistoryTurn) !void {}
-    fn noopPropagateGrant(_: *anyopaque, _: []const u8, _: []const u8) !void {}
+    fn noopPropagateGrant(_: *anyopaque, _: []const u8, _: []const u8, _: u64) !void {}
     fn noopPushDiff(_: *anyopaque, _: DiffEntryPayload) !void {}
     fn noopSystemNotice(_: *anyopaque, _: []const u8) !void {}
     fn noopCommandOutputComplete(_: *anyopaque, _: ?types.ToolLifecycleId) !void {}
@@ -1648,9 +1648,10 @@ test "streamed presentation preserves ANSI OSC 8 code fence and table spans" {
     const test_paths_module = try alloc.print("-Mtest_paths={s}", .{test_paths_path});
     defer alloc.free(test_paths_module);
 
-    // `debug_trace.zig` reads `trace_log` from `build_options`; the nested
-    // compile is a fx build with the trace log on.
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "build_options.zig", .data = "pub const trace_log = true;\n" });
+    // `debug_trace.zig` reads `trace_log` from `build_options`, and the
+    // settings loader reads `libfx`; the nested compile is a native fx build
+    // with the trace log on.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "build_options.zig", .data = "pub const trace_log = true;\npub const libfx = false;\n" });
     const build_options_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "build_options.zig");
     defer alloc.free(build_options_path);
     const build_options_module = try alloc.print("-Mbuild_options={s}", .{build_options_path});

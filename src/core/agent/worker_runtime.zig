@@ -11,6 +11,7 @@ const image_attachments = @import("../images/image_attachments.zig");
 const context_contract = @import("../workspace/context_contract.zig");
 const auto_classifier_context = @import("../permissions/auto_classifier_context.zig");
 const permission_request = @import("../permissions/permission_request.zig");
+const permissions = @import("../permissions/permissions.zig");
 const notification_contract = @import("../notifications/notification_contract.zig");
 const session_runtime = @import("../session/session.zig");
 const session_codec = @import("../session/session_codec.zig");
@@ -571,6 +572,7 @@ pub const WorkerEvent = union(enum) {
     notification: notification_contract.Notification,
     question_requested,
     open_model_picker,
+    open_google_api_key_picker,
     semantic_notice: types.SemanticNotice,
     /// One settled model call, which Ctrl+O shows where it happened. Its
     /// strings are owned like the rest of the event.
@@ -1866,13 +1868,17 @@ pub const WorkerRuntime = struct {
         hooks.record_withdrawn(hooks.ctx, input_id);
     }
 
-    /// Whether the steering preview shows `prompt` while it waits for the
-    /// running turn. A subagent's report or message joins the turn as
-    /// steering too, but once the turn takes it the transcript shows it as
-    /// that subagent's row (`subagent/reports.zig`), so the preview never
-    /// draws it as a message the user typed.
+    /// Whether the steering preview shows `prompt` while it waits in the queue.
+    /// Every newly submitted user/parent prompt stays visible from admission
+    /// until its turn paints it: as steering while it can join the running
+    /// turn, or queued once it must wait for a turn of its own. Subagent
+    /// reports/messages (`author == .child`) and already-presented resume
+    /// prompts are omitted so they are never shown as fresh user input or
+    /// painted twice.
     fn previewsAsSteering(prompt: QueuedPrompt) bool {
-        return prompt.delivery.isSteering() and prompt.author != .child;
+        if (prompt.author == .child) return false;
+        if (prompt.user_prompt_already_presented or prompt.recovery_checkpoint != null) return false;
+        return true;
     }
 
     /// Whether steering `prompt` moves a running shell command to the
@@ -3190,6 +3196,15 @@ pub const WorkerRuntime = struct {
         return self.active_turn_id;
     }
 
+    fn pendingFeedbackText(event: WorkerEvent) ?[]const u8 {
+        return switch (event) {
+            .append_user_feedback => |text| text,
+            .begin_prompt => |turn| if (turn.author != .child) turn.text else null,
+            .begin_prompt_with_skill_bindings => |begin| if (begin.prompt.author != .child) begin.prompt.text else null,
+            else => null,
+        };
+    }
+
     /// Returns one coherent, allocator-owned steering presentation snapshot.
     /// Its messages are the steering `previewsAsSteering` shows.
     pub fn snapshotSteeringPresentation(self: *WorkerRuntime, alloc: std.mem.Allocator) !SteeringPresentationSnapshot {
@@ -3207,7 +3222,7 @@ pub const WorkerRuntime = struct {
         snapshot.pending_feedback = pending: {
             var count: usize = 0;
             for (self.worker_events.items) |event| {
-                if (event == .append_user_feedback) count += 1;
+                if (pendingFeedbackText(event) != null) count += 1;
             }
             if (count == 0) break :pending &.{};
             const feedback = try alloc.alloc([]u8, count);
@@ -3215,8 +3230,8 @@ pub const WorkerRuntime = struct {
             var written: usize = 0;
             errdefer for (feedback[0..written]) |message| alloc.free(message);
             for (self.worker_events.items) |event| {
-                if (event == .append_user_feedback) {
-                    feedback[written] = try alloc.dupe(u8, event.append_user_feedback);
+                if (pendingFeedbackText(event)) |text| {
+                    feedback[written] = try alloc.dupe(u8, text);
                     written += 1;
                 }
             }
@@ -3774,10 +3789,10 @@ pub const WorkerRuntime = struct {
         return preserved;
     }
 
-    pub fn propagateGrant(self: *WorkerRuntime, alloc: std.mem.Allocator, tool_name: []const u8, target_path: []const u8) !void {
+    pub fn propagateGrant(self: *WorkerRuntime, alloc: std.mem.Allocator, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) !void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        for (self.queued_prompts.items) |*prompt| try appendGrantToQueuedPrompt(alloc, prompt, tool_name, target_path);
+        for (self.queued_prompts.items) |*prompt| try appendGrantToQueuedPrompt(alloc, prompt, tool_name, target_path, shell_epoch);
     }
 
     pub fn requestPermissionBlocking(
@@ -4286,9 +4301,11 @@ fn dupePendingBatchSnapshot(alloc: std.mem.Allocator, pending: OwnedQuestionBatc
     return .{ .entries = entries_dup, .source = pending.source };
 }
 
-fn appendGrantToQueuedPrompt(alloc: std.mem.Allocator, prompt: *QueuedPrompt, tool_name: []const u8, target_path: []const u8) !void {
-    for (prompt.grants) |grant| {
-        if (std.mem.eql(u8, grant.tool_name, tool_name) and std.mem.eql(u8, grant.target_path, target_path)) return;
+fn appendGrantToQueuedPrompt(alloc: std.mem.Allocator, prompt: *QueuedPrompt, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) !void {
+    for (prompt.grants) |*grant| {
+        if (!std.mem.eql(u8, grant.tool_name, tool_name) or !std.mem.eql(u8, grant.target_path, target_path)) continue;
+        permissions.advanceGrantShellEpoch(grant, shell_epoch);
+        return;
     }
     const tool_name_dup = try alloc.dupe(u8, tool_name);
     errdefer alloc.free(tool_name_dup);
@@ -4298,7 +4315,7 @@ fn appendGrantToQueuedPrompt(alloc: std.mem.Allocator, prompt: *QueuedPrompt, to
     const next = try alloc.alloc(types.PermissionGrant, current.len + 1);
     errdefer alloc.free(next);
     if (current.len > 0) @memmove(next[0..current.len], current);
-    next[current.len] = .{ .tool_name = tool_name_dup, .target_path = target_path_dup };
+    next[current.len] = .{ .tool_name = tool_name_dup, .target_path = target_path_dup, .shell_epoch = shell_epoch };
     alloc.free(current);
     prompt.grants = next;
 }
@@ -5614,6 +5631,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .notification => |notification| .{ .notification = notification },
         .question_requested => .question_requested,
         .open_model_picker => .open_model_picker,
+        .open_google_api_key_picker => .open_google_api_key_picker,
         .semantic_notice => |notice| .{ .semantic_notice = try types.dupeSemanticNotice(alloc, notice) },
         .model_call => |record| .{ .model_call = try types.dupeModelCallRecord(alloc, record) },
         .route_recovery_status => |status| .{ .route_recovery_status = status },
@@ -5686,6 +5704,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
             break :blk .{ .session_grant = .{
                 .tool_name = tool_name,
                 .target_path = target_path,
+                .shell_epoch = grant.shell_epoch,
             } };
         },
         .error_text => |notice| .{ .error_text = try types.dupeSemanticNotice(alloc, notice) },
@@ -5708,7 +5727,7 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
             owned.deinit(alloc);
         },
         .notification => {},
-        .open_model_picker => {},
+        .open_model_picker, .open_google_api_key_picker => {},
         .semantic_notice => |notice| types.freeSemanticNotice(alloc, notice),
         .model_call => |record| types.freeModelCallRecordStrings(alloc, record),
         .route_recovery_status => {},
@@ -5970,9 +5989,11 @@ fn dupeToolResultMemory(
         null;
     errdefer if (command_output_replay) |replay| types.freeCommandOutputReplay(alloc, replay);
     const quiet_crossing: ?types.QuietCrossing = if (memory.quiet_crossing) |crossing|
-        .{ .command = try alloc.dupe(u8, crossing.command), .quiet_ms = crossing.quiet_ms }
+        .{ .command = try alloc.dupe(u8, crossing.command), .quiet_ms = crossing.quiet_ms, .activity = crossing.activity }
     else
         null;
+    errdefer if (quiet_crossing) |crossing| alloc.free(crossing.command);
+    const opened_record = try types.dupeOpenedRecord(alloc, memory.opened_record);
     return .{
         .output_handle = output_handle,
         .preview = preview,
@@ -5986,6 +6007,7 @@ fn dupeToolResultMemory(
         .terminal_action_presentation = memory.terminal_action_presentation,
         .quiet_crossing = quiet_crossing,
         .subagent_started = memory.subagent_started,
+        .opened_record = opened_record,
         .command_placement = memory.command_placement,
     };
 }
@@ -6002,6 +6024,7 @@ fn freeToolResultMemory(
         types.freeCommandOutputReplay(alloc, replay);
     }
     if (value.quiet_crossing) |crossing| alloc.free(@constCast(crossing.command));
+    types.freeOpenedRecord(alloc, value.opened_record);
 }
 
 fn makePrompt(alloc: std.mem.Allocator, text: []const u8, model: []const u8) !QueuedPrompt {
@@ -6030,8 +6053,8 @@ fn makeImagePrompt(alloc: std.mem.Allocator, text: []const u8, model: []const u8
     return prompt;
 }
 
-fn makeGrant(alloc: std.mem.Allocator, tool_name: []const u8, target_path: []const u8) !types.PermissionGrant {
-    return .{ .tool_name = try alloc.dupe(u8, tool_name), .target_path = try alloc.dupe(u8, target_path) };
+fn makeGrant(alloc: std.mem.Allocator, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) !types.PermissionGrant {
+    return .{ .tool_name = try alloc.dupe(u8, tool_name), .target_path = try alloc.dupe(u8, target_path), .shell_epoch = shell_epoch };
 }
 
 test "direct steering applies at the boundary without cancellation and seals before teardown" {
@@ -6116,7 +6139,7 @@ fn makePromptWithGrant(alloc: std.mem.Allocator, text: []const u8, model: []cons
     var prompt = try makePrompt(alloc, text, model);
     errdefer freeQueuedPrompt(alloc, prompt);
     const grants = try alloc.alloc(types.PermissionGrant, 1);
-    grants[0] = try makeGrant(alloc, tool_name, target_path);
+    grants[0] = try makeGrant(alloc, tool_name, target_path, 0);
     alloc.free(prompt.grants);
     prompt.grants = grants;
     return prompt;
@@ -7219,6 +7242,58 @@ test "a rich message behind waiting work keeps a turn of its own" {
     try std.testing.expectEqualStrings("newer with image", rich.prompt);
 }
 
+test "steered prompt stays visible through finishProcessing, next-turn claim, and ordinary fallback" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(41));
+
+    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "follow-up", "model"));
+    runtime.finishProcessing();
+
+    // After finishProcessing demotes untaken steering to .continuation, the
+    // snapshot still lists it.
+    {
+        var snapshot = try runtime.snapshotSteeringPresentation(alloc);
+        defer snapshot.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), snapshot.messages.len);
+        try std.testing.expectEqualStrings("follow-up", snapshot.messages[0]);
+        try std.testing.expect(!snapshot.waits_for_boundary);
+    }
+
+    // Once tryTakeNextPrompt moves it from queued_prompts into a pending
+    // begin_prompt worker event, the snapshot still shows it until drained.
+    const next_job = (try runtime.tryTakeNextPrompt(alloc)).?;
+    defer freeQueuedPrompt(alloc, next_job);
+    {
+        var claimed = try runtime.snapshotSteeringPresentation(alloc);
+        defer claimed.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), claimed.messages.len);
+        try std.testing.expectEqual(@as(usize, 1), claimed.pending_feedback.len);
+        try std.testing.expectEqualStrings("follow-up", claimed.pending_feedback[0]);
+    }
+
+    var events = runtime.takeEvents();
+    defer freeEventList(alloc, &events);
+    {
+        var drained = try runtime.snapshotSteeringPresentation(alloc);
+        defer drained.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), drained.pending_feedback.len);
+    }
+
+    // An ordinary user prompt queued behind an explicit cancel stays visible too.
+    runtime.requestInteractiveCancel();
+    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "after-cancel", "model"));
+    try std.testing.expect(runtime.queued_prompts.items[0].delivery == .ordinary);
+    {
+        var ordinary = try runtime.snapshotSteeringPresentation(alloc);
+        defer ordinary.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), ordinary.messages.len);
+        try std.testing.expectEqualStrings("after-cancel", ordinary.messages[0]);
+    }
+    runtime.finishProcessing();
+}
+
 test "a turn takes in only the messages right behind it, so none passes older work" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
@@ -8185,7 +8260,7 @@ test "queue, event, snapshot, sync, history, and grant behavior" {
 
     const grant_source = try alloc.alloc(types.PermissionGrant, 1);
     defer types.freePermissionGrantSlice(alloc, grant_source);
-    grant_source[0] = try makeGrant(alloc, "read_file", "/tmp/a");
+    grant_source[0] = try makeGrant(alloc, "read_file", "/tmp/a", 0);
     try runtime.syncQueuedPromptPermissionState(alloc, grant_source, .{
         .mode = .auto,
     });
@@ -8220,9 +8295,9 @@ test "queue, event, snapshot, sync, history, and grant behavior" {
     try std.testing.expectEqualStrings("summary", runtime.queued_history[1].compacted_summary.summary);
     try std.testing.expectEqual(@as(usize, 0), runtime.queued_prompts.items[0].unversioned_history_count);
 
-    try runtime.propagateGrant(alloc, "read_file", "/tmp/a");
+    try runtime.propagateGrant(alloc, "read_file", "/tmp/a", 0);
     try std.testing.expectEqual(@as(usize, 1), runtime.queued_prompts.items[0].grants.len);
-    try runtime.propagateGrant(alloc, "read_file", "/tmp/b");
+    try runtime.propagateGrant(alloc, "read_file", "/tmp/b", 0);
     try std.testing.expectEqual(@as(usize, 2), runtime.queued_prompts.items[0].grants.len);
 
     runtime.worker_processing = true;
@@ -8983,12 +9058,12 @@ test "prompt take and grant append allocation failures preserve state" {
 
     const original = runtime.queued_prompts.items[0].grants.ptr;
     var failing_grant = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 1 });
-    try std.testing.expectError(error.OutOfMemory, runtime.propagateGrant(failing_grant.allocator(), "write_file", "/tmp/b"));
+    try std.testing.expectError(error.OutOfMemory, runtime.propagateGrant(failing_grant.allocator(), "write_file", "/tmp/b", 0));
     try std.testing.expectEqual(original, runtime.queued_prompts.items[0].grants.ptr);
     try std.testing.expectEqual(@as(usize, 1), runtime.queued_prompts.items[0].grants.len);
 
     var failing_slice = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 2 });
-    try std.testing.expectError(error.OutOfMemory, runtime.propagateGrant(failing_slice.allocator(), "write_file", "/tmp/c"));
+    try std.testing.expectError(error.OutOfMemory, runtime.propagateGrant(failing_slice.allocator(), "write_file", "/tmp/c", 0));
     try std.testing.expectEqual(original, runtime.queued_prompts.items[0].grants.ptr);
     try std.testing.expectEqual(@as(usize, 1), runtime.queued_prompts.items[0].grants.len);
 }
@@ -9059,7 +9134,7 @@ test "clear queued prompts preserves events and discard frees event payloads" {
         .removed_turn_count = 1,
         .compaction_count = 1,
     } } } });
-    freeWorkerEvent(alloc, .{ .session_grant = try makeGrant(alloc, "read_file", "/tmp/a") });
+    freeWorkerEvent(alloc, .{ .session_grant = try makeGrant(alloc, "read_file", "/tmp/a", 0) });
     freeWorkerEvent(alloc, try dupeWorkerEvent(alloc, .{ .error_text = .{
         .topic = "system",
         .tone = .@"error",
@@ -9154,7 +9229,7 @@ test "pushEvent copies session grants into queue allocator" {
     var runtime = WorkerRuntime{};
     defer runtime.deinit(queue_alloc);
 
-    const grant = try makeGrant(source_alloc, "read_file", "/tmp/source.zig");
+    const grant = try makeGrant(source_alloc, "read_file", "/tmp/source.zig", 0);
     const tool_ptr = grant.tool_name.ptr;
     const target_ptr = grant.target_path.ptr;
 
@@ -11886,6 +11961,41 @@ test "the commit gate logs a finish the app dropped, with its reason" {
     try std.testing.expect(std.mem.find(u8, trace, "event=commit_gate_finish_dropped") != null);
     try std.testing.expect(std.mem.find(u8, trace, "reason=cancel") != null);
     try std.testing.expect(std.mem.find(u8, trace, "reason=events_discarded") != null);
+}
+
+test "a non-bash approval made again after a shell refresh adds no second queued grant" {
+    const alloc = std.testing.allocator;
+    var prompt = try makePrompt(alloc, "grant", "model");
+    defer freeQueuedPrompt(alloc, prompt);
+
+    try appendGrantToQueuedPrompt(alloc, &prompt, "edit", "/tmp/workspace/a.zig", 0);
+    try appendGrantToQueuedPrompt(alloc, &prompt, "edit", "/tmp/workspace/a.zig", 1);
+
+    try std.testing.expectEqual(@as(usize, 1), prompt.grants.len);
+}
+
+test "a bash approval made again after a shell refresh keeps one queued grant at the new epoch" {
+    const alloc = std.testing.allocator;
+    var prompt = try makePrompt(alloc, "grant", "model");
+    defer freeQueuedPrompt(alloc, prompt);
+
+    try appendGrantToQueuedPrompt(alloc, &prompt, "bash", "git status", 0);
+    try appendGrantToQueuedPrompt(alloc, &prompt, "bash", "git status", 1);
+
+    try std.testing.expectEqual(@as(usize, 1), prompt.grants.len);
+    try std.testing.expectEqual(@as(u64, 1), prompt.grants[0].shell_epoch);
+}
+
+test "a late bash approval from an older shell epoch leaves a queued grant at its epoch" {
+    const alloc = std.testing.allocator;
+    var prompt = try makePrompt(alloc, "grant", "model");
+    defer freeQueuedPrompt(alloc, prompt);
+
+    try appendGrantToQueuedPrompt(alloc, &prompt, "bash", "git status", 1);
+    try appendGrantToQueuedPrompt(alloc, &prompt, "bash", "git status", 0);
+
+    try std.testing.expectEqual(@as(usize, 1), prompt.grants.len);
+    try std.testing.expectEqual(@as(u64, 1), prompt.grants[0].shell_epoch);
 }
 
 test "eb03: record_accepted runs unlocked before prompt enters queue snapshot and carries input_id" {

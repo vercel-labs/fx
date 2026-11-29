@@ -368,12 +368,27 @@ pub const CapabilityResolver = struct {
                     .failure = .{ .category = .transport },
                 } });
             }
-            io_mod.sleep(load_poll_ns);
+            if (builtin.is_test) _ = test_load_waits_while_running.fetchAdd(1, .monotonic);
+            waitLoadPoll(load);
         }
         self.pending_load = null;
         const requested = model_catalog.AccessMetadata.init(load.input.access);
         const started_ms = load.started_ms;
         try self.adopt(alloc, provider, requested, started_ms, load.finish(alloc));
+    }
+
+    /// Waits up to one load poll for `load` to finish. A cancelled task gets
+    /// `Canceled` at once, so that case sleeps the poll as before instead of
+    /// looping without a wait.
+    fn waitLoadPoll(load: *CatalogLoad) void {
+        const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromNanoseconds(@intCast(loadPollNs())), .clock = .awake } };
+        load.done.waitTimeout(io_mod.getIo(), timeout) catch |err| {
+            if (builtin.is_test and err == error.Canceled) test_load_wait_cancelled.set(io_mod.getIo());
+            switch (err) {
+                error.Timeout => {},
+                error.Canceled => io_mod.sleep(loadPollNs()),
+            }
+        };
     }
 
     fn freeEndedAbandonedLoads(self: *CapabilityResolver, alloc: Allocator) void {
@@ -486,8 +501,52 @@ fn publishTokenPassModels(provider: model_catalog.Provider, entries: []const mod
 /// go on.
 pub const catalog_connect_wait_ms: i64 = 2_000;
 
-/// How often `CapabilityResolver.loadWithin` checks on a load.
+/// How often `CapabilityResolver.loadWithin` checks its cancel flag and connect
+/// wait while a load runs.
 const load_poll_ns = 2 * std.time.ns_per_ms;
+var test_load_poll_ns: ?u64 = null;
+/// Waits `CapabilityResolver.loadWithin` began while its load still ran.
+var test_load_waits_while_running: std.atomic.Value(u32) = .init(0);
+/// Set when a wait in `CapabilityResolver.waitLoadPoll` returned `Canceled`.
+var test_load_wait_cancelled: std.Io.Event = .unset;
+/// How long a test waits for `CapabilityResolver.loadWithin` to wait, or for
+/// its wait to be cancelled, before it fails.
+const test_load_wait_limit_ms: i64 = 3_000;
+/// How long a `GatedCatalog` fetch waits for its release before it fails.
+/// Longer than every test wait, so the test's own check fails first; it only
+/// keeps a catalog that is never released from hanging the thread that joins
+/// its load.
+const gated_catalog_hold_limit_ms: i64 = 2 * test_load_wait_limit_ms;
+
+/// Waits until `load` ended, for at most `test_load_wait_limit_ms`. Returns
+/// whether it ended.
+fn loadEndedForTest(load: *CatalogLoad) bool {
+    const limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(test_load_wait_limit_ms), .clock = .awake } };
+    // A plain test thread is never cancelled, and a timeout leaves the
+    // caller's check to fail.
+    load.done.waitTimeout(io_mod.getIo(), limit) catch {};
+    return load.finished.load(.acquire);
+}
+
+/// Yields until `CapabilityResolver.loadWithin` began a wait, for at most
+/// `test_load_wait_limit_ms`. Returns whether it began one.
+fn loadWaitBeganForTest() bool {
+    const zio = io_mod.getIo();
+    const started = std.Io.Clock.Timestamp.now(zio, .awake);
+    while (test_load_waits_while_running.load(.monotonic) == 0) {
+        if (started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds() >= test_load_wait_limit_ms) return false;
+        // A failed yield only checks the count once more.
+        std.Thread.yield() catch {};
+    }
+    return true;
+}
+
+fn loadPollNs() u64 {
+    if (builtin.is_test) {
+        if (test_load_poll_ns) |ns| return ns;
+    }
+    return load_poll_ns;
+}
 
 /// A catalog load on a thread of its own. It owns copies of the access and
 /// endpoint, because the caller's credential can be replaced while the load
@@ -500,6 +559,8 @@ const CatalogLoad = struct {
     /// Set by the provider once the load's request has a connection.
     connected: std.atomic.Value(bool) = .init(false),
     finished: std.atomic.Value(bool) = .init(false),
+    /// Set after `finished`, to wake `CapabilityResolver.loadWithin`.
+    done: std.Io.Event = .unset,
     /// Set before `finished`; owns any loaded catalog.
     result: model_catalog.FetchResult = undefined,
     thread: std.Thread = undefined,
@@ -531,6 +592,8 @@ const CatalogLoad = struct {
     fn run(self: *CatalogLoad, alloc: Allocator) void {
         self.result = model_catalog.fetchWithPublicFallback(self.provider, alloc, self.input);
         self.finished.store(true, .release);
+        // Safe: the waiter frees the load only after joining this thread.
+        self.done.set(io_mod.getIo());
     }
 
     /// Joins a finished load, frees it, and returns its result.
@@ -986,11 +1049,16 @@ const GatedCatalog = struct {
         if (std.mem.eql(u8, input.access.authorizationCredential() orelse "", "test-key")) {
             self.saw_credential.store(true, .seq_cst);
         }
+        const zio = io_mod.getIo();
+        const started = std.Io.Clock.Timestamp.now(zio, .awake);
         while (!self.released.load(.seq_cst)) {
             if (self.honors_cancel) if (input.cancel_flag) |flag| if (flag.load(.seq_cst)) {
                 self.saw_cancel.store(true, .seq_cst);
                 return .{ .failure = .{ .category = .cancellation } };
             };
+            if (started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds() >= gated_catalog_hold_limit_ms) {
+                return .{ .failure = .{ .category = .runtime } };
+            }
             io_mod.sleep(std.time.ns_per_ms);
         }
         var ready = FakeCatalog{ .outcome = .ready };
@@ -1023,6 +1091,10 @@ test "a first catalog load that never connects answers from the fallback after i
     const alloc = std.testing.allocator;
     var gated: GatedCatalog = .{};
     var resolver: CapabilityResolver = .{};
+    // Frees the resolver, and joins its load, when a check fails before the
+    // test frees it below. `deinit` may run only once.
+    var resolver_freed = false;
+    errdefer if (!resolver_freed) resolver.deinit(alloc);
     const input = model_catalog.FetchInput{
         .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team_123"),
         .endpoint = "/v1/models",
@@ -1042,6 +1114,7 @@ test "a first catalog load that never connects answers from the fallback after i
     try std.testing.expect(resolver.catalogEntries() == null);
 
     resolver.deinit(alloc);
+    resolver_freed = true;
     try std.testing.expectEqual(@as(usize, 1), gated.calls.load(.seq_cst));
     try std.testing.expect(gated.saw_credential.load(.seq_cst));
     try std.testing.expect(gated.saw_cancel.load(.seq_cst));
@@ -1082,18 +1155,23 @@ test "a catalog that answers after its wait ended is freed, not adopted" {
     const alloc = std.testing.allocator;
     var gated: GatedCatalog = .{ .honors_cancel = false };
     var resolver: CapabilityResolver = .{};
+    // Frees the resolver, and joins its load, when a check fails before the
+    // test frees it below. `deinit` may run only once.
+    var resolver_freed = false;
+    errdefer if (!resolver_freed) resolver.deinit(alloc);
     const input = model_catalog.FetchInput{ .endpoint = "/v1/models" };
 
     _ = try resolver.resolveWithin(alloc, gated.provider(), input, "provider/model", .{}, 20);
     try std.testing.expectEqual(CapabilityResolverState.failed, resolver.state);
     gated.released.store(true, .seq_cst);
-    while (!resolver.abandoned_loads.?.finished.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+    try std.testing.expect(loadEndedForTest(resolver.abandoned_loads.?));
 
     const later = try resolver.resolveWithin(alloc, gated.provider(), input, "provider/model", .{}, 60_000);
     try std.testing.expectEqual(@as(?u32, null), later.context_window);
     try std.testing.expect(resolver.catalogEntries() == null);
     // The testing allocator fails the test if the late catalog leaks.
     resolver.deinit(alloc);
+    resolver_freed = true;
     try std.testing.expectEqual(@as(usize, 1), gated.calls.load(.seq_cst));
 }
 
@@ -1145,6 +1223,84 @@ test "a cancelled wait for a first catalog load leaves the load for the next loo
     try std.testing.expect(!gated.saw_cancel.load(.seq_cst));
 }
 
+test "loadWithin returns when the catalog load finishes, not at the next poll" {
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+    test_load_poll_ns = 60 * std.time.ns_per_s;
+    defer test_load_poll_ns = null;
+    test_load_waits_while_running.store(0, .monotonic);
+    var gated: GatedCatalog = .{ .connects = true };
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+
+    // Holds the load 50 ms. A loop that sleeps the old fixed 2 ms wakes about 25
+    // times in it; a wait the finished load wakes begins once.
+    const releaser = try gated.releaseAfter(50);
+    defer releaser.join();
+    const started = std.Io.Clock.Timestamp.now(zio, .awake);
+    const capabilities = try resolver.resolveWithin(alloc, gated.provider(), .{ .endpoint = "/v1/models" }, "provider/model", .{}, 60_000);
+    const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds();
+    // Fails a wait that sleeps out the whole 60 s poll.
+    try std.testing.expect(elapsed_ms < 5_000);
+    // Fails the old loop, which slept a fixed 2 ms and never read the poll hook.
+    try std.testing.expect(test_load_waits_while_running.load(.monotonic) <= 3);
+    try std.testing.expectEqual(@as(?u32, 256_000), capabilities.context_window);
+    try std.testing.expectEqual(CapabilityResolverState.ready, resolver.state);
+}
+
+test "loadWithin in a cancelled task sleeps one poll, then adopts the load" {
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+    const poll_ms = 300;
+    test_load_poll_ns = poll_ms * std.time.ns_per_ms;
+    defer test_load_poll_ns = null;
+    test_load_waits_while_running.store(0, .monotonic);
+    test_load_wait_cancelled.reset();
+    var gated: GatedCatalog = .{ .connects = true };
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+
+    const Task = struct {
+        fn run(task_resolver: *CapabilityResolver, task_alloc: Allocator, catalog: *GatedCatalog) model_capabilities.ResolveError!model_capabilities.Capabilities {
+            return task_resolver.resolveWithin(task_alloc, catalog.provider(), .{ .endpoint = "/v1/models" }, "provider/model", .{}, 60_000);
+        }
+    };
+    const Releaser = struct {
+        fn run(catalog: *GatedCatalog) void {
+            const missed_cancel: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(test_load_wait_limit_ms), .clock = .awake } };
+            // Released only once the cancelled wait returned, so the load
+            // finishes during the branch's sleep. A plain thread is never
+            // cancelled, and a missed cancel times out and still releases, so
+            // the isSet check fails instead of hanging.
+            test_load_wait_cancelled.waitTimeout(io_mod.getIo(), missed_cancel) catch {};
+            catalog.released.store(true, .seq_cst);
+        }
+    };
+    // Spawned before the task, so a failed spawn cannot free the resolver
+    // while the task still uses it.
+    const releaser = try std.Thread.spawn(.{}, Releaser.run, .{&gated});
+    defer releaser.join();
+    var task = try zio.concurrent(Task.run, .{ &resolver, alloc, &gated });
+    const wait_began = loadWaitBeganForTest();
+    const started = std.Io.Clock.Timestamp.now(zio, .awake);
+    // std.Io answers only the task's first wait with `Canceled`, at once; the
+    // branch then sleeps the whole poll, and the load finishes inside it.
+    // Awaited before any check, so a failed check leaves no task running.
+    const capabilities = try task.cancel(zio);
+    const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds();
+    try std.testing.expect(wait_began);
+    try std.testing.expect(test_load_wait_cancelled.isSet());
+    // Fails a branch that loops again without sleeping: it waits a second
+    // round, which the load released at the cancel wakes.
+    try std.testing.expectEqual(@as(u32, 1), test_load_waits_while_running.load(.monotonic));
+    // Half a poll: the sleep runs on another clock than this measure.
+    try std.testing.expect(elapsed_ms >= poll_ms / 2);
+    try std.testing.expectEqual(@as(?u32, 256_000), capabilities.context_window);
+    try std.testing.expectEqual(CapabilityResolverState.ready, resolver.state);
+    try std.testing.expect(resolver.pending_load == null);
+    try std.testing.expect(resolver.abandoned_loads == null);
+}
+
 /// Loads `gated`'s catalog once through a provider with a refresh interval,
 /// then lets the interval pass, so the next `refreshWithin` is due.
 fn loadRefreshableCatalogForTest(
@@ -1167,6 +1323,10 @@ test "a due catalog refresh that never connects keeps the catalog after its wait
     const alloc = std.testing.allocator;
     var gated: GatedCatalog = .{};
     var resolver: CapabilityResolver = .{};
+    // Frees the resolver, and joins its load, when a check fails before the
+    // test frees it below. `deinit` may run only once.
+    var resolver_freed = false;
+    errdefer if (!resolver_freed) resolver.deinit(alloc);
     const provider = try loadRefreshableCatalogForTest(alloc, &resolver, &gated);
     gated.connects = false;
 
@@ -1178,6 +1338,7 @@ test "a due catalog refresh that never connects keeps the catalog after its wait
     // The refresh given up on counts as this interval's attempt.
     try resolver.refreshWithin(alloc, provider, .{ .endpoint = "/v1/models" }, 60_000);
     resolver.deinit(alloc);
+    resolver_freed = true;
     try std.testing.expectEqual(@as(usize, 2), gated.calls.load(.seq_cst));
     try std.testing.expect(gated.saw_cancel.load(.seq_cst));
 }
@@ -1209,7 +1370,7 @@ test "a catalog refresh after one given up on starts its own load and frees the 
     gated.connects = false;
 
     try resolver.refreshWithin(alloc, provider, .{ .endpoint = "/v1/models" }, 20);
-    while (!resolver.abandoned_loads.?.finished.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+    try std.testing.expect(loadEndedForTest(resolver.abandoned_loads.?));
 
     resolver.last_attempt_ms -= 60_000;
     try resolver.refreshWithin(alloc, provider, .{ .endpoint = "/v1/models" }, 20);

@@ -168,6 +168,64 @@ const JoinedPageStore = struct {
         if (index < self.heldStart()) return self.archived[index - self.trimmed].id();
         return self.held[index - self.heldStart()].id();
     }
+
+    fn isEmptyTrimmedCommandOutput(entry: TranscriptEntry) bool {
+        return entry == .raw_bytes and
+            entry.raw_bytes.class == .command_output and
+            entry.raw_bytes.tail_trimmed;
+    }
+
+    fn countsTowardPage(self: JoinedPageStore, index: usize) bool {
+        if (index < self.trimmed) return true;
+        const entry = if (index < self.heldStart())
+            self.archived[index - self.trimmed]
+        else
+            self.held[index - self.heldStart()];
+        return !isEmptyTrimmedCommandOutput(entry);
+    }
+
+    fn entryAt(self: JoinedPageStore, index: usize) ?TranscriptEntry {
+        if (index < self.trimmed) return null;
+        if (index < self.heldStart()) return self.archived[index - self.trimmed];
+        return self.held[index - self.heldStart()];
+    }
+
+    fn isEmptyTrimmedAt(self: JoinedPageStore, index: usize) bool {
+        const entry = self.entryAt(index) orelse return false;
+        return isEmptyTrimmedCommandOutput(entry);
+    }
+
+    fn isCommandOutputAt(self: JoinedPageStore, index: usize) bool {
+        const entry = self.entryAt(index) orelse return false;
+        return entry == .raw_bytes and entry.raw_bytes.class == .command_output;
+    }
+
+    fn isToolStatusAt(self: JoinedPageStore, index: usize) bool {
+        const entry = self.entryAt(index) orelse return false;
+        return entry == .raw_bytes and entry.raw_bytes.class == .tool_status;
+    }
+
+    fn sourceRange(self: JoinedPageStore, request: full_transcript_page.Request) full_transcript_page.SourceRange {
+        const total = self.len();
+        var range = full_transcript_page.sourceRange(request, total);
+        if (range.start > self.trimmed and range.start < total and self.isEmptyTrimmedAt(range.start)) {
+            while (range.start > self.trimmed and self.isEmptyTrimmedAt(range.start - 1)) {
+                range.start -= 1;
+            }
+            var head_left: usize = command_output_runtime.compact_output_row_limit;
+            while (range.start > self.trimmed and head_left > 0 and self.isCommandOutputAt(range.start - 1)) {
+                range.start -= 1;
+                head_left -= 1;
+            }
+            if (range.start > self.trimmed and self.isToolStatusAt(range.start - 1)) {
+                range.start -= 1;
+            }
+        }
+        while (range.end < total and self.isEmptyTrimmedAt(range.end)) {
+            range.end += 1;
+        }
+        return range;
+    }
 };
 
 /// An older compaction cycle replayed from the session log for Ctrl+O.
@@ -3366,6 +3424,53 @@ test "a subagent message's start mark reaches its detail live and on resume" {
     try std.testing.expect(runtime.toolDetailForEntry(runtime.toolActivityRecord(id).?.entry_id).?.subagent_started);
 }
 
+test "what a reopened record's saved call did reaches its detail live and on resume (D105)" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{};
+    defer runtime.deinit(alloc);
+
+    var metrics: Metrics = .{};
+    const call: types.ToolCall = .{ .id = "resumed-open", .name = "read_tool_result", .arguments_json = "{\"handle\":\"T51\"}" };
+    for ([_]?types.OpenedRecord{ .{ .kind = .read, .target = "src/client.rs" }, null }) |saved| {
+        const entry_id = try runtime.writeCompletedToolStatusReturningEntryId(alloc, &metrics, .completed, "Opened earlier tool call T51", true);
+        try runtime.attachHistoricalToolDetail(alloc, entry_id, call, .read, .{
+            .tool_call_id = @constCast("resumed-open"),
+            .tool_name = @constCast("read_tool_result"),
+            .status = .success,
+            .output = @constCast("T51 read_file: src/client.rs"),
+            .output_bytes = 28,
+            .stored_output_bytes = 28,
+            .opened_record = saved,
+        });
+        const restored = runtime.toolDetailForEntry(entry_id).?.opened_record;
+        if (saved) |value| {
+            try std.testing.expectEqual(value.kind, restored.?.kind);
+            try std.testing.expectEqualStrings(value.target, restored.?.target);
+            // A copy, which the detail owns.
+            try std.testing.expect(restored.?.target.ptr != value.target.ptr);
+        } else try std.testing.expect(restored == null);
+    }
+
+    const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "live-open" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "read_tool_result",
+        .activity_kind = .read,
+        .arguments_json = "{\"handle\":\"T52\"}",
+    } });
+    try std.testing.expect(runtime.toolDetailForEntry(runtime.toolActivityRecord(id).?.entry_id).?.opened_record == null);
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = id,
+        .outcome = .{ .kind = .completed, .summary = "Opened earlier tool call T52" },
+        .result = "T52 shell: run git log",
+        .result_memory = .{ .opened_record = .{ .kind = .run, .target = "git log" } },
+    } });
+    const live = runtime.toolDetailForEntry(runtime.toolActivityRecord(id).?.entry_id).?.opened_record.?;
+    try std.testing.expectEqual(types.OpenedRecord.Kind.run, live.kind);
+    try std.testing.expectEqualStrings("git log", live.target);
+}
+
 /// The file a saved call read or changed, as its result names it with
 /// symlinks followed: a committed change's (`changedPathOfResult`), or a
 /// completed read_file's (`readPathOfResult`). Null for any other call. A
@@ -4874,6 +4979,7 @@ const PendingToolDetailTerminal = struct {
     command_output_entry_id: ?u32 = null,
     command_process_entry: ?PendingCommandProcessEntry = null,
     subagent_started: bool = false,
+    opened_record: ?types.OpenedRecord = null,
     command_placement: ?types.CommandPlacement = null,
 
     fn deinit(self: *PendingToolDetailTerminal, alloc: Allocator) void {
@@ -4885,6 +4991,7 @@ const PendingToolDetailTerminal = struct {
             types.freeCommandOutputReplay(alloc, replay);
         }
         if (self.command_process_entry) |*entry| entry.deinit(alloc);
+        types.freeOpenedRecord(alloc, self.opened_record);
         self.* = .{};
     }
 };
@@ -5146,6 +5253,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "render_requests",
     "has_committed_frame",
     "committed_frame_layout",
+    "footer_close_reset_owed",
     "pending_session_scrollback_handoff",
     "terminal_dimensions_invalid",
     "full_transcript",
@@ -5176,6 +5284,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "command_output_render",
     "shimmer_active",
     "shimmer_is_overlay",
+    "loading_marker_active",
     "paint_trace",
     "tail_viewport_request",
     "tail_viewport_resolution",
@@ -5285,6 +5394,8 @@ pub const TranscriptRuntime = struct {
     /// still use the startup error path.
     has_committed_frame: bool = false,
     committed_frame_layout: render_engine.frame_layout.CommittedLayoutSnapshot = .{},
+    /// A reprint skipped while a surface opens is owed to the next plain composer frame.
+    footer_close_reset_owed: bool = false,
     transcript_commit_state: TranscriptCommitState = .invalid,
     /// A partial scroll may have moved rows into terminal history already.
     /// No ordinary repaint may run until the remaining rows are committed.
@@ -5402,6 +5513,8 @@ pub const TranscriptRuntime = struct {
     command_output_render: CommandOutputRenderPolicy = .{},
     shimmer_active: bool = false,
     shimmer_is_overlay: bool = false,
+    /// The last committed footer showed a loading marker, which needs frames.
+    loading_marker_active: bool = false,
     paint_trace: PaintTraceState = .{},
     last_visible_transcript_top_row: u16 = 1,
     last_visible_transcript_start_line: usize = 0,
@@ -6628,6 +6741,36 @@ pub const TranscriptRuntime = struct {
                 detail.resolved_path = path;
                 owned_resolved_path = null;
             }
+            tool_group_projection.extractProjectionFlagsFromResult(alloc, detail);
+            const can_read_stored = if (self.transcript_window) |window| window.state.config.saved else true;
+            if (can_read_stored) {
+                const has_stored_replay = if (detail.command_output_replay) |replay| replay == .available else false;
+                const replay_unavailable = if (detail.command_output_replay) |replay| replay == .unavailable else false;
+                const has_stored_copy = detail.result_handle != null or
+                    detail.command_artifact_handle != null or
+                    has_stored_replay;
+                if (has_stored_copy and !replay_unavailable) {
+                    if (detail.result) |old| {
+                        alloc.free(old);
+                        detail.result = null;
+                    }
+                }
+                if (record.activity_kind == .command and
+                    (detail.command_artifact_handle != null or has_stored_replay))
+                {
+                    for (self.notebook.command_output_blocks.items, 0..) |block, block_index| {
+                        const same_entry = detail.command_output_entry_id != null and
+                            block.entry_id == detail.command_output_entry_id;
+                        const same_lifecycle = command_output_runtime.sameLifecycleId(block.lifecycle_id, id);
+                        if (same_entry or same_lifecycle) {
+                            _ = command_output_runtime.trimFinishedCommandOutputBlock(self, alloc, block_index) catch |err| {
+                                debug_trace.logf("command_output", "trim skipped err={s}", .{@errorName(err)});
+                            };
+                            break;
+                        }
+                    }
+                }
+            }
         }
         return null;
     }
@@ -7030,6 +7173,7 @@ pub const TranscriptRuntime = struct {
                 .command_process_presentation = result.command_process_presentation,
                 .terminal_action_presentation = result.terminal_action_presentation,
                 .subagent_started = result.subagent_started,
+                .opened_record = result.opened_record,
             },
             command_artifact_handle,
             if (deferred or permission_denied) null else command_output_entry_id,
@@ -7373,6 +7517,7 @@ pub const TranscriptRuntime = struct {
         else
             null;
         pending.subagent_started = if (result_memory) |memory| memory.subagent_started else false;
+        pending.opened_record = try types.dupeOpenedRecord(alloc, if (result_memory) |memory| memory.opened_record else null);
         pending.command_placement = if (result_memory) |memory| memory.command_placement else null;
         pending.command_output_entry_id = if (activity_kind == .command)
             command_output_entry_id_override orelse
@@ -7437,6 +7582,11 @@ pub const TranscriptRuntime = struct {
         }
         detail.command_process_presentation = pending.command_process_presentation;
         detail.subagent_started = pending.subagent_started;
+        if (pending.opened_record) |owned| {
+            types.freeOpenedRecord(alloc, detail.opened_record);
+            detail.opened_record = owned;
+            pending.opened_record = null;
+        }
         if (pending.command_placement) |placement| detail.command_placement = placement;
         if (activity_kind == .command) {
             detail.command_output_entry_id = pending.command_output_entry_id;
@@ -7724,8 +7874,16 @@ pub const TranscriptRuntime = struct {
         var line_buf: [128]u8 = undefined;
         const line = formatTurnSummaryLine(&line_buf, summary);
         const entry = try alloc.print("{s}{s}{s}\n", .{ ui_render.dim_style, line, ui_render.reset_style });
-        // The notebook owns `entry` once the append succeeds, so only a failed
-        // append frees it.
+        const turn_recap = tool_group_projection.computeTurnRecap(
+            alloc,
+            self.notebook.entries.items,
+            self.notebook.tool_details.items,
+        ) catch |err| {
+            alloc.free(entry);
+            return err;
+        };
+        // The notebook owns `entry` and `turn_recap` once the append succeeds,
+        // so only a failed append frees them here.
         const entry_id = transcript_store.appendRawBytesEntryClassifiedAt(
             self,
             alloc,
@@ -7733,12 +7891,24 @@ pub const TranscriptRuntime = struct {
             .turn_summary,
             if (summary.completed_at_ms > 0) summary.completed_at_ms else io_mod.milliTimestamp(),
         ) catch |err| {
+            switch (turn_recap) {
+                .text => |text| alloc.free(text),
+                .uncomputed, .empty => {},
+            }
             alloc.free(entry);
             return err;
         };
+        self.notebook.entries.items[self.notebook.entries.items.len - 1].raw_bytes.turn_recap = turn_recap;
+        self.shrinkSpareEntriesCapacity(alloc);
         self.markTranscriptContentDirtyFrom(entry_id);
         try self.syncTranscriptWindow(alloc);
         return entry_id;
+    }
+
+    fn shrinkSpareEntriesCapacity(self: *TranscriptRuntime, alloc: Allocator) void {
+        if (self.notebook.entries.capacity > self.notebook.entries.items.len) {
+            self.notebook.entries.shrinkAndFree(alloc, self.notebook.entries.items.len);
+        }
     }
 
     /// Hands retention to the transcript window: entries leave only when the
@@ -7789,9 +7959,8 @@ pub const TranscriptRuntime = struct {
 
     /// The session compacted its context, after the session log committed it.
     pub fn transcriptWindowCompacted(self: *TranscriptRuntime, alloc: Allocator) !void {
-        // A new newest compaction: the cycle Ctrl+O read as "one back" is
-        // now two back.
         self.invalidateTranscriptArchive("compacted");
+        self.shrinkSpareEntriesCapacity(alloc);
         const window = if (self.transcript_window) |*value| value else return;
         const held = window.pending_drops.items.len;
         try window.compacted(alloc, self.notebook.entries.items, &window.pending_drops);
@@ -7835,7 +8004,6 @@ pub const TranscriptRuntime = struct {
         }
         const kept = window.pending_drops.items.len - ready.items.len;
         if (kept > 0) debug_trace.logf("transcript_window", "drop held entries={d} on screen", .{kept});
-        try self.keepTurnsOfStayingSummaries(alloc, &ready);
         if (ready.items.len == 0) return 0;
 
         var going: transcript_store.EntryIdSet = .empty;
@@ -7940,45 +8108,6 @@ pub const TranscriptRuntime = struct {
         return .{ .entries = set };
     }
 
-    /// Takes out of `ready` every entry of each turn whose summary stays, back
-    /// to the turn's prompt. A turn summary recaps its turn from the turn's
-    /// entries (`tool_group_projection.recapTurnSummary`), so a turn leaves only
-    /// together with its summary. The kept entries stay pending.
-    fn keepTurnsOfStayingSummaries(
-        self: *TranscriptRuntime,
-        alloc: Allocator,
-        ready: *std.ArrayList(u32),
-    ) !void {
-        if (ready.items.len == 0) return;
-        var leaving: std.AutoHashMapUnmanaged(u32, void) = .empty;
-        defer leaving.deinit(alloc);
-        for (ready.items) |id| try leaving.put(alloc, id, {});
-        var keep: std.AutoHashMapUnmanaged(u32, void) = .empty;
-        defer keep.deinit(alloc);
-        const entries = self.notebook.entries.items;
-        for (entries, 0..) |entry, index| {
-            const raw = switch (entry) {
-                .raw_bytes => |value| value,
-                else => continue,
-            };
-            if (raw.class != .turn_summary or leaving.contains(raw.id)) continue;
-            var start = tool_group_projection.turnSummaryTurnStart(entries, index);
-            if (start > 0 and std.meta.activeTag(entries[start - 1]) == .user_turn) start -= 1;
-            for (entries[start..index]) |held| {
-                if (leaving.contains(held.id())) try keep.put(alloc, held.id(), {});
-            }
-        }
-        if (keep.count() == 0) return;
-        var still: usize = 0;
-        for (ready.items) |id| {
-            if (keep.contains(id)) continue;
-            ready.items[still] = id;
-            still += 1;
-        }
-        ready.shrinkRetainingCapacity(still);
-        debug_trace.logf("transcript_window", "drop kept turn entries={d} for their summary", .{keep.count()});
-    }
-
     /// Swap the bytes of the `raw_bytes` entry with `entry_id` to a dup of
     /// `new_bytes` and regenerate the transcript byte buffer. Returns false
     /// when no such entry exists (e.g. cleared by `clearTranscript`).
@@ -8065,6 +8194,11 @@ pub const TranscriptRuntime = struct {
 
     pub fn appendAssistantThematicRule(self: *TranscriptRuntime, alloc: Allocator) !u32 {
         return transcript_store.appendAssistantThematicRule(self, alloc);
+    }
+
+    /// Copies `answers`; the caller keeps its own.
+    pub fn appendQuestionAnswers(self: *TranscriptRuntime, alloc: Allocator, answers: []const types.QuestionAnswer) !u32 {
+        return transcript_store.appendQuestionAnswers(self, alloc, answers);
     }
 
     /// Walk `entries` and return a pointer to the segments of the
@@ -8357,12 +8491,11 @@ pub const TranscriptRuntime = struct {
         self.resetFullTranscriptPageNavigation();
     }
 
-    /// Whether the newest Ctrl+O pages show the cycle before the held one
-    /// with it: the session log holds a compaction and the window no longer
-    /// holds that cycle in memory (when it does, the held entries already
-    /// span both).
+    /// Whether the newest Ctrl+O pages join an older cycle from the session
+    /// log (`transcript_archive_available` is set only when resume left older
+    /// cycles unloaded).
     pub fn ctrlOJoinsPreviousCycle(self: *const TranscriptRuntime) bool {
-        return self.transcript_archive_available and !self.transcriptWindowHoldsPreviousCycle();
+        return self.transcript_archive_available;
     }
 
     /// The newest older cycle Ctrl+O shows on pages of its own.
@@ -8631,6 +8764,13 @@ pub const TranscriptRuntime = struct {
         const after = held.runtime.notebook.entries.items;
         if (after.len != keep) return error.TranscriptArchiveTrimKeptEntries;
         if (first_kept) |id| if (after[0].id() != id) return error.TranscriptArchiveTrimKeptEntries;
+        if (after.len == 0) {
+            held.runtime.notebook.entries.shrinkAndFree(held.alloc, 0);
+            held.runtime.notebook.transcript.shrinkAndFree(held.alloc, 0);
+            held.runtime.notebook.tool_details.shrinkAndFree(held.alloc, 0);
+            held.runtime.notebook.command_output_blocks.shrinkAndFree(held.alloc, 0);
+            held.runtime.notebook.folded_command_blocks.shrinkAndFree(held.alloc, 0);
+        }
         held.trimmed += drop_count;
         debug_trace.logf("full_transcript_cache", "archive_trimmed back=1 dropped={d} kept={d} trimmed={d}", .{ drop_count, keep, held.trimmed });
     }
@@ -8645,12 +8785,11 @@ pub const TranscriptRuntime = struct {
         return !window.state.turn_open;
     }
 
-    /// Whether the transcript window still holds the cycle before the newest
-    /// compaction, which it does until the first turn end after it, once the
-    /// log holds that cycle.
+    /// The current session always keeps all held blocks, so no previous cycle
+    /// waits to be dropped at turn end.
     pub fn transcriptWindowHoldsPreviousCycle(self: *const TranscriptRuntime) bool {
-        const window = if (self.transcript_window) |*value| value else return false;
-        return window.state.prev_first != null;
+        _ = self;
+        return false;
     }
 
     fn resetFullTranscriptPageNavigation(self: *TranscriptRuntime) void {
@@ -8791,6 +8930,171 @@ pub const TranscriptRuntime = struct {
         self.footer_viewport.clearExternalInvalidation();
         self.terminal_reset_pending = true;
         try self.initViewportWithReservedRows(metrics, 1, min_body_rows);
+    }
+
+    fn footerCloseStrandsTranscript(
+        self: *const TranscriptRuntime,
+        footer_shrank: bool,
+        footer: render_engine.frame_layout.FooterMeasurement,
+        footer_area: render_engine.frame_layout.FrameRect,
+        selection: ?ViewportSelection,
+        source_visual_rows: u32,
+    ) bool {
+        const shown = selection orelse return false;
+        const rows_above_viewport = shown.start_line > 0 or shown.partial_skip_rows > 0;
+        const rows_above_footer = @as(u32, self.layout.rows) -| @as(u32, footer_area.height());
+        const plain_composer = footer.picker_rows == 0 and footer.banner_rows == 0;
+        return footer_shrank and
+            plain_composer and
+            self.has_committed_frame and
+            self.committed_frame_layout.terminal_cols == self.layout.cols and
+            self.resize_history_row_delta == null and
+            self.pending_resize_observation == null and
+            footer_area.bottom < self.layout.rows and
+            rows_above_viewport and
+            source_visual_rows >= rows_above_footer;
+    }
+
+    fn footerShrank(self: *const TranscriptRuntime, footer_area: render_engine.frame_layout.FrameRect) bool {
+        return footer_area.height() < self.committed_frame_layout.footer_area.height();
+    }
+
+    fn footerCloseResetDecision(
+        self: *TranscriptRuntime,
+        footer: render_engine.frame_layout.FooterMeasurement,
+        footer_area: render_engine.frame_layout.FrameRect,
+        footer_surface_opening: bool,
+        selection: ?ViewportSelection,
+        source_visual_rows: u32,
+    ) bool {
+        const footer_settled = footer.picker_rows > 0 or footer.banner_rows > 0 or footer_area.bottom >= self.layout.rows;
+        if (footer_settled) self.footer_close_reset_owed = false;
+        const shrink_due = self.footerShrank(footer_area) or self.footer_close_reset_owed;
+        if (!self.footerCloseStrandsTranscript(shrink_due, footer, footer_area, selection, source_visual_rows)) return false;
+        if (footer_surface_opening) {
+            self.footer_close_reset_owed = true;
+            return false;
+        }
+        self.footer_close_reset_owed = false;
+        return true;
+    }
+
+    pub fn solveFrameWithFooterCloseReset(
+        self: *TranscriptRuntime,
+        metrics: *Metrics,
+        comptime Context: type,
+        ctx: *Context,
+        input: render_engine.frame_layout.SolveInput,
+        prepare_candidate: *const fn (*Context, render_engine.frame_layout.FrameLayout) anyerror!render_engine.frame_fixed_point.CandidatePreparation,
+        resolve_candidate: *const fn (*Context, render_engine.frame_layout.FrameLayout, render_engine.frame_scroll_plan.FrameScrollPlan) anyerror!render_engine.frame_fixed_point.CandidateResolution,
+        footer_surface_opening: bool,
+        prepared: *const ?transcript_painter.PreparedTranscriptSurfacePaint,
+    ) !render_engine.frame_fixed_point.FramePlan {
+        const plan = try render_engine.frame_fixed_point.solve(Context, ctx, input, prepare_candidate, resolve_candidate);
+        const selection = if (prepared.*) |*paint| paint.selection else null;
+        const source_rows = if (prepared.*) |*paint| paint.sourceTotalVisualRows() else 0;
+        if (!self.footerCloseResetDecision(input.footer, plan.layout.footer_area, footer_surface_opening, selection, source_rows)) return plan;
+        debug_trace.logf("scroll", "footer_close_reset footer_bottom={d} terminal_rows={d} source_visual_rows={d} committed_footer_rows={d} footer_picker_rows={d} footer_banner_rows={d} footer_surface_opening={any}", .{ plan.layout.footer_area.bottom, self.layout.rows, source_rows, self.committed_frame_layout.footer_area.height(), input.footer.picker_rows, input.footer.banner_rows, footer_surface_opening });
+        // Pinned by resize_tests.zig "a footer surface closed after transcript growth leaves the composer on the bottom row".
+        try self.requestTerminalReset(metrics);
+        var reset_input = input;
+        reset_input.owned_top = self.owned_top_row;
+        return render_engine.frame_fixed_point.solve(Context, ctx, reset_input, prepare_candidate, resolve_candidate);
+    }
+
+    test "a footer close strands the transcript only when every condition holds" {
+        const above: ViewportSelection = .{
+            .top_row = 1,
+            .bottom_row = 8,
+            .start_line = 16,
+            .partial_skip_rows = 0,
+            .line_count = 8,
+        };
+        const footer: render_engine.frame_layout.FrameRect = .{ .top = 9, .bottom = 11 };
+        const bottom_footer: render_engine.frame_layout.FrameRect = .{ .top = 18, .bottom = 20 };
+        const fills_gap: u32 = 24;
+        const plain: render_engine.frame_layout.FooterMeasurement = .{ .natural_rows = 3, .min_rows = 1, .max_rows = 3 };
+        const picker: render_engine.frame_layout.FooterMeasurement = .{ .natural_rows = 12, .min_rows = 1, .max_rows = 12, .picker_rows = 8 };
+        const notice: render_engine.frame_layout.FooterMeasurement = .{ .natural_rows = 4, .min_rows = 1, .max_rows = 4, .banner_rows = 1 };
+        var shell = TranscriptRuntime{
+            .layout = .{
+                .rows = 20,
+                .cols = 100,
+                .content_bottom = 16,
+                .divider_top_row = 17,
+                .input_row = 18,
+                .divider_bottom_row = 19,
+                .hint_row = 20,
+            },
+            .has_committed_frame = true,
+            .committed_frame_layout = .{ .terminal_cols = 100 },
+        };
+        try std.testing.expect(shell.footerCloseStrandsTranscript(true, plain, footer, above, fills_gap));
+
+        try std.testing.expect(!shell.footerCloseStrandsTranscript(false, plain, footer, above, fills_gap));
+        try std.testing.expect(!shell.footerCloseStrandsTranscript(true, plain, footer, null, fills_gap));
+        try std.testing.expect(!shell.footerCloseStrandsTranscript(true, plain, bottom_footer, above, fills_gap));
+        try std.testing.expect(!shell.footerCloseStrandsTranscript(true, picker, footer, above, fills_gap));
+        try std.testing.expect(!shell.footerCloseStrandsTranscript(true, notice, footer, above, fills_gap));
+        var at_top = above;
+        at_top.start_line = 0;
+        try std.testing.expect(!shell.footerCloseStrandsTranscript(true, plain, footer, at_top, fills_gap));
+        try std.testing.expect(!shell.footerCloseStrandsTranscript(true, plain, footer, above, 10));
+        try std.testing.expect(!shell.footerCloseStrandsTranscript(true, plain, footer, above, 16));
+        try std.testing.expect(shell.footerCloseStrandsTranscript(true, plain, footer, above, 17));
+
+        shell.has_committed_frame = false;
+        try std.testing.expect(!shell.footerCloseStrandsTranscript(true, plain, footer, above, fills_gap));
+        shell.has_committed_frame = true;
+
+        shell.committed_frame_layout.terminal_cols = 80;
+        try std.testing.expect(!shell.footerCloseStrandsTranscript(true, plain, footer, above, fills_gap));
+        shell.committed_frame_layout.terminal_cols = 100;
+
+        shell.resize_history_row_delta = 3;
+        try std.testing.expect(!shell.footerCloseStrandsTranscript(true, plain, footer, above, fills_gap));
+        shell.resize_history_row_delta = null;
+
+        shell.pending_resize_observation = .{
+            .layout = shell.layout,
+            .apply_after_ms = 0,
+            .expected_row = null,
+            .result = .unavailable,
+            .phase = .live,
+        };
+        try std.testing.expect(!shell.footerCloseStrandsTranscript(true, plain, footer, above, fills_gap));
+        shell.pending_resize_observation = null;
+
+        const grown: render_engine.frame_layout.FrameRect = .{ .top = 7, .bottom = 11 };
+        shell.committed_frame_layout.footer_area = footer;
+        try std.testing.expect(!shell.footerShrank(grown));
+        try std.testing.expect(!shell.footerCloseStrandsTranscript(shell.footerShrank(grown), plain, grown, above, fills_gap));
+        shell.committed_frame_layout.footer_area = grown;
+        try std.testing.expect(shell.footerShrank(footer));
+
+        try std.testing.expect(shell.footerCloseStrandsTranscript(true, plain, footer, above, fills_gap));
+
+        shell.committed_frame_layout.footer_area = .{ .top = 9, .bottom = 20 };
+        try std.testing.expect(!shell.footerCloseResetDecision(plain, footer, true, above, fills_gap));
+        try std.testing.expect(shell.footer_close_reset_owed);
+        shell.committed_frame_layout.footer_area = footer;
+        try std.testing.expect(shell.footerCloseResetDecision(plain, footer, false, above, fills_gap));
+        try std.testing.expect(!shell.footer_close_reset_owed);
+        shell.footer_close_reset_owed = true;
+        try std.testing.expect(!shell.footerCloseResetDecision(picker, footer, false, above, fills_gap));
+        try std.testing.expect(!shell.footer_close_reset_owed);
+
+        shell.footer_close_reset_owed = true;
+        try std.testing.expect(shell.footerCloseResetDecision(plain, footer, false, above, fills_gap));
+        try std.testing.expect(!shell.footer_close_reset_owed);
+
+        shell.footer_close_reset_owed = true;
+        try std.testing.expect(!shell.footerCloseResetDecision(notice, footer, false, above, fills_gap));
+        try std.testing.expect(!shell.footer_close_reset_owed);
+
+        shell.footer_close_reset_owed = true;
+        try std.testing.expect(!shell.footerCloseResetDecision(plain, bottom_footer, false, above, fills_gap));
+        try std.testing.expect(!shell.footer_close_reset_owed);
     }
 
     pub fn requestTerminalResetAfterResize(
@@ -13049,7 +13353,7 @@ pub const TranscriptRuntime = struct {
             return source;
         }
         const store = self.joinedPageStore() orelse return error.TranscriptArchiveNotLoaded;
-        const range = full_transcript_page.sourceRange(request, store.len());
+        const range = store.sourceRange(request);
         // A page that reaches into the part a trimmed cycle let go needs the
         // whole cycle, which loads at the same indexes.
         if (range.start < store.trimmed) return error.TranscriptArchiveNotLoaded;
@@ -13150,6 +13454,7 @@ pub const TranscriptRuntime = struct {
             @min(self.notebook.command_output_blocks.items.len, range.len()),
         );
         for (self.notebook.entries.items[range.start..range.end]) |entry| {
+            if (JoinedPageStore.isEmptyTrimmedCommandOutput(entry)) continue;
             if (pending_drops.len > 0 and std.mem.findScalar(u32, pending_drops, entry.id()) != null) continue;
             source.entries.appendAssumeCapacity(
                 try transcript_store.cloneEntryForSnapshot(alloc, entry),
@@ -13251,6 +13556,7 @@ pub const TranscriptRuntime = struct {
         const entries = self.notebook.entries.items[range.start..range.end];
         var total: usize = entries.len *| @sizeOf(TranscriptEntry);
         for (entries) |entry| {
+            if (JoinedPageStore.isEmptyTrimmedCommandOutput(entry)) continue;
             total +|= transcript_store.entrySnapshotRetainedBytes(entry);
             if (full_diff_resolver) |resolver| {
                 const raw = switch (entry) {

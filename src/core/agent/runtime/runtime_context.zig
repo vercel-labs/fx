@@ -131,6 +131,7 @@ pub const State = struct {
         current: []const ChatMessage,
     ) Allocator.Error!?Restart {
         if (self.captured != null) return null;
+        if (history.len == 0) return null;
         const summary = switch (history[0]) {
             .compacted_summary => |entry| entry.summary,
             .assistant, .interrupted => return null,
@@ -528,4 +529,21 @@ test "an update the running turn kept after fx's own summary is not noted again"
     try std.testing.expect(restart.update == null);
     try std.testing.expectEqualStrings(note, state.known_update.?);
     try std.testing.expect(try state.refresh(arena, arena, &auto) == null);
+}
+
+test "an empty history after fx's own summary gives no restart and leaves the turn's state as it was" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var saved = [_][]u8{@constCast("Runtime context: permission mode is ask.")};
+    const auto = systemMessages(&.{"Runtime context: permission mode is auto."});
+    var state = try State.init(arena, &.{assistantTurn(.{ .runtime_context = &saved })}, null);
+    const note = (try state.refresh(arena, arena, &auto)).?;
+    const before = state;
+
+    try std.testing.expect(try state.restartAfterSummary(arena, arena, &.{}, &.{}, &auto) == null);
+    try std.testing.expectEqual(before.frozen.?.ptr, state.frozen.?.ptr);
+    try std.testing.expect(state.captured == null);
+    try std.testing.expectEqualStrings(note, state.known_update.?);
+    try std.testing.expectEqualStrings(saved[0], state.messages()[0].content.?);
 }

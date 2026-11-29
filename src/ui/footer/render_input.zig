@@ -20,8 +20,6 @@ const display_width = @import("../../core/shared/display_width.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const types = @import("../../core/shared/types.zig");
 const workspace_access = @import("../../core/workspace/workspace_access.zig");
-const workspace_trust = @import("../../core/workspace_trust/workspace_trust.zig");
-const host_target = @import("../../core/hosts/target.zig");
 const file_index = @import("../../core/workspace/file_index.zig");
 const workspace_menu = @import("../../core/workspace/workspace_menu.zig");
 const activity_runtime = @import("../../core/output/activity_runtime.zig");
@@ -86,6 +84,7 @@ pub const ModelMenuProjection = struct {
     load_state: model_cache_runtime.ModelMenuLoadState = .loading,
     catalog_state: model_cache_runtime.ModelMenuCatalogState = .{},
     items: []const model_cache_runtime.ModelMenuItem = &.{},
+    shows_display_names: bool = false,
     provider_index: usize = 0,
     selected_index: usize = 0,
     window_start: usize = 0,
@@ -99,11 +98,15 @@ pub const ModelMenuProjection = struct {
     }
 
     pub fn filteredItemCount(self: ModelMenuProjection) usize {
-        return model_cache_runtime.modelMenuFilteredItemCount(self.items, self.providerFilter(), self.query);
+        return model_cache_runtime.modelMenuFilteredItemCount(self.items, self.providerFilter(), self.query, self.shows_display_names);
     }
 
     pub fn itemAt(self: ModelMenuProjection, display_index: usize) ?*const model_cache_runtime.ModelMenuItem {
-        return model_cache_runtime.modelMenuItemAt(self.items, self.providerFilter(), self.query, display_index);
+        return model_cache_runtime.modelMenuItemAt(self.items, self.providerFilter(), self.query, self.shows_display_names, display_index);
+    }
+
+    pub fn itemLabel(self: ModelMenuProjection, item: model_cache_runtime.ModelMenuItem) []const u8 {
+        return item.displayName(self.shows_display_names);
     }
 };
 
@@ -119,6 +122,12 @@ pub const SessionMenuProjection = struct {
     query: []const u8 = "",
     now_ms: i64 = 0,
     selection_failure: ?session_catalog.ResumeFailure = null,
+    /// The rows are a listing's first part; the rest still loads.
+    rest_loading: bool = false,
+    /// The session the picker opens, whose row shows it opening.
+    opening_id: ?[]const u8 = null,
+    /// Animation phase of the opening row's loading marker.
+    marker_phase: i16 = 0,
 
     pub fn filteredItemCount(self: SessionMenuProjection) usize {
         return session_catalog.filteredCount(self.summaries, self.query);
@@ -134,6 +143,22 @@ pub const SessionMenuProjection = struct {
 
     pub fn itemAt(self: SessionMenuProjection, display_index: usize) ?*const session_store.SessionSummary {
         return session_catalog.summaryAt(self.summaries, self.query, display_index);
+    }
+
+    pub fn isOpening(self: SessionMenuProjection, summary: session_store.SessionSummary) bool {
+        const id = self.opening_id orelse return false;
+        return std.mem.eql(u8, id, summary.id);
+    }
+
+    /// Whether a listed row shows its session opening, so the frame keeps
+    /// its loading marker blinking.
+    pub fn showsOpening(self: SessionMenuProjection) bool {
+        if (self.opening_id == null or self.load_state != .ready) return false;
+        var index: usize = 0;
+        while (self.itemAt(index)) |summary| : (index += 1) {
+            if (self.isOpening(summary.*)) return true;
+        }
+        return false;
     }
 };
 
@@ -156,9 +181,10 @@ pub const ForkMenuProjection = struct {
 pub const EffortMenuProjection = struct {
     active: bool = false,
     model: []const u8 = "",
-    /// `default`, then the model's levels.
+    /// The levels that match the query: `default`, then the model's levels.
     levels: []const types.ReasoningEffort = &.{},
-    current: usize = 0,
+    /// The level in use, or null when the query leaves it out.
+    current: ?usize = null,
     selected: usize = 0,
     window_start: usize = 0,
 };
@@ -300,6 +326,7 @@ pub const usageCodexHasPeriods = usage_presentation.codexHasPeriods;
 
 pub fn usageMenuProjection(
     menu: *const usage_menu.State,
+    query: []const u8,
 ) UsageMenuProjection {
     return .{
         .active = menu.active,
@@ -307,6 +334,7 @@ pub fn usageMenuProjection(
         .selected_model = menu.selected_model,
         .model_window_start = menu.model_window_start,
         .detail = menu.detail,
+        .query = query,
         .snapshot = if (menu.snapshot) |*snapshot| snapshot else null,
     };
 }
@@ -357,7 +385,6 @@ pub fn infoPanelProjection(panel: *const info_panel.State, cols: u16, terminal_r
 pub const CompactCommandMenuProjection = union(enum) {
     statusline: StatuslineMenuProjection,
     info_panel: InfoPanelProjection,
-    usage: UsageMenuProjection,
     workspace: WorkspaceMenuProjection,
 };
 
@@ -410,6 +437,7 @@ pub fn modelMenuProjection(cache: *const model_cache_runtime.Runtime) ModelMenuP
         .load_state = cache.menu.load_state,
         .catalog_state = cache.menu.catalog_state,
         .items = cache.menu.items.items,
+        .shows_display_names = cache.menu.shows_display_names,
         .provider_index = cache.menu.provider_index,
         .selected_index = cache.menu.selected_index,
         .window_start = cache.menu.window_start,
@@ -454,6 +482,7 @@ pub const RenderContext = struct {
     provider_picker_completions: []const []const u8 = &.{},
     /// Parallel to `provider_picker_completions`; an empty entry renders no annotation.
     provider_picker_annotations: []const []const u8 = &.{},
+    provider_picker_detail_lines: []const []const u8 = &.{},
     provider_picker_completion_index: usize = 0,
     provider_picker_completion_window_start: usize = 0,
     provider_picker_completion_anchor: usize = 0,
@@ -512,8 +541,6 @@ pub const RenderContext = struct {
     danger_status_compact: []const u8 = "",
     esc_clear_armed: bool = false,
     esc_interrupt_armed: bool = false,
-    /// Shown while the startup folder-access gate asks for trust.
-    trust_prompt: ?*const workspace_trust.prompt.Prompt = null,
     question: ?question_prompt.Projection = null,
     /// The wait a view shows as a card for a subagent's item that only the
     /// person can continue. It takes the block the question panel takes, and
@@ -525,17 +552,9 @@ pub const RenderContext = struct {
     input: *const InputRuntime,
 };
 
-/// The Folder access prompt to draw. libfx's wasm terminal never shows it, so
-/// its drawing code stays out of that build.
-pub inline fn shownTrustPrompt(ctx: anytype) ?*const workspace_trust.prompt.Prompt {
-    if (comptime host_target.is_wasm) return null;
-    return ctx.trust_prompt;
-}
-
 pub fn activeCompactCommandMenu(ctx: RenderContext) ?CompactCommandMenuProjection {
     if (ctx.statusline_menu.active) return .{ .statusline = ctx.statusline_menu };
     if (ctx.info_panel.active) return .{ .info_panel = ctx.info_panel };
-    if (ctx.usage_menu.active) return .{ .usage = ctx.usage_menu };
     if (ctx.workspace_menu.active) return .{ .workspace = ctx.workspace_menu };
     return null;
 }
@@ -570,7 +589,25 @@ fn steering_unit_width(raw: []const u8) usize {
     return width + display_width.visibleWidth(raw[safe_start..]);
 }
 
-/// Borrows at most two visible row slices; measurement and painting share this layout.
+/// The offset past the lines of only spaces and tabs that begin at `start`.
+fn skipBlankLines(message: []const u8, start: usize) usize {
+    var offset = start;
+    while (true) {
+        var end = offset;
+        while (end < message.len and (message[end] == ' ' or message[end] == '\t')) end += 1;
+        if (end == message.len) return end;
+        if (message[end] != '\n' and message[end] != '\r') return offset;
+        const cr = message[end] == '\r';
+        end += 1;
+        if (cr and end < message.len and message[end] == '\n') end += 1;
+        offset = end;
+    }
+}
+
+/// Borrows at most `max_message_layout_rows` visible row slices; measurement and
+/// painting share this layout. Blank lines around text take no row, so a preview
+/// never shows an empty row or a lone `…` for them. A message with no text, such
+/// as a queued image-only one, keeps its single row so its marker still shows.
 pub fn steering_message_layout(
     message: []const u8,
     width: u16,
@@ -581,7 +618,8 @@ pub fn steering_message_layout(
         .content_width = if (waits_for_boundary) width -| 2 else width,
     };
     const limit = @min(row_limit, max_message_layout_rows);
-    var offset: usize = 0;
+    const first_text = skipBlankLines(message, 0);
+    var offset: usize = if (first_text == message.len) 0 else first_text;
     while (layout.row_count < limit) {
         const start = offset;
         var cells: usize = 0;
@@ -612,6 +650,7 @@ pub fn steering_message_layout(
             const cr = message[offset] == '\r';
             offset += 1;
             if (cr and offset < message.len and message[offset] == '\n') offset += 1;
+            offset = skipBlankLines(message, offset);
         } else if (!soft_separator and offset < message.len) {
             if (last_space) |space| {
                 if (space > start) {
@@ -679,7 +718,8 @@ test "steering preview layout retains prefix slices at row boundaries" {
         .{ .text = "one two three", .width = 7, .first = "one two", .second = "three", .truncated = false },
         .{ .text = "abc \ndef", .width = 3, .first = "abc", .second = "def", .truncated = false },
         .{ .text = "界海語", .width = 3, .first = "界", .second = "海", .truncated = true },
-        .{ .text = "first\n\nthird", .width = 20, .first = "first", .second = "", .truncated = true },
+        .{ .text = "first\n\nthird", .width = 20, .first = "first", .second = "third", .truncated = false },
+        .{ .text = "\n \t\nfirst\r\n\r\n  \nsecond\nthird", .width = 20, .first = "first", .second = "second", .truncated = true },
     };
     for (cases) |case| {
         const layout = steering_message_layout(case.text, case.width, false, 2);
@@ -688,6 +728,24 @@ test "steering preview layout retains prefix slices at row boundaries" {
         try std.testing.expectEqualStrings(case.second, layout.rows[1]);
         try std.testing.expectEqual(case.truncated, layout.truncated);
     }
+}
+
+test "steering preview layout skips blank lines, so they draw no empty row or lone ellipsis" {
+    const trailing = steering_message_layout("only line\n  \n\n", 20, false, 2);
+    try std.testing.expectEqual(@as(u16, 1), trailing.row_count);
+    try std.testing.expectEqualStrings("only line", trailing.rows[0]);
+    try std.testing.expect(!trailing.truncated);
+
+    // A message with no text keeps one row, as a queued image-only message needs.
+    for ([_][]const u8{ "", " \n\t\n" }) |no_text| {
+        const blank = steering_message_layout(no_text, 20, false, 2);
+        try std.testing.expectEqual(@as(u16, 1), blank.row_count);
+        try std.testing.expect(!blank.truncated);
+    }
+    try std.testing.expectEqual(@as(u16, 2), steeringBannerRowsForMessages(&.{" \n "}, true, 80));
+
+    // A queued steering message with a blank line reserves its two real rows.
+    try std.testing.expectEqual(@as(u16, 3), steeringBannerRowsForMessages(&.{"first\n\nthird"}, true, 80));
 }
 
 pub fn transientActivityGapRows(shell: *const TranscriptRuntime, tool_before_activity: bool) u16 {

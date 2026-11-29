@@ -4,7 +4,7 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const Allocator = std.mem.Allocator;
 
-const max_providers = 32;
+pub const max_providers = 32;
 const max_models = 256;
 pub const max_id_bytes = 64;
 pub const max_model_bytes = 1024;
@@ -15,7 +15,9 @@ const max_json_bytes = 1024 * 1024;
 pub const max_effort_levels = 16;
 const max_effort_name_bytes = 64;
 const max_headers = 16;
-const max_header_name_bytes = 64;
+pub const max_header_name_bytes = 64;
+const max_command_args = 16;
+const max_command_arg_bytes = 1024;
 /// One day: longer than any wait a person sits through, and it keeps every
 /// bound far from overflow.
 pub const max_timeout_ms = 24 * 60 * 60 * 1000;
@@ -88,6 +90,8 @@ pub const OutputLimitField = enum { max_tokens, max_completion_tokens };
 pub const Auth = union(enum) {
     none,
     bearer: []const u8,
+    /// The helper program and its arguments, run without a shell, that prints the connection's token; it holds the argv, never a token.
+    command: []const []const u8,
 };
 
 /// A request header whose value is read from the environment variable `env`
@@ -159,6 +163,10 @@ pub const Definition = struct {
     /// itself, including one the settings do not declare. Its `id` is empty.
     model_defaults: ?ModelMetadata = null,
     model_metadata: []const ModelMetadata = &.{},
+    /// Helper working folder when this connection came from a mod (`<mods>/<name>`).
+    working_dir: ?[]const u8 = null,
+    /// Installed mod name when this connection came from a mod; null for settings.json.
+    mod_name: ?[]const u8 = null,
 
     /// Caller owns the returned URL. base_url is already a validated API prefix.
     pub fn chat_url(self: Definition, alloc: Allocator) Allocator.Error![]u8 {
@@ -213,9 +221,21 @@ pub const Definition = struct {
         switch (self.auth) {
             .none => {},
             .bearer => |env| hash_part(&hash, env),
+            .command => |argv| {
+                var count: [4]u8 = undefined;
+                std.mem.writeInt(u32, &count, @intCast(argv.len), .little);
+                hash.update(&count);
+                for (argv) |arg| hash_part(&hash, arg);
+            },
         }
+        if (self.working_dir) |dir| hash_part(&hash, dir);
         return hash.finalResult();
     }
+};
+
+pub const ModSource = struct {
+    name: []const u8,
+    dir: []const u8,
 };
 
 /// Where in the providers object a refused setting is: its keys joined with
@@ -293,7 +313,7 @@ pub fn failure_advice(err: anyerror) ?[]const u8 {
         error.InvalidProtocol => "the protocol is openai-chat-completions, openai-responses, or anthropic-messages",
         error.InvalidBaseUrl => "base_url is an http or https URL with no user, query, or fragment",
         error.InsecureBaseUrl => "base_url uses https, or http only for localhost, 127.0.0.1, or [::1]",
-        error.InvalidAuth => "auth is {\"type\": \"none\"} or {\"type\": \"bearer\", \"env\": \"VARIABLE\"}",
+        error.InvalidAuth => "auth is {\"type\": \"none\"}, {\"type\": \"bearer\", \"env\": \"VARIABLE\"}, or {\"type\": \"command\", \"command\": [\"program\", \"argument\"]} where program is a bare name or an absolute path",
         error.InvalidEnvironmentName => "a variable's name uses letters, digits, and _, and does not start with a digit",
         error.InvalidProviderId => "a connection's name starts with a letter and uses letters, digits, _, and -",
         error.ReservedProviderId => "gateway, codex, and grok are fx's own providers; give the connection another name",
@@ -304,6 +324,14 @@ pub fn failure_advice(err: anyerror) ?[]const u8 {
         error.InvalidRequestFields => "request fields are a JSON object with non-empty keys, nested at most 16 deep",
         error.LimitExceeded => "this is over fx's limit; make it shorter, or use fewer entries",
         else => null,
+    };
+}
+
+pub fn mod_failure_advice(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.InvalidAuth => "auth is {\"type\": \"none\"}, {\"type\": \"bearer\", \"env\": \"VARIABLE\"}, or {\"type\": \"command\", \"command\": [\"program\", \"argument\"]}; a mod's program must stay inside the mod",
+        error.ReservedProviderId => "gateway, codex, grok, and google are fx's own providers; give the connection another name",
+        else => failure_advice(err),
     };
 }
 
@@ -325,8 +353,9 @@ pub fn header_value(value: ?[]const u8) HeaderValue {
 
 pub const Registry = struct {
     definitions: []const Definition = &.{},
-    /// Holds every slice the definitions point at. Null for an empty registry
-    /// and for a view built from another registry's `definitions`.
+    warnings: []const []const u8 = &.{},
+    /// Holds every slice the definitions and warnings point at. Null for an
+    /// empty registry and for a view built from another registry's `definitions`.
     arena: ?*std.heap.ArenaAllocator = null,
 
     /// Parse the providers object itself, not the surrounding settings object.
@@ -341,6 +370,44 @@ pub const Registry = struct {
 
     /// `parse`, leaving in `at` where a refused setting is.
     pub fn parse_located(alloc: Allocator, providers: std.json.Value, at: ?*FailurePath) ParseError!Registry {
+        return parse_located_impl(alloc, providers, at, null);
+    }
+
+    pub fn parse_located_for_mod(
+        alloc: Allocator,
+        providers: std.json.Value,
+        at: ?*FailurePath,
+        mod_source: ModSource,
+    ) ParseError!Registry {
+        return parse_located_impl(alloc, providers, at, mod_source);
+    }
+
+    /// Parses a mod's `providers` directly into the caller-owned `owned` arena.
+    pub fn parse_definitions_for_mod(
+        owned: Allocator,
+        providers: std.json.Value,
+        at: ?*FailurePath,
+        mod_source: ModSource,
+    ) ParseError![]const Definition {
+        if (providers != .object) return error.InvalidObject;
+        if (providers.object.count() > max_providers) return error.LimitExceeded;
+        const definitions = try owned.alloc(Definition, providers.object.count());
+        var iterator = providers.object.iterator();
+        var index: usize = 0;
+        while (iterator.next()) |entry| : (index += 1) {
+            enter(at, entry.key_ptr.*);
+            definitions[index] = try parse_definition(owned, entry.key_ptr.*, entry.value_ptr.*, at, mod_source);
+            leave(at);
+        }
+        return definitions;
+    }
+
+    fn parse_located_impl(
+        alloc: Allocator,
+        providers: std.json.Value,
+        at: ?*FailurePath,
+        mod_source: ?ModSource,
+    ) ParseError!Registry {
         if (providers != .object) return error.InvalidObject;
         if (providers.object.count() > max_providers) return error.LimitExceeded;
         const arena = try alloc.create(std.heap.ArenaAllocator);
@@ -350,15 +417,33 @@ pub const Registry = struct {
             alloc.destroy(arena);
         }
         const owned = arena.allocator();
-        const definitions = try owned.alloc(Definition, providers.object.count());
+        const definitions_buf = try owned.alloc(Definition, providers.object.count());
+        var warnings_list: std.ArrayList([]const u8) = .empty;
         var iterator = providers.object.iterator();
         var index: usize = 0;
-        while (iterator.next()) |entry| : (index += 1) {
+        while (iterator.next()) |entry| {
+            // Settings keep loading with a warning. A mod's connection is
+            // refused in `parse_definition` instead.
+            if (mod_source == null) {
+                if (late_reserved_name(entry.key_ptr.*)) |reserved| {
+                    const warning = try owned.print(
+                        "providers.{s}: {s} is now fx's own provider; rename this connection to keep using it",
+                        .{ entry.key_ptr.*, reserved },
+                    );
+                    try warnings_list.append(owned, warning);
+                    continue;
+                }
+            }
             enter(at, entry.key_ptr.*);
-            definitions[index] = try parse_definition(owned, entry.key_ptr.*, entry.value_ptr.*, at);
+            definitions_buf[index] = try parse_definition(owned, entry.key_ptr.*, entry.value_ptr.*, at, mod_source);
             leave(at);
+            index += 1;
         }
-        return .{ .definitions = definitions, .arena = arena };
+        return .{
+            .definitions = definitions_buf[0..index],
+            .warnings = warnings_list.items,
+            .arena = arena,
+        };
     }
 
     /// Bounded, duplicate-rejecting convenience parser for a raw providers object.
@@ -400,8 +485,11 @@ pub const Registry = struct {
 };
 
 /// `owned` is the registry's arena: a failure frees nothing here.
-fn parse_definition(owned: Allocator, id: []const u8, value: std.json.Value, at: ?*FailurePath) ParseError!Definition {
+fn parse_definition(owned: Allocator, id: []const u8, value: std.json.Value, at: ?*FailurePath, mod_source: ?ModSource) ParseError!Definition {
     try validate_id(id);
+    // A mod is new, so it has no old connection to keep: fx's later own
+    // providers are refused like the first ones, not skipped with a warning.
+    if (mod_source != null and is_late_reserved_id(id)) return error.ReservedProviderId;
     try check_fields(value, &.{ "protocol", "base_url", "auth", "tool_choice_mode", "reviewer_model", "title_model", "vision_model", "headers", "timeouts", "fetch_models", "model_defaults", "model_metadata" }, at);
     enter(at, "protocol");
     const protocol_name = try required(value, "protocol");
@@ -414,7 +502,7 @@ fn parse_definition(owned: Allocator, id: []const u8, value: std.json.Value, at:
     const normalized = try validate_url(url.string);
     leave(at);
     enter(at, "auth");
-    const auth = try parse_auth(try required(value, "auth"), at);
+    const auth = try parse_auth(owned, try required(value, "auth"), at, if (mod_source) |src| src.dir else null);
     leave(at);
     var mode: ToolChoiceMode = .omit;
     if (value.object.get("tool_choice_mode")) |choice| {
@@ -446,10 +534,7 @@ fn parse_definition(owned: Allocator, id: []const u8, value: std.json.Value, at:
         .id = try owned.dupe(u8, id),
         .protocol = protocol,
         .base_url = try owned.dupe(u8, normalized),
-        .auth = switch (auth) {
-            .none => .none,
-            .bearer => |env| .{ .bearer = try owned.dupe(u8, env) },
-        },
+        .auth = auth,
         .tool_choice_mode = mode,
         .reviewer_model = reviewer_model,
         .title_model = title_model,
@@ -459,6 +544,8 @@ fn parse_definition(owned: Allocator, id: []const u8, value: std.json.Value, at:
         .fetch_models = fetch_models,
         .model_defaults = model_defaults,
         .model_metadata = model_metadata,
+        .working_dir = if (mod_source) |src| try owned.dupe(u8, src.dir) else null,
+        .mod_name = if (mod_source) |src| try owned.dupe(u8, src.name) else null,
     };
 }
 
@@ -471,19 +558,70 @@ fn optional_model(owned: Allocator, parent: std.json.Value, key: []const u8, at:
     return try owned.dupe(u8, present.string);
 }
 
-fn parse_auth(value: std.json.Value, at: ?*FailurePath) ParseError!Auth {
-    try check_fields(value, &.{ "type", "env" }, at);
+/// `owned` is the registry's arena; the returned slices live there.
+fn parse_auth(owned: Allocator, value: std.json.Value, at: ?*FailurePath, mod_dir: ?[]const u8) ParseError!Auth {
+    try check_fields(value, &.{ "type", "env", "command" }, at);
     const kind = try required(value, "type");
     if (kind != .string) return error.InvalidAuth;
     if (std.mem.eql(u8, kind.string, "none")) {
-        if (value.object.contains("env")) return error.InvalidAuth;
+        if (value.object.contains("env") or value.object.contains("command")) return error.InvalidAuth;
         return .none;
     }
-    if (!std.mem.eql(u8, kind.string, "bearer")) return error.InvalidAuth;
-    enter(at, "env");
-    const env = try environment_name(try required(value, "env"));
-    leave(at);
-    return .{ .bearer = env };
+    if (std.mem.eql(u8, kind.string, "bearer")) {
+        if (value.object.contains("command")) return error.InvalidAuth;
+        enter(at, "env");
+        const env = try environment_name(try required(value, "env"));
+        leave(at);
+        return .{ .bearer = try owned.dupe(u8, env) };
+    }
+    if (std.mem.eql(u8, kind.string, "command")) {
+        if (value.object.contains("env")) return error.InvalidAuth;
+        enter(at, "command");
+        const argv = try command_argv(owned, try required(value, "command"), mod_dir);
+        leave(at);
+        return .{ .command = argv };
+    }
+    return error.InvalidAuth;
+}
+
+/// The helper's argv, copied into `owned`. In settings.json, the program must be
+/// a bare name or an absolute path; inside a mod, relative paths resolve under
+/// `mod_dir` and any `..` segment is refused.
+fn command_argv(owned: Allocator, value: std.json.Value, mod_dir: ?[]const u8) ParseError![]const []const u8 {
+    if (value != .array) return error.InvalidAuth;
+    const items = value.array.items;
+    if (items.len == 0) return error.InvalidAuth;
+    if (items.len > max_command_args) return error.LimitExceeded;
+    const argv = try owned.alloc([]const u8, items.len);
+    for (items, 0..) |item, index| argv[index] = try command_arg(owned, item, index == 0, mod_dir);
+    return argv;
+}
+
+fn command_arg(owned: Allocator, value: std.json.Value, is_program: bool, mod_dir: ?[]const u8) ParseError![]const u8 {
+    if (value != .string) return error.InvalidAuth;
+    const arg = value.string;
+    if (arg.len == 0) return error.InvalidAuth;
+    if (arg.len > max_command_arg_bytes) return error.LimitExceeded;
+    if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidAuth;
+    if (is_program and arg[0] != '/' and std.mem.findScalar(u8, arg, '/') != null) {
+        const base = mod_dir orelse return error.InvalidAuth;
+        if (has_dot_dot_segment(arg) or arg[arg.len - 1] == '/') return error.InvalidAuth;
+        const resolved = try std.Io.Dir.path.resolve(owned, &.{ base, arg });
+        if (resolved.len > std.Io.Dir.max_path_bytes) return error.LimitExceeded;
+        return resolved;
+    }
+    if (is_program and mod_dir != null and (std.mem.eql(u8, arg, ".") or std.mem.eql(u8, arg, ".."))) {
+        return error.InvalidAuth;
+    }
+    return owned.dupe(u8, arg);
+}
+
+fn has_dot_dot_segment(path: []const u8) bool {
+    var segments = std.mem.splitScalar(u8, path, '/');
+    while (segments.next()) |segment| {
+        if (std.mem.eql(u8, segment, "..")) return true;
+    }
+    return false;
 }
 
 /// The name of an environment variable, borrowed from `value`.
@@ -502,6 +640,14 @@ fn environment_name(value: std.json.Value) ParseError![]const u8 {
 /// how a connection sets Authorization.
 const reserved_headers = [_][]const u8{ "authorization", "content-type", "content-length", "host", "accept", "accept-encoding", "user-agent", "connection", "transfer-encoding" };
 
+/// Whether `name` is one of `reserved_headers`, in any letter case.
+pub fn is_reserved_header(name: []const u8) bool {
+    for (reserved_headers) |reserved| {
+        if (std.ascii.eqlIgnoreCase(name, reserved)) return true;
+    }
+    return false;
+}
+
 fn parse_headers(owned: Allocator, value: std.json.Value, at: ?*FailurePath) ParseError![]const Header {
     enter(at, "headers");
     if (value != .object) return error.InvalidObject;
@@ -517,9 +663,7 @@ fn parse_headers(owned: Allocator, value: std.json.Value, at: ?*FailurePath) Par
         for (name) |byte| {
             if (!std.ascii.isAlphanumeric(byte) and std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", byte) == null) return error.InvalidHeaderName;
         }
-        for (reserved_headers) |reserved| {
-            if (std.ascii.eqlIgnoreCase(name, reserved)) return error.ReservedHeader;
-        }
+        if (is_reserved_header(name)) return error.ReservedHeader;
         // Header names are case-insensitive, so two spellings are one header.
         for (headers[0..index]) |earlier| {
             if (std.ascii.eqlIgnoreCase(earlier.name, name)) return error.DuplicateField;
@@ -690,6 +834,21 @@ fn check_fields(value: std.json.Value, allowed: []const []const u8, at: ?*Failur
 
 fn required(value: std.json.Value, name: []const u8) ParseError!std.json.Value {
     return value.object.get(name) orelse error.MissingField;
+}
+
+/// Built-in provider names added after custom connections shipped; skipped
+/// with a non-fatal warning in saved `providers` so existing files stay usable.
+pub const late_reserved_ids = [_][]const u8{"google"};
+
+pub fn late_reserved_name(id: []const u8) ?[]const u8 {
+    for (late_reserved_ids) |reserved| {
+        if (std.ascii.eqlIgnoreCase(id, reserved)) return reserved;
+    }
+    return null;
+}
+
+pub fn is_late_reserved_id(id: []const u8) bool {
+    return late_reserved_name(id) != null;
 }
 
 // Named connection IDs are ASCII [A-Za-z][A-Za-z0-9_-]*. Built-in names are
@@ -924,9 +1083,52 @@ test "configured provider invalid schemas fail explicitly" {
         .{ .json = "{\"local\":{" ++ test_required_fields ++ ",\"model_metadata\":{\"m\":{\"supports_search\":true}}}}", .err = error.UnknownField },
     };
     for (cases) |case| try std.testing.expectError(case.err, Registry.parse_json(std.testing.allocator, case.json));
+    try std.testing.expectError(error.ReservedProviderId, validate_id("Grok"));
 }
 
-test "configured provider auth admits only explicit none or a portable environment slot" {
+test "late reserved provider name is skipped with warning while sibling connections load" {
+    const alloc = std.testing.allocator;
+    const json =
+        \\{"google":{"protocol":"openai-chat-completions","base_url":"https://example.com/v1","auth":{"type":"none"}},
+        \\"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:11434/v1","auth":{"type":"none"}}}
+    ;
+    var registry = try Registry.parse_json(alloc, json);
+    defer registry.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 1), registry.definitions.len);
+    try std.testing.expect(registry.get("local") != null);
+    try std.testing.expect(registry.get("google") == null);
+    try std.testing.expectEqual(@as(usize, 1), registry.warnings.len);
+    try std.testing.expectEqualStrings(
+        "providers.google: google is now fx's own provider; rename this connection to keep using it",
+        registry.warnings[0],
+    );
+}
+
+test "a mod connection named after one of fx's own providers is refused, also a later one" {
+    const alloc = std.testing.allocator;
+    const mod_dir = "/tmp/fx-home/mods/glm";
+    for ([_][]const u8{ "google", "Google", "gateway" }) |name| {
+        const json = try alloc.print(
+            "{{\"{s}\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{{\"type\":\"none\"}}}},\"local\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://localhost:11434/v1\",\"auth\":{{\"type\":\"none\"}}}}}}",
+            .{name},
+        );
+        defer alloc.free(json);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{ .duplicate_field_behavior = .@"error" });
+        defer parsed.deinit();
+
+        var at: FailurePath = .{};
+        try std.testing.expectError(error.ReservedProviderId, Registry.parse_located_for_mod(alloc, parsed.value, &at, .{ .name = "glm", .dir = mod_dir }));
+        try std.testing.expectEqualStrings(name, at.text());
+
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        try std.testing.expectError(error.ReservedProviderId, Registry.parse_definitions_for_mod(arena_state.allocator(), parsed.value, null, .{ .name = "glm", .dir = mod_dir }));
+    }
+    try std.testing.expect(std.mem.find(u8, mod_failure_advice(error.ReservedProviderId).?, "google") != null);
+}
+
+test "configured provider auth admits only explicit none, a portable environment variable, or a bounded command" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { json: []const u8, err: ParseError }{
         .{ .json = "null", .err = error.InvalidObject },
@@ -943,16 +1145,92 @@ test "configured provider auth admits only explicit none or a portable environme
         .{ .json = "{\"type\":\"bearer\",\"env\":\"KEY=secret\"}", .err = error.InvalidEnvironmentName },
         .{ .json = "{\"type\":\"bearer\",\"env\":\"KEY\\n\"}", .err = error.InvalidEnvironmentName },
         .{ .json = "{\"type\":\"bearer\",\"env\":\"KEY\",\"token\":\"literal\"}", .err = error.UnknownField },
-        .{ .json = "{\"type\":\"bearer\",\"command\":\"get-key\"}", .err = error.UnknownField },
+        .{ .json = "{\"type\":\"bearer\",\"command\":\"get-key\"}", .err = error.InvalidAuth },
+        .{ .json = "{\"type\":\"command\",\"command\":[\"/bin/x\"],\"env\":\"KEY\"}", .err = error.InvalidAuth },
+        .{ .json = "{\"type\":\"none\",\"command\":[\"/bin/x\"]}", .err = error.InvalidAuth },
+        .{ .json = "{\"type\":\"bearer\",\"env\":\"KEY\",\"command\":[\"/bin/x\"]}", .err = error.InvalidAuth },
+        .{ .json = "{\"type\":\"command\"}", .err = error.MissingField },
+        .{ .json = "{\"type\":\"command\",\"command\":\"/bin/x\"}", .err = error.InvalidAuth },
+        .{ .json = "{\"type\":\"command\",\"command\":{}}", .err = error.InvalidAuth },
+        .{ .json = "{\"type\":\"command\",\"command\":[]}", .err = error.InvalidAuth },
+        .{ .json = "{\"type\":\"command\",\"command\":[1]}", .err = error.InvalidAuth },
+        .{ .json = "{\"type\":\"command\",\"command\":[\"/bin/x\",null]}", .err = error.InvalidAuth },
+        .{ .json = "{\"type\":\"command\",\"command\":[\"\"]}", .err = error.InvalidAuth },
+        .{ .json = "{\"type\":\"command\",\"command\":[\"/bin/x\\u0000\"]}", .err = error.InvalidAuth },
+        .{ .json = "{\"type\":\"command\",\"command\":[\"./x\"]}", .err = error.InvalidAuth },
+        .{ .json = "{\"type\":\"command\",\"command\":[\"bin/x\"]}", .err = error.InvalidAuth },
+        .{ .json = "{\"type\":\"command\",\"command\":[" ++ text_utils.repeat("\"a\",", max_command_args) ++ "\"a\"]}", .err = error.LimitExceeded },
+        .{ .json = "{\"type\":\"command\",\"command\":[\"" ++ text_utils.repeat("a", max_command_arg_bytes + 1) ++ "\"]}", .err = error.LimitExceeded },
     };
     for (cases) |case| {
         const json = try alloc.print("{{\"local\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com\",\"auth\":{s}}}}}", .{case.json});
         defer alloc.free(json);
         try std.testing.expectError(case.err, Registry.parse_json(alloc, json));
     }
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    for ([_][]const u8{ "{\"type\":\"command\",\"command\":[\"/usr/bin/x\"]}", "{\"type\":\"command\",\"command\":[\"x\"]}" }) |good| {
+        var parsed_cmd = try std.json.parseFromSlice(std.json.Value, alloc, good, .{});
+        defer parsed_cmd.deinit();
+        try std.testing.expectEqual(@as(usize, 1), (try parse_auth(arena.allocator(), parsed_cmd.value, null, null)).command.len);
+    }
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"type\":\"bearer\",\"env\":\"_key_2\"}", .{});
     defer parsed.deinit();
-    try std.testing.expectEqualStrings("_key_2", (try parse_auth(parsed.value, null)).bearer);
+    try std.testing.expectEqualStrings("_key_2", (try parse_auth(arena.allocator(), parsed.value, null, null)).bearer);
+}
+
+test "configured provider command auth keeps its argv in order" {
+    const alloc = std.testing.allocator;
+    const json = "{\"local\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com\",\"auth\":{\"type\":\"command\",\"command\":[\"/usr/bin/printf\",\"{\\\"token\\\":\\\"t\\\"}\",\"--flag\"]}}}";
+    var registry = try Registry.parse_json(alloc, json);
+    defer registry.deinit(alloc);
+    const argv = registry.get("local").?.auth.command;
+    try std.testing.expectEqual(@as(usize, 3), argv.len);
+    try std.testing.expectEqualStrings("/usr/bin/printf", argv[0]);
+    try std.testing.expectEqualStrings("{\"token\":\"t\"}", argv[1]);
+    try std.testing.expectEqualStrings("--flag", argv[2]);
+}
+
+test "configured provider command auth takes sixteen arguments of the largest size" {
+    const alloc = std.testing.allocator;
+    const json = "{\"local\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com\",\"auth\":{\"type\":\"command\",\"command\":[" ++ text_utils.repeat("\"a\",", max_command_args - 1) ++ "\"" ++ text_utils.repeat("b", max_command_arg_bytes) ++ "\"]}}}";
+    var registry = try Registry.parse_json(alloc, json);
+    defer registry.deinit(alloc);
+    const argv = registry.get("local").?.auth.command;
+    try std.testing.expectEqual(@as(usize, max_command_args), argv.len);
+    try std.testing.expectEqual(@as(usize, max_command_arg_bytes), argv[max_command_args - 1].len);
+}
+
+test "configured provider refuses a bad command argument at the command path" {
+    const alloc = std.testing.allocator;
+    const json = "{\"local\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com\",\"auth\":{\"type\":\"command\",\"command\":[\"/bin/x\",\"\"]}}}";
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    defer parsed.deinit();
+    var at: FailurePath = .{};
+    try std.testing.expectError(error.InvalidAuth, Registry.parse_located(alloc, parsed.value, &at));
+    try std.testing.expectEqualStrings("local.auth.command", at.text());
+}
+
+fn command_identity(alloc: Allocator, argv_json: []const u8) ![32]u8 {
+    const json = try std.mem.concat(alloc, u8, &.{ "{\"local\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com\",\"auth\":{\"type\":\"command\",\"command\":", argv_json, "}}}" });
+    defer alloc.free(json);
+    var registry = try Registry.parse_json(alloc, json);
+    defer registry.deinit(alloc);
+    return registry.get("local").?.binding_identity();
+}
+
+test "configured provider command identity follows the argv exactly" {
+    const alloc = std.testing.allocator;
+    const first = try command_identity(alloc, "[\"/bin/a\",\"b\"]");
+    const again = try command_identity(alloc, "[\"/bin/a\",\"b\"]");
+    const other_argument = try command_identity(alloc, "[\"/bin/a\",\"c\"]");
+    const other_order = try command_identity(alloc, "[\"b\",\"/bin/a\"]");
+    const joined = try command_identity(alloc, "[\"a b\"]");
+    const split = try command_identity(alloc, "[\"a\",\"b\"]");
+    try std.testing.expectEqual(first, again);
+    try std.testing.expect(!std.mem.eql(u8, &first, &other_argument));
+    try std.testing.expect(!std.mem.eql(u8, &first, &other_order));
+    try std.testing.expect(!std.mem.eql(u8, &joined, &split));
 }
 
 test "configured provider scalar bounds and minimum input budget" {
@@ -1293,6 +1571,7 @@ test "configured provider settings parse or are refused on fuzzed bytes" {
             "{\"a\":{\"protocol\":\"anthropic-messages\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"none\"},\"headers\":{\"x-api-key\":{\"env\":\"KEY\"}},\"model_metadata\":{\"m\":{\"reasoning_efforts\":{\"high\":{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":2048}}}}}}}",
             "{\"r\":{\"protocol\":\"openai-responses\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"none\"},\"model_metadata\":{\"m\":{\"request\":{\"input\":1}}}}}",
             "{\"local\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:1/v1\",\"auth\":{\"type\":\"none\"},\"timeouts\":{\"stall_ms\":0}}}",
+            "{\"local\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:11434/v1\",\"auth\":{\"type\":\"command\",\"command\":[\"/usr/bin/printf\",\"{\\\"token\\\":\\\"t\\\"}\"]}}}",
             "\xff\x00{",
         }) ++ @import("fuzz_corpus").configured_provider_definition.*),
     });
@@ -1458,4 +1737,72 @@ fn fuzzFragments(_: void, smith: *std.testing.Smith) anyerror!void {
 fn fuzzFragment(arena: Allocator, bytes: []const u8, owned: []const []const u8) ?request_fragment.Fragment {
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{ .duplicate_field_behavior = .@"error", .max_value_len = max_url_bytes }) catch return null;
     return request_fragment.parse(arena, value, owned) catch null;
+}
+
+test "configured provider mod parsing resolves relative commands, rejects .., and keeps identity stable across unchanged updates" {
+    const alloc = std.testing.allocator;
+    const mod_dir = "/tmp/fx-home/mods/glm";
+
+    const json =
+        \\{
+        \\  "rel":{"protocol":"openai-chat-completions","base_url":"https://example.com/v1","auth":{"type":"command","command":["bin/glm-auth","token"]}},
+        \\  "dot":{"protocol":"openai-chat-completions","base_url":"https://example.com/v1","auth":{"type":"command","command":["./bin/glm-auth"]}},
+        \\  "bare":{"protocol":"openai-chat-completions","base_url":"https://example.com/v1","auth":{"type":"command","command":["glm-auth","token"]}},
+        \\  "abs":{"protocol":"openai-chat-completions","base_url":"https://example.com/v1","auth":{"type":"command","command":["/usr/local/bin/glm-auth"]}}
+        \\}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{ .duplicate_field_behavior = .@"error" });
+    defer parsed.deinit();
+
+    // Settings reject relative program paths with '/'.
+    try std.testing.expectError(error.InvalidAuth, Registry.parse(alloc, parsed.value));
+
+    var at: FailurePath = .{};
+    var reg = try Registry.parse_located_for_mod(alloc, parsed.value, &at, .{ .name = "glm", .dir = mod_dir });
+    defer reg.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), at.text().len);
+
+    const rel = reg.get("rel").?;
+    try std.testing.expectEqualStrings("/tmp/fx-home/mods/glm/bin/glm-auth", rel.auth.command[0]);
+    try std.testing.expectEqualStrings("token", rel.auth.command[1]);
+    try std.testing.expectEqualStrings(mod_dir, rel.working_dir.?);
+    try std.testing.expectEqualStrings("glm", rel.mod_name.?);
+
+    const dot = reg.get("dot").?;
+    try std.testing.expectEqualStrings("/tmp/fx-home/mods/glm/bin/glm-auth", dot.auth.command[0]);
+
+    const bare = reg.get("bare").?;
+    try std.testing.expectEqualStrings("glm-auth", bare.auth.command[0]);
+    try std.testing.expectEqualStrings(mod_dir, bare.working_dir.?);
+
+    const abs = reg.get("abs").?;
+    try std.testing.expectEqualStrings("/usr/local/bin/glm-auth", abs.auth.command[0]);
+    try std.testing.expectEqualStrings(mod_dir, abs.working_dir.?);
+
+    // Relative paths with `..` are refused with mod_failure_advice naming the mod containment rule.
+    for ([_][]const u8{ "../outside", "bin/../../outside", "bin/..", "./../outside", "..", "." }) |bad_prog| {
+        const bad_json = try alloc.print(
+            "{{\"rel\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{{\"type\":\"command\",\"command\":[\"{s}\"]}}}}}}",
+            .{bad_prog},
+        );
+        defer alloc.free(bad_json);
+        var bad_parsed = try std.json.parseFromSlice(std.json.Value, alloc, bad_json, .{ .duplicate_field_behavior = .@"error" });
+        defer bad_parsed.deinit();
+        var bad_at: FailurePath = .{};
+        try std.testing.expectError(error.InvalidAuth, Registry.parse_located_for_mod(alloc, bad_parsed.value, &bad_at, .{ .name = "glm", .dir = mod_dir }));
+        try std.testing.expect(std.mem.find(u8, mod_failure_advice(error.InvalidAuth).?, "must stay inside the mod") != null);
+    }
+
+    // Re-parsing for the same mod link yields the same binding_identity; changing provider or working_dir changes it.
+    var reg2 = try Registry.parse_located_for_mod(alloc, parsed.value, null, .{ .name = "glm", .dir = mod_dir });
+    defer reg2.deinit(alloc);
+    try std.testing.expectEqual(rel.binding_identity(), reg2.get("rel").?.binding_identity());
+
+    var moved = rel.*;
+    moved.working_dir = "/tmp/fx-home/mods/other";
+    try std.testing.expect(!std.mem.eql(u8, &rel.binding_identity(), &moved.binding_identity()));
+
+    var changed = rel.*;
+    changed.base_url = "https://other.example.com/v1";
+    try std.testing.expect(!std.mem.eql(u8, &rel.binding_identity(), &changed.binding_identity()));
 }

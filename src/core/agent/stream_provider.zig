@@ -540,11 +540,17 @@ pub const Completed = struct {
 
 pub const Failure = struct {
     kind: FailureKind,
+    daily_limit: bool = false,
     detail: ?[]u8 = null,
+    interactive_detail: ?[]u8 = null,
     diagnostics: FailureDiagnostics = .{},
     retry_after_seconds: ?u64 = null,
     /// The response's own status, so messages name the code it sent.
     http_status: ?std.http.Status = null,
+    /// The connection gets a new credential on its next send (a custom
+    /// connection whose token comes from its command helper), so a 401 replay
+    /// needs no stored-credential renewal.
+    renews_credential_on_replay: bool = false,
     ownership: ResultOwnership = .borrowed,
 };
 
@@ -605,9 +611,11 @@ pub const Result = union(enum) {
                 var copy = Result{ .failed = failure };
                 copy.failed.ownership = .owned;
                 copy.failed.detail = null;
+                copy.failed.interactive_detail = null;
                 copy.failed.diagnostics = .{};
                 errdefer copy.deinit(alloc);
                 if (failure.detail) |value| copy.failed.detail = try alloc.dupe(u8, value);
+                if (failure.interactive_detail) |value| copy.failed.interactive_detail = try alloc.dupe(u8, value);
                 if (failure.diagnostics.schema) |value| copy.failed.diagnostics.schema = try alloc.dupe(u8, value);
                 if (failure.diagnostics.request_shape) |value| copy.failed.diagnostics.request_shape = try alloc.dupe(u8, value);
                 return copy;
@@ -644,6 +652,7 @@ pub const Result = union(enum) {
             },
             .failed => |failure| if (failure.ownership == .owned) {
                 if (failure.detail) |detail| alloc.free(detail);
+                if (failure.interactive_detail) |detail| alloc.free(detail);
                 if (failure.diagnostics.schema) |schema| alloc.free(schema);
                 if (failure.diagnostics.request_shape) |shape| alloc.free(shape);
             },
@@ -760,12 +769,25 @@ pub const Provider = struct {
     /// Whose own on-demand compaction writes `model`'s compaction block
     /// through this provider; null when none does.
     provider_compaction_fn: ?*const fn (model: []const u8) ?model_capabilities.ProviderCompaction = null,
+    /// A reply `model` wrote through this provider keeps its reasoning only
+    /// after the exact messages it was written after. Set it only where
+    /// `provider_compaction_fn` is not: a provider that writes a model's
+    /// compaction blocks binds that model's reasoning (`bindsReasoning`).
+    binds_reasoning_fn: ?*const fn (model: []const u8) bool = null,
     /// A reply's provider replay parts hold one compaction block.
     holds_compaction_block_fn: ?*const fn (alloc: Allocator, parts_json: []const u8) bool = null,
 
     pub fn providerCompaction(self: Provider, model: []const u8) ?model_capabilities.ProviderCompaction {
         const find = self.provider_compaction_fn orelse return null;
         return find(model);
+    }
+
+    /// A reply `model` wrote through this provider keeps its reasoning only
+    /// after the exact messages it was written after, so fx's own summary
+    /// keeps no such reply.
+    pub fn bindsReasoning(self: Provider, model: []const u8) bool {
+        if (self.binds_reasoning_fn) |binds| return binds(model);
+        return self.providerCompaction(model) != null;
     }
 
     pub fn holdsCompactionBlock(self: Provider, alloc: Allocator, parts_json: []const u8) bool {
@@ -1130,4 +1152,26 @@ test "stream provider rejects non-system instructions before serialization" {
         try std.testing.expectEqual(error.InvalidProviderPrompt, err);
     }
     try std.testing.expectEqual(@as(usize, 0), builder.calls);
+}
+
+test "a provider's replies bind where its compaction policy compacts, unless it says which bind itself" {
+    const Policy = struct {
+        fn stream(_: ?*anyopaque, _: Allocator, _: ModelRequest) anyerror!Result {
+            return error.UnexpectedRequest;
+        }
+        fn compaction(model: []const u8) ?model_capabilities.ProviderCompaction {
+            return if (std.mem.startsWith(u8, model, "anthropic/")) .anthropic else null;
+        }
+        fn bindsAll(_: []const u8) bool {
+            return true;
+        }
+    };
+    const compacting: Provider = .{ .stream_fn = Policy.stream, .provider_compaction_fn = Policy.compaction };
+    try std.testing.expect(compacting.bindsReasoning("anthropic/claude-opus-5.1"));
+    try std.testing.expect(!compacting.bindsReasoning("google/gemini-3-pro"));
+    // A host that writes no compaction block says which replies bind itself.
+    const host: Provider = .{ .stream_fn = Policy.stream, .binds_reasoning_fn = Policy.bindsAll };
+    try std.testing.expect(host.bindsReasoning("google/gemini-3-pro"));
+    const neither: Provider = .{ .stream_fn = Policy.stream };
+    try std.testing.expect(!neither.bindsReasoning("anthropic/claude-opus-5.1"));
 }

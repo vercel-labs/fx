@@ -6,7 +6,9 @@ pub const root_dir_name = ".fx";
 pub const auth_file_name = "auth.json";
 pub const chatgpt_auth_file_name = "chatgpt-auth.json";
 pub const grok_auth_file_name = "grok-auth.json";
+pub const google_auth_file_name = "google-auth.json";
 pub const api_key_file_name = "api-key";
+pub const gemini_api_key_file_name = "gemini-api-key";
 pub const sessions_dir_name = "sessions";
 const hosts_dir_name = "hosts";
 /// Side folders older v2 sessions kept (D27): v1's per-session layout, one
@@ -24,9 +26,11 @@ pub const mcp_credentials_file_name = "credentials.json";
 const settings_file_name = "settings.json";
 const mcp_config_file_name = "mcp.json";
 const managed_skills_dir_name = "skills";
+const mods_dir_name = "mods";
 const logs_dir_name = "logs";
 const trace_log_file_name = "trace.log";
 const recordings_dir_name = "recordings";
+const review_records_dir_name = "review-records";
 
 /// The folder `FX_HOME` names, set once at startup by `useFxHome` before any
 /// other thread runs. Null means fx keeps its files in `~/.fx`.
@@ -161,6 +165,10 @@ pub fn managedSkillsDir(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{managed_skills_dir_name});
 }
 
+pub fn modsDir(alloc: Allocator, home: []const u8) ![]u8 {
+    return rootPath(alloc, home, &.{mods_dir_name});
+}
+
 /// `managedSkillsDir` inside `root_parent`, the folder that holds fx's
 /// folder, such as the real path of `rootParent`. The caller owns the result.
 pub fn managedSkillsDirIn(alloc: Allocator, root_parent: []const u8) ![]u8 {
@@ -183,8 +191,16 @@ pub fn chatgptAuthPath(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{chatgpt_auth_file_name});
 }
 
+pub fn googleAuthPath(alloc: Allocator, home: []const u8) ![]u8 {
+    return rootPath(alloc, home, &.{google_auth_file_name});
+}
+
 pub fn apiKeyPath(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{api_key_file_name});
+}
+
+pub fn geminiApiKeyPath(alloc: Allocator, home: []const u8) ![]u8 {
+    return rootPath(alloc, home, &.{gemini_api_key_file_name});
 }
 
 pub fn sessionsDir(alloc: Allocator, home: []const u8) ![]u8 {
@@ -234,6 +250,12 @@ pub fn recordingsDir(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{recordings_dir_name});
 }
 
+/// The folder where `FX_DEBUG_REVIEW_RECORD=1` saves each auto-mode review
+/// request and the reviewer's answer. It sits under the profile folder.
+pub fn reviewRecordsDir(alloc: Allocator, home: []const u8) ![]u8 {
+    return rootPath(alloc, home, &.{review_records_dir_name});
+}
+
 test "profile path helpers preserve current default locations" {
     const alloc = std.testing.allocator;
 
@@ -267,6 +289,10 @@ test "profile path helpers preserve current default locations" {
     defer alloc.free(skills);
     try std.testing.expectEqualStrings("/tmp/fake-home/.fx/skills", skills);
 
+    const mods = try modsDir(alloc, "/tmp/fake-home");
+    defer alloc.free(mods);
+    try std.testing.expectEqualStrings("/tmp/fake-home/.fx/mods", mods);
+
     const auth = try authPath(alloc, "/tmp/fake-home");
     defer alloc.free(auth);
     try std.testing.expectEqualStrings("/tmp/fake-home/.fx/auth.json", auth);
@@ -275,9 +301,17 @@ test "profile path helpers preserve current default locations" {
     defer alloc.free(chatgpt_auth);
     try std.testing.expectEqualStrings("/tmp/fake-home/.fx/chatgpt-auth.json", chatgpt_auth);
 
+    const google_auth = try googleAuthPath(alloc, "/tmp/fake-home");
+    defer alloc.free(google_auth);
+    try std.testing.expectEqualStrings("/tmp/fake-home/.fx/google-auth.json", google_auth);
+
     const api_key = try apiKeyPath(alloc, "/tmp/fake-home");
     defer alloc.free(api_key);
     try std.testing.expectEqualStrings("/tmp/fake-home/.fx/api-key", api_key);
+
+    const gemini_api_key = try geminiApiKeyPath(alloc, "/tmp/fake-home");
+    defer alloc.free(gemini_api_key);
+    try std.testing.expectEqualStrings("/tmp/fake-home/.fx/gemini-api-key", gemini_api_key);
 
     const sessions = try sessionsDir(alloc, "/tmp/fake-home");
     defer alloc.free(sessions);
@@ -302,6 +336,10 @@ test "profile path helpers preserve current default locations" {
     const recordings = try recordingsDir(alloc, "/tmp/fake-home");
     defer alloc.free(recordings);
     try std.testing.expectEqualStrings("/tmp/fake-home/.fx/recordings", recordings);
+
+    const review_records = try reviewRecordsDir(alloc, "/tmp/fake-home");
+    defer alloc.free(review_records);
+    try std.testing.expectEqualStrings("/tmp/fake-home/.fx/review-records", review_records);
 }
 
 test "FX_HOME moves every profile path and how messages name it" {
@@ -343,6 +381,9 @@ test "FX_HOME moves every profile path and how messages name it" {
     const trace = try traceLogPath(alloc, "/tmp/fake-home");
     defer alloc.free(trace);
     try std.testing.expectEqualStrings("/tmp/fx-profile/logs/trace.log", trace);
+    const mods = try modsDir(alloc, "/tmp/fake-home");
+    defer alloc.free(mods);
+    try std.testing.expectEqualStrings("/tmp/fx-profile/mods", mods);
 
     try useFxHome("/fx", null);
     try std.testing.expectEqualStrings("/", rootParent("/tmp/fake-home"));

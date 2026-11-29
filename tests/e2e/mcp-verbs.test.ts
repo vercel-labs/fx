@@ -62,6 +62,16 @@ const fixtureServer = (extra: Record<string, unknown> = {}) => ({
   ...extra,
 });
 
+const lineWith = (pane: string, text: string) => pane.split("\n").find((line) => line.includes(text)) ?? "";
+
+// fx's working marker blinks on the line that says `text`: lit, then its two
+// columns blank with the words in place, then lit again.
+async function markerBlinks(session: TmuxSession, text: string) {
+  await session.waitForPane((pane) => lineWith(pane, text).includes(`• ${text}`), 5_000);
+  await session.waitForPane((pane) => lineWith(pane, text).includes(`  ${text}`) && !lineWith(pane, text).includes("•"), 5_000);
+  await session.waitForPane((pane) => lineWith(pane, text).includes(`• ${text}`), 5_000);
+}
+
 describe("fx mcp", () => {
   test("add writes each file and keeps every key it doesn't know", async () => {
     // Raw text, so the number's spelling reaches fx as written.
@@ -336,6 +346,16 @@ describe("fx mcp", () => {
     const flat = '{"name":"flat","inputSchema":{}}';
     const noSchema = '{"name":"noSchema"}';
     const listSchema = '{"name":"listSchema","inputSchema":[]}';
+    // fx leaves out a name written with an escape and does not decode it: a tool's name is a slice of the server's own
+    // bytes. It says so, which is not "a name or schema is missing": the name is there. An empty or missing name, or a
+    // schema that is no object, keeps those words.
+    const escapedLetter = '{"name":"ec\\u0068o","inputSchema":{"type":"object"}}';
+    const escapedAccent = '{"name":"\\u00e9","inputSchema":{"type":"object"}}';
+    const escapedQuote = '{"name":"a\\"b","inputSchema":{"type":"object"}}';
+    const escapedGood = '{"name":"go\\u006fd","description":"the escaped one","inputSchema":{"type":"object"}}';
+    const emptyName = '{"name":"","inputSchema":{"type":"object"}}';
+    const noName = '{"inputSchema":{"type":"object"}}';
+    const escapedNoSchema = '{"name":"ec\\u0068o","inputSchema":null}';
     const cases: { tools: string[]; listed: number; text: string | null; json: { count: number; reason: string } | null }[] = [
       { tools: [good], listed: 1, text: null, json: null },
       { tools: [good, twice], listed: 1, text: "1 tool: a field is written twice", json: { count: 1, reason: "a field is written twice" } },
@@ -346,6 +366,14 @@ describe("fx mcp", () => {
       { tools: [good, noSchema], listed: 1, text: "1 tool: a name or schema is missing", json: { count: 1, reason: "a name or schema is missing" } },
       { tools: [good, listSchema], listed: 1, text: "1 tool: a name or schema is missing", json: { count: 1, reason: "a name or schema is missing" } },
       { tools: [good, twice, sameName, tooDeep, odd], listed: 1, text: "4 tools: more than one reason", json: { count: 4, reason: "more than one reason" } },
+      { tools: [good, escapedLetter], listed: 1, text: "1 tool: a name is written with an escape", json: { count: 1, reason: "a name is written with an escape" } },
+      { tools: [good, escapedAccent, escapedQuote], listed: 1, text: "2 tools: a name is written with an escape", json: { count: 2, reason: "a name is written with an escape" } },
+      { tools: [escapedGood, good], listed: 1, text: "1 tool: a name is written with an escape", json: { count: 1, reason: "a name is written with an escape" } },
+      { tools: [good, escapedGood], listed: 1, text: "1 tool: a name is written with an escape", json: { count: 1, reason: "a name is written with an escape" } },
+      { tools: [good, emptyName], listed: 1, text: "1 tool: a name or schema is missing", json: { count: 1, reason: "a name or schema is missing" } },
+      { tools: [good, noName], listed: 1, text: "1 tool: a name or schema is missing", json: { count: 1, reason: "a name or schema is missing" } },
+      { tools: [good, escapedNoSchema], listed: 1, text: "1 tool: a name or schema is missing", json: { count: 1, reason: "a name or schema is missing" } },
+      { tools: [good, escapedLetter, noSchema], listed: 1, text: "2 tools: more than one reason", json: { count: 2, reason: "more than one reason" } },
     ];
     for (const one of cases) {
       const reply = `"result":{"resultType":"complete","tools":[${one.tools.join(",")}]}`;
@@ -403,6 +431,112 @@ describe("fx mcp", () => {
       expect(told).toContain("the good one");
       expect(told).toContain("MODERN_MCP_TOOL_RESULT");
       expect(told).not.toContain("No tool named mcp_fixture_a");
+    }, 90_000);
+  }
+
+  // A tool whose name is written with an escape is left out and takes no name, so a good tool whose name is the decoded
+  // one is the one that is listed, counted, and given to the model, whatever the order.
+  const escapedFirstTools = [
+    { form: "before the good tool", order: (escaped: string, good: string) => `${escaped},${good}` },
+    { form: "after the good tool", order: (escaped: string, good: string) => `${good},${escaped}` },
+  ];
+  for (const { form, order } of escapedFirstTools) {
+    test(`a tool named a with an escape, ${form}, does not hide the good tool named a: show lists it, and the model gets it`, async () => {
+      const escapedA = '{"name":"\\u0061","description":"the escaped one","inputSchema":{"type":"object"}}';
+      const goodA = '{"name":"a","description":"the good one","inputSchema":{"type":"object"}}';
+      const reply = `"result":{"resultType":"complete","tools":[${order(escapedA, goodA)}]}`;
+      const root = createRoot({ mcpServers: { fixture: fixtureServer({ env: { FX_MCP_LIST_REPLY: reply } }) } });
+      const text = await mcp(root, "show", "fixture");
+      expect(text.stderr).toBe("");
+      expect(text.code).toBe(0);
+      expect(text.stdout).toContain("  status     ready, 1 tool\n");
+      expect(text.stdout).toContain("  left out   1 tool: a name is written with an escape\n");
+      const shown = JSON.parse((await mcp(root, "show", "fixture", "--json")).stdout);
+      expect(shown).toMatchObject({ status: "ready", tools_left_out: { count: 1, reason: "a name is written with an escape" } });
+      expect(shown.tools).toEqual([{ name: "a", description: "the good one" }]);
+
+      const activeGateway = startFakeGateway([
+        fakeGatewayToolCall("list_fixture", "shell", { action: "run", command: `"${FX_BIN}" mcp call list fixture` }),
+        fakeGatewayToolCall("search_a", "toolbox", { search: "good", server: "fixture" }),
+        fakeGatewayToolCall("run_a", "toolbox", { run: "mcp_fixture_a", arguments: {} }),
+        fakeGatewayFinalText("TOOL_A_GIVEN"),
+      ], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+      gateway = activeGateway;
+      const asked = await runFx(["ask", "--json", "--full-access", "--no-save", "Use tool a."], {
+        cwd: root.workspace,
+        env: { ...root.env, FX_GATEWAY_BASE_URL: activeGateway.baseUrl, FX_GATEWAY_CHAT_URL: activeGateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+        timeoutMs: 60_000,
+      });
+      expect(asked.code).toBe(0);
+      // The search found the good tool, and only it.
+      const searched = activeGateway.requests[2]?.body ?? "";
+      expect(searched).toContain("mcp_fixture_a");
+      expect(searched).toContain("the good one");
+      expect(searched).not.toContain("the escaped one");
+      const told = activeGateway.requests[3]?.body ?? "";
+      expect(told).toContain("MODERN_MCP_TOOL_RESULT");
+      expect(told).not.toContain("the escaped one");
+      expect(told).not.toContain("No tool named mcp_fixture_a");
+    }, 90_000);
+  }
+
+  // A tool whose `inputSchema` is an object passes the engine, but the host's reading refuses one it can't use, such as an
+  // `inputSchema` of `{}`. A name is taken only by a tool that passes both: the first one of a name that does is kept, the
+  // others are left out as "a name is used by two tools", and a tool the reading refuses keeps its own reason.
+  const meaninglessA = '{"name":"a","description":"the meaningless one","inputSchema":{}}';
+  const firstGoodA = '{"name":"a","description":"the first good one","inputSchema":{"type":"object"}}';
+  const secondGoodA = '{"name":"a","description":"the second good one","inputSchema":{"type":"object"}}';
+  const meaningLeft = { text: "1 tool: a definition can't be used", reason: "a definition can't be used", count: 1 };
+  const bothLeft = { text: "2 tools: more than one reason", reason: "more than one reason", count: 2 };
+  const sameNameOrders = [
+    { form: "a meaningless tool first", tools: [meaninglessA, firstGoodA], ...meaningLeft },
+    { form: "a meaningless tool second", tools: [firstGoodA, meaninglessA], ...meaningLeft },
+    { form: "a meaningless tool, then two good ones", tools: [meaninglessA, firstGoodA, secondGoodA], ...bothLeft },
+    { form: "a good tool, a meaningless one, then another good one", tools: [firstGoodA, meaninglessA, secondGoodA], ...bothLeft },
+  ];
+  for (const { form, tools, text: leftOut, reason, count } of sameNameOrders) {
+    test(`a name is settled after the host's reading, ${form}: show says ready, 1 tool, and the model's call reaches the server`, async () => {
+      const root = createRoot();
+      const wireLog = join(root.home, "wire.log");
+      const reply = `"result":{"resultType":"complete","tools":[${tools.join(",")}]}`;
+      writeFileSync(root.profilePath, JSON.stringify({ mcpServers: { fixture: fixtureServer({ env: { FX_MCP_LIST_REPLY: reply, FX_MCP_WIRE_LOG: wireLog } }) } }));
+      const text = await mcp(root, "show", "fixture");
+      expect(text.stderr).toBe("");
+      expect(text.code).toBe(0);
+      expect(text.stdout).toContain("  status     ready, 1 tool\n");
+      expect(text.stdout).toContain(`  left out   ${leftOut}\n`);
+      const shown = JSON.parse((await mcp(root, "show", "fixture", "--json")).stdout);
+      expect(shown).toMatchObject({ status: "ready", tools_left_out: { count, reason } });
+      // The first tool that passes both checks is the one kept.
+      expect(shown.tools).toEqual([{ name: "a", description: "the first good one" }]);
+
+      const activeGateway = startFakeGateway([
+        fakeGatewayToolCall("list_fixture", "shell", { action: "run", command: `"${FX_BIN}" mcp call list fixture` }),
+        fakeGatewayToolCall("run_a", "toolbox", { run: "mcp_fixture_a", arguments: {} }),
+        fakeGatewayFinalText("TOOL_A_GIVEN"),
+      ], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+      gateway = activeGateway;
+      const asked = await runFx(["ask", "--json", "--full-access", "--no-save", "Use tool a."], {
+        cwd: root.workspace,
+        env: { ...root.env, FX_GATEWAY_BASE_URL: activeGateway.baseUrl, FX_GATEWAY_CHAT_URL: activeGateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+        timeoutMs: 60_000,
+      });
+      expect(asked.code).toBe(0);
+      const told = activeGateway.requests[2]?.body ?? "";
+      expect(told).toContain("mcp_fixture_a");
+      expect(told).toContain("the first good one");
+      expect(told).not.toContain("the meaningless one");
+      expect(told).not.toContain("the second good one");
+      expect(told).toContain("MODERN_MCP_TOOL_RESULT");
+      expect(told).not.toContain("No tool named mcp_fixture_a");
+
+      // The server got the model's call, by the name `a`.
+      const calls = readFileSync(wireLog, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line).message)
+        .filter((message) => message.method === "tools/call");
+      expect(calls.map((call) => call.params.name)).toEqual(["a"]);
     }, 90_000);
   }
 
@@ -1345,6 +1479,207 @@ describe("/mcp in the shell", () => {
     expect(await tui.captureFullScrollback()).not.toContain("Removed web");
   }, 90_000);
 
+  test.skipIf(!tmuxAvailable())("/mcp blinks fx's working marker on the row of a server that connects or lists its first tools, and drops it once its tools are in", async () => {
+    // An HTTP server that answers initialize, then tools/list, only when the test lets it.
+    let answerInitialize = () => {};
+    const initializeHeld = new Promise<void>((resolve) => (answerInitialize = resolve));
+    let answerToolsList = () => {};
+    const toolsListHeld = new Promise<void>((resolve) => (answerToolsList = resolve));
+    const slow = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        if (request.method === "DELETE") return new Response(null, { status: 204 });
+        if (request.method !== "POST") return new Response(null, { status: 405 });
+        const message = (await request.json()) as { id?: unknown; method?: string };
+        if (message.method === "server/discover") return new Response(null, { status: 404 });
+        if (message.method?.startsWith("notifications/")) return new Response(null, { status: 202 });
+        if (message.method === "initialize") {
+          await initializeHeld;
+          return Response.json({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "slow", version: "1" } } });
+        }
+        if (message.method === "tools/list") {
+          await toolsListHeld;
+          return Response.json({ jsonrpc: "2.0", id: message.id, result: { tools: [{ name: "echo_slow", description: "Echo.", inputSchema: { type: "object", properties: {} } }] } });
+        }
+        return Response.json({ jsonrpc: "2.0", id: message.id ?? null, error: { code: -32601, message: "Method not found" } });
+      },
+    });
+    try {
+      const root = createRoot({ mcpServers: { slow: { type: "http", url: `http://127.0.0.1:${slow.port}/mcp`, startup_timeout_ms: 60_000 } } });
+      gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+      tui = await TmuxSession.create({
+        isolated: true,
+        cwd: root.workspace,
+        width: 100,
+        height: 36,
+        env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+      });
+      await tui.waitForComposer(15_000);
+      const blinks = (text: string) => markerBlinks(tui!, text);
+
+      await tui.sendText("/mcp");
+      await tui.waitForText("MCP servers  1", 10_000);
+      await tui.waitForText(/› slow +• connecting/, 10_000);
+      await blinks("connecting");
+
+      // Connected, it still waits for its first tools, and says so on its row.
+      answerInitialize();
+      await tui.waitForText(/› slow +• ready, 0 tools/, 10_000);
+      await blinks("ready, 0 tools");
+
+      // Its screen blinks it on the status and on the tools it waits for.
+      await tui.sendKeys("Enter");
+      await tui.waitForText("Loading tools…", 10_000);
+      await blinks("Loading tools…");
+      await tui.waitForText(/status +• ready/, 5_000);
+
+      answerToolsList();
+      await tui.waitForText("Tools 1", 15_000);
+      await tui.waitForText(/status +ready/, 5_000);
+      const menuLines = (pane: string) => pane.split("\n").filter((line) => /slow|status|Tools|Loading/.test(line));
+      expect(menuLines(await tui.capturePane()).join("\n")).not.toContain("•");
+      await tui.sendKeys("Escape");
+      await tui.waitForText(/› slow +ready, 1 tool/, 5_000);
+      expect(menuLines(await tui.capturePane()).join("\n")).not.toContain("•");
+    } finally {
+      answerInitialize();
+      answerToolsList();
+      slow.stop(true);
+    }
+  }, 90_000);
+
+  test.skipIf(!tmuxAvailable())("/mcp blinks the working marker on a shared stdio server that waits for its first tools", async () => {
+    // Stdio servers run in the profile's shared owner by default, so the
+    // session hears the server's state over the owner's wire. This server
+    // answers initialize, then tools/list, only once the test writes its gate.
+    const root = createRoot();
+    const initializeGate = join(root.home, "initialize-go");
+    const toolsListGate = join(root.home, "tools-list-go");
+    const script = join(root.home, "gated-stdio.mjs");
+    writeFileSync(
+      script,
+      `import { existsSync } from "node:fs";
+import { createInterface } from "node:readline";
+const gate = async (path) => { while (!existsSync(path)) await new Promise((resolve) => setTimeout(resolve, 20)); };
+const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+for await (const line of createInterface({ input: process.stdin })) {
+  if (!line.trim()) continue;
+  const message = JSON.parse(line);
+  if (message.method === "initialize") {
+    await gate(${JSON.stringify(initializeGate)});
+    send({ id: message.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "gated", version: "1" } } });
+  } else if (message.method === "tools/list") {
+    await gate(${JSON.stringify(toolsListGate)});
+    send({ id: message.id, result: { tools: [{ name: "echo_gated", description: "Echo.", inputSchema: { type: "object", properties: {} } }] } });
+  } else if (message.id !== undefined) {
+    send({ id: message.id, error: { code: -32601, message: "Method not found" } });
+  }
+}
+`,
+    );
+    writeFileSync(root.profilePath, JSON.stringify({ mcpServers: { gated: { command: process.execPath, args: [script], startup_timeout_ms: 60_000 } } }));
+    gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    try {
+      tui = await TmuxSession.create({
+        isolated: true,
+        cwd: root.workspace,
+        width: 100,
+        height: 36,
+        env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+      });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("/mcp");
+      await tui.waitForText("MCP servers  1", 10_000);
+      await tui.waitForText(/› gated +• connecting/, 10_000);
+      await markerBlinks(tui, "connecting");
+
+      // Started, it still waits for its first tools, and says so on its row.
+      writeFileSync(initializeGate, "go");
+      await tui.waitForText(/› gated +• ready, 0 tools/, 10_000);
+      await markerBlinks(tui, "ready, 0 tools");
+
+      writeFileSync(toolsListGate, "go");
+      await tui.waitForText(/› gated +ready, 1 tool/, 15_000);
+      expect(lineWith(await tui.capturePane(), "gated")).not.toContain("•");
+    } finally {
+      // The server waits on its gates; open them so it can end with fx.
+      writeFileSync(initializeGate, "go");
+      writeFileSync(toolsListGate, "go");
+    }
+  }, 90_000);
+
+  test.skipIf(!tmuxAvailable())("/mcp blinks the working marker while a shared stdio server lists again after a refused first list", async () => {
+    // The server stays ready after it refuses its first tool list, so the
+    // list that opening its screen asks for changes no phase: the session
+    // must still hear that a list is on its way, and blink until it ends.
+    const root = createRoot();
+    const retryStarted = join(root.home, "retry-started");
+    const retryGate = join(root.home, "retry-go");
+    const script = join(root.home, "refuse-then-gate-stdio.mjs");
+    writeFileSync(
+      script,
+      `import { existsSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const gate = async (path) => { while (!existsSync(path)) await new Promise((resolve) => setTimeout(resolve, 20)); };
+const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+let lists = 0;
+for await (const line of createInterface({ input: process.stdin })) {
+  if (!line.trim()) continue;
+  const message = JSON.parse(line);
+  if (message.method === "initialize") {
+    send({ id: message.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "refuser", version: "1" } } });
+  } else if (message.method === "tools/list") {
+    lists += 1;
+    if (lists === 1) {
+      send({ id: message.id, error: { code: -32601, message: "no list yet" } });
+    } else {
+      writeFileSync(${JSON.stringify(retryStarted)}, String(lists));
+      await gate(${JSON.stringify(retryGate)});
+      send({ id: message.id, result: { tools: [{ name: "recovered", description: "Recovered.", inputSchema: { type: "object", properties: {} } }] } });
+    }
+  } else if (message.id !== undefined) {
+    send({ id: message.id, error: { code: -32601, message: "Method not found" } });
+  }
+}
+`,
+    );
+    writeFileSync(root.profilePath, JSON.stringify({ mcpServers: { refuser: { command: process.execPath, args: [script], startup_timeout_ms: 60_000 } } }));
+    gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    try {
+      tui = await TmuxSession.create({
+        isolated: true,
+        cwd: root.workspace,
+        width: 120,
+        height: 36,
+        env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+      });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("/mcp");
+      await tui.waitForText("MCP servers  1", 10_000);
+      await tui.waitForText(/› refuser +ready, tool list refused/, 15_000);
+
+      // Its screen asks for the list again; the server holds the answer.
+      await tui.sendKeys("Enter");
+      const startedBy = Date.now() + 10_000;
+      while (!existsSync(retryStarted) && Date.now() < startedBy) await Bun.sleep(20);
+      expect(existsSync(retryStarted)).toBe(true);
+      await tui.waitForText("Loading tools…", 10_000);
+      await markerBlinks(tui, "ready, tool list refused");
+
+      // Back on the list, the row blinks too while the list is out.
+      await tui.sendKeys("Escape");
+      await tui.waitForText(/› refuser +. ready, tool list refused/, 5_000);
+      await markerBlinks(tui, "ready, tool list refused");
+
+      writeFileSync(retryGate, "go");
+      await tui.waitForText(/› refuser +ready, 1 tool/, 15_000);
+      expect(lineWith(await tui.capturePane(), "refuser")).not.toContain("•");
+    } finally {
+      // The server waits on its gate; open it so it can end with fx.
+      writeFileSync(retryGate, "go");
+    }
+  }, 90_000);
+
   test.skipIf(!tmuxAvailable())("/mcp names HOME and writes nothing when HOME is not absolute", async () => {
     // fx treats a relative HOME as unset, and the shell's /mcp must not build
     // `.fx/mcp.json` against the workspace instead.
@@ -1430,7 +1765,6 @@ describe("fx ask", () => {
 // A test named "guard: ..." holds on the code before the change.
 describe("fx mcp add and remove refuse what fx would skip", () => {
   const PLAIN_HTTP = "fx uses plain http only for localhost, 127.0.0.1 and [::1]; use https";
-  const NEEDS_PORT = "a plain http address needs a port, such as http://localhost:8080/mcp";
   const AUTHORIZATION = 'fx won\'t send its Authorization header; put the token in "bearer_token_env", or sign in with login';
   const fixFor = (key: string, real: string) =>
     `the key "${key}" looks like a misspelling of "${real}", so fx doesn't read it. Move its servers into "${real}", then delete "${key}", and run the command again`;
@@ -1481,11 +1815,19 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     expect(await loaded(root)).toEqual(["old"]);
   }, 120_000);
 
-  test("add refuses plain http to localhost without a port, and says a port is needed", async () => {
+  test("add takes plain http to localhost, 127.0.0.1 and [::1] without a port, as port 80, and lists each", async () => {
     const root = fresh({ mcpServers: { old: { command: "true" } } });
-    await refused(root, ["--no-login", "web", "http://localhost/mcp"], NEEDS_PORT);
-    await refused(root, ["--no-login", "web", "http://127.0.0.1/mcp"], NEEDS_PORT);
-    await refused(root, ["--no-login", "web", "http://[::1]/mcp"], NEEDS_PORT);
+    const adds: [string, string][] = [
+      ["local1", "http://localhost/mcp"],
+      ["local2", "http://127.0.0.1/mcp"],
+      ["local3", "http://[::1]/mcp"],
+    ];
+    for (const [name, url] of adds) {
+      const added = await mcp(root, "add", "--no-login", name, url);
+      expect(added.stderr).toBe("");
+      expect(added.code).toBe(0);
+    }
+    expect((await loaded(root)).sort()).toEqual(["local1", "local2", "local3", "old"]);
   }, 120_000);
 
   test("add refuses an address with a user name or password, a #fragment, or no host, each for its own reason", async () => {
@@ -1766,7 +2108,6 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     const cases: [string, string][] = [
       ["http://example.com/mcp", PLAIN_HTTP],
       ["http://localhost.:8080/mcp", PLAIN_HTTP],
-      ["http://localhost/mcp", NEEDS_PORT],
       ["https://user:secret@x.example/mcp", 'its "url" has a user name or password in it; remove it'],
       ["https://x.example/mcp#part", 'its "url" has a #fragment; remove it'],
       ["https:///mcp", 'its "url" has no host name'],

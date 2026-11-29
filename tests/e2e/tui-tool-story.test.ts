@@ -1545,6 +1545,145 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "a message to a subagent after a batch close shows Starting while running and the close turn tallies subagents",
+  async () => {
+    const head = '{"action":"message","agent":"alpha","message":"';
+    const reopen = heldToolCall("reopen_alpha", "subagent", { action: "message", agent: "alpha", message: `${CHILD_MARKER} Second run.` }, head);
+    let session: TmuxSession | undefined;
+    let alphaCalls = 0;
+    const gateway = startDynamicFakeGateway(async (body) => {
+      const prompt = storyPrompt(body);
+      if (body.includes("You are the subagent")) {
+        alphaCalls += 1;
+        return fakeGatewayFinalText(`CHILD_DONE_${alphaCalls}`);
+      }
+      if (latestUserText(prompt).startsWith("Subagent report")) {
+        return fakeGatewayFinalText("REPORT_SEEN");
+      }
+      if (toolResultsAfter(prompt, "REOPEN_ALPHA") === 0 && latestUserText(prompt).includes("REOPEN_ALPHA")) {
+        return reopen.response();
+      }
+      if (latestUserText(prompt).includes("REOPEN_ALPHA")) return fakeGatewayFinalText("REOPEN_DONE");
+      if (latestUserText(prompt).includes("BATCH_CLOSE")) {
+        const step = toolResultsAfter(prompt, "BATCH_CLOSE");
+        if (step === 0) return fakeGatewayToolCall("check_ws", "read_file", { path: "desktop/src/main.ts" });
+        if (step === 1) return fakeGatewayToolCall("close_both", "subagent", { action: "close", agents: ["alpha", "beta"] });
+        return fakeGatewayFinalText("CLOSED_BOTH");
+      }
+      const startStep = toolResultsAfter(prompt, "START_BOTH");
+      if (startStep === 0) {
+        return fakeGatewayToolCall("start_a", "subagent", { action: "message", agent: "alpha", message: `${CHILD_MARKER} Task A.` });
+      }
+      if (startStep === 1) {
+        return fakeGatewayToolCall("start_b", "subagent", { action: "message", agent: "beta", message: `${CHILD_MARKER} Task B.` });
+      }
+      if (startStep === 2) return fakeGatewayToolCall("wait_both", "subagent", { action: "wait" });
+      return fakeGatewayFinalText("BOTH_READY");
+    });
+    gateways.push(gateway);
+    const root = createStoryRoot();
+    roots.push(root);
+    session = await TmuxSession.create({ cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
+    sessions.push(session);
+    await session.waitForComposer();
+
+    await session.sendText("START_BOTH");
+    await session.waitForText("beta finished", TIMEOUT);
+    await session.waitForText("REPORT_SEEN", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+
+    await session.sendText("BATCH_CLOSE");
+    await session.waitForText("CLOSED_BOTH", TIMEOUT);
+    const closePane = paneLines(await session.waitForComposer(TIMEOUT));
+    const closeGroup = group(closePane, /^● Used subagents, read a file$/);
+    expect(treeRows(closeGroup)).toEqual(["├ Read main.ts", "└ Closed alpha, beta"]);
+
+    await session.sendText("REOPEN_ALPHA");
+    await reopen.streaming;
+    const reopenFrames: string[][] = [];
+    await rowFrames(session, () => true, reopenFrames, 15);
+    reopen.release();
+    await rowFrames(session, (pane) => pane.includes("REOPEN_DONE"), reopenFrames);
+    await session.waitForComposer(TIMEOUT);
+    const alphaRows = reopenFrames.flat().filter((line) => line.includes("alpha"));
+    expect(alphaRows).toContain("● Starting alpha");
+    expect(alphaRows).not.toContain("● Messaging alpha");
+    expect(reopenFrames.at(-1)).toContain("● Started alpha");
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a failed conflicting subagent close before messaging that agent stays visible without 2nd try, live and after resume",
+  async () => {
+    let alphaCalls = 0;
+    const gateway = startDynamicFakeGateway(async (body) => {
+      const prompt = storyPrompt(body);
+      if (body.includes("You are the subagent")) {
+        alphaCalls += 1;
+        return fakeGatewayFinalText(`CHILD_DONE_${alphaCalls}`);
+      }
+      if (latestUserText(prompt).startsWith("Subagent report")) {
+        return fakeGatewayFinalText("REPORT_SEEN");
+      }
+      const step = toolResultsAfter(prompt, "CONFLICT_CLOSE");
+      if (step === 0) {
+        return fakeGatewayToolCall("bad_close", "subagent", {
+          action: "close",
+          agent: "alpha",
+          agents: ["alpha", "beta"],
+        });
+      }
+      if (step === 1) {
+        return fakeGatewayToolCall("start_alpha", "subagent", {
+          action: "message",
+          agent: "alpha",
+          message: `${CHILD_MARKER} Task A.`,
+        });
+      }
+      if (step === 2) return fakeGatewayToolCall("wait_alpha", "subagent", { action: "wait" });
+      return fakeGatewayFinalText("CONFLICT_DONE");
+    });
+    gateways.push(gateway);
+    const root = createStoryRoot();
+    roots.push(root);
+    const session = await TmuxSession.create({
+      cwd: root.workspace,
+      env: storyEnv(root, gateway),
+      width: 110,
+      height: 60,
+    });
+    sessions.push(session);
+    await session.waitForComposer();
+
+    await session.sendText("CONFLICT_CLOSE");
+    await session.waitForText("alpha finished", TIMEOUT);
+    await session.waitForText("REPORT_SEEN", TIMEOUT);
+    const live = await session.waitForComposer(TIMEOUT);
+    expect(live).toContain("Couldn't close alpha");
+    expect(live).toContain("Started alpha");
+    expect(live).not.toContain("2nd try");
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const resumed = await TmuxSession.create({
+      cmd: `${FX_BIN} --resume last`,
+      cwd: root.workspace,
+      env: storyEnv(root, gateway),
+      width: 110,
+      height: 60,
+    });
+    sessions.push(resumed);
+    await resumed.waitForText("REPORT_SEEN", TIMEOUT);
+    const resumedPane = await resumed.waitForComposer(TIMEOUT);
+    expect(resumedPane).toContain("Couldn't close alpha");
+    expect(resumedPane).toContain("Started alpha");
+    expect(resumedPane).not.toContain("2nd try");
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
   "waits and the messages a subagent sends while main waits read as one line, also after resume",
   async () => {
     const root = createStoryRoot();

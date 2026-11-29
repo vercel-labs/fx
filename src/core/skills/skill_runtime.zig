@@ -519,6 +519,17 @@ fn appendWorkspaceRoots(
     home: ?[]const u8,
     root_specs: []const skill_contract.RootSpec,
 ) !void {
+    // The walk ends before HOME, which works only when HOME is above the
+    // workspace. Anywhere else, such as a repository under /srv or a process
+    // given its own HOME, it would climb to `/` and load skills from
+    // unrelated folders, so it ends at the nearest repository root instead,
+    // or at the workspace itself outside a repository.
+    const home_above = if (home) |home_root| pathing.pathInside(home_root, workspace_root) else false;
+    const last_dir: ?[]const u8 = if (home_above)
+        null
+    else
+        (try repositoryRoot(alloc, workspace_root)) orelse workspace_root;
+
     var current: ?[]const u8 = workspace_root;
     while (current) |dir| : (current = std.Io.Dir.path.dirname(dir)) {
         if (home) |home_root| {
@@ -528,7 +539,25 @@ fn appendWorkspaceRoots(
         for (root_specs) |spec| {
             try appendSpecRoot(alloc, roots, dir, spec);
         }
+        if (last_dir) |last| {
+            if (std.mem.eql(u8, dir, last)) break;
+        }
     }
+}
+
+/// The nearest folder at or above `start` that holds a `.git` entry (the
+/// directory, or the file a linked worktree has), as a prefix of `start`, or
+/// null outside a repository. An entry that cannot be inspected counts as
+/// absent, so discovery keeps its out-of-memory-only error set.
+fn repositoryRoot(alloc: Allocator, start: []const u8) Allocator.Error!?[]const u8 {
+    var current: ?[]const u8 = start;
+    while (current) |dir| : (current = std.Io.Dir.path.dirname(dir)) {
+        const marker = try std.Io.Dir.path.join(alloc, &.{ dir, ".git" });
+        defer alloc.free(marker);
+        _ = std.Io.Dir.cwd().statFile(io_mod.getIo(), marker, .{ .follow_symlinks = false }) catch continue;
+        return dir;
+    }
+    return null;
 }
 
 fn appendSpecRoot(alloc: Allocator, roots: *std.ArrayList(SkillRoot), base: []const u8, spec: skill_contract.RootSpec) !void {
@@ -1627,16 +1656,6 @@ pub const CatalogLease = struct {
     }
 };
 
-const PendingCatalog = struct {
-    generation: u64,
-    catalog: LoadedCatalog,
-
-    fn deinit(self: *PendingCatalog, alloc: Allocator) void {
-        self.catalog.deinit(alloc);
-        self.* = undefined;
-    }
-};
-
 const PendingRefresh = struct {
     alloc: Allocator,
     generation: u64,
@@ -2146,8 +2165,12 @@ pub const Runtime = struct {
     menu_index_ready: bool = false,
     catalog_mutex: std.Io.Mutex = .init,
     active_catalog: ?*CatalogGeneration = null,
-    retired_catalog: ?*CatalogGeneration = null,
-    pending_catalog: ?PendingCatalog = null,
+    /// Replaced generations that something still leased when they were
+    /// replaced: a running turn, or the refresh task that built their
+    /// replacement. `reapRetiredCatalogs` frees the ones no lease holds any
+    /// more on each poll and each adoption, so between reaps the list holds
+    /// no more generations than there were leases.
+    retired_catalogs: std.ArrayList(*CatalogGeneration) = .empty,
     next_refresh_generation: u64 = 0,
     fresh_through_generation: u64 = 0,
     failed_refresh_generation: ?u64 = null,
@@ -2158,15 +2181,13 @@ pub const Runtime = struct {
     pub fn deinit(self: *Runtime, alloc: Allocator) void {
         if (self.refresh_task) |task| task.deinit();
         self.refresh_task = null;
-        if (self.pending_catalog) |*pending| pending.deinit(alloc);
-        self.pending_catalog = null;
         if (self.pending_refresh_action) |*action| action.deinit(alloc);
         self.pending_refresh_action = null;
         if (self.refresh_pending) |*pending| pending.deinit();
         self.refresh_pending = null;
         self.freeLoaded(alloc);
-        if (self.retired_catalog) |catalog| catalog.release();
-        self.retired_catalog = null;
+        for (self.retired_catalogs.items) |catalog| catalog.release();
+        self.retired_catalogs.deinit(alloc);
         self.menu.close();
         self.menu_index.deinit(alloc);
     }
@@ -2186,7 +2207,7 @@ pub const Runtime = struct {
             );
             return generation;
         };
-        if (self.refresh_task != null or self.pending_catalog != null) {
+        if (self.refresh_task != null) {
             if (self.refresh_pending) |pending| return pending.generation;
             const owned_home = try alloc.dupe(u8, configured_home);
             const generation = self.nextGeneration();
@@ -2245,22 +2266,14 @@ pub const Runtime = struct {
         workspace_root: []const u8,
         root_policy: skill_contract.RootPolicy,
     ) !RefreshCompletion {
-        self.reapRetiredCatalog();
-        var completion: RefreshCompletion = .none;
-        if (self.pending_catalog) |*pending| {
-            if (try self.adoptCatalog(alloc, pending.generation, &pending.catalog)) {
-                pending.catalog = .{};
-                self.pending_catalog = null;
-                completion = .adopted;
-            }
-        }
+        self.reapRetiredCatalogs();
         const task = self.refresh_task orelse {
             try self.startPendingRefresh(
                 alloc,
                 workspace_root,
                 root_policy,
             );
-            return completion;
+            return .none;
         };
         if (!task.done.load(.acquire)) return .none;
         if (task.thread) |thread| {
@@ -2269,7 +2282,7 @@ pub const Runtime = struct {
         }
         self.refresh_task = null;
         defer task.deinit();
-        completion = .failed;
+        var completion: RefreshCompletion = .failed;
         if (task.failure == null) {
             if (task.unchanged) {
                 self.fresh_through_generation = @max(
@@ -2287,16 +2300,8 @@ pub const Runtime = struct {
                     );
                     completion = .unchanged;
                 } else {
-                    if (try self.adoptCatalog(alloc, task.generation, &catalog)) {
-                        completion = .adopted;
-                    } else {
-                        self.pending_catalog = .{
-                            .generation = task.generation,
-                            .catalog = catalog,
-                        };
-                        catalog = .{};
-                        completion = .none;
-                    }
+                    try self.adoptCatalog(alloc, task.generation, &catalog);
+                    completion = .adopted;
                 }
             }
         } else {
@@ -2312,7 +2317,7 @@ pub const Runtime = struct {
         workspace_root: []const u8,
         root_policy: skill_contract.RootPolicy,
     ) !void {
-        if (self.refresh_task != null or self.pending_catalog != null) return;
+        if (self.refresh_task != null) return;
         var pending = self.refresh_pending orelse return;
         self.refresh_pending = null;
         defer pending.deinit();
@@ -2340,7 +2345,7 @@ pub const Runtime = struct {
     }
 
     pub fn refreshActive(self: *const Runtime) bool {
-        return self.refresh_task != null or self.pending_catalog != null;
+        return self.refresh_task != null;
     }
 
     pub fn queueRefreshAction(
@@ -2410,11 +2415,20 @@ pub const Runtime = struct {
         };
     }
 
-    fn reapRetiredCatalog(self: *Runtime) void {
-        const retired = self.retired_catalog orelse return;
-        if (retired.referenceCount() != 1) return;
-        self.retired_catalog = null;
-        retired.release();
+    /// Frees each replaced generation that no turn leases any more. A
+    /// replaced generation gains no lease, since `acquireCatalog` leases only
+    /// the active one, so a count of 1, the runtime's own, stays 1.
+    fn reapRetiredCatalogs(self: *Runtime) void {
+        var index: usize = 0;
+        while (index < self.retired_catalogs.items.len) {
+            const retired = self.retired_catalogs.items[index];
+            if (retired.referenceCount() != 1) {
+                index += 1;
+                continue;
+            }
+            _ = self.retired_catalogs.swapRemove(index);
+            retired.release();
+        }
     }
 
     fn freeLoaded(self: *Runtime, alloc: Allocator) void {
@@ -2448,33 +2462,32 @@ pub const Runtime = struct {
             .skills = skills,
             .diagnostics = diagnostics,
         };
-        const adopted = try self.adoptCatalog(alloc, generation, &catalog);
-        std.debug.assert(adopted);
+        try self.adoptCatalog(alloc, generation, &catalog);
     }
 
+    /// Makes `catalog` the active generation and takes it, leaving `catalog`
+    /// empty. It never waits for turns that lease older generations: a
+    /// prompt waits for its refresh, and a turn can run for hours. On
+    /// failure `catalog` and the active generation are unchanged.
     fn adoptCatalog(
         self: *Runtime,
         alloc: Allocator,
         generation: u64,
         catalog: *LoadedCatalog,
-    ) Allocator.Error!bool {
+    ) Allocator.Error!void {
         try self.menu_index.actual_indices.ensureTotalCapacity(
             alloc,
             catalog.skills.len,
         );
-        self.reapRetiredCatalog();
+        self.reapRetiredCatalogs();
+        try self.retired_catalogs.ensureUnusedCapacity(alloc, 1);
         self.catalog_mutex.lockUncancelable(io_mod.getIo());
         defer self.catalog_mutex.unlock(io_mod.getIo());
-        if (self.active_catalog) |active| {
-            if (active.referenceCount() > 1 and self.retired_catalog != null) {
-                return false;
-            }
-        }
         const next = try CatalogGeneration.create(alloc, generation, catalog.*);
         catalog.* = .{};
         if (self.active_catalog) |active| {
             if (active.referenceCount() > 1) {
-                self.retired_catalog = active;
+                self.retired_catalogs.appendAssumeCapacity(active);
             } else {
                 active.release();
             }
@@ -2499,7 +2512,6 @@ pub const Runtime = struct {
         );
         self.menu_index_ready = true;
         self.menu.clampCount(self.menu_index.count());
-        return true;
     }
 
     pub fn prepareMenuIndex(self: *Runtime, alloc: Allocator) Allocator.Error!void {
@@ -3851,11 +3863,51 @@ test "skill catalog lease keeps one retired generation alive until release" {
 
     try std.testing.expectEqualStrings("first", lease.items[0].name);
     try std.testing.expectEqualStrings("second", runtime.items[0].name);
-    try std.testing.expect(runtime.retired_catalog != null);
+    try std.testing.expectEqual(@as(usize, 1), runtime.retired_catalogs.items.len);
     lease.deinit();
     lease_owned = false;
-    runtime.reapRetiredCatalog();
-    try std.testing.expect(runtime.retired_catalog == null);
+    runtime.reapRetiredCatalogs();
+    try std.testing.expectEqual(@as(usize, 0), runtime.retired_catalogs.items.len);
+}
+
+test "replaced skill catalogs go one at a time as the turns that lease them end" {
+    const alloc = std.testing.allocator;
+    var runtime = Runtime{};
+    defer runtime.deinit(alloc);
+    try replaceWithOneSkillForTest(&runtime, alloc, "first");
+    var first_turn = runtime.acquireCatalog();
+    var first_turn_owned = true;
+    defer if (first_turn_owned) first_turn.deinit();
+    try replaceWithOneSkillForTest(&runtime, alloc, "second");
+    var second_turn = runtime.acquireCatalog();
+    var second_turn_owned = true;
+    defer if (second_turn_owned) second_turn.deinit();
+    try replaceWithOneSkillForTest(&runtime, alloc, "third");
+    try std.testing.expectEqual(@as(usize, 2), runtime.retired_catalogs.items.len);
+
+    first_turn.deinit();
+    first_turn_owned = false;
+    runtime.reapRetiredCatalogs();
+    try std.testing.expectEqual(@as(usize, 1), runtime.retired_catalogs.items.len);
+    try std.testing.expectEqualStrings("second", runtime.retired_catalogs.items[0].catalog.skills[0].name);
+    try std.testing.expectEqualStrings("second", second_turn.items[0].name);
+
+    second_turn.deinit();
+    second_turn_owned = false;
+    runtime.reapRetiredCatalogs();
+    try std.testing.expectEqual(@as(usize, 0), runtime.retired_catalogs.items.len);
+    try std.testing.expectEqualStrings("third", runtime.items[0].name);
+}
+
+fn replaceWithOneSkillForTest(runtime: *Runtime, alloc: Allocator, name: []const u8) !void {
+    const skills = try alloc.alloc(Skill, 1);
+    skills[0] = .{
+        .name = try alloc.dupe(u8, name),
+        .description = try alloc.dupe(u8, name),
+        .path = try alloc.dupe(u8, "/skills/one"),
+        .source = .global_fx,
+    };
+    try runtime.replaceLoaded(alloc, try alloc.dupe(u8, "/skills"), skills, &.{});
 }
 
 test "skill refresh publishes one generation and coalesces one latest request" {
@@ -3908,6 +3960,44 @@ test "skill refresh publishes one generation and coalesces one latest request" {
     _ = try runtime.requestRefresh(alloc, home, home, policy);
     try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, home, policy));
     try std.testing.expectEqual(@as(usize, 2), runtime.items.len);
+}
+
+test "a skill refresh takes over while turns still hold two older catalogs" {
+    // Each turn leases the catalog it started with until it ends, and long
+    // subagent turns can hold two older generations at once. A prompt waits
+    // for its refresh, so the refresh must not wait for those turns.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTempFile(&tmp, "home/.fx/skills/one/SKILL.md", "---\nname: one\ndescription: first\n---\nbody\n");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    defer runtime.deinit(alloc);
+    const policy: skill_contract.RootPolicy = .{ .managed_root_source = .global_fx };
+
+    _ = try runtime.requestRefresh(alloc, home, home, policy);
+    try std.testing.expect(try waitForAdoptedRefreshForTest(&runtime, alloc, home, policy));
+    var first_turn = runtime.acquireCatalog();
+    defer first_turn.deinit();
+
+    try writeTempFile(&tmp, "home/.fx/skills/two/SKILL.md", "---\nname: two\ndescription: second\n---\nbody\n");
+    _ = try runtime.requestRefresh(alloc, home, home, policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, home, policy));
+    var second_turn = runtime.acquireCatalog();
+    defer second_turn.deinit();
+
+    try writeTempFile(&tmp, "home/.fx/skills/three/SKILL.md", "---\nname: three\ndescription: third\n---\nbody\n");
+    const prompt_generation = try runtime.requestRefresh(alloc, home, home, policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, home, policy));
+    try std.testing.expectEqual(Runtime.GenerationStatus.current, runtime.generationStatus(prompt_generation));
+    try std.testing.expectEqual(@as(usize, 3), runtime.items.len);
+
+    // Each turn still reads the catalog it started with.
+    try std.testing.expectEqual(@as(usize, 1), first_turn.items.len);
+    try std.testing.expectEqual(@as(usize, 2), second_turn.items.len);
 }
 
 test "an empty launch catalog fills from a refresh before its startup notice is due" {
@@ -4211,6 +4301,30 @@ fn createTempSymlinkOrSkip(tmp: *std.testing.TmpDir, target_path: []const u8, li
         if (err == error.AccessDenied or err == error.FileSystem) return error.SkipZigTest;
         return err;
     };
+}
+
+/// A temporary folder in the system temp folder for a workspace that no
+/// repository contains. `std.testing.tmpDir` lives inside this checkout, whose
+/// own `.git` would count as the workspace's repository. Skips the test when
+/// the system temp folder is itself inside a repository.
+fn tmpDirOutsideRepositoryOrSkip(alloc: Allocator) !std.testing.TmpDir {
+    const base = io_mod.realpathAlloc(alloc, io_mod.getenv("TMPDIR") orelse "/tmp") catch return error.SkipZigTest;
+    defer alloc.free(base);
+    var current: ?[]const u8 = base;
+    while (current) |dir| : (current = std.Io.Dir.path.dirname(dir)) {
+        const marker = try std.Io.Dir.path.join(alloc, &.{ dir, ".git" });
+        defer alloc.free(marker);
+        _ = std.Io.Dir.cwd().statFile(io_mod.getIo(), marker, .{ .follow_symlinks = false }) catch continue;
+        return error.SkipZigTest;
+    }
+    var parent_dir = try std.Io.Dir.cwd().openDir(io_mod.getIo(), base, .{});
+    errdefer parent_dir.close(io_mod.getIo());
+    var random_bytes: [12]u8 = undefined;
+    io_mod.getIo().random(&random_bytes);
+    var sub_path: @FieldType(std.testing.TmpDir, "sub_path") = undefined;
+    _ = std.base64.url_safe.Encoder.encode(&sub_path, &random_bytes);
+    const dir = try parent_dir.createDirPathOpen(io_mod.getIo(), &sub_path, .{});
+    return .{ .dir = dir, .parent_dir = parent_dir, .sub_path = sub_path };
 }
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
@@ -5066,6 +5180,91 @@ test "loadVisibleSkills scans only roots supplied by policy" {
     try std.testing.expectEqual(SkillSource.workspace_claw, discovery.skills[0].source);
     try std.testing.expect(findSkillByName(discovery.skills, "ignored") == null);
     try std.testing.expect(findSkillByName(discovery.skills, "ignored-managed") == null);
+}
+
+test "loadVisibleSkills outside HOME stops the ancestor walk at the repository root" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // The temp folder is inside this checkout, so `srv/repo` is a repository
+    // inside another one, and its own `.git` file is the nearest.
+    try writeTempFile(&tmp, "srv/.agents/skills/unrelated/SKILL.md", "---\nname: unrelated\ndescription: above the repository\n---\n\nbody\n");
+    try writeTempFile(&tmp, "srv/repo/.git", "gitdir: /srv/main/.git/worktrees/repo\n");
+    try writeTempFile(&tmp, "srv/repo/.agents/skills/shared/SKILL.md", "---\nname: shared\ndescription: repository root\n---\n\nbody\n");
+    try writeTempFile(&tmp, "srv/repo/app/.agents/skills/local/SKILL.md", "---\nname: local\ndescription: workspace\n---\n\nbody\n");
+    try writeTempFile(&tmp, "home/.fx/skills/.keep", "");
+
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "srv/repo/app");
+    defer alloc.free(workspace_root);
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const managed_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/skills");
+    defer alloc.free(managed_root);
+
+    var discovery = try loadVisibleSkills(alloc, workspace_root, home_root, managed_root, test_root_policy);
+    defer discovery.deinit(alloc);
+
+    try std.testing.expect(findSkillByName(discovery.skills, "local") != null);
+    try std.testing.expect(findSkillByName(discovery.skills, "shared") != null);
+    try std.testing.expect(findSkillByName(discovery.skills, "unrelated") == null);
+}
+
+test "loadVisibleSkills outside HOME and any repository scans only the workspace" {
+    const alloc = std.testing.allocator;
+    var tmp = try tmpDirOutsideRepositoryOrSkip(alloc);
+    defer tmp.cleanup();
+
+    try writeTempFile(&tmp, "top/.agents/skills/unrelated/SKILL.md", "---\nname: unrelated\ndescription: above the workspace\n---\n\nbody\n");
+    try writeTempFile(&tmp, "top/home2/.agents/skills/local/SKILL.md", "---\nname: local\ndescription: workspace\n---\n\nbody\n");
+    try writeTempFile(&tmp, "top/home/.fx/skills/.keep", "");
+
+    // HOME's path is a prefix of the workspace's, but HOME is not above it.
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "top/home2");
+    defer alloc.free(workspace_root);
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "top/home");
+    defer alloc.free(home_root);
+    const managed_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "top/home/.fx/skills");
+    defer alloc.free(managed_root);
+
+    var discovery = try loadVisibleSkills(alloc, workspace_root, home_root, managed_root, test_root_policy);
+    defer discovery.deinit(alloc);
+
+    try std.testing.expect(findSkillByName(discovery.skills, "local") != null);
+    try std.testing.expect(findSkillByName(discovery.skills, "unrelated") == null);
+}
+
+test "loadVisibleSkills inside HOME keeps loading ancestors above the repository" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeTempFile(&tmp, "home/projects/.agents/skills/team/SKILL.md", "---\nname: team\ndescription: shared by projects\n---\n\nbody\n");
+    try writeTempFile(&tmp, "home/projects/repo/.git/HEAD", "ref: refs/heads/main\n");
+    try writeTempFile(&tmp, "home/.agents/skills/review/SKILL.md", "---\nname: review\ndescription: global agents\n---\n\nbody\n");
+    try writeTempFile(&tmp, "home/.fx/skills/.keep", "");
+
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/projects/repo");
+    defer alloc.free(workspace_root);
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const managed_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/skills");
+    defer alloc.free(managed_root);
+
+    var discovery = try loadVisibleSkills(alloc, workspace_root, home_root, managed_root, test_root_policy);
+    defer discovery.deinit(alloc);
+    try std.testing.expect(findSkillByName(discovery.skills, "team") != null);
+
+    // HOME at the file system root is above every workspace.
+    var from_root_home = try loadVisibleSkills(alloc, workspace_root, "/", managed_root, test_root_policy);
+    defer from_root_home.deinit(alloc);
+    try std.testing.expect(findSkillByName(from_root_home.skills, "team") != null);
+
+    // A workspace at HOME scans no workspace roots, so HOME's skills stay global.
+    var at_home = try loadVisibleSkills(alloc, home_root, home_root, managed_root, test_root_policy);
+    defer at_home.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), at_home.skills.len);
+    try std.testing.expectEqual(SkillSource.global_agents, findSkillByName(at_home.skills, "review").?.source);
 }
 
 test "loadVisibleSkills preserves root-distinct duplicate skill names" {

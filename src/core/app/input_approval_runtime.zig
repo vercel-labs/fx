@@ -118,7 +118,7 @@ pub fn ApprovalRuntime(comptime App: type) type {
                         requestActiveSurfaceFrame(app);
                     }
                 },
-                .history_up, .cursor_up => {
+                .cursor_up => {
                     _ = try applyDecisionAction(
                         app,
                         agent,
@@ -127,7 +127,7 @@ pub fn ApprovalRuntime(comptime App: type) type {
                     );
                     requestActiveSurfaceFrame(app);
                 },
-                .history_down, .cursor_down => {
+                .cursor_down => {
                     _ = try applyDecisionAction(
                         app,
                         agent,
@@ -259,8 +259,6 @@ pub fn ApprovalRuntime(comptime App: type) type {
             const lent = if (comptime @hasDecl(App, "lentApproval")) app.lentApproval() else null;
             const worker = if (comptime @hasDecl(App, "approvalWorker"))
                 app.approvalWorker(agent)
-            else if (lent) |subagent|
-                &subagent.worker
             else
                 &agent.worker;
             const result = worker.submitPermissionResponse(request_id, response);
@@ -268,7 +266,7 @@ pub fn ApprovalRuntime(comptime App: type) type {
             switch (result) {
                 .accepted => {
                     if (comptime @hasDecl(App, "screenAgentId")) {
-                        const asker = if (lent) |subagent| subagent.id else subagentIdOf(app, agent);
+                        const asker = if (lent) |id| id else subagentIdOf(app, agent);
                         if (asker) |id| debug_trace.eventf("host", "approval_answered", .{}, "agent={s} screen={s}", .{ id, app.screenAgentId() });
                     }
                     clearApprovalPromptAfterSubmission(app, agent);

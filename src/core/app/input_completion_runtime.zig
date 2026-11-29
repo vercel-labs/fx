@@ -8,7 +8,6 @@ const horizontal_navigation = @import("../input/horizontal_navigation.zig");
 const picker_state = @import("../input/picker_state.zig");
 const core_input_runtime = @import("../input/runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
-const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const display_width = @import("../shared/display_width.zig");
 const list_window = @import("../shared/list_window.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
@@ -34,12 +33,14 @@ const render_input = @import("../../ui/footer/render_input.zig");
 const skills_menu_presentation = @import("../../ui/footer/skills_menu_presentation.zig");
 const model_menu_presentation = @import("../../ui/footer/model_menu_presentation.zig");
 const resume_menu_presentation = @import("../../ui/footer/resume_menu_presentation.zig");
+const effort_menu = @import("../input/effort_menu.zig");
 const effort_menu_presentation = @import("../../ui/footer/effort_menu_presentation.zig");
 const fork_menu_presentation = @import("../../ui/footer/fork_menu_presentation.zig");
 const agents_menu_presentation = @import("../../ui/footer/agents_menu_presentation.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const help_menu_presentation = @import("../../ui/footer/help_menu_presentation.zig");
 const settings_menu_presentation = @import("../../ui/footer/settings_menu_presentation.zig");
+const usage_presentation = @import("../../ui/footer/usage_presentation.zig");
 const surface_frame = @import("../../ui/footer/surface_frame.zig");
 const footer_paint_plan = @import("../../ui/footer/paint_plan.zig");
 const render_request = @import("../../ui/render_request.zig");
@@ -184,39 +185,6 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (count == 0) return false;
             navigateSlashCompletion(app, delta, count);
             return true;
-        }
-
-        pub fn routeModifiedHistory(app: *App, agent: *AppAgent, direction: visual_layout.Direction, delta: i32) !void {
-            app.input_runtime.vertical_navigation.reset();
-            if (try routeNonSlashPickerMove(app, agent, delta)) {
-                return;
-            } else if (!routeSlashCompletionMove(app, agent, delta)) {
-                if (app.input_runtime.composer_history.activeIndex() != null) {
-                    try navigatePromptHistory(app, agent, delta);
-                } else if (direction == .up and app.input_runtime.edit_state.cursor > 0) {
-                    _ = horizontal_navigation.move(
-                        .draft_start,
-                        &app.input_runtime.edit_state,
-                        &app.input_runtime.entities,
-                        &app.input_runtime.vertical_navigation,
-                    );
-                } else if (direction == .up) {
-                    try navigatePromptHistory(app, agent, -1);
-                } else if (app.input_runtime.edit_state.cursor < app.input_runtime.edit_state.input.items.len) {
-                    _ = horizontal_navigation.move(
-                        .draft_end,
-                        &app.input_runtime.edit_state,
-                        &app.input_runtime.entities,
-                        &app.input_runtime.vertical_navigation,
-                    );
-                } else {
-                    try navigatePromptHistory(app, agent, 1);
-                }
-            }
-        }
-
-        pub fn routePlainVertical(app: *App, agent: *AppAgent, direction: visual_layout.Direction, delta: i32) !void {
-            try routeComposerVertical(app, agent, direction, delta, false, false);
         }
 
         pub fn routeComposerVertical(
@@ -418,6 +386,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (try routeHelpMenuMove(app, agent, delta)) return true;
             if (try routeModelMenuMove(app, agent, delta)) return true;
             if (try routeEffortMenuMove(app, agent, delta)) return true;
+            if (try routeUsageMenuMove(app, agent, delta)) return true;
             if (routeAuthPickerMove(app, agent, delta)) return true;
             if (try routeSkillsMenuMove(app, agent, delta)) return true;
             if (comptime runtime_profile.allows(App, .durable_sessions)) {
@@ -553,6 +522,24 @@ pub fn CompletionRuntime(comptime App: type) type {
                 render_input.effortMenuProjection(menu),
                 try inlineMenuRowBudget(app, agent, effort_menu_presentation.max_inline_rows),
             );
+            return true;
+        }
+
+        fn routeUsageMenuMove(app: *App, agent: *AppAgent, delta: i32) !bool {
+            const menu = &app.input_runtime.usage_menu;
+            if (!menu.active) return false;
+            const query = app.input_runtime.edit_state.input.items;
+            const projection = render_input.usageMenuProjection(menu, query);
+            const visible_rows = try inlineMenuRowBudget(
+                app,
+                agent,
+                @intCast(@min(usage_presentation.desiredRowCount(projection), std.math.maxInt(u16))),
+            );
+            const visible_models = std.math.cast(
+                u16,
+                usage_presentation.visibleModelItems(projection, visible_rows),
+            ) orelse std.math.maxInt(u16);
+            _ = menu.moveModel(delta, visible_models, query);
             return true;
         }
 
@@ -792,6 +779,10 @@ pub fn CompletionRuntime(comptime App: type) type {
             }
             if (comptime @hasField(App, "model_cache")) {
                 if (app.model_cache.menu.active) return true;
+            }
+            if (app.input_runtime.effort_menu.active) return true;
+            if (comptime @hasField(@TypeOf(app.input_runtime), "usage_menu")) {
+                if (app.input_runtime.usage_menu.active) return true;
             }
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 if (agent.session_persistence.session_picker.active) return true;
@@ -1530,24 +1521,9 @@ pub fn CompletionRuntime(comptime App: type) type {
         ) usize {
             const capabilities = model_capabilities.resolveForApp(App, app, model orelse return 0);
             const count = model_capabilities.reasoningEffortOptionCount(capabilities);
-            if (count == 0) return 0;
-
-            // A named level keeps its label inline, so the labels slice
-            // into `efforts`, which outlives the filter.
-            var efforts: [types.ReasoningEffort.max_options + 1]types.ReasoningEffort = undefined;
-            var labels: [types.ReasoningEffort.max_options + 1][]const u8 = undefined;
-            for (efforts[0..count], labels[0..count], 0..) |*effort, *label, i| {
-                effort.* = model_capabilities.reasoningEffortAtIndex(capabilities, i);
-                label.* = effort.displayLabel();
-            }
-            const kept: fuzzy_match.Filter(fuzzy_match.LabelMatches) = .init(.{ .labels = labels[0..count], .query = query }, count);
-            var result_count: usize = 0;
-            for (efforts[0..count], 0..) |effort, i| {
-                if (!kept.keeps(i)) continue;
-                out[result_count] = effort;
-                result_count += 1;
-            }
-            return result_count;
+            var efforts: [effort_menu.max_options]types.ReasoningEffort = undefined;
+            for (efforts[0..count], 0..) |*effort, i| effort.* = model_capabilities.reasoningEffortAtIndex(capabilities, i);
+            return effort_menu.filterLevels(efforts[0..count], query, out);
         }
 
         fn exactEffortCompletion(app: *App, model: ?[]const u8, raw_query: []const u8) ?types.ReasoningEffort {
