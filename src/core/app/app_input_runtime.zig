@@ -1012,10 +1012,10 @@ pub fn Runtime(comptime App: type) type {
             }
 
             if (comptime runtime_profile.allows(App, .native_auth)) {
-                if (try app_auth_runtime.Runtime(App).routeAuthPickerByte(app, agent, byte)) return;
+                if (try app_auth_runtime.Runtime(App).routeAuthPickerByte(app, agent, byte)) return endArmedExitOnCtrlC(app, byte);
             }
-            if (try full_transcript_rt.routeByte(app, agent, byte)) return;
-            if (try routeActiveModalInput(app, agent, raw, input_limits.decision_bytes)) return;
+            if (try full_transcript_rt.routeByte(app, agent, byte)) return endArmedExitOnCtrlC(app, byte);
+            if (try routeActiveModalInput(app, agent, raw, input_limits.decision_bytes)) return endArmedExitOnCtrlC(app, byte);
             if (byte >= 0x80) {
                 try handleTextByte(app, agent, .composer, byte, max_input_len);
                 return;
@@ -2567,10 +2567,13 @@ pub fn Runtime(comptime App: type) type {
             // fx keeps reserved keys for itself (shortcut_rules.reserved). The loader
             // refuses them; this is the same rule at the dispatch point.
             if (chord.reservedReason() != null) return false;
-            // A bound chord is a key like any other, so it ends an armed
-            // Ctrl+C exit; otherwise the next Ctrl+C after the menu it opens
-            // would quit fx.
+            // A bound chord is a key like any other, so it ends every armed
+            // double press: the Ctrl+C exit, or the next Ctrl+C after the
+            // menu it opens would quit fx, and both double-Esc gestures, or
+            // the next Esc would clear the draft or stop the turn.
             disarmCtrlCExit(app, "bound_chord");
+            _ = disarmEscapeClear(app);
+            _ = disarmEscapeInterrupt(app, "bound_chord");
             switch (entry.action) {
                 .select_model => |*preset| try personal_shortcut_rt.applyPreset(app, agent, preset),
                 .command => |*command| try runBoundCommand(app, agent, command.text()),
@@ -3422,6 +3425,15 @@ pub fn Runtime(comptime App: type) type {
                 );
                 app.shell.render_requests.request(.footer);
             }
+        }
+
+        /// A Ctrl+C that a prompt, the sign-in picker, or the full transcript
+        /// takes as its own key ends an armed exit, as one that closes a menu
+        /// does. A prompt can open while the hint shows, and only
+        /// handleSemanticCtrlC arms the exit, so the next Ctrl+C arms it
+        /// again instead of quitting fx.
+        fn endArmedExitOnCtrlC(app: *App, byte: u8) void {
+            if (byte == 3) disarmCtrlCExit(app, "modal_ctrl_c");
         }
 
         fn disarmEscapeClear(app: *App) bool {
@@ -9310,6 +9322,39 @@ test "Ctrl+C that closes help, settings, or /effort also disarms an exit armed b
         try std.testing.expect(!app.input_runtime.help_menu.active);
         try std.testing.expect(!app.input_runtime.settings_menu.active);
         try std.testing.expect(!app.input_runtime.effort_menu.active);
+        try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
+        try std.testing.expect(!app.should_exit);
+
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 200);
+        try std.testing.expect(!app.should_exit);
+    }
+}
+
+test "Ctrl+C that a question or approval prompt takes ends an exit armed before the prompt opened" {
+    const alloc = std.testing.allocator;
+    const Prompt = enum { question, approval };
+    for ([_]Prompt{ .question, .approval }) |prompt| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+
+        // A running turn can open the prompt while the exit hint is armed.
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+        try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
+        switch (prompt) {
+            .question => {
+                const opts = [_]types.QuestionOption{
+                    .{ .label = "Alpha", .description = null },
+                    .{ .label = "Beta", .description = null },
+                };
+                const entries = [_]types.QuestionBatchEntry{
+                    .{ .question = "Continue?", .options = &opts },
+                };
+                try app.agent().question_prompt.syncFrom(alloc, &entries);
+            },
+            .approval => try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{ .label = "shell.run npm test" })),
+        }
+
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 150);
         try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
         try std.testing.expect(!app.should_exit);
 
