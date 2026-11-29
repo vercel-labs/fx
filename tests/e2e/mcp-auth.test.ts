@@ -2265,7 +2265,7 @@ describe("MCP login", () => {
       expect(auth.authorizationRequests).toBe(0);
       expect(auth.tokenExchanges).toBe(0);
       expect(existsSync(root.openLog)).toBe(false);
-      expect(await statusOf(root)).not.toBe("signed_in");
+      expect(await statusOf(root)).not.toBe("saved_login");
     } finally {
       await pty.dispose();
     }
@@ -2328,7 +2328,7 @@ describe("MCP login", () => {
       expect(auth.authorizationRequests).toBe(0);
       expect(auth.tokenExchanges).toBe(0);
       expect(existsSync(root.openLog)).toBe(false);
-      expect(await statusOf(root)).not.toBe("signed_in");
+      expect(await statusOf(root)).not.toBe("saved_login");
     } finally {
       await pty.dispose();
     }
