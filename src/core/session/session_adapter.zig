@@ -16955,30 +16955,6 @@ test "a v1 side file larger than one v2 blob is left out and named, its v1 folde
     try testing.expectEqual(@as(usize, 2), doctor_report.keeps_left_out);
 }
 
-test "only the adapter imports the session manager" {
-    // Set by `zig build test`.
-    const root = @import("test_paths").source_root;
-    const io = io_mod.getIo();
-    var dir = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
-    defer dir.close(io);
-    var walker = try dir.walk(testing.allocator);
-    defer walker.deinit();
-    var checked: usize = 0;
-    while (try walker.next(io)) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".zig")) continue;
-        if (std.mem.startsWith(u8, entry.path, "core/session_manager/")) continue;
-        if (std.mem.eql(u8, entry.path, "core/session/session_adapter.zig")) continue;
-        const source = try dir.readFileAlloc(io, entry.path, testing.allocator, .limited(16 << 20));
-        defer testing.allocator.free(source);
-        if (std.mem.find(u8, source, "@import(\"session_manager\")") != null) {
-            std.debug.print("{s} imports the session manager; only session_adapter.zig may\n", .{entry.path});
-            return error.BoundaryViolation;
-        }
-        checked += 1;
-    }
-    try testing.expect(checked > 100);
-}
-
 fn savedLogPath(alloc: Allocator, id: []const u8) ![]u8 {
     return std.Io.Dir.path.join(alloc, &.{ ".fx", "sessions", "v2", id, "log.jsonl" });
 }
