@@ -1407,6 +1407,43 @@ test "scanSchemaSection fails with DefsNotObject when $defs is not an object, ev
     try std.testing.expectError(error.DefsNotObject, scanSchemaSection("", defs, &listed, &failure));
 }
 
+test "scanSchemaSection fails with UnknownType on a name that $defs does not define, and names it" {
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"$defs\": {\"Alpha\": {}}}", .{});
+    defer parsed.deinit();
+    const defs = field(parsed.value, "$defs") orelse return error.TestUnexpectedResult;
+    var listed: [4][]const u8 = undefined;
+    var failure: SchemaFailure = .{};
+    try std.testing.expectError(
+        error.UnknownType,
+        scanSchemaSection("| `Alpha` | Meaning |\n| `Gamma` | Meaning |\n", defs, &listed, &failure),
+    );
+    try std.testing.expectEqualStrings("Gamma", failure.name);
+}
+
+test "scanSchemaSection fails with DuplicateType on a name listed twice, and names it" {
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"$defs\": {\"Alpha\": {}, \"Beta\": {}}}", .{});
+    defer parsed.deinit();
+    const defs = field(parsed.value, "$defs") orelse return error.TestUnexpectedResult;
+    var listed: [4][]const u8 = undefined;
+    var failure: SchemaFailure = .{};
+    try std.testing.expectError(
+        error.DuplicateType,
+        scanSchemaSection("| `Alpha` | Meaning |\n| `Beta` | Meaning |\n| `Alpha` | Meaning |\n", defs, &listed, &failure),
+    );
+    try std.testing.expectEqualStrings("Alpha", failure.name);
+}
+
+test "scanSchemaSection fails with MissingTypes when a type has no row, and counts both sides" {
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"$defs\": {\"Alpha\": {}, \"Beta\": {}}}", .{});
+    defer parsed.deinit();
+    const defs = field(parsed.value, "$defs") orelse return error.TestUnexpectedResult;
+    var listed: [4][]const u8 = undefined;
+    var failure: SchemaFailure = .{};
+    try std.testing.expectError(error.MissingTypes, scanSchemaSection("| `Alpha` | Meaning |\n", defs, &listed, &failure));
+    try std.testing.expectEqual(@as(usize, 1), failure.listed);
+    try std.testing.expectEqual(@as(usize, 2), failure.types);
+}
+
 /// Returns the quoted values in the first column of the table in `doc` whose header row starts
 /// with `header`, without their backticks and quotes. It prints nothing: `tableValues` says why a read failed.
 fn scanTableValues(
