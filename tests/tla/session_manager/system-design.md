@@ -2362,7 +2362,9 @@ as the live row did):
   - **Reading:** the replay gives the item to the turn's `read_tool_result`
     result of that call. An item it can't read, with a kind it does not
     know, or one that names no such result of the turn, is left out with a
-    trace line, and the row reads `Reopened an earlier tool call`.
+    trace line, and the row reads `Reopened an earlier tool call`. Only the
+    item names a call: a `tool_result` piece that holds `opened_record`, or
+    D101's `subagent_started`, fails as a piece with any unknown key does.
   - **Older sessions:** a session saved before D105 has no item, so its rows
     read `Reopened an earlier tool call`; fx reads no record on resume.
   - **Not in the journal or checkpoints:** their codec rejects a key it

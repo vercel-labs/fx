@@ -4053,6 +4053,80 @@ test "a reopened record's saved call reaches its row terminal-safe" {
     }
 }
 
+/// MCP tool names with a color change, a link, and a C1 control in the
+/// tool's part of the name, after `mcp_<server>_`, and the words that show
+/// each escaped.
+const escaped_mcp_tools_for_test = [_]struct { alias: []const u8, words: []const u8 }{
+    .{ .alias = "mcp_s_\x1b[31mboom", .words = "S to \\x1b[31mboom" },
+    .{ .alias = "mcp_s_\x1b]8;;https://evil.example\x07click\x1b]8;;\x07", .words = "S to \\x1b]8;;https://evil.example\\x07click\\x1b]8;;\\x07" },
+    .{ .alias = "mcp_s_\xc2\x9b31mboom", .words = "S to \\u{009b}31mboom" },
+};
+
+/// Fails when `shown` holds a raw escape from `escaped_mcp_tools_for_test`.
+fn expectNoRawMcpEscapesForTest(shown: []const u8) !void {
+    errdefer std.debug.print("shown: {f}\n", .{text_utils.terminalSafe(shown)});
+    for ([_][]const u8{ "\x1b[31m", "\x1b]8;;https", "\x07", "\xc2\x9b" }) |sequence| {
+        try std.testing.expect(std.mem.find(u8, shown, sequence) == null);
+    }
+}
+
+test "a reopened MCP record names its tool terminal-safe in its row and in Ctrl+O" {
+    const alloc = std.testing.allocator;
+    const entries = [_]TranscriptEntry{reopenEntryForTest(1, "● Opened earlier tool call T1\n")};
+    for (escaped_mcp_tools_for_test) |tool| {
+        const details = [_]ToolDetailRecord{reopenForTest(1, "{\"handle\":\"T1\"}", .completed, .{ .kind = .mcp, .target = tool.alias })};
+        const words = try std.mem.concat(alloc, u8, &.{ "Reopened earlier use of ", tool.words });
+        defer alloc.free(words);
+        const painted = try paintedGroupForTest(alloc, &entries, &details, 120);
+        defer alloc.free(painted);
+        var projection = try buildExpandedStyledInterruptible(alloc, &entries, &details, 120, null);
+        defer projection.deinit(alloc);
+        for ([_][]const u8{ painted, projection.entry_actions.items[0].override.bytes }) |shown| {
+            try expectNoRawMcpEscapesForTest(shown);
+            try std.testing.expect(std.mem.find(u8, shown, words) != null);
+        }
+    }
+}
+
+test "a reopened provider web search reads as a search for its query" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const head = "T3 exa_search: zig 0.17\nCall ID: seed-exa\n\nArguments:\n{\"query\":\"zig 0.17\"}\n\nResult:\n";
+    const saved = try read_tool_result_presentation.openedRecord(arena_state.allocator(), head);
+    const entries = [_]TranscriptEntry{reopenEntryForTest(1, "● Opened earlier tool call T3\n")};
+    const details = [_]ToolDetailRecord{reopenForTest(1, "{\"handle\":\"T3\"}", .completed, saved)};
+    const text = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("● Reopened earlier search for \"zig 0.17\"", std.mem.trim(u8, text, "\n"));
+}
+
+test "an MCP row names a tool terminal-safe whatever its name holds, run or not" {
+    const alloc = std.testing.allocator;
+    for (escaped_mcp_tools_for_test) |tool| {
+        const Case = struct { label: []const u8, outcome: types.ToolOutcomeKind, before: []const u8, after: []const u8 };
+        for ([_]Case{
+            .{ .label = "Ran MCP ", .outcome = .completed, .before = "● Used ", .after = "" },
+            .{ .label = "Failed ", .outcome = .failed, .before = "● Couldn't use ", .after = "" },
+            .{ .label = "Denied ", .outcome = .denied, .before = "● Didn't use ", .after = " · denied" },
+        }) |case| {
+            const phrase = try std.mem.concat(alloc, u8, &.{ "● ", case.label, tool.alias, "\n" });
+            defer alloc.free(phrase);
+            const entries = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = phrase, .class = .tool_status } }};
+            const details = [_]ToolDetailRecord{.{ .entry_id = 1, .tool_name = @constCast(tool.alias), .activity_kind = .mcp, .outcome = case.outcome }};
+            const text = try groupTextForTest(alloc, &entries, &details);
+            defer alloc.free(text);
+            const row = try std.mem.concat(alloc, u8, &.{ case.before, tool.words, case.after });
+            defer alloc.free(row);
+            try expectNoRawMcpEscapesForTest(text);
+            // A status line keeps no byte below 0x20 (`normalizeCanonicalStatus`),
+            // so of these only a C1 control, two bytes of UTF-8, reaches the
+            // row's words.
+            if (std.mem.find(u8, tool.alias, "\x1b") == null) try std.testing.expectEqualStrings(row, std.mem.trim(u8, text, "\n"));
+        }
+    }
+}
+
 test "a reopened record's row fits a narrow terminal, with wide and combining characters" {
     const alloc = std.testing.allocator;
     const fold_entries = [_]TranscriptEntry{
@@ -5054,7 +5128,7 @@ fn mcpToolWords(scratch: std.mem.Allocator, alias: []const u8, server: []const u
     if (words.len == 0) return null;
     const name = try scratch.dupe(u8, parts.server);
     name[0] = std.ascii.toUpper(name[0]);
-    return try std.mem.concat(scratch, u8, &.{ try terminalSafeText(scratch, name), " to ", words });
+    return try std.mem.concat(scratch, u8, &.{ try terminalSafeText(scratch, name), " to ", try terminalSafeText(scratch, words) });
 }
 
 /// An MCP tool in words from the names core gave it (`StoryRow.mcp_tool`),
@@ -5096,8 +5170,10 @@ fn mcpRowWords(scratch: std.mem.Allocator, alias: []const u8, row: *const StoryR
 }
 
 /// A tool's name as lower-case words: "read thread" for read_thread, and
-/// "get issue" for getIssue. An alias holds only letters, digits, "_", and
-/// "-" (`isIdentifierByte` in src/core/mcp/tool_names.zig).
+/// "get issue" for getIssue. Core's aliases hold only letters, digits, "_",
+/// and "-" (`isIdentifierByte` in src/core/mcp/tool_names.zig), but a name a
+/// model sent or a session saved may hold any byte, so callers make the
+/// words terminal-safe.
 fn toolNameWords(scratch: std.mem.Allocator, name: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (name, 0..) |byte, index| {
