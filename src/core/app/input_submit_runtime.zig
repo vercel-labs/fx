@@ -194,15 +194,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             return true;
         }
 
-        /// A held prompt now waits for a sign-in: only Enter, a sign-in, or a
-        /// change of source or team sends it on.
-        fn recordPromptWaitsForSignIn(agent: *const AppAgent, turn_id: anytype) void {
-            sign_in_trace.record(.prompt, true, "outcome=waits_for_sign_in screen={s} turn_id={d}", .{
-                sign_in_trace.screenName(agent),
-                turn_id,
-            });
-        }
-
         pub fn resumePromptAfterAuth(app: *App, agent: *AppAgent, max_prompt_history: usize) !void {
             if (!takePromptRetryAfterAuth(agent)) return;
             if (resumePendingPromptAfterAuth(app, agent, "auth_completion")) return;
@@ -350,7 +341,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                                 "",
                                 .{},
                             );
-                            recordPromptWaitsForSignIn(agent, pending.draft.turn_id);
+                            sign_in_trace.recordPromptWaitsForSignIn(agent, pending.draft.turn_id);
                             return;
                         },
                     }
@@ -370,7 +361,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                             "",
                             .{},
                         );
-                        recordPromptWaitsForSignIn(agent, pending.draft.turn_id);
+                        sign_in_trace.recordPromptWaitsForSignIn(agent, pending.draft.turn_id);
                         return;
                     }
                 }
