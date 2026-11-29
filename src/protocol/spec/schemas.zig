@@ -891,10 +891,13 @@ fn checkKeysTable(table: []const u8, failure: *TableFailure) !usize {
     return count;
 }
 
-/// Expects `checkKeysTable` to fail with `expected` on `table`.
+/// Expects `checkKeysTable` to fail with `expected` on `table`. A row error must also name the failing
+/// row, which is the last row of each such table in these tests.
 fn expectKeysTableError(expected: anyerror, table: []const u8) !void {
     var failure: TableFailure = .{};
     try std.testing.expectError(expected, checkKeysTable(table, &failure));
+    if (expected == error.TableTooLong or expected == error.TableHasNoRows) return;
+    try std.testing.expectEqualStrings(lastRow(table), failure.line);
 }
 
 /// Returns a keys table of `count` rows, each with its own names, for the row cap.
