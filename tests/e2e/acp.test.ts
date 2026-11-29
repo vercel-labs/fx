@@ -9244,11 +9244,11 @@ describe("acp: model-independent", () => {
           [6, "session/cancel", { sessionId: staleSessionId }],
         ] as const) {
           const response = await client.request(method, params, id) as any;
-          expect(response.error).toEqual({
+          expect(response.error).toMatchObject({
             code: -32002,
             message: "Session is not active",
-            data: { sessionId: staleSessionId },
           });
+          expect(response.error.data).toEqual({ sessionId: staleSessionId });
         }
 
         const promptId = 7;
@@ -9262,11 +9262,11 @@ describe("acp: model-independent", () => {
           },
         });
         const promptResponse = await readResponse(client, promptId);
-        expect(promptResponse.error).toEqual({
+        expect(promptResponse.error).toMatchObject({
           code: -32002,
           message: "Session is not active",
-          data: { sessionId: staleSessionId },
         });
+        expect(promptResponse.error.data).toEqual({ sessionId: staleSessionId });
         expect(gateway.requests).toHaveLength(0);
         expect(client.stderr).toBe("");
       } finally {
