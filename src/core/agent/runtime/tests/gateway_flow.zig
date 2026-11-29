@@ -3584,6 +3584,62 @@ test "a GPT-6 request sent again without its effort updates that fails again is 
     try expectRefusalEndedTurn(&hooks);
 }
 
+test "a GPT-6 session saved with bound turns kept after fx's summary writes a new summary first, then runs at the asked effort with no summarized update (D106)" {
+    const alloc = std.testing.allocator;
+    const model = "openai/gpt-6.1-sol";
+    const effort = types.ReasoningEffort.literal;
+    const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 400_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) } }};
+    const completions = [_]FakeCompletion{.{ .content = "Done" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    // What an older fx saved: its own summary, then two raw turns it kept
+    // whose reasoning GPT-6 binds. The first started the session at high;
+    // the second asked for xhigh with an update.
+    const replay: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = model }, .parts_json = "[]" };
+    var history = [_]HistoryTurn{
+        .{ .compacted_summary = .{ .summary = @constCast("fx-compactor-v1\n{\"earlier\":\"e\"}"), .removed_turn_count = 1, .compaction_count = 1, .kept_turns = 2 } },
+        .{ .assistant = .{
+            .user = .{ .text = @constCast("kept request one") },
+            .assistant = @constCast("kept answer one"),
+            .provider_replay = replay,
+            .execution = .{ .turn_effort = effort("high") },
+        } },
+        .{ .assistant = .{
+            .user = .{ .text = @constCast("kept request two") },
+            .assistant = @constCast("kept answer two"),
+            .provider_replay = replay,
+            .execution = .{ .turn_effort = effort("xhigh"), .effort_update = effort("xhigh") },
+        } },
+    };
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.effort = effort("low");
+    var job = fixture.job();
+    job.model = @constCast(model);
+    job.history = &history;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    // The kept turns hold no tool step, so fx's new summary of them is their
+    // exact text and needs no model call. The one request starts with it and
+    // sends no kept turn raw.
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 0, "compacted_conversation");
+    try expectBodyNotContains(&gateway, 0, "\"role\":\"assistant\"");
+    // The turn decides again after it: no kept turn is left, so the request
+    // names the asked effort, and no summarized turn's update is sent.
+    try expectBodyContains(&gateway, 0, "\"reasoning\":\"low\"");
+    try expectBodyNotContains(&gateway, 0, "reasoningEffortUpdate");
+    try expectBodyContains(&gateway, 0, "user prompt");
+    try std.testing.expectEqual(@as(usize, 2), hooks.history_turns.items.len);
+    try std.testing.expectEqual(HistoryTurn.compacted_summary, std.meta.activeTag(hooks.history_turns.items[0]));
+    try expectSavedEffort(&hooks, "low", null);
+}
+
 test "a Claude turn sends its own effort on the request, with no update, and saves none" {
     const alloc = std.testing.allocator;
     const model = "anthropic/claude-fable-5.2";

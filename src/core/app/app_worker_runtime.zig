@@ -1716,11 +1716,11 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("input", "event=restore_failed_prompt_skipped reason=no_hidden_draft", .{});
                 return;
             };
-            if (draft.hasDraft() or draft.entities.image_tokens.items.len > 0 or draft.entities.pasted_blocks.items.len > 0) {
-                debug_trace.logf("input", "event=restore_failed_prompt_skipped reason=hidden_draft_occupied", .{});
+            if (draft.holdsInput()) {
+                debug_trace.logf("input", "event=restore_failed_prompt_skipped reason=hidden_draft_occupied prompt_bytes={d}", .{prompt.len});
                 return;
             }
-            try draft.edit.setText(app.alloc, prompt);
+            try draft.fillEmpty(app.alloc, prompt);
             debug_trace.logf("input", "event=restore_failed_prompt_kept_with_hidden_agent prompt_bytes={d}", .{prompt.len});
         }
 

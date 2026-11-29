@@ -34,6 +34,15 @@
 # summaries keep the newest turns only when none holds m1's reasoning. It
 # must pass.
 #
+# provider-compaction-refold.cfg resumes sessions an older fx saved with m1's
+# turns kept raw after u1's summary: the next turn summarizes them again
+# before its first request. It must pass; mutation-refold-keeps-bound, a
+# repair that leaves them raw, must violate SentAfterRead.
+#
+# provider-compaction-refold-effort.cfg runs the same with two efforts: the
+# repair drops the summarized turns' updates and the turn decides again, so
+# it must pass RunsAsAsked and FinishedUpdatesStay too.
+#
 # Usage: ./check.sh [config ...]
 set -eu
 cd "$(dirname "$0")"
@@ -54,4 +63,7 @@ ProviderCompaction provider-compaction-mutation-ignores-block RunsAsAsked -deadl
 ProviderCompaction provider-compaction-unbound - -deadlock
 ProviderCompaction provider-compaction-mutation-summary-keeps-bound NoDroppedReasoning -deadlock
 ProviderCompaction provider-compaction-mutation-resend-drops-more NoDroppedReasoning -deadlock
+ProviderCompaction provider-compaction-refold - -deadlock
+ProviderCompaction provider-compaction-mutation-refold-keeps-bound SentAfterRead -deadlock
+ProviderCompaction provider-compaction-refold-effort - -deadlock
 VERDICTS

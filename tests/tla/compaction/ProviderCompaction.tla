@@ -55,6 +55,15 @@
 (* model's fallback does (`src/core/compactor/compactor.zig`               *)
 (* boundReasoningModel).                                                   *)
 (*                                                                         *)
+(* RefoldSpec resumes sessions an older fx saved (TodayCommit): its        *)
+(* summary on a model in Unbound kept bound turns raw, and records how     *)
+(* many items it kept. A turn that starts on such a session writes fx's    *)
+(* summary again before its first request, keeping only the turn's first  *)
+(* message (Refold, `src/core/compactor/compactor.zig`                     *)
+(* keptReasoningToRefold). Items written after the old summary are not    *)
+(* kept ones. The summarized turns' updates go with them, and the turn     *)
+(* decides its effort again after the summary (D106).                      *)
+(*                                                                         *)
 (* NoDroppedReasoning: every step the current model reads with its         *)
 (* reasoning sits after exactly what that model read before it when it     *)
 (* wrote the reasoning, the request's effort included, so no provider     *)
@@ -337,20 +346,26 @@ OpenAt(s) ==
 \* Whether s holds a step of the running turn after its message.
 KeepsOwnSteps(s) == OpenAt(s) # 0 /\ \E i \in (OpenAt(s) + 1)..Len(s) : s[i].k = "step"
 
-\* A running turn with none of its own steps after the new checkpoint decides
-\* again against what comes before its message; one whose steps stay after
-\* it keeps its bytes, and its decision is stale.
+\* After a checkpoint that leaves s, a running turn with none of its own
+\* steps after it decides again against what comes before its message; one
+\* whose steps stay after it keeps its bytes, and its decision is stale.
+\* The turns the checkpoint removed take their updates with them.
+Redecides(s) == OpenAt(s) # 0 /\ ~KeepsOwnSteps(s)
+
+UpdatesAfter(s, kept) ==
+  IF Redecides(s)
+  THEN [kept EXCEPT ![open] = Decide(SubSeq(s, 1, OpenAt(s) - 1), effortOf[open])]
+  ELSE kept
+
+StaleAfter(s) == IF Redecides(s) THEN FALSE ELSE stale \/ KeepsOwnSteps(s)
+
 Commit ==
   /\ pending.state \in {"block", "failed"}
   /\ ctx' = Committed
-  /\ LET at == OpenAt(Committed)
-         redecides == at # 0 /\ ~KeepsOwnSteps(Committed)
-         kept == IF Bug = "kept_redecide" /\ pending.state = "block"
+  /\ LET kept == IF Bug = "kept_redecide" /\ pending.state = "block"
                  THEN KeptRedecided(pending.kept, AnchorAt(ctx, 0)) ELSE updateOf
-     IN /\ updateOf' = IF redecides
-                       THEN [kept EXCEPT ![open] = Decide(SubSeq(Committed, 1, at - 1), effortOf[open])]
-                       ELSE kept
-        /\ stale' = IF redecides THEN FALSE ELSE stale \/ KeepsOwnSteps(Committed)
+     IN updateOf' = UpdatesAfter(Committed, kept)
+  /\ stale' = StaleAfter(Committed)
   /\ pending' = None
   /\ compactions' = compactions + 1
   /\ last' = "Commit"
@@ -368,6 +383,56 @@ Next ==
   \/ KeepCompaction \/ WholeCompaction \/ Reply \/ Resend \/ Commit \/ Crash
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Reply) /\ WF_vars(Resend) /\ WF_vars(Commit)
+
+\* An older fx's commit of fx's own summary on a model in Unbound: it kept
+\* the kept items whatever they held. The summary records how many items it
+\* kept, as the session log does with the turns it held before it.
+TodayCommit ==
+  /\ pending.state = "failed" /\ pending.mode = "keep" /\ model \in Unbound
+  /\ LET kept == << Item("fx", compactions + 1, "none", << Len(pending.kept) >>) >> \o pending.kept
+     IN /\ ctx' = kept
+        /\ updateOf' = UpdatesAfter(kept, updateOf)
+        /\ stale' = StaleAfter(kept)
+  /\ pending' = None
+  /\ compactions' = compactions + 1
+  /\ last' = "TodayCommit"
+  /\ UNCHANGED <<effortOf, model, bound, nextTurn, nextStep, open, steps>>
+
+\* The items the newest summary kept, when it says how many: every commit
+\* replaces the whole prefix, so the summary is the first item. An aborted
+\* turn can leave fewer items than it counted.
+KeptBySummary ==
+  IF Len(ctx) > 0 /\ ctx[1].k = "fx" /\ ctx[1].covers # <<>>
+  THEN SubSeq(ctx, 2, IF 1 + ctx[1].covers[1] < Len(ctx) THEN 1 + ctx[1].covers[1] ELSE Len(ctx))
+  ELSE <<>>
+
+NeedsRefold == open # 0 /\ steps = 0 /\ HoldsBound(KeptBySummary)
+
+\* A turn on such a session writes fx's summary again before its first
+\* request: no turn stays after it, only the running turn's first message.
+\* The summarized turns' updates go with them, and the turn decides again
+\* after the summary, as after any of fx's summaries (D106).
+Refold ==
+  /\ Idle /\ NeedsRefold /\ compactions < MaxCompactions
+  /\ LET refolded == << FxSummary(compactions + 1) >> \o
+                     (IF Bug = "refold_keeps_bound" THEN SubSeq(ctx, 2, Len(ctx)) ELSE OpenMessage)
+     IN /\ ctx' = refolded
+        /\ updateOf' = UpdatesAfter(refolded, updateOf)
+        /\ stale' = StaleAfter(refolded)
+  /\ compactions' = compactions + 1
+  /\ last' = "Refold"
+  /\ UNCHANGED <<effortOf, model, bound, nextTurn, nextStep, open, steps, pending>>
+
+\* No other compaction starts on such a session before the refold: a model
+\* that binds compacts only at a turn's first request, where the refold
+\* comes first, and a summary between turns on a model in Unbound keeps no
+\* bound turn (FxKeeps), as the refold does.
+RefoldNext ==
+  \/ NewTurn \/ (AddStep /\ ~NeedsRefold) \/ EndTurn \/ Abort \/ SwitchModel
+  \/ (KeepCompaction \/ WholeCompaction) /\ ~HoldsBound(KeptBySummary)
+  \/ Reply \/ Resend \/ Commit \/ TodayCommit \/ Refold \/ Crash
+
+RefoldSpec == Init /\ [][RefoldNext]_vars /\ WF_vars(Reply) /\ WF_vars(Resend) /\ WF_vars(Commit) /\ WF_vars(Refold)
 
 \* The behaviors tests/tla/drivers/compaction/provider.test.ts forces on a
 \* built fx. A compaction that keeps turns starts at a turn's first request
@@ -408,6 +473,11 @@ NoDroppedReasoning ==
 \* sends that turn with the bytes it went out with (D106).
 FinishedUpdatesStay ==
   [][\A t \in 1..MaxTurns : (t < nextTurn /\ t # open) => updateOf'[t] = updateOf[t]]_vars
+
+\* Every request sends each step the model reads with its reasoning after
+\* exactly what it read before writing it. A session an older fx saved can
+\* break NoDroppedReasoning between requests; only what is sent counts.
+SentAfterRead == [][(last' = "AddStep") => NoDroppedReasoning]_vars
 
 \* No request sends a block to a model that did not write it.
 Readable ==

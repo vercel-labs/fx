@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Body, Message, ProviderGatewayOptions } from "./provider-compaction-gateway";
-import { compactionRecordPath } from "./saved-sessions";
+import { compactionRecordPath, logLines, rewriteLogLines, savedText } from "./saved-sessions";
 
 process.env.FX_E2E_DISABLE_DOTENV = "1";
 const { FAMILIES, isCompactionRequest, isFxSummaryRequest, lastUserText, leadingSystem, startProviderGateway, withoutCacheMarkers, blockKeyOf } = await import("./provider-compaction-gateway");
@@ -821,6 +821,55 @@ describe("provider compaction", () => {
       const eighth = await ask({ ...env, FX_MODEL: claude }, cwd, root, "t8", ["--resume", sessionId, "--model", claude], "TURN 8 Continue.");
       expect(edits).toEqual([]);
       expect(eighth.code).toBe(0);
+    });
+  }, 240_000);
+
+  test("a session saved with turns kept raw after fx's summary that a binding Claude signed writes a new summary first on resume, and Claude accepts the turn", async () => {
+    // fx counts Claude 4.5 as not binding, so a Gemini summary keeps its
+    // turns raw, and a later turn on another 4.5 model reads them as text.
+    // Rewritten to 4.6, the log is what fx saved before it kept no bound
+    // turn after its own summary: kept turns Claude signed, then a turn
+    // written after the summary.
+    const sonnet = "anthropic/claude-sonnet-4.5", haiku = "anthropic/claude-haiku-4.5", gemini = "google/gemini-3-pro";
+    const boundSonnet = "anthropic/claude-sonnet-4.6", boundHaiku = "anthropic/claude-haiku-4.6";
+    const models = [sonnet, haiku, boundSonnet, boundHaiku, gemini].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
+    await withSession(sonnet, { models }, async (session, { observed, counts, edits }) => {
+      const { root, home, cwd, env, sessionId, before } = session;
+      const compactions = () => logLines(home, sessionId).filter((line) => line.kind === "compacted").length;
+      const seventh = await ask({ ...env, FX_MODEL: gemini, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId, "--model", gemini], "TURN 7 Continue.");
+      expect(seventh.code).toBe(0);
+      const summarized = conversationOf(agentRequestFor(observed, before, 7)!);
+      expect(isFxSummary(summarized[0]!)).toBe(true);
+      expect(summarized.length).toBeGreaterThan(2);
+      // Kept turns no model binds need no new summary.
+      const fxAfterSummary = counts.fx, compactionsAfterSummary = compactions();
+      const eighth = await ask({ ...env, FX_MODEL: haiku }, cwd, root, "t8", ["--resume", sessionId, "--model", haiku], "TURN 8 Continue.");
+      expect(eighth.code).toBe(0);
+      expect(counts.fx).toBe(fxAfterSummary);
+      expect(compactions()).toBe(compactionsAfterSummary);
+      const laterSignatures = observed.at(-1)!.signatures;
+      expect(laterSignatures.length).toBeGreaterThan(0);
+
+      rewriteLogLines(home, sessionId, (head) => head.replaceAll(sonnet, boundSonnet).replaceAll(haiku, boundHaiku));
+      const from = observed.length, providerBefore = counts.provider;
+      const ninth = await ask({ ...env, FX_MODEL: boundSonnet }, cwd, root, "t9", ["--resume", sessionId, "--model", boundSonnet], "TURN 9 Continue.");
+      expect(edits).toEqual([]);
+      expect(ninth.code).toBe(0);
+      // The first request after the resume starts with a new summary and
+      // sends no turn any Claude signed.
+      const request = agentRequestFor(observed, from, 9)!;
+      const conversation = conversationOf(request);
+      expect(isFxSummary(conversation[0]!)).toBe(true);
+      expect(JSON.stringify(conversation)).not.toMatch(/SIG_/);
+      // fx's own summary, with no provider block asked for: its requests write
+      // the turns out and carry no signature either. It is saved as one more
+      // compaction; the later turn's signature stays where the log has it.
+      expect(counts.provider).toBe(providerBefore);
+      const summaries = observed.slice(from).filter((one) => one.kind === "fx_summary");
+      expect(summaries.length).toBeGreaterThan(0);
+      for (const one of summaries) expect(JSON.stringify(one.body.prompt)).not.toMatch(/SIG_/);
+      expect(compactions()).toBe(compactionsAfterSummary + 1);
+      for (const signature of laterSignatures) expect(savedText(home, sessionId)).toContain(signature);
     });
   }, 240_000);
 
