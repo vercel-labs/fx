@@ -29,8 +29,8 @@
 (* stops the parent and leaves its children running. A reload replays no   *)
 (* child. A client that sends a child's id gets these refusals. A prompt   *)
 (* gets -32600 "Prompt already in progress" while the parent runs, and     *)
-(* -32602 "Session is not active" while it's idle. A cancel request gets   *)
-(* -32602 "Session is not active", and fx ignores a cancel notification.   *)
+(* -32002 "Session is not active" while it's idle. A cancel request gets   *)
+(* -32002 "Session is not active", and fx ignores a cancel notification.   *)
 (* The model records each refusal as a flag, not as a code.                *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
