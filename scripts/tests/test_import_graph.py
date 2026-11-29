@@ -1,0 +1,156 @@
+from __future__ import annotations
+
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from scripts.import_graph import graph, import_targets, is_cli, module_of
+
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+def write_tree(root: pathlib.Path, files: dict[str, str]) -> None:
+    for path, text in files.items():
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+
+
+def imports(*targets: str) -> str:
+    return "".join(f'const _ = @import("{target}");\n' for target in targets)
+
+
+class ImportGraphTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="fx-import-graph-")
+        self.root = pathlib.Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_relative_paths_resolve(self) -> None:
+        write_tree(
+            self.root,
+            {
+                "src/napi_core_main.zig": imports("core/agent/a.zig"),
+                "src/core/agent/a.zig": imports("../shared/b.zig", "./c.zig", "missing.zig"),
+                "src/core/shared/b.zig": "",
+                "src/core/agent/c.zig": "",
+            },
+        )
+        self.assertEqual(
+            [
+                ["src/core/agent/a.zig", "src/core/agent/c.zig"],
+                ["src/core/agent/a.zig", "src/core/shared/b.zig"],
+                ["src/napi_core_main.zig", "src/core/agent/a.zig"],
+            ],
+            graph(self.root)["edges"],
+        )
+
+    def test_comments_and_multiline_strings_are_not_imports(self) -> None:
+        text = (
+            'const a = @import("a.zig");\n'
+            '// const b = @import("b.zig");\n'
+            '    /// @import("c.zig")\n'
+            '    \\\\@import("d.zig")\n'
+            'const e = 1; // @import("e.zig")\n'
+            'const f = "//"; const g = @import("g.zig");\n'
+            'const std = @import("std");\n'
+        )
+        self.assertEqual(["a.zig", "g.zig"], list(import_targets(text)))
+
+    def test_cli_side_and_modules(self) -> None:
+        for path in (
+            "src/main.zig",
+            "src/wasm_term_main.zig",
+            "src/ui/render.zig",
+            "src/core/app/app_lifecycle.zig",
+            "src/core/cli/cli_ask.zig",
+            "src/cli/lifecycle.zig",
+        ):
+            self.assertTrue(is_cli(path), path)
+        for path in ("src/napi_core_main.zig", "src/acp/server.zig", "src/core/application.zig", "src/uikit.zig"):
+            self.assertFalse(is_cli(path), path)
+        self.assertEqual("src/core/agents", module_of("src/core/agents/agent.zig"))
+        self.assertEqual("src/core/session_manager", module_of("src/core/session_manager/log/reader.zig"))
+        self.assertIsNone(module_of("src/core/agents_menu.zig"))
+        self.assertIsNone(module_of("src/core/agent/worker_runtime.zig"))
+
+    def test_first_crossings_only(self) -> None:
+        write_tree(
+            self.root,
+            {
+                # A direct crossing, and a chain that crosses two hops away.
+                "src/napi_core_main.zig": imports("acp/server.zig", "core/agent/a.zig"),
+                "src/wasm_core_main.zig": imports("core/agent/a.zig"),
+                "src/acp/server.zig": imports("../core/app/app_lifecycle.zig"),
+                "src/core/agent/a.zig": imports("b.zig"),
+                "src/core/agent/b.zig": imports("../../ui/render_request.zig"),
+                # Engine code reached only through the CLI side is not walked.
+                "src/core/app/app_lifecycle.zig": imports("../images/image_commands.zig"),
+                "src/core/images/image_commands.zig": imports("../../ui/render_request.zig"),
+                "src/ui/render_request.zig": "",
+                # Engine code libfx never reaches is not walked.
+                "src/core/session/unused.zig": imports("../cli/cli_ask.zig"),
+                "src/core/cli/cli_ask.zig": "",
+            },
+        )
+        data = graph(self.root)
+        self.assertEqual(
+            [
+                ["src/acp/server.zig", "src/core/app/app_lifecycle.zig"],
+                ["src/core/agent/b.zig", "src/ui/render_request.zig"],
+            ],
+            data["crossings"],
+        )
+        self.assertEqual(["src/napi_core_main.zig", "src/wasm_core_main.zig"], data["roots"])
+        self.assertEqual(
+            ["src/core/app/app_lifecycle.zig", "src/core/cli/cli_ask.zig", "src/ui/render_request.zig"],
+            data["cli_side"],
+        )
+
+    def test_door_violations_are_listed(self) -> None:
+        write_tree(
+            self.root,
+            {
+                "src/core/agents/agents.zig": imports("agent.zig"),
+                "src/core/agents/agent.zig": imports("../shared/x.zig"),
+                "src/core/shared/x.zig": "",
+                "src/core/app/app.zig": imports("../agents/agents.zig", "../agents/agent.zig"),
+            },
+        )
+        doors = graph(self.root)["doors"]
+        self.assertEqual(
+            {
+                "door": "src/core/agents/agents.zig",
+                "files": ["src/core/agents/agent.zig", "src/core/agents/agents.zig"],
+                "violations": [["src/core/app/app.zig", "src/core/agents/agent.zig"]],
+            },
+            doors["src/core/agents"],
+        )
+        self.assertEqual([], doors["src/core/recovery"]["violations"])
+        self.assertEqual([], doors["src/core/recovery"]["files"])
+
+    def test_prints_one_json_document_with_six_keys(self) -> None:
+        write_tree(self.root, {"src/napi_core_main.zig": imports("ui/x.zig"), "src/ui/x.zig": ""})
+        result = subprocess.run(
+            [sys.executable, "scripts/import_graph.py", str(self.root)],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual({"files", "edges", "roots", "cli_side", "doors", "crossings"}, set(data))
+        self.assertEqual(["src/napi_core_main.zig", "src/ui/x.zig"], data["files"])
+        self.assertEqual([["src/napi_core_main.zig", "src/ui/x.zig"]], data["crossings"])
+        self.assertEqual(6, len(data["doors"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
