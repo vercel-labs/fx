@@ -33,7 +33,9 @@
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Requests, MaxGen, Design, Bug, Nonideal
+\* Exits turns on the one-way shutdown step. It multiplies the state space, so a
+\* config that checks token generations and not shutdown turns it off.
+CONSTANTS Requests, MaxGen, Design, Bug, Nonideal, Exits
 
 Conns == {"c1", "c2"}
 ConnOf(r) == IF r = "r3" THEN "c2" ELSE "c1"
@@ -58,6 +60,7 @@ ASSUME Bug \in {"none", "today", "no_single_flight", "refresh_loop",
                 "shared_cache", "silent_failure", "stale_collect",
                 "rejoin_no_run", "shutdown_race", "shutdown_keeps_run"}
 ASSUME Nonideal \in BOOLEAN
+ASSUME Exits \in BOOLEAN
 
 VARIABLES
     phase,        \* each request: idle, waiting for a token, sending, or ended
@@ -170,6 +173,7 @@ Collect(r) ==
 \* going (shutdown_keeps_run) outlives fx.
 Shutdown ==
     /\ Nonideal
+    /\ Exits
     /\ ~closing
     /\ closing' = TRUE
     /\ runs' = IF Bug = "shutdown_keeps_run" THEN runs ELSE [o \in Owners |-> 0]

@@ -60,7 +60,10 @@
 # connection's token. configured-auth-design-a.cfg
 # runs the helper for every request; configured-auth-design-b.cfg and its
 # deep variant keep one token per connection and run at most one helper per
-# connection. Both must pass. The two today configs are fx before the change:
+# connection. Both must pass. The deep variant runs three token generations
+# with Exits = FALSE: shutdown is checked by design-b and the shutdown
+# mutants; turning it on in the deep variant makes TLC generate 1.7 times the
+# states (33.6 million against 20.1 million) and take 1.6 times as long. The two today configs are fx before the change:
 # the token comes from an environment variable (TokenFromHelper), and the
 # first 401 ends the request (RejectedOnlyAfterRefresh). The simulate configs
 # are random runs of design b with and without bad events.
