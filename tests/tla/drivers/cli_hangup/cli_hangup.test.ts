@@ -59,7 +59,7 @@ const UNREACHED_STATES: Record<string, string> = {
 };
 
 const PTY_DRIVER = [
-  "import fcntl, json, os, pty, select, struct, subprocess, sys, termios, time",
+  "import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time",
   "mode, fx_bin, cwd, stderr_path, needle_s, input_s, *argv = sys.argv[1:]",
   "needle = needle_s.encode('latin1')",
   "master, slave = pty.openpty()",
@@ -149,7 +149,10 @@ const PTY_DRIVER = [
   "        os.close(master)",
   "try: rc = proc.wait(timeout=3.0)",
   "except subprocess.TimeoutExpired:",
-  "    proc.kill()",
+  "    try: os.killpg(proc.pid, signal.SIGKILL)",
+  "    except (ProcessLookupError, PermissionError):",
+  "        try: proc.kill()",
+  "        except ProcessLookupError: pass",
   "    rc = proc.wait(timeout=2.0)",
   "if err_master is not None:",
   "    stderr_txt = drain(err_master).decode('utf-8', 'replace')",

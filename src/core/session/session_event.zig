@@ -146,10 +146,55 @@ pub const ConversationToolResult = struct {
     /// `opened_record` item right after it (D105).
     opened_record: ?types.OpenedRecord = null,
 
+    /// The fields only their own items carry. The piece never holds one, and
+    /// a piece that does is refused as any unknown field, so a name in it
+    /// cannot skip its item's checks (`OpenedRecord.validTarget`).
+    const item_fields = [_][]const u8{ "subagent_started", "opened_record" };
+
+    fn isItemField(comptime name: []const u8) bool {
+        for (item_fields) |item_field| {
+            if (std.mem.eql(u8, item_field, name)) return true;
+        }
+        return false;
+    }
+
+    /// The piece: every field above but `item_fields`, with its type and default.
+    const Piece = blk: {
+        const info = @typeInfo(ConversationToolResult).@"struct";
+        const count = info.field_names.len - item_fields.len;
+        var names: [count][]const u8 = undefined;
+        var field_types: [count]type = undefined;
+        var attrs: [count]std.lang.Type.Struct.FieldAttributes = undefined;
+        var index: usize = 0;
+        for (info.field_names, info.field_types, info.field_attrs) |name, field_type, attr| {
+            if (isItemField(name)) continue;
+            names[index] = name;
+            field_types[index] = field_type;
+            attrs[index] = .{ .default_value_ptr = attr.default_value_ptr };
+            index += 1;
+        }
+        break :blk @Struct(.auto, null, &names, &field_types, &attrs);
+    };
+
+    pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ConversationToolResult {
+        const piece = try json_decode.innerParse(Piece, alloc, source, options);
+        // The item fields keep their defaults: only their items set them.
+        var result: ConversationToolResult = .{
+            .call_id = piece.call_id,
+            .tool_name = piece.tool_name,
+            .status = piece.status,
+            .artifact_ref = piece.artifact_ref,
+            .stored_bytes = piece.stored_bytes,
+            .completeness = piece.completeness,
+        };
+        inline for (@typeInfo(Piece).@"struct".field_names) |name| @field(result, name) = @field(piece, name);
+        return result;
+    }
+
     pub fn jsonStringify(self: ConversationToolResult, writer: *std.json.Stringify) !void {
         try writer.beginObject();
         inline for (@typeInfo(ConversationToolResult).@"struct".field_names) |field_name| {
-            const written = if (comptime std.mem.eql(u8, field_name, "subagent_started") or std.mem.eql(u8, field_name, "opened_record"))
+            const written = if (comptime isItemField(field_name))
                 false
             else
                 !std.mem.eql(u8, field_name, "review_feedback") or self.review_feedback;
@@ -3340,6 +3385,34 @@ test "conversation cancellation provenance rejects invalid values and retains st
             try std.testing.expectError(error.InvalidConversationFrame, decodeConversationFrame(alloc, bytes));
         }
     }
+}
+
+test "a tool result piece refuses the fields a v2 session saves as items of their own, as any unknown field (D101, D105)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fields = "\"call_id\":\"c\",\"tool_name\":\"read_tool_result\",\"status\":\"success\",\"artifact_ref\":\"r\",\"stored_bytes\":1,\"completeness\":\"complete\"";
+    const read = try json_decode.parseFromSliceLeaky(ConversationToolResult, arena, "{" ++ fields ++ "}", .{});
+    try std.testing.expectEqualStrings("c", read.call_id);
+    try std.testing.expect(read.opened_record == null and !read.subagent_started);
+    inline for ([_][]const u8{
+        ",\"opened_record\":{\"kind\":\"read\",\"target\":\"secret.rs\"}",
+        ",\"subagent_started\":true",
+        ",\"future_field\":true",
+    }) |extra| {
+        errdefer std.debug.print("extra: {s}\n", .{extra});
+        try std.testing.expectError(error.UnknownField, json_decode.parseFromSliceLeaky(ConversationToolResult, arena, "{" ++ fields ++ extra ++ "}", .{}));
+    }
+
+    // A result that holds both writes neither, and reads back without them.
+    var written = read;
+    written.subagent_started = true;
+    written.opened_record = .{ .kind = .read, .target = "src/client.rs" };
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try std.json.Stringify.value(written, .{}, &out.writer);
+    const again = try json_decode.parseFromSliceLeaky(ConversationToolResult, arena, out.written(), .{});
+    try std.testing.expectEqualStrings("c", again.call_id);
+    try std.testing.expect(again.opened_record == null and !again.subagent_started);
 }
 
 test "journal cancellation provenance survives reduction and durable checkpoint reload" {

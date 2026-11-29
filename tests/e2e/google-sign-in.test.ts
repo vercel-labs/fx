@@ -7,6 +7,7 @@ import {
   cleanupIsolatedTestHome,
   createIsolatedTestHome,
   FX_BIN,
+  fxChildEnv,
   REPO_ROOT,
   runFx,
 } from "../evals/eval-helpers";
@@ -255,7 +256,7 @@ function spawnFxLoginGoogle(
   env: Record<string, string | undefined>,
   options: { pipeStdin?: boolean } = {},
 ) {
-  const childEnv: NodeJS.ProcessEnv = { ...process.env };
+  const childEnv: NodeJS.ProcessEnv = fxChildEnv();
   for (const [k, v] of Object.entries(env)) {
     if (v === undefined) delete childEnv[k];
     else childEnv[k] = v;
@@ -837,6 +838,16 @@ tmuxTest(
       expect(row.trimEnd().endsWith("https://")).toBe(false);
     }
     expect(await session.capturePaneEscapes()).toContain(`\x1b]8;;${upgradeUrl}\x1b\\`);
+
+    // The turn ends on that one message: no request waits under it, so the
+    // fix it names opens at once.
+    await session.sendText("/provider google api-key");
+    const keyPane = await session.waitForPane(
+      (value) => value.includes("Paste or type a key") && value.includes("enter save"),
+      TIMEOUT,
+    );
+    expect(keyPane).not.toContain("Provider switching is unavailable");
+    expect(await session.captureFullScrollback()).not.toContain("The provider rejected this request");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
   60_000,

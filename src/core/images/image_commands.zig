@@ -16,14 +16,24 @@ const picker_state = @import("../input/picker_state.zig");
 const registered_entities = @import("../input/registered_entities.zig");
 const vertical_navigation = @import("../input/vertical_navigation.zig");
 
+const clipboard_protocol = @import("../../ui/terminal/clipboard_protocol.zig");
+const io_mod = @import("../shared/io.zig");
+const builtin = @import("builtin");
+const terminal_env = @import("../shared/terminal_env.zig");
+
 const InsertImageResult = enum { inserted, rejected, input_full };
 const ImageSourceLifetime = enum { retained, temporary };
 
-/// How Ctrl+V's clipboard image read began. `unsupported` means fx cannot
-/// read clipboard images here, so the caller pastes the clipboard text at
-/// once. `handled` means a read started, and the loop pastes the text when it
-/// finds no image, or a notice said why no read could start.
-pub const ClipboardImageResult = enum { handled, unsupported };
+pub const no_clipboard_image_notice = "no image found on clipboard";
+pub const terminal_clipboard_busy_notice = "terminal clipboard is busy; paste again";
+pub const terminal_clipboard_denied_notice = "clipboard access denied; allow it in the terminal and paste again";
+
+/// How a clipboard image request began. `no_image` means neither fx nor the
+/// terminal can give an image here, so Ctrl+V pastes the clipboard text at
+/// once. `handled` means the terminal answers later, fx's own read started
+/// off the input loop (it pastes the text itself when it finds no image), or
+/// a notice said why neither could start.
+pub const ClipboardImageResult = enum { handled, no_image };
 
 fn writeInputFullNotice(app: anytype) !void {
     try app.writeDomainNotice(.{
@@ -31,6 +41,15 @@ fn writeInputFullNotice(app: anytype) !void {
         .tone = .neutral,
         .body = "input is full; image not attached",
     }, true);
+}
+
+/// Whether Ctrl+V asks the terminal for its image instead of reading the
+/// clipboard here. Local macOS reads it itself. Over SSH the terminal must
+/// send it. Elsewhere fx asks only after the terminal has shown paste-event
+/// support, so a terminal without it gets the text paste at once.
+pub fn ctrlVAsksTerminalForImage(on_macos: bool, ssh_session: bool, paste_events_proven: bool) bool {
+    const reads_locally = on_macos and !ssh_session;
+    return !reads_locally and (ssh_session or paste_events_proven);
 }
 
 pub fn Commands(comptime App: type) type {
@@ -100,31 +119,70 @@ pub fn Commands(comptime App: type) type {
             }, true);
         }
 
-        /// `/paste` and an empty paste: starts reading the clipboard image
-        /// and returns at once. `finishClipboard` attaches the image when the
-        /// loop collects the read, or says the clipboard has none. Image
-        /// only: it never reads clipboard text. Silent where fx cannot read
-        /// clipboard images.
-        pub fn attachClipboard(app: *App) !void {
-            _ = try startClipboardRead(app, .notice);
+        /// The session facts the Ctrl+V rule reads. Test apps supply the SSH
+        /// fact and the paste-event proof, as the clipboard reader is supplied.
+        fn ctrlVNeedsTerminalImage(app: *App) bool {
+            const ssh_session = if (comptime @hasDecl(App, "clipboardSshSession"))
+                app.clipboardSshSession()
+            else
+                terminal_env.sshSession();
+            const proven = if (comptime @hasDecl(App, "terminalPasteEventsProven"))
+                app.terminalPasteEventsProven()
+            else
+                false;
+            return ctrlVAsksTerminalForImage(builtin.target.os.tag == .macos, ssh_session, proven);
         }
 
-        /// Ctrl+V: starts the same read, which pastes the clipboard text
-        /// instead of a notice when it finds no image. It starts silently,
-        /// as a text paste shows nothing first: the result is the feedback.
+        /// Asks for the clipboard image for the agent on screen and returns
+        /// at once. Where fx cannot read the clipboard itself, the terminal
+        /// sends the image later (`attachTerminalClipboardOutcome`).
+        /// Otherwise fx reads it off the input loop (`startClipboardRead`),
+        /// and `on_no_image` says what that read does when it finds none.
+        fn startClipboardImage(app: *App, on_no_image: clipboard_read.NoImage) !ClipboardImageResult {
+            if (comptime @hasDecl(App, "requestTerminalClipboardImage")) {
+                if (ctrlVNeedsTerminalImage(app)) {
+                    try app.requestTerminalClipboardImage();
+                    return .handled;
+                }
+            }
+            return startClipboardRead(app, on_no_image);
+        }
+
+        /// Ctrl+V. fx's own read starts silently, as a text paste shows
+        /// nothing first, and pastes the clipboard text instead of a notice
+        /// when it finds no image: the result is the feedback.
         pub fn attachClipboardImage(app: *App) !ClipboardImageResult {
-            return startClipboardRead(app, .paste_text);
+            return startClipboardImage(app, .paste_text);
         }
 
-        /// Starts a read for the agent on screen. Only `/paste` and an empty
-        /// paste say "reading clipboard"; a refused or failed start is
+        /// An empty bracketed paste reads only a clipboard fx can read itself:
+        /// asking the terminal on every empty paste would show an error in
+        /// terminals without the clipboard protocol, such as VS Code over SSH.
+        pub fn attachClipboardForEmptyPaste(app: *App) !void {
+            if (comptime @hasDecl(App, "requestTerminalClipboardImage")) {
+                if (!image_attachments.nativeClipboardImageReadable()) {
+                    debug_trace.logf("images", "empty paste clipboard check skipped reason=no_local_clipboard", .{});
+                    return;
+                }
+            }
+            return attachClipboard(app);
+        }
+
+        /// `/paste` and an empty paste: image only, never clipboard text.
+        /// fx's own read says "reading clipboard" and, with no image, "no
+        /// image found on clipboard". Silent where neither fx nor the
+        /// terminal can give an image.
+        pub fn attachClipboard(app: *App) !void {
+            _ = try startClipboardImage(app, .notice);
+        }
+
+        /// Starts fx's own read for the agent on screen. Only `/paste` and an
+        /// empty paste say "reading clipboard"; a refused or failed start is
         /// reported in both modes.
         fn startClipboardRead(app: *App, on_no_image: clipboard_read.NoImage) !ClipboardImageResult {
-            if (comptime !@hasField(App, "clipboard_read")) return .unsupported;
+            if (comptime !@hasField(App, "clipboard_read")) return .no_image;
             const started = app.clipboard_read.start(app.alloc, agents.screenAgentOf(app), on_no_image) catch |err| {
-                const line = try app.alloc.print("failed to paste clipboard image: {s}", .{@errorName(err)});
-                defer app.alloc.free(line);
-                try app.writeDomainNotice(.{ .topic = "images", .tone = .@"error", .body = line }, true);
+                try writeClipboardPasteFailure(app, err);
                 return .handled;
             };
             switch (started) {
@@ -133,15 +191,15 @@ pub fn Commands(comptime App: type) type {
                     .paste_text => {},
                 },
                 .busy => try app.writeDomainNotice(.{ .topic = "images", .tone = .neutral, .body = "already reading clipboard" }, true),
-                .unsupported => return .unsupported,
+                .unsupported => return .no_image,
             }
             return .handled;
         }
 
-        /// Shows how a clipboard read ended, for the agent in context, which
-        /// is the agent that asked. `draft` is that agent's stashed draft
-        /// while it is hidden, or null when it is on screen and owns the
-        /// composer. Takes the image out of `outcome`.
+        /// Shows how fx's own clipboard read ended, for the agent in context,
+        /// which is the agent that asked. `draft` is that agent's stashed
+        /// draft while it is hidden, or null when it is on screen and owns
+        /// the composer. Takes the image out of `outcome`.
         pub fn finishClipboard(app: *App, outcome: *clipboard_read.Outcome, draft: ?*composer_stash.State) !void {
             switch (outcome.*) {
                 .image => |*loaded| {
@@ -156,14 +214,65 @@ pub fn Commands(comptime App: type) type {
                         .input_full => try writeInputFullNotice(app),
                     }
                 },
-                .no_image => try app.writeDomainNotice(.{ .topic = "images", .tone = .neutral, .body = "no image found on clipboard" }, true),
+                .no_image => try app.writeDomainNotice(.{ .topic = "images", .tone = .neutral, .body = no_clipboard_image_notice }, true),
                 .timed_out => try app.writeDomainNotice(.{ .topic = "images", .tone = .@"error", .body = "clipboard read timed out" }, true),
-                .failed => |err| {
-                    const line = try app.alloc.print("failed to paste clipboard image: {s}", .{@errorName(err)});
-                    defer app.alloc.free(line);
-                    try app.writeDomainNotice(.{ .topic = "images", .tone = .@"error", .body = line }, true);
-                },
+                .failed => |err| try writeClipboardPasteFailure(app, err),
             }
+        }
+
+        /// Attaches the image a terminal sent for a clipboard request, or says
+        /// why there is none. The caller keeps ownership of `outcome`.
+        pub fn attachTerminalClipboardOutcome(app: *App, outcome: clipboard_protocol.Outcome) !void {
+            const notice: types.SemanticNotice = switch (outcome) {
+                .image => |image| return attachTerminalClipboardImage(app, image.items),
+                .no_image => .{ .topic = "images", .tone = .neutral, .body = no_clipboard_image_notice },
+                .unsupported => .{
+                    .topic = "images",
+                    .tone = .@"error",
+                    .body = if (io_mod.getenv("TMUX") != null)
+                        "tmux can't pass clipboard images to fx; run fx outside tmux, or attach a file with /image <path>"
+                    else
+                        "this terminal can't send clipboard images; use kitty or Ghostty 1.4+, or attach a file with /image <path>",
+                },
+                .denied => .{ .topic = "images", .tone = .@"error", .body = terminal_clipboard_denied_notice },
+                .busy => .{ .topic = "images", .tone = .@"error", .body = terminal_clipboard_busy_notice },
+                .timed_out => .{ .topic = "images", .tone = .@"error", .body = "terminal didn't send the clipboard image; paste again" },
+                .too_large => return writeImageTooLargeNotice(app),
+                .malformed => .{ .topic = "images", .tone = .@"error", .body = "terminal sent an unreadable clipboard image; paste again" },
+            };
+            try app.writeDomainNotice(notice, true);
+        }
+
+        fn attachTerminalClipboardImage(app: *App, bytes: []const u8) !void {
+            var loaded = image_attachments.clipboardImageAttachmentFromBytes(app.alloc, bytes) catch |err| return switch (err) {
+                error.UnsupportedImageType => app.writeDomainNotice(.{
+                    .topic = "images",
+                    .tone = .@"error",
+                    .body = "unsupported image type",
+                }, true),
+                error.ImageTooLarge => writeImageTooLargeNotice(app),
+                else => writeClipboardPasteFailure(app, err),
+            };
+            defer loaded.deinit(app.alloc);
+            switch (try insertImageAtCursor(App, app, loaded.takeAttachment(), .temporary)) {
+                .inserted => app.shell.render_requests.request(.footer),
+                .rejected => {},
+                .input_full => try writeInputFullNotice(app),
+            }
+        }
+
+        fn writeClipboardPasteFailure(app: *App, err: anyerror) !void {
+            const line = try app.alloc.print("failed to paste clipboard image: {s}", .{@errorName(err)});
+            defer app.alloc.free(line);
+            try app.writeDomainNotice(.{ .topic = "images", .tone = .@"error", .body = line }, true);
+        }
+
+        fn writeImageTooLargeNotice(app: *App) !void {
+            try app.writeDomainNotice(.{
+                .topic = "images",
+                .tone = .@"error",
+                .body = image_attachments.image_too_large_notice,
+            }, true);
         }
 
         /// A clipboard read whose agent has closed: its image has nowhere to
@@ -328,9 +437,25 @@ const FakeApp = struct {
     notice_count: usize = 0,
     capture_error: ?anyerror = null,
     snapshot_dir: ?[]const u8 = null,
-    // No test reaches the real clipboard: the read finds no image.
-    clipboard_read: clipboard_read.Runtime = .{ .loader = .{ .load = noClipboardImage } },
+    // No test reaches the real clipboard: fx's own read finds no image, and
+    // is supported only where the real one is (macOS).
+    clipboard_read: clipboard_read.Runtime = .{ .loader = .{ .load = noClipboardImage, .supported = builtin.target.os.tag == .macos } },
+    terminal_clipboard_requests: usize = 0,
     clipboard_text_reads: usize = 0,
+    clipboard_over_ssh: bool = false,
+    paste_events_proven: bool = false,
+
+    pub fn clipboardSshSession(self: *const FakeApp) bool {
+        return self.clipboard_over_ssh;
+    }
+
+    pub fn terminalPasteEventsProven(self: *const FakeApp) bool {
+        return self.paste_events_proven;
+    }
+
+    pub fn requestTerminalClipboardImage(self: *FakeApp) !void {
+        self.terminal_clipboard_requests += 1;
+    }
 
     pub fn readClipboardText(self: *FakeApp, _: std.mem.Allocator) !?[]u8 {
         self.clipboard_text_reads += 1;
@@ -1121,6 +1246,21 @@ test "managePending reports empty lists populated lists and clear" {
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
 }
 
+test "attachClipboard asks the terminal once paste events are proven where fx cannot read the clipboard" {
+    if (image_attachments.nativeClipboardImageReadable()) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    var app = FakeApp{ .alloc = alloc, .paste_events_proven = true };
+    defer app.deinit();
+
+    try Commands(FakeApp).attachClipboard(&app);
+
+    try std.testing.expectEqual(@as(usize, 1), app.terminal_clipboard_requests);
+    try std.testing.expectEqual(@as(usize, 0), app.transcript.items.len);
+    try std.testing.expect(!app.shell.render_requests.hasReason(.footer));
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
+}
+
 test "attachClipboard is silent on unsupported platforms" {
     const alloc = std.testing.allocator;
     var app = FakeApp{ .alloc = alloc, .clipboard_read = .{ .loader = .{ .load = noClipboardImage, .supported = false } } };
@@ -1128,8 +1268,149 @@ test "attachClipboard is silent on unsupported platforms" {
 
     try Commands(FakeApp).attachClipboard(&app);
 
+    try std.testing.expectEqual(@as(usize, 0), app.terminal_clipboard_requests);
     try std.testing.expectEqual(@as(usize, 0), app.transcript.items.len);
     try std.testing.expect(!app.shell.render_requests.hasReason(.footer));
+}
+
+test "an empty paste never asks the terminal for the clipboard" {
+    if (image_attachments.nativeClipboardImageReadable()) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    var app = FakeApp{ .alloc = alloc };
+    defer app.deinit();
+
+    try Commands(FakeApp).attachClipboardForEmptyPaste(&app);
+
+    try std.testing.expectEqual(@as(usize, 0), app.terminal_clipboard_requests);
+    try std.testing.expectEqual(@as(usize, 0), app.transcript.items.len);
+}
+
+test "clipboard image request rule asks the terminal only over SSH or once paste events are proven" {
+    try std.testing.expect(!ctrlVAsksTerminalForImage(false, false, false));
+    try std.testing.expect(ctrlVAsksTerminalForImage(false, false, true));
+    try std.testing.expect(ctrlVAsksTerminalForImage(false, true, false));
+    try std.testing.expect(!ctrlVAsksTerminalForImage(true, false, false));
+    try std.testing.expect(!ctrlVAsksTerminalForImage(true, false, true));
+    try std.testing.expect(ctrlVAsksTerminalForImage(true, true, false));
+}
+
+test "clipboard image stays local on Linux before paste events are proven" {
+    if (builtin.target.os.tag == .macos) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    var app = FakeApp{ .alloc = alloc };
+    defer app.deinit();
+
+    const result = try Commands(FakeApp).attachClipboardImage(&app);
+    try std.testing.expect(result == .no_image);
+    try std.testing.expectEqual(@as(usize, 0), app.terminal_clipboard_requests);
+}
+
+test "clipboard image asks the terminal on Linux once paste events are proven" {
+    if (builtin.target.os.tag == .macos) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    var app = FakeApp{ .alloc = alloc, .paste_events_proven = true };
+    defer app.deinit();
+
+    const result = try Commands(FakeApp).attachClipboardImage(&app);
+    try std.testing.expect(result == .handled);
+    try std.testing.expectEqual(@as(usize, 1), app.terminal_clipboard_requests);
+}
+
+test "clipboard image asks the terminal over SSH before paste events are proven" {
+    if (builtin.target.os.tag == .macos) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    var app = FakeApp{ .alloc = alloc, .clipboard_over_ssh = true };
+    defer app.deinit();
+
+    const result = try Commands(FakeApp).attachClipboardImage(&app);
+    try std.testing.expect(result == .handled);
+    try std.testing.expectEqual(@as(usize, 1), app.terminal_clipboard_requests);
+}
+
+test "over SSH Ctrl+V and /paste ask the terminal and never start fx's own read" {
+    const alloc = std.testing.allocator;
+    var app = FakeApp{
+        .alloc = alloc,
+        .clipboard_over_ssh = true,
+        .clipboard_read = .{ .loader = .{ .load = noClipboardImage } },
+    };
+    defer app.deinit();
+
+    try std.testing.expectEqual(ClipboardImageResult.handled, try Commands(FakeApp).attachClipboardImage(&app));
+    try Commands(FakeApp).attachClipboard(&app);
+
+    try std.testing.expectEqual(@as(usize, 2), app.terminal_clipboard_requests);
+    try std.testing.expect(app.clipboard_read.phase == .idle);
+    try std.testing.expectEqual(@as(usize, 0), app.notice_count);
+}
+
+test "a terminal clipboard image is inserted at the cursor as a snapshot" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try realTmpPath(alloc, &tmp, ".");
+    defer alloc.free(root);
+    const snapshot_dir = try std.Io.Dir.path.join(alloc, &.{ root, "snapshots" });
+    defer alloc.free(snapshot_dir);
+
+    var app = FakeApp{ .alloc = alloc, .snapshot_dir = snapshot_dir };
+    defer app.deinit();
+    var image: std.ArrayList(u8) = .empty;
+    try image.appendSlice(alloc, "\x89PNG\r\n\x1a\nterminal");
+    var outcome: clipboard_protocol.Outcome = .{ .image = image };
+    defer outcome.deinit(alloc);
+
+    try Commands(FakeApp).attachTerminalClipboardOutcome(&app, outcome);
+
+    try std.testing.expectEqualStrings("[Image #1]", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
+    const pending = app.agent().pending_images.items[0];
+    try std.testing.expectEqualStrings("image/png", pending.media_type);
+    try std.testing.expectEqualStrings(pending.snapshot_path.?, pending.path);
+    try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+    try std.testing.expectEqual(@as(usize, 0), app.notice_count);
+}
+
+test "terminal clipboard failures leave the draft alone and say what to do" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { outcome: clipboard_protocol.Outcome, needle: []const u8, tone: types.NoticeTone }{
+        .{ .outcome = .no_image, .needle = no_clipboard_image_notice, .tone = .neutral },
+        .{ .outcome = .unsupported, .needle = "attach a file with /image <path>", .tone = .@"error" },
+        .{ .outcome = .denied, .needle = "clipboard access denied", .tone = .@"error" },
+        .{ .outcome = .busy, .needle = "terminal clipboard is busy", .tone = .@"error" },
+        .{ .outcome = .timed_out, .needle = "didn't send the clipboard image", .tone = .@"error" },
+        .{ .outcome = .too_large, .needle = image_attachments.image_too_large_notice, .tone = .@"error" },
+        .{ .outcome = .malformed, .needle = "unreadable clipboard image", .tone = .@"error" },
+    };
+    for (cases) |case| {
+        var app = FakeApp{ .alloc = alloc };
+        defer app.deinit();
+        try Commands(FakeApp).attachTerminalClipboardOutcome(&app, case.outcome);
+        try expectTranscriptContains(&app, case.needle);
+        try std.testing.expectEqual(case.tone, app.last_tone.?);
+        try std.testing.expectEqual(@as(usize, 1), app.notice_count);
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
+        try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
+    }
+}
+
+test "a terminal clipboard reply that is not an image is reported" {
+    const alloc = std.testing.allocator;
+    var app = FakeApp{ .alloc = alloc };
+    defer app.deinit();
+    var image: std.ArrayList(u8) = .empty;
+    try image.appendSlice(alloc, "plain text, not a PNG");
+    var outcome: clipboard_protocol.Outcome = .{ .image = image };
+    defer outcome.deinit(alloc);
+
+    try Commands(FakeApp).attachTerminalClipboardOutcome(&app, outcome);
+
+    try expectTranscriptContains(&app, "unsupported image type");
+    try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
 }
 
 /// Stands in for osascript in the clipboard tests: blocks until released,
@@ -1343,7 +1624,7 @@ test "dropClipboard tells the user an image was not attached and only logs other
 
 test "attachClipboard never reads clipboard text" {
     const alloc = std.testing.allocator;
-    var app = FakeApp{ .alloc = alloc };
+    var app = FakeApp{ .alloc = alloc, .clipboard_read = .{ .loader = .{ .load = noClipboardImage } } };
     defer app.deinit();
 
     try Commands(FakeApp).attachClipboard(&app);

@@ -111,6 +111,13 @@ pub fn PasteEditRuntime(comptime App: type) type {
             return app.auth.signInCodeEntryActive();
         }
 
+        /// A subagent's wait card holds the keys, so a paste must not reach
+        /// the composer it covers, nor an empty one read the clipboard.
+        fn waitCardActive(agent: *const AppAgent) bool {
+            if (comptime !@hasField(AppAgent, "wait_card_prompt")) return false;
+            return agent.wait_card_prompt.isActive();
+        }
+
         fn forkMenuAsking(agent: *const AppAgent) bool {
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
@@ -147,7 +154,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .approval_amendment
             else if (agent.approval_prompt.isActive())
                 .decision_prompt
-            else if (forkMenuAsking(agent))
+            else if (forkMenuAsking(agent) or waitCardActive(agent))
                 .decision_prompt
             else if (authCodeEntryActive(app))
                 .auth_code
@@ -473,8 +480,10 @@ pub fn PasteEditRuntime(comptime App: type) type {
             if (comptime @hasField(App, "model_cache")) {
                 if (app.model_cache.menu.active) return true;
             }
-            if (comptime @hasDecl(App, "mcpHostMenuKey")) {
-                if (app.mcp.hostMenuActive()) return true;
+            if (comptime @hasField(App, "mcp")) {
+                if (comptime @hasDecl(@TypeOf(app.mcp), "hostMenuActive")) {
+                    if (app.mcp.hostMenuActive()) return true;
+                }
             }
             if (comptime @hasField(App, "skills")) {
                 if (app.skills.menu.active and !app.skills.menu.origin.isMention()) return true;
@@ -511,7 +520,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 return;
             }
             debug_trace.logf("input", "composer paste empty action=clipboard_image", .{});
-            try image_commands.Commands(App).attachClipboard(app);
+            try image_commands.Commands(App).attachClipboardForEmptyPaste(app);
         }
 
         pub fn finalizePastedBlock(app: *App, agent: *AppAgent, max_input_len: usize) !void {

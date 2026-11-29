@@ -74,10 +74,11 @@ pub const Loader = struct {
     supported: bool = true,
 };
 
-/// osascript on macOS.
+/// osascript on macOS. Over SSH the caller asks the terminal for the image
+/// instead and never starts this read (`image_commands.ctrlVAsksTerminalForImage`).
 pub const system_loader: Loader = .{
     .load = loadSystemClipboard,
-    .supported = image_attachments.clipboard_image_supported,
+    .supported = builtin.target.os.tag == .macos,
 };
 
 fn loadSystemClipboard(_: ?*anyopaque, alloc: Allocator, budget: CaptureBudget) anyerror!ClipboardImageAttachment {
