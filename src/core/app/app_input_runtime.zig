@@ -73,6 +73,7 @@ const prompt_history_store = @import("../session/prompt_history_store.zig");
 const shell_runtime = @import("../../ui/shell_runtime.zig");
 const render_request = @import("../../ui/render_request.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
+const question_resolution = @import("../../ui/render_engine/question_resolution.zig");
 const input_interrupt_runtime = @import("input_interrupt_runtime.zig");
 const input_history_runtime = @import("input_history_runtime.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
@@ -98,17 +99,7 @@ const ToolPermissionDecision = types.ToolPermissionDecision;
 pub const file_picker_completion_cap = input_completion_runtime.file_picker_completion_cap;
 const ctrl_g_upgrade_byte: u8 = 7;
 
-fn classifyResumeFailure(err: anyerror) session_catalog.ResumeFailure {
-    return switch (err) {
-        error.SessionBusy => .open_elsewhere,
-        error.SessionAuthorityBoundaryUnavailable,
-        error.SessionCommitBoundaryUnavailable,
-        => .being_updated,
-        error.ConfiguredProviderChanged => .connection_changed,
-        error.ConfiguredProviderRemoved => .connection_removed,
-        else => .unavailable,
-    };
-}
+const classifyResumeFailure = session_catalog.classifyResumeFailure;
 
 const ExplicitModelSelection = struct {
     model: []const u8,
@@ -3576,6 +3567,8 @@ pub fn Runtime(comptime App: type) type {
         fn cancelSessionMenu(app: *App, agent: *AppAgent) bool {
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
             if (!agent.session_persistence.session_picker.active) return false;
+            // Esc while a row opens drops that open; the picker stays.
+            if (app_session_runtime.Runtime(App).cancelSessionPickerOpen(app, agent)) return true;
             app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, agent);
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
             paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
@@ -3822,6 +3815,12 @@ const FakeApprovalCancelApp = struct {
 
     pub fn appendReplaceableTranscriptLineClassified(self: *FakeApprovalCancelApp, content: []const u8, _: transcript_runtime.RawEntryClass) !u32 {
         return self.appendReplaceableTranscriptLine(content);
+    }
+
+    pub fn appendQuestionAnswers(self: *FakeApprovalCancelApp, answers: []const types.QuestionAnswer) !u32 {
+        const text = try question_resolution.compose(self.alloc, answers, self.shell.layout.cols);
+        defer self.alloc.free(text);
+        return self.appendReplaceableTranscriptLine(text);
     }
 
     pub fn fileCompletions(
@@ -4422,6 +4421,12 @@ const RoutingFakeApp = struct {
     pub fn appendReplaceableTranscriptLineClassified(self: *RoutingFakeApp, content: []const u8, class: transcript_runtime.RawEntryClass) !u32 {
         self.last_replaceable_class = class;
         return self.appendReplaceableTranscriptLine(content);
+    }
+
+    pub fn appendQuestionAnswers(self: *RoutingFakeApp, answers: []const types.QuestionAnswer) !u32 {
+        const text = try question_resolution.compose(self.alloc, answers, self.shell.layout.cols);
+        defer self.alloc.free(text);
+        return self.appendReplaceableTranscriptLine(text);
     }
 
     pub fn writeTranscriptClassified(self: *RoutingFakeApp, content: []const u8, _: bool, _: transcript_runtime.RawEntryClass) !void {

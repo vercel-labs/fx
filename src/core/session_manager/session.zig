@@ -230,7 +230,8 @@ pub const Session = struct {
     /// `created_ms`; 0 until the first write (D20, D104). Under `mutex`.
     updated_ms: u64 = 0,
     /// This handle wrote an activity line, or created the session with
-    /// one: the host using it worked in it (D104). Under `mutex`.
+    /// one: the host using it worked in it. An import's held lines do not
+    /// count (D104). Under `mutex`.
     worked: bool = false,
 
     // Scratch and held lines, under `mutex`.
@@ -324,10 +325,16 @@ pub const Session = struct {
         return copy;
     }
 
-    /// Activity lines stamped `ts` reached the log.
+    /// Activity lines stamped `ts` reached the log through this handle.
     fn wrote(session: *Session, ts: u64) void {
-        session.updated_ms = @max(ts, session.created_ms orelse 0);
+        session.moveTime(ts);
         session.worked = true;
+    }
+
+    /// Activity lines stamped `ts` reached the log, as by an import, which
+    /// is no host's work (D104).
+    fn moveTime(session: *Session, ts: u64) void {
+        session.updated_ms = @max(ts, session.created_ms orelse 0);
     }
 
     /// Whether the host using this handle worked in the session (`worked`).
@@ -340,9 +347,7 @@ pub const Session = struct {
 
     /// `wrote`, when `bodies` hold an activity line.
     fn wroteBodies(session: *Session, bodies: []const schema.Body, ts: u64) void {
-        for (bodies) |body| {
-            if (isActivity(body)) return session.wrote(ts);
-        }
+        if (hasActivity(bodies)) session.wrote(ts);
     }
 
     /// Appends a batch and returns the seq of its last line. The batch is
@@ -359,8 +364,8 @@ pub const Session = struct {
         published: bool,
         /// The batch set the title or the workspace.
         listing_changed: bool,
-        /// The batch is this handle's first work in the session (`worked`).
-        first_work: bool,
+        /// The batch starts a turn in a published session.
+        turn_started: bool,
     };
 
     /// `append`, plus what the catalog needs to know. `ts_ms` stamps the
@@ -373,7 +378,6 @@ pub const Session = struct {
             defer session.mutex.unlock(io);
             session.observe(.mutex_acquired);
             const was_held = session.phase == .held;
-            const had_worked = session.worked;
             // An import's batches keep their own times; a host's append
             // after the publish, and the lines after it, take the clock.
             session.import_ts = ts_ms;
@@ -384,7 +388,7 @@ pub const Session = struct {
                 .published = was_held and session.phase == .live,
                 // Only a published session is in the index.
                 .listing_changed = session.phase == .live and changesListing(events),
-                .first_work = session.phase == .live and !had_worked and session.worked,
+                .turn_started = session.phase == .live and startsTurn(events),
             };
         };
         if (sync_through) |seq| try session.syncThrough(seq);
@@ -487,7 +491,7 @@ pub const Session = struct {
                 .body = body,
             });
         }
-        session.wroteBodies(bodies, ts);
+        if (hasActivity(bodies)) session.moveTime(ts);
     }
 
     /// Import only (D59): writes every held line through the staged publish
@@ -1150,6 +1154,20 @@ fn changesListing(events: []const fold.Event) bool {
         .set => |s| if (s.key == .title or s.key == .workspace or s.key == .language) return true,
         else => {},
     };
+    return false;
+}
+
+fn hasActivity(bodies: []const schema.Body) bool {
+    for (bodies) |body| {
+        if (isActivity(body)) return true;
+    }
+    return false;
+}
+
+fn startsTurn(events: []const fold.Event) bool {
+    for (events) |event| {
+        if (event == .turn_started) return true;
+    }
     return false;
 }
 
