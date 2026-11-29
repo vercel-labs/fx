@@ -1760,6 +1760,249 @@ test "rebuilt full transcript page keeps the entry the viewer was reading" {
     );
 }
 
+test "rebuilt full transcript page keeps row position when consolidated command output moves into tool detail" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = testLayoutWithRows(24),
+        .full_transcript = .{ .depth = .full, .follow_tail = false, .scroll_rows = 26 },
+    };
+    defer runtime.deinit(alloc);
+
+    for (0..4) |_| {
+        _ = try runtime.appendRawTranscriptEntryClassified(alloc, "pre\n", .unknown_raw);
+    }
+    const detail_entry_id = try runtime.appendRawTranscriptEntryClassified(alloc, "Ran command\n", .tool_status);
+    var streamed_ids: [50]u32 = undefined;
+    for (0..50) |index| {
+        streamed_ids[index] = try runtime.appendRawTranscriptEntryClassified(alloc, "line\n", .command_output);
+    }
+
+    var detail = ToolDetailRecord{
+        .entry_id = detail_entry_id,
+        .tool_name = try alloc.dupe(u8, "shell"),
+        .lifecycle_id = .{ .turn_id = 1, .call_id = try alloc.dupe(u8, "call-1") },
+        .command_output_entry_id = streamed_ids[0],
+    };
+    var detail_owned = true;
+    errdefer if (detail_owned) detail.deinit(alloc);
+    try runtime.notebook.tool_details.append(alloc, detail);
+    detail_owned = false;
+
+    try runtime.notebook.command_output_blocks.append(alloc, .{
+        .total_lines = 50,
+        .lifecycle_id = .{ .turn_id = 1, .call_id = try alloc.dupe(u8, "call-1") },
+    });
+    const block = &runtime.notebook.command_output_blocks.items[0];
+    try block.live_entry_ids.appendSlice(alloc, &streamed_ids);
+
+    var pre_rows: std.ArrayList(transcript_presentation.ItemRow) = .empty;
+    defer pre_rows.deinit(alloc);
+    for (runtime.notebook.entries.items, 0..) |entry, index| {
+        const row: u32 = if (entry.id() <= detail_entry_id)
+            @intCast(index)
+        else
+            @intCast(index + 1);
+        try pre_rows.append(alloc, .{ .entry_id = entry.id(), .row = row });
+    }
+    const installed_request = full_transcript_page.Request{
+        .content_revision = runtime.notebook.full_transcript_content_revision,
+        .cols = runtime.layout.cols,
+        .anchor = .tail,
+    };
+    const installed_range = full_transcript_page.sourceRange(installed_request, runtime.notebook.entries.items.len);
+    runtime.full_transcript_installed_page = .{
+        .source = .{ .request = installed_request, .range = installed_range },
+        .projection = .{ .styles = .{} },
+        .measured_total_rows = 56,
+        .measured_item_rows = try std.heap.c_allocator.dupe(transcript_presentation.ItemRow, pre_rows.items),
+        .measurement_snapshot_ready = true,
+    };
+    runtime.full_transcript = runtime.full_transcript.select_visual_offset(
+        56,
+        20,
+        runtime.full_transcript_installed_page.?.measured_item_rows,
+    ).state;
+    try std.testing.expectEqual(@as(?u32, streamed_ids[20]), runtime.full_transcript.bookmark_entry_id);
+
+    // Command finishes and consolidates: streamed lines 1..49 are folded/removed,
+    // the surviving block entry sits after the expanded detail output, and
+    // detail_entry_id now owns rows 4..105 in the rebuilt projection.
+    try block.source_entry_ids.appendSlice(alloc, &streamed_ids);
+    block.live_entry_ids.clearRetainingCapacity();
+    block.entry_id = streamed_ids[0];
+    block.tail_trimmed = true;
+    var remove_idx = runtime.notebook.entries.items.len;
+    while (remove_idx > 0) {
+        remove_idx -= 1;
+        const id = runtime.notebook.entries.items[remove_idx].id();
+        if (id > streamed_ids[0]) {
+            var removed = runtime.notebook.entries.orderedRemove(remove_idx);
+            removed.deinit(alloc);
+        }
+    }
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "Done\n", .unknown_raw);
+    runtime.notebook.full_transcript_content_revision += 1;
+
+    const rebuilt_request = full_transcript_page.Request{
+        .content_revision = runtime.notebook.full_transcript_content_revision,
+        .cols = runtime.layout.cols,
+        .anchor = .tail,
+    };
+    const rebuilt_range = full_transcript_page.sourceRange(rebuilt_request, runtime.notebook.entries.items.len);
+    // Mirror buildProjection's pre-marked output boundary: streamed_ids[0] is
+    // placed at the start of the command output (row 5, 1 row higher if the
+    // running header shrank on completion), so offset keeps line 20 (row 25).
+    const rebuilt_rows = [_]transcript_presentation.ItemRow{
+        .{ .entry_id = runtime.notebook.entries.items[0].id(), .row = 0 },
+        .{ .entry_id = runtime.notebook.entries.items[1].id(), .row = 1 },
+        .{ .entry_id = runtime.notebook.entries.items[2].id(), .row = 2 },
+        .{ .entry_id = runtime.notebook.entries.items[3].id(), .row = 3 },
+        .{ .entry_id = detail_entry_id, .row = 4 },
+        .{ .entry_id = streamed_ids[0], .row = 5 },
+        .{ .entry_id = runtime.notebook.entries.items[runtime.notebook.entries.items.len - 1].id(), .row = 107 },
+    };
+
+    var snapshot = try runtime.snapshotFullTranscriptPage(rebuilt_request, null, null);
+    defer snapshot.deinit(std.heap.c_allocator);
+    try std.testing.expectEqual(
+        @as(u32, 25),
+        snapshot.presentation.select_visual_offset(108, 20, &rebuilt_rows).offset,
+    );
+
+    const task = try std.heap.c_allocator.create(full_transcript_worker.Task);
+    task.* = .{
+        .source = .{ .request = rebuilt_request, .range = rebuilt_range, .styles = .{} },
+        .projection = .{ .styles = .{}, .measured_total_rows = 108 },
+        .prepared_window = .{
+            .source = try source_preparation.prepareIndexedFullTranscriptWindowSourceInterruptible(
+                std.heap.c_allocator,
+                try std.heap.c_allocator.dupe(u8, "rebuilt page\n"),
+                runtime.layout.cols,
+                null,
+            ),
+            .start_row = 0,
+        },
+    };
+    try task.projection.?.measured_item_rows.appendSlice(std.heap.c_allocator, &rebuilt_rows);
+    task.done.store(true, .release);
+    runtime.full_transcript_page_load.task = task;
+
+    try std.testing.expect(try runtime.pollFullTranscriptPageLoad());
+    const rebuilt = &runtime.full_transcript_installed_page.?;
+    try std.testing.expectEqual(
+        @as(u32, 25),
+        runtime.full_transcript.select_visual_offset(
+            rebuilt.measured_total_rows,
+            20,
+            rebuilt.measured_item_rows,
+        ).offset,
+    );
+}
+
+test "rebuilt full transcript page keeps row position after trimFinishedCommandOutputBlock drops trimmed line ids from block" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = testLayoutWithRows(24),
+        .full_transcript = .{ .depth = .full, .follow_tail = false, .scroll_rows = 26 },
+    };
+    defer runtime.deinit(alloc);
+
+    for (0..4) |_| {
+        _ = try runtime.appendRawTranscriptEntryClassified(alloc, "pre\n", .unknown_raw);
+    }
+    const detail_entry_id = try runtime.appendRawTranscriptEntryClassified(alloc, "Ran command\n", .tool_status);
+    var streamed_ids: [50]u32 = undefined;
+    for (0..50) |index| {
+        streamed_ids[index] = try runtime.appendRawTranscriptEntryClassified(alloc, "line\n", .command_output);
+    }
+
+    var detail = ToolDetailRecord{
+        .entry_id = detail_entry_id,
+        .tool_name = try alloc.dupe(u8, "shell"),
+        .lifecycle_id = .{ .turn_id = 1, .call_id = try alloc.dupe(u8, "call-1") },
+        .command_output_entry_id = streamed_ids[0],
+    };
+    var detail_owned = true;
+    errdefer if (detail_owned) detail.deinit(alloc);
+    try runtime.notebook.tool_details.append(alloc, detail);
+    detail_owned = false;
+
+    try runtime.notebook.command_output_blocks.append(alloc, .{
+        .total_lines = 50,
+        .lifecycle_id = .{ .turn_id = 1, .call_id = try alloc.dupe(u8, "call-1") },
+    });
+    const block = &runtime.notebook.command_output_blocks.items[0];
+    try block.live_entry_ids.appendSlice(alloc, &streamed_ids);
+
+    var pre_rows: std.ArrayList(transcript_presentation.ItemRow) = .empty;
+    defer pre_rows.deinit(alloc);
+    for (runtime.notebook.entries.items, 0..) |entry, index| {
+        const row: u32 = if (entry.id() <= detail_entry_id)
+            @intCast(index)
+        else
+            @intCast(index + 1);
+        try pre_rows.append(alloc, .{ .entry_id = entry.id(), .row = row });
+    }
+    const installed_request = full_transcript_page.Request{
+        .content_revision = runtime.notebook.full_transcript_content_revision,
+        .cols = runtime.layout.cols,
+        .anchor = .tail,
+    };
+    const installed_range = full_transcript_page.sourceRange(installed_request, runtime.notebook.entries.items.len);
+    runtime.full_transcript_installed_page = .{
+        .source = .{ .request = installed_request, .range = installed_range },
+        .projection = .{ .styles = .{} },
+        .measured_total_rows = 56,
+        .measured_item_rows = try std.heap.c_allocator.dupe(transcript_presentation.ItemRow, pre_rows.items),
+        .measurement_snapshot_ready = true,
+    };
+    runtime.full_transcript = runtime.full_transcript.select_visual_offset(
+        56,
+        20,
+        runtime.full_transcript_installed_page.?.measured_item_rows,
+    ).state;
+    try std.testing.expectEqual(@as(?u32, streamed_ids[20]), runtime.full_transcript.bookmark_entry_id);
+
+    // Mirror trimFinishedCommandOutputBlock: keep only the first 5 entry IDs on
+    // `block.source_entry_ids` and mark entries 5..49 as tail_trimmed with empty bytes.
+    try block.source_entry_ids.appendSlice(alloc, streamed_ids[0..5]);
+    block.live_entry_ids.clearRetainingCapacity();
+    block.entry_id = streamed_ids[0];
+    block.tail_trimmed = true;
+    for (runtime.notebook.entries.items) |*entry| {
+        if (entry.* == .raw_bytes and entry.raw_bytes.id >= streamed_ids[5]) {
+            entry.raw_bytes.tail_trimmed = true;
+            alloc.free(entry.raw_bytes.bytes);
+            entry.raw_bytes.bytes = &.{};
+        }
+    }
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "Done\n", .unknown_raw);
+    runtime.notebook.full_transcript_content_revision += 1;
+
+    const rebuilt_request = full_transcript_page.Request{
+        .content_revision = runtime.notebook.full_transcript_content_revision,
+        .cols = runtime.layout.cols,
+        .anchor = .tail,
+    };
+    const rebuilt_rows = [_]transcript_presentation.ItemRow{
+        .{ .entry_id = runtime.notebook.entries.items[0].id(), .row = 0 },
+        .{ .entry_id = runtime.notebook.entries.items[1].id(), .row = 1 },
+        .{ .entry_id = runtime.notebook.entries.items[2].id(), .row = 2 },
+        .{ .entry_id = runtime.notebook.entries.items[3].id(), .row = 3 },
+        .{ .entry_id = detail_entry_id, .row = 4 },
+        .{ .entry_id = streamed_ids[0], .row = 5 },
+        .{ .entry_id = streamed_ids[4], .row = 106 },
+        .{ .entry_id = runtime.notebook.entries.items[runtime.notebook.entries.items.len - 1].id(), .row = 107 },
+    };
+
+    var snapshot = try runtime.snapshotFullTranscriptPage(rebuilt_request, null, null);
+    defer snapshot.deinit(std.heap.c_allocator);
+    try std.testing.expectEqual(
+        @as(u32, 25),
+        snapshot.presentation.select_visual_offset(108, 20, &rebuilt_rows).offset,
+    );
+}
+
 test "a full transcript page prepared while the transcript is closed needs no frame" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(24) };
@@ -13982,7 +14225,104 @@ pub const TranscriptRuntime = struct {
     fn presentationForRebuiltPage(self: *const TranscriptRuntime) transcript_presentation.State {
         if (self.full_transcript_installed_page_retired) return self.full_transcript;
         const page = if (self.full_transcript_installed_page) |*value| value else return self.full_transcript;
-        return self.full_transcript.pin_reading_position(self.installedPageMeasurement(page).item_rows);
+        const item_rows = self.installedPageMeasurement(page).item_rows;
+        const pinned = self.full_transcript.pin_reading_position(item_rows);
+        return self.retargetConsolidatedCommandBookmark(pinned, item_rows);
+    }
+
+    /// When finished command output consolidates its streamed line entries into
+    /// the tool detail entry, keep a bookmark on those lines anchored at the
+    /// same visual offset within the detail entry (`tui-resume.test.ts`,
+    /// "streaming scroll stays inline while Ctrl-O preserves native selection and ignores horizontal arrows").
+    fn retargetConsolidatedCommandBookmark(
+        self: *const TranscriptRuntime,
+        pinned: transcript_presentation.State,
+        item_rows: []const transcript_presentation.ItemRow,
+    ) transcript_presentation.State {
+        if (!pinned.bookmark_pending) return pinned;
+        const target_id = pinned.bookmark_entry_id orelse return pinned;
+        for (self.notebook.command_output_blocks.items) |block| {
+            if (!self.commandBlockOwnsOrTrimmedEntry(block, target_id)) continue;
+            if (!block.tail_trimmed and self.hasNotebookEntry(target_id)) return pinned;
+            const detail = self.toolDetailForCommandBlock(block) orelse return pinned;
+            const anchor_id = if (block.entry_id orelse detail.command_output_entry_id) |output_id|
+                if (itemRowForEntry(item_rows, output_id) != null) output_id else detail.entry_id
+            else
+                detail.entry_id;
+            if (anchor_id == target_id) return pinned;
+            const anchor_row = itemRowForEntry(item_rows, anchor_id) orelse return pinned;
+            const pinned_row = if (itemRowForEntry(item_rows, target_id)) |row|
+                row +| pinned.bookmark_intra_row
+            else
+                self.full_transcript.scroll_rows;
+            if (pinned_row < anchor_row) return pinned;
+            var next = pinned;
+            next.bookmark_entry_id = anchor_id;
+            next.bookmark_intra_row = pinned_row - anchor_row;
+            return next;
+        }
+        return pinned;
+    }
+
+    fn commandBlockOwnsOrTrimmedEntry(
+        self: *const TranscriptRuntime,
+        block: command_output_runtime.CommandOutputBlock,
+        entry_id: u32,
+    ) bool {
+        if (command_output_runtime.commandBlockOwnsEntry(block, entry_id)) return true;
+        if (!block.tail_trimmed) return false;
+        const entries = self.notebook.entries.items;
+        for (entries, 0..) |entry, idx| {
+            if (entry.id() != entry_id) continue;
+            const raw = switch (entry) {
+                .raw_bytes => |value| value,
+                else => return false,
+            };
+            if (raw.class != .command_output or !raw.tail_trimmed) return false;
+            var scan = idx;
+            while (scan > 0) {
+                scan -= 1;
+                const prev = entries[scan];
+                if (prev != .raw_bytes or prev.raw_bytes.class != .command_output) break;
+                if (command_output_runtime.commandBlockOwnsEntry(block, prev.id())) return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    fn hasNotebookEntry(self: *const TranscriptRuntime, entry_id: u32) bool {
+        for (self.notebook.entries.items) |entry| {
+            if (entry.id() == entry_id) return true;
+        }
+        return false;
+    }
+
+    fn toolDetailForCommandBlock(
+        self: *const TranscriptRuntime,
+        block: command_output_runtime.CommandOutputBlock,
+    ) ?*const ToolDetailRecord {
+        for (self.notebook.tool_details.items) |*detail| {
+            if (block.lifecycle_id != null and
+                command_output_runtime.sameLifecycleId(detail.lifecycle_id, block.lifecycle_id))
+            {
+                return detail;
+            }
+            if (detail.command_output_entry_id) |entry_id| {
+                if (command_output_runtime.commandBlockOwnsEntry(block, entry_id)) return detail;
+            }
+        }
+        return null;
+    }
+
+    fn itemRowForEntry(
+        item_rows: []const transcript_presentation.ItemRow,
+        entry_id: u32,
+    ) ?u32 {
+        for (item_rows) |item| {
+            if (item.entry_id == entry_id) return item.row;
+        }
+        return null;
     }
 
     fn installedPageMeasurement(

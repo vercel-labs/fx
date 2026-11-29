@@ -3493,6 +3493,18 @@ test.skipIf(!tmuxAvailable())(
 
       await waitForCondition(() => existsSync(phaseTwoComplete), "second output phase");
       await waitForCondition(() => gateway.requests.length >= 2, "post-command gateway request");
+      await waitForCondition(
+        () => {
+          const trace = readFileSync(tracePath, "utf8");
+          const consolidatedAt = trace.lastIndexOf("reason=command output consolidation");
+          if (consolidatedAt < 0) return false;
+          const afterConsolidation = trace.slice(consolidatedAt);
+          const builtAt = afterConsolidation.lastIndexOf("page_built ");
+          if (builtAt < 0) return false;
+          return afterConsolidation.slice(builtAt).includes("[frame_diff] result state=committed");
+        },
+        "post-consolidation full-transcript rebuild",
+      );
       const readingAfter = await active.capturePaneGrid();
       const normalizeLiveMetadata = (grid: string[]) => grid.map((row) => {
         if (/^(?:└ | {2})(?:Running|Ran) /.test(row)) return "<command status>";
