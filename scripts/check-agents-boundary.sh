@@ -34,6 +34,10 @@ fi
 # One step out: a file the folder imports may not import src/ui or main.zig
 # itself, so the folder never holds a type through an app runtime that owns
 # the screen.
+screen_or_main='@import\("([^"]*/)?ui/[^"]*"\)|@import\("([^"]*/)?main\.zig"\)'
+# Every file under src/ is in $imports, so the lines that import src/ui or
+# main.zig are found once here, not once for each file the folder imports.
+screen_importers=$'\n'"$(grep -E "$screen_or_main" <<<"$imports" || true)"
 one_step=""
 while IFS= read -r match; do
   [[ -z "$match" ]] && continue
@@ -45,10 +49,14 @@ while IFS= read -r match; do
   target="$target_dir/$(basename "$relative")"
   [[ -f "$target" ]] || continue
   case "$target" in "$repo_root/$folder/"*) continue ;; esac
-  target_imports="$(python3 "$script_dir/zig_imports.py" "${target#"$repo_root"/}")"
-  if grep -q -E '@import\("([^"]*/)?ui/[^"]*"\)|@import\("([^"]*/)?main\.zig"\)' <<<"$target_imports"; then
-    one_step+="${source_file} imports ${target#"$repo_root"/}, which imports src/ui or main.zig"$'\n'
+  relative_target="${target#"$repo_root"/}"
+  if [[ "$relative_target" == src/* ]]; then
+    [[ "$screen_importers" == *$'\n'"$relative_target:"* ]] || continue
+  else
+    target_imports="$(python3 "$script_dir/zig_imports.py" "$relative_target")"
+    grep -q -E "$screen_or_main" <<<"$target_imports" || continue
   fi
+  one_step+="${source_file} imports ${relative_target}, which imports src/ui or main.zig"$'\n'
 done <<<"$folder_imports"
 if [[ -n "$one_step" ]]; then
   printf 'An agent reaches no screen through the files it imports:\n%s' "$one_step" >&2
