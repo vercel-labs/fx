@@ -348,7 +348,7 @@ fx answers `session/list` at once, also while a turn runs on the connection. For
 A client that lists `sh.fx/listChanges` receives `_sh.fx/session/list_changed`, the draft's hint that a list changed. The hint names the folder of the session that changed, as `cwd`, and holds no rows:
 
 - fx sends the hint to a connection that has called `session/list` with that `cwd`, or with no `cwd`, which lists every folder.
-- A list changes when a session in the folder is saved for the first time, saves a turn, gets a new title, or is deleted. fx saves a session for the first time when its first prompt starts, as fx does today. A change of state isn't a list change, because the state notification reports it.
+- A list changes when a session in the folder is saved for the first time, saves a turn, gets a new title, is rewound, or is deleted. fx saves a session for the first time when its first prompt starts, as fx does today, and a fork saves its new session when the fork is made. A change of state isn't a list change, because the state notification reports it.
 - fx sends the hint after it saves the change, so a `session/list` that the client sends after the hint returns the change.
 - One hint can stand for several changes. The client reads the first page again and drops the pages after it, as the draft says.
 
@@ -410,7 +410,7 @@ The model leaves out these parts of this section: several clients, which `AcpSha
 
 ### Fork and rewind
 
-fx supports ACP's unstable [`session/fork`](https://agentclientprotocol.com/rfds/session-fork), and lists `sessionCapabilities.fork` in its `initialize` response. As ACP says, the request takes the options of `session/load`, its response gives the new session's id, and the new session is open on the calling connection. A fork copies the saved turns of the source session, and the source's turns don't change. A fork or a rewind changes no workspace file. A fork can add a `closed` line to the source's session log: TUI `/fork` closes the source when it switches to the fork, as it does today.
+fx supports ACP's unstable [`session/fork`](https://agentclientprotocol.com/rfds/session-fork), and lists `sessionCapabilities.fork` in its `initialize` response. As ACP says, the request takes the options of `session/load`, its response gives the new session's id, and the new session is open on the calling connection. A fork copies the saved turns of the source session, and the source's turns don't change. A fork or a rewind changes no workspace file. A fork can add a `closed` line to the source's session log: TUI `/fork` closes the source when it switches to the fork, as it does today. A fork saves its new session when it is made, so the list of sessions changes: fx sends `_sh.fx/session/list_changed` for the folder of the new session, as "List changes" defines.
 
 #### Fork before a prompt
 
@@ -432,7 +432,7 @@ fx's `/fork` copies a session up to just before a prompt. ACP's proposal now for
 
 #### Rewind
 
-A rewind is the same operation as a fork before a prompt, applied to the session itself. A client that lists `sh.fx/rewind` sends `_sh.fx/session/rewind` with the `sessionId` and the same `before`. fx removes that prompt's turn and every turn after it, and the session keeps its id. The response gives the session's new position as `sh.fx/position`, for a client that lists `sh.fx/logPosition`.
+A rewind is the same operation as a fork before a prompt, applied to the session itself. A client that lists `sh.fx/rewind` sends `_sh.fx/session/rewind` with the `sessionId` and the same `before`. fx removes that prompt's turn and every turn after it, and the session keeps its id.
 
 ```json
 {
@@ -443,9 +443,21 @@ A rewind is the same operation as a fork before a prompt, applied to the session
 }
 ```
 
+The response holds the session's new position in its `_meta` as `sh.fx/position`, for a client that lists `sh.fx/logPosition`:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 6,
+  "result": {
+    "_meta": { "sh.fx/position": "g7f3a.44" }
+  }
+}
+```
+
 After a rewind:
 
-- fx sends `_sh.fx/session/history_replaced` with the `sessionId` to every other client that has the session open and lists `sh.fx/rewind`. The client loads the session again to get its history.
+- fx sends the `_sh.fx/session/history_replaced` notification, which has no `id` and gets no reply, with the `sessionId` to every other client that has the session open and lists `sh.fx/rewind`. The client loads the session again to get its history.
 - fx doesn't know a position that it gave before the rewind, so a catch-up from one replays the whole session, as "Catching up" says for a position fx doesn't know.
 - The session's list changes, so fx sends the hint that "List changes" defines.
 
