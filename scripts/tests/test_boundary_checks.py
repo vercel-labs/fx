@@ -160,6 +160,15 @@ class BoundaryCheckTests(unittest.TestCase):
                 decoded = FORBIDDEN_ESCAPED[module].replace("\\x75", "u").replace("\\x2e", ".")
                 self.assert_refused(tree.check(module), message, f'src/core/{module}/plant.zig:1:@import("{decoded}")')
 
+    def test_each_check_stops_with_exit_2_when_the_import_list_fails(self) -> None:
+        tree = self.tree("symlink")
+        os.symlink(tree.root / "src/ui/render.zig", tree.root / "src/core/app/link.zig")
+        for module in MODULES:
+            with self.subTest(module=module):
+                result = tree.check(module)
+                self.assertEqual(2, result.returncode, result.stdout + result.stderr)
+                self.assertIn("not a regular file or folder (a symlink, pipe, or device): src/core/app/link.zig", result.stderr)
+
     def test_an_agent_import_of_a_file_that_imports_the_screen_over_several_lines_is_refused(self) -> None:
         tree = self.tree("one-step")
         tree.write("src/core/screen_holder.zig", over_lines("../ui/render.zig"))
