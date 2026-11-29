@@ -4444,7 +4444,10 @@ fn pushSystemNotice(raw_ctx: *anyopaque, text: []const u8) !void {
 /// every client (`tests/tla/acp/AcpNotices.tla` NoTurnEndingNotice).
 fn pushTurnFailureNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    ctx.sendAgentText(ctx.operationalMessageId(), text) catch {};
+    // A failed send (a closed client or no memory) must not end the turn early: the prompt still answers with its error.
+    ctx.sendAgentText(ctx.operationalMessageId(), text) catch |err| {
+        debug_trace.logf("acp", "dropped turn failure text for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+    };
 }
 
 /// The ACP v1 severity a hook's notice shows with: a warning for a failed or dropped hook answer, `info` otherwise.
