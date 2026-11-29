@@ -187,39 +187,6 @@ pub fn CompletionRuntime(comptime App: type) type {
             return true;
         }
 
-        pub fn routeModifiedHistory(app: *App, agent: *AppAgent, direction: visual_layout.Direction, delta: i32) !void {
-            app.input_runtime.vertical_navigation.reset();
-            if (try routeNonSlashPickerMove(app, agent, delta)) {
-                return;
-            } else if (!routeSlashCompletionMove(app, agent, delta)) {
-                if (app.input_runtime.composer_history.activeIndex() != null) {
-                    try navigatePromptHistory(app, agent, delta);
-                } else if (direction == .up and app.input_runtime.edit_state.cursor > 0) {
-                    _ = horizontal_navigation.move(
-                        .draft_start,
-                        &app.input_runtime.edit_state,
-                        &app.input_runtime.entities,
-                        &app.input_runtime.vertical_navigation,
-                    );
-                } else if (direction == .up) {
-                    try navigatePromptHistory(app, agent, -1);
-                } else if (app.input_runtime.edit_state.cursor < app.input_runtime.edit_state.input.items.len) {
-                    _ = horizontal_navigation.move(
-                        .draft_end,
-                        &app.input_runtime.edit_state,
-                        &app.input_runtime.entities,
-                        &app.input_runtime.vertical_navigation,
-                    );
-                } else {
-                    try navigatePromptHistory(app, agent, 1);
-                }
-            }
-        }
-
-        pub fn routePlainVertical(app: *App, agent: *AppAgent, direction: visual_layout.Direction, delta: i32) !void {
-            try routeComposerVertical(app, agent, direction, delta, false, false);
-        }
-
         pub fn routeComposerVertical(
             app: *App,
             agent: *AppAgent,

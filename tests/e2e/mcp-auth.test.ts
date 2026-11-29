@@ -758,7 +758,13 @@ function mcpKeychainItem(op: "load" | "delete", account: string, home: string): 
     encoding: "utf8",
     env: { ...process.env, HOME: home, USER: account },
   });
-  if (result.status !== 0) throw new Error(`MCP Keychain ${op} failed: ${result.stderr.trim()}`);
+  if (result.status !== 0) {
+    const cause =
+      result.stderr?.trim() ||
+      result.error?.message ||
+      (result.signal ? `killed by ${result.signal}` : `exit status ${result.status}`);
+    throw new Error(`MCP Keychain ${op} failed: ${cause}`);
+  }
   return result.stdout.trim();
 }
 

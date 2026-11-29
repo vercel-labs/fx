@@ -12,7 +12,6 @@ const composer_stash = @import("../input/composer_stash.zig");
 const core_input_runtime = @import("../input/runtime.zig");
 const ui_input_runtime = @import("../../ui/input/runtime.zig");
 const paste_framing = @import("../input/paste_framing.zig");
-const workspace_trust = @import("../workspace_trust/workspace_trust.zig");
 
 pub const ApplyOutcome = enum {
     not_ready,
@@ -745,7 +744,6 @@ const TestApp = struct {
     } = .{},
     input_runtime: core_input_runtime.Runtime = .{},
     terminal_input_runtime: TestTerminalInputRuntime = .{},
-    trust: struct { prompt: ?workspace_trust.prompt.Prompt = null } = .{},
     model_cache: struct { menu: struct { active: bool = false } = .{} } = .{},
     skills: struct {
         active: bool = false,
@@ -2062,18 +2060,6 @@ test "app_upgrade_runtime auto-restart holds while any menu, picker, or catalog 
             .close = struct {
                 fn f(a: *TestApp) void {
                     a.auth.picker_active = false;
-                }
-            }.f,
-        },
-        .{
-            .open = struct {
-                fn f(a: *TestApp) void {
-                    a.trust.prompt = .{ .folder = "/tmp/workspace", .cover = .this_folder };
-                }
-            }.f,
-            .close = struct {
-                fn f(a: *TestApp) void {
-                    a.trust.prompt = null;
                 }
             }.f,
         },

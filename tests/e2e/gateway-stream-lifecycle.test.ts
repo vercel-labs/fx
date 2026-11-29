@@ -10561,6 +10561,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
             const clientPort = socket.remotePort;
             if (clientPort === undefined) {
               socketFailure ??= new Error("missing socket.remotePort");
+              socket.destroy();
               return;
             }
             // Drop only fx's packets on this connection: the reply still arrives, but fx's next request is never acknowledged.
