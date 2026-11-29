@@ -7804,7 +7804,22 @@ test "deferred zero-output command block without result_handle preserves detail.
     }
 }
 
-fn projectEmptyRetainedBlockWithUnavailableReplay(alloc: Allocator) !void {
+const EmptyRetainedBlockReplay = enum { unavailable, available_but_missing };
+
+/// The Ctrl+O page, with no session store, and whether its stored result
+/// kept a fallback. The caller owns `source`.
+const EmptyRetainedBlockPage = struct {
+    source: []u8,
+    has_retained_fallback: bool,
+};
+
+/// Renders a `shell` detail that is not a captured run and owns an empty
+/// retained command block.
+fn renderEmptyRetainedBlockDetail(
+    alloc: Allocator,
+    result: []const u8,
+    replay: EmptyRetainedBlockReplay,
+) !EmptyRetainedBlockPage {
     const styles: transcript_blocks.Styles = .{
         .system_notice_label_style = "",
         .system_notice_text_style = "",
@@ -7849,15 +7864,60 @@ fn projectEmptyRetainedBlockWithUnavailableReplay(alloc: Allocator) !void {
         .outcome = .failed,
     }};
     defer details[0].deinit(alloc);
-    details[0].result = try alloc.dupe(u8, "EMPTY_RETAINED_BLOCK_ERR");
+    details[0].result = try alloc.dupe(u8, result);
+    if (replay == .available_but_missing) {
+        details[0].command_output_replay = .{ .available = .{
+            .handle = try alloc.dupe(u8, "missing-replay.bin"),
+            .framed_bytes = 64,
+        } };
+    }
 
     var projection = try buildProjection(alloc, &entries, &details, &blocks, styles, 80, null);
     defer projection.deinit(alloc);
-    const source = try renderProjectionViewportSource(alloc, &projection, null, 80, 20, 0);
-    defer alloc.free(source);
+    var has_retained_fallback = false;
+    for (projection.segments.items) |segment| switch (segment) {
+        .static => {},
+        .stored_result => |stored| has_retained_fallback = stored.retained_command_fallback != null,
+    };
+    return .{
+        .source = try renderProjectionViewportSource(alloc, &projection, null, 80, 20, 0),
+        .has_retained_fallback = has_retained_fallback,
+    };
+}
 
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "EMPTY_RETAINED_BLOCK_ERR"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "… full output unavailable"));
+fn projectEmptyRetainedBlockWithUnavailableReplay(alloc: Allocator) !void {
+    const page = try renderEmptyRetainedBlockDetail(alloc, "EMPTY_RETAINED_BLOCK_ERR", .unavailable);
+    defer alloc.free(page.source);
+
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, page.source, "EMPTY_RETAINED_BLOCK_ERR"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, page.source, "… full output unavailable"));
+}
+
+test "an empty retained command block with unavailable replay shows a canonical result's output without its envelope" {
+    const alloc = std.testing.allocator;
+    const page = try renderEmptyRetainedBlockDetail(
+        alloc,
+        "exit_code=1\n<stdout>\nCANONICAL_STDOUT_BODY\n</stdout>\n",
+        .unavailable,
+    );
+    defer alloc.free(page.source);
+
+    try std.testing.expect(page.has_retained_fallback);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, page.source, "CANONICAL_STDOUT_BODY"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, page.source, "<stdout>"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, page.source, "Full saved result unavailable."));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, page.source, "… full output unavailable"));
+}
+
+test "an empty retained command block with replay available keeps no degraded fallback" {
+    const alloc = std.testing.allocator;
+    const page = try renderEmptyRetainedBlockDetail(alloc, "REPLAY_PREVIEW_ERR", .available_but_missing);
+    defer alloc.free(page.source);
+
+    try std.testing.expect(!page.has_retained_fallback);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, page.source, "REPLAY_PREVIEW_ERR"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, page.source, "Full saved result unavailable."));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, page.source, "… full output unavailable"));
 }
 
 test "an empty retained command block with unavailable replay frees its fallback once on every allocation failure" {
