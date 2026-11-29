@@ -6269,7 +6269,7 @@ test "trace network calls name their provider and keep the gateway kind" {
     google.setProvider("google");
     diagnostics.recordNetworkCall(google);
     var gateway: diagnostics.NetworkCall = .{ .started_at_ms = 2_000, .status = 200 };
-    gateway.setModel("anthropic/claude-sonnet-4.5");
+    gateway.setModel("zai/glm-5.2-fast");
     gateway.setProvider("gateway");
     diagnostics.recordNetworkCall(gateway);
     var search: diagnostics.NetworkCall = .{ .kind = .web_search, .started_at_ms = 3_000, .status = 200 };
