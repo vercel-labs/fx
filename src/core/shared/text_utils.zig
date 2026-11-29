@@ -1415,9 +1415,9 @@ test "joinLinesInsideSecrets stops joining past the longest secret it needs whol
 
 /// `text` with the part of a secret after a line break masked: where a secret
 /// that masking finds before the break ends at it, the run of secret bytes
-/// that starts the next line, after its indent, reads `[redacted]`, and so does
-/// each further line the run reaches whole, up to `max_cut_short_secret_len`
-/// bytes. A break is a line feed, with or without a carriage return, or its
+/// that starts the next line, after its indent of spaces, tabs or `\t` escapes,
+/// reads `[redacted]`, and so does each further line the run reaches whole,
+/// up to `max_cut_short_secret_len` bytes. A break is a line feed, with or without a carriage return, or its
 /// JSON escape (`\n`, `\r\n`), since tool payloads keep JSON text. The part
 /// before the break is left to `maskSecrets`, and a secret whose part before
 /// the break is too short to be found is not masked here. Returns `text` when
@@ -1474,10 +1474,17 @@ fn lineBreakLen(text: []const u8, at: usize) usize {
     return 0;
 }
 
-/// The first byte at or after `at` that is not a space or a tab.
+/// The first byte at or after `at` that is not a space, a tab, or the JSON
+/// escape of a tab (`\t`), since tool payloads keep JSON text.
 fn indentEnd(text: []const u8, at: usize) usize {
     var end = at;
-    while (end < text.len and (text[end] == ' ' or text[end] == '\t')) end += 1;
+    while (end < text.len) {
+        if (text[end] == ' ' or text[end] == '\t') {
+            end += 1;
+        } else if (std.mem.startsWith(u8, text[end..], "\\t")) {
+            end += 2;
+        } else break;
+    }
     return end;
 }
 
@@ -1497,6 +1504,10 @@ test "maskSecretTailsAfterBreaks masks the part of a secret after a line break" 
     try std.testing.expectEqualStrings(
         "Bearer HEADPART1234567890\\r\\n[redacted]\\n[redacted] end",
         try maskSecretTailsAfterBreaks(arena, "Bearer HEADPART1234567890\\r\\nTAIL1\\nTAIL2 end"),
+    );
+    try std.testing.expectEqualStrings(
+        "{\"answer\":\"" ++ head ++ "\\n\\t[redacted] ok\"}",
+        try maskSecretTailsAfterBreaks(arena, "{\"answer\":\"" ++ head ++ "\\n\\tTAILESCTAB1 ok\"}"),
     );
     // A break after text that is not a secret, or an escaped backslash, stays.
     const kept = "one line\nnext line\\nmore\\\\nTAIL";
