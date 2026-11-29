@@ -11198,6 +11198,97 @@ test "a worker's Google API key prompt stays out of a card's model picker" {
     try std.testing.expectEqualStrings("keep my draft", app.input_runtime.card_model_picker_draft.?.edit.input.items);
 }
 
+test "a subagent's Google API key prompt that opens over the agent list closes the list, so Ctrl+C reaches the prompt" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    const payer = try addTestChildAgent(&app, "payer-id");
+    payer.name = try alloc.dupe(u8, "payer");
+    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+    // Ctrl+X reached fx in the same read as the card's "Use a Gemini API
+    // key", so the list is open when the subagent's worker asks for the
+    // key prompt.
+    try sendTerminalBytes(&app, "\x18");
+    try std.testing.expect(App.AgentsAppRuntime.menuActive(&app));
+    const handlers = app_callbacks.Bindings(App).workerEventHandlers(&payer.agent);
+
+    try handlers.open_google_api_key_picker(handlers.ctx);
+
+    try std.testing.expect(!App.AgentsAppRuntime.menuActive(&app));
+    try std.testing.expect(app.instances.agents_menu.draft == null);
+    try std.testing.expect(app.auth.picker_active);
+    try std.testing.expectEqualStrings("/provider google api-key ", app.input_runtime.edit_state.input.items);
+
+    // Ctrl+C is the prompt's, not a list's left open over it.
+    try sendTerminalBytes(&app, "\x03");
+    try std.testing.expect(!app.auth.picker_active);
+}
+
+test "a worker's Google API key prompt closes /effort and /usage, which give back the draft they set aside" {
+    const alloc = std.testing.allocator;
+    const Menu = enum { effort, usage };
+    for ([_]Menu{ .effort, .usage }) |menu| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+        switch (menu) {
+            .effort => try app.input_runtime.openEffortMenu(alloc, "openai/gpt-5", .{}, .auto),
+            .usage => {
+                app.input_runtime.stashUsageDraft();
+                app.input_runtime.usage_menu.active = true;
+            },
+        }
+        try app.input_runtime.textReplacementState().replace(alloc, "lo");
+        const handlers = app_callbacks.Bindings(App).workerEventHandlers(&app.main_agent);
+
+        try handlers.open_google_api_key_picker(handlers.ctx);
+
+        try std.testing.expect(!app.input_runtime.effort_menu.active);
+        try std.testing.expect(!app.input_runtime.usage_menu.active);
+        try std.testing.expect(app.input_runtime.effort_menu_draft == null);
+        try std.testing.expect(app.input_runtime.usage_draft == null);
+        try std.testing.expect(app.auth.picker_active);
+        try std.testing.expectEqualStrings("/provider google api-key ", app.input_runtime.edit_state.input.items);
+    }
+}
+
+test "a worker's model picker that opens over /help closes it and sets the draft aside" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const payer = try addTestChildAgent(&app, "payer-id");
+    payer.name = try alloc.dupe(u8, "payer");
+    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+    // A shortcut bound to /help opened help over the draft, and help is
+    // still open when the card's "Switch to another model" asks for the
+    // picker.
+    app.input_runtime.help_menu.open();
+    const handlers = app_callbacks.Bindings(App).workerEventHandlers(&payer.agent);
+
+    try handlers.open_model_picker(handlers.ctx);
+
+    // Help no longer takes Enter ahead of the picker.
+    try std.testing.expect(!app.input_runtime.help_menu.active);
+    try std.testing.expect(app.model_choice_target == &payer.agent);
+    try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.card_model_picker_draft.?.edit.input.items);
+}
+
 test "a failed prompt of the agent the agent list opened on stays with it while the list previews another agent" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
