@@ -131,7 +131,7 @@ These rules apply to both deliveries:
 - A session holds at most 64 steers and 1 MiB of steer text that no turn has taken yet. A steer past either limit fails with `-32600`, "Steering queue is full".
 - If the model is writing a reply when a steer arrives, fx stops the reply. The turn takes the steer at its next safe point, before its next model request.
 - A steer that arrives between two model requests waits for the turn's next one: after the running tool, or, when the model's reply has ended, the turn goes on with the steer instead of ending.
-- When a turn takes a steer, fx sends a `user_message_chunk` update with the steer's text. Its `_meta` holds `sh.fx/steerInput`, whose `requestId` is the steer's request id.
+- When a turn takes a steer, fx sends a `user_message_chunk` update with the steer's text. Its `_meta` holds `sh.fx/steerInput`, whose `requestId` is the steer's request id. For a steer from a `session/prompt`, only the client that sent it gets the `requestId`; other clients get `sh.fx/steerInput` without it.
 
 A steer that arrives while the turn finishes, after its last check for steers, and one that arrives after the turn has stopped taking input, run as the next turn. So does every steer still waiting when the client stops the turn. They run together, before any queued prompt.
 
@@ -171,7 +171,7 @@ A host that keeps the session's journal itself, such as fx's SDK, steers through
 | `_sh.fx/session/end_turn_for_steer` | `sessionId` | Ends the running turn at its next safe point, so that a steer that can't join it, such as one with images, runs next | `null` |
 | `_sh.fx/session/follow_up` | `sessionId`, the input `id`, and 1 byte to 64 KiB of `text` | Records in the journal a prompt that the host queued behind the running turn. The host runs the prompt itself | `null` |
 
-A `user_message_chunk` update for a host steer carries a `requestId` of `null` in `sh.fx/steerInput`, and the steer's input id as `inputId`.
+A `user_message_chunk` update for a host steer carries a `requestId` of `null` in `sh.fx/steerInput`, and the steer's input id as `inputId`. A host steer has no `session/prompt` request id, so every client gets both.
 
 ### Following a session
 
@@ -187,6 +187,8 @@ While the session is open on another connection, fx keeps the session's `cwd`, `
 Every client of a session may send prompts. A prompt that arrives while a turn runs follows "Steering and queued prompts", and fx keeps one order for the input of all clients.
 
 `session/close` closes the session on the calling connection only. While the session is open on another connection, it stays open there, and a running turn goes on. A connection that closes acts the same way. When the last connection with the session open closes during a turn, fx stops the turn and saves it, as fx does today.
+
+A request that names a session the client does not have open fails with `-32002` ("Resource not found"), with `data.sessionId` set to the id it named. A client does not have a session open when it never loaded, resumed, or created it on this connection, or when it closed it. These requests are exempt: the `session/cancel` notification; `session/status`, which answers for any session fx knows; `session/load` and `session/resume`, which open the session; and `session/delete` and `session/fork`, which act on a saved session.
 
 A compaction changes only what fx sends the model. The saved turns, their positions, and what a load replays stay as they are, so a compaction can happen while connections have the session open. fx sends ACP's `compaction_update` to each open connection that lists the `session.compaction` capability, and gives each other open connection one short text line when a compaction completes. fx never sends the summary text, so it sends no `compaction_summary_chunk`.
 
@@ -246,17 +248,17 @@ The model leaves out these parts of this section: the `systemPrompt` rule; `addi
 
 #### Prompts from other clients
 
-When a prompt starts a turn, or runs after the queue, fx sends its content as `user_message_chunk` updates to every other client that has the session open. ACP v2 requires the Agent to report each prompt it takes, and the sender of a v1 prompt already shows it, so the sender gets no copy. A steer is different: when the turn takes it, every client gets its chunk, the sender included, as "Steers" says, because the chunk marks where the steer joined the turn. For a client that lists `sh.fx/sessionClients`, each chunk's `_meta` names the sender as `sh.fx/client`, with the id from "Who is connected".
+When a prompt starts a turn, or runs after the queue, fx sends its content as `user_message_chunk` updates to every other client that has the session open. ACP v2 requires the Agent to report each prompt it takes, and the sender of a v1 prompt already shows it, so the sender gets no copy. A steer is different: when the turn takes it, every client gets its chunk, the sender included, as "Steers" says, because the chunk marks where the steer joined the turn. For a steer from a `session/prompt`, the `requestId` in `sh.fx/steerInput` goes only to the sender, since a JSON-RPC request id is unique only on its own connection; the other clients get the chunk without it. A host steer's chunk carries a `requestId` of `null` to every client, as "Host steering" says. For a client that lists `sh.fx/sessionClients`, each chunk's `_meta` names the sender as `sh.fx/client`, with the id from "Who is connected".
 
 #### Permission requests
 
-fx sends a turn's `session/request_permission` to every client that has the session open, and to a client that opens the session while the request waits, after any replay and before the response to its load or resume, as ACP v2 reestablishes a pending request. While no client has the session open, the request waits for the next one.
+fx sends a turn's `session/request_permission` to every client that has the session open, and to a client that opens the session while the request waits, after the response to its load or resume. A replay before the response is history and doesn't ask the client to decide anything, so a request that still waits comes after it. While no client has the session open, fx denies the request at once, as it does today.
 
 The first answer decides. fx cancels the request on the other clients with `$/cancel_request`, as ACP lets an Agent cancel its own requests, and ignores a later answer, including their `cancelled` outcome. The tool call's updates then tell every client what happened, as for any permission request.
 
 #### Stopping a turn
 
-`session/cancel` names a session, so any client that has the session open can stop the running turn, whichever client sent its prompt. Every client then sees the turn end, and the prompt's sender gets its response with `stopReason` `cancelled`. A client that doesn't have the session open gets `-32002`.
+`session/cancel` names a session, so any client that has the session open can stop the running turn, whichever client sent its prompt. Every client then sees the turn end, and the prompt's sender gets its response with `stopReason` `cancelled`. `session/cancel` is a notification, which gets no reply, so fx ignores a `session/cancel` from a client that doesn't have the session open.
 
 #### Who is connected
 
@@ -283,7 +285,7 @@ Each entry gives a client's id and the `clientInfo` that the client sent at `ini
 
 `tests/tla/acp/AcpSharedSession.tla` models these rules, and TLC checks that a permission is decided once, that every other client loses the request it can no longer answer, that a client that has read everything fx sent holds every prompt the others sent while it had the session open and no other prompt, that fx sends a request only to clients that have the session open, that a client gets nothing from the session after it closes it, and that its list of clients is current. Its `Today` configs show where fx breaks them now, including a stop from another client, which today's fx ignores.
 
-The model leaves out these parts of this section: the content and `_meta` of the prompt chunks; steer chunks to every client, which `AcpPromptDelivery.tla` does not cover, since it has one client; the order of a request or a list of clients against a replay and the response to a load or resume, and the list of clients after the response to `session/new`; the `-32002` answer to a client that doesn't have the session open; client ids, `sh.fx/clientId`, and `clientInfo`, since a list in the model is a set of connections; capability gating for `sh.fx/sessionClients`, since every client in the model reads the list; the turn end that every client sees, and the `cancelled` `stopReason` that the prompt's sender gets, after another client stops the turn; the tool call updates after a permission decision; when a queued prompt runs; a connection that ends without closing the session; and a client that closes the session before it has read everything fx sent it, since in the model a client closes only after that.
+The model leaves out these parts of this section: the content and `_meta` of the prompt chunks; steer chunks to every client, which `AcpPromptDelivery.tla` does not cover, since it has one client; the order of a request or a list of clients against a replay and the response to a load or resume, and the list of clients after the response to `session/new`; the `-32002` answer to a request from a client that doesn't have the session open, other than the requests that rule exempts; client ids, `sh.fx/clientId`, and `clientInfo`, since a list in the model is a set of connections; capability gating for `sh.fx/sessionClients`, since every client in the model reads the list; the turn end that every client sees, and the `cancelled` `stopReason` that the prompt's sender gets, after another client stops the turn; the tool call updates after a permission decision; when a queued prompt runs; a connection that ends without closing the session; and a client that closes the session before it has read everything fx sent it, since in the model a client closes only after that.
 
 ### Session status and list changes
 

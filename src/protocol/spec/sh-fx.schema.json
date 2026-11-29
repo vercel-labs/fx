@@ -82,15 +82,14 @@
       "type": "object",
       "properties": {
         "requestId": {
-          "description": "The request id of the `session/prompt` that sent the steer, or null for a host steer.",
+          "description": "The request id of the `session/prompt` that sent the steer, or null for a host steer. For a steer from a `session/prompt`, only the client that sent it gets it; other clients get sh.fx/steerInput without it. A host steer has no request id, so every client gets null.",
           "$ref": "acp/v1/schema.json#/$defs/RequestId"
         },
         "inputId": {
           "description": "The input id of a host steer.",
           "type": "string"
         }
-      },
-      "required": ["requestId"]
+      }
     },
     "LogPosition": {
       "description": "A position in a session's log, which names the last turn saved. Opaque: a client stores it and sends it back unchanged.",
@@ -120,14 +119,7 @@
       "type": "object",
       "properties": {
         "clientId": { "$ref": "#/$defs/ClientId" },
-        "clientInfo": {
-          "type": "object",
-          "properties": {
-            "name": { "type": "string" },
-            "title": { "type": "string" },
-            "version": { "type": "string" }
-          }
-        }
+        "clientInfo": { "$ref": "acp/v1/schema.json#/$defs/Implementation" }
       },
       "required": ["clientId"]
     },

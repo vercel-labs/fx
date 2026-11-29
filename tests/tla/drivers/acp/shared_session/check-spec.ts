@@ -114,8 +114,8 @@ const MUTANTS: Mutant[] = [
   {
     id: "close-keeps-sentTo",
     note: "a client that closes the session still counts as one the request went to",
-    from: `    /\\ sentTo' = sentTo \\ {c}`,
-    to: `    /\\ sentTo' = sentTo`,
+    from: `IF stops THEN {} ELSE sentTo \\ {c}`,
+    to: `IF stops THEN {} ELSE sentTo`,
     expect: "RequestOnlyOpen",
   },
   {
@@ -124,12 +124,27 @@ const MUTANTS: Mutant[] = [
     from: `       THEN /\\ turn' = None`,
     to: `       THEN /\\ turn' = turn`,
     expect: "StopEffect",
-  },  {
+  },
+  {
     id: "closed-cancel-stops",
     note: "a session/cancel from a client that closed the session still stops the turn",
     from: `    /\\ open[c] /\\ turn # None\n    /\\ IF Rules \\/ c = turn`,
     to: `    /\\ turn # None\n    /\\ IF Rules \\/ c = turn`,
     expect: "ClosedNoStop",
+  },
+  {
+    id: "close-keeps-turn",
+    note: "the last client to close the session during a turn leaves the turn, and a request it waits for, in place",
+    from: `LastDuringTurn(c) == turn # None /\\ \\A d \\in Conns \\ {c} : ~open[d]`,
+    to: `LastDuringTurn(c) == FALSE`,
+    expect: "NoWaitingWithoutOpenClient",
+  },
+  {
+    id: "last-close-keeps-turn",
+    note: "the last client to close the session during a turn decides the waiting request but leaves the turn running",
+    from: `          /\\ turn' = IF stops THEN None ELSE turn`,
+    to: `          /\\ turn' = turn`,
+    expect: "NoTurnWithoutOpenClient",
   },
   {
     id: "roster-to-closed-client",

@@ -108,17 +108,25 @@ export async function runTlc(
   const output = stdout + (stderr ? `\n[stderr]\n${stderr}` : "");
   writeFileSync(join(dir, "tlc.log"), output);
   const violated = /Error: (?:Invariant|Action property) (\w+) is violated/.exec(output)?.[1] ?? null;
-  const distinct = /(\d+) distinct states found/.exec(output)?.[1];
   const depth = /The depth of the complete state graph search is (\d+)/.exec(output)?.[1];
   return {
     exitCode,
     output,
     violated,
-    distinctStates: distinct ? Number(distinct) : null,
+    distinctStates: distinctStatesOf(output),
     depth: depth ? Number(depth) : null,
     argv,
     durationMs: Math.round(performance.now() - started),
   };
+}
+
+/// The distinct state count of a TLC run, from its final summary. TLC prints a
+/// progress line during the run too, and a count of a thousand or more has
+/// commas, so the last match is read with its commas removed.
+export function distinctStatesOf(output: string): number | null {
+  const counts = [...output.matchAll(/([\d,]+) distinct states found/g)];
+  const last = counts.at(-1)?.[1];
+  return last ? Number(last.replaceAll(",", "")) : null;
 }
 
 export function writeJson(path: string, value: unknown) {

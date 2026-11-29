@@ -429,6 +429,52 @@ fn expectMetaObjectKeys(meta: std.json.Value) !void {
     }
 }
 
+fn expectArrayHasString(items: []const std.json.Value, wanted: []const u8) !void {
+    for (items) |item| {
+        if (item == .string and std.mem.eql(u8, item.string, wanted)) return;
+    }
+    std.debug.print("no string \"{s}\" in the array\n", .{wanted});
+    return error.TestUnexpectedResult;
+}
+
+test "SteerInput does not require requestId, because only the client that sent the steer gets it" {
+    const parsed = try parseSpecFile(fx_schema);
+    defer parsed.deinit();
+    const defs = try requireField(parsed.value, fx_schema.path, "$defs");
+    const steer_input = try requireField(defs, fx_schema.path, "SteerInput");
+    const properties = try requireField(steer_input, fx_schema.path, "properties");
+    _ = try requireField(properties, fx_schema.path, "requestId");
+    const required = field(steer_input, "required") orelse return;
+    try std.testing.expect(required == .array);
+    for (required.array.items) |item| {
+        try std.testing.expect(!(item == .string and std.mem.eql(u8, item.string, "requestId")));
+    }
+}
+
+test "SessionClient.clientInfo is ACP's Implementation, so a title of null is valid" {
+    const parsed = try parseSpecFile(fx_schema);
+    defer parsed.deinit();
+    const defs = try requireField(parsed.value, fx_schema.path, "$defs");
+    const session_client = try requireField(defs, fx_schema.path, "SessionClient");
+    const properties = try requireField(session_client, fx_schema.path, "properties");
+    const client_info = try requireField(properties, fx_schema.path, "clientInfo");
+    try std.testing.expectEqualStrings(
+        "acp/v1/schema.json#/$defs/Implementation",
+        try requireStringField(client_info, fx_schema.path, "$ref"),
+    );
+
+    const acp = try parseSpecFile(acp_schema);
+    defer acp.deinit();
+    const implementation = try requireField(try requireField(acp.value, acp_schema.path, "$defs"), acp_schema.path, "Implementation");
+    const required = try requireField(implementation, acp_schema.path, "required");
+    try std.testing.expect(required == .array);
+    try expectArrayHasString(required.array.items, "name");
+    try expectArrayHasString(required.array.items, "version");
+    const title_type = try requireField(try requireField(try requireField(implementation, acp_schema.path, "properties"), acp_schema.path, "title"), acp_schema.path, "type");
+    try std.testing.expect(title_type == .array);
+    try expectArrayHasString(title_type.array.items, "null");
+}
+
 test "every JSON example in sh-fx.md parses as a JSON object with sh.fx _meta keys" {
     const fence = "```json\n";
     var examples: usize = 0;
@@ -1199,6 +1245,36 @@ fn tableValues(doc: []const u8, comptime header: []const u8, out: [][]const u8) 
         count += 1;
     }
     return out[0..count];
+}
+
+test "the shared session model's note names every request that is exempt from the -32002 answer" {
+    const note_start = std.mem.find(u8, fx_spec.bytes, "the `-32002` answer to a request from a client that doesn't have the session open") orelse return error.TestUnexpectedResult;
+    const rest = fx_spec.bytes[note_start..];
+    const note = rest[0 .. std.mem.findScalar(u8, rest, ';') orelse rest.len];
+    try std.testing.expect(std.mem.find(u8, note, "other than the requests that rule exempts") != null);
+}
+
+test "the Following a session section fails a request for a session the client does not have open with -32002" {
+    const doc = fx_spec.bytes;
+    const start = std.mem.find(u8, doc, "\n### Following a session\n") orelse return error.TestUnexpectedResult;
+    const body = doc[start + 1 ..];
+    const end = @min(std.mem.find(u8, body, "\n## ") orelse body.len, std.mem.find(u8, body, "\n### ") orelse body.len);
+    const following = body[0..end];
+    const rule_start = std.mem.find(u8, following, "A request that names a session the client does not have open") orelse return error.TestUnexpectedResult;
+    const rest = following[rule_start..];
+    const rule = rest[0 .. std.mem.find(u8, rest, "\n\n") orelse rest.len];
+    for ([_][]const u8{
+        "fails with `-32002`",
+        "`data.sessionId` set to the id it named",
+        "does not have a session open when it never loaded, resumed, or created it on this connection, or when it closed it",
+        "the `session/cancel` notification",
+        "`session/status`",
+        "`session/load` and `session/resume`",
+        "`session/delete` and `session/fork`",
+        "exempt",
+    }) |needle| {
+        try std.testing.expect(std.mem.find(u8, rule, needle) != null);
+    }
 }
 
 test "the value tables in sh-fx.md give the values of the schema's enums" {
