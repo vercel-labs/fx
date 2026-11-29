@@ -15,11 +15,10 @@ on:
         type: boolean
         default: false
 
-# A run started by a label waits for the run in progress instead of
-# cancelling it. A cancelled run still reports its macOS arm64 check, as a
-# failure, which reads as a broken pull request.
+# A label other than ci:macos starts no macOS work and no "macOS arm64" check; ci:macos requests the checks,
+# and giving ignored label runs their own group keeps opening a labeled PR from cancelling its real run.
 concurrency:
-  group: macos-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ (github.event.action == 'labeled' && github.event.label.name != 'ci:macos') && format('macos-label-{0}', github.run_id) || format('macos-{0}', github.event.pull_request.number || github.ref) }}
   cancel-in-progress: ${{ github.event.action != 'labeled' }}
 
 permissions:
@@ -28,6 +27,7 @@ permissions:
 jobs:
   detect:
     name: Detect macOS need
+    if: ${{ !(github.event.action == 'labeled' && github.event.label.name != 'ci:macos') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -249,8 +249,8 @@ jobs:
           bun test ./tests/tla/drivers/mcp_host/store-lock-budget.test.ts
 
   macos:
-    name: macOS arm64
-    if: ${{ always() }}
+    name: ${{ (github.event.action == 'labeled' && github.event.label.name != 'ci:macos') && 'macOS arm64 (label event, not required)' || 'macOS arm64' }}
+    if: ${{ always() && !(github.event.action == 'labeled' && github.event.label.name != 'ci:macos') }}
     needs: [detect, unit, build, e2e, store-lock]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
