@@ -383,9 +383,10 @@ NoReportLost == reportsMade = reports + reportsTaken
 \* A reload gives every child before its response.
 ReplayComplete == "replay_missing" \notin flags
 
-\* A reload replays each child's history, not only its announcement.
+\* A reload replays each child's history before its response, not only its
+\* announcement: the child's work comes before the loaded message.
 ReplayHasHistory ==
-    [][Reload => \A k \in Kids : child[k] # "none" => \E i \in 1..Len(chan') : chan'[i] = Msg("work", k, 0)]_vars
+    [][Reload => \A k \in Kids : child[k] # "none" => \E i, j \in 1..Len(chan') : i < j /\ chan'[i] = Work(k) /\ chan'[j].kind = "loaded"]_vars
 
 \* A reload sends each request that still waits after its response, and none
 \* before it, since the replay never reissues a request.
