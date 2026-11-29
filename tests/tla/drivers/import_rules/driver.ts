@@ -16,8 +16,10 @@
 //
 // --self-check plants changes in copies of the working tree's src/ and
 // requires each verdict: a new crossing is REJECTED by NoNewCrossing, an
-// import past the agents module's door is REJECTED by FrontDoorOnly, and a
-// removed crossing import and an unchanged tree are ACCEPTED.
+// import past the agents module's door is REJECTED by FrontDoorOnly, a
+// crossing swapped for a new one, which keeps the count, is REJECTED by
+// NoNewCrossing, and a removed crossing import and an unchanged tree are
+// ACCEPTED. A rejection must be in the head.
 //
 // Usage (from the repository root):
 //   bun tests/tla/drivers/import_rules/driver.ts                   # base: the merge base of HEAD and origin/main
@@ -292,7 +294,8 @@ type Plant = {
   verdict: Verdict;
   property?: string;
   edge?: Edge;
-  shrinks?: boolean;
+  /// How the head's crossing count must compare with the base's.
+  count?: "fewer" | "same";
   plant: (tree: string) => void;
 };
 
@@ -317,17 +320,17 @@ function removeImport(tree: string, edge: Edge) {
   writeFileSync(path, kept.join("\n"));
 }
 
+const NEW_CROSSING: Edge = ["src/core/agent/worker_runtime.zig", "src/ui/render.zig"];
+
+function addNewCrossing(tree: string) {
+  appendFileSync(join(tree, NEW_CROSSING[0]), PLANT_LINE("../../ui/render.zig"));
+}
+
 function plants(tree: string, graph: Graph): Plant[] {
   const appFile = firstZigFile(tree, "src/core/app");
   const list: Plant[] = [
     { name: "an unchanged tree", verdict: "ACCEPTED", plant: () => {} },
-    {
-      name: "a new crossing",
-      verdict: "REJECTED",
-      property: "NoNewCrossing",
-      edge: ["src/core/agent/worker_runtime.zig", "src/ui/render.zig"],
-      plant: (copy) => appendFileSync(join(copy, "src/core/agent/worker_runtime.zig"), PLANT_LINE("../../ui/render.zig")),
-    },
+    { name: "a new crossing", verdict: "REJECTED", property: "NoNewCrossing", edge: NEW_CROSSING, plant: addNewCrossing },
     {
       name: "an import past the agents door",
       verdict: "REJECTED",
@@ -338,9 +341,20 @@ function plants(tree: string, graph: Graph): Plant[] {
   ];
   const cut = graph.crossings[0];
   if (cut) {
-    list.push({ name: `a removed crossing import (${key(cut)})`, verdict: "ACCEPTED", shrinks: true, plant: (copy) => removeImport(copy, cut) });
+    list.push({ name: `a removed crossing import (${key(cut)})`, verdict: "ACCEPTED", count: "fewer", plant: (copy) => removeImport(copy, cut) });
+    list.push({
+      name: `a crossing swapped for a new one (${key(cut)} for ${key(NEW_CROSSING)})`,
+      verdict: "REJECTED",
+      property: "NoNewCrossing",
+      edge: NEW_CROSSING,
+      count: "same",
+      plant: (copy) => {
+        removeImport(copy, cut);
+        addNewCrossing(copy);
+      },
+    });
   } else {
-    console.log("self-check: the tree has no crossing left to remove");
+    console.log("self-check: the tree has no crossing left to remove or swap");
   }
   return list;
 }
@@ -364,9 +378,12 @@ async function selfCheck(dir: string): Promise<boolean> {
     const [base, head] = sides(label, graph, `${label} with ${plant.name}`, readGraph(caseDir));
     const result = await check(base, head, join(caseDir, "trace"));
     const named = !plant.edge || result.edges.some((edge) => key(edge) === key(plant.edge!));
-    const shrank = !plant.shrinks || result.headCrossings < result.baseCrossings;
-    const passed = result.verdict === plant.verdict && result.property === (plant.property ?? null) && named && shrank;
-    const verdict = result.verdict === "ACCEPTED" ? "ACCEPTED" : `REJECTED by ${result.property}`;
+    const counted =
+      plant.count === undefined ||
+      (plant.count === "fewer" ? result.headCrossings < result.baseCrossings : result.headCrossings === result.baseCrossings);
+    const inHead = result.state === (plant.verdict === "REJECTED" ? "head" : null);
+    const passed = result.verdict === plant.verdict && result.property === (plant.property ?? null) && inHead && named && counted;
+    const verdict = result.verdict === "ACCEPTED" ? "ACCEPTED" : `REJECTED by ${result.property} in the ${result.state}`;
     console.log(`self-check: ${plant.name}: ${verdict} (${result.baseCrossings} -> ${result.headCrossings} crossings, TLC ${result.tlcMs} ms) ${passed ? "as required" : "NOT as required"}`);
     if (result.verdict === "REJECTED") for (const edge of result.edges) console.log(`  ${key(edge)}`);
     writeJson(join(caseDir, "result.json"), { plant: plant.name, required: plant.verdict, ...result, passed });
