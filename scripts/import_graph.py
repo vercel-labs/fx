@@ -260,6 +260,10 @@ def checked_path(repo_root: pathlib.Path, path: str) -> tuple[str, int]:
             raise TreeError(f"{path}: {prefix} is not a folder")
     if not kept:
         raise TreeError(f"{path}: names no file or folder in the tree")
+    # A trailing / or /. names a folder, so a file there is refused, as POSIX
+    # refuses it with ENOTDIR.
+    if path.split("/")[-1] in ("", ".") and not stat.S_ISDIR(mode):
+        raise TreeError(f"{path}: {'/'.join(kept)} is not a folder")
     return "/".join(kept), mode
 
 
