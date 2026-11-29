@@ -36,6 +36,18 @@ def job_names(workflow: str) -> set[str]:
     return names
 
 
+def job_condition(workflow: str, check: str) -> str:
+    """Returns the `if:` of the job that reports `check`, or "" when it has
+    none."""
+    jobs = re.split(r"^  (?=[A-Za-z0-9_-]+:\n)", workflow.split("\njobs:\n", 1)[1], flags=re.MULTILINE)
+    for job in jobs:
+        names = job_names("\n" + job)
+        if check in names:
+            condition = re.search(r"^    if: (.+)$", job, re.MULTILINE)
+            return condition.group(1) if condition else ""
+    raise AssertionError(f"no job reports {check}")
+
+
 class MergeGroupTests(unittest.TestCase):
     def test_every_required_check_runs_on_merge_group(self) -> None:
         for check, file in REQUIRED_CHECKS.items():
@@ -43,6 +55,19 @@ class MergeGroupTests(unittest.TestCase):
                 workflow = (WORKFLOWS / file).read_text(encoding="utf-8")
                 self.assertIn(check, job_names(workflow))
                 self.assertIn("merge_group", triggers(workflow))
+
+    def test_no_required_check_skips_by_event(self) -> None:
+        # GitHub counts a skipped required check as passed, so a required job
+        # whose `if:` depends on the event would pass a queue run unchecked.
+        # The aggregate jobs fail on their own when a job they need is skipped.
+        for check, file in REQUIRED_CHECKS.items():
+            with self.subTest(check):
+                workflow = (WORKFLOWS / file).read_text(encoding="utf-8")
+                self.assertNotIn("event_name", job_condition(workflow, check))
+
+    def test_the_condition_reader_sees_an_event_condition(self) -> None:
+        workflow = "on:\n  merge_group:\njobs:\n  lint:\n    name: Shellcheck\n    if: github.event_name != 'merge_group'\n    runs-on: x\n"
+        self.assertIn("event_name", job_condition(workflow, "Shellcheck"))
 
     def test_the_trigger_reader_sees_a_missing_merge_group(self) -> None:
         self.assertEqual({"pull_request", "push"}, triggers("on:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n"))
