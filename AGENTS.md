@@ -78,8 +78,6 @@ Key rules:
 
 * `src/core/recovery/` decides how one model request recovers: when to retry, how long to wait, when to try another way, what the status line says, and what to save so the request survives a closed window or a crash. fx reports events to `step` and carries out the plan it returns. The module performs no I/O, reads no clock, and never allocates. Outside code imports only its front door, `recovery.zig`, and the module imports only the standard library. `tests/tla/recovery/Recovery.tla` models it, and `scripts/check-recovery-boundary.sh` enforces the boundary in CI.
 
-* `src/core/workspace_trust/` decides whether the terminal UI asks to trust the folder it starts in, and which saved record covers it. A registered git worktree shares its main repository's record, while a fake worktree link, the home folder, `/`, and the fx profile do not. The module owns the startup state of the Folder access screen; the app glue lives in `src/core/app/app_trust_runtime.zig` and the drawing in `src/ui/footer/trust_prompt_ui.zig`. Outside code imports only its front door, `workspace_trust.zig`. `tests/tla/workspace_trust/WorkspaceTrust.tla` models it, and `scripts/check-workspace-trust-boundary.sh` enforces the boundary in CI.
-
 * `src/core/quiesce/` decides when a running turn stops for its host: only at the save right before a model request, after the prompt's first request, and never in a compaction or a paused retry. The libfx journal asks it at its host's deadline, and the agent loop asks it when the TUI restarts for an upgrade (Ctrl+G). Like `src/core/recovery/`, it performs no I/O, reads no clock, never allocates, and imports only the standard library. `tests/tla/recovery/Resume.tla` models the restart.
 
 * `src/core/agents/` owns `Agent`, one conversation's own state: its session, worker, stream, prompts, submission, title, totals, attachments, diffs, and undo stack. `App.main_agent` holds the main conversation's. Outside code imports only its front door, `agents.zig`, and the folder never imports `src/ui/`, the terminal runtime, or `main.zig`, nor a file that imports `src/ui/` or `main.zig` itself, because the app that shows an agent owns the screen. Generic helpers probe these fields with `agents.hasAgentField`, not `@hasField`, and test apps nest them under `main_agent` the same way. `scripts/check-agents-boundary.sh` enforces the imports in CI.
@@ -89,6 +87,8 @@ Key rules:
 * `src/core/shell_command/safe_git.zig` runs git for the `fx pr` and `fx issue` snapshot and for the agent's direct read-only `git status`, `git diff`, and `git log` when the command does not use the user's own shell environment. It turns off every program a repository's own config can name and refuses to run when git would use a different repository than the one fx read. In `auto` mode a git command it refuses is returned to the agent without running. Commands that run in a shell use git with the repository's full config: git in the shell tool's default `user` environment, and the routine commands `auto` mode runs without review, such as `git status` with other flags, `git fetch`, or `npm test`.
 
 * `src/mcp/` is the MCP engine. Its files import only `std` and each other, and the host passes in `std.Io` and every other service through `src/mcp/host.zig`. fx connects to it through `src/core/mcp_host/`. `src/core/mcp/` holds the MCP types, config parsing, schema checks, search, and tool naming that the host, the tools, ACP, and the UI share.
+
+* `src/hooks/` is the hooks engine. It parses hook files, matches hooks to fx events, runs them through its host, and merges their answers into one outcome. Its files import only `std` and each other, the host passes in every service through `src/hooks/host.zig`, and outside code imports only its front door, `hooks.zig`. `scripts/check-hooks-boundary.sh` enforces this in CI.
 
 * `src/tools/` owns built-in tool implementations. Generic tool contracts and dispatch live in `src/core/tooling/`. Default tool specs are centralized in `src/core/tooling/tool_specs.zig` or `src/builtins/tools.zig`, not in individual tool files.
 
@@ -135,7 +135,9 @@ training, verification, and exclusion lists must name the same files in the
 same order as the corpus.
 
 Every root E2E file also needs a weight in `tests/e2e/ci-shard-weights.json`.
-CI fails on a missing or stale entry.
+CI fails on a missing or stale entry. A file listed in
+`tests/e2e/macos-platform-tests.json` also needs a weight in
+`tests/e2e/macos-shard-weights.json`.
 
 ### Adding a Command
 
@@ -184,6 +186,8 @@ Security is permission-first. All sensitive tool behavior must integrate with `s
 * Exact cautions and deterministic incomplete-evidence results are reused only for the current turn. An unavailable outcome is not cached as a security judgment, but the same exact action spends at most one unavailable review opportunity per turn; changed actions remain independently reviewable until the bounded current-turn review budget is exhausted. Each review accepts exactly one valid structured decision even with accompanying prose and may retry one malformed completion within the current attempt's deadline. A transport timeout, transient transport failure, or failed transport call is retried once with a fresh 30-second deadline; permanent transport failures, valid cautions, and cancellation are never retried. Legacy `permission_request_id` input is rejected without prompting
 
 * Host-generated review holds retain their advice for the agent and transcript, but carry a saved `review_feedback` marker that excludes them from later security evidence, including after recovery. Old unmarked results remain untrusted evidence; never infer the marker from output text. Quoted review accusations are not proof of an attack, and handling plans or test instructions as data is not itself prompt injection
+
+* Set `FX_DEBUG_REVIEW_RECORD=1` to save every safety review send to `~/.fx/review-records/<UTC day>-<pid>.jsonl`: the exact request body, the reviewer's answer, the send's result and time, and whether it was the first review or the confirming one. fx creates the folder private to the user (0700), and each file is 0600. fx never reads or uploads these files, but they can hold the action's full text and the tool results the reviewer saw. Unset, fx writes nothing.
 
 * A command form that fx runs without review, through `command_effect.plan` or `command_effect.knownReversibleAutoCommand`, must be listed in `parity_review_free_commands` in `src/core/shell_command/command_effect.zig`. The shell parity tests check that sh, dash, bash, and zsh, with and without `extendedglob`, run each one exactly as fx parsed it, and the nightly `shell_parity` fuzz target checks generated commands the same way
 
@@ -327,8 +331,8 @@ Do not run the complete deterministic test suite locally as the default developm
 
 After the focused checks pass, create a clean checkpoint commit, push the non-`main` feature branch, and open a draft PR immediately. Linux is the gate for every change because most fx behavior is identical on every platform:
 
-* `.github/workflows/ci.yml` runs on Linux x86_64. It checks formatting, deprecated Zig declarations, the PGSO corpus, the public surface, and the agents, compactor, indexer, and recovery boundaries, model-checks request recovery, the empty-reply nudge, the malformed tool call feedback, the recovery after a reply cut off at its output limit, and the compaction row's number, runs the ReleaseSafe unit tests, runs the E2E files in four weighted shards plus the MCP conformance baseline, and qualifies the SDK packages. A failed E2E file is retried once. A file that passes only on retry gets a warning annotation; investigate it as a possible race. `Build & Test` fails when any SDK job fails.
-* `.github/workflows/binary-size.yml` builds each release target on its native runner, reports the size change, and smoke-tests every target's binary. See **Binary Size Observability**.
+* `.github/workflows/ci.yml` runs on Linux x86_64. It checks formatting, deprecated Zig declarations, the PGSO corpus, the public surface, and the agents, compactor, indexer, and recovery boundaries, model-checks request recovery, the empty-reply nudge, the malformed tool call feedback, the recovery after a reply cut off at its output limit, and the compaction row's number, runs the ReleaseSafe unit tests, runs the E2E files in eight weighted shards plus the MCP conformance baseline, and qualifies the SDK packages. The unit tests, the checks and model checks that need no fx binary, and the model drivers that walk the built fx run as parallel jobs, and `Build & Test` requires all three. A failed E2E file is retried once. A file that passes only on retry gets a warning annotation; investigate it as a possible race. `Build & Test` fails when any SDK job fails.
+* `.github/workflows/binary-size.yml` builds the Linux release targets on their native runners, reports the size change, and smoke-tests each binary. The macOS targets are measured after the merge, on each push to `main`. See **Binary Size Observability**.
 * `.github/workflows/bench.yml` enforces the startup latency budget. See **Benchmarks**.
 
 Linux jobs install Zig through `.github/actions/setup-zig`, which restores the Zig cache that runs on `main` save with `.github/actions/save-zig-cache`. Pull requests never save a Zig cache through these actions, so they cannot push `main`'s entries out of the repository's cache quota. The PGSO workflow keeps its own cache through `.github/actions/setup-pgso`.
@@ -351,9 +355,11 @@ The `fx mcp call` model check, `.github/workflows/tla-mcp-call.yml`, runs `tests
 
 The custom model connection model check, `.github/workflows/tla-configured-provider.yml`, runs `tests/tla/configured_provider/check.sh` and `bun tests/tla/drivers/configured_provider/driver.ts --self-check`: TLC on every config and planted mutation, the built fx against local fake servers along the models, and the deadline module through its lab. It runs only on request, never on a push: on a pull request with the `ci:tla-configured-provider` label, or with `gh workflow run tla-configured-provider.yml --ref <branch>`. Run it when you change `src/core/config/configured_provider.zig` or the custom connection adapters in `src/gateway/`.
 
-The macOS arm64 PGSO workflow runs on a pull request only when the PGSO pipeline changes: `scripts/pgso/` other than `corpus.json`, the `setup-pgso` action, or `.github/workflows/pgso-macos-arm64.yml`. To qualify any other change, run `gh workflow run pgso-macos-arm64.yml --ref <branch>`. The stable release always runs it.
+The mod store model check, `.github/workflows/tla-mods.yml`, runs `tests/tla/mods/check.sh` and `bun tests/tla/drivers/mods/driver.ts --self-check`: TLC on every config and planted mutation, then the store's lab along the model's state graph, with a real `kill -9` for each crash, and the planted bugs the walk must catch. Every push to `main` runs it. A pull request runs it only with the `ci:tla-mods` label, and `gh workflow run tla-mods.yml --ref <branch>` runs it on any branch. Like `ci:macos`, the label needs triage access. Run it when you change `src/core/mods/store.zig` or the model in `tests/tla/mods/`.
 
-The Linux arm64 PGSO workflow, `.github/workflows/pgso-linux-arm64.yml`, builds and qualifies a Linux candidate on GitHub-hosted arm64 runners with the same sharded jobs as the macOS workflow. It runs on the same pull request paths, with its own workflow file in place of the macOS one, and `gh workflow run pgso-linux-arm64.yml --ref <branch>` runs it for any other change. The stable release always runs it and ships its candidate as the Linux arm64 binary. `.github/workflows/pgso-linux-x86_64.yml` does the same on a GitHub-hosted x86_64 runner, on the same pull request paths with its own workflow file, and the stable release ships its candidate as the Linux x86_64 binary.
+The macOS arm64 PGSO workflow does not run on pull requests. It runs every night on `main`, and the stable release always runs it. To qualify a change, such as one to the PGSO pipeline in `scripts/pgso/`, run `gh workflow run pgso-macos-arm64.yml --ref <branch>`.
+
+The Linux arm64 PGSO workflow, `.github/workflows/pgso-linux-arm64.yml`, builds and qualifies a Linux candidate on GitHub-hosted arm64 runners with the same sharded jobs as the macOS workflow. Like the macOS workflow, it runs every night on `main` and not on pull requests, and `gh workflow run pgso-linux-arm64.yml --ref <branch>` runs it on a branch. The stable release always runs it and ships its candidate as the Linux arm64 binary. `.github/workflows/pgso-linux-x86_64.yml` does the same on a GitHub-hosted x86_64 runner, on the same schedule, and the stable release ships its candidate as the Linux x86_64 binary.
 
 Live model evals and the live ACP suite need credentials and are not deterministic, so they run only on request. Run the live ACP suite with `gh workflow run ci.yml --ref <branch> -f acp_live=true`.
 
@@ -413,6 +419,8 @@ Startup latency benchmarks live in `benchmarks/` and run in CI via `.github/work
 
 The `Startup Latency` job builds a ReleaseSafe binary, measures five CLI paths with hyperfine, and enforces per-command latency budgets. The same job runs `tests/e2e/tui-performance.test.ts` as the interactive terminal performance gate. A PR that exceeds either fails the check.
 
+The `Shell command overhead` job runs on every push to `main`, but on a pull request only when the change touches the shell tool, the command runner, `src/core/tooling/`, the `fx mcp call` bridge, the benchmark, or the build.
+
 The long-turn memory and libfx runtime benchmarks run only on request. Start them with `gh workflow run bench.yml --ref <branch> -f long_turn_memory=true` or `-f libfx_runtime=true`.
 
 The startup benchmark uses `FX_BENCH=1`, an environment variable that runs through arg parsing and CLI dispatch, then exits before TTY initialization. This lives in `src/core/app/app_entry_runtime.zig`.
@@ -425,12 +433,16 @@ When adding features, consider their impact on startup latency. The `fx help` pa
 
 ## Binary Size Observability
 
-Every pull request runs `.github/workflows/binary-size.yml`, which builds each
-release target and its base commit on native runners, reports the size change,
-and smoke-tests the pull request binary with `scripts/smoke-binary.sh`. Each
-push to `main` builds and caches that commit's binaries, so a pull request
-based on it restores its base binary instead of building it. Pull requests
-never save that cache.
+Every pull request runs `.github/workflows/binary-size.yml`, which builds the
+Linux x86_64 and Linux arm64 targets and their base commit on native runners,
+reports the size change, and smoke-tests the pull request binary with
+`scripts/smoke-binary.sh`. Pull requests do not measure the macOS targets,
+because the required macOS arm64 check waits for the same few macOS runners.
+Each push to `main` measures all four release targets against the `main`
+commit before it, smoke-tests them, and caches that commit's binaries, so a
+pull request based on it restores its base binary instead of building it.
+Pull requests never save that cache. When the base commit does not build, such
+as on a broken `main`, the check warns and reports no delta instead of failing.
 
 Each platform check is informational. An increase of at least 52,429 bytes
 (0.050000 MiB) emits a warning and retains that platform's binaries for

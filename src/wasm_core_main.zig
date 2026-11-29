@@ -31,6 +31,9 @@ comptime {
     if (build_options.wasm_surface != .core) {
         @compileError("fx-core requires -Dwasm-surface=core");
     }
+    if (!build_options.libfx_kernel) {
+        @compileError("fx-core runs libfx's kernel; build it with libfx_kernel true");
+    }
 }
 
 pub const panic = @import("core/hosts/wasm_panic.zig").panic;
@@ -79,9 +82,6 @@ pub fn main(init: std.process.Init) !void {
         .fast_override = fastOverrideFromEnv(io_mod.getenv("FX_FAST")),
         .ultrafast_override = fastOverrideFromEnv(io_mod.getenv("FX_ULTRAFAST")),
         .workspace_root_override = "/",
-        .allow_acp_mcp = false,
-        .allow_native_tools = false,
-        .minimal_kernel = true,
         .host_attachments = js_host_attachments.store,
     });
 }
@@ -98,7 +98,7 @@ const google_context = host_google_gemini.Context{ .transport = js_host_stream_p
 
 const js_host_provider_set = set: {
     var providers = provider_set.gateway_only(.{
-        .capabilities = .{ .gateway_prompt_caching = true, .declares_effort_levels = true },
+        .capabilities = .{ .gateway_prompt_caching = true, .authoritative_model_catalog = true, .declares_effort_levels = true },
         .presentation = provider_catalog.find(.gateway),
         .auth_strategy = .vercel,
         .fallback_model_capabilities_fn = vercel_model_policy.capabilitiesForModel,

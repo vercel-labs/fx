@@ -947,8 +947,8 @@ test "narrowing an MCP view to a profile's servers leaves it whole when an alloc
     const Narrow = struct {
         fn run(alloc: Allocator, profile: *const profiles.Profile) !void {
             var servers = [_]mcp_access.ServerIdentity{
-                .{ .name = @constCast("github"), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
-                .{ .name = @constCast("slack"), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
+                .{ .name = @constCast("github") },
+                .{ .name = @constCast("slack") },
             };
             var tools = [_]mcp_access.ToolIdentity{
                 .{ .name = @constCast("github_issue"), .server_name = @constCast("github") },
@@ -1133,8 +1133,8 @@ test "a subagent's profile narrows its tools, integrations, MCP view, and mode, 
     const Host = struct {
         fn resolve(_: ?*anyopaque, alloc: Allocator, root_id: []const u8) HostResolveError!HostAuthority {
             var servers = [_]mcp_access.ServerIdentity{
-                .{ .name = @constCast("github"), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
-                .{ .name = @constCast("slack"), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
+                .{ .name = @constCast("github") },
+                .{ .name = @constCast("slack") },
             };
             var tools = [_]mcp_access.ToolIdentity{
                 .{ .name = @constCast("github_issue"), .server_name = @constCast("github") },
@@ -1223,7 +1223,7 @@ test "a profile that sets tools or MCP servers decides them from fx's own, and o
             var servers: [2]mcp_access.ServerIdentity = undefined;
             var server_tools: [2]mcp_access.ToolIdentity = undefined;
             for (server_names, 0..) |name, index| {
-                servers[index] = .{ .name = @constCast(name), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 };
+                servers[index] = .{ .name = @constCast(name) };
                 server_tools[index] = .{ .name = @constCast(if (std.mem.eql(u8, name, "github")) "github_issue" else "slack_post"), .server_name = @constCast(name) };
             }
             const view = mcp_access.View{
@@ -1538,8 +1538,8 @@ const LiveHost = struct {
     fn resolve(raw: ?*anyopaque, alloc: Allocator, root_id: []const u8) HostResolveError!HostAuthority {
         const self: *const LiveHost = @ptrCast(@alignCast(raw.?));
         var servers = [_]mcp_access.ServerIdentity{
-            .{ .name = @constCast("github"), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
-            .{ .name = @constCast("slack"), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
+            .{ .name = @constCast("github") },
+            .{ .name = @constCast("slack") },
         };
         var tools = [_]mcp_access.ToolIdentity{
             .{ .name = @constCast("github_issue"), .server_name = @constCast("github") },
@@ -1866,7 +1866,7 @@ test "a child's integrations follow the mode it runs in, not its host's: a deny 
     const Host = struct {
         fn resolve(_: ?*anyopaque, alloc: Allocator, root_id: []const u8) HostResolveError!HostAuthority {
             var servers = [_]mcp_access.ServerIdentity{
-                .{ .name = @constCast("github"), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
+                .{ .name = @constCast("github") },
             };
             var tools = [_]mcp_access.ToolIdentity{
                 .{ .name = @constCast("github_issue"), .server_name = @constCast("github") },
