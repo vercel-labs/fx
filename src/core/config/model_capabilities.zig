@@ -396,17 +396,34 @@ pub fn listsEffort(listed: []const types.ReasoningEffort, effort: types.Reasonin
 
 /// How many effort update messages a request with `options` writes for
 /// `messages`, as the request writer picks them (`EffortUpdates.sends`).
-/// Their efforts go to `labels`, comma-separated, as far as it has room.
+/// Their efforts go to `labels`, comma-separated. A label is written only
+/// whole; when the next one does not fit, the list ends with "…", so a
+/// trace never shows a cut label or hides that some are missing.
 pub fn sentEffortUpdates(options: ResolvedProviderOptions, messages: []const types.ChatMessage, labels: *std.Io.Writer) usize {
     const updates = options.effort_updates orelse return 0;
     var count: usize = 0;
+    var listed_all = true;
     for (messages) |message| {
         const update = message.effort_update orelse continue;
         if (!updates.sends(update)) continue;
-        labels.print("{s}{s}", .{ if (count > 0) "," else "", update.label() }) catch {};
+        if (listed_all) listed_all = writeEffortLabel(labels, if (count > 0) "," else "", update.label());
         count += 1;
     }
     return count;
+}
+
+const more_labels = ",…";
+
+/// Writes `separator` and `label` if they fit with room left for a later
+/// `more_labels`, and returns true. Otherwise writes `separator` and "…"
+/// and returns false.
+fn writeEffortLabel(labels: *std.Io.Writer, separator: []const u8, label: []const u8) bool {
+    const fits = labels.unusedCapacityLen() >= separator.len + label.len + more_labels.len;
+    const text = if (fits) label else "…";
+    // The room was checked above, and the labels only feed a trace line, so
+    // a failed write could cost trace text but never the request.
+    labels.print("{s}{s}", .{ separator, text }) catch {};
+    return fits;
 }
 
 test "a request counts the effort updates its writer prints, and names them" {
@@ -425,6 +442,12 @@ test "a request counts the effort updates its writer prints, and names them" {
     try std.testing.expectEqualStrings("low,high", labels.buffered());
     var none: std.Io.Writer = .fixed(&buffer);
     try std.testing.expectEqual(@as(usize, 0), sentEffortUpdates(.{}, &messages, &none));
+
+    // A label that does not fit whole is not cut: the list says some are
+    // missing, and the count still has them all.
+    var short: std.Io.Writer = .fixed(buffer[0..10]);
+    try std.testing.expectEqual(@as(usize, 2), sentEffortUpdates(options, &messages, &short));
+    try std.testing.expectEqualStrings("low,…", short.buffered());
 }
 
 /// The effort the model runs at for a request whose own effort is `named`:

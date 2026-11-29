@@ -756,9 +756,9 @@ fn retryingStatus(state: *const State) Status {
         .resuming => textOf("Resuming the interrupted request · attempt {d}", .{state.attempt}),
         .after_sign_in => textOf("Signed in · retrying · attempt {d}", .{state.attempt}),
         .after_user => textOf("Retrying · attempt {d}", .{state.attempt}),
-        // 46 columns, so it needs no short form.
         // 34 columns, so it needs no short form.
         .without_effort_updates => constText("Retrying without the effort change"),
+        // 46 columns, so it needs no short form.
         .after_content_filter => textOf("Blocked by the content filter · retrying ({d}/{d})", .{
             state.streak,
             content_filter_resends,

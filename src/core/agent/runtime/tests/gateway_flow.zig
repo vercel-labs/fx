@@ -3494,6 +3494,13 @@ fn runRefusedTurn(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, history: 
     try runFakePrompt(gateway, hooks, config, job);
 }
 
+/// The turn ended as failed on the fallback's HTTP 400 refusal.
+fn expectRefusalEndedTurn(hooks: *const FakeAgentRuntimeDeps) !void {
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+    try std.testing.expectEqual(std.http.Status.bad_request, hooks.http_status.?);
+    try std.testing.expect(std.mem.find(u8, hooks.http_detail.?, "Configuration updates are only supported") != null);
+}
+
 test "a GPT-6 request whose effort update the Gateway's fallback refuses goes again once without it, and the next turn sends it again (D105)" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
@@ -3546,11 +3553,13 @@ test "a GPT-6 request with no effort update that gets the same refusal is not se
     defer hooks.deinit();
     var history = [_]HistoryTurn{turnThatAsked(types.ReasoningEffort.literal("high"))};
 
-    // The turn asks for the anchor's effort, so its request has no update.
-    runRefusedTurn(&gateway, &hooks, &history, "high") catch {};
+    // The turn asks for the anchor's effort, so its request has no update,
+    // and the refusal ends the turn like any other rejected request.
+    try runRefusedTurn(&gateway, &hooks, &history, "high");
 
     try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
     try expectBodyNotContains(&gateway, 0, "reasoningEffortUpdate");
+    try expectRefusalEndedTurn(&hooks);
 }
 
 test "a GPT-6 request sent again without its effort updates that fails again is not sent a third time (D105)" {
@@ -3566,11 +3575,13 @@ test "a GPT-6 request sent again without its effort updates that fails again is 
     defer hooks.deinit();
     var history = [_]HistoryTurn{turnThatAsked(types.ReasoningEffort.literal("high"))};
 
-    runRefusedTurn(&gateway, &hooks, &history, "low") catch {};
+    // The second refusal ends the turn like any other rejected request.
+    try runRefusedTurn(&gateway, &hooks, &history, "low");
 
     try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
     try expectBodyContains(&gateway, 0, effort_update_low);
     try expectBodyNotContains(&gateway, 1, "reasoningEffortUpdate");
+    try expectRefusalEndedTurn(&hooks);
 }
 
 test "a Claude turn sends its own effort on the request, with no update, and saves none" {
