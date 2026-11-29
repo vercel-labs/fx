@@ -2354,13 +2354,16 @@ test "a converting open keeps what it left out for the install, and never tells 
 
     var shown: std.ArrayList(u8) = .empty;
     defer shown.deinit(std.testing.allocator);
-    task.showNotices(.{ .context = &shown, .emit = struct {
-        fn emit(context: ?*anyopaque, text: []const u8) void {
-            const out: *std.ArrayList(u8) = @ptrCast(@alignCast(context.?));
-            // A line lost here fails the check that follows.
-            out.appendSlice(std.testing.allocator, text) catch {};
-        }
-    }.emit });
+    task.showNotices(.{
+        .context = &shown,
+        .emit = struct {
+            fn emit(context: ?*anyopaque, text: []const u8) void {
+                const out: *std.ArrayList(u8) = @ptrCast(@alignCast(context.?));
+                // A line lost here fails the check that follows.
+                out.appendSlice(std.testing.allocator, text) catch {};
+            }
+        }.emit,
+    });
     try std.testing.expect(std.mem.find(u8, shown.items, "converted without terminal/badlink") != null);
     try std.testing.expectEqual(@as(usize, 0), task.notices.items.len);
     try open.finish();
