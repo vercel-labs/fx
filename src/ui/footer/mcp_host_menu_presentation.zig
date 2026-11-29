@@ -961,6 +961,17 @@ test "a server's screen says what fx left out of its tool list, between its stat
         \\
         \\
     ));
+    // A name written with an escape has its own words on the same line.
+    var escaped = gh;
+    escaped.dropped = .{};
+    escaped.dropped.add(.escaped_name, 2);
+    const escaped_rows = [_]menu.Row{.{ .status = escaped, .target = "https://h/mcp" }};
+    var e: Projection = .{ .rows = &escaped_rows, .tools = .{ .ready = &tools } };
+    menu.open(&e.state);
+    _ = menu.press(&e.state, .{ .rows = &escaped_rows }, .enter);
+    const escaped_text = try render(e, 88);
+    defer testing.allocator.free(escaped_text);
+    try testing.expect(std.mem.find(u8, escaped_text, "  left out  2 tools: a name is written with an escape\n") != null);
     // A server that left nothing out has no such line, and its facts are where they were.
     var quiet = gh;
     quiet.dropped = .{};
