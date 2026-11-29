@@ -2095,38 +2095,45 @@ pub fn revalidateLiveActionPermissionOutcome(
     // Carry the earlier human answer and its exact grants forward only when the
     // recheck did not ask again. A fresh reprompt answer keeps its own
     // decision, shell_epoch, and grants.
-    if (human_approval.kind != .none and
-        outcome.human_approval.kind == .none and
-        outcome.tool_failure == null and
-        !outcome.decision.isDenied())
-    {
-        outcome.decision = switch (human_approval.kind) {
-            .once => .once,
-            .always => .always,
-            .none => unreachable,
-        };
-        outcome.human_approval = human_approval;
-        if (authority == .file_mutation and outcome.execution_authority != null) {
-            switch (outcome.execution_authority.?) {
-                .file_mutation => |*new_auth| {
-                    // Carry the fixed grants or grant_offer recorded at initial
-                    // approval without keeping a newer authority's unapproved
-                    // preflight offer, so an interim auto clear can never
-                    // transfer .always approval to a retargeted path.
-                    if (human_approval.kind == .once) {
-                        if (new_auth.approved_once_grants.len == 0) {
-                            new_auth.approved_once_grants = authority.file_mutation.approved_once_grants;
-                        }
-                    } else {
-                        new_auth.grant_offer = authority.file_mutation.grant_offer;
-                        new_auth.approved_always_read_grants = authority.file_mutation.approved_always_read_grants;
-                    }
-                },
-                else => {},
-            }
-        }
-    }
+    carryApprovedAuthority(&outcome, authority, human_approval);
     return outcome;
+}
+
+fn carryApprovedAuthority(
+    outcome: *command_admission.PermissionOutcome,
+    authority: command_admission.ToolExecutionAuthority,
+    human_approval: command_admission.HumanApprovalProvenance,
+) void {
+    if (human_approval.kind == .none or
+        outcome.human_approval.kind != .none or
+        outcome.tool_failure != null or
+        outcome.decision.isDenied())
+    {
+        return;
+    }
+    outcome.decision = switch (human_approval.kind) {
+        .once => .once,
+        .always => .always,
+        .none => unreachable,
+    };
+    outcome.human_approval = human_approval;
+    if (authority != .file_mutation) return;
+    const exec_auth = &(outcome.execution_authority orelse return);
+    switch (exec_auth.*) {
+        .file_mutation => |*new_auth| {
+            // Carry the fixed grants and grant_offer recorded at initial
+            // approval without keeping a newer authority's unapproved
+            // preflight offer, so an interim auto clear can never
+            // transfer .always or .once offer grants to a retargeted path.
+            new_auth.grant_offer = authority.file_mutation.grant_offer;
+            if (human_approval.kind == .once) {
+                new_auth.approved_once_grants = authority.file_mutation.approved_once_grants;
+            } else {
+                new_auth.approved_always_read_grants = authority.file_mutation.approved_always_read_grants;
+            }
+        },
+        else => {},
+    }
 }
 
 fn commandAuthorityFingerprint(
@@ -10056,20 +10063,56 @@ test "U3: reprompted command after a shell refresh keeps the fresh shell_epoch" 
     try std.testing.expectEqual(owner.approvalEpoch(), recheck.human_approval.shell_epoch);
 }
 
+const ExternalRetargetFixture = struct {
+    tmp: std.testing.TmpDir,
+    workspace: []u8,
+    ext_a: []u8,
+    ext_b: []u8,
+
+    fn init(alloc: Allocator, existing_ext_b_files: []const []const u8) !ExternalRetargetFixture {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(std.testing.io, "workspace");
+        try tmp.dir.createDirPath(std.testing.io, "ext_a");
+        try tmp.dir.createDirPath(std.testing.io, "ext_b");
+        for (existing_ext_b_files) |sub_path| {
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = sub_path, .data = "existing\n" });
+        }
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+        errdefer alloc.free(workspace);
+        const ext_a = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "ext_a");
+        errdefer alloc.free(ext_a);
+        const ext_b = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "ext_b");
+        errdefer alloc.free(ext_b);
+        try tmp.dir.symLink(std.testing.io, ext_a, "workspace/link", .{ .is_directory = true });
+        return .{ .tmp = tmp, .workspace = workspace, .ext_a = ext_a, .ext_b = ext_b };
+    }
+
+    fn deinit(self: *ExternalRetargetFixture, alloc: Allocator) void {
+        alloc.free(self.ext_b);
+        alloc.free(self.ext_a);
+        alloc.free(self.workspace);
+        self.tmp.cleanup();
+    }
+
+    fn retargetToB(self: *ExternalRetargetFixture) !void {
+        try self.tmp.dir.deleteFile(std.testing.io, "workspace/link");
+        try self.tmp.dir.symLink(std.testing.io, self.ext_b, "workspace/link", .{ .is_directory = true });
+    }
+
+    fn writeNoteCall(self: *const ExternalRetargetFixture, arena: Allocator, id: []const u8) !ToolCall {
+        return .{
+            .id = id,
+            .name = "write_file",
+            .arguments_json = try arena.print("{{\"path\":\"{s}/link/note.txt\",\"content\":\"x\\n\"}}", .{self.workspace}),
+        };
+    }
+};
+
 test "B1850 U1: always on ext_a retargeted to new ext_b file in auto keeps ext_a offer and does not allow ext_b" {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "workspace");
-    try tmp.dir.createDirPath(std.testing.io, "ext_a");
-    try tmp.dir.createDirPath(std.testing.io, "ext_b");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    const ext_a = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "ext_a");
-    defer alloc.free(ext_a);
-    const ext_b = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "ext_b");
-    defer alloc.free(ext_b);
-    try tmp.dir.symLink(std.testing.io, ext_a, "workspace/link", .{ .is_directory = true });
+    var fx = try ExternalRetargetFixture.init(alloc, &.{});
+    defer fx.deinit(alloc);
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -10078,20 +10121,15 @@ test "B1850 U1: always on ext_a retargeted to new ext_b file in auto keeps ext_a
     defer worker.deinit(alloc);
     var seq = SequencePrompter{ .decisions = &.{ .always, .deny } };
     var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
-    input.workspace_root = workspace;
+    input.workspace_root = fx.workspace;
     input.permission_prompter = seq.prompter();
-    const call: ToolCall = .{
-        .id = "b1850-u1-auto-new-file",
-        .name = "write_file",
-        .arguments_json = try arena.print("{{\"path\":\"{s}/link/note.txt\",\"content\":\"x\\n\"}}", .{workspace}),
-    };
+    const call = try fx.writeNoteCall(arena, "b1850-u1-auto-new-file");
 
     const initial = try requestPermissionOutcome(input, arena, call, .ask, &.{});
     try std.testing.expectEqual(@as(usize, 1), seq.calls);
     try std.testing.expectEqual(ToolPermissionDecision.always, initial.decision);
 
-    try tmp.dir.deleteFile(std.testing.io, "workspace/link");
-    try tmp.dir.symLink(std.testing.io, ext_b, "workspace/link", .{ .is_directory = true });
+    try fx.retargetToB();
 
     const auto_recheck = try revalidateLiveActionPermissionOutcome(
         input,
@@ -10104,8 +10142,8 @@ test "B1850 U1: always on ext_a retargeted to new ext_b file in auto keeps ext_a
     );
     try std.testing.expectEqual(@as(usize, 1), seq.calls);
     const offer = auto_recheck.execution_authority.?.file_mutation.grant_offer.?;
-    const ext_a_other = try std.Io.Dir.path.join(arena, &.{ ext_a, "other.txt" });
-    const ext_b_other = try std.Io.Dir.path.join(arena, &.{ ext_b, "other.txt" });
+    const ext_a_other = try std.Io.Dir.path.join(arena, &.{ fx.ext_a, "other.txt" });
+    const ext_b_other = try std.Io.Dir.path.join(arena, &.{ fx.ext_b, "other.txt" });
     try std.testing.expect(permissions.sessionGrantAllowed(offer.grants, "write_file", ext_a_other));
     try std.testing.expect(!permissions.sessionGrantAllowed(offer.grants, "write_file", ext_b_other));
 
@@ -10124,19 +10162,8 @@ test "B1850 U1: always on ext_a retargeted to new ext_b file in auto keeps ext_a
 
 test "B1850 U2: always on ext_a retargeted to existing ext_b file cleared by auto classifier keeps ext_a offer" {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "workspace");
-    try tmp.dir.createDirPath(std.testing.io, "ext_a");
-    try tmp.dir.createDirPath(std.testing.io, "ext_b");
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ext_b/note.txt", .data = "existing\n" });
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    const ext_a = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "ext_a");
-    defer alloc.free(ext_a);
-    const ext_b = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "ext_b");
-    defer alloc.free(ext_b);
-    try tmp.dir.symLink(std.testing.io, ext_a, "workspace/link", .{ .is_directory = true });
+    var fx = try ExternalRetargetFixture.init(alloc, &.{"ext_b/note.txt"});
+    defer fx.deinit(alloc);
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -10146,20 +10173,15 @@ test "B1850 U2: always on ext_a retargeted to existing ext_b file cleared by aut
     var clear = FakeAutoClassifier{};
     var seq = SequencePrompter{ .decisions = &.{ .always, .deny } };
     var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&clear), FakeAutoClassifier.classify));
-    input.workspace_root = workspace;
+    input.workspace_root = fx.workspace;
     input.permission_prompter = seq.prompter();
-    const call: ToolCall = .{
-        .id = "b1850-u2-auto-classifier",
-        .name = "write_file",
-        .arguments_json = try arena.print("{{\"path\":\"{s}/link/note.txt\",\"content\":\"x\\n\"}}", .{workspace}),
-    };
+    const call = try fx.writeNoteCall(arena, "b1850-u2-auto-classifier");
 
     const initial = try requestPermissionOutcome(input, arena, call, .ask, &.{});
     try std.testing.expectEqual(@as(usize, 1), seq.calls);
     try std.testing.expectEqual(ToolPermissionDecision.always, initial.decision);
 
-    try tmp.dir.deleteFile(std.testing.io, "workspace/link");
-    try tmp.dir.symLink(std.testing.io, ext_b, "workspace/link", .{ .is_directory = true });
+    try fx.retargetToB();
 
     const auto_recheck = try revalidateLiveActionPermissionOutcome(
         input,
@@ -10173,26 +10195,16 @@ test "B1850 U2: always on ext_a retargeted to existing ext_b file cleared by aut
     try std.testing.expectEqual(@as(usize, 1), clear.calls);
     try std.testing.expectEqual(@as(usize, 1), seq.calls);
     const offer = auto_recheck.execution_authority.?.file_mutation.grant_offer.?;
-    const ext_a_other = try std.Io.Dir.path.join(arena, &.{ ext_a, "other.txt" });
-    const ext_b_other = try std.Io.Dir.path.join(arena, &.{ ext_b, "other.txt" });
+    const ext_a_other = try std.Io.Dir.path.join(arena, &.{ fx.ext_a, "other.txt" });
+    const ext_b_other = try std.Io.Dir.path.join(arena, &.{ fx.ext_b, "other.txt" });
     try std.testing.expect(permissions.sessionGrantAllowed(offer.grants, "write_file", ext_a_other));
     try std.testing.expect(!permissions.sessionGrantAllowed(offer.grants, "write_file", ext_b_other));
 }
 
 test "B1850 U3: ask reprompt on retarget answered always keeps its fresh offer" {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "workspace");
-    try tmp.dir.createDirPath(std.testing.io, "ext_a");
-    try tmp.dir.createDirPath(std.testing.io, "ext_b");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    const ext_a = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "ext_a");
-    defer alloc.free(ext_a);
-    const ext_b = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "ext_b");
-    defer alloc.free(ext_b);
-    try tmp.dir.symLink(std.testing.io, ext_a, "workspace/link", .{ .is_directory = true });
+    var fx = try ExternalRetargetFixture.init(alloc, &.{});
+    defer fx.deinit(alloc);
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -10201,19 +10213,14 @@ test "B1850 U3: ask reprompt on retarget answered always keeps its fresh offer" 
     defer worker.deinit(alloc);
     var seq = SequencePrompter{ .decisions = &.{ .always, .always } };
     var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
-    input.workspace_root = workspace;
+    input.workspace_root = fx.workspace;
     input.permission_prompter = seq.prompter();
-    const call: ToolCall = .{
-        .id = "b1850-u3-ask-reprompt-always",
-        .name = "write_file",
-        .arguments_json = try arena.print("{{\"path\":\"{s}/link/note.txt\",\"content\":\"x\\n\"}}", .{workspace}),
-    };
+    const call = try fx.writeNoteCall(arena, "b1850-u3-ask-reprompt-always");
 
     const initial = try requestPermissionOutcome(input, arena, call, .ask, &.{});
     try std.testing.expectEqual(@as(usize, 1), seq.calls);
 
-    try tmp.dir.deleteFile(std.testing.io, "workspace/link");
-    try tmp.dir.symLink(std.testing.io, ext_b, "workspace/link", .{ .is_directory = true });
+    try fx.retargetToB();
 
     const recheck = try revalidateLiveActionPermissionOutcome(
         input,
@@ -10228,10 +10235,98 @@ test "B1850 U3: ask reprompt on retarget answered always keeps its fresh offer" 
     try std.testing.expectEqual(ToolPermissionDecision.always, recheck.decision);
     try std.testing.expectEqual(@TypeOf(recheck.human_approval.kind).always, recheck.human_approval.kind);
     const offer = recheck.execution_authority.?.file_mutation.grant_offer.?;
-    const ext_a_other = try std.Io.Dir.path.join(arena, &.{ ext_a, "other.txt" });
-    const ext_b_other = try std.Io.Dir.path.join(arena, &.{ ext_b, "other.txt" });
+    const ext_a_other = try std.Io.Dir.path.join(arena, &.{ fx.ext_a, "other.txt" });
+    const ext_b_other = try std.Io.Dir.path.join(arena, &.{ fx.ext_b, "other.txt" });
     try std.testing.expect(permissions.sessionGrantAllowed(offer.grants, "write_file", ext_b_other));
     try std.testing.expect(!permissions.sessionGrantAllowed(offer.grants, "write_file", ext_a_other));
+}
+
+test "B1796 U1: once on ext_a retargeted to new ext_b file in auto keeps ext_a offer and does not allow ext_b" {
+    const alloc = std.testing.allocator;
+    var fx = try ExternalRetargetFixture.init(alloc, &.{});
+    defer fx.deinit(alloc);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var seq = SequencePrompter{ .decisions = &.{ .once, .deny } };
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = fx.workspace;
+    input.permission_prompter = seq.prompter();
+    const call = try fx.writeNoteCall(arena, "b1796-u1-once-auto-new-file");
+
+    const initial = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+    try std.testing.expectEqual(@as(usize, 1), seq.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.once, initial.decision);
+
+    try fx.retargetToB();
+
+    const auto_recheck = try revalidateLiveActionPermissionOutcome(
+        input,
+        arena,
+        call,
+        .auto,
+        &.{},
+        initial.execution_authority.?,
+        initial.human_approval,
+    );
+    try std.testing.expectEqual(@as(usize, 1), seq.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.once, auto_recheck.decision);
+    const file_auth = auto_recheck.execution_authority.?.file_mutation;
+    const offer = file_auth.grant_offer.?;
+    const ext_a_other = try std.Io.Dir.path.join(arena, &.{ fx.ext_a, "other.txt" });
+    const ext_b_other = try std.Io.Dir.path.join(arena, &.{ fx.ext_b, "other.txt" });
+    try std.testing.expect(permissions.sessionGrantAllowed(offer.grants, "write_file", ext_a_other));
+    try std.testing.expect(!permissions.sessionGrantAllowed(offer.grants, "write_file", ext_b_other));
+    const ext_a_note = try std.Io.Dir.path.join(arena, &.{ fx.ext_a, "note.txt" });
+    const ext_b_note = try std.Io.Dir.path.join(arena, &.{ fx.ext_b, "note.txt" });
+    try std.testing.expect(permissions.sessionGrantAllowed(file_auth.approved_once_grants, "write_file", ext_a_note));
+    try std.testing.expect(!permissions.sessionGrantAllowed(file_auth.approved_once_grants, "write_file", ext_b_note));
+}
+
+test "B1796 U2: once on ext_a retargeted to existing ext_b file cleared by auto classifier keeps ext_a offer" {
+    const alloc = std.testing.allocator;
+    var fx = try ExternalRetargetFixture.init(alloc, &.{"ext_b/note.txt"});
+    defer fx.deinit(alloc);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var clear = FakeAutoClassifier{};
+    var seq = SequencePrompter{ .decisions = &.{ .once, .deny } };
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&clear), FakeAutoClassifier.classify));
+    input.workspace_root = fx.workspace;
+    input.permission_prompter = seq.prompter();
+    const call = try fx.writeNoteCall(arena, "b1796-u2-once-auto-classifier");
+
+    const initial = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+    try std.testing.expectEqual(@as(usize, 1), seq.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.once, initial.decision);
+
+    try fx.retargetToB();
+
+    const auto_recheck = try revalidateLiveActionPermissionOutcome(
+        input,
+        arena,
+        call,
+        .auto,
+        &.{},
+        initial.execution_authority.?,
+        initial.human_approval,
+    );
+    try std.testing.expectEqual(@as(usize, 1), clear.calls);
+    try std.testing.expectEqual(@as(usize, 1), seq.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.once, auto_recheck.decision);
+    const file_auth = auto_recheck.execution_authority.?.file_mutation;
+    const offer = file_auth.grant_offer.?;
+    const ext_a_other = try std.Io.Dir.path.join(arena, &.{ fx.ext_a, "other.txt" });
+    const ext_b_other = try std.Io.Dir.path.join(arena, &.{ fx.ext_b, "other.txt" });
+    try std.testing.expect(permissions.sessionGrantAllowed(offer.grants, "write_file", ext_a_other));
+    try std.testing.expect(!permissions.sessionGrantAllowed(offer.grants, "write_file", ext_b_other));
 }
 
 test "1795_U1: external no-op write under read ask rule keeps once across recheck with exact read grant only" {
