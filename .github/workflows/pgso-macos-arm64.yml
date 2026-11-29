@@ -23,12 +23,11 @@ on:
         description: fx's Google OAuth client secret, built into the binary for plan sign-in
         required: false
   workflow_dispatch:
-  pull_request:
-    paths:
-      - scripts/pgso/**
-      - "!scripts/pgso/corpus.json"
-      - .github/actions/setup-pgso/**
-      - .github/workflows/pgso-macos-arm64.yml
+  # Pull requests do not run this qualification: it takes over an hour, and
+  # every stable release runs it. A pull request that changes the PGSO
+  # pipeline runs it with `gh workflow run pgso-macos-arm64.yml --ref <branch>`.
+  schedule:
+    - cron: "43 5 * * *"
 
 # A called workflow evaluates this group with its caller's github context, so
 # github.workflow keeps the Release workflow's call apart from a manual
@@ -78,7 +77,7 @@ jobs:
 
       - name: Build immutable seed artifacts
         env:
-          # Only release runs ask for it; pull_request runs build without it.
+          # Only release runs ask for it; nightly and dispatched runs build without it.
           FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ inputs.embed-google-client-secret && secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET || '' }}
         run: |
           python3 -m scripts.pgso build \
