@@ -580,12 +580,37 @@ test "resume holds the log's last cycle and reprints it" {
     try testing.expect(!state.ctrlo.open and !state.turn_open and state.live.len == 0);
 }
 
-test "the core imports only std" {
-    const source = @embedFile("transcript_window.zig");
+/// The path of the first `@import` call in `source` that does not import
+/// std, as written.
+fn firstImportOtherThanStd(source: []const u8) ?[]const u8 {
     var lines = std.mem.splitScalar(u8, source, '\n');
     while (lines.next()) |line| {
         const at = std.mem.find(u8, line, "@import(\"") orelse continue;
         if (std.mem.find(u8, line, "@embedFile") != null) continue;
-        try testing.expect(std.mem.startsWith(u8, line[at..], "@import(\"std\")"));
+        if (!std.mem.startsWith(u8, line[at..], "@import(\"std\")")) return line[at + "@import(\"".len ..];
+    }
+    return null;
+}
+
+test "the core imports only std" {
+    try testing.expectEqual(@as(?[]const u8, null), firstImportOtherThanStd(@embedFile("transcript_window.zig")));
+}
+
+test "the import check reads a call over several lines and an escaped std" {
+    const over_lines = firstImportOtherThanStd("const other = @import(\n    \"other.zig\",\n);") orelse
+        return error.TestExpectedImport;
+    try testing.expectEqualStrings("other.zig", over_lines);
+    try testing.expectEqual(@as(?[]const u8, null), firstImportOtherThanStd("const also = @import(\"\\x73td\");"));
+}
+
+test "the import check skips an import text in a comment, a string, or a multiline string" {
+    const texts = [_][]const u8{
+        "// const other = @import(\"other.zig\");",
+        "const same = std.mem.eql(u8, \"@import(\", \"other.zig\");",
+        "const help =\n    \\\\@import(\"other.zig\")\n;",
+        "const quote = '\"'; const text = \"@import(\";",
+    };
+    for (texts) |text| {
+        try testing.expectEqual(@as(?[]const u8, null), firstImportOtherThanStd(text));
     }
 }
