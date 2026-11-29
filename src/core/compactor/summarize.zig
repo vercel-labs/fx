@@ -785,7 +785,7 @@ fn turnWork(alloc: Allocator, turn: Prepared, new: []const u8) Allocator.Error![
 fn toolLines(alloc: Allocator, turn: Prepared, written: ledger.Written) Allocator.Error![]const checkpoint.Tool {
     const before = if (turn.continued) |part| part.tools else &.{};
     const lines = try alloc.alloc(checkpoint.Tool, before.len + turn.tools.len);
-    for (lines[0..before.len], before) |*slot, tool| slot.* = .{ .number = tool.number, .line = try alloc.dupe(u8, tool.line), .why = try alloc.dupe(u8, tool.why) };
+    @memcpy(lines[0..before.len], before);
     for (lines[before.len..], turn.tools) |*slot, tool| slot.* = .{ .number = tool.number, .line = try codeLine(alloc, tool), .why = try alloc.dupe(u8, written.tool(tool.number)) };
     return lines;
 }
@@ -2838,24 +2838,31 @@ test "a compaction keeps its own copy of the previous one, which its caller may 
     var entry = "R1 (M1): \"Fix the build\"".*;
     var summary = "The user works on the build.".*;
     var tool_line = "shell make (exit 0)".*;
+    var open_line = "shell make test (exit 1)".*;
+    var open_why = "two tests fail".*;
     const users = [_][]const u8{&user};
     const tools = [_]checkpoint.Tool{.{ .number = 1, .line = &tool_line }};
     const turns = [_]checkpoint.Turn{.{ .number = 1, .users = &users, .final = &final, .first_tool = 1, .last_tool = 1, .tools = &tools }};
     const entries = [_]checkpoint.Entry{.{ .id = "R1", .text = &entry }};
+    // The turn it left in progress goes on in the first new turn, which
+    // lists its tool line first.
+    const open_tools = [_]checkpoint.Tool{.{ .number = 2, .line = &open_line, .why = &open_why }};
     // Without a store the previous compaction is not folded away, so its
     // turns and entries stay in every part.
-    const earlier: Compacted = .{ .entries = &entries, .earlier = &summary, .turns = &turns, .turn_count = 1, .tool_count = 1, .saved = false };
+    const earlier: Compacted = .{ .entries = &entries, .earlier = &summary, .turns = &turns, .open = .{ .first_tool = 2, .last_tool = 2, .tools = &open_tools }, .turn_count = 1, .tool_count = 2, .saved = false };
     var model = FakeModel{};
     defer model.deinit();
     var result = try compact(testing.allocator, .{ .model = "m", .earlier = earlier, .turns = &sample, .max_prompt_tokens = 1 }, model.model(), null);
     defer result.deinit();
-    for ([_][]u8{ &user, &final, &entry, &summary, &tool_line }) |text| @memset(text, 'x');
+    for ([_][]u8{ &user, &final, &entry, &summary, &tool_line, &open_line, &open_why }) |text| @memset(text, 'x');
 
     const kept = result.compacted;
     try testing.expectEqual(@as(usize, 1 + sample.len), kept.turns.len);
     try testing.expectEqualStrings("Fix the build on main.", kept.turns[0].users[0]);
     try testing.expectEqualStrings("Fixed the missing semicolon.", kept.turns[0].final);
     try testing.expectEqualStrings("shell make (exit 0)", kept.turns[0].tools[0].line);
+    try testing.expectEqualStrings("shell make test (exit 1)", kept.turns[1].tools[0].line);
+    try testing.expectEqualStrings("two tests fail", kept.turns[1].tools[0].why);
     try testing.expectEqualStrings("R1 (M1): \"Fix the build\"", kept.entries[0].text);
     try testing.expectEqualStrings("The user works on the build.", kept.earlier);
 }
