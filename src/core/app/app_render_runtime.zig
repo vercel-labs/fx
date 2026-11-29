@@ -2,7 +2,6 @@ const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
 const wait_card = @import("../agent/wait_card.zig");
-const workspace_trust = @import("../workspace_trust/workspace_trust.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const app_lifecycle = @import("app_lifecycle.zig");
@@ -641,6 +640,7 @@ pub fn Runtime(comptime App: type) type {
             var provider_stage: picker_state.ProviderPickerStage = .provider;
             var provider_picker_items: []const []const u8 = &.{};
             var provider_picker_annotations: []const []const u8 = &.{};
+            var provider_picker_detail_lines: []const []const u8 = &.{};
             var provider_picker_index: usize = 0;
             var provider_picker_window_start: usize = 0;
             var provider_picker_anchor: usize = 0;
@@ -669,6 +669,12 @@ pub fn Runtime(comptime App: type) type {
                     },
                     .api_key => {},
                 }
+                provider_picker_detail_lines = provider_picker_runtime.Runtime(App).selectedDetailLines(
+                    app,
+                    picker_query,
+                    &provider_picker_column,
+                    provider_picker_index,
+                );
             }
 
             const completion_rt = input_completion_runtime.CompletionRuntime(App);
@@ -805,6 +811,7 @@ pub fn Runtime(comptime App: type) type {
                 .provider_picker_stage = provider_stage,
                 .provider_picker_completions = provider_picker_items,
                 .provider_picker_annotations = provider_picker_annotations,
+                .provider_picker_detail_lines = provider_picker_detail_lines,
                 .provider_picker_completion_index = provider_picker_index,
                 .provider_picker_completion_window_start = provider_picker_window_start,
                 .provider_picker_completion_anchor = provider_picker_anchor,
@@ -837,6 +844,7 @@ pub fn Runtime(comptime App: type) type {
                     .tools = app.mcp.host_menu_tools,
                     .notes = app.mcp.host_menu_notes,
                     .sign_in_url = app.mcp.hostMenuSignInUrl(),
+                    .marker_phase = shimmer_pos,
                 } else .{},
                 .help_menu = render_input.helpMenuProjection(
                     &app.input_runtime.help_menu,
@@ -870,6 +878,9 @@ pub fn Runtime(comptime App: type) type {
                     .query = agent.session_persistence.session_picker.query(),
                     .now_ms = now_ms,
                     .selection_failure = agent.session_persistence.session_picker.selection_failure,
+                    .opening_id = agent.session_persistence.session_picker_open.openingId(),
+                    .rest_loading = agent.session_persistence.pickerListingRest(),
+                    .marker_phase = shimmer_pos,
                 } else .{},
                 .fork_menu = if (comptime agents.hasAgentField(App, "session_persistence"))
                     app_session_runtime.forkMenuProjection(&agent.session_persistence.fork_menu)
@@ -888,6 +899,7 @@ pub fn Runtime(comptime App: type) type {
                 ),
                 .usage_menu = render_input.usageMenuProjection(
                     &app.input_runtime.usage_menu,
+                    if (app.input_runtime.usage_menu.active) app.input_runtime.edit_state.input.items else "",
                 ),
                 .workspace_menu = if (comptime @hasDecl(App, "workspaceAccess"))
                     render_input.workspaceMenuProjection(
@@ -914,7 +926,6 @@ pub fn Runtime(comptime App: type) type {
                     "",
                 .esc_clear_armed = app.input_runtime.gestures.escapeClearArmed(),
                 .esc_interrupt_armed = app.input_runtime.gestures.escapeInterruptArmed(),
-                .trust_prompt = shownTrustPrompt(app),
                 .question = shownQuestion(app, agent),
                 .wait_card = shownWaitCard(app, agent),
                 .statusline = statusline,
@@ -1516,7 +1527,8 @@ pub fn Runtime(comptime App: type) type {
                     .attempt_invalidations = attempt_invalidations,
                     .pending_tail_rows = if (pending_card) |card| card.row_count else 0,
                 };
-                const fixed_point = try render_engine.frame_fixed_point.solve(
+                const fixed_point = try presentation_shell.solveFrameWithFooterCloseReset(
+                    &app.metrics,
                     FixedPointTranscriptContext(App),
                     &fixed_point_ctx,
                     .{
@@ -1531,6 +1543,8 @@ pub fn Runtime(comptime App: type) type {
                     },
                     FixedPointTranscriptContext(App).prepareCandidate,
                     FixedPointTranscriptContext(App).resolveCandidate,
+                    skillsMenuRefreshPending(app),
+                    &prepared_transcript,
                 );
                 const solved = fixed_point.layout;
                 solved_layout = solved;
@@ -1921,6 +1935,7 @@ pub fn Runtime(comptime App: type) type {
                 );
                 presentation_shell.shimmer_active = frame_ctx.activity_result.painted;
                 presentation_shell.shimmer_is_overlay = frame_ctx.activity_result.overlay;
+                presentation_shell.loading_marker_active = footer_frame.composed.loading_marker_visible;
                 if (scroll_plan.remaining_inline_advance_rows > 0) {
                     presentation_shell.markTranscriptDirty();
                 } else if (!render_requests.hasReason(.transcript)) {
@@ -1932,7 +1947,7 @@ pub fn Runtime(comptime App: type) type {
             }
             return .{
                 .shadow_state = result.state(),
-                .animation_visible = frame_ctx.activity_result.painted,
+                .animation_visible = frame_ctx.activity_result.painted or footer_frame.composed.loading_marker_visible,
                 .yolo_warning_visible = !render_reconciliation.alternate_screen_owns_rendering and
                     footer_frame.composed.danger_status_visible,
                 // The committed pending UI permits adoption even when its preview
@@ -2141,6 +2156,17 @@ pub fn Runtime(comptime App: type) type {
             return false;
         }
 
+        /// `/skills` and `/skills <name>` open the skills menu when the catalog
+        /// refresh they queued lands, so the frame before that shows the plain composer.
+        fn skillsMenuRefreshPending(app: *const App) bool {
+            if (comptime !@hasField(App, "skills")) return false;
+            const pending = app.skills.pending_refresh_action orelse return false;
+            return switch (pending.action) {
+                .list, .show => true,
+                .notice, .startup_notice => false,
+            };
+        }
+
         fn modelMenuActive(app: *const App) bool {
             if (comptime @hasField(App, "model_cache")) return app.model_cache.menu.active;
             return false;
@@ -2172,17 +2198,10 @@ pub fn Runtime(comptime App: type) type {
 
         /// The wait card the agent on screen holds. The open agent list takes
         /// the footer, and `waitCardFor` holds it under the alternate screen,
-        /// so the card returns when either closes. The Folder access screen
-        /// takes the footer ahead of it and the card returns when it closes.
+        /// so the card returns when either closes.
         fn shownWaitCard(app: *const App, agent: *const AppAgent) ?*const wait_card.WaitCardPrompt {
             if (agentsMenuActive(app)) return null;
             return @import("app_agents_runtime.zig").Runtime(App).waitCardFor(app, agent);
-        }
-
-        fn shownTrustPrompt(app: *const App) ?*const workspace_trust.prompt.Prompt {
-            if (comptime !@hasField(App, "trust")) return null;
-            if (app.trust.prompt) |*prompt| return prompt;
-            return null;
         }
 
         fn forkMenuActive(_: *const App, agent: *const AppAgent) bool {
@@ -2207,6 +2226,33 @@ pub fn Runtime(comptime App: type) type {
 
         fn catalogMenuActive(app: *const App) bool {
             return modelMenuActive(app) and !settingsMenuActive(app);
+        }
+
+        pub fn anyMenuOrPickerActive(app: *const App, agent: *const AppAgent) bool {
+            if (comptime @hasField(App, "input_runtime")) {
+                if (comptime @hasDecl(@FieldType(App, "input_runtime"), "hasActiveMenu")) {
+                    if (app.input_runtime.hasActiveMenu()) return true;
+                } else {
+                    if (helpMenuActive(app) or effortMenuActive(app) or settingsMenuActive(app)) return true;
+                }
+            }
+            if (modelMenuActive(app) or
+                skillsMenuActive(app) or
+                sessionMenuActive(app, agent) or
+                forkMenuActive(app, agent) or
+                agentsMenuActive(app))
+            {
+                return true;
+            }
+            if (comptime @hasField(App, "mcp")) {
+                if (app.mcp.host_menu.active) return true;
+            }
+            if (comptime @hasField(App, "auth")) {
+                if (comptime @hasDecl(@FieldType(App, "auth"), "pickerView")) {
+                    if (app.auth.pickerView().active) return true;
+                }
+            }
+            return false;
         }
 
         fn activityProjection(app: *const App) activity_runtime.ActivityProjection {

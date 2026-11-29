@@ -3080,6 +3080,22 @@ const SubagentApprovalCheck = struct {
     }
 };
 
+/// Checks a subagent's waiting call under `ctx` as if the parent called it.
+/// Used by `askUnansweredApprovals` in ACP when main's turn ends without
+/// answering (`tests/tla/subagent/ParentApproval.tla` `AskClient`).
+pub fn checkSubagentApprovalCall(
+    ctx: Context,
+    arena: Allocator,
+    agent: []const u8,
+    call: ToolCall,
+) anyerror!?[]const u8 {
+    var approval_check = SubagentApprovalCheck{
+        .runtime = ctx,
+        .agent = agent,
+    };
+    return SubagentApprovalCheck.check(&approval_check, arena, call);
+}
+
 fn executeSubagentProvider(
     raw_context: ?*anyopaque,
     arena: Allocator,
@@ -4126,6 +4142,91 @@ test "a workspace call of unsupported bash hints the visible shell tool unless b
     }, .ordinary, true);
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, registered_bash.status);
     try std.testing.expectEqualStrings("Unsupported tool: bash", registered_bash.model_output);
+}
+
+test "context-off dispatch hints shell for unknown bash and reports unknown foo while keeping unselected MCP in toolbox" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var mcp_fixture: u8 = 0;
+    const mcp_ops = struct {
+        fn callTool(
+            _: *anyopaque,
+            alloc: Allocator,
+            _: []const u8,
+            _: []const u8,
+            _: usize,
+            _: tool_mcp_runtime.CallOptions,
+        ) anyerror!?tool_mcp_runtime.CallResult {
+            return .{ .model_output = try alloc.dupe(u8, "mcp ok") };
+        }
+    };
+    var install_tool = test_builtin_tools.install_skill;
+    install_tool.call = registryOwnedInstallSkillCall;
+    const tools = [_]tool_dispatch.Tool{ test_builtin_tools.shell, install_tool };
+    var rt = TestRuntime{
+        .tool_registry = .{ .tools = &tools },
+        .mcp_ctx = @ptrCast(&mcp_fixture),
+        .mcp_call_tool = mcp_ops.callTool,
+    };
+    defer rt.deinit(std.testing.allocator);
+
+    const bash_result = try executeToolCallAuthorized(rt.context(), .{
+        .call_allocator = arena,
+        .result_allocator = arena,
+        .call = .{ .id = "bash-call", .name = "bash", .arguments_json = "{\"command\":\"echo hi\"}" },
+        .authority = .ordinary,
+        .session_grants = &.{},
+        .advertised_dynamic_tool_names = &.{},
+        .max_tool_result_bytes = 64 * 1024,
+        .classification_complete = false,
+        .toolbox_behind = &.{"install_skill"},
+    });
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, bash_result.status);
+    try std.testing.expectEqualStrings("Unsupported tool: bash. Use shell instead.", bash_result.model_output);
+
+    const foo_result = try executeToolCallAuthorized(rt.context(), .{
+        .call_allocator = arena,
+        .result_allocator = arena,
+        .call = .{ .id = "foo-call", .name = "foo", .arguments_json = "{}" },
+        .authority = .ordinary,
+        .session_grants = &.{},
+        .advertised_dynamic_tool_names = &.{},
+        .max_tool_result_bytes = 64 * 1024,
+        .classification_complete = false,
+        .toolbox_behind = &.{"install_skill"},
+    });
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, foo_result.status);
+    try std.testing.expectEqualStrings("Unsupported tool: foo", foo_result.model_output);
+
+    const mcp_result = try executeToolCallAuthorized(rt.context(), .{
+        .call_allocator = arena,
+        .result_allocator = arena,
+        .call = .{ .id = "mcp-call", .name = "mcp_other", .arguments_json = "{}" },
+        .authority = .ordinary,
+        .session_grants = &.{},
+        .advertised_dynamic_tool_names = &.{},
+        .max_tool_result_bytes = 64 * 1024,
+        .classification_complete = false,
+        .toolbox_behind = &.{"install_skill"},
+    });
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, mcp_result.status);
+    try expectContains(mcp_result.model_output, "mcp_other is not one of the tools in this request. Open it with toolbox");
+
+    const behind_result = try executeToolCallAuthorized(rt.context(), .{
+        .call_allocator = arena,
+        .result_allocator = arena,
+        .call = .{ .id = "behind-call", .name = "install_skill", .arguments_json = "{\"source\":\"/tmp/skills\",\"skill\":\"workflow\"}" },
+        .authority = .ordinary,
+        .session_grants = &.{},
+        .advertised_dynamic_tool_names = &.{},
+        .max_tool_result_bytes = 64 * 1024,
+        .classification_complete = false,
+        .toolbox_behind = &.{"install_skill"},
+    });
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, behind_result.status);
+    try std.testing.expectEqualStrings("registry-owned install_skill", behind_result.model_output);
 }
 
 fn registryOwnedWebFetchCall(
@@ -5855,7 +5956,7 @@ test "web_fetch exact session grant authorizes only matching canonical domain" {
     const arena = arena_state.allocator();
 
     const grants = [_]PermissionGrant{
-        .{ .tool_name = @constCast("web_fetch"), .target_path = @constCast("domain:example.com") },
+        .{ .tool_name = @constCast("web_fetch"), .target_path = @constCast("domain:example.com"), .shell_epoch = 0 },
     };
     var ask_rules = [_]types.PermissionRule{
         .{ .permission = @constCast("web_fetch"), .pattern = @constCast("domain:example.com"), .action = .ask },
@@ -8173,7 +8274,7 @@ test "a session grant for skill authorizes a toolbox open of that skill" {
     defer rt.deinit(alloc);
 
     const grants = [_]PermissionGrant{
-        .{ .tool_name = @constCast("skill"), .target_path = @constCast("workflow") },
+        .{ .tool_name = @constCast("skill"), .target_path = @constCast("workflow"), .shell_epoch = 0 },
     };
 
     const decision = (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena_state.allocator(), .{
@@ -9354,8 +9455,8 @@ const mcp_call_wire = @import("../mcp_host/mcp_call_wire.zig");
 
 test "a command's fx mcp call is checked against the approvals its tool call began with" {
     if (comptime !mcp_call_capability.supported) return error.SkipZigTest;
-    const echo = [_]PermissionGrant{.{ .tool_name = @constCast("mcp_fixture_echo"), .target_path = @constCast("mcp_fixture_echo") }};
-    const other = [_]PermissionGrant{.{ .tool_name = @constCast("mcp_fixture_other"), .target_path = @constCast("mcp_fixture_other") }};
+    const echo = [_]PermissionGrant{.{ .tool_name = @constCast("mcp_fixture_echo"), .target_path = @constCast("mcp_fixture_echo"), .shell_epoch = 0 }};
+    const other = [_]PermissionGrant{.{ .tool_name = @constCast("mcp_fixture_other"), .target_path = @constCast("mcp_fixture_other"), .shell_epoch = 0 }};
     var counting = McpFixture.CountingContext{};
     var rt = TestRuntime{
         .tool_registry = bridge_test_registry,
@@ -9394,7 +9495,7 @@ test "a command's fx mcp call is checked against the approvals its tool call beg
 
 test "in auto mode a command's fx mcp call skips the safety check for the approved tool only" {
     if (comptime !mcp_call_capability.supported) return error.SkipZigTest;
-    const echo = [_]PermissionGrant{.{ .tool_name = @constCast("mcp_fixture_echo"), .target_path = @constCast("mcp_fixture_echo") }};
+    const echo = [_]PermissionGrant{.{ .tool_name = @constCast("mcp_fixture_echo"), .target_path = @constCast("mcp_fixture_echo"), .shell_epoch = 0 }};
     var counting = McpFixture.CountingContext{};
     var reviewer = TestAutoReview{};
     var rt = TestRuntime{

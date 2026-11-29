@@ -480,7 +480,7 @@ export type FakeGatewayOptions = {
   // Answers usage GETs (`/v1/report`, `/ai-gateway/usage-report`, ChatGPT's
   // `/backend-api/wham/...`, Grok's `/billing` and `/settings`); see
   // usage-fakes.ts. Null falls through to the routes below.
-  usage?: (url: URL, request: Request) => Response | null;
+  usage?: (url: URL, request: Request) => Response | null | Promise<Response | null>;
   // Response for the /v4/ai/evaluation-model endpoint (TypeSafe Jev through
   // the gateway). Defaults to a clear Jev decision.
   evaluationResponse?: FakeGatewayResponse;
@@ -546,7 +546,7 @@ function serveFakeGateway(
         });
       }
       if (req.method === "GET" && options.usage) {
-        const answer = options.usage(new URL(req.url), req);
+        const answer = await options.usage(new URL(req.url), req);
         if (answer) return answer;
       }
       if (
@@ -683,9 +683,17 @@ export function startUpgradeServer(
   argvLogPath: string,
   options: {
     revision?: string;
+    /** The dev release's build number in dev.json; left out when unset. */
+    build?: number;
     relaunchEnv?: Record<string, string>;
   } = {},
-): { baseUrl: string; setRevision: (revision: string) => void; stop: () => void } {
+): {
+  baseUrl: string;
+  setRevision: (revision: string, build?: number) => void;
+  /** How many times fx has read dev.json. */
+  devChecks: () => number;
+  stop: () => void;
+} {
   const relaunchExports = Object.entries(options.relaunchEnv ?? {})
     .map(([name, value]) => {
       if (!/^[A-Z_][A-Z0-9_]*$/.test(name)) throw new Error(`relaunchEnv name ${name} is not a shell variable name`);
@@ -722,6 +730,8 @@ ${relaunchExports}exec ${shellQuote(FX_BIN)} "$@"
 
   const platform = `${process.platform === "darwin" ? "macos" : "linux"}-${process.arch === "arm64" ? "aarch64" : "x86_64"}`;
   let revision = options.revision ?? "abcdef0123456789abcdef0123456789abcdef01";
+  let build = options.build;
+  let devChecks = 0;
   const stableRevision = revision;
   archiveFor(revision);
   const stableArchiveRoute = `/v9.9.9/fx-${platform}.tar.gz`;
@@ -733,7 +743,8 @@ ${relaunchExports}exec ${shellQuote(FX_BIN)} "$@"
       const devArchiveRoute = `/dev/${revision}/fx-${platform}.tar.gz`;
       if (path === "/latest.txt") return new Response("v9.9.9\n");
       if (path === "/dev.json") {
-        return Response.json({ version: "9.9.9", commit: revision });
+        devChecks += 1;
+        return Response.json(build === undefined ? { version: "9.9.9", commit: revision } : { version: "9.9.9", commit: revision, build });
       }
       if (path === stableArchiveRoute) return new Response(archiveFor(stableRevision).archive);
       if (path === devArchiveRoute) return new Response(archiveFor(revision).archive);
@@ -744,10 +755,12 @@ ${relaunchExports}exec ${shellQuote(FX_BIN)} "$@"
   });
   return {
     baseUrl: `http://127.0.0.1:${server.port}`,
-    setRevision: (next: string) => {
+    setRevision: (next: string, nextBuild?: number) => {
       archiveFor(next);
       revision = next;
+      build = nextBuild;
     },
+    devChecks: () => devChecks,
     stop: () => server.stop(true),
   };
 }
@@ -841,7 +854,6 @@ export class TmuxSession {
     const defaultArgs = [
       ["FX_DISABLE_KEYCHAIN", "1"],
       ["FX_TEST_SKIP_ONBOARDING", "1"],
-      ["FX_TEST_SKIP_WORKSPACE_TRUST", "1"],
       ["FX_SOUND", "0"],
       // fx panics if it makes a network request on the input loop.
       ["FX_TEST_INPUT_LOOP_NETWORK_GUARD", "1"],
@@ -867,7 +879,6 @@ export class TmuxSession {
     const processEnv = {
       ...process.env,
       FX_DISABLE_KEYCHAIN: "1",
-      FX_TEST_SKIP_ONBOARDING: "1",
       FX_SOUND: process.env.FX_SOUND ?? "0",
     };
     for (const key of DEFAULT_UNSET_ENV_KEYS) delete processEnv[key];
@@ -1536,7 +1547,7 @@ export class TmuxSession {
   }
 
   /** Waits for a reply's text and its turn's end together. The text can show before the turn ends, so a test that reads saved state or sends the next prompt waits here, not on the text alone. */
-  async waitForReplyAndTurnEnd(text: string, timeoutMs: number): Promise<string> {
+  async waitForReplyAndTurnEnd(text: string, timeoutMs = 15_000): Promise<string> {
     return this.waitForPane(
       (pane) => pane.includes(text) && turnSettled(pane),
       timeoutMs,

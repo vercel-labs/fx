@@ -10,6 +10,7 @@ const model_provider = @import("../config/model_provider.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const mcp_health = @import("../mcp/health.zig");
 const mode_contract = @import("../modes/mode_contract.zig");
+const host_target = @import("../hosts/target.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
 const permissions = @import("../permissions/permissions.zig");
 const session_codec = @import("../session/session_codec.zig");
@@ -49,6 +50,13 @@ pub const OutputFormat = enum {
 /// command, an unknown or invalid flag, or a missing or bad argument. Work
 /// that fails after the command line is accepted exits 1.
 pub const usage_exit_code: u8 = 2;
+
+/// Process exit status for a command whose terminal hung up: 128 + SIGHUP, the
+/// status a shell reports for a process SIGHUP ended. WASI has no signals, so 1.
+pub const terminal_hung_up_exit_code: u8 = if (host_target.is_wasm)
+    1
+else
+    128 + @as(u8, @intCast(@backingInt(std.posix.SIG.HUP)));
 
 pub const CommandFailureSnapshot = struct {
     kind: []const u8,
@@ -750,7 +758,11 @@ fn countText(alloc: Allocator, count: usize) ![]const u8 {
 
 fn gatewayProviderConnected(auth: auth_runtime.StatusSnapshot) bool {
     const source = auth.active_source orelse return auth.gateway_connected;
-    return auth.gateway_connected or (source != .chatgpt_subscription and source != .grok_subscription and source != .configured);
+    return auth.gateway_connected or (source != .chatgpt_subscription and
+        source != .grok_subscription and
+        source != .gemini_api_key and
+        source != .google_subscription and
+        source != .configured);
 }
 
 fn chatGptProviderConnected(auth: auth_runtime.StatusSnapshot) bool {
@@ -759,6 +771,10 @@ fn chatGptProviderConnected(auth: auth_runtime.StatusSnapshot) bool {
 
 fn grokProviderConnected(auth: auth_runtime.StatusSnapshot) bool {
     return auth.grok_connected or auth.active_source == .grok_subscription;
+}
+
+fn googleProviderConnected(auth: auth_runtime.StatusSnapshot) bool {
+    return auth.google_connected or auth.active_source == .google_subscription or auth.active_source == .gemini_api_key;
 }
 
 fn writeConnectedProvidersText(writer: *std.Io.Writer, auth: auth_runtime.StatusSnapshot) !void {
@@ -775,6 +791,11 @@ fn writeConnectedProvidersText(writer: *std.Io.Writer, auth: auth_runtime.Status
     if (grokProviderConnected(auth)) {
         if (wrote_provider) try writer.writeAll(", Grok");
         if (!wrote_provider) try writer.writeAll("Grok");
+        wrote_provider = true;
+    }
+    if (googleProviderConnected(auth)) {
+        if (wrote_provider) try writer.writeAll(", Google");
+        if (!wrote_provider) try writer.writeAll("Google");
         wrote_provider = true;
     }
     if (!wrote_provider) try writer.writeAll("none");
@@ -1051,7 +1072,10 @@ pub const StatusSnapshot = struct {
     fn writeConnections(self: StatusSnapshot, writer: *std.Io.Writer) !void {
         if (self.provider == .configured and self.auth.active_source == .configured) {
             try writer.writeAll(self.provider.label());
-            if (!gatewayProviderConnected(self.auth) and !chatGptProviderConnected(self.auth) and !grokProviderConnected(self.auth)) return;
+            if (!gatewayProviderConnected(self.auth) and
+                !chatGptProviderConnected(self.auth) and
+                !grokProviderConnected(self.auth) and
+                !googleProviderConnected(self.auth)) return;
             try writer.writeAll(", ");
         }
         try writeConnectedProvidersText(writer, self.auth);
@@ -1122,6 +1146,11 @@ pub const StatusSnapshot = struct {
             if (grokProviderConnected(self.auth)) {
                 if (wrote_provider) try writer.writeByte(',');
                 try std.json.Stringify.value("grok", .{}, writer);
+                wrote_provider = true;
+            }
+            if (googleProviderConnected(self.auth)) {
+                if (wrote_provider) try writer.writeByte(',');
+                try std.json.Stringify.value("google", .{}, writer);
             }
             try writer.writeByte(']');
         }
@@ -1424,6 +1453,7 @@ pub const ModelListSnapshot = struct {
             .gateway => "gateway",
             .codex => provider_catalog.label(.codex),
             .grok => provider_catalog.label(.grok),
+            .google => provider_catalog.label(.google),
             .configured => "configured provider",
         };
     }
@@ -2569,12 +2599,19 @@ pub const UpgradeSnapshot = struct {
                 }
             },
             .up_to_date => {
-                if (std.mem.eql(u8, self.channel, "dev") and self.latest_revision.len > 0) {
-                    try out.writer.print("fx dev {s} is already up to date (", .{shortRevision(self.latest_revision)});
+                // fx refuses an older target, a dev build with a lower build number
+                // or a stable release with a lower version, so the line names the
+                // running build, not the target's.
+                const running_known = self.current_revision.len > 0;
+                const revision = if (running_known) self.current_revision else self.latest_revision;
+                const version = if (running_known) self.current else self.latest;
+                if (std.mem.eql(u8, self.channel, "dev") and revision.len > 0) {
+                    try out.writer.print("fx dev {s} is already up to date (", .{shortRevision(revision)});
+                    try writeVersionWithPrefix(&out.writer, version);
                 } else {
                     try out.writer.writeAll("fx is already up to date (");
+                    try writeVersionWithPrefix(&out.writer, if (self.current.len > 0) self.current else self.latest);
                 }
-                try writeVersionWithPrefix(&out.writer, self.latest);
                 try out.writer.writeAll(")\n");
             },
             .failed => try out.writer.writeAll("upgrade failed\n"),
@@ -2715,7 +2752,6 @@ const DoctorGroup = enum {
             .{ "sessions", .sessions },
             .{ "mcp", .mcp },
             .{ "git", .tools },
-            .{ "trust", .tools },
             .{ "gh", .tools },
             .{ "skills", .tools },
         };
@@ -3334,8 +3370,8 @@ test "doctor's MCP rows say what doctor found for each server it checked" {
 
 test "core permissions snapshot text and json stay stable" {
     const grants = [_]types.PermissionGrant{
-        .{ .tool_name = @constCast("write_file"), .target_path = @constCast("/tmp/workspace/src/app.zig") },
-        .{ .tool_name = @constCast("run_command"), .target_path = @constCast("/tmp/workspace::npm test") },
+        .{ .tool_name = @constCast("write_file"), .target_path = @constCast("/tmp/workspace/src/app.zig"), .shell_epoch = 0 },
+        .{ .tool_name = @constCast("run_command"), .target_path = @constCast("/tmp/workspace::npm test"), .shell_epoch = 0 },
     };
     const rules = [_]types.PermissionRule{
         .{ .permission = @constCast("edit"), .pattern = @constCast("src/*"), .action = .allow },
@@ -4374,7 +4410,16 @@ test "core upgrade snapshot renders errors and statuses" {
 
     const up_to_date_text = try up_to_date.renderText(std.testing.allocator);
     defer std.testing.allocator.free(up_to_date_text);
-    try std.testing.expectEqualStrings("fx is already up to date (v0.2.10)\n", up_to_date_text);
+    try std.testing.expectEqualStrings("fx is already up to date (v0.2.9)\n", up_to_date_text);
+
+    // A refused older stable release names the running version.
+    const older_text = try (UpgradeSnapshot{
+        .current = "0.0.2",
+        .latest = "0.0.1",
+        .status = .up_to_date,
+    }).renderText(std.testing.allocator);
+    defer std.testing.allocator.free(older_text);
+    try std.testing.expectEqualStrings("fx is already up to date (v0.0.2)\n", older_text);
 
     const failed_text = try (UpgradeSnapshot{
         .current = "0.2.9",
@@ -4417,6 +4462,22 @@ test "core upgrade snapshot identifies dev revisions" {
         "{\"kind\":\"upgrade\",\"current\":\"0.3.66\",\"latest\":\"0.3.66\",\"channel\":\"dev\",\"current_channel\":\"stable\",\"current_revision\":\"111111111111\",\"latest_revision\":\"abcdef0123456789abcdef0123456789abcdef01\",\"status\":\"upgraded\"}",
         json,
     );
+}
+
+test "core upgrade snapshot names the running dev build when an older one is refused" {
+    const snapshot = UpgradeSnapshot{
+        .current = "0.3.67",
+        .latest = "0.3.66",
+        .channel = "dev",
+        .current_channel = "dev",
+        .current_revision = "1e945b009f0123456789abcdef0123456789abcd",
+        .latest_revision = "111111111111",
+        .status = .up_to_date,
+    };
+
+    const text = try snapshot.renderText(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings("fx dev 1e945b009f01 is already up to date (v0.3.67)\n", text);
 }
 
 test "workspace snapshot renders source availability and mutation in text and json" {
@@ -4872,4 +4933,49 @@ test "oneOffHeaderMessageStyled uses adaptive bold brand without help hint" {
     defer alloc.free(expected_plain);
     try std.testing.expectEqualStrings(expected_plain, plain);
     try std.testing.expect(std.mem.findScalar(u8, plain, '\x1b') == null);
+}
+
+test "status omits Vercel AI Gateway when only Google plan or key is connected" {
+    const alloc = std.testing.allocator;
+    const plan_only = StatusSnapshot{
+        .model = "gemini-4-hydrogen",
+        .provider = .google,
+        .auth = .{
+            .active_source = .google_subscription,
+            .gateway_connected = false,
+            .google_connected = true,
+        },
+        .permission_mode = .auto,
+        .workspace_root = "/tmp/fx",
+        .history_turns = 0,
+        .session_permission_grants = 0,
+        .agent_step_limit = 24,
+    };
+    const text = try plan_only.renderText(alloc);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "connected_providers=Google\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "Vercel AI Gateway") == null);
+
+    const json = try plan_only.renderJson(alloc);
+    defer alloc.free(json);
+    try std.testing.expect(std.mem.find(u8, json, "\"connected_providers\":[\"google\"]") != null);
+    try std.testing.expect(std.mem.find(u8, json, "vercel-ai-gateway") == null);
+
+    const configured_and_google = StatusSnapshot{
+        .model = "custom-model",
+        .provider = model_provider.parse("custom").?,
+        .auth = .{
+            .active_source = .configured,
+            .gateway_connected = false,
+            .google_connected = true,
+        },
+        .permission_mode = .auto,
+        .workspace_root = "/tmp/fx",
+        .history_turns = 0,
+        .session_permission_grants = 0,
+        .agent_step_limit = 24,
+    };
+    const configured_text = try configured_and_google.renderText(alloc);
+    defer alloc.free(configured_text);
+    try std.testing.expect(std.mem.find(u8, configured_text, "connected_providers=custom, Google\n") != null);
 }

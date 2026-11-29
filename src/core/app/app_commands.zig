@@ -4,7 +4,6 @@ const agents = @import("../agents/agents.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
-const app_trust_runtime = @import("app_trust_runtime.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const app_bootstrap_runtime = @import("app_bootstrap_runtime.zig");
 const io_mod = @import("../shared/io.zig");
@@ -21,6 +20,8 @@ const change_tracker_mod = @import("../workspace/change_tracker.zig");
 const command_router = @import("../slash_commands/command_router.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const config_runtime = @import("../config/config_runtime.zig");
+const runner = @import("../runner/runner.zig");
+const host_target = @import("../hosts/target.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const editor_state = @import("../input/editor_state.zig");
 const settings_catalog = @import("../config/settings_catalog.zig");
@@ -47,6 +48,22 @@ const worker_runtime = @import("../agent/worker_runtime.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const test_builtin_skills = if (@import("builtin").is_test)
     @import("../../builtins/skills.zig")
+else
+    struct {};
+const test_mcp_contract = if (@import("builtin").is_test)
+    @import("../mcp/mcp_contract.zig")
+else
+    struct {};
+const test_mcp_config = if (@import("builtin").is_test)
+    @import("../mcp_host/config.zig")
+else
+    struct {};
+const test_mcp_host = if (@import("builtin").is_test)
+    @import("../mcp_host/host.zig")
+else
+    struct {};
+const test_tool_dispatch = if (@import("builtin").is_test)
+    @import("../tooling/tool_dispatch.zig")
 else
     struct {};
 
@@ -171,6 +188,62 @@ fn handleShellCommand(app: anytype, rest: []const u8) !void {
         .tone = .neutral,
         .body = "The next command reloads your shell startup files. Remembered command approvals were reset.",
     }, true);
+}
+
+fn handleSandboxCommand(app: anytype, rest: []const u8) !void {
+    if (!std.mem.eql(u8, std.mem.trim(u8, rest, " \t"), "setup")) {
+        try app.writeDomainNotice(.{ .topic = "", .tone = .@"error", .body = "usage: /sandbox setup" }, true);
+        return;
+    }
+    // fx in WebAssembly has no remote runner, so it carries none of the setup code.
+    if (comptime host_target.is_wasm) {
+        try app.writeDomainNotice(.{ .topic = "sandbox", .tone = .neutral, .body = "Remote commands are not available in this build of fx." }, true);
+        return;
+    }
+    const App = @TypeOf(app.*);
+    // The profile is read now, not at startup, so `fx config set` takes effect without a restart.
+    var settings = (if (comptime @hasField(App, "home_dir"))
+        config_runtime.loadMergedSettingsFromHome(app.alloc, app.home_dir, app.workspace_root)
+    else
+        config_runtime.loadMergedSettings(app.alloc, app.workspace_root)) catch {
+        try app.writeDomainNotice(.{
+            .topic = "sandbox",
+            .tone = .@"error",
+            .body = "fx could not read its settings, so /sandbox setup did not run.",
+        }, true);
+        return;
+    };
+    defer settings.deinit(app.alloc);
+    if (!(settings.experimental_sandbox_execution orelse false)) {
+        try app.writeDomainNotice(.{
+            .topic = "sandbox",
+            .tone = .neutral,
+            .body = "Remote commands are off. Turn them on with `fx config set experimental.sandbox_execution true`.",
+        }, true);
+        return;
+    }
+    var arena = std.heap.ArenaAllocator.init(app.alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = if (comptime @hasField(App, "home_dir")) app.home_dir else (io_mod.homeDir() orelse "");
+    const fx_home: ?[]const u8 = if (comptime @hasField(App, "sandbox_policy"))
+        (if (app.sandbox_policy) |p| p.fx_home else try profile_paths.activeRoot(a, if (home.len > 0) home else null))
+    else if (comptime @hasField(App, "home_dir"))
+        try std.Io.Dir.path.join(a, &.{ app.home_dir, profile_paths.root_dir_name })
+    else
+        try profile_paths.activeRoot(a, io_mod.homeDir());
+    const last_destination = if (fx_home) |dir|
+        try runner.readLastRemote(a, dir, home)
+    else
+        null;
+    const fx_bin = if (comptime @hasField(App, "fx_bin")) app.fx_bin else runner.runningBinaryPath(a);
+    const prompt = try runner.setupPrompt(a, .{
+        .fx_bin = fx_bin,
+        .sandbox_team = settings.sandbox_team,
+        .sandbox_project = settings.sandbox_project,
+        .last_destination = last_destination,
+    });
+    try app.submitUserPrompt(prompt);
 }
 
 fn handleWorkspaceCommand(app: anytype, rest: []const u8) !void {
@@ -315,6 +388,7 @@ pub fn Handlers(comptime App: type) type {
                 .show_usage = commandShowUsage,
                 .undo_last = commandUndoLast,
                 .handle_mcp = commandHandleMcp,
+                .trust = commandTrustFolder,
                 .handle_skills = commandHandleSkills,
                 .copy_last = commandCopyLast,
                 .submit_feedback = commandSubmitFeedback,
@@ -330,6 +404,7 @@ pub fn Handlers(comptime App: type) type {
                 .handle_notifications = commandHandleNotifications,
                 .handle_workspace = commandHandleWorkspace,
                 .handle_shell = commandHandleShell,
+                .handle_sandbox = commandHandleSandbox,
                 .show_version = commandShowVersion,
                 .unknown = commandUnknown,
             };
@@ -355,6 +430,11 @@ pub fn Handlers(comptime App: type) type {
             if (comptime !@hasDecl(App, "takeMcpHostNotices")) return;
             // A reload that fails leaves its warning among the notices.
             app.applyMcpHostReload(agent);
+            if (comptime runtime_profile.allows(App, .mcp) and @hasDecl(App, "takeStartupTrustNotice")) {
+                if (try app.takeStartupTrustNotice()) |notice| {
+                    try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = notice }, true);
+                }
+            }
             const notices = app.takeMcpHostNotices();
             defer {
                 for (notices) |n| std.heap.c_allocator.free(n.text);
@@ -844,7 +924,7 @@ pub fn Handlers(comptime App: type) type {
             }, true);
         }
 
-        fn commandShowUsage(ctx: *anyopaque) !void {
+        pub fn commandShowUsage(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime !@hasField(App, "usage_dashboard")) {
                 try app.writeDomainNotice(.{
@@ -854,11 +934,22 @@ pub fn Handlers(comptime App: type) type {
                 }, true);
                 return;
             }
+            const had_active_usage = app.input_runtime.usage_menu.active;
+            if (had_active_usage) {
+                app.shell.render_requests.request(.footer);
+                return;
+            }
             if (comptime @hasField(App, "skills")) app.skills.closeMenu();
             if (comptime @hasField(App, "model_cache")) app.model_cache.closeMenu();
             closeHelpMenuIfPresent(app);
             app.input_runtime.settings_menu.close();
             closeInlineCommandMenusIfPresent(app);
+            if (comptime @hasDecl(@TypeOf(app.input_runtime), "stashUsageDraft")) {
+                app.input_runtime.stashUsageDraft();
+            }
+            errdefer if (comptime @hasDecl(@TypeOf(app.input_runtime), "restoreUsageDraft")) {
+                _ = app.input_runtime.restoreUsageDraft(app.alloc);
+            };
             var label_buf: usage_host.LabelBuffer = undefined;
             if (usage_host.credential(&app.auth, &label_buf)) |credential| {
                 app.usage_dashboard.open(credential);
@@ -874,7 +965,7 @@ pub fn Handlers(comptime App: type) type {
             if (app.input_runtime.usage_menu.setPeriod(period)) app.shell.render_requests.request(.footer);
         }
 
-        /// `r`: fetches unless a fetch is already running, then redraws.
+        /// `ctrl+r`: fetches unless a fetch is already running, then redraws.
         pub fn reloadUsageMenu(app: *App, period: usage.Period) !void {
             if (comptime !@hasField(App, "usage_dashboard")) return;
             _ = period;
@@ -898,9 +989,17 @@ pub fn Handlers(comptime App: type) type {
             return true;
         }
 
-        pub fn closeUsageMenu(app: *App) void {
-            app.input_runtime.usage_menu.close();
+        pub fn closeUsageMenu(app: *App, reason: []const u8) void {
+            const closed = if (comptime @hasDecl(@TypeOf(app.input_runtime), "closeUsageMenuClearingQuery"))
+                app.input_runtime.closeUsageMenuClearingQuery(app.alloc, reason)
+            else blk: {
+                const was_active = app.input_runtime.usage_menu.active;
+                app.input_runtime.usage_menu.close();
+                break :blk was_active;
+            };
+            if (!closed) return;
             if (comptime @hasField(App, "usage_dashboard")) app.usage_dashboard.close();
+            app.shell.render_requests.request(.footer);
         }
 
         fn installUsageSnapshot(app: *App) !void {
@@ -909,7 +1008,11 @@ pub fn Handlers(comptime App: type) type {
             const generation = app.usage_dashboard.generationCount();
             const snapshot = try app.usage_dashboard.snapshot(app.alloc);
             const menu = &app.input_runtime.usage_menu;
-            if (menu.active) menu.replace(snapshot, generation) else menu.open(snapshot, generation);
+            const query = if (comptime @hasField(@TypeOf(app.input_runtime), "edit_state"))
+                app.input_runtime.edit_state.input.items
+            else
+                "";
+            if (menu.active) menu.replace(snapshot, generation, query) else menu.open(snapshot, generation);
             app.shell.render_requests.request(.footer);
         }
 
@@ -983,6 +1086,20 @@ pub fn Handlers(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
+        fn commandTrustFolder(ctx: *anyopaque) !void {
+            const app: *App = @ptrCast(@alignCast(ctx));
+            if (comptime !runtime_profile.allows(App, .mcp)) {
+                try app.writeDomainNotice(.{
+                    .topic = "mcp",
+                    .tone = .warning,
+                    .body = "MCP servers are unavailable in this host; the embedding app provides MCP tools.",
+                }, true);
+                return;
+            }
+            if (comptime !@hasField(App, "mcp")) return;
+            try app_mcp_runtime.trustFolder(app);
+        }
+
         noinline fn commandHandleSkills(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime !runtime_profile.allows(App, .skills)) {
@@ -1032,9 +1149,6 @@ pub fn Handlers(comptime App: type) type {
                         "Skills could not be refreshed. The previous catalog was not shown as current.",
                 }, true);
                 return;
-            }
-            if (comptime @hasField(App, "trust")) {
-                try app_trust_runtime.Runtime(App).refreshFacts(app);
             }
             switch (ready.action) {
                 .startup_notice => try app_bootstrap_runtime.Runtime(App).writeSkillDiagnosticsNotice(app, agent),
@@ -1232,7 +1346,7 @@ pub fn Handlers(comptime App: type) type {
             const InputRuntime = @TypeOf(app.input_runtime);
             if (comptime @hasField(InputRuntime, "statusline_menu")) app.input_runtime.statusline_menu.close();
             if (comptime @hasField(InputRuntime, "info_panel")) app.input_runtime.info_panel.close();
-            if (comptime @hasField(InputRuntime, "usage_menu")) closeUsageMenu(app);
+            if (comptime @hasField(InputRuntime, "usage_menu")) closeUsageMenu(app, "command_menu_opened");
             if (comptime @hasField(InputRuntime, "workspace_menu")) app.input_runtime.workspace_menu.close();
             if (comptime @hasDecl(InputRuntime, "cancelEffortMenu")) _ = app.input_runtime.cancelEffortMenu(app.alloc, "command_menu_opened");
         }
@@ -1474,6 +1588,11 @@ pub fn Handlers(comptime App: type) type {
         fn commandHandleShell(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             try handleShellCommand(app, rest);
+        }
+
+        fn commandHandleSandbox(ctx: *anyopaque, rest: []const u8) !void {
+            const app: *App = @ptrCast(@alignCast(ctx));
+            try handleSandboxCommand(app, rest);
         }
 
         fn commandHandleWorkspace(ctx: *anyopaque, rest: []const u8) !void {
@@ -1956,6 +2075,7 @@ pub fn settingsCatalogSnapshot(app: anytype) settings_catalog.Snapshot {
     if (comptime @hasField(App, "statusline_context")) snapshot.statusline_context = app.statusline_context;
     if (comptime @hasField(App, "statusline_session")) snapshot.statusline_session = app.statusline_session;
     if (comptime @hasField(App, "session_title_generation")) snapshot.session_titles = app.session_title_generation;
+    if (comptime @hasField(App, "rex_session_rename_enabled")) snapshot.rex_session_rename = app.rex_session_rename_enabled;
     if (comptime @hasField(App, "workspace_identity")) snapshot.statusline_workspace = app.workspace_identity.enabled;
     if (comptime @hasField(App, "prompt_history")) snapshot.prompt_history = app.prompt_history.enabled;
     if (comptime @hasDecl(App, "notificationPreferences")) {
@@ -2094,6 +2214,24 @@ pub fn applySettingsCatalogChange(app: anytype, change: settings_catalog.Change)
         .permission_mode => try session_commands.Commands(@TypeOf(app.*)).handlePermissions(app, agents.screenAgentOf(app), change.value),
         .sound_level => try handleNotificationsCommand(app, change.value),
         .prompt_history => try session_commands.Commands(@TypeOf(app.*)).handleHistory(app, change.value),
+        .rex_session_rename => {
+            const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
+            const ChangeApp = @TypeOf(app.*);
+            const current = if (comptime @hasField(ChangeApp, "rex_session_rename_enabled"))
+                app.rex_session_rename_enabled
+            else
+                true;
+            const runtime_changed = enabled != current;
+            if (comptime @hasField(ChangeApp, "rex_session_rename_enabled")) {
+                if (runtime_changed) app.rex_session_rename_enabled = enabled;
+            }
+            try persistUserPreferences(
+                app,
+                "Rex session names",
+                .{ .rex_session_rename = enabled },
+                runtime_changed,
+            );
+        },
     }
 }
 
@@ -2881,4 +3019,362 @@ test "/version command writes dev build label and omits unresolved revision" {
     try expectVersionCommandBody(.dev, "f1862c5061f5", "0.0.17-f1862c5 (dev)");
     try expectVersionCommandBody(.dev, "unknown", "0.0.17 (dev)");
     try expectVersionCommandBody(.dev, "", "0.0.17 (dev)");
+}
+
+test "/trust writes unavailable warning notice when MCP capability is disabled" {
+    const WasmTrustApp = struct {
+        pub const host_profile = runtime_profile.wasm;
+
+        alloc: std.mem.Allocator,
+        notice_topic: ?[]const u8 = null,
+        notice_tone: ?types.NoticeTone = null,
+        notice_body: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            self.notice_body.deinit(self.alloc);
+        }
+
+        fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+            self.notice_topic = notice.topic;
+            self.notice_tone = notice.tone;
+            try self.notice_body.appendSlice(self.alloc, notice.body);
+        }
+    };
+
+    var app = WasmTrustApp{ .alloc = std.testing.allocator };
+    defer app.deinit();
+
+    try Handlers(WasmTrustApp).commandTrustFolder(@ptrCast(&app));
+
+    try std.testing.expectEqualStrings("mcp", app.notice_topic.?);
+    try std.testing.expectEqual(types.NoticeTone.warning, app.notice_tone.?);
+    try std.testing.expectEqualStrings(
+        "MCP servers are unavailable in this host; the embedding app provides MCP tools.",
+        app.notice_body.items,
+    );
+}
+
+test "collectMcpHostFacts emits startup trust notice once with empty topic when MCP is allowed" {
+    const FakeApp = struct {
+        alloc: std.mem.Allocator,
+        main_agent: struct {} = .{},
+        pending_trust: ?[]const u8 = app_mcp_runtime.startup_trust_notice,
+        notices_written: usize = 0,
+        last_topic: ?[]const u8 = null,
+        last_tone: ?types.NoticeTone = null,
+        last_body: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            self.last_body.deinit(self.alloc);
+        }
+
+        pub fn takeMcpHostNotices(_: *@This()) []app_mcp_runtime.State.HostNotice {
+            return &.{};
+        }
+
+        pub fn applyMcpHostReload(_: *@This(), _: anytype) void {}
+
+        pub fn takeStartupTrustNotice(self: *@This()) std.mem.Allocator.Error!?[]const u8 {
+            const out = self.pending_trust;
+            self.pending_trust = null;
+            return out;
+        }
+
+        pub fn refreshMcpCompletion(_: *@This()) void {}
+        pub fn refreshMcpHostMenu(_: *@This()) void {}
+        pub fn refreshMcpHostStatus(_: *@This()) void {}
+
+        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+            self.notices_written += 1;
+            self.last_topic = notice.topic;
+            self.last_tone = notice.tone;
+            self.last_body.clearRetainingCapacity();
+            try self.last_body.appendSlice(self.alloc, notice.body);
+        }
+    };
+
+    var app = FakeApp{ .alloc = std.testing.allocator };
+    defer app.deinit();
+
+    try Handlers(FakeApp).collectMcpHostFacts(&app, &app.main_agent);
+    try std.testing.expectEqual(@as(usize, 1), app.notices_written);
+    try std.testing.expectEqualStrings("", app.last_topic.?);
+    try std.testing.expectEqual(types.NoticeTone.neutral, app.last_tone.?);
+    try std.testing.expectEqualStrings(
+        "This repo contains .mcp.json – it's ignored until you trust this folder. Run /trust.",
+        app.last_body.items,
+    );
+
+    try Handlers(FakeApp).collectMcpHostFacts(&app, &app.main_agent);
+    try std.testing.expectEqual(@as(usize, 1), app.notices_written);
+}
+
+test "trustFolder reloads host and writes neutral notice on success, and warning notice on failure" {
+    const FakeApp = struct {
+        alloc: std.mem.Allocator,
+        workspace_root: []const u8 = "/tmp/workspace",
+        mcp: app_mcp_runtime.State = .{},
+        reloaded: usize = 0,
+        notice_topic: ?[]const u8 = null,
+        notice_tone: ?types.NoticeTone = null,
+        notice_body: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            self.mcp.deinit();
+            self.notice_body.deinit(self.alloc);
+        }
+
+        pub fn screenAgent(self: *@This()) *@This() {
+            return self;
+        }
+
+        pub fn applyMcpHostReload(self: *@This(), _: *@This()) void {
+            if (self.mcp.takeHostReload()) self.reloaded += 1;
+        }
+
+        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+            self.notice_topic = notice.topic;
+            self.notice_tone = notice.tone;
+            self.notice_body.clearRetainingCapacity();
+            try self.notice_body.appendSlice(self.alloc, notice.body);
+        }
+    };
+
+    var app = FakeApp{ .alloc = std.testing.allocator };
+    defer app.deinit();
+
+    try app_mcp_runtime.trustFolderWithAttempt(&app, .{ .outcome = .unchanged });
+    try std.testing.expectEqual(@as(usize, 1), app.reloaded);
+    try std.testing.expectEqualStrings("mcp", app.notice_topic.?);
+    try std.testing.expectEqual(types.NoticeTone.neutral, app.notice_tone.?);
+    try std.testing.expectEqualStrings(
+        "Trusted this folder. fx starts the servers in its .mcp.json now, and servers added later when fx next starts.",
+        app.notice_body.items,
+    );
+
+    try app_mcp_runtime.trustFolderWithAttempt(&app, .{ .failure = .{ .err = error.AccessDenied } });
+    try std.testing.expectEqual(@as(usize, 1), app.reloaded);
+    try std.testing.expectEqualStrings("mcp", app.notice_topic.?);
+    try std.testing.expectEqual(types.NoticeTone.warning, app.notice_tone.?);
+    try std.testing.expectEqualStrings(
+        "Couldn't trust this folder: permission denied. Check that ~/.fx/settings.json is writable, then run /trust again.",
+        app.notice_body.items,
+    );
+
+    try app_mcp_runtime.writeTrustRefusal(&app, .special_folder);
+    try std.testing.expectEqual(@as(usize, 1), app.reloaded);
+    try std.testing.expectEqualStrings("mcp", app.notice_topic.?);
+    try std.testing.expectEqual(types.NoticeTone.neutral, app.notice_tone.?);
+    try std.testing.expectEqualStrings(
+        "fx doesn't trust this folder as a whole. Approve one server with /mcp approve NAME.",
+        app.notice_body.items,
+    );
+
+    try app_mcp_runtime.writeTrustRefusal(&app, .no_servers);
+    try std.testing.expectEqual(@as(usize, 1), app.reloaded);
+    try std.testing.expectEqualStrings("mcp", app.notice_topic.?);
+    try std.testing.expectEqual(types.NoticeTone.neutral, app.notice_tone.?);
+    try std.testing.expectEqualStrings(
+        "This folder's .mcp.json has no servers to trust.",
+        app.notice_body.items,
+    );
+}
+
+test "trustRefusal blocks root, home parents, and profile folders, and requires a workspace server" {
+    const ws_only = [_]test_mcp_config.Server{testServer(.workspace, .waiting_for_approval)};
+    const profile_only = [_]test_mcp_config.Server{testServer(.profile, null)};
+    const home = "/Users/example";
+    const profile = "/Users/example/.fx";
+
+    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/", home, profile, &ws_only).?);
+    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("///", home, profile, &ws_only).?);
+    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/Users", home, profile, &ws_only).?);
+    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/Users/", "/Users/example/", profile, &ws_only).?);
+    try std.testing.expectEqual(@as(?app_mcp_runtime.TrustRefusal, null), app_mcp_runtime.trustRefusal("/Users/example", home, profile, &ws_only));
+    try std.testing.expectEqual(@as(?app_mcp_runtime.TrustRefusal, null), app_mcp_runtime.trustRefusal("/Users/example/", home, profile, &ws_only));
+    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/Users/example/.fx", home, profile, &ws_only).?);
+    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/Users/example/.fx/x", home, profile, &ws_only).?);
+    try std.testing.expectEqual(@as(?app_mcp_runtime.TrustRefusal, null), app_mcp_runtime.trustRefusal("/Users/example2", home, profile, &ws_only));
+    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.no_servers, app_mcp_runtime.trustRefusal("/Users/example/repo", home, profile, &profile_only).?);
+    try std.testing.expectEqual(@as(?app_mcp_runtime.TrustRefusal, null), app_mcp_runtime.trustRefusal("/Users/example/repo", home, profile, &ws_only));
+}
+
+fn testServer(source: test_mcp_contract.ConfigSource, held: ?test_mcp_config.Held) test_mcp_config.Server {
+    return .{
+        .name = "s",
+        .source = source,
+        .scope = if (source == .workspace) .workspace else .profile,
+        .transport = .stdio,
+        .url = null,
+        .command = "node",
+        .callback_port = null,
+        .held = held,
+    };
+}
+
+test "needsTrustLine returns true only when a workspace server is waiting for approval" {
+    const empty: []const test_mcp_config.Server = &.{};
+    try std.testing.expect(!app_mcp_runtime.needsTrustLine(empty));
+
+    const only_profile = [_]test_mcp_config.Server{
+        testServer(.profile, null),
+        testServer(.profile, .waiting_for_approval),
+    };
+    try std.testing.expect(!app_mcp_runtime.needsTrustLine(&only_profile));
+
+    const approved_and_rejected = [_]test_mcp_config.Server{
+        testServer(.workspace, null),
+        testServer(.workspace, .rejected),
+        testServer(.workspace, .disabled),
+    };
+    try std.testing.expect(!app_mcp_runtime.needsTrustLine(&approved_and_rejected));
+
+    const one_pending = [_]test_mcp_config.Server{
+        testServer(.profile, null),
+        testServer(.workspace, .rejected),
+        testServer(.workspace, .waiting_for_approval),
+    };
+    try std.testing.expect(app_mcp_runtime.needsTrustLine(&one_pending));
+}
+
+test "takeStartupTrustNotice emits once on first load and never repeats on reloads" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(root);
+
+    const Loader = struct {
+        fn load(a: std.mem.Allocator, ws: []const u8, builtins: test_tool_dispatch.Registry, extras: test_mcp_host.Extras) anyerror!?*test_mcp_host.Host {
+            _ = extras;
+            var env = std.process.Environ.Map.init(a);
+            defer env.deinit();
+            const configs = [_]test_mcp_contract.McpServerConfig{.{
+                .name = "project",
+                .source = .workspace,
+                .scope = .workspace,
+                .transport = .stdio,
+                .command = "node",
+                .workspace_admission = .pending,
+            }};
+            return try test_mcp_host.Host.create(a, io_mod.getIo(), &configs, &env, .{
+                .client_version = "test",
+                .credentials = .{ .detect = ws },
+                .workspace_root = ws,
+            }, builtins);
+        }
+    };
+
+    const registry: test_tool_dispatch.Registry = .{ .tools = &.{} };
+    var state: app_mcp_runtime.State = .{};
+    defer state.deinit();
+
+    try state.loadHost(Loader.load, alloc, home, root, registry, .{});
+    const first = (try state.takeStartupTrustNotice(alloc, root)) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings(
+        "This repo contains .mcp.json – it's ignored until you trust this folder. Run /trust.",
+        first,
+    );
+    try std.testing.expectEqual(@as(?[]const u8, null), try state.takeStartupTrustNotice(alloc, root));
+
+    state.host_reload_requested.store(true, .release);
+    try std.testing.expect(state.refreshHost(alloc, home, root, registry, .requested));
+    try std.testing.expectEqual(@as(?[]const u8, null), try state.takeStartupTrustNotice(alloc, root));
+}
+
+test "takeStartupTrustNotice stays silent in a special folder" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(root);
+
+    const Loader = struct {
+        fn load(a: std.mem.Allocator, ws: []const u8, builtins: test_tool_dispatch.Registry, extras: test_mcp_host.Extras) anyerror!?*test_mcp_host.Host {
+            _ = extras;
+            var env = std.process.Environ.Map.init(a);
+            defer env.deinit();
+            const configs = [_]test_mcp_contract.McpServerConfig{.{
+                .name = "project",
+                .source = .workspace,
+                .scope = .workspace,
+                .transport = .stdio,
+                .command = "node",
+                .workspace_admission = .pending,
+            }};
+            return try test_mcp_host.Host.create(a, io_mod.getIo(), &configs, &env, .{
+                .client_version = "test",
+                .credentials = .{ .detect = ws },
+                .workspace_root = ws,
+            }, builtins);
+        }
+    };
+
+    const registry: test_tool_dispatch.Registry = .{ .tools = &.{} };
+    var state: app_mcp_runtime.State = .{};
+    defer state.deinit();
+
+    try state.loadHost(Loader.load, alloc, home, root, registry, .{});
+    try std.testing.expectEqual(@as(?[]const u8, null), try state.takeStartupTrustNotice(alloc, "/"));
+}
+
+test "sandbox setup command builds prompt with live settings, last remote destination, and fx binary path" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/sandbox");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "home/.fx/settings.json",
+        .data = "{\"experimental\":{\"sandbox_execution\":true},\"sandbox_team\":\"acme\",\"sandbox_project\":\"web\"}",
+    });
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "home/.fx/sandbox/config.json",
+        .data = "{\"remote\":{\"backend\":\"vercel\",\"team_id\":\"team_1\",\"team_slug\":\"old-team\",\"project_id\":\"prj_1\",\"project_name\":\"fx-sandbox\",\"user_id\":\"usr_1\",\"confirmed_at\":\"2026-11-28T10:00:00Z\"}}",
+    });
+    const home_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_dir);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+
+    const SandboxSetupFakeApp = struct {
+        alloc: std.mem.Allocator,
+        home_dir: []const u8,
+        workspace_root: []const u8,
+        fx_bin: []const u8 = "/custom/fx",
+        submitted: ?[]u8 = null,
+
+        fn deinit(self: *@This()) void {
+            if (self.submitted) |text| self.alloc.free(text);
+        }
+
+        fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
+
+        fn submitUserPrompt(self: *@This(), text: []const u8) !void {
+            if (self.submitted) |old| self.alloc.free(old);
+            self.submitted = try self.alloc.dupe(u8, text);
+        }
+    };
+
+    var app = SandboxSetupFakeApp{
+        .alloc = alloc,
+        .home_dir = home_dir,
+        .workspace_root = workspace_root,
+    };
+    defer app.deinit();
+
+    try handleSandboxCommand(&app, "setup");
+    const submitted = app.submitted orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.find(u8, submitted, "sandbox_team: acme") != null);
+    try std.testing.expect(std.mem.find(u8, submitted, "sandbox_project: web") != null);
+    try std.testing.expect(std.mem.find(u8, submitted, "Last destination used: old-team / fx-sandbox") != null);
+    try std.testing.expect(std.mem.find(u8, submitted, "/custom/fx config set sandbox_team <slug>") != null);
 }

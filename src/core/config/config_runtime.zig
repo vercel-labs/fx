@@ -11,6 +11,7 @@ const settings_store = @import("settings_store.zig");
 const settings_keys = @import("settings_keys.zig");
 const project_config = @import("../mcp/project_config.zig");
 const model_provider = @import("model_provider.zig");
+const google_gemini_models = @import("../../gateway/google_gemini_models.zig");
 const model_preferences = @import("model_preferences.zig");
 const configured_provider = @import("configured_provider.zig");
 const update_target = @import("../upgrade/update_target.zig");
@@ -81,12 +82,20 @@ pub const Settings = struct {
     /// Optional review-model override for automatic permission review. Owned by
     /// this Settings; freed in deinit. Null keeps the provider's default.
     review_model: ?[]const u8 = null,
+    /// Vercel team slug the remote runner copies a repository into, owned. Null
+    /// leaves the team to the Vercel CLI. Profile-only.
+    sandbox_team: ?[]const u8 = null,
+    /// Vercel project name the remote runner copies a repository into, owned.
+    /// Null uses `fx-sandbox`. Profile-only.
+    sandbox_project: ?[]const u8 = null,
     statusline_context: ?bool = null,
     statusline_session: ?bool = null,
     statusline_workspace: ?bool = null,
     session_titles: ?bool = null,
     /// Ping a waiting Claude conversation's prompt cache so it stays alive.
     cache_warming: ?bool = null,
+    /// Name the Rex session after the chat's title. Profile-only.
+    rex_session_rename: ?bool = null,
     notification_turn_end: ?bool = null,
     notification_attention_required: ?bool = null,
     notification_max: ?bool = null,
@@ -115,6 +124,8 @@ pub const Settings = struct {
         if (self.providers) |*providers| providers.deinit(alloc);
         self.permission_rules.deinit(alloc);
         if (self.review_model) |value| alloc.free(value);
+        if (self.sandbox_team) |value| alloc.free(value);
+        if (self.sandbox_project) |value| alloc.free(value);
         if (self.theme) |value| alloc.free(value);
         if (self.provider_order) |order| {
             for (order) |slug| alloc.free(@constCast(slug));
@@ -177,6 +188,7 @@ pub const ConfigSources = struct {
     statusline_session: ConfigSource = .compiled_default,
     session_titles: ConfigSource = .compiled_default,
     cache_warming: ConfigSource = .compiled_default,
+    rex_session_rename: ConfigSource = .compiled_default,
     notification_turn_end: ConfigSource = .compiled_default,
     notification_attention_required: ConfigSource = .compiled_default,
     notification_max: ConfigSource = .compiled_default,
@@ -244,6 +256,7 @@ pub const ConfigDiagnosticCause = enum {
     invalid_additional_directories,
     invalid_skill_symlink_authorities,
     invalid_ultrafast_mode_override,
+    reserved_provider_id,
 };
 
 pub const ConfigDiagnostic = struct {
@@ -273,6 +286,10 @@ pub const ConfigDiagnostic = struct {
 };
 
 pub fn writeDiagnosticMetadata(writer: *std.Io.Writer, diagnostic: ConfigDiagnostic) !void {
+    if (diagnostic.cause == .reserved_provider_id) {
+        if (diagnostic.setting_key) |warning| try writer.print("; {s}", .{warning});
+        return;
+    }
     if (diagnostic.setting_key) |key| try writer.print("; key={s}", .{key});
     if (diagnostic.recovery_path) |path| try writer.print("; recovery={s}", .{path});
     if (diagnostic.cause == .retired_skill_match_fuzzy) {
@@ -360,9 +377,10 @@ pub const ModelSelectionError = error{
 };
 
 /// Chooses the provider and the model it persists as its preference. A saved
-/// model wins; Gateway falls back to `default_model`; providers without a
-/// built-in default accept `run_model` (--model or FX_MODEL) for this run.
-/// The result borrows from its arguments.
+/// model wins. Gateway falls back to `default_model`, and Google to its fixed
+/// default; `run_model` (--model or FX_MODEL) wins over the Google default for
+/// this run. Codex, Grok, and custom connections have no default and accept
+/// `run_model` only. The result borrows from its arguments.
 pub fn selectProviderModel(
     default_model: []const u8,
     settings: *const Settings,
@@ -374,6 +392,7 @@ pub fn selectProviderModel(
         .gateway => default_model,
         .codex => run_model orelse return error.CodexModelNotSelected,
         .grok => run_model orelse return error.GrokModelNotSelected,
+        .google => run_model orelse google_gemini_models.default_model,
         .configured => run_model orelse return error.ConfiguredModelNotSelected,
     };
     return .{ .provider = provider, .model = model };
@@ -565,33 +584,6 @@ pub fn loadProjectMcpChoicesFromHome(
         &result.diagnostics,
     ) catch return error.InvalidSettingsFormat;
     return result;
-}
-
-/// Reads whether the profile trusts the folder; the caller passes its real path.
-pub fn loadWorkspaceTrustFromHome(
-    alloc: Allocator,
-    home: []const u8,
-    workspace_root: []const u8,
-) !bool {
-    var store = try settings_store.Store.initFromHome(alloc, home, .read_only);
-    defer store.deinit(alloc);
-    var primary = try store.loadPrimary(alloc);
-    defer primary.deinit(alloc);
-    const bytes = switch (primary) {
-        .absent => return false,
-        .valid => |value| value,
-        .invalid => return error.InvalidSettingsFormat,
-        .oversized => return error.SettingsPrimaryTooLarge,
-    };
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidSettingsFormat;
-    const workspaces = parsed.value.object.get("workspaces") orelse return false;
-    if (workspaces != .object) return error.InvalidSettingsFormat;
-    const workspace = workspaces.object.get(normalizeWorkspaceRoot(workspace_root)) orelse return false;
-    if (workspace != .object) return false;
-    const trusted = workspace.object.get(settings_keys.workspace_trusted_key) orelse return false;
-    return trusted == .bool and trusted.bool;
 }
 
 pub fn loadMergedSettingsFromHome(alloc: Allocator, home_dir: []const u8, workspace_root: []const u8) !Settings {
@@ -1052,6 +1044,7 @@ fn updateConfigSources(sources: *ConfigSources, settings: Settings, source: Conf
     if (settings.collapse_tool_calls != null) sources.collapse_tool_calls = source;
     if (settings.session_titles != null) sources.session_titles = source;
     if (settings.cache_warming != null) sources.cache_warming = source;
+    if (settings.rex_session_rename != null) sources.rex_session_rename = source;
     if (settings.prompt_history_enabled != null) sources.prompt_history_enabled = source;
     if (settings.statusline_context != null) sources.statusline_context = source;
     if (settings.statusline_session != null) sources.statusline_session = source;
@@ -1114,6 +1107,9 @@ fn mergeDetailedSettingsLayer(
                 },
             }
         }
+        if (incoming.providers) |providers| {
+            try appendProviderWarnings(alloc, state.diagnostics, diagnostic_layer, providers);
+        }
         if (incoming.takeShortcutProblem()) |key| {
             errdefer alloc.free(key);
             try state.diagnostics.append(alloc, .{
@@ -1126,15 +1122,35 @@ fn mergeDetailedSettingsLayer(
     } else |err| {
         if (err == error.OutOfMemory) return err;
         if (diagnostic_layer == .user and value == .object) {
-            _ = salvageProviderRouting(alloc, state.settings, state.sources, value, if (source == .user_workspace) .profile_workspace else settings_layer, source) catch |salvage_err| switch (salvage_err) {
+            const salvaged = salvageProviderRouting(alloc, state.settings, state.sources, value, if (source == .user_workspace) .profile_workspace else settings_layer, source) catch |salvage_err| switch (salvage_err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.InvalidProviderRouting => return err,
+            };
+            if (salvaged) if (state.settings.providers) |providers| {
+                try appendProviderWarnings(alloc, state.diagnostics, diagnostic_layer, providers);
             };
         }
         if (diagnostic_layer == .user and err == error.InvalidModelValue) state.prompt_history_store_allowed.* = false;
         try state.diagnostics.append(alloc, .{
             .layer = diagnostic_layer,
             .cause = diagnosticCauseForParseError(err),
+        });
+    }
+}
+
+fn appendProviderWarnings(
+    alloc: Allocator,
+    diagnostics: *std.ArrayList(ConfigDiagnostic),
+    layer: ConfigLayer,
+    providers: configured_provider.Registry,
+) Allocator.Error!void {
+    for (providers.warnings) |warning| {
+        const owned = try alloc.dupe(u8, warning);
+        errdefer alloc.free(owned);
+        try diagnostics.append(alloc, .{
+            .layer = layer,
+            .cause = .reserved_provider_id,
+            .setting_key = owned,
         });
     }
 }
@@ -1278,6 +1294,16 @@ pub fn attemptProjectMcpMutation(
     action: project_config.ProjectMcpAction,
 ) CommitAttempt {
     const home = io_mod.homeDir() orelse return .{ .failure = .{ .err = error.HomeNotSet } };
+    return attemptProjectMcpMutationInHome(alloc, home, workspace_root, action);
+}
+
+/// Like attemptProjectMcpMutation, for callers and tests with an explicit home.
+fn attemptProjectMcpMutationInHome(
+    alloc: Allocator,
+    home: []const u8,
+    workspace_root: []const u8,
+    action: project_config.ProjectMcpAction,
+) CommitAttempt {
     var store = settings_store.Store.initFromHome(alloc, home, .writable) catch |err| {
         return .{ .failure = .{ .err = err } };
     };
@@ -1285,25 +1311,6 @@ pub fn attemptProjectMcpMutation(
     const outcome = store.applyProjectMcpMutation(alloc, .{
         .workspace_root = workspace_root,
         .action = action,
-    }) catch |err| return .{ .failure = .{
-        .err = err,
-        .cleanup = store.takeFailureCleanup(),
-    } };
-    return .{ .outcome = outcome };
-}
-
-/// Saves that the profile trusts the folder; the caller passes its real path.
-pub fn attemptWorkspaceTrustInHome(
-    alloc: Allocator,
-    home: []const u8,
-    workspace_root: []const u8,
-) CommitAttempt {
-    var store = settings_store.Store.initFromHome(alloc, home, .writable) catch |err| {
-        return .{ .failure = .{ .err = err } };
-    };
-    defer store.deinit(alloc);
-    const outcome = store.applyWorkspaceTrustMutation(alloc, .{
-        .workspace_root = workspace_root,
     }) catch |err| return .{ .failure = .{
         .err = err,
         .cleanup = store.takeFailureCleanup(),
@@ -1956,6 +1963,18 @@ fn parseProfileOnlyFields(
         }
     }
 
+    if (root.object.get("sandbox_team")) |value| {
+        if (value != .string) return error.InvalidSandboxTeamType;
+        if (!settings_keys.fitsText(.resource_name, value.string)) return error.InvalidSandboxTeamValue;
+        settings.sandbox_team = try alloc.dupe(u8, value.string);
+    }
+
+    if (root.object.get("sandbox_project")) |value| {
+        if (value != .string) return error.InvalidSandboxProjectType;
+        if (!settings_keys.fitsText(.resource_name, value.string)) return error.InvalidSandboxProjectValue;
+        settings.sandbox_project = try alloc.dupe(u8, value.string);
+    }
+
     if (root.object.get("fast_mode")) |fast_mode_value| {
         const value = fast_mode_value;
         if (value != .bool) return error.InvalidFastModeType;
@@ -1994,6 +2013,11 @@ fn parseProfileOnlyFields(
     if (root.object.get("cache_warming")) |value| {
         if (value != .bool) return error.InvalidCacheWarmingType;
         settings.cache_warming = value.bool;
+    }
+
+    if (root.object.get("rex_session_rename")) |value| {
+        if (value != .bool) return error.InvalidRexSessionRenameType;
+        settings.rex_session_rename = value.bool;
     }
 
     if (root.object.get("auto_upgrade")) |auto_upgrade_value| {
@@ -2277,6 +2301,7 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
     if (incoming.collapse_tool_calls) |value| target.collapse_tool_calls = value;
     if (incoming.session_titles) |value| target.session_titles = value;
     if (incoming.cache_warming) |value| target.cache_warming = value;
+    if (incoming.rex_session_rename) |value| target.rex_session_rename = value;
     if (incoming.auto_upgrade) |value| target.auto_upgrade = value;
     if (incoming.update_channel) |value| target.update_channel = value;
     if (incoming.theme) |value| {
@@ -2295,6 +2320,16 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
         if (target.review_model) |old| alloc.free(old);
         target.review_model = value;
         incoming.review_model = null;
+    }
+    if (incoming.sandbox_team) |value| {
+        if (target.sandbox_team) |old| alloc.free(old);
+        target.sandbox_team = value;
+        incoming.sandbox_team = null;
+    }
+    if (incoming.sandbox_project) |value| {
+        if (target.sandbox_project) |old| alloc.free(old);
+        target.sandbox_project = value;
+        incoming.sandbox_project = null;
     }
 
     if (incoming.statusline_context) |value| target.statusline_context = value;
@@ -3116,6 +3151,48 @@ test "invalid skill_symlink_authorities reports a specific diagnostic" {
     try std.testing.expect(found);
 }
 
+test "late reserved custom connection keeps loading sibling connections with a warning" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+    try writeFixtureFile(
+        tmp.dir,
+        "home/.fx/settings.json",
+        \\{"effort":"high","providers":{"google":{"protocol":"openai-chat-completions","base_url":"https://example.com/v1","auth":{"type":"none"}},"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:11434/v1","auth":{"type":"none"}}}}
+        ,
+    );
+
+    var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer detailed.deinit(alloc);
+    try std.testing.expectEqualStrings("high", detailed.settings.effort.?.label());
+    const registry = detailed.settings.providers.?;
+    try std.testing.expectEqual(@as(usize, 1), registry.definitions.len);
+    try std.testing.expect(registry.get("local") != null);
+    try std.testing.expect(registry.get("google") == null);
+
+    var found = false;
+    for (detailed.diagnostics) |diagnostic| {
+        if (diagnostic.layer != .user or diagnostic.cause != .reserved_provider_id) continue;
+        found = true;
+        var buffer: [512]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try writeDiagnosticMetadata(&writer, diagnostic);
+        try std.testing.expect(std.mem.find(
+            u8,
+            writer.buffered(),
+            "providers.google: google is now fx's own provider; rename this connection to keep using it",
+        ) != null);
+    }
+    try std.testing.expect(found);
+}
+
 test "collapse tool calls parses merges and rejects invalid types" {
     var absent = try parseSettingsJson(std.testing.allocator, "{}");
     defer absent.deinit(std.testing.allocator);
@@ -3220,6 +3297,59 @@ test "review_model parses, merges, and yields to FX_REVIEW_MODEL" {
     var result = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
     defer result.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("process/review", result.settings.review_model.?);
+}
+
+test "sandbox_team and sandbox_project parse, merge, and refuse what is not a Vercel name" {
+    const alloc = std.testing.allocator;
+    var absent = try parseSettingsJson(alloc, "{}");
+    defer absent.deinit(alloc);
+    try std.testing.expect(absent.sandbox_team == null and absent.sandbox_project == null);
+
+    var base = try parseSettingsJson(alloc, "{\"sandbox_team\":\"acme\",\"sandbox_project\":\"fx-sandbox\"}");
+    defer base.deinit(alloc);
+    try std.testing.expectEqualStrings("acme", base.sandbox_team.?);
+    try std.testing.expectEqualStrings("fx-sandbox", base.sandbox_project.?);
+
+    var over = try parseSettingsJson(alloc, "{\"sandbox_team\":\"other.team-2_x\"}");
+    defer over.deinit(alloc);
+    try mergeSettings(&base, &over, alloc);
+    try std.testing.expectEqualStrings("other.team-2_x", base.sandbox_team.?);
+    try std.testing.expectEqualStrings("fx-sandbox", base.sandbox_project.?);
+    try std.testing.expect(over.sandbox_team == null);
+
+    try std.testing.expectError(error.InvalidSandboxTeamType, parseSettingsJson(alloc, "{\"sandbox_team\":5}"));
+    try std.testing.expectError(error.InvalidSandboxTeamValue, parseSettingsJson(alloc, "{\"sandbox_team\":\"\"}"));
+    try std.testing.expectError(error.InvalidSandboxTeamValue, parseSettingsJson(alloc, "{\"sandbox_team\":\"a b\"}"));
+    try std.testing.expectError(error.InvalidSandboxTeamValue, parseSettingsJson(alloc, "{\"sandbox_team\":\"acme/evil\"}"));
+    const long_name: []const u8 = &@as([101]u8, @splat('a'));
+    const too_long = try alloc.print("{{\"sandbox_team\":\"{s}\"}}", .{long_name});
+    defer alloc.free(too_long);
+    try std.testing.expectError(error.InvalidSandboxTeamValue, parseSettingsJson(alloc, too_long));
+
+    try std.testing.expectError(error.InvalidSandboxProjectType, parseSettingsJson(alloc, "{\"sandbox_project\":true}"));
+    try std.testing.expectError(error.InvalidSandboxProjectValue, parseSettingsJson(alloc, "{\"sandbox_project\":\"a$b\"}"));
+}
+
+test "sandbox names in a project .fx.json are ignored with the profile-only warning" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"sandbox_team\":\"acme\"}\n");
+    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"sandbox_team\":\"other\",\"sandbox_project\":\"x y\"}\n");
+
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
+    defer std.testing.allocator.free(workspace_root);
+
+    var result = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("acme", result.settings.sandbox_team.?);
+    try std.testing.expect(result.settings.sandbox_project == null);
+    try std.testing.expectEqual(@as(usize, 2), result.diagnostics.len);
+    try expectIgnoredProjectKey(result.diagnostics, "sandbox_team");
+    try expectIgnoredProjectKey(result.diagnostics, "sandbox_project");
 }
 
 test "old renamed groups are not read; status_line and sound are" {
@@ -3912,44 +4042,6 @@ test "user effort preference preserves unrelated workspace override keys" {
     defer parsed.deinit();
     try std.testing.expectEqualStrings("future-tier", parsed.value.object.get("effort").?.string);
     try std.testing.expect((try workspaceOverrideObject(&parsed.value, workspace_root)).get("effort") == null);
-}
-
-test "workspace trust counts only a true boolean for the exact folder" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    try tmp.dir.createDirPath(io_mod.getIo(), "empty-home");
-    try writeFixtureFile(
-        tmp.dir,
-        "home/.fx/settings.json",
-        "{\"workspaces\":{\"/r\":{\"trusted\":true},\"/s\":{\"trusted\":\"yes\"},\"/t\":{}}}",
-    );
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const empty_home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "empty-home");
-    defer alloc.free(empty_home);
-
-    try std.testing.expect(try loadWorkspaceTrustFromHome(alloc, home, "/r"));
-    try std.testing.expect(try loadWorkspaceTrustFromHome(alloc, home, "/r/"));
-    try std.testing.expect(!try loadWorkspaceTrustFromHome(alloc, home, "/s"));
-    try std.testing.expect(!try loadWorkspaceTrustFromHome(alloc, home, "/t"));
-    try std.testing.expect(!try loadWorkspaceTrustFromHome(alloc, home, "/u"));
-    try std.testing.expect(!try loadWorkspaceTrustFromHome(alloc, empty_home, "/r"));
-}
-
-test "a saved workspace trust grant is read back" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-
-    var attempt = attemptWorkspaceTrustInHome(alloc, home, "/r");
-    defer attempt.deinit(alloc);
-    try std.testing.expect(attempt == .outcome);
-    try std.testing.expect(try loadWorkspaceTrustFromHome(alloc, home, "/r"));
 }
 
 test "user fast mode preference writes bool and preserves unrelated keys" {
@@ -5017,6 +5109,13 @@ test "selectProviderModel accepts the run model when the provider has none saved
     try std.testing.expectEqualStrings("default/model", gateway.model);
 }
 
+test "selectProviderModel picks the Google default model when none is saved" {
+    const missing_google = Settings{ .provider = .google };
+    const selection = try selectProviderModel("default/model", &missing_google, null, null);
+    try std.testing.expectEqual(model_provider.ProviderId.google, selection.provider);
+    try std.testing.expectEqualStrings("gemini-4-hydrogen", selection.model);
+}
+
 test "modelNotSelectedMessage names the provider and both ways to recover" {
     const codex = modelNotSelectedMessage(error.CodexModelNotSelected).?;
     try std.testing.expect(std.mem.find(u8, codex, "`fx provider codex`") != null);
@@ -5212,6 +5311,44 @@ test "experimental.workspace_capture is read from the profile only and stays off
     try std.testing.expectEqual(@as(?bool, null), project.experimental_workspace_capture);
     // A value of another type is refused, as for every other switch.
     try std.testing.expectError(error.InvalidExperimentalWorkspaceCaptureType, parseSettingsJson(alloc, "{\"experimental\":{\"workspace_capture\":\"yes\"}}"));
+}
+
+test "attemptProjectMcpMutationInHome approve_all saves enableAllProjectMcpServers for the workspace root" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var rejected = attemptProjectMcpMutationInHome(alloc, home, workspace, .{ .reject = "blocked" });
+    defer rejected.deinit(alloc);
+    try std.testing.expect(rejected == .outcome);
+
+    var approved = attemptProjectMcpMutationInHome(alloc, home, workspace, .approve_all);
+    defer approved.deinit(alloc);
+    try std.testing.expect(approved == .outcome);
+
+    var loaded = try loadProjectMcpChoicesFromHome(alloc, home, workspace);
+    defer loaded.deinit(alloc);
+    try std.testing.expect(loaded.choices.enable_all);
+    try std.testing.expectEqual(@as(usize, 1), loaded.choices.rejected.len);
+    try std.testing.expectEqualStrings("blocked", loaded.choices.rejected[0]);
+
+    const settings_path = try profile_paths.settingsPath(alloc, home);
+    defer alloc.free(settings_path);
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), settings_path, .{});
+    defer file.close(io_mod.getIo());
+    const raw = try io_mod.readFileToEnd(alloc, &file, 64 * 1024);
+    defer alloc.free(raw);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+    defer parsed.deinit();
+    const workspaces = parsed.value.object.get("workspaces").?.object;
+    const entry = workspaces.get(workspace).?.object;
+    try std.testing.expectEqual(true, entry.get(project_config.enable_all_key).?.bool);
 }
 
 test "shortcuts are read from the profile top level only" {

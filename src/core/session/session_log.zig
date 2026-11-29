@@ -1542,12 +1542,7 @@ pub const ConversationTurnBuilder = struct {
     /// The runtime context a turn captured comes right after its user message,
     /// once (D94).
     pub fn setRuntimeContext(self: *ConversationTurnBuilder, messages: []const []const u8) !void {
-        if (self.user == null or self.runtime_context != null or self.steps.items.len != 0 or
-            self.calls.items.len != 0 or self.results.items.len != 0 or self.pending_assistant != null or
-            self.pending_replay != null or self.steering.items.len != 0 or self.context_notes.items.len != 0)
-        {
-            return error.InvalidConversationFrame;
-        }
+        if (!self.holdsOnlyTurnStart() or self.runtime_context != null) return error.InvalidConversationFrame;
         if (messages.len == 0) return error.InvalidConversationFrame;
         self.runtime_context = try types.dupeRuntimeContext(self.alloc, messages);
     }

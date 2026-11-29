@@ -1,0 +1,497 @@
+# sh.fx: fx extensions to the Agent Client Protocol
+
+Status: draft. fx doesn't implement any part of this specification yet. A section that says what it will define is not written yet.
+
+`sh.fx` adds the session features that fx's own clients need to version 1 of the [Agent Client Protocol](https://agentclientprotocol.com) (ACP). It uses only ACP's [extension mechanisms](https://agentclientprotocol.com/protocol/v1/extensibility) and changes no standard message, so a client that knows only ACP works with fx and sees the standard part of each session. A client receives an extension's messages only after fx and the client both advertise the extension in `initialize`.
+
+When ACP has a proposal for a feature, the extension takes the proposal's shape and moves to the standard name once ACP adopts it. A feature that has no proposal yet is a candidate for a new one.
+
+## Conventions
+
+### Names
+
+Every name that `sh.fx` adds starts with `sh.fx`, or with `_sh.fx` for a method or notification. Both prefixes are the fx.sh domain in reverse-DNS order, as ACP's [extension rules](https://agentclientprotocol.com/protocol/v1/extensibility) require:
+
+| Name | Form |
+| --- | --- |
+| Method or notification | `_sh.fx/<area>/<action>`, in snake_case |
+| Capability | `sh.fx/<name>`, in camelCase |
+| `_meta` key | `sh.fx/<name>`, in camelCase |
+
+The area is the part of ACP that a method acts on, such as `session`, and the action is what the method does there. Together they form a name in ACP's own style, so a method that ACP adopts unchanged moves to its standard name when fx drops the `_sh.fx/` prefix. Methods use snake_case like ACP's `session/request_permission`, and keys use camelCase like ACP fields such as `sessionId`.
+
+The `MethodName`, `CapabilityName`, and `MetaKey` types in `sh-fx.schema.json` give each form as a regular expression.
+
+Extra data on a standard ACP message goes in that message's `_meta` object under an `sh.fx/` key. fx never adds a field at the root of a standard type, because ACP reserves those names for its own future versions.
+
+### Changes to an extension
+
+fx and its clients ignore fields they don't know. An extension can therefore gain optional fields in its messages and in its capability object and keep its names.
+
+A change that would break a peer that knows the older shape gets a new capability name, made by adding a version number to the old one, such as `sh.fx/promptDelivery2`. Each method or notification whose shape changes is renamed the same way, such as `_sh.fx/session/steer2`. While clients move, fx can advertise and serve the old and the new names together.
+
+## Capabilities
+
+fx lists each extension it supports in `agentCapabilities._meta` of its `initialize` response. A client lists the extensions it wants in `clientCapabilities._meta` of its `initialize` request. The value of each entry is an object, which stays empty unless the extension defines options for it.
+
+In this exchange, `sh.fx/example` stands for a real capability name:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 0,
+  "method": "initialize",
+  "params": {
+    "protocolVersion": 1,
+    "clientCapabilities": {
+      "_meta": { "sh.fx/example": {} }
+    }
+  }
+}
+```
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 0,
+  "result": {
+    "protocolVersion": 1,
+    "agentCapabilities": {
+      "loadSession": true,
+      "_meta": { "sh.fx/example": {} }
+    }
+  }
+}
+```
+
+After `initialize`, these rules apply to the connection:
+
+- fx sends an extension's notifications and `_meta` keys to a client only when both lists name the extension. Once fx has moved to the new names and the period that accepts the old ones has ended, a client that lists no `sh.fx/` capability receives only standard ACP messages. Until then, fx sends the `libfx/*` names from the table under Names in use today, as it does today.
+- A client calls an extension's methods only when fx's list names the extension. fx answers a method it doesn't support with the JSON-RPC error `-32601`, "Method not found".
+- Each side ignores the names it doesn't know in the other side's list.
+
+Each extension's section defines its capabilities, which `AgentCapabilitiesMeta` and `ClientCapabilitiesMeta` in `sh-fx.schema.json` also list. The steering section defines `sh.fx/promptDelivery` and `sh.fx/hostSteering`, the following section defines `sh.fx/logPosition` and `sh.fx/sessionClients`, the status section defines `sh.fx/sessionState` and `sh.fx/listChanges`, and the subagents section defines `sh.fx/subagentPrompts`. The table in "Keys in use today" names two more that replace fields fx uses today, `sh.fx/hooks` and `sh.fx/hostTools`, which later sections define.
+
+## Extensions
+
+Each extension gets its own section here when it is written.
+
+| Extension | What it adds | ACP proposal it follows |
+| --- | --- | --- |
+| Steering and queued prompts | Input to a running turn, and prompts that wait for the running turn to end | [Prompt delivery](https://github.com/agentclientprotocol/agent-client-protocol/pull/1261), a draft for ACP v2 |
+| Following a session | Several clients on one live session, and catching up after a reconnect | ACP v2's [session setup](https://agentclientprotocol.com/protocol/v2/session-setup), which lets a session be active on several connections, and [Multi-Client Session Attach](https://github.com/agentclientprotocol/agent-client-protocol/pull/533) for the events between clients |
+| Session status and list changes | Whether each session is open and running, and a notification when the list of sessions changes | [`session/status`](https://agentclientprotocol.com/rfds/session-status), in ACP's unstable schema, and [session list extensions](https://github.com/agentclientprotocol/agent-client-protocol/pull/2323) |
+| Subagents | The child sessions that a turn starts | [Subagent Sessions](https://agentclientprotocol.com/rfds/subagents) |
+| Fork and rewind | A new session copied from a point in another, and the removal of the latest turns | [`session/fork`](https://agentclientprotocol.com/rfds/session-fork) for fork, and none for rewind |
+| Turn diff | The combined file changes of one turn | None |
+
+### Steering and queued prompts
+
+This extension follows ACP's [prompt delivery proposal](https://github.com/agentclientprotocol/agent-client-protocol/pull/1261), a draft for ACP v2. The proposal adds a `delivery` field to `session/prompt`, which tells the Agent what to do with a prompt that arrives while a turn runs. ACP v1 has no such field, so fx reads the value from `sh.fx/delivery` in the prompt's `_meta`. When ACP adopts the proposal, clients move the value to the standard field.
+
+fx lists the `sh.fx/promptDelivery` capability with the deliveries it supports:
+
+```json
+{ "sh.fx/promptDelivery": { "steer": {}, "queue": {} } }
+```
+
+A client lists `sh.fx/promptDelivery` to receive the `sh.fx/steerInput` and `sh.fx/steeringDelivery` keys that this section describes.
+
+#### Deliveries
+
+| `sh.fx/delivery` | What fx does with the prompt |
+| --- | --- |
+| `"steer"` | Adds the prompt's text to the running turn |
+| `"queue"` | Holds the prompt and runs it as a turn of its own after the running turn |
+
+For example, this prompt steers the running turn:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "method": "session/prompt",
+  "params": {
+    "sessionId": "sess_abc123",
+    "prompt": [{ "type": "text", "text": "Use the staging database instead." }],
+    "_meta": { "sh.fx/delivery": "steer" }
+  }
+}
+```
+
+These rules apply to both deliveries:
+
+- A prompt that arrives while no turn runs starts a turn right away, whatever its delivery. A prompt that starts a turn may hold any content block that `session/prompt` accepts.
+- A prompt without `sh.fx/delivery` that arrives while a turn runs fails with `-32600`, "Prompt already in progress".
+- fx keeps one order for each session across all of its clients.
+
+#### Steers
+
+- A steer that joins a running turn holds only text content blocks. fx joins their text, which must be 1 byte to 64 KiB long. A steer that joins a running turn with any other block fails with `-32602`, and the client can send the same prompt with `"queue"`.
+- A session holds at most 64 steers and 1 MiB of steer text that no turn has taken yet. A steer past either limit fails with `-32600`, "Steering queue is full".
+- If the model is writing a reply when a steer arrives, fx stops the reply. The turn takes the steer at its next safe point, before its next model request.
+- A steer that arrives between two model requests waits for the turn's next one: after the running tool, or, when the model's reply has ended, the turn goes on with the steer instead of ending.
+- When a turn takes a steer, fx sends a `user_message_chunk` update with the steer's text. Its `_meta` holds `sh.fx/steerInput`, whose `requestId` is the steer's request id.
+
+A steer that arrives while the turn finishes, after its last check for steers, and one that arrives after the turn has stopped taking input, run as the next turn. So does every steer still waiting when the client stops the turn. They run together, before any queued prompt.
+
+The response to a steer arrives when the turn that took it ends. It carries that turn's `stopReason`, and its `_meta` holds `sh.fx/steeringDelivery`:
+
+| `sh.fx/steeringDelivery` | Meaning |
+| --- | --- |
+| `"absorbed"` | The turn that was running took the steer |
+| `"next_turn"` | The turn that was running had stopped taking input, or the client stopped it, so the steer ran in the next turn |
+
+A prompt that starts its own turn, because no turn was running, gets the normal answer of that turn with no delivery result: its `_meta` holds no `sh.fx/steeringDelivery`.
+
+#### Queued prompts
+
+- A queued prompt may hold any content that `session/prompt` accepts.
+- A session holds at most 64 queued prompts. A prompt past the limit fails with `-32600`, "Prompt queue is full".
+- fx starts each queued prompt as a turn of its own when the turn before it ends, in the order it received them. The response to a queued prompt is the response of its own turn.
+
+#### Stopping and withdrawing
+
+- `session/cancel` stops only the running turn. The steers that the turn didn't take and the queued prompts still run after it.
+- A client withdraws a steer or a queued prompt that hasn't run yet with `$/cancel_request` and the prompt's request id. fx answers the prompt with `-32800`, "Request cancelled". A steer that a turn has taken can't be withdrawn.
+- `session/close` answers each steer and queued prompt that hasn't run with `-32800`.
+
+ACP v2's rule for [prompts during active work](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle) differs on one point: there, `session/cancel` also answers the prompts that haven't run with `-32800`. ACP v1 has no such rule. fx revisits this point when it moves to ACP v2.
+
+`tests/tla/acp/AcpPromptDelivery.tla` models these rules, and TLC checks every order of up to five prompts, with one tool call, one stop, and one close, within the bounds of its configs. Its `Today` configs show where fx's ACP path breaks them now, and `tests/tla/drivers/acp/prompt_delivery/driver.ts` runs `fx acp` along the model. The model does not check the caps of 64 steers, 1 MiB of steer text, and 64 queued prompts; the 64 KiB limit on steer text; the `sh.fx/steerInput` update; capability gating; or the host methods.
+
+#### Host steering
+
+A host that keeps the session's journal itself, such as fx's SDK, steers through methods of its own, because each of its steers carries an input id for the journal. fx lists the `sh.fx/hostSteering` capability for these methods, and a host calls them only when fx lists it:
+
+| Method | Params | What it does | Result |
+| --- | --- | --- | --- |
+| `_sh.fx/session/steer` | `sessionId`, `text`, and an optional input `id` | Adds the text to the running turn. The text limits of a steer apply | `null` |
+| `_sh.fx/session/withdraw_steer` | `sessionId` and the input `id` | Takes back a steer that no turn has taken | `{ "result": "withdrawn" }`, or `{ "result": "already_placed" }` when a turn has taken it |
+| `_sh.fx/session/end_turn_for_steer` | `sessionId` | Ends the running turn at its next safe point, so that a steer that can't join it, such as one with images, runs next | `null` |
+| `_sh.fx/session/follow_up` | `sessionId`, the input `id`, and 1 byte to 64 KiB of `text` | Records in the journal a prompt that the host queued behind the running turn. The host runs the prompt itself | `null` |
+
+A `user_message_chunk` update for a host steer carries a `requestId` of `null` in `sh.fx/steerInput`, and the steer's input id as `inputId`.
+
+### Following a session
+
+A session can be open on several connections at once, which ACP v2's [session setup](https://agentclientprotocol.com/protocol/v2/session-setup) allows an Agent to do. A client joins a session that another client runs with ACP's own methods, on a connection to the fx process that runs the session:
+
+- `session/load` replays the whole session, then the updates that the running turn has sent so far, then live updates.
+- `session/resume` sends live updates from that point on. It serves only a client that has every saved turn. Any other client uses `session/load` with its position, as under "Catching up".
+
+Joining needs no capability, so a client that knows only ACP can follow a session.
+
+While the session is open on another connection, fx keeps the session's `cwd`, `additionalDirectories`, and `mcpServers`, and doesn't use the ones in the joining client's request. The response's `_meta` gives the session's folder as `sh.fx/cwd`. A `systemPrompt` in a `session/load` or `session/resume` request that differs from the session's prompt replaces it from the next turn, for every client. Today fx reads `systemPrompt` only on `session/new`.
+
+Every client of a session may send prompts. A prompt that arrives while a turn runs follows "Steering and queued prompts", and fx keeps one order for the input of all clients.
+
+`session/close` closes the session on the calling connection only. While the session is open on another connection, it stays open there, and a running turn goes on. A connection that closes acts the same way. When the last connection with the session open closes during a turn, fx stops the turn and saves it, as fx does today.
+
+A compaction changes only what fx sends the model. The saved turns, their positions, and what a load replays stay as they are, so a compaction can happen while connections have the session open. fx sends ACP's `compaction_update` to each open connection that lists the `session.compaction` capability, and gives each other open connection one short text line when a compaction completes. fx never sends the summary text, so it sends no `compaction_summary_chunk`.
+
+#### Catching up
+
+A client that lists `sh.fx/logPosition` learns its place in the session's log, so that after a reconnect it receives only what it misses. A client keeps the messages it holds together with its position. A client that loses its messages sends no position, so its next `session/load` replays the whole session.
+
+fx's session log saves whole turns. A position names the last turn saved, as an opaque string that the client stores and sends back unchanged. fx gives the current position in these places:
+
+- the `_meta` of the response to `session/load` and `session/resume`, as `sh.fx/position`;
+- the `_meta` of a `session_info_update` that fx sends to every client of the session when it saves a turn, with `updatedAt` set to the time of the save.
+
+To catch up, the client sends the position in the `_meta` of `session/load` as `sh.fx/replayFrom`. fx replays only the turns saved after that position, then the updates of the running turn so far, then live updates. When fx doesn't know the position, for example one that it never gave the client, it replays the whole session. The response's `sh.fx/replay` says which one happened:
+
+| `sh.fx/replay` | Meaning |
+| --- | --- |
+| `"after_position"` | fx replayed the turns saved after the position |
+| `"full"` | fx didn't know the position and replayed the whole session |
+
+The client keeps the messages it holds when the answer's `sh.fx/replay` is `"after_position"`, and drops them when it is `"full"`. So the value must match what fx sent: after a `"full"` replay, a kept copy gives the client every turn twice, and after an `"after_position"` replay, a dropped copy misses the turns before the position. A `sh.fx/replayFrom` that is not an object with a `position` string fails with `-32602`.
+
+For example, a client that comes back after a lost connection sends:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "method": "session/load",
+  "params": {
+    "sessionId": "sess_abc123",
+    "cwd": "/home/user/project",
+    "mcpServers": [],
+    "_meta": { "sh.fx/replayFrom": { "position": "g7f3a.41" } }
+  }
+}
+```
+
+After the replay, fx answers:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "result": {
+    "_meta": {
+      "sh.fx/replay": "after_position",
+      "sh.fx/position": "g7f3a.44",
+      "sh.fx/cwd": "/home/user/project"
+    }
+  }
+}
+```
+
+`tests/tla/acp/AcpFollow.tla` models the joins, the folder, the position and replay rules, the close rule, a client's copy and its loss, compactions while connections have the session open, and stable message ids (a replayed message keeps the id it had when it was live). TLC checks that every connection that has the session open holds exactly its saved turns, with no gap and no repeat. Its `Today` configs show where fx breaks them now.
+
+The model leaves out these parts of this section: the `systemPrompt` rule; `additionalDirectories` and `mcpServers`, since the model has only the folder; one input order for all clients; the running turn's partial updates; `updatedAt` in `session_info_update`; and capability gating for `sh.fx/logPosition`, since every client in the model catches up.
+
+#### Prompts from other clients
+
+When a prompt starts a turn, or runs after the queue, fx sends its content as `user_message_chunk` updates to every other client that has the session open. ACP v2 requires the Agent to report each prompt it takes, and the sender of a v1 prompt already shows it, so the sender gets no copy. A steer is different: when the turn takes it, every client gets its chunk, the sender included, as "Steers" says, because the chunk marks where the steer joined the turn. For a client that lists `sh.fx/sessionClients`, each chunk's `_meta` names the sender as `sh.fx/client`, with the id from "Who is connected".
+
+#### Permission requests
+
+fx sends a turn's `session/request_permission` to every client that has the session open, and to a client that opens the session while the request waits, after any replay and before the response to its load or resume, as ACP v2 reestablishes a pending request. While no client has the session open, the request waits for the next one.
+
+The first answer decides. fx cancels the request on the other clients with `$/cancel_request`, as ACP lets an Agent cancel its own requests, and ignores a later answer, including their `cancelled` outcome. The tool call's updates then tell every client what happened, as for any permission request.
+
+#### Stopping a turn
+
+`session/cancel` names a session, so any client that has the session open can stop the running turn, whichever client sent its prompt. Every client then sees the turn end, and the prompt's sender gets its response with `stopReason` `cancelled`. A client that doesn't have the session open gets `-32002`.
+
+#### Who is connected
+
+A client that lists `sh.fx/sessionClients` learns which clients have the session open. fx gives each connection an id when it connects, and returns the caller's own id as `sh.fx/clientId` in the `_meta` of its `initialize` response. fx sends the `_sh.fx/session/clients_update` notification with the whole list:
+
+- after a client opens or closes the session, or its connection ends, to every client that has the session open;
+- to a client that opens the session, after any replay and before its response to a load or resume, and after its response to `session/new`.
+
+Each entry gives a client's id and the `clientInfo` that the client sent at `initialize`:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "_sh.fx/session/clients_update",
+  "params": {
+    "sessionId": "sess_abc123",
+    "clients": [
+      { "clientId": "c1", "clientInfo": { "name": "fx-desktop", "version": "0.4.0" } },
+      { "clientId": "c2", "clientInfo": { "name": "zed", "version": "0.190.0" } }
+    ]
+  }
+}
+```
+
+`tests/tla/acp/AcpSharedSession.tla` models these rules, and TLC checks that a permission is decided once, that every other client loses the request it can no longer answer, that a client that has read everything fx sent holds every prompt the others sent while it had the session open and no other prompt, that fx sends a request only to clients that have the session open, that a client gets nothing from the session after it closes it, and that its list of clients is current. Its `Today` configs show where fx breaks them now, including a stop from another client, which today's fx ignores.
+
+The model leaves out these parts of this section: the content and `_meta` of the prompt chunks; steer chunks, which `AcpPromptDelivery.tla` covers; the order of a request or a list of clients against a replay and the response to a load or resume; the `-32002` answer to a client that doesn't have the session open; client ids, `sh.fx/clientId`, and `clientInfo`, since a list in the model is a set of connections; capability gating for `sh.fx/sessionClients`, since every client in the model reads the list; the turn end that every client sees, and the `cancelled` `stopReason` that the prompt's sender gets, after another client stops the turn; the tool call updates after a permission decision; when a queued prompt runs; a connection that ends without closing the session; and a client that closes the session before it has read everything fx sent it, since in the model a client closes only after that.
+
+### Session status and list changes
+
+This extension tells clients what each session is doing, which ACP v1 can't, and when the list of sessions changes. It follows ACP v2's [session states](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle), ACP's unstable [`session/status`](https://agentclientprotocol.com/rfds/session-status), and the [session list extensions](https://github.com/agentclientprotocol/agent-client-protocol/pull/2323) draft.
+
+#### Session state
+
+ACP v2 reports what a session is doing with a `state_update`. ACP v1 has no such update, so fx sends it as the `_sh.fx/session/state_update` notification to a client that lists the `sh.fx/sessionState` capability. Its `update` holds ACP's `StateUpdate`, so the notification becomes v2's `state_update` when fx moves to v2. fx sends these states:
+
+| `sh.fx/state` | Meaning |
+| --- | --- |
+| `"running"` | A turn runs |
+| `"requires_action"` | The running turn waits for the user, such as for a permission request |
+| `"idle"` | No turn runs |
+
+These rules apply on each connection that has the session open:
+
+- fx sends a notification each time the state changes, in order with the session's other updates.
+- `running` comes before the first update of a turn. `idle` comes after the turn's last update and before the `session/prompt` response, and its `stopReason` is the turn's.
+- A turn that goes on with steers, as "Steering and queued prompts" says, stays `running`. When a queued prompt or a steer runs as the next turn, fx sends `idle` for the turn that ended, then `running`.
+- A permission request that the turn waits for makes it `requires_action`, and fx sends `running` when the turn goes on.
+- When the client opens the session with `session/load` or `session/resume`, fx sends the current state after any replay and before its response, as ACP v2's resume does, so the client never holds an old one. The client doesn't reset the state when the response arrives. After `session/new`, fx sends `idle` after its response, which gives the client the session's id.
+
+A client that receives a state it doesn't know shows the session as busy until a known state arrives, as ACP v2 says.
+
+When a turn ends, fx sends:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "_sh.fx/session/state_update",
+  "params": {
+    "sessionId": "sess_abc123",
+    "update": { "state": "idle", "stopReason": "end_turn" }
+  }
+}
+```
+
+#### Session status
+
+fx supports ACP's unstable `session/status`, and lists `sessionCapabilities.status` in its `initialize` response. `status` is `"open"` when this fx process holds the session in memory, for any connection, and `"saved"` when the session exists only on disk. A session that fx doesn't know gets `-32002` with `data.sessionId`.
+
+For a client that lists `sh.fx/sessionState`, the response to an open session gives its state as `sh.fx/state` in `_meta`. A response is a snapshot: the state can change right after it, and the state notification tells a client that has the session open when it does.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 4,
+  "result": {
+    "status": "open",
+    "_meta": { "sh.fx/state": "running" }
+  }
+}
+```
+
+#### The session list
+
+fx answers `session/list` at once, also while a turn runs on the connection. For a client that lists `sh.fx/sessionState`, each row of a session that fx holds in memory gives its state as `sh.fx/state` in `_meta`, as the draft's `state` field does. A row of a session that is only saved has no state, which means "not reported", not "idle".
+
+#### List changes
+
+A client that lists `sh.fx/listChanges` receives `_sh.fx/session/list_changed`, the draft's hint that a list changed. The hint names the folder of the session that changed, as `cwd`, and holds no rows:
+
+- fx sends the hint to a connection that has called `session/list` with that `cwd`, or with no `cwd`, which lists every folder.
+- A list changes when a session in the folder is saved for the first time, saves a turn, gets a new title, or is deleted. fx saves a session for the first time when its first prompt starts, as fx does today. A change of state isn't a list change, because the state notification reports it.
+- fx sends the hint after it saves the change, so a `session/list` that the client sends after the hint returns the change.
+- One hint can stand for several changes. The client reads the first page again and drops the pages after it, as the draft says.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "_sh.fx/session/list_changed",
+  "params": { "cwd": "/home/user/project" }
+}
+```
+
+`tests/tla/acp/AcpSessionState.tla` models these rules, and TLC checks that a connection's view of a session's state is current whenever no state update is on its way, and that a list a connection holds is out of date only while a hint is on its way or after one arrived. Its `Today` configs show where fx breaks them now, and `tests/tla/drivers/acp/session_state/driver.ts` runs `fx acp` along the model.
+
+The model leaves out these parts of this section: steers and queued prompts that move a session from idle to running; capability gating; `sessionCapabilities.status`; the order of a `session/new` response against a load's; the `sessionId` in `-32002`'s data; the client's rule for an unknown state; and the row state, which only the trace checks.
+
+### Subagents
+
+fx follows ACP's [Subagent Sessions](https://agentclientprotocol.com/rfds/subagents) as written, with ACP's own names, for a client that lists `subagents` in `clientCapabilities`. A client that doesn't list it sees a subagent only through the parent session: the tool call that sent the subagent its work, and the report on that call.
+
+For a client that lists `subagents`:
+
+- fx sends a `subagent_update` in the parent session before any update of a child's work. It gives the child's own session id, its title and description, its `cwd`, and its state, as "Session status and list changes" defines states.
+- Every update of a child's work uses the child's session id, including its tool calls and its permission requests.
+- Each child's `capabilities` grants `cancel`. `session/cancel` with a child's id stops only that child's current work. The parent's tool call that waits for the child gets the child's cancelled result, and the parent's turn goes on. `session/cancel` of the parent stops its children's work as well.
+- A child's permission request goes to every client that has the parent session open, as "Permission requests" says. It stays with the child: when the child's work stops, fx cancels the request with `$/cancel_request`, and it never moves to the parent.
+- A child isn't in `session/list`, and a client doesn't load, resume, or close a child.
+
+When a client loads or resumes the parent, fx replays each child's `subagent_update` and history with the child's own session id, before the response. It doesn't send a recorded permission request again, but a request that still waits goes out as current, and fx sends each child's current state.
+
+#### Messages to a subagent
+
+ACP lets an Agent allow more on a child than `cancel`, child by child. fx allows a client to send a child messages, as fx's subagent view does: for a client that lists `sh.fx/subagentPrompts`, each child's `capabilities._meta` holds `sh.fx/prompt`. The client then sends `session/prompt` with the child's session id, and the message works as on any fx session:
+
+- While the child works, the message is a steer, as "Steering and queued prompts" says: it stops a reply the child is writing, waits for a tool the child runs, and runs as the child's next turn if the child's work ends before it takes the steer.
+- While the child is idle, the message starts the child's work.
+
+As in fx today, the child's report goes to the parent, where it joins the parent's turn as a steer, or runs as the parent's next turn.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "sess_parent",
+    "update": {
+      "sessionUpdate": "subagent_update",
+      "sessionId": "sess_child1",
+      "title": "reviewer",
+      "state": { "state": "running" },
+      "capabilities": { "cancel": {}, "_meta": { "sh.fx/prompt": { "steer": {} } } }
+    }
+  }
+}
+```
+
+`tests/tla/acp/AcpSubagents.tla` models these rules. TLC checks that a client reads a child's announcement before any of its work, that every update and request of a child carries the child's id, that each child's work and each request it waits on reach the client, and that a child's request ends with the child. It also checks that a child that isn't running sends no work, that a `session/cancel` of a child stops it and makes its report, and that stopping a child leaves the parent's turn running. Stopping the parent stops its children, unless a message waits for them. A message to a child runs as its next turn when its work stops with the message waiting. No message to a child and no child's report is lost. A reload replays each child's announcement, history, and waiting request. Its `Today` configs show where fx breaks these rules now.
+
+The model leaves out these parts of this section: several clients, which `AcpSharedSession.tla` covers, so a child's permission request goes to the one client; capability gating for `subagents` and `sh.fx/subagentPrompts`, and what a client that lists neither sees; the fields of `subagent_update`; that a child isn't in `session/list` and that a client doesn't load, resume, or close a child; each child's current state on a reload, where the model sends a child's history as one message; the codes of a refused child id, since the model records only the refusal; a reload while the client has unread messages; and how a steer stops a reply or waits for a tool, which `AcpPromptDelivery.tla` covers.
+
+## Names in use today
+
+fx's ACP server names its additions today with a `libfx/` prefix, which doesn't follow ACP's extension rules, and its wasm build accepts `session/remove`, which ACP calls `session/delete`. Each one gets the new name in this table:
+
+| Today | Direction | New name | What it does |
+| --- | --- | --- | --- |
+| `libfx/steer` | client to fx, request | `_sh.fx/session/steer` | Adds text to the running turn |
+| `libfx/withdraw` | client to fx, request | `_sh.fx/session/withdraw_steer` | Takes back a steer that the running turn hasn't given to the model yet |
+| `libfx/handoff` | client to fx, request | `_sh.fx/session/end_turn_for_steer` | Ends the running turn at its next safe point, so that a steer that can't join the turn, such as one with images, runs next |
+| `libfx/yield` | client to fx, request | `_sh.fx/session/yield` | Stops the running turn at its next safe point, the save before a model request after the turn's first, so that a later process can continue it from the session's journal. A session without a journal can't yield |
+| `libfx/follow_up` | client to fx, request | `_sh.fx/session/follow_up` | Records a prompt queued behind the running turn, so that the journal keeps it across a crash |
+| `libfx/checkpoint` | client to fx, request | `_sh.fx/session/checkpoint` | Saves the state of a session that has no running turn as bytes in a binary attachment |
+| `libfx/restore` | client to fx, request | `_sh.fx/session/restore` | Loads the state of a session from a checkpoint attachment |
+| `libfx/new` | client to fx, request | `_sh.fx/session/new` | Creates a session with an optional id that the client chooses and optional hooks. ACP's `session/new` requires a folder and MCP servers and lets the agent choose the id |
+| `libfx/snapshot` | client to fx, request | `_sh.fx/journal/snapshot` | Returns a snapshot of the session for its journal to store, when no turn is open and no follow-up waits, or at a turn that yielded with nothing waiting for it |
+| `libfx/journal_open` | client to fx, request | `_sh.fx/journal/open` | Opens a new session's journal from the events that its host stored |
+| `libfx/journal_images` | client to fx, request | `_sh.fx/journal/stage_images` | Stages images from the host's store for the journal that the session opens next |
+| `libfx/journal_append` | fx to client, notification | `_sh.fx/journal/append` | Sends a journal event for the host to store, and says whether fx waits until the host has stored it |
+| `libfx/journal_flush` | fx to client, request | `_sh.fx/journal/flush` | Waits until the host holds every journal event sent so far |
+| `libfx/hook` | fx to client, notification | `_sh.fx/hooks/event` | Reports an observer event, such as the end of a turn, to the client's hooks |
+| `libfx/tool_call` | fx to client, request | `_sh.fx/tools/call` | Asks the client to run a tool that the client listed at `initialize` |
+| `session/remove` | client to fx, request | `session/delete` | Deletes a session. The new name is ACP's standard method |
+
+For some releases after fx moves to the new names, fx also accepts the `libfx/*` names. Once an extension's section defines its capability, a client that lists the capability gets the new names, and other clients get the old names for that period. Until then, fx sends the old names. `session/remove` moves to `session/delete` with no such period.
+
+## Keys in use today
+
+fx's ACP server puts its extra data under `_meta.fx.<key>` today, and it reads two fields of a custom `libfx` object at the root of `clientCapabilities`, which ACP forbids. Each one becomes an `sh.fx/` key or capability in this table, or goes away in favor of a standard ACP field:
+
+| Today | Where | New | Kind | What it carries |
+| --- | --- | --- | --- | --- |
+| `_meta.fx.steering` | `agentCapabilities` in the `initialize` response | `sh.fx/promptDelivery` | capability | fx accepts steering. Its value lists the deliveries fx supports, in place of `true` |
+| `_meta.fx.steering` | the `session/prompt` response to a steer | `sh.fx/steeringDelivery` | `_meta` key | How the steer ran: `absorbed` or `next_turn`. Today's `dropped` goes away, because a steer that a turn doesn't take runs in the next turn |
+| `_meta.fx.steering` | a `user_message_chunk` update that shows a steer | `sh.fx/steerInput` | `_meta` key | The steer's request id and input id |
+| `_meta.fx.steer` | `session/prompt` params | `sh.fx/delivery` | `_meta` key | What fx does with a prompt sent during a running turn: `steer` or `queue`. Today's `true` means `steer` |
+| `_meta.fx.hooksVersion` | the `session/new`, `session/load`, `session/resume`, and `libfx/new` responses | `sh.fx/hooks` | capability | That fx supports hooks, now listed in `agentCapabilities` |
+| `_meta.fx.hooks` | `session/new`, `session/load`, `session/resume`, and `libfx/new` params | `sh.fx/hooks` | `_meta` key | The client's hook settings, such as `captureContent` |
+| `_meta.fx.permissionMode` | each value of the `mode` config option | `sh.fx/permissionMode` | `_meta` key | The permission mode that the session mode applies, with fx's original names, such as `yolo` for full access |
+| `_meta.fx.modelResponseRecovery` | `session_info_update` during a running turn | `sh.fx/modelResponseRecovery` | `_meta` key | The live retry status of a model request in a running turn: its state and attempt, plus its cause, need, and message when the status has them. Null clears it |
+| `_meta.fx.toolCall` | `tool_call` updates | `sh.fx/toolCall` | `_meta` key | Whether the call is fx's own bookkeeping step, and the server and tool name of an MCP call |
+| `_meta.fx.alwaysLoaded` | each MCP server that a client supplies | `sh.fx/alwaysLoaded` | `_meta` key | Whether the server's tools stay advertised on every turn. The default is `true` |
+| `_meta.fx.shared` | each MCP server that a client supplies in `session/new`, `session/load`, and `session/resume` params | `sh.fx/shared` | `_meta` key | Whether fx may share the server with other sessions whose launch config matches. The default is `true` |
+| `_meta.fx.profileMcpServers` | `session/new`, `session/load`, and `session/resume` params | `sh.fx/profileMcpServers` | `_meta` key | Whether fx also loads the MCP servers of the user's profile |
+| `_meta.fx.terminal` | `initialize` params | `sh.fx/terminalUi` | `_meta` key | Whether the client is a terminal UI, which picks fx's system prompt. The default is `true` |
+| `_meta.fx.attachment` | an image content block in `session/prompt` | `sh.fx/attachment` | `_meta` key | The id of the binary attachment that holds the image's bytes, in place of `data` |
+| `_meta.fx.stored` | an image content block in `session/prompt` | `sh.fx/storedImage` | `_meta` key | The name under which the host already stored the image |
+| `_meta.fx.continueRecovery` | `session/prompt` params | `sh.fx/continueRecovery` | `_meta` key | The prompt resumes an interrupted turn, so it may have no text |
+| `_meta.fx.freshOutput` | `session/prompt` params | `sh.fx/freshOutput` | `_meta` key | The host holds none of the resumed turn's earlier output, so the turn sends its saved reply again |
+| `_meta.fx.inputId` | `session/prompt` params | `sh.fx/inputId` | `_meta` key | The id of the follow-up that the prompt runs |
+| `_meta.fx.inputAccepted` | `session/prompt` params | `sh.fx/inputAccepted` | `_meta` key | Whether the host already recorded that follow-up as accepted |
+| `_meta.fx.turnId` | `session/prompt` params | `sh.fx/turnId` | `_meta` key | The host's id for the turn that the prompt starts |
+| `_meta.fx.rerun` | `session/prompt` params | `sh.fx/rerun` | `_meta` key | Tool calls that a crash left running, which the host asks fx to run again |
+| `_meta.fx.yieldAt` | `session/prompt` params | `sh.fx/yieldAt` | `_meta` key | The time, in milliseconds since the epoch, at which a journaled turn yields in place of its next model request |
+| `_meta.fx.systemPrompt` | `session/new` params | - | removed | A copy of `systemPrompt`. Clients send ACP's standard `systemPrompt`, which ACP v1 defines as `{ "mode", "content" }`. fx reads only a bare array of text blocks as its value until it reads that object form |
+| `systemPromptMode` | `session/new` params, a custom field at the root | - | removed | How fx combines the system prompt with its own. ACP v1 puts it in `systemPrompt.mode` |
+| `clientCapabilities.libfx.tools` | the `initialize` request | `sh.fx/hostTools` | capability | The tools that the client runs for fx, as `{ "tools": [...] }` in the capability's value |
+| `clientCapabilities.libfx.instructions` | the `initialize` request | - | removed | Text that the client adds to fx's system prompt. fx reads it today as a string of up to 64 KiB and rejects anything else. The client sends it instead as ACP's standard `systemPrompt` with `mode` set to `append`, once fx reads that object form. Until then, fx reads only a bare array of text blocks as the `systemPrompt` value |
+
+The keys and capabilities move with the method names, under the same rules: for some releases fx also accepts the old forms, and it sends a client the old ones unless the client lists the extension's capability.
+
+## Schema
+
+`sh-fx.schema.json` holds the JSON Schema for the types this specification defines. It uses the same JSON Schema draft as ACP's schema in `acp/v1/schema.json`, which holds the standard types. It defines these types so far:
+
+| Type | What it describes |
+| --- | --- |
+| `MethodName` | The name of an `sh.fx` method or notification |
+| `CapabilityName` | The name of an `sh.fx` capability |
+| `MetaKey` | An `sh.fx` key in a `_meta` object |
+| `Capability` | The value of an `sh.fx` capability entry |
+| `AgentCapabilitiesMeta` | The `sh.fx` entries in `agentCapabilities._meta` |
+| `ClientCapabilitiesMeta` | The `sh.fx` entries in `clientCapabilities._meta` |
+| `PromptDeliveryCapability` | The value of the `sh.fx/promptDelivery` capability that fx lists |
+| `PromptDelivery` | The value of `sh.fx/delivery`: `steer` or `queue` |
+| `SteeringDelivery` | The value of `sh.fx/steeringDelivery`: `absorbed` or `next_turn` |
+| `SteerInput` | The value of `sh.fx/steerInput` |
+| `LogPosition` | A position in a session's log: `sh.fx/position`, and the `position` in `sh.fx/replayFrom` |
+| `ReplayFrom` | The value of `sh.fx/replayFrom` |
+| `Replay` | The value of `sh.fx/replay`: `after_position` or `full` |
+| `ClientId` | The id that fx gives a connection: `sh.fx/clientId`, `sh.fx/client`, and the `clientId` of a session client |
+| `SessionClient` | One entry of the list of clients that have a session open |
+| `ClientsUpdateParams` | The params of `_sh.fx/session/clients_update` |
+| `SubagentPrompt` | The value of `sh.fx/prompt` in a child's `capabilities._meta`: the deliveries the child accepts |
+| `SessionState` | The value of `sh.fx/state`: `running`, `requires_action`, or `idle` |
+| `SessionStateUpdate` | The `update` of `_sh.fx/session/state_update`, a part of ACP's `StateUpdate` |
+| `SessionStateUpdateParams` | The params of `_sh.fx/session/state_update` |
+| `ListChangedParams` | The params of `_sh.fx/session/list_changed` |

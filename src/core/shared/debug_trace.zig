@@ -343,40 +343,51 @@ pub fn configureForTestWithScopes(alloc: Allocator, path: []const u8, scope_filt
 pub fn configure(options: Options) !void {
     if (comptime !trace_compiled_in) return;
     const zio = io_mod.getIo();
-    state_mutex.lockUncancelable(zio);
-    defer state_mutex.unlock(zio);
+    var refused: ?anyerror = null;
+    {
+        state_mutex.lockUncancelable(zio);
+        defer state_mutex.unlock(zio);
 
-    if (state.configured) return;
-    state.configured = true;
-    state.stderr_enabled = options.stderr_enabled;
+        if (state.configured) return;
+        state.configured = true;
+        state.stderr_enabled = options.stderr_enabled;
 
-    if (options.file_path) |path| {
-        try ensureParentDir(path);
-        rotateIfTooLarge(path, default_log_max_bytes);
-        var file = try std.Io.Dir.createFileAbsolute(zio, path, .{ .truncate = false });
-        file.close(zio);
-        state.file_path = std.heap.c_allocator.dupe(u8, path) catch null;
+        if (options.file_path) |path| {
+            if (prepareTraceFile(zio, path)) |_| {
+                state.file_path = std.heap.c_allocator.dupe(u8, path) catch null;
+            } else |err| {
+                // The file sink stays off, and the stderr sink below still starts.
+                refused = err;
+            }
+        }
+        if (options.scope_filter) |filter| {
+            const trimmed = std.mem.trim(u8, filter, " \t\r\n");
+            if (trimmed.len > 0) state.scope_filter = try std.heap.c_allocator.dupe(u8, trimmed);
+        }
+
+        state.enabled = state.stderr_enabled or state.file_path != null;
     }
-    if (options.scope_filter) |filter| {
-        const trimmed = std.mem.trim(u8, filter, " \t\r\n");
-        if (trimmed.len > 0) state.scope_filter = try std.heap.c_allocator.dupe(u8, trimmed);
-    }
-
-    state.enabled = state.stderr_enabled or state.file_path != null;
+    // logf takes state_mutex itself, so it runs after the lock is released. It
+    // writes only when tracing is on, so a refusal with tracing off stays silent.
+    if (refused) |err| logf("core", "trace log file refused err={s}", .{@errorName(err)});
 }
 
-fn rotateIfTooLarge(path: []const u8, max_bytes: u64) void {
-    const zio = io_mod.getIo();
-    var file = std.Io.Dir.openFileAbsolute(zio, path, .{}) catch return;
-    var should_truncate = false;
-    {
-        defer file.close(zio);
-        const stat = file.stat(zio) catch return;
-        if (stat.size > max_bytes) should_truncate = true;
-    }
-    if (!should_truncate) return;
-    var truncate = std.Io.Dir.createFileAbsolute(zio, path, .{ .truncate = true }) catch return;
-    truncate.close(zio);
+/// Opens the trace file for appending and creates it when missing. It is refused
+/// unless it is a regular file, so a FIFO or a device never blocks startup.
+fn prepareTraceFile(zio: std.Io, path: []const u8) !void {
+    try ensureParentDir(path);
+    var file = try io_mod.openRegularFileForAppendAbsolute(path, .follow);
+    defer file.close(zio);
+    rotateIfTooLargeFile(zio, file, default_log_max_bytes);
+}
+
+/// Truncates the open trace file once it passes `max_bytes`. The size is read and
+/// the file is cut through the same descriptor, so they cannot disagree.
+fn rotateIfTooLargeFile(zio: std.Io, file: std.Io.File, max_bytes: u64) void {
+    const stat = file.stat(zio) catch return;
+    if (stat.size <= max_bytes) return;
+    // A failed truncate keeps the old contents; logging goes on.
+    file.setLength(zio, 0) catch {};
 }
 
 pub fn isEnabled() bool {
@@ -413,12 +424,16 @@ fn writeLine(line: []const u8) void {
 }
 
 fn appendLineToFile(zio: std.Io, path: []const u8, line: []const u8) void {
-    var file = std.Io.Dir.createFileAbsolute(zio, path, .{
-        .truncate = false,
-        .lock = .exclusive,
-    }) catch return;
+    // The open and the write are cancelation points that drop the line on `error.Canceled` and use up the cancel
+    // meant for the calling task; blocked, the cancel waits for the task's next cancelation point.
+    const before = zio.swapCancelProtection(.blocked);
+    defer _ = zio.swapCancelProtection(before);
+    var file = io_mod.openRegularFileForAppendAbsolute(path, .follow) catch return;
     defer file.close(zio);
+    file.lock(zio, .exclusive) catch return;
+    defer file.unlock(zio);
     _ = std.c.lseek(file.handle, 0, std.posix.SEEK.END);
+    // A failed write loses one trace line; the trace is best effort.
     file.writeStreamingAll(zio, line) catch {};
 }
 
@@ -741,4 +756,235 @@ test "configureFromEnv leaves tracing disabled without env" {
     try std.testing.expect(io_mod.getenv("FX_TRACE_STDERR") == null);
     configureFromEnv(std.testing.allocator, "/tmp/workspace");
     try std.testing.expect(!isEnabled());
+}
+
+fn mkfifoForTest(alloc: Allocator, path: []const u8) !void {
+    const fifo_c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    const path_z = try alloc.allocSentinel(u8, path.len, 0);
+    defer alloc.free(path_z);
+    @memcpy(path_z, path);
+    if (fifo_c.mkfifo(path_z, 0o600) != 0) return error.MkfifoFailed;
+}
+
+test "trace log refuses a FIFO at startup without blocking" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(alloc, tmp);
+    defer alloc.free(root);
+    const fifo = try tmpPath(alloc, root, "trace.fifo");
+    defer alloc.free(fifo);
+    try mkfifoForTest(alloc, fifo);
+
+    resetForTest();
+    defer resetForTest();
+    try configureForTest(alloc, fifo);
+    try std.testing.expect(!isEnabled());
+    try std.testing.expect(activeLogPath() == null);
+}
+
+test "trace log refuses a symlink to a FIFO without blocking" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(alloc, tmp);
+    defer alloc.free(root);
+    const fifo = try tmpPath(alloc, root, "trace.fifo");
+    defer alloc.free(fifo);
+    try mkfifoForTest(alloc, fifo);
+    try tmp.dir.symLink(std.testing.io, fifo, "trace-link", .{});
+    const link = try tmpPath(alloc, root, "trace-link");
+    defer alloc.free(link);
+
+    resetForTest();
+    defer resetForTest();
+    try configureForTest(alloc, link);
+    try std.testing.expect(!isEnabled());
+    try std.testing.expect(activeLogPath() == null);
+}
+
+test "trace log refuses a FIFO that has a reader open" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(alloc, tmp);
+    defer alloc.free(root);
+    const fifo = try tmpPath(alloc, root, "trace.fifo");
+    defer alloc.free(fifo);
+    try mkfifoForTest(alloc, fifo);
+
+    // With a reader open, the write open succeeds and only the descriptor check refuses it.
+    const reader_fd = try std.posix.openat(std.Io.Dir.cwd().handle, fifo, .{ .ACCMODE = .RDONLY, .NONBLOCK = true }, 0);
+    var reader: std.Io.File = .{ .handle = reader_fd, .flags = .{ .nonblocking = true } };
+    defer reader.close(io_mod.getIo());
+
+    resetForTest();
+    defer resetForTest();
+    try configureForTest(alloc, fifo);
+    try std.testing.expect(!isEnabled());
+}
+
+test "refused trace file still starts the stderr sink" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(alloc, tmp);
+    defer alloc.free(root);
+    const fifo = try tmpPath(alloc, root, "trace.fifo");
+    defer alloc.free(fifo);
+    try mkfifoForTest(alloc, fifo);
+
+    resetForTest();
+    defer resetForTest();
+    try configure(.{ .file_path = fifo, .stderr_enabled = true });
+    try std.testing.expect(isEnabled());
+    try std.testing.expect(activeLogPath() == null);
+}
+
+test "oversized trace log is truncated in place before the first line" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(alloc, tmp);
+    defer alloc.free(root);
+    const path = try tmpPath(alloc, root, "trace.log");
+    defer alloc.free(path);
+    const big = try alloc.alloc(u8, default_log_max_bytes + 1);
+    defer alloc.free(big);
+    @memset(big, 'x');
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "trace.log", .data = big });
+
+    resetForTest();
+    defer resetForTest();
+    try configureForTest(alloc, path);
+    logf("test", "after rotate", .{});
+
+    const trace = try readFileForTest(alloc, path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "[test] after rotate") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "xxxx") == null);
+}
+
+test "trace append refuses a FIFO that replaces the log after startup" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(alloc, tmp);
+    defer alloc.free(root);
+    const path = try tmpPath(alloc, root, "trace.log");
+    defer alloc.free(path);
+
+    resetForTest();
+    defer resetForTest();
+    try configureForTest(alloc, path);
+    try tmp.dir.deleteFile(std.testing.io, "trace.log");
+    try mkfifoForTest(alloc, path);
+
+    // Returns at once; a blocking open here would stall every thread that logs.
+    logf("test", "lost", .{});
+    try std.testing.expect(isEnabled());
+}
+
+/// Waits for the test's cancel, which is the only thing that ends the wait, then takes that cancel again and writes
+/// a trace line with it pending. The line must leave it for the task's own check.
+fn logWhileCancelRequested(io: std.Io) error{Canceled}!void {
+    var never_set: std.Io.Event = .unset;
+    never_set.wait(io) catch |err| switch (err) {
+        error.Canceled => {
+            io.recancel();
+            logf("test", "written while a cancel is pending", .{});
+            return io.checkCancel();
+        },
+    };
+    unreachable; // nothing sets `never_set`
+}
+
+test "a trace line is written and does not take the cancel that its task is waiting for" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(alloc, tmp);
+    defer alloc.free(root);
+    const path = try tmpPath(alloc, root, "cancel-trace.log");
+    defer alloc.free(path);
+
+    resetForTest();
+    defer resetForTest();
+    try configureForTest(alloc, path);
+
+    var task = try io.concurrent(logWhileCancelRequested, .{io});
+    // A task that has not started yet meets the cancel at its first wait, so the order of the two needs no help.
+    const result = task.cancel(io);
+    try std.testing.expectError(error.Canceled, result);
+
+    const trace = try readFileForTest(alloc, path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "[test] written while a cancel is pending") != null);
+}
+
+/// The cancel protection that the task has after a trace line, when it had `before` ahead of it.
+fn protectionAfterLog(io: std.Io, before: std.Io.CancelProtection) std.Io.CancelProtection {
+    const original = io.swapCancelProtection(before);
+    defer _ = io.swapCancelProtection(original);
+    logf("test", "protection is {s}", .{@tagName(before)});
+    return io.swapCancelProtection(before);
+}
+
+test "a trace line leaves the task's cancel protection as it found it" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(alloc, tmp);
+    defer alloc.free(root);
+    const path = try tmpPath(alloc, root, "protection-trace.log");
+    defer alloc.free(path);
+
+    resetForTest();
+    defer resetForTest();
+    try configureForTest(alloc, path);
+
+    inline for (.{ std.Io.CancelProtection.unblocked, std.Io.CancelProtection.blocked }) |before| {
+        var task = try io.concurrent(protectionAfterLog, .{ io, before });
+        try std.testing.expectEqual(before, task.await(io));
+    }
+}
+
+const cancel_wait_limit_ms: i64 = 3000;
+const cancel_after_ms: i64 = 20;
+// A cancel that lands just as a trace write ends is still found by the task's next check, so a single round passes
+// on an unprotected logger now and then; five rounds make that pass negligible.
+const cancel_rounds = 5;
+
+fn logUntilCanceled(io: std.Io) error{ Canceled, NeverCanceled }!void {
+    const started_ms = io_mod.milliTimestamp();
+    while (io_mod.milliTimestamp() - started_ms < cancel_wait_limit_ms) {
+        logf("test", "still running", .{});
+        try io.checkCancel();
+    }
+    return error.NeverCanceled;
+}
+
+test "a cancel that arrives while a task writes trace lines reaches the task" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(alloc, tmp);
+    defer alloc.free(root);
+    const path = try tmpPath(alloc, root, "loop-trace.log");
+    defer alloc.free(path);
+
+    resetForTest();
+    defer resetForTest();
+    try configureForTest(alloc, path);
+
+    for (0..cancel_rounds) |_| {
+        var task = try io.concurrent(logUntilCanceled, .{io});
+        try io.sleep(.fromMilliseconds(cancel_after_ms), .awake);
+        try std.testing.expectError(error.Canceled, task.cancel(io));
+    }
 }

@@ -171,6 +171,18 @@ pub const OutOfCreditsChoice = enum {
     cancel,
 };
 
+/// The user's answer when a provider's daily limit is reached.
+pub const DailyLimitChoice = enum {
+    /// "Switch to another model": end the turn with the prompt back in the
+    /// composer and the model picker open.
+    switch_model,
+    /// "Use a Gemini API key": end the turn with the prompt back in the
+    /// composer and `/provider google api-key` open.
+    use_api_key,
+    /// "Cancel this turn", or Esc.
+    cancel,
+};
+
 pub const CredentialRefreshMode = auth_runtime.CredentialRefreshMode;
 
 /// Ordered text emitted by the agent runtime. Payloads are borrowed for the
@@ -367,7 +379,7 @@ pub const AgentRuntimeDeps = struct {
     /// session after a main-model completion and before its tool calls run.
     /// Another process may have taken the session over.
     confirm_session_writer: ?*const fn (ctx: *anyopaque) anyerror!void = null,
-    propagate_grant: *const fn (ctx: *anyopaque, tool_name: []const u8, target_path: []const u8) anyerror!void,
+    propagate_grant: *const fn (ctx: *anyopaque, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) anyerror!void,
     push_event: *const fn (ctx: *anyopaque, event: WorkerEvent) anyerror!void,
     push_text: *const fn (ctx: *anyopaque, emission: TextEmission) anyerror!void,
     push_reasoning_delta: ?*const fn (ctx: *anyopaque, delta: []const u8) anyerror!void = null,
@@ -407,6 +419,9 @@ pub const AgentRuntimeDeps = struct {
     /// Asks the user what to do when the account is out of credits, and
     /// blocks until they answer. Only the TUI sets it.
     ask_out_of_credits: ?*const fn (ctx: *anyopaque) anyerror!OutOfCreditsChoice = null,
+    /// Asks the user what to do when a provider's daily limit is reached, and
+    /// blocks until they answer. Only the TUI sets it.
+    ask_daily_limit: ?*const fn (ctx: *anyopaque, model: []const u8, offer_api_key: bool) anyerror!DailyLimitChoice = null,
     /// The provider and model a waiting request continues with, taken once
     /// from the worker's own copy so the worker thread never touches the
     /// view's strings. Null: the request keeps the job's model.

@@ -507,6 +507,36 @@ test "extractChecksumHex rejects short raw checksum" {
     try std.testing.expect(extractChecksumHex("abcd\n") == null);
 }
 
+fn fuzzChecksumHex(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buffer: [checksum_max_bytes]u8 = undefined;
+    const bytes = buffer[0..@intCast(smith.slice(&buffer))];
+    const hex = extractChecksumHex(bytes) orelse return;
+    // What comes back is part of the fetched text, before any space, and a
+    // value with no space is the first 64 bytes. verifyChecksum then accepts
+    // only an exact 64-byte match of the file's digest.
+    try std.testing.expect(@intFromPtr(hex.ptr) >= @intFromPtr(bytes.ptr));
+    const start = @intFromPtr(hex.ptr) - @intFromPtr(bytes.ptr);
+    try std.testing.expect(start + hex.len <= bytes.len);
+    try std.testing.expect(std.mem.findScalar(u8, hex, ' ') == null);
+    const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
+    if (std.mem.findScalar(u8, trimmed, ' ') == null) try std.testing.expectEqual(@as(usize, 64), hex.len);
+}
+
+test "a fetched .sha256 file yields part of its text or nothing on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzChecksumHex, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            text_utils.repeat("a", 64) ++ "  fx-linux-x86_64.tar.gz\n",
+            text_utils.repeat("0", 64) ++ "\n",
+            "  \t" ++ text_utils.repeat("b", 64) ++ "\n",
+            "abc123def456  fx-macos-aarch64.tar.gz\n",
+            " \t\r\n",
+            "abcd\n",
+            text_utils.repeat("f", 70),
+            "\xff\x00 \xff",
+        }) ++ @import("fuzz_corpus").checksum_hex.*),
+    });
+}
+
 test "bytesToHex renders lowercase sha256 digest" {
     const bytes: [32]u8 = @splat(0x0f);
     const hex = bytesToHex(&bytes);
