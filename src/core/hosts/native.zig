@@ -41,19 +41,22 @@ fn runClipboardCopy(
     };
     defer child_wait.killAndReap(&child, "clipboard copy");
 
-    if (child.stdin) |*stdin| {
-        stdin.writeStreamingAll(io, text) catch |err| {
-            stdin.close(io);
-            child.stdin = null;
-            debug_trace.logf("host", "clipboard copy write failed err={s}", .{@errorName(err)});
-            return error.CopyFailed;
-        };
-        stdin.close(io);
-        child.stdin = null;
-    } else {
+    const stdin = child.stdin orelse {
         debug_trace.logf("host", "clipboard copy failed reason=stdin_unavailable", .{});
         return error.CopyFailed;
-    }
+    };
+    var written_bytes: usize = 0;
+    const write_result = writeClipboardText(io, stdin.handle, text, deadline, &written_bytes);
+    stdin.close(io);
+    child.stdin = null;
+    write_result catch |err| {
+        debug_trace.logf(
+            "host",
+            "clipboard copy write failed err={s} written_bytes={d} total_bytes={d}",
+            .{ @errorName(err), written_bytes, text.len },
+        );
+        return error.CopyFailed;
+    };
 
     const term = child_wait.waitWithDeadline(&child, deadline) catch |err| {
         debug_trace.logf("host", "clipboard copy wait failed err={s}", .{@errorName(err)});
@@ -62,6 +65,39 @@ fn runClipboardCopy(
     if (!copySucceeded(term)) {
         logUnsuccessfulTerm("copy", term);
         return error.CopyFailed;
+    }
+}
+
+/// The most bytes one write takes once poll reports the pipe writable. POSIX
+/// guarantees that a write of this many bytes does not block then, and it is
+/// the smallest PIPE_BUF any supported platform has.
+const pipe_safe_write_bytes: usize = 512;
+
+/// Writes all of `text` to a helper's stdin before `deadline`. Each write waits
+/// in poll for room first, so no write can block past the deadline. `written`
+/// counts the bytes the helper took, for the caller's trace.
+fn writeClipboardText(
+    io: std.Io,
+    fd: std.posix.fd_t,
+    text: []const u8,
+    deadline: std.Io.Clock.Timestamp,
+    written: *usize,
+) !void {
+    while (written.* < text.len) {
+        const remaining_ms = deadline.durationFromNow(io).raw.toMilliseconds();
+        if (remaining_ms <= 0) return error.WriteTimeout;
+        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+        const timeout_ms: i32 = @intCast(@min(remaining_ms, std.math.maxInt(i32)));
+        if (try std.posix.poll(&fds, timeout_ms) == 0) return error.WriteTimeout;
+        const end = @min(text.len, written.* + pipe_safe_write_bytes);
+        const chunk = text[written.*..end];
+        const rc = std.c.write(fd, chunk.ptr, chunk.len);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => written.* += @intCast(rc),
+            .INTR => {},
+            .PIPE => return error.BrokenPipe,
+            else => return error.WriteFailed,
+        }
     }
 }
 
@@ -456,12 +492,9 @@ test "native clipboard copy kills a command that outlives its deadline" {
     defer alloc.free(root);
     const pid_path = try std.Io.Dir.path.join(alloc, &.{ root, "child.pid" });
     defer alloc.free(pid_path);
-    const script = try alloc.print("echo $$ > '{s}'; exec sleep 5", .{pid_path});
-    defer alloc.free(script);
-
     const started_ms = io_mod.milliTimestamp();
     try std.testing.expectError(error.CopyFailed, runClipboardCopy(
-        &.{ "sh", "-c", script },
+        &.{ "sh", "-c", "trap '' TERM; echo $$ > \"$1\"; exec sleep 5", "sh", pid_path },
         testReadDeadline(1000),
         "text",
     ));
@@ -473,4 +506,44 @@ test "native clipboard copy kills a command that outlives its deadline" {
     const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, pid_text, " \r\n"), 10);
     var status: c_int = undefined;
     try std.testing.expectEqual(std.posix.E.CHILD, std.posix.errno(std.c.waitpid(pid, &status, std.c.W.NOHANG)));
+}
+
+const one_mebibyte_bytes: usize = 1024 * 1024;
+
+test "native clipboard copy bounds a write that the helper never reads" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const pid_path = try std.Io.Dir.path.join(alloc, &.{ root, "child.pid" });
+    defer alloc.free(pid_path);
+    const text = try alloc.alloc(u8, one_mebibyte_bytes);
+    defer alloc.free(text);
+    @memset(text, 'x');
+
+    const started_ms = io_mod.milliTimestamp();
+    try std.testing.expectError(error.CopyFailed, runClipboardCopy(
+        &.{ "sh", "-c", "echo $$ > \"$1\"; exec sleep 5", "sh", pid_path },
+        testReadDeadline(500),
+        text,
+    ));
+    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    try std.testing.expect(elapsed_ms < 2000);
+
+    const pid_text = try tmp.dir.readFileAlloc(io, "child.pid", alloc, .limited(32));
+    defer alloc.free(pid_text);
+    const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, pid_text, " \r\n"), 10);
+    var status: c_int = undefined;
+    try std.testing.expectEqual(std.posix.E.CHILD, std.posix.errno(std.c.waitpid(pid, &status, std.c.W.NOHANG)));
+}
+
+test "native clipboard copy writes a large text in full to a helper that reads it" {
+    const alloc = std.testing.allocator;
+    const text = try alloc.alloc(u8, one_mebibyte_bytes);
+    defer alloc.free(text);
+    @memset(text, 'x');
+
+    try runClipboardCopy(&.{ "sh", "-c", "cat > /dev/null" }, testReadDeadline(5000), text);
 }
