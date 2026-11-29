@@ -325,6 +325,12 @@ pub const Agent = struct {
         // Replaced history no longer resembles the calibrated request.
         self.request_token_calibration = null;
         self.request_byte_limit = null;
+        // The replaced conversation's last request measured this; the next
+        // request of `history` measures its own.
+        self.request_fixed_tokens = null;
+        // A `/compact` asked for the replaced conversation, not this one.
+        if (self.compaction_requested) debug_trace.logf("agent", "dropping the requested compaction: the history was replaced turns={d}", .{history.len});
+        self.compaction_requested = false;
         // The menu belonged to the history replaced here; the next request
         // restores the one `history` saved, or renders one
         // (`tests/tla/toolbox/Toolbox.tla` Resume).
@@ -441,6 +447,19 @@ test "an Agent that kept one history's menu sends the menu of the history restor
     try agent.restoreHistory(alloc, &unsaved);
     try agent.restoreToolboxMenu(arena, agent.history.items, null);
     try std.testing.expectEqual(@as(?[]const u8, null), agent.toolbox_menu.get());
+}
+
+test "a restored history compacts only when it is due and measures its own fixed request part" {
+    const alloc = std.testing.allocator;
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+    agent.compaction_requested = true;
+    agent.request_fixed_tokens = 1200;
+
+    const saved = [_]types.HistoryTurn{menuTurn(.{})};
+    try agent.restoreHistory(alloc, &saved);
+    try std.testing.expect(!agent.compaction_requested);
+    try std.testing.expectEqual(@as(?usize, null), agent.request_fixed_tokens);
 }
 
 test "a resumed conversation sends the menu its history saved, and the newest change note counts as told (D103)" {
