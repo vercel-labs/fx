@@ -168,7 +168,51 @@ pub const CreateError = std.Io.File.OpenError || std.Io.File.SetLengthError || s
 };
 
 pub const SyncError = std.posix.MSyncError || std.Io.File.SyncError;
-pub const SealError = SyncError || std.Io.Dir.RenameError;
+/// The rename that seals a segment. `SealTargetExists` means an entry, a FIFO or a link included, is already at the
+/// sealed name. `NoReplaceUnsupported` means the kernel or the filesystem cannot rename without replacing.
+pub const NoReplaceError = error{ SealTargetExists, NoReplaceUnsupported, FileNotFound, NameTooLong, Unexpected };
+
+/// `seal` returns `SealFolderSyncFailed` after its rename, when the folder sync fails. The segment is freed by then.
+pub const SealError = SyncError || NoReplaceError || error{SealFolderSyncFailed};
+
+/// Renames `old` to `new` in `dir` without replacing an entry at `new`. A FIFO, a link, or a directory already there
+/// stays as it is, and the rename fails with `error.SealTargetExists`. There is no fallback to a replacing rename: a
+/// platform without the no-replace flag fails with `error.NoReplaceUnsupported`, so the seal stays open and counted.
+pub fn renameNoReplace(dir: std.Io.Dir, old: []const u8, new: []const u8) NoReplaceError!void {
+    const old_path = try std.posix.toPosixPath(old);
+    const new_path = try std.posix.toPosixPath(new);
+    switch (builtin.target.os.tag) {
+        .linux => {
+            const rc = std.os.linux.renameat2(dir.handle, &old_path, dir.handle, &new_path, .{ .NOREPLACE = true });
+            return switch (std.os.linux.errno(rc)) {
+                .SUCCESS => {},
+                .EXIST => error.SealTargetExists,
+                .INVAL, .NOSYS, .OPNOTSUPP => error.NoReplaceUnsupported,
+                .NOENT => error.FileNotFound,
+                else => |e| std.posix.unexpectedErrno(e),
+            };
+        },
+        .macos => {
+            const rc = std.c.renameatx_np(dir.handle, &old_path, dir.handle, &new_path, .{ .EXCL = true });
+            if (rc == 0) return;
+            // Zig names errno 45 `OPNOTSUPP`, which is ENOTSUP: the filesystem cannot make the no-replace rename.
+            return switch (std.c.errno(rc)) {
+                .EXIST => error.SealTargetExists,
+                .INVAL, .OPNOTSUPP => error.NoReplaceUnsupported,
+                .NOENT => error.FileNotFound,
+                else => |e| std.posix.unexpectedErrno(e),
+            };
+        },
+        else => return error.NoReplaceUnsupported,
+    }
+}
+
+/// Syncs the folder, so that a rename in it is on disk.
+pub fn syncDir(dir: std.Io.Dir, io: std.Io) !void {
+    var handle = try dir.openFile(io, ".", .{});
+    defer handle.close(io);
+    try handle.sync(io);
+}
 
 pub const Segment = struct {
     dir: std.Io.Dir,
@@ -269,7 +313,9 @@ pub const Segment = struct {
         try self.file.sync(self.io);
     }
 
-    /// Syncs the mapped file, renames `.open` to `.seg`, unmaps, closes, and frees `self`.
+    /// Syncs the mapped file, renames `.open` to `.seg` without replacing an entry there, and syncs the folder.
+    /// A failure before the rename leaves the segment as it was. After the rename the segment is unmapped and freed
+    /// whatever the folder sync does, so a failed sync returns `SealFolderSyncFailed`, and the caller must not use it.
     pub fn seal(self: *Segment, gpa: std.mem.Allocator) SealError!void {
         const cursor = format.unpackCursor(self.cursorPtr().load(.acquire));
         const written = @min(cursor.offset, self.capacity);
@@ -279,9 +325,12 @@ pub const Segment = struct {
         var sealed_buf: [name_buf_bytes]u8 = undefined;
         const open_name = openFileName(&open_buf, self.instance, self.index);
         const sealed_name = sealedFileName(&sealed_buf, self.instance, self.index);
-        try self.dir.rename(open_name, self.dir, sealed_name, self.io);
+        try renameNoReplace(self.dir, open_name, sealed_name);
 
+        const dir = self.dir;
+        const io = self.io;
         self.closeAndUnmap(gpa);
+        syncDir(dir, io) catch return error.SealFolderSyncFailed;
     }
 
     /// Unmaps, closes, removes the `.open` file, and frees `self`.
@@ -521,6 +570,58 @@ test "the largest segment fits the cursor's count and offset fields, with the ra
     try testing.expect(largest_frames + max_racing_reservations <= format.max_cursor_count);
     const largest_offset = @as(u64, max_file_bytes) + @as(u64, max_racing_reservations) * format.frameBytes(format.max_payload_bytes);
     try testing.expect(largest_offset <= format.cursor_offset_mask);
+}
+
+test "a seal never replaces a FIFO at the sealed name, and the open file keeps its frame" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const seg = try Segment.create(testing.allocator, tmp.dir, testing.io, 0x7201, 0, 4096, 0, false);
+    const payload = "kept";
+    _ = try format.encodeFrame(seg.memory[format.segment_header_bytes..], .{
+        .payload_len = payload.len,
+        .kind = 1,
+        .flags = 0,
+        .thread = 1,
+        .reservation_index = 0,
+        .seq = 1,
+        .mono_ns = 0,
+        .wall_ms = 0,
+    }, payload);
+    seg.cursorPtr().store(format.packCursor(.{
+        .offset = format.segment_header_bytes + format.frameBytes(payload.len),
+        .count = 1,
+    }), .release);
+    try test_support.makeFifo(tmp.dir, "0000000000007201-00000000.seg");
+
+    if (seg.seal(testing.allocator)) |_| {
+        return error.TestUnexpectedResult;
+    } else |err| {
+        defer seg.discardUnsealed(testing.allocator);
+        try testing.expectEqual(error.SealTargetExists, err);
+        try testing.expectEqual(std.Io.File.Kind.named_pipe, (try tmp.dir.statFile(testing.io, "0000000000007201-00000000.seg", .{ .follow_symlinks = false })).kind);
+        const bytes = try readFileBounded(testing.allocator, tmp.dir, testing.io, "0000000000007201-00000000.open", 4096);
+        defer testing.allocator.free(bytes);
+        const frame = try format.decodeFrameHeader(bytes[format.segment_header_bytes..]);
+        try testing.expectEqual(payload.len, @as(usize, frame.payload_len));
+    }
+}
+
+test "a seal never replaces a link at the sealed name, and the file the link names is never changed" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try test_support.writeFile(tmp.dir, testing.io, "victim.txt", "SECRET_SEG_VICTIM");
+    const seg = try Segment.create(testing.allocator, tmp.dir, testing.io, 0x7202, 0, 4096, 0, false);
+    try tmp.dir.symLink(testing.io, "victim.txt", "0000000000007202-00000000.seg", .{});
+
+    if (seg.seal(testing.allocator)) |_| {
+        return error.TestUnexpectedResult;
+    } else |err| {
+        defer seg.discardUnsealed(testing.allocator);
+        try testing.expectEqual(error.SealTargetExists, err);
+        try testing.expectEqual(std.Io.File.Kind.sym_link, (try tmp.dir.statFile(testing.io, "0000000000007202-00000000.seg", .{ .follow_symlinks = false })).kind);
+        try test_support.expectFileBytes(tmp.dir, testing.io, "victim.txt", "SECRET_SEG_VICTIM");
+        _ = try tmp.dir.statFile(testing.io, "0000000000007202-00000000.open", .{});
+    }
 }
 
 test "preallocation failure returns an error and leaves no file" {

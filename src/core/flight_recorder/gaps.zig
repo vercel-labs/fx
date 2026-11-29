@@ -199,7 +199,7 @@ pub const Summary = struct {
         try file.sync(io);
         try dir.rename(tmp_file_name, dir, file_name, io);
         renamed = true;
-        try syncDir(dir, io);
+        try segment.syncDir(dir, io);
     }
 };
 
@@ -253,12 +253,6 @@ const InstanceJson = struct {
     instance: u64,
     evicted_through: u64,
 };
-
-fn syncDir(dir: std.Io.Dir, io: std.Io) !void {
-    var handle = try dir.openFile(io, ".", .{});
-    defer handle.close(io);
-    try handle.sync(io);
-}
 
 /// Counts a segment file the way a reader would. Null means the counts are unknown. An `.open` file whose header
 /// was never written holds no events, so it counts as zero rather than unknown.

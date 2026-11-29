@@ -40,6 +40,8 @@ pub fn makeSocket(dir: std.Io.Dir, io: std.Io, name: []const u8) !void {
             io.random(&random);
             var buf: [64]u8 = undefined;
             const bound_path = try std.mem.print(&buf, "/tmp/fx-test-sock-{x}", .{std.mem.readInt(u64, &random, .little)});
+            // The socket is moved out of /tmp on success, so the path is then missing. The removal only tidies a bind that
+            // failed part way, and a failure to remove it does not change what the test checks.
             defer std.Io.Dir.cwd().deleteFile(io, bound_path) catch {};
             const address: std.Io.net.UnixAddress = .{ .path = bound_path };
             var server = try address.listen(io, .{});

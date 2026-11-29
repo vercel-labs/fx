@@ -660,9 +660,14 @@ pub const Writer = struct {
                 idx += 1;
                 continue;
             }
-            self.sealOne(seg) catch {
+            self.sealOne(seg) catch |err| {
                 _ = self.seal_failures.fetchAdd(1, .monotonic);
-                idx += 1;
+                // A seal that failed after its rename has freed the segment, so it leaves the list and is not retried.
+                if (err == error.SealFolderSyncFailed) {
+                    _ = self.open_segments.orderedRemove(idx);
+                } else {
+                    idx += 1;
+                }
                 continue;
             };
             _ = self.open_segments.orderedRemove(idx);
@@ -692,9 +697,10 @@ pub const Writer = struct {
                 continue;
             }
             // A failed seal keeps the .open file, which readers treat as unfinished, and its frames stay readable.
-            self.sealOne(seg) catch {
+            self.sealOne(seg) catch |err| {
                 _ = self.seal_failures.fetchAdd(1, .monotonic);
-                seg.closeAndUnmap(self.gpa);
+                // A seal that failed after its rename has already freed the segment.
+                if (err != error.SealFolderSyncFailed) seg.closeAndUnmap(self.gpa);
             };
         }
         self.open_segments.deinit(self.gpa);

@@ -704,6 +704,7 @@ fn accountedEvents(dir: std.Io.Dir) !u64 {
     while (try it.next(testing.io)) |entry| {
         const parsed = segment.parseSegmentName(entry.name) orelse continue;
         if (summary.skips(parsed.instance, parsed.index)) continue;
+        if (segment.regularFileStat(dir, testing.io, entry.name, entry.kind) == null) continue;
         const bytes = try readFileBytes(testing.allocator, dir, testing.io, entry.name);
         defer testing.allocator.free(bytes);
         var res = try read(testing.allocator, bytes);
@@ -1724,6 +1725,77 @@ fn expectNewerSummaryRefusedAtStart(newer: []const u8) !void {
     var entries: usize = 0;
     while (try it.next(testing.io)) |_| entries += 1;
     try testing.expectEqual(@as(usize, 1), entries);
+}
+
+test "a FIFO planted at a sealed name is kept, the seal is counted as failed, and the open file reads back its frames" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try test_support.makeFifo(tmp.dir, "0000000000007301-00000000.seg");
+    const rec = try Recorder.start(testing.allocator, .{
+        .folder = tmp.dir,
+        .io = testing.io,
+        .instance = 0x7301,
+        .segment_bytes = cap_test_segment_bytes,
+        .max_session_bytes = 64 * cap_test_segment_bytes,
+        .sync_interval_ms = 5000,
+    });
+    const payload = "0123456789abcdef0123456789abcdef";
+    try waitForTicks(rec, 1);
+    for (0..seal_test_events) |i| {
+        rec.emit(1, 1, payload);
+        if (i % seal_test_tick_every == 0) try tickAndWait(rec);
+    }
+    var extra_ticks: usize = 0;
+    while (rec.stats().seal_failures == 0 and extra_ticks < seal_test_max_extra_ticks) : (extra_ticks += 1) {
+        try tickAndWait(rec);
+    }
+    const failures = rec.stats().seal_failures;
+    rec.stop();
+
+    try testing.expect(failures >= 1);
+    try testing.expectEqual(std.Io.File.Kind.named_pipe, (try tmp.dir.statFile(testing.io, "0000000000007301-00000000.seg", .{ .follow_symlinks = false })).kind);
+    const open_bytes = try readFileBytes(testing.allocator, tmp.dir, testing.io, "0000000000007301-00000000.open");
+    defer testing.allocator.free(open_bytes);
+    var res = try read(testing.allocator, open_bytes);
+    defer res.deinit(testing.allocator);
+    try testing.expect(res.frames.items.len > 0);
+    try testing.expectEqual(seal_test_events, try accountedEvents(tmp.dir));
+}
+
+test "a link planted at a sealed name is kept, the seal is counted as failed, and the file it names is never changed" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "folder", .default_dir);
+    var folder = try tmp.dir.openDir(testing.io, "folder", .{ .iterate = true });
+    defer folder.close(testing.io);
+    try test_support.writeFile(tmp.dir, testing.io, "victim.txt", "SECRET_SEG_VICTIM");
+    try folder.symLink(testing.io, "../victim.txt", "0000000000007302-00000000.seg", .{});
+    const rec = try Recorder.start(testing.allocator, .{
+        .folder = folder,
+        .io = testing.io,
+        .instance = 0x7302,
+        .segment_bytes = cap_test_segment_bytes,
+        .max_session_bytes = 64 * cap_test_segment_bytes,
+        .sync_interval_ms = 5000,
+    });
+    const payload = "0123456789abcdef0123456789abcdef";
+    try waitForTicks(rec, 1);
+    for (0..seal_test_events) |i| {
+        rec.emit(1, 1, payload);
+        if (i % seal_test_tick_every == 0) try tickAndWait(rec);
+    }
+    var extra_ticks: usize = 0;
+    while (rec.stats().seal_failures == 0 and extra_ticks < seal_test_max_extra_ticks) : (extra_ticks += 1) {
+        try tickAndWait(rec);
+    }
+    const failures = rec.stats().seal_failures;
+    rec.stop();
+
+    try testing.expect(failures >= 1);
+    try testing.expectEqual(std.Io.File.Kind.sym_link, (try folder.statFile(testing.io, "0000000000007302-00000000.seg", .{ .follow_symlinks = false })).kind);
+    try test_support.expectFileBytes(tmp.dir, testing.io, "victim.txt", "SECRET_SEG_VICTIM");
+    _ = try folder.statFile(testing.io, "0000000000007302-00000000.open", .{});
+    try testing.expectEqual(seal_test_events, try accountedEvents(folder));
 }
 
 test "stale .open files of dead instances do not wedge the cap" {
