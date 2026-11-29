@@ -3599,8 +3599,8 @@ fn pushEvent(raw_ctx: *anyopaque, event: WorkerEvent) !void {
             ctx.resolved_provider = try ctx.alloc.dupe(u8, slug);
         },
         .model_call => |record| if (record.served_model) |served| {
-            noteServedModel(ctx, record.model, served) catch |err| {
-                debug_trace.logf("cli_ask", "served model notice dropped err={s}", .{@errorName(err)});
+            noteServedModel(ctx, served) catch |err| {
+                debug_trace.logf("cli_ask", "served model kept dropped err={s}", .{@errorName(err)});
             };
         },
         .turn_phase_update => |update| {
@@ -4105,14 +4105,12 @@ fn pushSystemNotice(raw_ctx: *anyopaque, text: []const u8) !void {
 }
 
 /// Keeps the model that answered in place of the requested one for
-/// `fx ask --json`, and shows the person a notice once per session.
-fn noteServedModel(ctx: *AskContext, requested: []const u8, served: []const u8) !void {
+/// `fx ask --json`. The person's notice comes from the agent's session
+/// notice path.
+fn noteServedModel(ctx: *AskContext, served: []const u8) !void {
     const kept = try ctx.alloc.dupe(u8, served);
     if (ctx.served_model) |old| ctx.alloc.free(old);
     ctx.served_model = kept;
-    const text = try served_model.notice(ctx.alloc, requested, served);
-    defer ctx.alloc.free(text);
-    try pushSessionNotice(ctx, text);
 }
 
 /// Marks the served-model notices a resumed session already showed, from the
