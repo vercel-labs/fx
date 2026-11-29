@@ -3703,7 +3703,7 @@ test "remoteSetupRefusal ignores malformed workspace .fx.json" {
     try tmp.dir.createDirPath(io_mod.getIo(), "work");
     try tmp.dir.writeFile(io_mod.getIo(), .{
         .sub_path = "work/.fx.json",
-        .data = "{not valid json",
+        .data = "{not valid json}",
     });
     try tmp.dir.writeFile(io_mod.getIo(), .{
         .sub_path = "fxhome/settings.json",

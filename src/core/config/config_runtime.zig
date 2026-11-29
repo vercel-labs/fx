@@ -3420,7 +3420,7 @@ test "loadProfileSettings ignores malformed .fx.json and merges profile workspac
 
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
     try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{not valid json\n");
+    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{not valid json}\n");
 
     const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
     defer alloc.free(home_root);

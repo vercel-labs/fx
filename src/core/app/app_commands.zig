@@ -3391,7 +3391,7 @@ test "sandbox setup command ignores malformed workspace .fx.json" {
     });
     try tmp.dir.writeFile(io_mod.getIo(), .{
         .sub_path = "workspace/.fx.json",
-        .data = "{not valid json",
+        .data = "{not valid json}",
     });
     const home_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
     defer alloc.free(home_dir);
