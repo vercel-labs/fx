@@ -1,6 +1,7 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
+const app_commands = @import("app_commands.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
@@ -16,6 +17,7 @@ const model_catalog = @import("../gateway/model_catalog.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
 const composer_stash = @import("../input/composer_stash.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
+const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const core_input_runtime = @import("../input/runtime.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
@@ -101,7 +103,7 @@ const out_of_credits_options = [_]types.QuestionOption{
 
 /// The out-of-credits picker's choice for `label`, the option picked. Only a
 /// retry goes on with the turn, so only it marks `worker`'s work for Herdr.
-fn outOfCreditsChoice(worker: *worker_runtime.WorkerRuntime, label: []const u8) agent_runtime.OutOfCreditsChoice {
+fn outOfCreditsChoice(worker: anytype, label: []const u8) agent_runtime.OutOfCreditsChoice {
     if (std.mem.eql(u8, label, out_of_credits_options[0].label)) {
         worker.markBeganWork();
         return .retry;
@@ -364,6 +366,10 @@ pub fn Bindings(comptime App: type) type {
                     agentResolveToolActionDisplayTarget
                 else
                     null,
+                .resolve_command_placement = if (comptime @hasDecl(App, "resolveCommandPlacement"))
+                    agentResolveCommandPlacement
+                else
+                    null,
                 .describe_tool_action = agentDescribeToolAction,
                 .describe_tool_action_completed = agentDescribeToolActionCompleted,
                 .describe_tool_action_denied = agentDescribeToolActionDenied,
@@ -442,6 +448,10 @@ pub fn Bindings(comptime App: type) type {
                     null,
                 .ask_out_of_credits = if (comptime @hasDecl(@TypeOf(agent.worker), "requestRouteRecoveryAnswerBlocking"))
                     agentAskOutOfCredits
+                else
+                    null,
+                .ask_daily_limit = if (comptime @hasDecl(@TypeOf(agent.worker), "requestRouteRecoveryAnswerBlocking"))
+                    agentAskDailyLimit
                 else
                     null,
                 .continue_selection = if (comptime provider_runtime.supported(App)) agentContinueSelection else null,
@@ -587,6 +597,7 @@ pub fn Bindings(comptime App: type) type {
                 .drain_assistant_text = workerBridgeDrainAssistantText,
                 .hold_model_call = workerBridgeHoldModelCall,
                 .open_model_picker = workerBridgeOpenModelPicker,
+                .open_google_api_key_picker = workerBridgeOpenGoogleApiKeyPicker,
                 .semantic_notice = workerBridgeSemanticNotice,
                 .credential_refreshed = workerBridgeCredentialRefreshed,
                 .command_output = workerBridgeCommandOutput,
@@ -1108,7 +1119,7 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             if (comptime @hasDecl(App, "snapshotMcpDefinition")) {
-                return app.snapshotMcpDefinition(arena, name, known, app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode);
+                return app.snapshotMcpDefinition(agent, arena, name, known);
             }
             return .unavailable;
         }
@@ -1135,6 +1146,12 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             return app.resolveToolActionDisplayTarget(agent, arena, call);
+        }
+
+        fn agentResolveCommandPlacement(ctx: *anyopaque, arena: Allocator, call: ToolCall) !?types.CommandPlacement {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            return app.resolveCommandPlacement(agent, arena, call);
         }
 
         fn agentDescribeToolAction(ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
@@ -1423,10 +1440,10 @@ pub fn Bindings(comptime App: type) type {
             app_session_runtime.Runtime(App).reachWorkspace(appOf(agent), agent, dir, tool_name);
         }
 
-        fn agentPropagateGrant(ctx: *anyopaque, tool_name: []const u8, target_path: []const u8) !void {
+        fn agentPropagateGrant(ctx: *anyopaque, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            try app_worker_runtime.Runtime(App).propagateGrant(app, agent, tool_name, target_path);
+            try app_worker_runtime.Runtime(App).propagateGrant(app, agent, tool_name, target_path, shell_epoch);
         }
 
         fn agentPushEvent(ctx: *anyopaque, event: WorkerEvent) !void {
@@ -1624,7 +1641,8 @@ pub fn Bindings(comptime App: type) type {
                             .fx_login => "Run /login to repair this source.",
                             .chatgpt_subscription => "Reconnect Codex through /login to repair this source.",
                             .grok_subscription => "Reconnect Grok through /login to repair this source.",
-                            .vercel_oidc_token, .ai_gateway_api_key, .stored_key => "Run /provider to repair this source.",
+                            .google_subscription => "Reconnect Google through /login to repair this source.",
+                            .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key => "Run /provider to repair this source.",
                             .host_managed => credentials.host_managed_auth_message,
                             .configured => "Check the configured provider auth environment variable.",
                         },
@@ -1656,6 +1674,56 @@ pub fn Bindings(comptime App: type) type {
         fn agentStoredSignInResumed(ctx: *anyopaque) void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             agent.worker.markBeganWork();
+        }
+
+        /// Asks what to do when a provider's daily limit is reached. Esc on
+        /// the picker cancels.
+        fn agentAskDailyLimit(
+            ctx: *anyopaque,
+            model: []const u8,
+            offer_api_key: bool,
+        ) !agent_runtime.DailyLimitChoice {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const switch_label = "Switch to another model";
+            const api_key_label = "Use a Gemini API key";
+            const cancel_label = "Cancel this turn";
+            var options_buf: [3]types.QuestionOption = undefined;
+            var option_count: usize = 0;
+            options_buf[option_count] = .{
+                .label = switch_label,
+                .description = "Open the model picker with your message back in the composer.",
+            };
+            option_count += 1;
+            if (offer_api_key) {
+                options_buf[option_count] = .{
+                    .label = api_key_label,
+                    .description = "Enter a Gemini API key in /provider google api-key with your message kept in the composer.",
+                };
+                option_count += 1;
+            }
+            options_buf[option_count] = .{
+                .label = cancel_label,
+                .description = "Stop this request.",
+            };
+            option_count += 1;
+            const question = if (model.len > 0)
+                try std.heap.c_allocator.print("Daily limit reached for {s}. What should fx do?", .{model})
+            else
+                try std.heap.c_allocator.dupe(u8, "Daily limit reached. What should fx do?");
+            defer std.heap.c_allocator.free(question);
+            const entry = types.QuestionBatchEntry{
+                .question = question,
+                .options = options_buf[0..option_count],
+            };
+            const answers = try agent.worker.requestRouteRecoveryAnswerBlocking(std.heap.c_allocator, &.{entry});
+            defer if (answers) |owned| {
+                for (owned) |label| std.heap.c_allocator.free(label);
+                std.heap.c_allocator.free(owned);
+            };
+            const label = if (answers) |owned| (if (owned.len > 0) owned[0] else "") else "";
+            if (std.mem.eql(u8, label, switch_label)) return .switch_model;
+            if (offer_api_key and std.mem.eql(u8, label, api_key_label)) return .use_api_key;
+            return .cancel;
         }
 
         fn agentFormatToolExecutionError(ctx: *anyopaque, arena: Allocator, tool_name: []const u8, err: anyerror) ![]const u8 {
@@ -1797,8 +1865,29 @@ pub fn Bindings(comptime App: type) type {
                 }
                 // The picker borrows the composer as its query box; the
                 // person's draft goes back when the pick or the close is done.
-                if (comptime @hasField(App, "input_runtime")) app.input_runtime.stashModelPickerDraft();
+                // An open `/effort` menu closes first, so its query is not
+                // kept as the draft.
+                if (comptime @hasField(App, "input_runtime")) {
+                    if (comptime @hasDecl(InputRuntime, "cancelEffortMenu")) _ = app.input_runtime.cancelEffortMenu(app.alloc, "worker_model_picker");
+                    if (comptime @hasField(InputRuntime, "usage_menu")) app_commands.Handlers(App).closeUsageMenu(app, "worker_model_picker");
+                    app.input_runtime.stashModelPickerDraft();
+                }
                 try input_completion_runtime.CompletionRuntime(App).openCurrentModelPicker(app);
+            }
+        }
+
+        fn workerBridgeOpenGoogleApiKeyPicker(ctx: *anyopaque) !void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            if (comptime @hasField(App, "input_runtime") and
+                @hasField(App, "auth") and
+                provider_picker_runtime.supported(App))
+            {
+                const InputRuntime = @TypeOf(app.input_runtime);
+                if (comptime @hasField(InputRuntime, "model_picker_draft")) {
+                    if (app.input_runtime.model_picker_draft != null) return;
+                }
+                try provider_picker_runtime.Runtime(App).openGoogleApiKeyPrompt(app);
             }
         }
 
@@ -1870,7 +1959,7 @@ pub fn Bindings(comptime App: type) type {
         fn workerBridgeSessionGrant(ctx: *anyopaque, grant: types.PermissionGrant) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            try app.allowToolForSession(agent, grant.tool_name, grant.target_path);
+            try app.allowToolForSession(agent, grant.tool_name, grant.target_path, grant.shell_epoch);
         }
 
         fn workerBridgeErrorText(ctx: *anyopaque, notice: types.SemanticNotice) !void {
@@ -1908,11 +1997,36 @@ const FakeWorker = struct {
     fail_diff_push: bool = false,
     fail_semantic_push: bool = false,
     fail_command_output_push: bool = false,
+    recovery_question: std.ArrayList(u8) = .empty,
+    recovery_options: std.ArrayList([]u8) = .empty,
+    recovery_reply: []const u8 = "",
 
     fn deinit(self: *FakeWorker) void {
         for (self.events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
         self.events.deinit(std.heap.c_allocator);
+        self.recovery_question.deinit(std.heap.c_allocator);
+        for (self.recovery_options.items) |label| std.heap.c_allocator.free(label);
+        self.recovery_options.deinit(std.heap.c_allocator);
     }
+
+    pub fn requestRouteRecoveryAnswerBlocking(
+        self: *FakeWorker,
+        a: std.mem.Allocator,
+        entries: []const types.QuestionBatchEntry,
+    ) !?[][]u8 {
+        self.recovery_question.clearRetainingCapacity();
+        try self.recovery_question.appendSlice(std.heap.c_allocator, entries[0].question);
+        for (self.recovery_options.items) |label| std.heap.c_allocator.free(label);
+        self.recovery_options.clearRetainingCapacity();
+        for (entries[0].options) |option| {
+            try self.recovery_options.append(std.heap.c_allocator, try std.heap.c_allocator.dupe(u8, option.label));
+        }
+        const out = try a.alloc([]u8, 1);
+        out[0] = try a.dupe(u8, self.recovery_reply);
+        return out;
+    }
+
+    pub fn markBeganWork(_: *FakeWorker) void {}
 
     pub fn pushEvent(self: *FakeWorker, alloc: std.mem.Allocator, event: WorkerEvent) !void {
         const owned = try worker_runtime.dupeWorkerEvent(alloc, event);
@@ -1958,7 +2072,7 @@ const FakeWorker = struct {
         self.propagated_history_turns += 1;
     }
 
-    pub fn propagateGrant(self: *FakeWorker, alloc: std.mem.Allocator, tool_name: []const u8, target_path: []const u8) !void {
+    pub fn propagateGrant(self: *FakeWorker, alloc: std.mem.Allocator, tool_name: []const u8, target_path: []const u8, _: u64) !void {
         _ = alloc;
         _ = tool_name;
         _ = target_path;
@@ -2368,7 +2482,7 @@ const FakeApp = struct {
         }
     }
 
-    fn allowToolForSession(self: *FakeApp, _: anytype, tool_name: []const u8, target_path: []const u8) !void {
+    fn allowToolForSession(self: *FakeApp, _: anytype, tool_name: []const u8, target_path: []const u8, _: u64) !void {
         _ = tool_name;
         _ = target_path;
         self.grant_count += 1;
@@ -2473,7 +2587,7 @@ const NoOverridePersistentApp = struct {
         _ = record;
     }
 
-    fn allowToolForSession(self: *NoOverridePersistentApp, _: anytype, tool_name: []const u8, target_path: []const u8) !void {
+    fn allowToolForSession(self: *NoOverridePersistentApp, _: anytype, tool_name: []const u8, target_path: []const u8, _: u64) !void {
         _ = self;
         _ = tool_name;
         _ = target_path;
@@ -2575,7 +2689,7 @@ test "agent deps forward app callbacks through core types" {
         .removed_turn_count = 1,
         .compaction_count = 1,
     } });
-    try deps.propagate_grant(deps.ctx, "read_file", "/tmp/a");
+    try deps.propagate_grant(deps.ctx, "read_file", "/tmp/a", 0);
     const finished = try types.dupeFinishedPrompt(std.heap.c_allocator, .{ .turn = .{
         .compacted_summary = .{
             .summary = @constCast("finished"),
@@ -3153,7 +3267,7 @@ test "worker bridge deps forward UI operations" {
         .turn_duration_ms = 130_000,
         .token_progress = .{ .input_tokens = 10_000, .output_tokens = 5_000 },
     } });
-    try deps.session_grant(deps.ctx, .{ .tool_name = @constCast("read_file"), .target_path = @constCast("/tmp/a") });
+    try deps.session_grant(deps.ctx, .{ .tool_name = @constCast("read_file"), .target_path = @constCast("/tmp/a"), .shell_epoch = 0 });
     try deps.error_text(deps.ctx, .{
         .topic = "system",
         .tone = .@"error",
@@ -3278,6 +3392,35 @@ test "worker bridge history append fallback updates runtime history" {
         "saved",
         app.agent().session.agent.history.items[0].assistant.assistant,
     );
+}
+
+test "agentAskDailyLimit formats question and options per route with no retry" {
+    const alloc = std.testing.allocator;
+    var app = FakeApp.init(alloc);
+    defer app.deinit();
+    const deps = Bindings(FakeApp).agentRuntimeDeps(&app, (&app).agent());
+    const ask = deps.ask_daily_limit.?;
+
+    // Plan route: Switch to another model, Use a Gemini API key, Cancel this turn.
+    app.agent().worker.recovery_reply = "Use a Gemini API key";
+    const plan_choice = try ask(deps.ctx, "gemini-4-hydrogen", true);
+    try std.testing.expectEqual(agent_runtime.DailyLimitChoice.use_api_key, plan_choice);
+    try std.testing.expectEqualStrings(
+        "Daily limit reached for gemini-4-hydrogen. What should fx do?",
+        app.agent().worker.recovery_question.items,
+    );
+    try std.testing.expectEqual(@as(usize, 3), app.agent().worker.recovery_options.items.len);
+    try std.testing.expectEqualStrings("Switch to another model", app.agent().worker.recovery_options.items[0]);
+    try std.testing.expectEqualStrings("Use a Gemini API key", app.agent().worker.recovery_options.items[1]);
+    try std.testing.expectEqualStrings("Cancel this turn", app.agent().worker.recovery_options.items[2]);
+
+    // API key route: omits Use a Gemini API key.
+    app.agent().worker.recovery_reply = "Switch to another model";
+    const key_choice = try ask(deps.ctx, "gemini-4-hydrogen", false);
+    try std.testing.expectEqual(agent_runtime.DailyLimitChoice.switch_model, key_choice);
+    try std.testing.expectEqual(@as(usize, 2), app.agent().worker.recovery_options.items.len);
+    try std.testing.expectEqualStrings("Switch to another model", app.agent().worker.recovery_options.items[0]);
+    try std.testing.expectEqualStrings("Cancel this turn", app.agent().worker.recovery_options.items[1]);
 }
 
 test "eb03: copyOwnedSteering preserves input_id across arena copy" {

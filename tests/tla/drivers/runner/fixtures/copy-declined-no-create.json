@@ -1,0 +1,48 @@
+{
+  "covers": [
+    "decline-no-create"
+  ],
+  "title": "No fx-sandbox yet: a No to the copy question creates nothing on Vercel and writes nothing.",
+  "setup": {
+    "calls": {
+      "c1": {
+        "req": "remote",
+        "rule": "none",
+        "floor": "none",
+        "sub": false,
+        "repo": "A"
+      }
+    },
+    "surface": "interactive",
+    "login": "valid",
+    "configured": false,
+    "configValid": true,
+    "destOk": true,
+    "sandbox": false,
+    "records": {
+      "A": "none"
+    },
+    "answers": [
+      "decline"
+    ],
+    "cancels": {},
+    "retries": {},
+    "newTurns": 0,
+    "loginChange": null,
+    "outcomes": {
+      "c1": [
+        "refused"
+      ]
+    },
+    "prompts": 1,
+    "writes": 0,
+    "sandboxAfter": false,
+    "recordsAfter": {
+      "A": "none"
+    }
+  },
+  "tamper": {
+    "setup": "create-without-yes"
+  },
+  "drive": {}
+}
