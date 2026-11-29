@@ -188,6 +188,7 @@ fn testExecutionAuthority(call: ToolCall) command_admission.ToolExecutionAuthori
 pub const FakeCompletion = struct {
     status: std.http.Status = .ok,
     daily_limit: bool = false,
+    needs_account_change: bool = false,
     err_body: ?[]const u8 = null,
     failure_schema: ?[]const u8 = null,
     failure_request_shape: ?[]const u8 = null,
@@ -360,6 +361,7 @@ pub const FakeGateway = struct {
             return .{ .failed = .{
                 .kind = gateway_client.httpFailureKind(alloc, .fromHttpStatus(completion.status), err_body),
                 .daily_limit = completion.daily_limit,
+                .needs_account_change = completion.needs_account_change,
                 .http_status = completion.status,
                 .detail = err_body,
                 .retry_after_seconds = completion.retry_after_seconds,

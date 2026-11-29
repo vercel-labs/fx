@@ -2,9 +2,10 @@ name: Binary Size
 
 on:
   pull_request:
-  # A push to main builds and caches that commit's binaries, so a pull request
-  # based on it builds only its own. Pull requests never save the cache: a
-  # pull request's cache is visible only to that pull request.
+  # A push to main measures the new main commit against the one before it on
+  # every target, and caches its binaries, so a pull request based on it
+  # builds only its own. Pull requests never save the cache: a pull request's
+  # cache is visible only to that pull request.
   push:
     branches: [main]
 
@@ -19,59 +20,60 @@ permissions:
 
 jobs:
   compare:
-    name: ReleaseSafe delta (${{ matrix.name }})
-    runs-on: ${{ matrix.runner }}
+    name: ReleaseSafe delta (${{ matrix.os }}-${{ matrix.arch }})
+    runs-on: ${{ matrix.os == 'linux' && (matrix.arch == 'x86_64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm') || (matrix.arch == 'x86_64' && 'macos-15-intel' || 'macos-15') }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: linux-x86_64
-            target: x86_64-linux
-            runner: ubuntu-24.04
-            section_format: elf
-            expected_file: "ELF 64-bit LSB.*x86-64"
-          - name: linux-aarch64
-            target: aarch64-linux
-            runner: ubuntu-24.04-arm
-            section_format: elf
-            expected_file: "ELF 64-bit LSB.*ARM aarch64"
-          - name: macos-x86_64
-            target: x86_64-macos
-            runner: macos-15-intel
-            section_format: macho
-            expected_file: "Mach-O 64-bit executable x86_64"
-          - name: macos-aarch64
-            target: aarch64-macos
-            runner: macos-15
-            section_format: macho
-            expected_file: "Mach-O 64-bit executable arm64"
+        # Pull requests measure the Linux targets only. macOS runners are few,
+        # and the required macOS arm64 check waits for them, so the macOS
+        # targets are measured after the merge, on each push to main.
+        os: ${{ fromJSON(github.event_name == 'push' && '["linux", "macos"]' || '["linux"]') }}
+        arch: [x86_64, aarch64]
     env:
-      # On main, the pushed commit is the base later pull requests compare to.
-      BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+      # A pull request compares to its base commit; a push to main compares
+      # the new main commit to the main commit before it.
+      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
       HEAD_SHA: ${{ github.sha }}
-      EXPECTED_FILE: ${{ matrix.expected_file }}
-      SECTION_FORMAT: ${{ matrix.section_format }}
-      TARGET: ${{ matrix.target }}
+      TARGET: ${{ matrix.arch }}-${{ matrix.os }}
+      SECTION_FORMAT: ${{ matrix.os == 'macos' && 'macho' || 'elf' }}
+      EXPECTED_FILE: ${{ matrix.os == 'macos' && format('Mach-O 64-bit executable {0}', matrix.arch == 'aarch64' && 'arm64' || 'x86_64') || format('ELF 64-bit LSB.*{0}', matrix.arch == 'aarch64' && 'ARM aarch64' || 'x86-64') }}
+      EVIDENCE_NAME: ${{ matrix.os }}-${{ matrix.arch }}-${{ github.event.pull_request.number || github.sha }}
 
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
+      # Each commit builds with the Zig version it pins, so the base differs
+      # from the head when a change moves the toolchain.
+      - name: Read Zig versions
+        id: zig-versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          pinned() {
+            git show "$1:build.zig.zon" | sed -n 's/^ *\.minimum_zig_version = "\([^"]*\)",$/\1/p'
+          }
+          head_version="$(pinned "$HEAD_SHA")"
+          base_version="$(pinned "$BASE_SHA")"
+          test -n "$head_version"
+          test -n "$base_version"
+          echo "head=$head_version" >> "$GITHUB_OUTPUT"
+          echo "base=$base_version" >> "$GITHUB_OUTPUT"
+
       - name: Setup Zig
-        if: github.event_name == 'pull_request'
         uses: mlugg/setup-zig@v2
         with:
-          version: "0.17.1"
+          version: ${{ steps.zig-versions.outputs.head }}
           use-cache: false
 
       - name: Test size reporter
         if: github.event_name == 'pull_request'
         run: python3 -m unittest scripts.tests.test_binary_size -v
 
-      - name: Build pull request binary
-        if: github.event_name == 'pull_request'
+      - name: Build head binary
         shell: bash
         run: |
           set -euo pipefail
@@ -79,7 +81,7 @@ jobs:
           mkdir -p "$evidence_dir"
           test "$(git rev-parse HEAD)" = "$HEAD_SHA"
           ZIG_GLOBAL_CACHE_DIR="$RUNNER_TEMP/fx-global-cache" zig build \
-            -Dtarget=${{ matrix.target }} \
+            -Dtarget="$TARGET" \
             -Doptimize=ReleaseSafe \
             --cache-dir "$RUNNER_TEMP/fx-head-cache"
           cp zig-out/bin/fx "$evidence_dir/head-fx"
@@ -94,40 +96,50 @@ jobs:
           cat "$evidence_dir/head-sections.txt"
 
       # These are release-style builds, and the Linux arm64 and macOS binaries
-      # run nowhere else on a pull request.
+      # run nowhere else on a pull request or a push to main.
       - name: Smoke test native binary
-        if: github.event_name == 'pull_request'
         env:
           AI_GATEWAY_API_KEY: ""
           VERCEL_OIDC_TOKEN: ""
         run: scripts/smoke-binary.sh "$RUNNER_TEMP/fx-binary-size-evidence/head-fx"
 
-      # The base commit builds with the Zig version it pins, which differs
-      # from this pull request's when the pull request changes the toolchain.
-      - name: Read base Zig version
-        id: base-zig
+      # The cache version covers the saved path, so the head binary is saved
+      # from the same folder that pull requests restore their base into. The
+      # restore or base build below replaces it, and the base is measured only
+      # after one of them succeeds.
+      - name: Keep head binary for later pull requests
+        if: github.event_name == 'push'
         shell: bash
         run: |
           set -euo pipefail
-          version="$(git show "$BASE_SHA:build.zig.zon" | sed -n 's/^ *\.minimum_zig_version = "\([^"]*\)",$/\1/p')"
-          test -n "$version"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/fx-binary-size-base-bin"
+          cp "$RUNNER_TEMP/fx-binary-size-evidence/head-fx" "$RUNNER_TEMP/fx-binary-size-base-bin/fx"
+
+      - name: Save head binary
+        if: github.event_name == 'push'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/fx-binary-size-base-bin
+          key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.head }}-${{ env.HEAD_SHA }}
 
       - name: Restore base binary
         id: base-cache
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/fx-binary-size-base-bin
-          key: binary-size-base-v1-${{ matrix.target }}-zig-${{ steps.base-zig.outputs.version }}-${{ env.BASE_SHA }}
+          key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.base }}-${{ env.BASE_SHA }}
 
       - name: Setup base Zig
         if: steps.base-cache.outputs.cache-hit != 'true'
         uses: mlugg/setup-zig@v2
         with:
-          version: ${{ steps.base-zig.outputs.version }}
+          version: ${{ steps.zig-versions.outputs.base }}
           use-cache: false
 
+      # A base that does not build, such as a broken main, gives no delta. It
+      # warns instead of failing, because the head is not at fault.
       - name: Build base binary
+        id: base-build
         if: steps.base-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
@@ -139,25 +151,24 @@ jobs:
           trap cleanup EXIT INT TERM
           git worktree add --detach "$base_worktree" "$BASE_SHA"
           test "$(git -C "$base_worktree" rev-parse HEAD)" = "$BASE_SHA"
-          (
+          if ! (
             cd "$base_worktree"
             ZIG_GLOBAL_CACHE_DIR="$RUNNER_TEMP/fx-base-global-cache" zig build \
-              -Dtarget=${{ matrix.target }} \
+              -Dtarget="$TARGET" \
               -Doptimize=ReleaseSafe \
               --cache-dir "$RUNNER_TEMP/fx-base-cache"
-          )
+          ); then
+            printf '%s\n' "::warning title=Base commit does not build::${TARGET} base ${BASE_SHA} does not build, so there is no size delta."
+            echo "built=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           mkdir -p "$RUNNER_TEMP/fx-binary-size-base-bin"
           cp "$base_worktree/zig-out/bin/fx" "$RUNNER_TEMP/fx-binary-size-base-bin/fx"
-
-      - name: Save base binary
-        if: github.event_name == 'push' && steps.base-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/fx-binary-size-base-bin
-          key: binary-size-base-v1-${{ matrix.target }}-zig-${{ steps.base-zig.outputs.version }}-${{ env.BASE_SHA }}
+          echo "built=true" >> "$GITHUB_OUTPUT"
 
       - name: Measure base binary
-        if: github.event_name == 'pull_request'
+        id: base
+        if: steps.base-cache.outputs.cache-hit == 'true' || steps.base-build.outputs.built == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -174,7 +185,7 @@ jobs:
           cat "$evidence_dir/base-sections.txt"
 
       - name: Compare binary sizes
-        if: github.event_name == 'pull_request'
+        if: steps.base.outcome == 'success'
         id: size
         shell: bash
         run: |
@@ -203,10 +214,10 @@ jobs:
             "::warning title=Binary size increase::${TARGET} ReleaseSafe grew by ${DELTA_BYTES} bytes; inspect the retained section report."
 
       - name: Upload size evidence
-        if: always() && github.event_name == 'pull_request'
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: binary-size-evidence-${{ matrix.name }}-${{ github.event.pull_request.number }}
+          name: binary-size-evidence-${{ env.EVIDENCE_NAME }}
           path: |
             ${{ runner.temp }}/fx-binary-size-evidence/report.json
             ${{ runner.temp }}/fx-binary-size-evidence/report.md
@@ -221,7 +232,7 @@ jobs:
         if: steps.size.outputs.warning == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: binary-size-binaries-${{ matrix.name }}-${{ github.event.pull_request.number }}
+          name: binary-size-binaries-${{ env.EVIDENCE_NAME }}
           path: |
             ${{ runner.temp }}/fx-binary-size-evidence/base-fx
             ${{ runner.temp }}/fx-binary-size-evidence/head-fx

@@ -9594,6 +9594,60 @@ test "processQueuedPrompt keeps ending a rejected request at once when the host 
     try std.testing.expectEqual(std.http.Status.bad_request, hooks.http_status.?);
 }
 
+const no_plan_message = "Your Google account needs an active Google AI Pro or Google AI Ultra subscription to use your plan in fx.";
+
+/// Runs a request whose provider answers that the account must change, on a
+/// host that can ask and presses Enter at any wait. Returns how many
+/// requests went out.
+fn runAccountChangeFailure(hooks: *FakeAgentRuntimeDeps, origin: runtime_config.TurnOrigin) !usize {
+    const completions = [_]FakeCompletion{
+        .{ .status = .forbidden, .needs_account_change = true, .err_body = no_plan_message },
+        .{ .content = "MUST_NOT_RUN" },
+    };
+    var gateway = FakeGateway.init(hooks.alloc, &completions);
+    defer gateway.deinit();
+    hooks.enable_interactive_notices = true;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    hooks.continue_on_need_user = &continue_flag;
+    defer hooks.continue_on_need_user = null;
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.origin = origin;
+    var job = fixture.job();
+    job.provider = .google;
+    job.credential_source = .google_subscription;
+
+    try runFakePrompt(&gateway, hooks, config, job);
+    return gateway.request_models.items.len;
+}
+
+test "processQueuedPrompt ends the turn on one notice when the account must change, even on a host that can ask" {
+    var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer hooks.deinit();
+
+    // No wait: no generic "rejected" status under the message and no resend.
+    try std.testing.expectEqual(@as(usize, 1), try runAccountChangeFailure(&hooks, .root));
+    try std.testing.expect(needUserText(&hooks) == null);
+    try std.testing.expectEqual(@as(usize, 1), hooks.interactive_notices.items.len);
+    try std.testing.expectEqualStrings(no_plan_message, hooks.interactive_notices.items[0].body);
+    try std.testing.expectEqual(@as(usize, 0), hooks.system_notices.items.len);
+    try std.testing.expect(hooks.http_status == null);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+}
+
+test "processQueuedPrompt reports a subagent's account failure as its HTTP error, so its parent learns why" {
+    var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer hooks.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), try runAccountChangeFailure(&hooks, .subagent));
+    try std.testing.expect(needUserText(&hooks) == null);
+    try std.testing.expectEqual(@as(usize, 0), hooks.interactive_notices.items.len);
+    try std.testing.expectEqual(std.http.Status.forbidden, hooks.http_status.?);
+    try std.testing.expect(std.mem.find(u8, hooks.http_detail.?, no_plan_message) != null);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+}
+
 test "processQueuedPrompt waits for a sign-in after an expired login and resends with the new credential" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{

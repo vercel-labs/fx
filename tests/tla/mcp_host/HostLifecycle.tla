@@ -34,7 +34,8 @@
 \* status refresh, or a call using the host; a reload no longer waits for
 \* one. When the config empties, or was empty, the shell swaps hosts
 \* instead, and the new one also waits for every retired host's processes;
-\* that only narrows what the model allows, so it is left out (MaxHosts 1).
+\* that only narrows what the model allows, so it is left out here (Hosts == {1}).
+\* HostSwap.tla models the swap, with the leases an old host keeps.
 \*
 \* Server states per host (runtime.zig State, folded):
 \*   absent       not in the config (removed)
