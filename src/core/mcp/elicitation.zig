@@ -1806,6 +1806,8 @@ test "core's URL errors follow the engine's verdict: unsafe is InsecureUrl, unre
         .{ .url = "http://a.localhost/x", .want = error.InsecureUrl },
         .{ .url = "http://example.test/x", .want = error.InsecureUrl },
         .{ .url = "ftp://example.test/x", .want = error.InsecureUrl },
+        .{ .url = "http://%6cocalhost/x", .want = error.InsecureUrl },
+        .{ .url = "https://[::1]\xc2\xa0", .want = error.InvalidUrl },
         .{ .url = "https://u@example.test/x", .want = error.InvalidUrl },
         .{ .url = "https://example.test/x ", .want = error.InvalidUrl },
         .{ .url = " https://example.test/x", .want = error.InvalidUrl },

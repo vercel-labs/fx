@@ -1,6 +1,8 @@
 //! The one rule for the URL of an elicitation. The engine reads a URL question with it (`elicitation.parse`) and the host
 //! reads the same question with it (`core/mcp/elicitation.zig`), so the two never differ. It is not the rule for an OAuth
 //! redirect or discovery URL: those follow RFC 8252 (`auth/discovery.zig` `secureOrLoopback`). Pure; nothing allocates.
+//! It may show fewer URLs than the engine's old rule (`discovery.parseUrl` and `secureOrLoopback`) did, never one more:
+//! the `mcp_elicitation_url` fuzz target (`core/mcp_host/wire_tests.zig`) holds that.
 
 const std = @import("std");
 
@@ -8,10 +10,11 @@ const std = @import("std");
 pub const Verdict = enum {
     /// `https`, or `http` to `localhost`, `127.0.0.1` or `[::1]`: fx may show it.
     ok,
-    /// A URL fx read and will not open: `http` to any other host (other `127.x` and `*.localhost` too), `ftp`, and every
-    /// other scheme. fx declines the question and says why.
+    /// A URL fx read and will not open: `http` to any other host (other `127.x`, `*.localhost` and a host written with
+    /// percent escapes too), `ftp`, and every other scheme that has a host. fx declines the question and says why.
     unsafe,
-    /// A string fx cannot read as a URL: no parse, userinfo, no host, or whitespace around it. The question is refused.
+    /// A string fx cannot read as a URL: no parse, userinfo, no host, whitespace around it, or something other than a port
+    /// after an IPv6 literal. A scheme with no host, such as `javascript:`, is one. The question is refused, with no notice.
     unreadable,
 };
 
@@ -21,12 +24,25 @@ const edge_whitespace = " \t\r\n";
 pub fn classify(url: []const u8) Verdict {
     if (url.len == 0) return .unreadable;
     if (!std.mem.eql(u8, url, std.mem.trim(u8, url, edge_whitespace))) return .unreadable;
+    if (bracketedHostHasJunk(url)) return .unreadable;
     const uri = std.Uri.parse(url) catch return .unreadable;
     if (uri.user != null or uri.password != null) return .unreadable;
     var buffer: [std.Io.net.HostName.max_len]u8 = undefined;
-    const host = hostOf(uri, &buffer) orelse return .unreadable;
+    _ = hostOf(uri, &buffer) orelse return .unreadable;
     if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) return .ok;
-    return if (isLoopbackHttp(uri, host)) .ok else .unsafe;
+    return if (isLoopbackHttp(uri)) .ok else .unsafe;
+}
+
+/// Whether the authority starts with an IPv6 literal that something other than a port follows, such as `[::1]` and a
+/// no-break space. `std.Uri.parse` accepts it; a browser and the old engine rule do not.
+fn bracketedHostHasJunk(url: []const u8) bool {
+    const separator = std.mem.find(u8, url, "://") orelse return false;
+    const after = url[separator + 3 ..];
+    const authority = after[0 .. std.mem.findAny(u8, after, "/?#") orelse after.len];
+    if (authority.len == 0 or authority[0] != '[') return false;
+    const close = std.mem.findScalar(u8, authority, ']') orelse return false;
+    const tail = authority[close + 1 ..];
+    return tail.len > 0 and tail[0] != ':';
 }
 
 /// The host of `url` as it is shown to the person, null when `url` has none. For a URL `classify` calls `ok`. The
@@ -37,14 +53,18 @@ pub fn hostOf(uri: std.Uri, buffer: *[std.Io.net.HostName.max_len]u8) ?[]const u
     return if (host.len == 0) null else host;
 }
 
-fn isLoopbackHttp(uri: std.Uri, host: []const u8) bool {
+/// Loopback is decided on the host as written, never on its percent-decoded form: `%6cocalhost` is not `localhost`.
+fn isLoopbackHttp(uri: std.Uri) bool {
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return false;
-    return std.ascii.eqlIgnoreCase(host, "localhost") or
-        std.mem.eql(u8, host, "127.0.0.1") or
-        std.mem.eql(u8, host, "[::1]");
+    const written = switch (uri.host orelse return false) {
+        .raw, .percent_encoded => |bytes| bytes,
+    };
+    return std.ascii.eqlIgnoreCase(written, "localhost") or
+        std.mem.eql(u8, written, "127.0.0.1") or
+        std.mem.eql(u8, written, "[::1]");
 }
 
-test "the verdict of every class of URL, as core read them before the engine shared the rule" {
+test "the verdict of every class of URL" {
     const cases = [_]struct { url: []const u8, want: Verdict }{
         .{ .url = "https://example.test/x", .want = .ok },
         .{ .url = "http://localhost:1/x", .want = .ok },
@@ -82,6 +102,17 @@ test "the verdict of every class of URL, as core read them before the engine sha
         .{ .url = "http://LocalHost:80/x", .want = .ok },
         .{ .url = "http://127.255.255.254/x", .want = .unsafe },
         .{ .url = "https://\xc3\xa9.test/x", .want = .ok },
+        .{ .url = "http://%6cocalhost/x", .want = .unsafe },
+        .{ .url = "http://%6C%6F%63%61%6C%68%6F%73%74/x", .want = .unsafe },
+        .{ .url = "http://127.0.0.%31/x", .want = .unsafe },
+        .{ .url = "http://%5b::1%5d/x", .want = .unreadable },
+        .{ .url = "http://localhost%2f@evil.test/x", .want = .unreadable },
+        .{ .url = "https://%6cocalhost/x", .want = .ok },
+        .{ .url = "https://[::1]\xc2\xa0", .want = .unreadable },
+        .{ .url = "http://[::1]\xc2\xa0/x", .want = .unreadable },
+        .{ .url = "https://[::1]\\x", .want = .unreadable },
+        .{ .url = "https://[::1]:443/x\xc2\xa0", .want = .ok },
+        .{ .url = "https://example.test/\xc3\xa9", .want = .ok },
     };
     for (cases) |case| {
         std.testing.expectEqual(case.want, classify(case.url)) catch |err| {

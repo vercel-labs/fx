@@ -480,14 +480,14 @@ test "refuses what the client can't show" {
 
 test "an unsafe URL is read, so that the host declines it and says why; only an unreadable one is refused" {
     var form: Form = .{};
-    for ([_][]const u8{ "http://example.com/x", "http://127.0.0.2/x", "http://a.localhost/x", "ftp://example.com/x", "http://127.1/x" }) |url| {
+    for ([_][]const u8{ "http://example.com/x", "http://127.0.0.2/x", "http://a.localhost/x", "ftp://example.com/x", "http://127.1/x", "http://%6cocalhost/x" }) |url| {
         var params: [128]u8 = undefined;
         const text = try std.mem.print(&params, "{{\"mode\":\"url\",\"message\":\"m\",\"url\":\"{s}\"}}", .{url});
         const request = try parse(text, &form);
         try testing.expectEqual(Mode.url, request.mode);
         try testing.expectEqualStrings(url, request.url);
     }
-    for ([_][]const u8{ "https://example.com/x ", " https://example.com/x", "https://u@example.com/x", "not a url", "https://example.com\\n" }) |url| {
+    for ([_][]const u8{ "https://example.com/x ", " https://example.com/x", "https://u@example.com/x", "not a url", "https://example.com\\n", "https://[::1]\xc2\xa0" }) |url| {
         var params: [128]u8 = undefined;
         const text = try std.mem.print(&params, "{{\"mode\":\"url\",\"message\":\"m\",\"url\":\"{s}\"}}", .{url});
         try testing.expectError(error.Unreadable, parse(text, &form));

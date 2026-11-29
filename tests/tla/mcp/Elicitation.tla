@@ -34,8 +34,8 @@
 \* The ghost `refusedFit` records an answer that fits the form and was refused.
 \*
 \* `readable` for a URL (ELIC-03) is the engine's one rule for it, `classify` in
-\* src/mcp/protocol/elicitation_url.zig: a string that is no URL, a URL with userinfo, and one with whitespace around it
-\* are unreadable, so `readable` is FALSE and a request gets the error. A URL that is readable and that fx will not
+\* src/mcp/protocol/elicitation_url.zig: a string that is no URL, a URL with userinfo, one with whitespace around it, and one with junk after an IPv6
+\* literal are unreadable, so `readable` is FALSE and a request gets the error. A URL that is readable and that fx will not
 \* open (http to another host, ftp) is readable here: the host is asked and declines it, which is the "decline" answer
 \* below, and the server of a request receives that decline.
 EXTENDS Naturals, FiniteSets
