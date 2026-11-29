@@ -19,8 +19,10 @@
 // import past each module's front door is REJECTED by FrontDoorOnly, a
 // crossing swapped for a new one, which keeps the count, is REJECTED by
 // NoNewCrossing, and a removed crossing import and an unchanged tree are
-// ACCEPTED. A rejection must be in the head. A trace cut in half must give
-// no verdict, as a TLC failure must never pass.
+// ACCEPTED. A crossing written over several lines, as zig fmt writes a long
+// import, is REJECTED too, and removing it again is ACCEPTED. A rejection
+// must be in the head. A trace cut in half must give no verdict, as a TLC
+// failure must never pass.
 //
 // Usage (from the repository root):
 //   bun tests/tla/drivers/import_rules/driver.ts                   # base: the merge base of HEAD and origin/main
@@ -304,6 +306,7 @@ type Plant = {
 };
 
 const PLANT_LINE = (target: string) => `const import_rules_plant = @import("${target}");\n`;
+const PLANT_LINES = (target: string) => `const import_rules_plant = @import(\n    "${target}",\n);\n`;
 
 function firstZigFile(tree: string, folder: string): string {
   const name = readdirSync(join(tree, folder)).filter((entry) => entry.endsWith(".zig")).sort()[0];
@@ -330,11 +333,22 @@ function addNewCrossing(tree: string) {
   appendFileSync(join(tree, NEW_CROSSING[0]), PLANT_LINE("../../ui/render.zig"));
 }
 
+function addNewCrossingOverLines(tree: string) {
+  appendFileSync(join(tree, NEW_CROSSING[0]), PLANT_LINES("../../ui/render.zig"));
+}
+
 function plants(tree: string, graph: Graph): Plant[] {
   const appFile = firstZigFile(tree, "src/core/app");
   const list: Plant[] = [
     { name: "an unchanged tree", verdict: "ACCEPTED", plant: () => {} },
     { name: "a new crossing", verdict: "REJECTED", property: "NoNewCrossing", edge: NEW_CROSSING, plant: addNewCrossing },
+    {
+      name: "a new crossing over several lines",
+      verdict: "REJECTED",
+      property: "NoNewCrossing",
+      edge: NEW_CROSSING,
+      plant: addNewCrossingOverLines,
+    },
     { name: "a trace TLC cannot read (cut in half)", verdict: "NO VERDICT", damage: (trace) => trace.slice(0, trace.length / 2) },
   ];
   for (const [module, door] of Object.entries(graph.doors)) {
@@ -373,6 +387,15 @@ function plants(tree: string, graph: Graph): Plant[] {
   } else {
     console.log("self-check: the tree has no crossing left to remove or swap");
   }
+  list.push({
+    name: "a crossing over several lines, added and removed again",
+    verdict: "ACCEPTED",
+    count: "same",
+    plant: (copy) => {
+      addNewCrossingOverLines(copy);
+      removeImport(copy, NEW_CROSSING);
+    },
+  });
   return list;
 }
 
