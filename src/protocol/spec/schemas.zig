@@ -577,11 +577,11 @@ fn splitTable(
         in_table = true;
         const row = std.mem.trimStart(u8, line, " \t");
         if (std.mem.startsWith(u8, row, "| Today |") or std.mem.startsWith(u8, row, "| --- |")) continue;
-        if (count == rows.len) return error.TableTooLong;
         const cells = tableRowCells(cells_per_row, line) orelse {
             failure.line = line;
             return error.MalformedTableRow;
         };
+        if (count == rows.len) return error.TableTooLong;
         rows[count] = .{ .line = line, .cells = cells };
         count += 1;
     }
@@ -798,6 +798,14 @@ test "a names table of exactly the row cap passes and one more row fails" {
     const rows = try checkNamesTableAgainstAcp(comptime namesTableWithRows(max_names_table_rows), &failure);
     try std.testing.expectEqual(max_names_table_rows, rows);
     try expectNamesTableError(error.TableTooLong, comptime namesTableWithRows(max_names_table_rows + 1));
+}
+
+test "splitTable reports a malformed row past the buffer as malformed, and a valid one as too long" {
+    var failure: TableFailure = .{};
+    var rows: [1]TableRow(names_table_cells) = undefined;
+    try std.testing.expectError(error.MalformedTableRow, splitTable(names_table_cells, "| `a` | x | `b` | y |\n| `c` | x |\n", &rows, &failure));
+    try std.testing.expectEqualStrings("| `c` | x |", failure.line);
+    try std.testing.expectError(error.TableTooLong, splitTable(names_table_cells, "| `a` | x | `b` | y |\n| `c` | x | `d` | y |\n", &rows, &failure));
 }
 
 /// Checks one row of the names table: a known direction, an old name that is not blank and not already
@@ -1446,6 +1454,12 @@ test "scanSchemaSection fails with DefsNotObject when $defs is not an object, wi
     defer text.deinit();
     const text_defs = field(text.value, "$defs") orelse return error.TestUnexpectedResult;
     try std.testing.expectError(error.DefsNotObject, scanSchemaSection("| `Alpha` | Meaning |\n", text_defs, &listed, &failure));
+
+    const null_value = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"$defs\": null}", .{});
+    defer null_value.deinit();
+    const null_defs = field(null_value.value, "$defs") orelse return error.TestUnexpectedResult;
+    try std.testing.expectError(error.DefsNotObject, scanSchemaSection("", null_defs, &listed, &failure));
+    try std.testing.expectError(error.DefsNotObject, scanSchemaSection("| `Alpha` | Meaning |\n", null_defs, &listed, &failure));
 }
 
 test "scanSchemaSection fails with UnknownType on a name that $defs does not define, and names it" {
