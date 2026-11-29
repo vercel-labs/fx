@@ -577,11 +577,11 @@ fn splitTable(
         in_table = true;
         const row = std.mem.trimStart(u8, line, " \t");
         if (std.mem.startsWith(u8, row, "| Today |") or std.mem.startsWith(u8, row, "| --- |")) continue;
-        if (count == rows.len) return error.TableTooLong;
         const cells = tableRowCells(cells_per_row, line) orelse {
             failure.line = line;
             return error.MalformedTableRow;
         };
+        if (count == rows.len) return error.TableTooLong;
         rows[count] = .{ .line = line, .cells = cells };
         count += 1;
     }
