@@ -93,8 +93,9 @@ pub fn extract(alloc: Allocator, options: ExtractOptions) !tool_mcp_runtime.Call
 /// repeat it as JSON text, so a text item that holds the same JSON goes when
 /// what is left fits the cap whole: the model still gets the structured copy.
 /// A result over the cap is cut to its text, which leaves `structuredContent`
-/// out (`serialize_capped`), so it keeps every text item, as a command's view does.
-/// The caller owns the returned envelope.
+/// out (`serialize_cut`), so it keeps every text item, as a command's view does.
+/// Beside `serialize_capped`, this parses the text items once and writes no
+/// byte of the result twice. The caller owns the returned envelope.
 fn serialize_for_model(
     alloc: Allocator,
     server_name: []const u8,
@@ -105,31 +106,52 @@ fn serialize_for_model(
     var arena_impl = std.heap.ArenaAllocator.init(alloc);
     defer mem_utils.deinit_arena(arena_impl);
     const arena = arena_impl.allocator();
-    if (try without_structured_text_copies(arena, result)) |single| {
-        var whole = std.Io.Writer.Allocating.init(arena);
-        try write_envelope(arena, &whole.writer, server_name, tool_name, single);
-        if (fits_whole(whole.writer.buffered(), max_tool_result_bytes)) return try alloc.dupe(u8, whole.writer.buffered());
-    }
-    return serialize_capped(alloc, server_name, tool_name, result, max_tool_result_bytes);
+    const without = try without_structured_text_copies(arena, result) orelse
+        return serialize_capped(alloc, server_name, tool_name, result, max_tool_result_bytes);
+    var single = std.Io.Writer.Allocating.init(arena);
+    try write_envelope(arena, &single.writer, server_name, tool_name, without.result);
+    const single_output = single.writer.buffered();
+    if (fits_whole(single_output, max_tool_result_bytes)) return try alloc.dupe(u8, single_output);
+    const original_bytes = single_output.len + try dropped_items_bytes(arena, without);
+    return serialize_cut(alloc, server_name, tool_name, result, original_bytes, max_tool_result_bytes);
 }
 
-/// `result` without the text items of its `content` that hold the same JSON as
-/// its `structuredContent`, or null when it has none. The copy is allocated in
-/// `arena` and shares every other value with `result`.
-fn without_structured_text_copies(arena: Allocator, result: std.json.Value) !?std.json.Value {
+/// A result without the text items of its `content` that hold the same JSON as
+/// its `structuredContent`, and the items it left out.
+const WithoutCopies = struct {
+    result: std.json.Value,
+    kept_count: usize,
+    dropped: []const std.json.Value,
+};
+
+/// `result` without its text copies of `structuredContent`, or null when it has
+/// none. The copy is allocated in `arena` and shares every other value with `result`.
+fn without_structured_text_copies(arena: Allocator, result: std.json.Value) !?WithoutCopies {
     const structured = result.object.get("structuredContent") orelse return null;
     if (structured == .null) return null;
     const content = result.object.get("content") orelse return null;
     if (content != .array) return null;
     var kept = std.json.Array.init(arena);
+    var dropped = std.json.Array.init(arena);
     for (content.array.items) |item| {
         const copy = try is_structured_text_copy(arena, item, structured);
-        if (!copy) try kept.append(item);
+        if (copy) try dropped.append(item) else try kept.append(item);
     }
-    if (kept.items.len == content.array.items.len) return null;
+    if (dropped.items.len == 0) return null;
     var single = try result.object.clone(arena);
     try single.put(arena, "content", .{ .array = kept });
-    return .{ .object = single };
+    return .{ .result = .{ .object = single }, .kept_count = kept.items.len, .dropped = dropped.items };
+}
+
+/// How much longer the envelope of the whole result is than that of
+/// `without.result`: each dropped item as `write_envelope` writes it, and a
+/// comma for each, except that `content` has one comma fewer than items, so
+/// when no item is kept the dropped items bring one comma fewer.
+fn dropped_items_bytes(arena: Allocator, without: WithoutCopies) !usize {
+    var counter: std.Io.Writer.Discarding = .init(&.{});
+    for (without.dropped) |item| try writeJsonProjection(arena, &counter.writer, item, false);
+    const commas = if (without.kept_count == 0) without.dropped.len - 1 else without.dropped.len;
+    return @as(usize, @intCast(counter.fullCount())) + commas;
 }
 
 fn is_structured_text_copy(arena: Allocator, item: std.json.Value, structured: std.json.Value) !bool {
@@ -444,11 +466,28 @@ fn serialize_capped(
     if (fits_whole(full_output, max_tool_result_bytes)) {
         return try alloc.dupe(u8, full_output);
     }
+    return serialize_cut(alloc, server_name, tool_name, result, full_output.len, max_tool_result_bytes);
+}
+
+/// The envelope of a result over the cap: the longest start of its text that
+/// fits, then a marker that names `original_bytes`, the length of the whole
+/// envelope. The caller owns the returned envelope.
+fn serialize_cut(
+    alloc: Allocator,
+    server_name: []const u8,
+    tool_name: []const u8,
+    result: std.json.Value,
+    original_bytes: usize,
+    max_tool_result_bytes: usize,
+) ![]u8 {
+    var arena_impl = std.heap.ArenaAllocator.init(alloc);
+    defer mem_utils.deinit_arena(arena_impl);
+    const arena = arena_impl.allocator();
 
     const combined = try collect_result_text(arena, result);
     const marker = try arena.print(
         "\n... [mcp tool result truncated for {s}/{s}: original {d} bytes; cap is {d} bytes]\n",
-        .{ server_name, tool_name, full_output.len, max_tool_result_bytes },
+        .{ server_name, tool_name, original_bytes, max_tool_result_bytes },
     );
 
     const truncation_source = if (combined.len == 0) marker else combined;
@@ -472,7 +511,7 @@ fn serialize_capped(
             server_name,
             tool_name,
             inner,
-            full_output.len,
+            original_bytes,
             max_tool_result_bytes,
         );
         if (candidate.len <= max_tool_result_bytes) {
@@ -490,7 +529,7 @@ fn serialize_capped(
             server_name,
             tool_name,
             marker,
-            full_output.len,
+            original_bytes,
             max_tool_result_bytes,
         );
     }
@@ -783,10 +822,37 @@ test "a structured result the cap would cut keeps its text copy, as a command's 
     defer for_model.deinit(alloc);
 
     // The cut envelope holds only the start of the text, so the model gets the
-    // start of the copy rather than the marker alone.
+    // start of the copy rather than the marker alone. Its marker names the
+    // length of the whole envelope, as the command's view does.
     try std.testing.expect(std.mem.find(u8, for_model.model_output, "\"text\":\"{ \\\"blob\\\": \\\"qqq") != null);
     try std.testing.expect(std.mem.find(u8, for_model.model_output, "\"truncated\":true") != null);
     try std.testing.expectEqualStrings(as_sent.model_output, for_model.model_output);
+}
+
+test "a cut result names its whole length whichever items are copies" {
+    const alloc = std.testing.allocator;
+    const start = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[";
+    const copy = "{\"type\":\"text\",\"text\":\"{ \\\"blob\\\": \\\"" ++ text_utils.repeat("q", 300) ++ "\\\" }\"}";
+    const other = "{\"type\":\"text\",\"text\":\"other\"}";
+    const end = "],\"structuredContent\":{\"blob\":\"" ++ text_utils.repeat("q", 300) ++ "\"}}}";
+    for ([_][]const u8{
+        start ++ other ++ "," ++ copy ++ end,
+        start ++ copy ++ "," ++ other ++ "," ++ copy ++ end,
+        start ++ copy ++ "," ++ copy ++ end,
+    }) |response| {
+        var as_sent = try extract(alloc, .{
+            .server_name = "server",
+            .tool_name = "mcp__server__tool",
+            .response = response,
+            .max_tool_result_bytes = 384,
+            .protocol = .legacy,
+        });
+        defer as_sent.deinit(alloc);
+        var for_model = try extract_for_model_capped(alloc, 384, response);
+        defer for_model.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, for_model.model_output, "\"truncated\":true") != null);
+        try std.testing.expectEqualStrings(as_sent.model_output, for_model.model_output);
+    }
 }
 
 test "a text item that is not JSON stays beside structured content" {
