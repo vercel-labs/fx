@@ -137,6 +137,50 @@ describe("prompt cache A/B helpers", () => {
     }
   });
 
+  test("the recording proxy flush returns at its bound when a stream stays open", async () => {
+    let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      idleTimeout: 0,
+      fetch: () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              streamController = controller;
+              controller.enqueue(new TextEncoder().encode('data: {"type":"stream-start"}\n\n'));
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        ),
+    });
+    const proxy = startRecordingProxy(`http://127.0.0.1:${upstream.port}`);
+    try {
+      const response = await fetch(`${proxy.url}/v4/ai/language-model`, {
+        method: "POST",
+        body: JSON.stringify({ prompt: [], tools: [] }),
+      });
+      const reader = response.body!.getReader();
+      const first = await reader.read();
+      expect(first.done).toBe(false);
+
+      const started = Date.now();
+      await proxy.flush(100);
+      const elapsed = Date.now() - started;
+      expect(elapsed).toBeGreaterThanOrEqual(80);
+      expect(elapsed).toBeLessThan(1_000);
+      expect(proxy.requests).toHaveLength(1);
+      expect(proxy.requests[0].usage).toBeNull();
+    } finally {
+      try {
+        streamController?.close();
+      } catch {}
+      await proxy.flush(500);
+      proxy.stop();
+      upstream.stop(true);
+    }
+  });
+
   test("the fixture is a repository on master with every file committed", () => {
     const repo = mkdtempSync(join(tmpdir(), "fx-cache-ab-fixture-"));
     try {

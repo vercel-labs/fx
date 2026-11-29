@@ -93,8 +93,8 @@ export function parseStreamUsage(stream: string): StreamUsage | null {
 export interface RecordingProxy {
   url: string;
   requests: RecordedRequest[];
-  /** Resolves once every started response stream has finished recording usage. */
-  flush(): Promise<void>;
+  /** Resolves once every started response stream has finished recording usage, or after `timeoutMs`. */
+  flush(timeoutMs?: number): Promise<void>;
   stop(): void;
 }
 
@@ -102,6 +102,7 @@ export interface RecordingProxy {
 export function startRecordingProxy(upstream = DEFAULT_UPSTREAM): RecordingProxy {
   const requests: RecordedRequest[] = [];
   const pending: Promise<void>[] = [];
+  let openStreams = 0;
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -123,13 +124,17 @@ export function startRecordingProxy(upstream = DEFAULT_UPSTREAM): RecordingProxy
       for (const name of ["content-encoding", "content-length"]) outHeaders.delete(name);
       if (!response.body) return new Response(null, { status: response.status, headers: outHeaders });
       const [toClient, toRecord] = response.body.tee();
+      openStreams += 1;
       pending.push(
         new Response(toRecord)
           .text()
           .then((text) => {
             record.usage = parseStreamUsage(text);
           })
-          .catch(() => {}),
+          .catch(() => {})
+          .finally(() => {
+            openStreams -= 1;
+          }),
       );
       return new Response(toClient, { status: response.status, headers: outHeaders });
     },
@@ -137,8 +142,19 @@ export function startRecordingProxy(upstream = DEFAULT_UPSTREAM): RecordingProxy
   return {
     url: `http://127.0.0.1:${server.port}`,
     requests,
-    async flush() {
-      await Promise.allSettled(pending);
+    async flush(timeoutMs = 10_000) {
+      if (pending.length === 0) return;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const settled = await Promise.race([
+        Promise.allSettled(pending).then(() => true),
+        new Promise<false>((resolve) => {
+          timer = setTimeout(() => resolve(false), timeoutMs);
+        }),
+      ]);
+      if (timer !== undefined) clearTimeout(timer);
+      if (!settled && openStreams > 0) {
+        console.error(`recording proxy: ${openStreams} response streams still open after ${timeoutMs} ms`);
+      }
     },
     stop: () => server.stop(true),
   };
