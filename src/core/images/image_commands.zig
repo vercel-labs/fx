@@ -11,6 +11,8 @@ const registered_entities = @import("../input/registered_entities.zig");
 const clipboard_protocol = @import("../../ui/terminal/clipboard_protocol.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const builtin = @import("builtin");
+const terminal_env = @import("../shared/terminal_env.zig");
 
 const InsertImageResult = enum { inserted, rejected, input_full };
 const ImageSourceLifetime = enum { retained, temporary };
@@ -36,6 +38,15 @@ fn writeInputFullNotice(app: anytype) !void {
         .tone = .neutral,
         .body = "input is full; image not attached",
     }, true);
+}
+
+/// Whether Ctrl+V asks the terminal for its image instead of reading the
+/// clipboard here. Local macOS reads it itself. Over SSH the terminal must
+/// send it. Elsewhere fx asks only after the terminal has shown paste-event
+/// support, so a terminal without it gets the text paste at once.
+pub fn ctrlVAsksTerminalForImage(on_macos: bool, ssh_session: bool, paste_events_proven: bool) bool {
+    const reads_locally = on_macos and !ssh_session;
+    return !reads_locally and (ssh_session or paste_events_proven);
 }
 
 pub fn Commands(comptime App: type) type {
@@ -111,11 +122,25 @@ pub fn Commands(comptime App: type) type {
             return image_attachments.loadClipboardImageAttachment(app.alloc);
         }
 
+        /// The session facts the Ctrl+V rule reads. Test apps supply the SSH
+        /// fact and the paste-event proof, as the clipboard reader is supplied.
+        fn ctrlVNeedsTerminalImage(app: *App) bool {
+            const ssh_session = if (comptime @hasDecl(App, "clipboardSshSession"))
+                app.clipboardSshSession()
+            else
+                terminal_env.sshSession();
+            const proven = if (comptime @hasDecl(App, "terminalPasteEventsProven"))
+                app.terminalPasteEventsProven()
+            else
+                false;
+            return ctrlVAsksTerminalForImage(builtin.target.os.tag == .macos, ssh_session, proven);
+        }
+
         fn attemptClipboardImage(app: *App) !ClipboardImageAttempt {
             // Where fx cannot read the clipboard itself, the terminal sends the
             // image later; `attachTerminalClipboardOutcome` takes its reply.
             if (comptime @hasDecl(App, "requestTerminalClipboardImage")) {
-                if (!image_attachments.nativeClipboardImageReadable()) {
+                if (ctrlVNeedsTerminalImage(app)) {
                     try app.requestTerminalClipboardImage();
                     return .handled;
                 }
@@ -324,6 +349,16 @@ const FakeApp = struct {
     terminal_clipboard_requests: usize = 0,
     clipboard_text_reads: usize = 0,
     clipboard_unsupported: bool = false,
+    clipboard_over_ssh: bool = false,
+    paste_events_proven: bool = false,
+
+    pub fn clipboardSshSession(self: *const FakeApp) bool {
+        return self.clipboard_over_ssh;
+    }
+
+    pub fn terminalPasteEventsProven(self: *const FakeApp) bool {
+        return self.paste_events_proven;
+    }
 
     pub fn loadClipboardImageAttachment(self: *FakeApp) !image_attachments.ClipboardImageAttachment {
         if (self.clipboard_unsupported) return error.Unsupported;
@@ -1122,11 +1157,11 @@ test "managePending reports empty lists populated lists and clear" {
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
 }
 
-test "attachClipboard asks the terminal where fx cannot read the clipboard" {
+test "attachClipboard asks the terminal once paste events are proven where fx cannot read the clipboard" {
     if (image_attachments.nativeClipboardImageReadable()) return error.SkipZigTest;
 
     const alloc = std.testing.allocator;
-    var app = FakeApp{ .alloc = alloc };
+    var app = FakeApp{ .alloc = alloc, .paste_events_proven = true };
     defer app.deinit();
 
     try Commands(FakeApp).attachClipboard(&app);
@@ -1144,11 +1179,7 @@ test "attachClipboard is silent on unsupported platforms" {
 
     try Commands(FakeApp).attachClipboard(&app);
 
-    if (image_attachments.nativeClipboardImageReadable()) {
-        try std.testing.expectEqual(@as(usize, 0), app.terminal_clipboard_requests);
-    } else {
-        try std.testing.expectEqual(@as(usize, 1), app.terminal_clipboard_requests);
-    }
+    try std.testing.expectEqual(@as(usize, 0), app.terminal_clipboard_requests);
     try std.testing.expectEqual(@as(usize, 0), app.transcript.items.len);
     try std.testing.expect(!app.shell.render_requests.hasReason(.footer));
 }
@@ -1164,6 +1195,51 @@ test "an empty paste never asks the terminal for the clipboard" {
 
     try std.testing.expectEqual(@as(usize, 0), app.terminal_clipboard_requests);
     try std.testing.expectEqual(@as(usize, 0), app.transcript.items.len);
+}
+
+test "clipboard image request rule asks the terminal only over SSH or once paste events are proven" {
+    try std.testing.expect(!ctrlVAsksTerminalForImage(false, false, false));
+    try std.testing.expect(ctrlVAsksTerminalForImage(false, false, true));
+    try std.testing.expect(ctrlVAsksTerminalForImage(false, true, false));
+    try std.testing.expect(!ctrlVAsksTerminalForImage(true, false, false));
+    try std.testing.expect(!ctrlVAsksTerminalForImage(true, false, true));
+    try std.testing.expect(ctrlVAsksTerminalForImage(true, true, false));
+}
+
+test "clipboard image stays local on Linux before paste events are proven" {
+    if (builtin.target.os.tag == .macos) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    var app = FakeApp{ .alloc = alloc };
+    defer app.deinit();
+
+    const result = try Commands(FakeApp).attachClipboardImage(&app);
+    try std.testing.expect(result == .no_image);
+    try std.testing.expectEqual(@as(usize, 0), app.terminal_clipboard_requests);
+}
+
+test "clipboard image asks the terminal on Linux once paste events are proven" {
+    if (builtin.target.os.tag == .macos) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    var app = FakeApp{ .alloc = alloc, .paste_events_proven = true };
+    defer app.deinit();
+
+    const result = try Commands(FakeApp).attachClipboardImage(&app);
+    try std.testing.expect(result == .handled);
+    try std.testing.expectEqual(@as(usize, 1), app.terminal_clipboard_requests);
+}
+
+test "clipboard image asks the terminal over SSH before paste events are proven" {
+    if (builtin.target.os.tag == .macos) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    var app = FakeApp{ .alloc = alloc, .clipboard_over_ssh = true };
+    defer app.deinit();
+
+    const result = try Commands(FakeApp).attachClipboardImage(&app);
+    try std.testing.expect(result == .handled);
+    try std.testing.expectEqual(@as(usize, 1), app.terminal_clipboard_requests);
 }
 
 test "a terminal clipboard image is inserted at the cursor as a snapshot" {

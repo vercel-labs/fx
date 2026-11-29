@@ -43,7 +43,7 @@ ASSUME MaxCtrlV \in Nat
 ASSUME Mutation \in {"none", "current_today", "paste_uses_current_owner",
                      "no_exit_mode_reset", "paste_attach_in_modal",
                      "listing_while_busy_accepted", "no_reply_deadline",
-                     "rearm_after_denial"}
+                     "rearm_after_denial", "ctrl_v_always_asks"}
 
 Owners == {"composer", "modal", "decision"}
 MimeLists == {"png_only", "png_text", "text", "unknown", "empty"}
@@ -80,14 +80,16 @@ VARIABLES
     keys,             \* keys typed so far
     ctrlVs,           \* Ctrl+V reads started so far
     suspends,         \* Ctrl+Z suspends so far
-    rearms            \* mode re-arms / frame resets so far
+    rearms,           \* mode re-arms / frame resets so far
+    proven,           \* TRUE once a paste-event listing was accepted (paste events proven)
+    askedUnproven     \* ghost: a Ctrl+V read started without that proof
 
 vars == <<mode5522, pasteEventsDenied, lifecycle, activeOwner, pasteOwner,
           recordedOwner, phase, discardListing, ctrlVOpen, openReads,
           listingMimes, readKind, pwState, term, wire, leaked, pastesStarted,
           activePaste, settledCount, imgCompPaste, pngTextCompPaste,
           postDenialPaste, attachedPaste, failedPaste, lastSettlement,
-          textOwner, lastAttachOwner, keys, ctrlVs, suspends, rearms>>
+          textOwner, lastAttachOwner, keys, ctrlVs, suspends, rearms, proven, askedUnproven>>
 
 Tokens ==
     {<<"key", o>> : o \in Owners}
@@ -128,6 +130,8 @@ TypeOK ==
     /\ ctrlVs \in 0..MaxCtrlV
     /\ suspends \in 0..1
     /\ rearms \in 0..1
+    /\ proven \in BOOLEAN
+    /\ askedUnproven \in BOOLEAN
 
 Init ==
     /\ mode5522 = IF Mutation = "current_today" THEN "off" ELSE "on"
@@ -161,6 +165,8 @@ Init ==
     /\ ctrlVs = 0
     /\ suspends = 0
     /\ rearms = 0
+    /\ proven = FALSE
+    /\ askedUnproven = FALSE
 
 -----------------------------------------------------------------------------
 (* Person & lifecycle actions.                                             *)
@@ -177,13 +183,21 @@ TypeKey ==
                    pastesStarted, activePaste, settledCount, imgCompPaste,
                    pngTextCompPaste, postDenialPaste, attachedPaste,
                    failedPaste, lastSettlement, textOwner, lastAttachOwner,
-                   ctrlVs, suspends, rearms>>
+                   ctrlVs, suspends, rearms, proven, askedUnproven>>
+
+\* Ctrl+V asks the terminal for its image only after a paste-event listing was
+\* accepted and paste events were not denied. Local Linux only: macOS reads the
+\* clipboard itself and SSH always asks, and neither is modelled here. Without
+\* the proof, Ctrl+V is the text paste, which this model does not open a read for.
+CtrlVAsksTerminal == proven /\ ~pasteEventsDenied
 
 StartCtrlV ==
     /\ lifecycle = "running"
     /\ ctrlVs < MaxCtrlV
     /\ phase = "idle"
     /\ ~ctrlVOpen
+    /\ (Mutation = "ctrl_v_always_asks" \/ CtrlVAsksTerminal)
+    /\ askedUnproven' = (askedUnproven \/ ~CtrlVAsksTerminal)
     /\ ctrlVOpen' = TRUE
     /\ openReads' = openReads + 1
     /\ ctrlVs' = ctrlVs + 1
@@ -193,7 +207,7 @@ StartCtrlV ==
                    pastesStarted, activePaste, settledCount, imgCompPaste,
                    pngTextCompPaste, postDenialPaste, attachedPaste,
                    failedPaste, lastSettlement, textOwner, lastAttachOwner,
-                   keys, suspends, rearms>>
+                   keys, suspends, rearms, proven>>
 
 FinishCtrlV ==
     /\ lifecycle = "running"
@@ -206,7 +220,7 @@ FinishCtrlV ==
                    pastesStarted, activePaste, settledCount, imgCompPaste,
                    pngTextCompPaste, postDenialPaste, attachedPaste,
                    failedPaste, lastSettlement, textOwner, lastAttachOwner,
-                   keys, ctrlVs, suspends, rearms>>
+                   keys, ctrlVs, suspends, rearms, proven, askedUnproven>>
 
 PersonPaste ==
     /\ lifecycle = "running"
@@ -225,14 +239,14 @@ PersonPaste ==
                     /\ pwState' = "fresh"
                ELSE IF pasteEventsDenied
                THEN /\ term' = <<<<"bracketed_paste", p>>>>
-                    /\ UNCHANGED pwState
-               ELSE /\ UNCHANGED <<term, pwState>>
+                    /\ UNCHANGED <<pwState, proven, askedUnproven>>
+               ELSE /\ UNCHANGED <<term, pwState, proven, askedUnproven>>
     /\ UNCHANGED <<mode5522, pasteEventsDenied, lifecycle, activeOwner,
                    pasteOwner, recordedOwner, phase, discardListing, ctrlVOpen,
                    openReads, listingMimes, readKind, wire, leaked, activePaste,
                    settledCount, pngTextCompPaste, attachedPaste, failedPaste,
                    lastSettlement, textOwner, lastAttachOwner, keys, ctrlVs,
-                   suspends, rearms>>
+                   suspends, rearms, proven, askedUnproven>>
 
 ExitNormal ==
     /\ lifecycle = "running"
@@ -243,7 +257,7 @@ ExitNormal ==
                    readKind, pwState, term, wire, leaked, pastesStarted,
                    activePaste, settledCount, imgCompPaste, pngTextCompPaste,
                    postDenialPaste, attachedPaste, failedPaste, lastSettlement,
-                   textOwner, lastAttachOwner, keys, ctrlVs, suspends, rearms>>
+                   textOwner, lastAttachOwner, keys, ctrlVs, suspends, rearms, proven, askedUnproven>>
 
 ExitSignalOrHangup ==
     /\ lifecycle = "running"
@@ -254,7 +268,7 @@ ExitSignalOrHangup ==
                    readKind, pwState, term, wire, leaked, pastesStarted,
                    activePaste, settledCount, imgCompPaste, pngTextCompPaste,
                    postDenialPaste, attachedPaste, failedPaste, lastSettlement,
-                   textOwner, lastAttachOwner, keys, ctrlVs, suspends, rearms>>
+                   textOwner, lastAttachOwner, keys, ctrlVs, suspends, rearms, proven, askedUnproven>>
 
 Suspend ==
     /\ lifecycle = "running"
@@ -267,7 +281,7 @@ Suspend ==
                    readKind, pwState, term, wire, leaked, pastesStarted,
                    activePaste, settledCount, imgCompPaste, pngTextCompPaste,
                    postDenialPaste, attachedPaste, failedPaste, lastSettlement,
-                   textOwner, lastAttachOwner, keys, ctrlVs, rearms>>
+                   textOwner, lastAttachOwner, keys, ctrlVs, rearms, proven, askedUnproven>>
 
 Resume ==
     /\ lifecycle = "suspended"
@@ -282,7 +296,7 @@ Resume ==
                    readKind, pwState, term, wire, leaked, pastesStarted,
                    activePaste, settledCount, imgCompPaste, pngTextCompPaste,
                    postDenialPaste, attachedPaste, failedPaste, lastSettlement,
-                   textOwner, lastAttachOwner, keys, ctrlVs, suspends, rearms>>
+                   textOwner, lastAttachOwner, keys, ctrlVs, suspends, rearms, proven, askedUnproven>>
 
 RearmOrResetMode ==
     /\ lifecycle = "running"
@@ -300,7 +314,7 @@ RearmOrResetMode ==
                    pastesStarted, activePaste, settledCount, imgCompPaste,
                    pngTextCompPaste, postDenialPaste, attachedPaste,
                    failedPaste, lastSettlement, textOwner, lastAttachOwner,
-                   keys, ctrlVs, suspends>>
+                   keys, ctrlVs, suspends, proven, askedUnproven>>
 
 -----------------------------------------------------------------------------
 (* Terminal packet transmission (keys may interleave between any packets). *)
@@ -316,7 +330,7 @@ TerminalSendPacket ==
                    pastesStarted, activePaste, settledCount, imgCompPaste,
                    pngTextCompPaste, postDenialPaste, attachedPaste,
                    failedPaste, lastSettlement, textOwner, lastAttachOwner,
-                   keys, ctrlVs, suspends, rearms>>
+                   keys, ctrlVs, suspends, rearms, proven, askedUnproven>>
 
 TerminalPrepareReply ==
     /\ lifecycle = "running"
@@ -328,7 +342,7 @@ TerminalPrepareReply ==
             IF outcome = "ok"
             THEN /\ term' = <<<<"reply_ok">>, <<"reply_data">>, <<"reply_done">>>>
                  /\ pwState' = "used"
-                 /\ UNCHANGED failedPaste
+                 /\ UNCHANGED <<failedPaste, proven, askedUnproven>>
             ELSE IF outcome = "eperm"
             THEN /\ term' = <<<<"reply_eperm">>>>
                  /\ pwState' = "expired"
@@ -339,18 +353,18 @@ TerminalPrepareReply ==
                  /\ failedPaste' = [failedPaste EXCEPT ![activePaste] = TRUE]
             ELSE /\ term' = <<>>
                  /\ failedPaste' = [failedPaste EXCEPT ![activePaste] = TRUE]
-                 /\ UNCHANGED pwState
+                 /\ UNCHANGED <<pwState, proven, askedUnproven>>
        ELSE \* Second read with the same password gets EPERM.
             /\ term' = <<<<"reply_eperm">>>>
             /\ failedPaste' = [failedPaste EXCEPT ![activePaste] = TRUE]
-            /\ UNCHANGED pwState
+            /\ UNCHANGED <<pwState, proven, askedUnproven>>
     /\ UNCHANGED <<mode5522, pasteEventsDenied, lifecycle, activeOwner,
                    pasteOwner, recordedOwner, phase, discardListing, ctrlVOpen,
                    openReads, listingMimes, readKind, wire, leaked,
                    pastesStarted, activePaste, settledCount, imgCompPaste,
                    pngTextCompPaste, postDenialPaste, attachedPaste,
                    lastSettlement, textOwner, lastAttachOwner, keys, ctrlVs,
-                   suspends, rearms>>
+                   suspends, rearms, proven, askedUnproven>>
 
 -----------------------------------------------------------------------------
 (* fx reads tokens from the input stream.                                  *)
@@ -361,11 +375,11 @@ Settle(p, kind, owner) ==
     /\ IF kind = "attach"
        THEN /\ attachedPaste' = [attachedPaste EXCEPT ![p] = TRUE]
             /\ lastAttachOwner' = owner
-            /\ UNCHANGED textOwner
+            /\ UNCHANGED <<textOwner, askedUnproven>>
        ELSE IF kind = "text_paste"
        THEN /\ textOwner' = [textOwner EXCEPT ![p] = owner]
-            /\ UNCHANGED <<attachedPaste, lastAttachOwner>>
-       ELSE UNCHANGED <<attachedPaste, textOwner, lastAttachOwner>>
+            /\ UNCHANGED <<attachedPaste, lastAttachOwner, askedUnproven>>
+       ELSE UNCHANGED <<attachedPaste, textOwner, lastAttachOwner, askedUnproven>>
 
 Read ==
     /\ lifecycle = "running"
@@ -379,7 +393,7 @@ Read ==
                                listingMimes, readKind, activePaste,
                                settledCount, imgCompPaste, pngTextCompPaste,
                                attachedPaste, failedPaste, lastSettlement,
-                               textOwner, lastAttachOwner>>
+                               textOwner, lastAttachOwner, proven, askedUnproven>>
             [] tok[1] = "bracketed_paste" ->
                 LET p == tok[2] IN
                 /\ recordedOwner' = [recordedOwner EXCEPT ![p] = activeOwner]
@@ -387,18 +401,18 @@ Read ==
                 /\ UNCHANGED <<mode5522, pasteEventsDenied, activeOwner,
                                pasteOwner, phase, discardListing, openReads,
                                listingMimes, readKind, activePaste,
-                               imgCompPaste, pngTextCompPaste, failedPaste>>
+                               imgCompPaste, pngTextCompPaste, failedPaste, proven, askedUnproven>>
             [] tok[1] = "list_ok" ->
                 LET p == tok[2]
                     m == tok[3]
-                IN /\ UNCHANGED <<mode5522, pasteEventsDenied, activeOwner>>
+                IN /\ UNCHANGED <<mode5522, pasteEventsDenied, activeOwner, proven, askedUnproven>>
                    /\ (IF Mutation = "current_today"
                        THEN UNCHANGED <<pasteOwner, recordedOwner, phase,
                                       discardListing, openReads, listingMimes,
                                       readKind, activePaste, settledCount,
                                       imgCompPaste, pngTextCompPaste,
                                       attachedPaste, failedPaste,
-                                      lastSettlement, textOwner, lastAttachOwner>>
+                                      lastSettlement, textOwner, lastAttachOwner, proven, askedUnproven>>
                        ELSE IF (ctrlVOpen \/ phase # "idle")
                                /\ Mutation # "listing_while_busy_accepted"
                        THEN \* Busy: drop incoming listing with a busy notice.
@@ -408,7 +422,7 @@ Read ==
                             /\ UNCHANGED <<pasteOwner, recordedOwner, phase,
                                            openReads, listingMimes, readKind,
                                            activePaste, imgCompPaste,
-                                           pngTextCompPaste>>
+                                           pngTextCompPaste, proven, askedUnproven>>
                        ELSE
                             /\ phase' = "listing"
                             /\ activePaste' = p
@@ -419,16 +433,16 @@ Read ==
                                            settledCount, imgCompPaste,
                                            pngTextCompPaste, attachedPaste,
                                            failedPaste, lastSettlement,
-                                           textOwner, lastAttachOwner>>)
+                                           textOwner, lastAttachOwner, proven, askedUnproven>>)
             [] tok[1] = "list_data" ->
                 UNCHANGED <<mode5522, pasteEventsDenied, activeOwner, pasteOwner,
                                recordedOwner, phase, discardListing, openReads,
                                listingMimes, readKind, activePaste,
                                settledCount, imgCompPaste, pngTextCompPaste,
                                attachedPaste, failedPaste, lastSettlement,
-                               textOwner, lastAttachOwner>>
+                               textOwner, lastAttachOwner, proven, askedUnproven>>
             [] tok[1] = "list_done" ->
-                /\ UNCHANGED <<mode5522, pasteEventsDenied, activeOwner>>
+                /\ UNCHANGED <<mode5522, pasteEventsDenied, activeOwner, askedUnproven>>
                 /\ (IF discardListing
                     THEN /\ discardListing' = FALSE
                          /\ UNCHANGED <<pasteOwner, recordedOwner, phase, openReads,
@@ -436,7 +450,7 @@ Read ==
                                         settledCount, imgCompPaste,
                                         pngTextCompPaste, attachedPaste,
                                         failedPaste, lastSettlement, textOwner,
-                                        lastAttachOwner>>
+                                        lastAttachOwner, proven, askedUnproven>>
                     ELSE IF phase = "listing"
                     THEN LET owner == activeOwner
                              canAttach == (owner = "composer")
@@ -447,10 +461,10 @@ Read ==
                          IN /\ recordedOwner' = [recordedOwner EXCEPT ![activePaste] = owner]
                             /\ IF owner # "composer"
                                THEN imgCompPaste' = [imgCompPaste EXCEPT ![activePaste] = FALSE]
-                               ELSE UNCHANGED imgCompPaste
+                               ELSE UNCHANGED <<imgCompPaste, askedUnproven>>
                             /\ IF owner = "composer" /\ listingMimes = "png_text"
                                THEN pngTextCompPaste' = [pngTextCompPaste EXCEPT ![activePaste] = TRUE]
-                               ELSE UNCHANGED pngTextCompPaste
+                               ELSE UNCHANGED <<pngTextCompPaste, askedUnproven>>
                             /\ IF owner = "decision" \/ (~hasText /\ ~pickImage)
                                THEN /\ phase' = "idle"
                                     /\ pasteOwner' = "none"
@@ -459,23 +473,25 @@ Read ==
                                     /\ openReads' = IF openReads > 0 THEN openReads - 1 ELSE 0
                                     /\ Settle(activePaste, "notice", owner)
                                     /\ activePaste' = 0
-                                    /\ UNCHANGED <<discardListing, failedPaste>>
+                                    /\ proven' = TRUE
+                                    /\ UNCHANGED <<discardListing, failedPaste, askedUnproven>>
                                ELSE LET chosen == IF pickImage THEN "image" ELSE "text"
                                     IN /\ phase' = "await_reply"
                                        /\ readKind' = chosen
                                        /\ listingMimes' = "none"
                                        /\ pasteOwner' = owner
+                                       /\ proven' = TRUE
                                        /\ UNCHANGED <<discardListing,
                                                       openReads, activePaste,
                                                       settledCount,
                                                       attachedPaste, failedPaste,
                                                       lastSettlement, textOwner,
-                                                      lastAttachOwner>>
+                                                      lastAttachOwner, askedUnproven>>
                     ELSE UNCHANGED <<pasteOwner, recordedOwner, phase, discardListing,
                                    openReads, listingMimes, readKind, activePaste,
                                    settledCount, imgCompPaste, pngTextCompPaste,
                                    attachedPaste, failedPaste, lastSettlement,
-                                   textOwner, lastAttachOwner>>)
+                                   textOwner, lastAttachOwner, proven, askedUnproven>>)
             [] tok[1] = "reply_ok" ->
                 /\ IF phase = "await_reply"
                    THEN phase' = "receiving"
@@ -485,16 +501,16 @@ Read ==
                                openReads, listingMimes, readKind, activePaste,
                                settledCount, imgCompPaste, pngTextCompPaste,
                                attachedPaste, failedPaste, lastSettlement,
-                               textOwner, lastAttachOwner>>
+                               textOwner, lastAttachOwner, proven, askedUnproven>>
             [] tok[1] = "reply_data" ->
                 UNCHANGED <<mode5522, pasteEventsDenied, activeOwner, pasteOwner,
                                recordedOwner, phase, discardListing, openReads,
                                listingMimes, readKind, activePaste,
                                settledCount, imgCompPaste, pngTextCompPaste,
                                attachedPaste, failedPaste, lastSettlement,
-                               textOwner, lastAttachOwner>>
+                               textOwner, lastAttachOwner, proven, askedUnproven>>
             [] tok[1] = "reply_done" ->
-                /\ UNCHANGED <<mode5522, pasteEventsDenied, activeOwner>>
+                /\ UNCHANGED <<mode5522, pasteEventsDenied, activeOwner, proven, askedUnproven>>
                 /\ (IF phase = "receiving"
                     THEN LET kind == IF readKind = "image" THEN "attach" ELSE "text_paste"
                              dest == IF kind = "text_paste" /\ Mutation = "paste_uses_current_owner"
@@ -507,14 +523,14 @@ Read ==
                             /\ activePaste' = 0
                             /\ UNCHANGED <<recordedOwner, discardListing,
                                            listingMimes, imgCompPaste,
-                                           pngTextCompPaste, failedPaste>>
+                                           pngTextCompPaste, failedPaste, proven, askedUnproven>>
                     ELSE UNCHANGED <<pasteOwner, recordedOwner, phase, discardListing,
                                    openReads, listingMimes, readKind, activePaste,
                                    settledCount, imgCompPaste, pngTextCompPaste,
                                    attachedPaste, failedPaste, lastSettlement,
-                                   textOwner, lastAttachOwner>>)
+                                   textOwner, lastAttachOwner, proven, askedUnproven>>)
             [] tok[1] = "reply_eperm" ->
-                /\ UNCHANGED activeOwner
+                /\ UNCHANGED <<activeOwner, proven, askedUnproven>>
                 /\ (IF phase \in {"await_reply", "receiving"}
                     THEN /\ mode5522' = "off"
                          /\ pasteEventsDenied' = TRUE
@@ -526,15 +542,15 @@ Read ==
                          /\ Settle(activePaste, "notice", "none")
                          /\ activePaste' = 0
                          /\ UNCHANGED <<recordedOwner, discardListing, listingMimes,
-                                        imgCompPaste, pngTextCompPaste>>
+                                        imgCompPaste, pngTextCompPaste, proven, askedUnproven>>
                     ELSE UNCHANGED <<mode5522, pasteEventsDenied, pasteOwner,
                                    recordedOwner, phase, discardListing,
                                    openReads, listingMimes, readKind, activePaste,
                                    settledCount, imgCompPaste, pngTextCompPaste,
                                    attachedPaste, failedPaste, lastSettlement,
-                                   textOwner, lastAttachOwner>>)
+                                   textOwner, lastAttachOwner, proven, askedUnproven>>)
     /\ UNCHANGED <<lifecycle, ctrlVOpen, pwState, term, leaked, pastesStarted,
-                   postDenialPaste, keys, ctrlVs, suspends, rearms>>
+                   postDenialPaste, keys, ctrlVs, suspends, rearms, askedUnproven>>
 
 ReplyTimeout ==
     /\ lifecycle = "running"
@@ -553,7 +569,7 @@ ReplyTimeout ==
                    recordedOwner, discardListing, ctrlVOpen, listingMimes,
                    pwState, term, wire, leaked, pastesStarted, imgCompPaste,
                    pngTextCompPaste, postDenialPaste, keys, ctrlVs, suspends,
-                   rearms>>
+                   rearms, proven, askedUnproven>>
 
 -----------------------------------------------------------------------------
 
@@ -578,6 +594,9 @@ NoListingOrReplyInTextBox == ~leaked
 
 OneSettlementPerPasteEvent ==
     \A p \in 1..MaxPastes : settledCount[p] <= 1
+
+\* Ctrl+V reads the terminal's clipboard only once paste events are proven.
+NoUnprovenCtrlVRead == ~askedUnproven
 
 NoImageOutsideComposer ==
     lastAttachOwner \in {"none", "composer"}

@@ -446,6 +446,12 @@ const App = struct {
         }
     }
 
+    /// Whether the terminal has shown paste-event support, which Ctrl+V needs
+    /// before it asks the terminal for an image on local Linux.
+    pub fn terminalPasteEventsProven(self: *const Self) bool {
+        return self.terminal_input_runtime.pasteEventsProven();
+    }
+
     pub fn contextRegistry(self: *const Self) context_contract.Registry {
         var registry = default_context_registry;
         if (comptime host_profile.js_host_workspace) {

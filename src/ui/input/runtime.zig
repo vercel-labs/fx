@@ -612,6 +612,10 @@ pub const Runtime = struct {
     /// Session-scoped toggle for kitty paste events (DEC mode 5522). Turned
     /// off if the terminal denies clipboard access (`EPERM`) for a paste event.
     paste_events_enabled: bool = true,
+    /// Set once the terminal has sent a paste-event listing, which proves it
+    /// has mode 5522 on. Ctrl+V on a local Linux session asks the terminal
+    /// for an image only after this is set.
+    paste_events_seen: bool = false,
     /// Origin and target of the open OSC 5522 read, owned with the reader.
     pending_clipboard_read: PendingClipboardRead = .none,
     /// Reads a clipboard image from the terminal when fx cannot read the
@@ -623,6 +627,12 @@ pub const Runtime = struct {
     deferred_session_completed_end: usize = 0,
     native_clear_probe: native_clear_probe_runtime.Runtime = .{},
     terminal_action_decoder: terminal_action_decoder.Decoder = .{},
+
+    /// True while the terminal has shown paste-event support and fx has not
+    /// turned paste events off after a denial.
+    pub fn pasteEventsProven(self: *const Runtime) bool {
+        return self.paste_events_seen and self.paste_events_enabled;
+    }
 
     pub fn deinit(self: *Runtime, alloc: Allocator) void {
         const dropped = self.discardDeferredSessionInput();

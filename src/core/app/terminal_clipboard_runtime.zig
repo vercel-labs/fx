@@ -212,7 +212,10 @@ pub fn Runtime(comptime App: type) type {
                         .tone = .@"error",
                         .body = "terminal sent an unreadable clipboard paste; paste again",
                     }, true),
-                    .paste_event => |*event| try startPasteEventRead(app, event, now_ms),
+                    .paste_event => |*event| {
+                        app.terminal_input_runtime.paste_events_seen = true;
+                        try startPasteEventRead(app, event, now_ms);
+                    },
                 }
             }
         }
@@ -755,6 +758,32 @@ test "terminal clipboard paste-event denial disables mode 5522, shows notice, an
         try TestStd.testing.expectEqualStrings("\x1b[?2004h", app.writtenBytes());
     }
     try TestStd.testing.expect(TestStd.mem.find(u8, app.writtenBytes(), "\x1b[?5522h") == null);
+}
+
+test "terminal clipboard paste-event listing proves paste events for a later Ctrl+V" {
+    const alloc = TestStd.testing.allocator;
+    var app = ClipboardTestFakeApp{ .alloc = alloc };
+    defer app.deinit();
+    app.attachWriteSink();
+
+    try TestStd.testing.expect(!app.terminal_input_runtime.pasteEventsProven());
+    try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
+    try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+    try TestStd.testing.expect(app.terminal_input_runtime.pasteEventsProven());
+}
+
+test "terminal clipboard paste-event denial stops proving paste events for a later Ctrl+V" {
+    const alloc = TestStd.testing.allocator;
+    var app = ClipboardTestFakeApp{ .alloc = alloc };
+    defer app.deinit();
+    app.attachWriteSink();
+
+    try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
+    try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+    deliverTestClipboardPacket(&app, "type=read:status=EPERM");
+    try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+
+    try TestStd.testing.expect(!app.terminal_input_runtime.pasteEventsProven());
 }
 
 test "terminal clipboard paste-event image denial disables mode 5522 while Ctrl+V denial leaves it on" {
