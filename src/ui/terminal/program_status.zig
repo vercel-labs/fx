@@ -20,12 +20,21 @@ pub const clear_sequence = prefix ++ "state=clear" ++ terminator;
 const prefix = "\x1b]7501;";
 const terminator = "\x1b\\";
 const app_name = "fx";
-/// Keeps `msg` to one short line. The protocol allows 2048 decoded bytes.
-const max_message_bytes = 256;
+/// The protocol's limits: a terminal discards a report that breaks one.
+const protocol_max_message_bytes = 2048;
+const protocol_max_encoded_message_bytes = 2732;
+const protocol_max_report_bytes = 4096;
+const max_message_bytes = protocol_max_message_bytes;
 const base64 = std.base64.standard.Encoder;
 const max_report_bytes = prefix.len +
     "state=blocked:kind=permission:app=".len + app_name.len + ":msg=".len +
     base64.calcSize(max_message_bytes) + terminator.len;
+const cut_marker = "...";
+
+comptime {
+    std.debug.assert(base64.calcSize(max_message_bytes) <= protocol_max_encoded_message_bytes);
+    std.debug.assert(max_report_bytes <= protocol_max_report_bytes);
+}
 
 const BlockedKind = enum { permission, question };
 
@@ -161,12 +170,101 @@ fn writeReport(w: *std.Io.Writer, activity: Activity, settled: Settled) std.Io.W
     try w.writeAll(terminator);
 }
 
+/// Where a question stands in its batch, counted from 1.
+pub const Place = struct { number: usize, count: usize };
+
+/// A longer choice label is shortened with "...", so a question with the
+/// usual number of choices keeps every choice and most of its text.
+pub const max_choice_label_bytes = 160;
+
+/// Marks the choice where the user types an answer of their own.
+const free_text_marker = " (free text)";
+
+/// Builds a blocked report's message in one fixed form, so a reader of the
+/// terminal's records can parse it: `Q1 of 3: Which branch? [1] main [2] dev
+/// [3] Other (free text)` for a question, or `shell.run git push [1] Yes
+/// [2] No` for a permission. Choices are numbered from 1 in the order they
+/// are added. A message that is too long loses the end of its text first,
+/// so the place and the choices stay whole while they fit.
+pub const MessageBuilder = struct {
+    choices: [max_message_bytes]u8 = undefined,
+    choices_len: usize = 0,
+    choice_count: usize = 0,
+    choices_cut: bool = false,
+    message: [max_message_bytes]u8 = undefined,
+
+    /// `label` is untrusted and is reduced to one line.
+    pub fn addChoice(self: *MessageBuilder, label: []const u8, free_text: bool) void {
+        if (self.choices_cut) return;
+        self.choice_count += 1;
+        var number_buffer: [32]u8 = undefined;
+        const separator: []const u8 = if (self.choices_len > 0) " " else "";
+        const number = std.mem.print(&number_buffer, "{s}[{d}] ", .{ separator, self.choice_count }) catch unreachable; // 32 bytes hold any usize.
+        var len = self.choices_len;
+        if (appendBytes(&self.choices, &len, number)) {
+            const label_room = @min(self.choices.len, len + max_choice_label_bytes);
+            const cleaned = appendOneLine(self.choices[0..label_room], len, label);
+            const label_cut = !cleaned.complete and label_room < self.choices.len;
+            if (cleaned.complete or label_cut) {
+                len = if (label_cut)
+                    endWithMarker(self.choices[0..label_room], cleaned.len)
+                else if (cleaned.len == len)
+                    // An empty label leaves "[2]" without a trailing space.
+                    len - 1
+                else
+                    cleaned.len;
+                if (!free_text or appendBytes(&self.choices, &len, free_text_marker)) {
+                    self.choices_len = len;
+                    return;
+                }
+            } else len = cleaned.len;
+        }
+        self.choices_cut = true;
+        self.choices_len = endWithMarker(&self.choices, len);
+    }
+
+    /// `text` is untrusted and is reduced to one line. The result borrows
+    /// `self` until the next call.
+    pub fn finish(self: *MessageBuilder, place: ?Place, text: []const u8) []const u8 {
+        var len: usize = 0;
+        if (place) |at| {
+            const head = std.mem.print(&self.message, "Q{d} of {d}: ", .{ at.number, at.count }) catch unreachable; // Two numbers fit 2048 bytes.
+            len = head.len;
+        }
+        const choices = self.choices[0..self.choices_len];
+        const reserved = if (choices.len > 0) choices.len + 1 else 0;
+        const text_end = self.message.len -| reserved;
+        if (text_end > len + cut_marker.len) {
+            const cleaned = appendOneLine(self.message[0..text_end], len, text);
+            len = if (cleaned.complete) cleaned.len else endWithMarker(self.message[0..text_end], cleaned.len);
+        }
+        if (choices.len == 0) return std.mem.trimEnd(u8, self.message[0..len], " ");
+        if (len > 0 and self.message[len - 1] != ' ') _ = appendBytes(&self.message, &len, " ");
+        if (!appendBytes(&self.message, &len, choices)) {
+            const room = self.message.len - len;
+            @memcpy(self.message[len..][0..room], choices[0..room]);
+            len = endWithMarker(&self.message, self.message.len);
+        }
+        return self.message[0..len];
+    }
+};
+
 /// Terminals discard a report whose message contains a control character, so
 /// whitespace and control runs collapse to one space and invalid UTF-8 is
 /// dropped. Long text ends with "..." within `max_message_bytes`.
 fn oneLineMessage(raw: []const u8, buffer: *[max_message_bytes]u8) []const u8 {
-    const marker = "...";
-    var written: usize = 0;
+    const cleaned = appendOneLine(buffer, 0, raw);
+    return buffer[0..if (cleaned.complete) cleaned.len else endWithMarker(buffer, cleaned.len)];
+}
+
+const Appended = struct { len: usize, complete: bool };
+
+/// Appends `raw` to `buffer[start..]` as one line: whitespace and control
+/// runs collapse to one space, leading and trailing ones are dropped, and
+/// invalid UTF-8 is dropped. Stops before the first character that does not
+/// fit, with `complete` false.
+fn appendOneLine(buffer: []u8, start: usize, raw: []const u8) Appended {
+    var written = start;
     var space_pending = false;
     var index: usize = 0;
     while (index < raw.len) {
@@ -182,16 +280,11 @@ fn oneLineMessage(raw: []const u8, buffer: *[max_message_bytes]u8) []const u8 {
         };
         index += sequence_len;
         if (codepoint <= ' ' or (codepoint >= 0x7f and codepoint <= 0x9f)) {
-            space_pending = written > 0;
+            space_pending = written > start;
             continue;
         }
         const separator_len: usize = @intFromBool(space_pending);
-        if (written + separator_len + sequence_len > buffer.len) {
-            written = text_utils.utf8BackwardBoundary(buffer[0..written], buffer.len - marker.len);
-            @memcpy(buffer[written .. written + marker.len], marker);
-            written += marker.len;
-            break;
-        }
+        if (written + separator_len + sequence_len > buffer.len) return .{ .len = written, .complete = false };
         if (space_pending) {
             buffer[written] = ' ';
             written += 1;
@@ -200,7 +293,23 @@ fn oneLineMessage(raw: []const u8, buffer: *[max_message_bytes]u8) []const u8 {
         @memcpy(buffer[written .. written + sequence_len], sequence);
         written += sequence_len;
     }
-    return buffer[0..written];
+    return .{ .len = written, .complete = true };
+}
+
+/// Returns false, writing nothing, when `bytes` does not fit.
+fn appendBytes(buffer: []u8, len: *usize, bytes: []const u8) bool {
+    if (buffer.len - len.* < bytes.len) return false;
+    @memcpy(buffer[len.*..][0..bytes.len], bytes);
+    len.* += bytes.len;
+    return true;
+}
+
+/// Ends the first `len` bytes of `buffer` with "...", cutting them at a
+/// UTF-8 boundary so the marker fits. Returns the new length.
+fn endWithMarker(buffer: []u8, len: usize) usize {
+    const end = text_utils.utf8BackwardBoundary(buffer[0..len], buffer.len - cut_marker.len);
+    @memcpy(buffer[end..][0..cut_marker.len], cut_marker);
+    return end + cut_marker.len;
 }
 
 fn expectReport(reporter: *Reporter, activity: Activity, expected: []const u8) !void {
@@ -347,13 +456,113 @@ test "program status messages are one bounded line without control characters" {
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, report, "\x1b"));
     try std.testing.expect(std.mem.endsWith(u8, report, terminator));
 
-    const long = text_utils.repeat("é", 200);
+    const long = text_utils.repeat("é", 1500);
     const long_report = reporter.update(.{ .blocked = .{ .kind = .permission, .message = long } }).?;
     const message = try decodedMessage(long_report, &decoded);
     try std.testing.expect(message.len <= max_message_bytes);
     try std.testing.expect(std.mem.endsWith(u8, message, "..."));
     try std.testing.expect(std.unicode.utf8ValidateSlice(message));
     try std.testing.expect(long_report.len <= max_report_bytes);
+}
+
+test "program status reports a long question whole up to the protocol limit" {
+    var reporter = Reporter{};
+    var decoded: [max_message_bytes]u8 = undefined;
+
+    const long = text_utils.repeat("Which branch should fx push? ", 50);
+    const report = reporter.update(.{ .blocked = .{ .kind = .question, .message = long } }).?;
+    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, long, " "), try decodedMessage(report, &decoded));
+
+    const too_long = text_utils.repeat("é", 1500);
+    const cut_report = reporter.update(.{ .blocked = .{ .kind = .permission, .message = too_long } }).?;
+    const cut = try decodedMessage(cut_report, &decoded);
+    try std.testing.expect(cut.len > 2000);
+    try std.testing.expect(cut.len <= protocol_max_message_bytes);
+    try std.testing.expect(std.mem.endsWith(u8, cut, "..."));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(cut));
+    const encoded_start = std.mem.find(u8, cut_report, ":msg=").? + ":msg=".len;
+    try std.testing.expect(cut_report.len - terminator.len - encoded_start <= protocol_max_encoded_message_bytes);
+    try std.testing.expect(cut_report.len <= protocol_max_report_bytes);
+}
+
+test "program status question message lists its place and its choices" {
+    var builder: MessageBuilder = .{};
+    builder.addChoice("main", false);
+    builder.addChoice("dev", false);
+    builder.addChoice("Other", true);
+    try std.testing.expectEqualStrings(
+        "Q1 of 3: Which branch? [1] main [2] dev [3] Other (free text)",
+        builder.finish(.{ .number = 1, .count = 3 }, "Which branch?"),
+    );
+
+    var closed: MessageBuilder = .{};
+    closed.addChoice("Yes", false);
+    closed.addChoice("No", false);
+    try std.testing.expectEqualStrings("Q2 of 2: Ship it? [1] Yes [2] No", closed.finish(.{ .number = 2, .count = 2 }, "Ship it?"));
+
+    var permission: MessageBuilder = .{};
+    permission.addChoice("Yes", false);
+    permission.addChoice("No", false);
+    try std.testing.expectEqualStrings("shell.run git push [1] Yes [2] No", permission.finish(null, "shell.run git push"));
+
+    var no_choices: MessageBuilder = .{};
+    try std.testing.expectEqualStrings("Q1 of 1: Name?", no_choices.finish(.{ .number = 1, .count = 1 }, "Name?"));
+
+    var no_text: MessageBuilder = .{};
+    no_text.addChoice("a", false);
+    try std.testing.expectEqualStrings("Q1 of 1: [1] a", no_text.finish(.{ .number = 1, .count = 1 }, " \n "));
+}
+
+test "program status choice labels are one line without control characters" {
+    var builder: MessageBuilder = .{};
+    builder.addChoice("  a\n[x]\x1b]2;t\x07 ", false);
+    builder.addChoice("\t", false);
+    builder.addChoice("b\xff", true);
+    const message = builder.finish(.{ .number = 1, .count = 1 }, "Pick\r\none");
+    try std.testing.expectEqualStrings("Q1 of 1: Pick one [1] a [x] ]2;t [2] [3] b (free text)", message);
+
+    var reporter = Reporter{};
+    const report = reporter.update(.{ .blocked = .{ .kind = .question, .message = message } }).?;
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, report, "\x1b"));
+}
+
+test "program status shortens a long question first so its choices stay whole" {
+    var builder: MessageBuilder = .{};
+    builder.addChoice("main", false);
+    builder.addChoice("Other", true);
+    const message = builder.finish(.{ .number = 2, .count = 3 }, text_utils.repeat("é", 1500));
+    try std.testing.expect(message.len <= protocol_max_message_bytes);
+    try std.testing.expect(message.len > protocol_max_message_bytes - 8);
+    try std.testing.expect(std.mem.startsWith(u8, message, "Q2 of 3: é"));
+    try std.testing.expect(std.mem.endsWith(u8, message, "é... [1] main [2] Other (free text)"));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(message));
+
+    // Long labels are each shortened, so the question and every choice,
+    // with the free-text one, stay in the message.
+    var long_labels: MessageBuilder = .{};
+    for (0..6) |_| long_labels.addChoice(text_utils.repeat("w", 350), false);
+    long_labels.addChoice("Other", true);
+    const shortened = long_labels.finish(.{ .number = 1, .count = 1 }, "Which choice?");
+    try std.testing.expect(shortened.len <= protocol_max_message_bytes);
+    try std.testing.expect(std.mem.startsWith(u8, shortened, "Q1 of 1: Which choice? [1] www"));
+    try std.testing.expect(std.mem.find(u8, shortened, "w... [6] www") != null);
+    try std.testing.expect(std.mem.endsWith(u8, shortened, "w... [7] Other (free text)"));
+
+    // Choices that cannot all fit end the message with "...".
+    var crowded: MessageBuilder = .{};
+    for (0..64) |_| crowded.addChoice(text_utils.repeat("é", 50), false);
+    const cut = crowded.finish(.{ .number = 1, .count = 1 }, "Which one?");
+    try std.testing.expect(cut.len <= protocol_max_message_bytes);
+    try std.testing.expect(std.mem.startsWith(u8, cut, "Q1 of 1: "));
+    try std.testing.expect(std.mem.endsWith(u8, cut, "..."));
+    try std.testing.expect(std.mem.find(u8, cut, "[1] é") != null);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(cut));
+
+    var reporter = Reporter{};
+    var decoded: [max_message_bytes]u8 = undefined;
+    const report = reporter.update(.{ .blocked = .{ .kind = .question, .message = cut } }).?;
+    try std.testing.expectEqualStrings(cut, try decodedMessage(report, &decoded));
+    try std.testing.expect(report.len <= protocol_max_report_bytes);
 }
 
 test "program status clear removes every record" {

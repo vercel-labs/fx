@@ -14,6 +14,7 @@ const session_adapter = @import("../session/session_adapter.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
 const live_metrics = @import("live_metrics.zig");
 const activity_status = @import("../output/activity_status.zig");
+const quiet_notice = @import("../execution/quiet_notice.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const model_contract = @import("model_contract.zig");
 const refusal = @import("refusal.zig");
@@ -313,18 +314,51 @@ fn unavailableChildRun(
 
 /// fx's note from a subagent whose command crossed the quiet limit, as its
 /// parent reads it. `command` is already one terminal-safe line.
-fn quietNoteText(writer: *std.Io.Writer, command: []const u8, quiet_ms: u64) std.Io.Writer.Error!void {
+fn quietNoteText(
+    writer: *std.Io.Writer,
+    command: []const u8,
+    quiet_ms: u64,
+    activity: quiet_notice.Activity,
+) std.Io.Writer.Error!void {
     try writer.print("fx: my command `{s}` has had no output for ", .{command});
     try activity_status.writeElapsed(writer, @intCast(quiet_ms / std.time.ms_per_s));
-    try writer.writeAll(". It may still be working, or it may be hung. Message me to check on it, or stop me.");
+    if (quiet_notice.activityDetail(activity)) |detail| {
+        try writer.print(", {s}. Message me to check on it, or stop me.", .{detail});
+    } else {
+        try writer.writeAll(". It may still be working, or it may be hung. Message me to check on it, or stop me.");
+    }
 }
 
 test "the quiet note names the command and how long it has been quiet" {
     var buffer: [512]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    try quietNoteText(&writer, "node verify.mjs --mock", 125_000);
+    try quietNoteText(&writer, "node verify.mjs --mock", 125_000, .{});
     try std.testing.expectEqualStrings(
         "fx: my command `node verify.mjs --mock` has had no output for 2m5s. It may still be working, or it may be hung. Message me to check on it, or stop me.",
+        writer.buffered(),
+    );
+}
+
+test "quietNoteText reports active CPU, writes, or both, and leaves inactive text unchanged" {
+    var buffer: [512]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try quietNoteText(&writer, "cc main.c", 125_000, .{ .cpu = true });
+    try std.testing.expectEqualStrings(
+        "fx: my command `cc main.c` has had no output for 2m5s, still active (using CPU). Message me to check on it, or stop me.",
+        writer.buffered(),
+    );
+
+    writer = std.Io.Writer.fixed(&buffer);
+    try quietNoteText(&writer, "tar -cf out.tar .", 125_000, .{ .writes = true });
+    try std.testing.expectEqualStrings(
+        "fx: my command `tar -cf out.tar .` has had no output for 2m5s, still active (writing files). Message me to check on it, or stop me.",
+        writer.buffered(),
+    );
+
+    writer = std.Io.Writer.fixed(&buffer);
+    try quietNoteText(&writer, "ld -o app", 125_000, .{ .cpu = true, .writes = true });
+    try std.testing.expectEqualStrings(
+        "fx: my command `ld -o app` has had no output for 2m5s, still active (using CPU and writing files). Message me to check on it, or stop me.",
         writer.buffered(),
     );
 }
@@ -413,6 +447,18 @@ pub const ApprovalCheck = struct {
     context: *anyopaque,
     check_fn: *const fn (*anyopaque, Allocator, types.ToolCall) anyerror!?[]const u8,
 };
+
+/// Checks an unanswered subagent approval request against the host's
+/// permission path (`agent` is the child's name or id for the card).
+/// Null means allowed; otherwise the denial reason, owned by `arena`.
+pub const UnansweredApprovalCheck = struct {
+    context: *anyopaque,
+    check_fn: *const fn (*anyopaque, Allocator, []const u8, types.ToolCall) anyerror!?[]const u8,
+};
+
+/// What a child reads when an ACP prompt is cancelled while asking the
+/// person about an approval main's turn left unanswered.
+const unanswered_cancelled_approval_feedback = "The prompt was cancelled before this request was answered.";
 
 /// What a child reads when main's own check could not be made (R4.2).
 const unchecked_approval_feedback = "fx could not check this request against your parent's permissions, so it was refused.";
@@ -513,6 +559,7 @@ pub const Runtime = struct {
     closed_unseen: std.ArrayList([]u8) = .empty,
     /// Whether `closed_unseen` holds a child, read without the lock.
     closed_waiting: std.atomic.Value(bool) = .init(false),
+    test_batch_roster_error: if (@import("builtin").is_test) ?anyerror else void = if (@import("builtin").is_test) null else {},
     /// Continuations `continueYieldedWorks` saved whose slots have not
     /// started yet, until `startHeldContinues`. Guarded by `admission_mutex`.
     held_continues: std.ArrayList(HeldContinue) = .empty,
@@ -935,7 +982,10 @@ pub const Runtime = struct {
             },
             .close => {
                 if (!from_root) return self.refuse(alloc, .{ .caller_unavailable = .not_owner });
-                return self.closeNamed(alloc, request.close.agent);
+                return switch (request.close) {
+                    .one => |agent| self.closeNamed(alloc, agent),
+                    .many => |agents_list| self.closeMany(alloc, agents_list),
+                };
             },
             .approve => {
                 if (!from_root) return self.refuse(alloc, .{ .caller_unavailable = .not_owner });
@@ -1337,16 +1387,16 @@ pub const Runtime = struct {
     /// behind.
     /// A set `cancel` stops it too. It is rechecked every `cancel_poll`, so
     /// a signal handler may set it without waking anything.
-    /// `refuse_unanswered` is fx ask's: when the only work left is approval
-    /// requests main had in its turn and left unanswered, it returns
-    /// `.approvals_unanswered` so the caller can refuse them
-    /// (`tests/tla/subagent/ParentApproval.tla` `Fallback`). ACP passes false,
-    /// since a person can still answer there.
+    /// `ask_unanswered` is true for callers that settle unanswered approvals
+    /// when main's turn ends (`fx ask` refuses them as `Fallback`, and ACP
+    /// asks the client as `AskClient` in
+    /// `tests/tla/subagent/ParentApproval.tla`): when the only work left is
+    /// noted approval requests, returns `.approvals_unanswered`.
     pub fn awaitMailOrQuiet(
         self: *Runtime,
         worker: *worker_runtime.WorkerRuntime,
         cancel: ?*const std.atomic.Value(bool),
-        refuse_unanswered: bool,
+        ask_unanswered: bool,
     ) TreeWake {
         self.setWaiter(worker);
         defer self.setWaiter(null);
@@ -1356,11 +1406,11 @@ pub const Runtime = struct {
             if (!self.anyWorking()) return .quiet;
             // The registry check is cheap and the phase read loads the state
             // store, so the cheap one decides first.
-            if (refuse_unanswered and self.approvals.allPendingNoted(self.root_id) and self.onlyApprovalWaits()) return .approvals_unanswered;
-            // With the fallback on, the timed wait is the wake: the mark after
-            // `PostNote` wakes nobody, and each re-check finds it
+            if (ask_unanswered and self.approvals.allPendingNoted(self.root_id) and self.onlyApprovalWaits()) return .approvals_unanswered;
+            // With unanswered checks on, the timed wait is the wake: the mark
+            // after `PostNote` wakes nobody, and each re-check finds it
             // (`ParentApproval.tla` `Wake`).
-            const wake = if (cancel != null or refuse_unanswered)
+            const wake = if (cancel != null or ask_unanswered)
                 worker.waitForPostOrNudgeTimeout(cancel_poll) orelse continue
             else
                 worker.waitForPostOrNudge();
@@ -1401,6 +1451,117 @@ pub const Runtime = struct {
         const counts = self.approvals.refuseNoted(self.root_id, unanswered_approval_feedback);
         debug_trace.eventf("mailbox", "approvals_refused_unanswered", .{}, "owner={s} refused={d} gone={d}", .{ self.ownerName(), counts.accepted, counts.gone });
         return counts.accepted + counts.gone;
+    }
+
+    fn agentNameForChild(self: *Runtime, alloc: Allocator, child_id: []const u8) ![]const u8 {
+        var lock = self.managed.state_store.acquireLock();
+        defer lock.release();
+        var registry = try self.managed.state_store.load(alloc);
+        const child = registry.findById(child_id) orelse return try alloc.dupe(u8, child_id);
+        return try alloc.dupe(u8, child.agentName() orelse child_id);
+    }
+
+    /// ACP's unanswered handler: asks the host's permission path for each noted
+    /// approval request main's turn left unanswered (the same set `refuseNoted`
+    /// acts on), without holding `admission_mutex` or the state-store lock
+    /// while waiting for the person, and resolves each request with the answer
+    /// (`tests/tla/subagent/ParentApproval.tla` `AskClient`). Logged so none is
+    /// dropped silently (RULES.md R3.8).
+    pub fn askUnansweredApprovals(
+        self: *Runtime,
+        cancel: ?*const std.atomic.Value(bool),
+        check: UnansweredApprovalCheck,
+    ) usize {
+        var snapshot_arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer snapshot_arena.deinit();
+        const request_ids = self.approvals.notedRequestIds(snapshot_arena.allocator(), self.root_id) catch |err| {
+            debug_trace.logf("subagent", "unanswered approval snapshot failed owner={s} err={s}", .{ self.ownerName(), @errorName(err) });
+            return 0;
+        };
+
+        var answered: usize = 0;
+        var gone: usize = 0;
+        var cancelled = if (cancel) |flag| flag.load(.seq_cst) else false;
+        for (request_ids) |request_id| {
+            var arena = std.heap.ArenaAllocator.init(self.alloc);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var pending = (self.approvals.pendingNotedById(a, self.root_id, request_id) catch |err| {
+                debug_trace.logf("subagent", "unanswered approval fetch failed owner={s} request_id={s} err={s}", .{ self.ownerName(), request_id, @errorName(err) });
+                break;
+            }) orelse continue;
+            defer pending.deinit(a);
+
+            const agent = self.agentNameForChild(a, pending.child_id) catch |err| blk: {
+                debug_trace.logf("subagent", "unanswered approval agent lookup failed child={s} err={s}", .{ pending.child_id, @errorName(err) });
+                break :blk pending.child_id;
+            };
+
+            if (cancel) |flag| if (flag.load(.seq_cst)) {
+                cancelled = true;
+            };
+
+            var decision: types.ToolPermissionDecision = .once;
+            var feedback: ?[]const u8 = null;
+            var reason_tag: []const u8 = "allow";
+            if (cancelled) {
+                decision = .deny;
+                feedback = unanswered_cancelled_approval_feedback;
+                reason_tag = "cancelled";
+            } else {
+                const denial = check.check_fn(check.context, a, agent, pending.call) catch |err| blk: {
+                    if (err == error.Cancelled or (if (cancel) |flag| flag.load(.seq_cst) else false)) {
+                        cancelled = true;
+                        reason_tag = "cancelled";
+                        break :blk unanswered_cancelled_approval_feedback;
+                    }
+                    debug_trace.logf("subagent", "unanswered approval check failed agent={s} err={s}", .{ agent, @errorName(err) });
+                    reason_tag = "check_error";
+                    break :blk unchecked_approval_feedback;
+                };
+                if (cancel) |flag| if (flag.load(.seq_cst)) {
+                    cancelled = true;
+                };
+                if (denial) |why| {
+                    decision = .deny;
+                    feedback = if (cancelled) unanswered_cancelled_approval_feedback else why;
+                    if (cancelled) reason_tag = "cancelled" else if (std.mem.eql(u8, reason_tag, "allow")) reason_tag = "deny";
+                } else if (cancelled) {
+                    decision = .deny;
+                    feedback = unanswered_cancelled_approval_feedback;
+                    reason_tag = "cancelled";
+                }
+            }
+
+            const resolution = self.approvals.resolve(
+                pending.request_id,
+                pending.child_id,
+                decision,
+                feedback,
+                io_mod.milliTimestamp(),
+            ) catch |err| switch (err) {
+                error.RequestNotFound => {
+                    gone += 1;
+                    debug_trace.eventf("subagent", "approval_answer_dropped", .{}, "agent={s} reason=request_ended", .{agent});
+                    continue;
+                },
+                else => |other| {
+                    debug_trace.logf("subagent", "unanswered approval resolve failed request_id={s} agent={s} err={s}", .{ pending.request_id, agent, @errorName(other) });
+                    break;
+                },
+            };
+            switch (resolution) {
+                .accepted => {
+                    answered += 1;
+                    debug_trace.eventf("mailbox", "approvals_asked_unanswered", .{}, "owner={s} agent={s} decision={s} reason={s}", .{ self.ownerName(), agent, @tagName(decision), reason_tag });
+                },
+                .rejected => {
+                    gone += 1;
+                    debug_trace.eventf("subagent", "approval_answer_dropped", .{}, "agent={s} reason=worker_gone", .{agent});
+                },
+            }
+        }
+        return answered + gone;
     }
 
     /// How trace lines name this host's owner: `main` for a root host, as the
@@ -2841,33 +3002,33 @@ pub const Runtime = struct {
             for (self.pending.items) |item| {
                 if (std.mem.eql(u8, item.child_id, child.id)) waiting += 1;
             }
-            if (listed > 0) try out.writer.writeByte('\n');
-            try out.writer.print("{s}: {s}", .{ name, self.childStateLocked(child, waits).label() });
+            if (listed > 0) out.writer.writeByte('\n') catch return error.OutOfMemory;
+            out.writer.print("{s}: {s}", .{ name, self.childStateLocked(child, waits).label() }) catch return error.OutOfMemory;
             if (self.isBusyLocked(child.id)) for (calls) |entry| {
                 if (!std.mem.eql(u8, entry.child_id, child.id)) continue;
-                try out.writer.print(", in {s} for ", .{entry.call.label()});
-                try activity_status.writeElapsed(&out.writer, @intCast(entry.call.runningMs(now_ms) / std.time.ms_per_s));
+                out.writer.print(", in {s} for ", .{entry.call.label()}) catch return error.OutOfMemory;
+                activity_status.writeElapsed(&out.writer, @intCast(entry.call.runningMs(now_ms) / std.time.ms_per_s)) catch return error.OutOfMemory;
                 break;
             };
-            if (waiting > 0) try out.writer.print(", {d} waiting message{s}", .{ waiting, if (waiting == 1) "" else "s" });
-            if (child.last_outcome) |outcome| try out.writer.print(", last work {s}", .{@tagName(outcome)});
-            try out.writer.print(", reports {s}", .{@tagName(child.report_rule)});
-            if (child.purpose) |purpose| try out.writer.print(". For: {s}", .{purpose});
+            if (waiting > 0) out.writer.print(", {d} waiting message{s}", .{ waiting, if (waiting == 1) "" else "s" }) catch return error.OutOfMemory;
+            if (child.last_outcome) |outcome| out.writer.print(", last work {s}", .{@tagName(outcome)}) catch return error.OutOfMemory;
+            out.writer.print(", reports {s}", .{@tagName(child.report_rule)}) catch return error.OutOfMemory;
+            if (child.purpose) |purpose| out.writer.print(". For: {s}", .{purpose}) catch return error.OutOfMemory;
             listed += 1;
         }
         for (self.user_closed.items) |name| {
             if (agent) |wanted| if (!std.mem.eql(u8, wanted, name)) continue;
             // A close that couldn't be saved left the child in place.
             if (registry.findPersistent(name) != null) continue;
-            if (listed > 0) try out.writer.writeByte('\n');
-            try out.writer.print("{s}: closed by the user; a message to it starts a new one with no history", .{name});
+            if (listed > 0) out.writer.writeByte('\n') catch return error.OutOfMemory;
+            out.writer.print("{s}: closed by the user; a message to it starts a new one with no history", .{name}) catch return error.OutOfMemory;
             listed += 1;
         }
         if (agent) |wanted| if (listed == 0) {
             const open_now = try self.rosterOf(a, registry, false);
             return self.refuse(alloc, .{ .child_unavailable = .{ .not_open = .{ .agent = wanted, .open = open_now } } });
         };
-        if (listed == 0) try out.writer.writeAll("No subagents yet.");
+        if (listed == 0) out.writer.writeAll("No subagents yet.") catch return error.OutOfMemory;
         return self.encodeManaged(alloc, .{ .ok = true, .result = out.written(), .subagents = if (agent == null) open.items else null });
     }
 
@@ -3171,6 +3332,164 @@ pub const Runtime = struct {
         return self.encodeManaged(alloc, .{ .ok = true, .result = text });
     }
 
+    const CloseChildFn = *const fn (*Runtime, []const u8, CloseBy) anyerror!?Closed;
+
+    const BatchCloseState = struct {
+        closed_count: usize = 0,
+        lines_written: usize = 0,
+        any_not_open: bool = false,
+        any_not_saved: bool = false,
+        first_err: ?anyerror = null,
+    };
+
+    fn callCloseChild(self: *Runtime, child_id: []const u8, by: CloseBy) anyerror!?Closed {
+        return self.closeChild(child_id, by);
+    }
+
+    fn recordBatchCloseError(
+        writer: *std.Io.Writer,
+        state: *BatchCloseState,
+        agent: []const u8,
+        child_id: ?[]const u8,
+        err: anyerror,
+    ) void {
+        if (state.first_err == null) state.first_err = err;
+        debug_trace.logf(
+            "mailbox",
+            "close failed child={s} agent={s} err={s}",
+            .{ child_id orelse "unknown", agent, @errorName(err) },
+        );
+        writer.print("The close of {s} failed, so it is still open.\n", .{agent}) catch return;
+        state.lines_written += 1;
+    }
+
+    fn recordBatchNotOpen(
+        writer: *std.Io.Writer,
+        state: *BatchCloseState,
+        agent: []const u8,
+    ) !void {
+        writer.print("No open subagent is named \"{s}\".\n", .{agent}) catch return error.OutOfMemory;
+        state.lines_written += 1;
+        state.any_not_open = true;
+    }
+
+    fn closeManyAgent(
+        self: *Runtime,
+        a: Allocator,
+        agent: []const u8,
+        writer: *std.Io.Writer,
+        state: *BatchCloseState,
+        close_fn: CloseChildFn,
+    ) !void {
+        const child_id = blk: {
+            var lock = self.managed.state_store.acquireLock();
+            defer lock.release();
+            var registry = try self.managed.state_store.load(a);
+            const child = registry.findPersistent(agent) orelse break :blk null;
+            break :blk try a.dupe(u8, child.id);
+        };
+        const id = child_id orelse {
+            try recordBatchNotOpen(writer, state, agent);
+            return;
+        };
+        const closed_opt = close_fn(self, id, .parent) catch |err| switch (err) {
+            error.CloseNotSaved => {
+                writer.print("The close of {s} couldn't be saved, so it is still open.\n", .{agent}) catch return error.OutOfMemory;
+                state.lines_written += 1;
+                state.any_not_saved = true;
+                return;
+            },
+            else => {
+                recordBatchCloseError(writer, state, agent, id, err);
+                return;
+            },
+        };
+        const closed = closed_opt orelse {
+            try recordBatchNotOpen(writer, state, agent);
+            return;
+        };
+        const dropped_text = switch (closed.dropped) {
+            0 => "",
+            1 => " The message waiting for it was dropped.",
+            // Child already closed; keep the closed line without the count suffix on OOM.
+            else => a.print(" The {d} messages waiting for it were dropped.", .{closed.dropped}) catch "",
+        };
+        state.closed_count += 1;
+        writer.print("Closed {s}{s}.{s}\n", .{
+            agent,
+            if (closed.stopped) ", ending its turn" else "",
+            dropped_text,
+        }) catch return error.OutOfMemory;
+        state.lines_written += 1;
+    }
+
+    /// `close` with `agents`: closes each unique name in order, reporting one
+    /// line per name and ending with the reopen note.
+    fn closeMany(self: *Runtime, alloc: Allocator, agents_list: []const []const u8) !ManagedExecutionResult {
+        return self.closeManyWith(alloc, agents_list, callCloseChild);
+    }
+
+    fn batchRoster(self: *Runtime, alloc: Allocator) ![]const []const u8 {
+        if (comptime @import("builtin").is_test) {
+            if (self.test_batch_roster_error) |err| return err;
+        }
+        return self.roster(alloc, false);
+    }
+
+    fn closeManyWith(
+        self: *Runtime,
+        alloc: Allocator,
+        agents_list: []const []const u8,
+        close_fn: CloseChildFn,
+    ) !ManagedExecutionResult {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        var out: std.Io.Writer.Allocating = .init(a);
+        var state: BatchCloseState = .{};
+
+        for (agents_list) |agent| {
+            const closed_before = state.closed_count;
+            self.closeManyAgent(a, agent, &out.writer, &state, close_fn) catch |err| {
+                // Once close_fn closed the child, never report it as failed/open.
+                if (state.closed_count > closed_before) return error.OutOfMemory;
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                recordBatchCloseError(&out.writer, &state, agent, null, err);
+            };
+        }
+
+        if (state.lines_written == 0) {
+            return state.first_err orelse error.Unexpected;
+        }
+
+        if (state.any_not_open) {
+            if (self.batchRoster(a)) |open| {
+                refusal.writeOpenRoster(&out.writer, open) catch return error.OutOfMemory;
+                out.writer.writeByte('\n') catch return error.OutOfMemory;
+            } else |err| {
+                if (state.closed_count == 0) return err;
+                debug_trace.logf("mailbox", "batch close roster skipped err={s}", .{@errorName(err)});
+            }
+        }
+        out.writer.writeAll("A later message to a closed name starts a new one.") catch return error.OutOfMemory;
+
+        if (state.closed_count > 0) {
+            return self.encodeManaged(alloc, .{ .ok = true, .result = out.written() });
+        }
+        const err_code: []const u8 = if (state.any_not_saved)
+            "close_not_saved"
+        else if (!state.any_not_open and state.first_err != null)
+            @tagName(std.meta.Tag(refusal.Refusal).host_failure)
+        else
+            @tagName(std.meta.Tag(refusal.Refusal).child_unavailable);
+        return self.encodeManaged(alloc, .{
+            .ok = false,
+            .error_code = err_code,
+            .result = out.written(),
+        });
+    }
+
     /// Whether a child was closed since the last `takeClosed`.
     pub fn hasClosed(self: *const Runtime) bool {
         return self.closed_waiting.load(.acquire);
@@ -3436,7 +3755,7 @@ pub const Runtime = struct {
         const command = label[0..live_metrics.storeLabel(&label, crossing.command)];
         var buffer: [live_metrics.max_label_bytes + 256]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
-        quietNoteText(&writer, command, crossing.quiet_ms) catch
+        quietNoteText(&writer, command, crossing.quiet_ms, crossing.activity) catch
             return debug_trace.eventf("mailbox", "quiet_note_dropped", .{}, "child={s} reason=too_long quiet_ms={d}", .{ child_id, crossing.quiet_ms });
         sink.post(self, .{ .message = .{ .to = .owner, .agent = name, .child_id = child_id, .text = writer.buffered() } }) catch |err|
             return debug_trace.eventf("mailbox", "quiet_note_dropped", .{}, "child={s} reason={s} quiet_ms={d}", .{ child_id, @errorName(err), crossing.quiet_ms });
@@ -3962,7 +4281,9 @@ pub const Runtime = struct {
         return .{
             .success = result.ok,
             .pending = result.pending,
-            .body = try model_contract.encodeResultAlloc(alloc, result),
+            .body = model_contract.encodeResultAlloc(alloc, result) catch |err| switch (err) {
+                error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
+            },
         };
     }
 
@@ -13319,6 +13640,224 @@ test "a stop or close with nothing waiting refuses nothing" {
     try std.testing.expect(t.worker.decision == null);
 }
 
+test "askUnansweredApprovals resolves each noted approval through the check and logs it" {
+    var t: ApprovalFixture = undefined;
+    try t.init();
+    defer t.deinit();
+
+    // Add a second open child ("planner") and an unnoted request on a third ("ghost")
+    // so we verify only noted requests are asked, and in order.
+    var registry = try t.runtime.managed.state_store.load(t.arena());
+    try registry.appendPersistent(t.arena(), "child-2", "planner", "", .{ .id = @constCast("work-2"), .message = @constCast("plan"), .created_at_ms = 2 });
+    try registry.finish(t.arena(), "child-2", "work-2", .completed, null);
+    try registry.appendPersistent(t.arena(), "child-3", "ghost", "", .{ .id = @constCast("work-3"), .message = @constCast("hide"), .created_at_ms = 3 });
+    try registry.finish(t.arena(), "child-3", "work-3", .completed, null);
+    try t.parent.stateStore().save(t.arena(), registry);
+
+    try t.register("run touch one");
+    t.runtime.approvals.markNoted("approval-1");
+
+    var worker2 = ApprovalWorker{};
+    try t.runtime.approvals.registerTool(
+        "approval-2",
+        "child-2",
+        t.runtime.root_id,
+        "work-2",
+        .{ .id = 8, .label = "write two" },
+        .{ .id = "call-2", .name = "write_file", .arguments_json = "{\"path\":\"two.txt\"}" },
+        &.{},
+        worker2.route(),
+        2,
+    );
+    t.runtime.approvals.markNoted("approval-2");
+
+    var worker3 = ApprovalWorker{};
+    try t.runtime.approvals.registerTool(
+        "approval-3",
+        "child-3",
+        t.runtime.root_id,
+        "work-3",
+        .{ .id = 9, .label = "write unnoted" },
+        .{ .id = "call-3", .name = "write_file", .arguments_json = "{\"path\":\"three.txt\"}" },
+        &.{},
+        worker3.route(),
+        3,
+    );
+
+    const Check = struct {
+        calls: usize = 0,
+        saw_reviewer: bool = false,
+        saw_planner: bool = false,
+
+        fn ask(raw: *anyopaque, arena: Allocator, agent: []const u8, call: types.ToolCall) anyerror!?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (std.mem.eql(u8, agent, "reviewer") and std.mem.eql(u8, call.id, "call-1")) {
+                self.saw_reviewer = true;
+                return null;
+            }
+            if (std.mem.eql(u8, agent, "planner") and std.mem.eql(u8, call.id, "call-2")) {
+                self.saw_planner = true;
+                return try arena.dupe(u8, "Permission denied by user");
+            }
+            return error.TestUnexpectedResult;
+        }
+    };
+    var check = Check{};
+    var cancel = std.atomic.Value(bool).init(false);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_root = try io_mod.dirRealpathAlloc(t.arena(), tmp.dir, ".");
+    const trace_path = try std.Io.Dir.path.join(t.arena(), &.{ tmp_root, "trace.log" });
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(std.testing.allocator, trace_path, "mailbox");
+    defer debug_trace.resetForTest();
+
+    const resolved = t.runtime.askUnansweredApprovals(&cancel, .{
+        .context = &check,
+        .check_fn = Check.ask,
+    });
+    try std.testing.expectEqual(@as(usize, 2), resolved);
+    try std.testing.expectEqual(@as(usize, 2), check.calls);
+    try std.testing.expect(check.saw_reviewer);
+    try std.testing.expect(check.saw_planner);
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .once), t.worker.decision);
+    try std.testing.expectEqualStrings("", t.worker.feedbackText());
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), worker2.decision);
+    try std.testing.expectEqualStrings("Permission denied by user", worker2.feedbackText());
+    // The unnoted request stays pending and untouched.
+    try std.testing.expect(worker3.decision == null);
+    try std.testing.expect((try t.runtime.approvals.firstPendingForChild(t.arena(), "child-3")) != null);
+
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(t.arena(), &trace_file, 16 * 1024);
+    try std.testing.expect(std.mem.find(u8, trace, "event=approvals_asked_unanswered owner=main agent=reviewer decision=once reason=allow") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "event=approvals_asked_unanswered owner=main agent=planner decision=deny reason=deny") != null);
+
+    // Cancel refuses remaining noted requests without calling the check.
+    t.runtime.approvals.markNoted("approval-3");
+    cancel.store(true, .seq_cst);
+    const cancelled_count = t.runtime.askUnansweredApprovals(&cancel, .{
+        .context = &check,
+        .check_fn = Check.ask,
+    });
+    try std.testing.expectEqual(@as(usize, 1), cancelled_count);
+    try std.testing.expectEqual(@as(usize, 2), check.calls);
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), worker3.decision);
+    try expectAnswerHas(worker3.feedbackText(), "The prompt was cancelled before this request was answered.");
+}
+
+test "askUnansweredApprovals stops on non-RequestNotFound resolve error without looping" {
+    var t: ApprovalFixture = undefined;
+    try t.init();
+    defer t.deinit();
+
+    try t.register("run touch one");
+    t.runtime.approvals.markNoted("approval-1");
+
+    const orig_alloc = t.runtime.approvals.alloc;
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    t.runtime.approvals.alloc = failing.allocator();
+    defer t.runtime.approvals.alloc = orig_alloc;
+
+    const Check = struct {
+        approvals: *approval_registry.Registry,
+        calls: usize = 0,
+
+        fn ask(raw: *anyopaque, _: Allocator, _: []const u8, _: types.ToolCall) anyerror!?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.calls >= 3) {
+                self.approvals.withdraw("approval-1");
+                return null;
+            }
+            return error.OutOfMemory;
+        }
+    };
+    var check = Check{ .approvals = &t.runtime.approvals };
+    var cancel = std.atomic.Value(bool).init(false);
+
+    const resolved = t.runtime.askUnansweredApprovals(&cancel, .{
+        .context = &check,
+        .check_fn = Check.ask,
+    });
+    try std.testing.expectEqual(@as(usize, 0), resolved);
+    try std.testing.expectEqual(@as(usize, 1), check.calls);
+    try std.testing.expect((try t.runtime.approvals.firstPendingForChild(t.arena(), "child-1")) != null);
+}
+
+test "askUnansweredApprovals only asks approvals noted on entry and leaves new ones for main" {
+    var t: ApprovalFixture = undefined;
+    try t.init();
+    defer t.deinit();
+
+    var registry = try t.runtime.managed.state_store.load(t.arena());
+    try registry.appendPersistent(t.arena(), "child-2", "planner", "", .{ .id = @constCast("work-2"), .message = @constCast("plan"), .created_at_ms = 2 });
+    try registry.finish(t.arena(), "child-2", "work-2", .completed, null);
+    try t.parent.stateStore().save(t.arena(), registry);
+
+    const Notes = struct {
+        posts: usize = 0,
+        fn post(raw: ?*anyopaque, _: *Runtime, delivery: Delivery) PostReportError!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            switch (delivery) {
+                .report => return,
+                .message => self.posts += 1,
+            }
+        }
+    };
+    var notes: Notes = .{};
+    t.runtime.report_sink = .{ .context = &notes, .post_fn = Notes.post };
+
+    try t.register("run touch one");
+    t.runtime.approvals.markNoted("approval-1");
+
+    var worker2 = ApprovalWorker{};
+
+    const Check = struct {
+        runtime: *Runtime,
+        worker2: *ApprovalWorker,
+        calls: usize = 0,
+
+        fn ask(raw: *anyopaque, _: Allocator, agent: []const u8, _: types.ToolCall) anyerror!?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (std.mem.eql(u8, agent, "reviewer")) {
+                try self.runtime.approvals.registerTool(
+                    "approval-2",
+                    "child-2",
+                    self.runtime.root_id,
+                    "work-2",
+                    .{ .id = 8, .label = "write two" },
+                    .{ .id = "call-2", .name = "write_file", .arguments_json = "{\"path\":\"two.txt\"}" },
+                    &.{},
+                    self.worker2.route(),
+                    2,
+                );
+                _ = self.runtime.noteChildApproval("child-2", "planner", "write two");
+                self.runtime.approvals.markNoted("approval-2");
+                return null;
+            }
+            return error.TestUnexpectedResult;
+        }
+    };
+    var check = Check{ .runtime = t.runtime, .worker2 = &worker2 };
+    var cancel = std.atomic.Value(bool).init(false);
+
+    const resolved = t.runtime.askUnansweredApprovals(&cancel, .{
+        .context = &check,
+        .check_fn = Check.ask,
+    });
+    try std.testing.expectEqual(@as(usize, 1), resolved);
+    try std.testing.expectEqual(@as(usize, 1), check.calls);
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .once), t.worker.decision);
+    try std.testing.expect(worker2.decision == null);
+    try std.testing.expectEqual(@as(usize, 1), notes.posts);
+    try std.testing.expect((try t.runtime.approvals.firstPendingForChild(t.arena(), "child-2")) != null);
+}
+
 /// Posts a note to the owner as child `child_id`'s own message, and traces one
 /// the sink lost, naming the kind of note and the error (`R3.8`).
 fn postNote(runtime: *Runtime, sink: ReportSink, child_id: []const u8, name: []const u8, text: []const u8, kind: []const u8) void {
@@ -13371,4 +13910,564 @@ test "wait card: the note to main names the reason and nothing else" {
     const resend = try waitingNoteText(alloc, "Out of credits", true);
     defer alloc.free(resend);
     try std.testing.expectEqualStrings("fx: my last request failed and waits for a follow-up (Out of credits). A message from you sends it again.", resend);
+}
+
+test "batch close closes two idle subagents in order and preserves single close on agent" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "alpha", .message = "one" } }, "call-1", null);
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "beta", .message = "two" } }, "call-2", null);
+    try waitUntilQuiet(runtime);
+
+    const closed = try callToolResult(runtime, arena, .{ .close = .{ .agents = &.{ "alpha", "beta" } } }, "call-3", null);
+    try std.testing.expect(!closed.started);
+    try expectBodyHas(closed.body, "\"ok\":true");
+    try expectBodyHas(closed.body, "Closed alpha.");
+    try expectBodyHas(closed.body, "Closed beta.");
+    try expectBodyHas(closed.body, "A later message to a closed name starts a new one.");
+
+    const status = try callTool(runtime, arena, .{ .status = .{} }, "call-4", null);
+    try expectBodyHas(status, "No subagents yet.");
+}
+
+test "batch close stops a working child, drops its waiting messages, and closes an idle child" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{ .hold = true };
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "alpha", .message = "work" } }, "call-1", null);
+    try waitForRuns(&fixture, 1);
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "alpha", .message = "queued" } }, "call-2", null);
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "beta", .message = "idle-work" } }, "call-3", null);
+    try waitForRuns(&fixture, 2);
+
+    const closed = try callTool(runtime, arena, .{ .close = .{ .agents = &.{ "alpha", "beta" } } }, "call-4", null);
+    fixture.release.set(io_mod.getIo());
+    try waitUntilQuiet(runtime);
+
+    try expectBodyHas(closed, "\"ok\":true");
+    try expectBodyHas(closed, "Closed alpha, ending its turn. The message waiting for it was dropped.");
+    try expectBodyHas(closed, "Closed beta, ending its turn.");
+    try expectBodyHas(closed, "A later message to a closed name starts a new one.");
+}
+
+test "batch close reports unknown names alongside closed names, and fails with child_unavailable when none closed" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "alpha", .message = "one" } }, "call-1", null);
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "gamma", .message = "two" } }, "call-2", null);
+    try waitUntilQuiet(runtime);
+
+    const mixed = try callTool(runtime, arena, .{ .close = .{ .agents = &.{ "ghost", "alpha", "phantom" } } }, "call-3", null);
+    try expectBodyHas(mixed, "\"ok\":true");
+    try expectBodyHas(mixed, "No open subagent is named \\\"ghost\\\".");
+    try expectBodyHas(mixed, "Closed alpha.");
+    try expectBodyHas(mixed, "No open subagent is named \\\"phantom\\\".");
+    try expectBodyHas(mixed, "Open subagents: gamma.");
+    try expectBodyHas(mixed, "A later message to a closed name starts a new one.");
+
+    const none_closed = try callTool(runtime, arena, .{ .close = .{ .agents = &.{ "alpha", "missing" } } }, "call-4", null);
+    try expectBodyHas(none_closed, "\"ok\":false");
+    try expectBodyHas(none_closed, "\"error_code\":\"child_unavailable\"");
+    try expectBodyHas(none_closed, "Open subagents: gamma.");
+}
+
+test "batch close reports close_not_saved for one name while closing the other" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "alpha", .message = "one" } }, "call-1", null);
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "beta", .message = "two" } }, "call-2", null);
+    try waitUntilQuiet(runtime);
+
+    const beta_id = blk: {
+        var lock = runtime.managed.state_store.acquireLock();
+        defer lock.release();
+        var registry = try runtime.managed.state_store.load(arena);
+        break :blk try arena.dupe(u8, registry.findPersistent("beta").?.id);
+    };
+    const FailBeta = struct {
+        var target_id: []const u8 = "";
+        fn hold(child_id: []const u8) void {
+            close_test_controls.test_write_error = if (std.mem.eql(u8, child_id, target_id)) error.DiskFull else null;
+        }
+    };
+    FailBeta.target_id = beta_id;
+    close_test_controls.test_hold = FailBeta.hold;
+    defer {
+        close_test_controls.test_hold = null;
+        close_test_controls.test_write_error = null;
+    }
+
+    const partial = try callTool(runtime, arena, .{ .close = .{ .agents = &.{ "alpha", "beta" } } }, "call-3", null);
+    try expectBodyHas(partial, "\"ok\":true");
+    try expectBodyHas(partial, "Closed alpha.");
+    try expectBodyHas(partial, "beta");
+    try expectBodyHas(partial, "couldn't be saved");
+
+    const all_failed = try callTool(runtime, arena, .{ .close = .{ .agents = &.{"beta"} } }, "call-4", null);
+    try expectBodyHas(all_failed, "\"ok\":false");
+    try expectBodyHas(all_failed, "\"error_code\":\"close_not_saved\"");
+
+    close_test_controls.test_hold = null;
+    close_test_controls.test_write_error = null;
+    _ = try callTool(runtime, arena, .{ .close = .{ .agent = "beta" } }, "call-5", null);
+}
+
+test "batch close reports per-name failure and closes remaining names when closeChild returns another error" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "alpha", .message = "one" } }, "call-1", null);
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "beta", .message = "two" } }, "call-2", null);
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "gamma", .message = "three" } }, "call-3", null);
+    try waitUntilQuiet(runtime);
+
+    const beta_id = blk: {
+        var lock = runtime.managed.state_store.acquireLock();
+        defer lock.release();
+        var registry = try runtime.managed.state_store.load(arena);
+        break :blk try arena.dupe(u8, registry.findPersistent("beta").?.id);
+    };
+    const FakeClose = struct {
+        var fail_id: []const u8 = "";
+        fn close(rt: *Runtime, child_id: []const u8, by: Runtime.CloseBy) anyerror!?Runtime.Closed {
+            if (std.mem.eql(u8, child_id, fail_id)) return error.Unexpected;
+            return rt.closeChild(child_id, by);
+        }
+    };
+    FakeClose.fail_id = beta_id;
+
+    const result = try runtime.closeManyWith(arena, &.{ "alpha", "beta", "gamma" }, FakeClose.close);
+    try expectBodyHas(result.body, "\"ok\":true");
+    try expectBodyHas(result.body, "Closed alpha.");
+    try expectBodyHas(result.body, "The close of beta failed, so it is still open.");
+    try expectBodyHas(result.body, "Closed gamma.");
+
+    const status = try callTool(runtime, arena, .{ .status = .{} }, "call-4", null);
+    try expectBodyHas(status, "beta");
+    try std.testing.expect(std.mem.find(u8, status, "alpha") == null);
+    try std.testing.expect(std.mem.find(u8, status, "gamma") == null);
+
+    // When every name fails but writes a line, return ok=false with that line;
+    // when no name can produce a line (OOM), propagate the error.
+    const only_failed = try runtime.closeManyWith(arena, &.{"beta"}, FakeClose.close);
+    try expectBodyHas(only_failed.body, "\"ok\":false");
+    try expectBodyHas(only_failed.body, "\"error_code\":\"host_failure\"");
+    try expectBodyHas(only_failed.body, "The close of beta failed, so it is still open.");
+
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    try std.testing.expectError(
+        error.OutOfMemory,
+        runtime.closeManyWith(failing.allocator(), &.{"beta"}, FakeClose.close),
+    );
+}
+
+test "batch close still reports a closed agent when dropped-count formatting fails with OOM" {
+    const alloc = testing_allocator.no_resize;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "alpha", .message = "one" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+
+    const StubClose = struct {
+        var calls: usize = 0;
+        fn close(rt: *Runtime, child_id: []const u8, by: Runtime.CloseBy) anyerror!?Runtime.Closed {
+            _ = rt;
+            _ = child_id;
+            _ = by;
+            calls += 1;
+            return .{ .stopped = false, .dropped = 2 };
+        }
+    };
+
+    var saw_close_with_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 32) : (fail_index += 1) {
+        StubClose.calls = 0;
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        var failing = std.testing.FailingAllocator.init(scratch.allocator(), .{ .fail_index = fail_index });
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var state: Runtime.BatchCloseState = .{};
+        runtime.closeManyAgent(failing.allocator(), "alpha", &out.writer, &state, StubClose.close) catch |err| switch (err) {
+            error.OutOfMemory => {
+                // If close_fn already closed the child, returning OOM here means
+                // closeManyWith would report it as failed/still open!
+                if (StubClose.calls > 0) return error.TestUnexpectedResult;
+                continue;
+            },
+            else => return err,
+        };
+        if (StubClose.calls == 1) {
+            saw_close_with_oom = true;
+            try std.testing.expectEqual(@as(usize, 1), state.closed_count);
+            try expectBodyHas(out.written(), "Closed alpha.");
+            break;
+        }
+    }
+    try std.testing.expect(saw_close_with_oom);
+}
+
+test "batch close never reports an already-closed agent as open when writer.print hits OOM" {
+    const alloc = testing_allocator.no_resize;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "alpha", .message = "one" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+
+    const StubClose = struct {
+        var calls: usize = 0;
+        fn close(rt: *Runtime, child_id: []const u8, by: Runtime.CloseBy) anyerror!?Runtime.Closed {
+            _ = rt;
+            _ = child_id;
+            _ = by;
+            calls += 1;
+            return .{ .stopped = false, .dropped = 2 };
+        }
+    };
+
+    var small_buf: [8]u8 = undefined;
+    var small_writer: std.Io.Writer = .fixed(&small_buf);
+    var direct_state: Runtime.BatchCloseState = .{};
+    try std.testing.expectError(
+        error.OutOfMemory,
+        runtime.closeManyAgent(arena, "alpha", &small_writer, &direct_state, StubClose.close),
+    );
+    try std.testing.expectEqual(@as(usize, 1), direct_state.closed_count);
+
+    const repeated: [100][]const u8 = @splat("alpha");
+    var saw_post_close_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 32) : (fail_index += 1) {
+        StubClose.calls = 0;
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        const result = runtime.closeManyWith(failing.allocator(), &repeated, StubClose.close) catch |err| switch (err) {
+            error.OutOfMemory => {
+                if (StubClose.calls > 0) saw_post_close_oom = true;
+                continue;
+            },
+            else => return err,
+        };
+        defer alloc.free(result.body);
+        if (StubClose.calls == repeated.len) break;
+    }
+    try std.testing.expect(saw_post_close_oom);
+}
+
+test "batch close keeps closed lines when roster lookup fails after closing an agent" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "alpha", .message = "one" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+
+    runtime.test_batch_roster_error = error.Unexpected;
+    defer runtime.test_batch_roster_error = null;
+
+    const result = try runtime.closeManyWith(arena, &.{ "alpha", "missing" }, Runtime.callCloseChild);
+    try expectBodyHas(result.body, "\"ok\":true");
+    try expectBodyHas(result.body, "Closed alpha.");
+    try expectBodyHas(result.body, "No open subagent is named \\\"missing\\\".");
+    try std.testing.expect(std.mem.find(u8, result.body, "Open subagents:") == null);
+}
+
+test "batch close propagates OutOfMemory when recordBatchNotOpen hits writer OOM" {
+    const alloc = testing_allocator.no_resize;
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    var small_buf: [8]u8 = undefined;
+    var small_writer: std.Io.Writer = .fixed(&small_buf);
+    var direct_state: Runtime.BatchCloseState = .{};
+    try std.testing.expectError(
+        error.OutOfMemory,
+        Runtime.recordBatchNotOpen(&small_writer, &direct_state, "missing"),
+    );
+
+    const repeated: [100][]const u8 = @splat("missing");
+    var saw_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 32) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        const result = runtime.closeManyWith(failing.allocator(), &repeated, Runtime.callCloseChild) catch |err| switch (err) {
+            error.OutOfMemory => {
+                saw_oom = true;
+                continue;
+            },
+            else => return err,
+        };
+        defer alloc.free(result.body);
+        try std.testing.expect(std.mem.find(u8, result.body, "The close of missing failed, so it is still open.") == null);
+        break;
+    }
+    try std.testing.expect(saw_oom);
+}
+
+test "batch close propagates OutOfMemory when CloseNotSaved formatting hits writer OOM" {
+    const alloc = testing_allocator.no_resize;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "beta", .message = "two" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+
+    const StubNotSaved = struct {
+        fn close(rt: *Runtime, child_id: []const u8, by: Runtime.CloseBy) anyerror!?Runtime.Closed {
+            _ = rt;
+            _ = child_id;
+            _ = by;
+            return error.CloseNotSaved;
+        }
+    };
+
+    var small_buf: [8]u8 = undefined;
+    var small_writer: std.Io.Writer = .fixed(&small_buf);
+    var direct_state: Runtime.BatchCloseState = .{};
+    try std.testing.expectError(
+        error.OutOfMemory,
+        runtime.closeManyAgent(arena, "beta", &small_writer, &direct_state, StubNotSaved.close),
+    );
+
+    const repeated: [100][]const u8 = @splat("beta");
+    var saw_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 32) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        const result = runtime.closeManyWith(failing.allocator(), &repeated, StubNotSaved.close) catch |err| switch (err) {
+            error.OutOfMemory => {
+                saw_oom = true;
+                continue;
+            },
+            else => return err,
+        };
+        defer alloc.free(result.body);
+        try std.testing.expect(std.mem.find(u8, result.body, "The close of beta failed, so it is still open.") == null);
+        break;
+    }
+    try std.testing.expect(saw_oom);
+}
+
+test "statusOf propagates OutOfMemory instead of WriteFailed on writer OOM" {
+    const alloc = testing_allocator.no_resize;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{ .hold = true };
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "worker_00", .message = "work" } }, "call-1", null);
+    try waitForRuns(&fixture, 1);
+    defer {
+        fixture.release.set(io_mod.getIo());
+        // Cleanup-only wait in defer; test failures before this point already returned.
+        waitUntilQuiet(runtime) catch {};
+    }
+
+    const alpha_id = blk: {
+        var lock = runtime.managed.state_store.acquireLock();
+        defer lock.release();
+        var reg = try runtime.managed.state_store.load(arena);
+        break :blk try arena.dupe(u8, reg.findPersistent("worker_00").?.id);
+    };
+    runtime.managed.noteCall(alpha_id, "tc-1", "read_file", io_mod.milliTimestamp() - 5 * std.time.ms_per_s);
+
+    // Append enough user-closed names (~9 KiB output) so statusOf's out.writer
+    // must grow past the arena's initial chunk on the backing allocator.
+    const pad: [64]u8 = @splat('c');
+    for (0..64) |idx| {
+        const closed_name = try alloc.print("closed_{d:0>2}_{s}", .{ idx, &pad });
+        try runtime.user_closed.append(alloc, closed_name);
+    }
+
+    var saw_oom = false;
+    var succeeded = false;
+    var fail_index: usize = 0;
+    while (fail_index < 256) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        const result = runtime.statusOf(failing.allocator(), null) catch |err| switch (err) {
+            error.OutOfMemory => {
+                saw_oom = true;
+                continue;
+            },
+            else => return err,
+        };
+        defer alloc.free(result.body);
+        try expectBodyHas(result.body, ", in read_file for ");
+        succeeded = true;
+        break;
+    }
+    try std.testing.expect(saw_oom);
+    try std.testing.expect(succeeded);
+}
+
+test "batch close propagates OutOfMemory when closeManyAgent hits OOM before any close succeeds" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    const long_purpose: [160]u8 = @splat('p');
+    for (0..25) |idx| {
+        const name = try arena.print("agent_{d:0>2}", .{idx});
+        _ = try callTool(runtime, arena, .{
+            .message = .{
+                .agent = name,
+                .message = "work",
+                .instructions = &long_purpose,
+            },
+        }, name, null);
+    }
+    try waitUntilQuiet(runtime);
+
+    // Earlier "missing" entries grow out.writer's buffer (>256 B), while each
+    // state_store.load allocates a large registry chunk. When FBA has enough room
+    // left for recordBatchCloseError + encodeManaged but not for the next
+    // state_store.load, removing closeManyWith's OutOfMemory check writes
+    // "The close of m failed, so it is still open." instead of returning OOM.
+    var backing: [131072]u8 = undefined;
+    const names = [_][]const u8{ "m1", "m2", "m3", "m4", "m5", "m" };
+    var saw_oom = false;
+    var cap: usize = 4096;
+    while (cap <= backing.len) : (cap += 256) {
+        var fba = std.heap.FixedBufferAllocator.init(backing[0..cap]);
+        const result = runtime.closeManyWith(fba.allocator(), &names, Runtime.callCloseChild) catch |err| switch (err) {
+            error.OutOfMemory => {
+                saw_oom = true;
+                continue;
+            },
+            else => return err,
+        };
+        defer fba.allocator().free(result.body);
+        try std.testing.expect(std.mem.find(u8, result.body, "failed, so it is still open.") == null);
+        break;
+    }
+    try std.testing.expect(saw_oom);
+}
+
+test "batch close propagates roster error when closed_count is zero" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "alpha", .message = "one" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+
+    runtime.test_batch_roster_error = error.Unexpected;
+    defer runtime.test_batch_roster_error = null;
+
+    try std.testing.expectError(
+        error.Unexpected,
+        runtime.closeManyWith(arena, &.{"missing"}, Runtime.callCloseChild),
+    );
+    const status = try callTool(runtime, arena, .{ .status = .{} }, "call-2", null);
+    try expectBodyHas(status, "alpha");
+    try std.testing.expect(std.mem.find(u8, status, "Closed") == null);
 }

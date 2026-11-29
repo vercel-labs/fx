@@ -163,9 +163,9 @@ pub const resumed_request_notice: core_types.SemanticNotice = .{
 /// What the transcript shows, in place of `resumed_request_notice`, when a
 /// turn that stopped for an upgrade's restart goes on after it.
 pub const continued_turn_notice: core_types.SemanticNotice = .{
-    .topic = "upgrade",
+    .topic = "update",
     .tone = .neutral,
-    .body = "continuing the turn after the upgrade",
+    .body = "continuing the turn after the update",
 };
 
 pub fn projectSnapshotLocator(buffer: []u8, path: []const u8) ![]const u8 {
@@ -2832,6 +2832,7 @@ fn toolResultMemory(result: core_types.PersistedToolResult) core_types.ToolResul
         .command_process_presentation = result.command_process_presentation,
         .terminal_action_presentation = result.terminal_action_presentation,
         .subagent_started = result.subagent_started,
+        .opened_record = result.opened_record,
     };
 }
 

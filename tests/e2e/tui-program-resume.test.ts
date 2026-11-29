@@ -261,7 +261,7 @@ test.skipIf(!tmuxAvailable())(
       expect(start.argv!.split(",").map(decodeBase64)).toEqual([
         realpathSync(FX_BIN),
         "--resume",
-        sessionIds[0],
+        realpathSync(join(fixture.home, ".fx", "sessions", "v2", sessionIds[0]!)),
       ]);
       expect(decodeBase64(start.cwd!)).toBe(fixture.workspace);
 
@@ -447,6 +447,7 @@ test.skipIf(!tmuxAvailable())(
         env: {
           FX_AUTO_UPGRADE: "1",
           FX_TEST_UPGRADE_BASE_URL: release.baseUrl,
+          FX_TEST_UPGRADE_IDLE_QUIET_MS: "3600000",
         },
       });
       await answerFirstPrompt(session, fixture);
@@ -464,7 +465,7 @@ test.skipIf(!tmuxAvailable())(
       await session.waitForStableComposer(TIMEOUT);
 
       await session.sendText(SECOND_PROMPT);
-      await session.waitForPane((pane) => pane.includes(SECOND_ANSWER) && turnSettled(pane), TIMEOUT);
+      await session.waitForReplyAndTurnEnd(SECOND_ANSWER, TIMEOUT);
       await session.sendKeys("C-o");
       await session.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
       await session.waitForText(PROBE_EXIT_LINE, TIMEOUT);

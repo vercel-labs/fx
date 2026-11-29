@@ -97,10 +97,6 @@ pub const ProjectMcpMutation = struct {
     action: project_config.ProjectMcpAction,
 };
 
-const WorkspaceTrustMutation = struct {
-    workspace_root: []const u8,
-};
-
 pub const UserSettingsPatch = struct {
     model_preference: ?ModelPreferencePatch = null,
     provider: ?model_provider.ProviderId = null,
@@ -124,13 +120,18 @@ pub const UserSettingsPatch = struct {
     notification_max: ?bool = null,
     /// `light`, `dark`, or a theme file name under ~/.fx/themes.
     theme: ?[]const u8 = null,
+    /// `sandbox_team` and `sandbox_project`, Vercel names the remote runner copies to.
+    sandbox_team: ?[]const u8 = null,
+    sandbox_project: ?[]const u8 = null,
     auto_upgrade: ?bool = null,
+    rex_resume_rule: ?bool = null,
     max_agent_steps: ?u32 = null,
     max_tool_result_bytes: ?u32 = null,
     auto_compact_percent: ?u8 = null,
     provider_strict: ?bool = null,
     context: ?bool = null,
     cache_warming: ?bool = null,
+    rex_session_rename: ?bool = null,
     /// `experimental.sandbox_execution`, the profile-only switch for sandboxed shell runs.
     experimental_sandbox_execution: ?bool = null,
     /// One `tool_placement.<tool>` entry.
@@ -162,13 +163,17 @@ pub const UserSettingsPatch = struct {
             self.notification_attention_required == null and
             self.notification_max == null and
             self.theme == null and
+            self.sandbox_team == null and
+            self.sandbox_project == null and
             self.auto_upgrade == null and
+            self.rex_resume_rule == null and
             self.max_agent_steps == null and
             self.max_tool_result_bytes == null and
             self.auto_compact_percent == null and
             self.provider_strict == null and
             self.context == null and
             self.cache_warming == null and
+            self.rex_session_rename == null and
             self.experimental_sandbox_execution == null and
             self.tool_placement == null and
             self.shortcut == null and
@@ -335,7 +340,6 @@ const SettingsMutation = union(enum) {
     workspace_directory: WorkspaceDirectoryMutation,
     permission: PermissionMutation,
     project_mcp: ProjectMcpMutation,
-    workspace_trust: WorkspaceTrustMutation,
 
     fn operation(self: SettingsMutation) []const u8 {
         return switch (self) {
@@ -343,7 +347,6 @@ const SettingsMutation = union(enum) {
             .workspace_directory => "workspace_directory_patch",
             .permission => "permission_patch",
             .project_mcp => "project_mcp_patch",
-            .workspace_trust => "workspace_trust_patch",
         };
     }
 
@@ -356,7 +359,6 @@ const SettingsMutation = union(enum) {
                 .local => .local,
             },
             .project_mcp => .local,
-            .workspace_trust => .local,
         };
     }
 
@@ -369,7 +371,6 @@ const SettingsMutation = union(enum) {
             .workspace_directory => "commit_first",
             .permission => "commit_first",
             .project_mcp => "commit_first",
-            .workspace_trust => "commit_first",
         };
     }
 
@@ -379,7 +380,6 @@ const SettingsMutation = union(enum) {
             .workspace_directory => false,
             .permission => false,
             .project_mcp => false,
-            .workspace_trust => false,
         };
     }
 };
@@ -554,14 +554,6 @@ pub const Store = struct {
         mutation: ProjectMcpMutation,
     ) !CommitOutcome {
         return self.applyMutation(alloc, .{ .project_mcp = mutation });
-    }
-
-    pub fn applyWorkspaceTrustMutation(
-        self: *Store,
-        alloc: Allocator,
-        mutation: WorkspaceTrustMutation,
-    ) !CommitOutcome {
-        return self.applyMutation(alloc, .{ .workspace_trust = mutation });
     }
 
     fn applyMutation(
@@ -1004,7 +996,6 @@ fn validateMutation(mutation: SettingsMutation) !void {
                 .approve_all, .reset => {},
             }
         },
-        .workspace_trust => |trust| try validateWorkspaceRoot(trust.workspace_root),
     }
 }
 
@@ -1032,6 +1023,12 @@ fn validateUserPatch(patch: UserSettingsPatch) !void {
             .pin_light, .pin_dark => {},
             .custom => |name| if (!theme_mod.validThemeName(name)) return error.InvalidSettingsFormat,
         } else return error.InvalidSettingsFormat;
+    }
+    if (patch.sandbox_team) |team| {
+        if (!settings_keys.fitsText(.resource_name, team)) return error.InvalidSettingsFormat;
+    }
+    if (patch.sandbox_project) |project| {
+        if (!settings_keys.fitsText(.resource_name, project)) return error.InvalidSettingsFormat;
     }
     if (patch.max_tool_result_bytes) |bytes| {
         if (bytes < tool_result_limits.min_configured_tool_result_bytes) return error.InvalidSettingsFormat;
@@ -1194,6 +1191,7 @@ test "plain preference patches write their keys and report no change when equal"
     const patch: UserSettingsPatch = .{
         .theme = "dark",
         .auto_upgrade = false,
+        .rex_resume_rule = false,
         .max_agent_steps = 40,
         .max_tool_result_bytes = 4096,
         .auto_compact_percent = 70,
@@ -1205,6 +1203,7 @@ test "plain preference patches write their keys and report no change when equal"
     try std.testing.expect(first.changed);
     try std.testing.expect(!root.object.get("cache_warming").?.bool);
     try std.testing.expectEqual(false, root.object.get("auto_upgrade").?.bool);
+    try std.testing.expectEqual(false, root.object.get("rex_resume_rule").?.bool);
     try std.testing.expectEqual(@as(i64, 40), root.object.get("max_agent_steps").?.integer);
     try std.testing.expectEqual(@as(i64, 4096), root.object.get("max_tool_result_bytes").?.integer);
     try std.testing.expectEqual(@as(i64, 70), root.object.get("auto_compact_percent").?.integer);
@@ -1364,7 +1363,6 @@ fn applyMutationToRoot(
         ),
         .permission => |permission| applyPermissionMutationToRoot(arena, root, permission),
         .project_mcp => |project_mcp| applyProjectMcpMutationToRoot(arena, root, project_mcp),
-        .workspace_trust => |trust| applyWorkspaceTrustMutationToRoot(arena, root, trust),
     };
     application.changed = application.changed or retired_settings_removed;
     return application;
@@ -1444,13 +1442,17 @@ fn applyUserPatchToRoot(
         }
     }
     if (patch.theme) |value| application.changed = try putString(arena, &root.object, "theme", value) or application.changed;
+    if (patch.sandbox_team) |value| application.changed = try putString(arena, &root.object, "sandbox_team", value) or application.changed;
+    if (patch.sandbox_project) |value| application.changed = try putString(arena, &root.object, "sandbox_project", value) or application.changed;
     if (patch.auto_upgrade) |value| application.changed = try putBool(arena, &root.object, "auto_upgrade", value) or application.changed;
+    if (patch.rex_resume_rule) |value| application.changed = try putBool(arena, &root.object, "rex_resume_rule", value) or application.changed;
     if (patch.max_agent_steps) |value| application.changed = try putInteger(arena, &root.object, "max_agent_steps", value) or application.changed;
     if (patch.max_tool_result_bytes) |value| application.changed = try putInteger(arena, &root.object, "max_tool_result_bytes", value) or application.changed;
     if (patch.auto_compact_percent) |value| application.changed = try putInteger(arena, &root.object, "auto_compact_percent", value) or application.changed;
     if (patch.provider_strict) |value| application.changed = try putBool(arena, &root.object, "provider_strict", value) or application.changed;
     if (patch.context) |value| application.changed = try putBool(arena, &root.object, "context", value) or application.changed;
     if (patch.cache_warming) |value| application.changed = try putBool(arena, &root.object, "cache_warming", value) or application.changed;
+    if (patch.rex_session_rename) |value| application.changed = try putBool(arena, &root.object, "rex_session_rename", value) or application.changed;
     if (patch.tool_placement) |entry| {
         const placements = if (root.object.getPtr("tool_placement")) |value| blk: {
             if (value.* != .object) return error.InvalidSettingsFormat;
@@ -1627,16 +1629,20 @@ fn cleanupLegacyWorkspacePreferences(
 
 /// The settings paths a patch from `fx config set` or `unset` writes that the
 /// `/settings` cleanup above doesn't already cover.
-fn configWrittenPaths(patch: UserSettingsPatch) [9]?[]const u8 {
+fn configWrittenPaths(patch: UserSettingsPatch) [13]?[]const u8 {
     return .{
         if (patch.theme != null) "theme" else null,
+        if (patch.sandbox_team != null) "sandbox_team" else null,
+        if (patch.sandbox_project != null) "sandbox_project" else null,
         if (patch.auto_upgrade != null) "auto_upgrade" else null,
+        if (patch.rex_resume_rule != null) "rex_resume_rule" else null,
         if (patch.max_agent_steps != null) "max_agent_steps" else null,
         if (patch.max_tool_result_bytes != null) "max_tool_result_bytes" else null,
         if (patch.auto_compact_percent != null) "auto_compact_percent" else null,
         if (patch.provider_strict != null) "provider_strict" else null,
         if (patch.context != null) "context" else null,
         if (patch.cache_warming != null) "cache_warming" else null,
+        if (patch.rex_session_rename != null) "rex_session_rename" else null,
         patch.remove,
     };
 }
@@ -1937,16 +1943,6 @@ fn applyProjectMcpMutationToRoot(
     };
 }
 
-fn applyWorkspaceTrustMutationToRoot(
-    arena: Allocator,
-    root: *std.json.Value,
-    mutation: WorkspaceTrustMutation,
-) !PatchApplication {
-    const workspace = try workspaceObject(arena, root, mutation.workspace_root);
-    const changed = try putBool(arena, workspace, settings_keys.workspace_trusted_key, true);
-    return .{ .changed = changed };
-}
-
 fn workspaceObject(
     arena: Allocator,
     root: *std.json.Value,
@@ -2038,7 +2034,7 @@ fn putModelPreference(
         .gateway => "model",
         .codex => "codex_model",
         .grok => "grok_model",
-        .configured => return changed,
+        .google, .configured => return changed,
     };
     if (root.contains(legacy_key)) {
         _ = root.orderedRemove(legacy_key);
@@ -2266,7 +2262,6 @@ fn validateCandidate(
             .local => permission.workspace_root.?,
         },
         .project_mcp => |project_mcp| project_mcp.workspace_root,
-        .workspace_trust => |trust| trust.workspace_root,
     };
     const workspace_may_be_absent = switch (mutation) {
         .workspace_directory => |workspace| workspace.patch != .add,
@@ -2377,7 +2372,7 @@ fn validateKnownSettingsObject(
             }
         }
     }
-    inline for (&.{ "context", "fast_mode", "ultrafast_mode", "auto_upgrade", "slash_menu_categories", "yolo_acknowledged", "provider_strict" }) |key| {
+    inline for (&.{ "context", "fast_mode", "ultrafast_mode", "auto_upgrade", "rex_resume_rule", "slash_menu_categories", "yolo_acknowledged", "provider_strict" }) |key| {
         if (object.get(key)) |value| {
             if (value != .bool) return error.InvalidSettingsFormat;
         }
@@ -4079,43 +4074,6 @@ test "workspace directory mutations compose against the latest settings state" {
     defer alloc.free(empty_cleared);
     try std.testing.expect(std.mem.find(u8, empty_cleared, "\"/empty\":") == null);
     try std.testing.expect(std.mem.find(u8, empty_cleared, "\"/other\":{\"sandbox\":\"none\"}") != null);
-}
-
-test "a workspace trust grant marks only that folder and keeps the rest" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "home/.fx");
-    try writeStoreFixture(
-        tmp.dir,
-        "home/.fx/settings.json",
-        "{\"model\":\"user/model\",\"workspaces\":{\"/a\":{\"additional_directories\":[\"/x\"]}}}\n",
-    );
-
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    var store = try Store.initFromHome(alloc, home, .writable);
-    defer store.deinit(alloc);
-
-    var granted = try store.applyWorkspaceTrustMutation(alloc, .{ .workspace_root = "/b" });
-    defer granted.deinit(alloc);
-    try std.testing.expect(granted == .committed);
-    const composed = try store.readPrimaryForTest(alloc);
-    defer alloc.free(composed);
-    try std.testing.expect(std.mem.find(u8, composed, "\"/b\":{\"trusted\":true}") != null);
-    try std.testing.expect(std.mem.find(u8, composed, "\"/a\":{\"additional_directories\":[\"/x\"]}") != null);
-    try std.testing.expect(std.mem.find(u8, composed, "\"model\":\"user/model\"") != null);
-
-    var again = try store.applyWorkspaceTrustMutation(alloc, .{ .workspace_root = "/b" });
-    defer again.deinit(alloc);
-    try std.testing.expect(again == .unchanged);
-
-    var both = try store.applyWorkspaceTrustMutation(alloc, .{ .workspace_root = "/a" });
-    defer both.deinit(alloc);
-    try std.testing.expect(both == .committed);
-    const after = try store.readPrimaryForTest(alloc);
-    defer alloc.free(after);
-    try std.testing.expect(std.mem.find(u8, after, "\"/a\":{\"additional_directories\":[\"/x\"],\"trusted\":true}") != null);
 }
 
 test "workspace directory clear removes the final empty workspace" {
