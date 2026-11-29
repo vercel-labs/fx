@@ -3232,6 +3232,20 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
+        /// The draft `agent` keeps while another agent is on screen, or null
+        /// for the agent on screen, whose draft is the live composer.
+        pub fn hiddenDraftOf(app: *App, agent: *agents.Agent) ?*composer_stash.State {
+            // `agent_on_screen`, not `screenAgentOf`: a visit puts a hidden
+            // agent's transcript on the screen while it is handled.
+            const on_screen: *agents.Agent = if (app.agent_on_screen) |child| &child.agent else &app.main_agent;
+            if (agent == on_screen) return null;
+            if (agent == &app.main_agent) return &app.main_screen.draft;
+            for (app.child_agents.items) |child| {
+                if (&child.agent == agent) return &child.screen.draft;
+            }
+            return null;
+        }
+
         fn screenOf(app: *App, child: ?*ChildAgent) *ScreenSlot {
             return if (child) |value| &value.screen else &app.main_screen;
         }

@@ -6785,6 +6785,36 @@ test "a hidden main agent with only a due tail is visited and its tail lands in 
     try std.testing.expectEqual(@as(usize, 0), child.screen.transcript.assistant_tail.items.len);
 }
 
+test "a hidden agent's failed prompt goes back to its own draft, and the screen's composer and menus stay" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.main_screen.draft.deinit(alloc);
+    const viewer = try addTestChildAgent(&app, "viewer-id");
+    app.agent_on_screen = viewer;
+    defer app.agent_on_screen = null;
+    app.input_runtime.help_menu.open();
+
+    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("main failed prompt") });
+    try App.tickAgentInContext({}, &app, &app.main_agent);
+
+    try std.testing.expect(app.input_runtime.help_menu.active);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("main failed prompt", app.main_screen.draft.edit.input.items);
+
+    // A draft main already keeps stays as it is.
+    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("second failed prompt") });
+    try App.tickAgentInContext({}, &app, &app.main_agent);
+
+    try std.testing.expectEqualStrings("main failed prompt", app.main_screen.draft.edit.input.items);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+}
+
 test "the shown tail stays until the committed text replaces it in the same tick" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
