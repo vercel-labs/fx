@@ -1768,6 +1768,10 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         });
     }
 
+    if ((method == .session_prompt or method == .session_set_config_option) and state.active_prompt != null) {
+        if (try answerUnknownSessionWhileBusy(state, alloc, msg)) return;
+    }
+
     if (method == .session_prompt and state.active_prompt != null) {
         return handleSteeringPrompt(state, alloc, msg);
     }
@@ -2890,9 +2894,25 @@ fn requireParsedActiveSessionTarget(
 ) !bool {
     const decision = parsedSessionTargetDecision(state, root);
     if (decision == .exact) return true;
-    const named = if (root == .object) namedSessionId(root.object.get("sessionId")) else null;
-    try writeSessionTargetError(state, alloc, id, decision, named);
+    try writeSessionTargetError(state, alloc, id, decision, namedSessionIdOf(root));
     return false;
+}
+
+fn namedSessionIdOf(root: std.json.Value) ?[]const u8 {
+    if (root != .object) return null;
+    return namedSessionId(root.object.get("sessionId"));
+}
+
+/// While a prompt runs, a request that names a session this connection does not
+/// have open answers -32002 before the busy answer. A request that names the open
+/// session, or none, keeps the busy answer. Params that do not parse keep it too.
+fn answerUnknownSessionWhileBusy(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Message) !bool {
+    const params = msg.params_raw orelse return false;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsedSessionTargetDecision(state, parsed.value) != .mismatch) return false;
+    try writeSessionTargetError(state, alloc, msg.id, .mismatch, namedSessionIdOf(parsed.value));
+    return true;
 }
 
 fn requireActiveSessionTarget(
