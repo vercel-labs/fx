@@ -601,6 +601,13 @@ function loadFixtures(only: string | null): Fixture[] {
   return only ? fixtures.filter((f) => f.name.includes(only)) : fixtures;
 }
 
+/// The fixtures --only selects. A value that matches none is a fixture error, so both modes refuse it before any run starts.
+function selectedFixtures(only: string | null): Fixture[] {
+  const fixtures = loadFixtures(only);
+  if (fixtures.length === 0) throw new FixtureError(`no fixtures${only ? ` match ${only}` : ""} in ${FIXTURES}`);
+  return fixtures;
+}
+
 function summarize(lines: Line[], started: number, out: string, extra: string[] = []): number {
   const accepted = lines.filter((l) => l.ok && l.text.includes("ACCEPTED")).length;
   const rejected = lines.filter((l) => l.ok && l.text.includes("REJECTED")).length;
@@ -612,8 +619,7 @@ function summarize(lines: Line[], started: number, out: string, extra: string[] 
 
 async function selfCheck(only: string | null, parallel: number): Promise<number> {
   const started = performance.now();
-  const fixtures = loadFixtures(only);
-  if (fixtures.length === 0) throw new FixtureError(`no fixtures${only ? ` match ${only}` : ""} in ${FIXTURES}`);
+  const fixtures = selectedFixtures(only);
   const missing = only ? [] : REQUIRED_COVERAGE.filter((name) => !fixtures.some((f) => f.covers.includes(name)));
   const out = outDir("runner-self-check");
   const jobs: Job[] = [];
@@ -1355,13 +1361,13 @@ function remoteRunEvents(
 }
 
 async function next(only: string | null, parallel: number): Promise<number> {
+  const fixtures = selectedFixtures(only);
   const blocker = nextBlocker() ?? await schemaBlocker();
   if (blocker) {
     console.error(`--next stopped: ${blocker}. Nothing ran. --self-check checks the models without it.`);
     return 2;
   }
   const started = performance.now();
-  const fixtures = loadFixtures(only);
   const out = outDir("runner-next");
   const lines: Line[] = [];
   const problems: string[] = [];
