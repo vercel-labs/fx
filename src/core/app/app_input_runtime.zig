@@ -1030,9 +1030,13 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             if (try routeUpgradeShortcut(app, agent, byte)) return;
-            if (try routePickerControlByte(app, agent, byte)) return;
+            // A byte the wait card lets through moves no picker and closes no
+            // menu behind it; `routeComposerShortcutAction` drops the edit.
+            const card_holds_keys = waitCardHoldsKeys(app, agent);
+            if (!card_holds_keys and try routePickerControlByte(app, agent, byte)) return;
 
-            if (isComposerEditingByte(byte, raw.composer_shortcut) and
+            if (!card_holds_keys and
+                isComposerEditingByte(byte, raw.composer_shortcut) and
                 !activeCatalogMenuOwnsByte(app, agent, byte) and
                 dismissActiveMenusForComposerEdit(app, agent))
             {
@@ -4286,6 +4290,7 @@ const RoutingFakeApp = struct {
         total_input_tokens: u64 = 0,
         approval_prompt: approval_prompt.ApprovalPrompt = .{},
         question_prompt: question_prompt.QuestionPrompt = .{},
+        wait_card_prompt: wait_card.WaitCardPrompt = .{},
         session_persistence: app_session_runtime.Persistence = .{},
         worker: RoutingWorker = .{},
         stream: types.StreamState = .{},
@@ -11407,6 +11412,46 @@ test "app_input_runtime modal-only controls do not reach the composer" {
             try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
         }
     }
+}
+
+test "app_input_runtime keys behind a wait card move no hidden picker, close no menu, and edit no draft" {
+    const alloc = std.testing.allocator;
+    // Ctrl+K and Ctrl+J, raw and in the Kitty protocol, then Ctrl+U and Ctrl+W.
+    const cases = [_][]const u8{ "\x0b", "\x0a", "\x1b[107;5u", "\x1b[106;5u", "\x15", "\x17" };
+    for (cases) |bytes| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try openRoutingAuthPicker(&app);
+        try app.input_runtime.textReplacementState().replace(alloc, "ab");
+        app.input_runtime.edit_state.cursor = 1;
+        app.agent().wait_card_prompt.active = true;
+
+        try feedRoutingBytes(&app, bytes);
+
+        try std.testing.expectEqualStrings("ab", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 1), app.auth.pickerView().selectedIndex());
+        try std.testing.expect(app.auth.pickerView().active);
+        try std.testing.expect(app.agent().wait_card_prompt.isActive());
+    }
+}
+
+test "app_input_runtime a paste behind a wait card is dropped, and a sign-in code still pastes" {
+    const alloc = std.testing.allocator;
+    const paste_rt = input_paste_runtime.PasteEditRuntime(RoutingFakeApp);
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.agent().wait_card_prompt.active = true;
+    try std.testing.expectEqual(paste_framing.Owner.decision_prompt, paste_rt.pasteCaptureTarget(&app, (&app).agent(), RoutingFakeApp.input_byte_limit).owner);
+
+    // A subagent's card can be lent while the sign-in code entry is open: the
+    // code entry keeps the paste.
+    try enterPendingDecodedTestSignIn(&app, alloc);
+    try std.testing.expect(app.auth.toggleSignInCodeEntry());
+    try std.testing.expect(app.auth.signInCodeEntryActive());
+    const target = paste_rt.pasteCaptureTarget(&app, (&app).agent(), RoutingFakeApp.input_byte_limit);
+    try std.testing.expectEqual(paste_framing.Owner.auth_code, target.owner);
+    try paste_rt.pasteDecodedText(&app, (&app).agent(), target, "secret-auth-code", RoutingFakeApp.input_byte_limit);
+    try std.testing.expectEqualStrings("secret-auth-code", app.auth.sign_in_code_input.items);
 }
 
 const RoutingDraftKind = enum {

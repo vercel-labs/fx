@@ -154,10 +154,13 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .approval_amendment
             else if (agent.approval_prompt.isActive())
                 .decision_prompt
-            else if (forkMenuAsking(agent) or waitCardActive(agent))
+            else if (forkMenuAsking(agent))
                 .decision_prompt
             else if (authCodeEntryActive(app))
                 .auth_code
+                // After the code entry: a subagent's card can be lent while it is open.
+            else if (waitCardActive(agent))
+                .decision_prompt
             else
                 .composer;
             return captureTargetForOwner(app, agent, owner, max_input_len);
