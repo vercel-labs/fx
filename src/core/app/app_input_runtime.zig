@@ -690,6 +690,14 @@ pub fn Runtime(comptime App: type) type {
             return terminalDecodeContext(app, agent, paste_active);
         }
 
+        fn ingressIgnored(ingress: input_action.TerminalInputIngress) bool {
+            const event = ingress.event orelse return false;
+            return switch (event) {
+                .action => |decoded| decoded.action == .ignore,
+                else => false,
+            };
+        }
+
         fn ingressCancelPending(ingress: input_action.TerminalInputIngress) bool {
             const event = ingress.event orelse return false;
             return switch (event) {
@@ -753,6 +761,10 @@ pub fn Runtime(comptime App: type) type {
             // a chord, so a byte such as 6 never reads as Ctrl+F here.
             if (ingress.chord) |chord| {
                 if (!ingressCancelPending(ingress) and try routeBoundChord(app, agents.screenAgentOf(app), chord)) return null;
+                // A named key that fx ignores, such as an unbound Alt chord or
+                // a bound one that does not run while a turn runs, is still a
+                // key the person pressed, so it ends every armed double press.
+                if (ingressIgnored(ingress)) endArmedPresses(app, "ignored_key");
             }
 
             var replay_byte = ingress.replay_byte_after_routing;
@@ -1074,7 +1086,15 @@ pub fn Runtime(comptime App: type) type {
                 return .done;
             }
 
-            if (try full_transcript_rt.routeAction(app, agents.screenAgentOf(app), resolved)) return .done;
+            if (try full_transcript_rt.routeAction(app, agents.screenAgentOf(app), resolved)) {
+                // A Kitty Ctrl+C arrives as its byte, which the transcript
+                // takes as its own key.
+                switch (resolved) {
+                    .remapped_byte => |byte| endArmedExitOnCtrlC(app, byte),
+                    else => {},
+                }
+                return .done;
+            }
 
             // Ctrl+X opens the agent list whatever the composer holds. It
             // works while a prompt is open: the prompt belongs to the agent
@@ -2185,7 +2205,11 @@ pub fn Runtime(comptime App: type) type {
                     } else {
                         _ = try pressAgentsMenuClose(app, .backspace);
                     },
-                    3, 24 => _ = try backAgentsMenu(app),
+                    3 => {
+                        endArmedExitOnCtrlC(app, raw.byte);
+                        _ = try backAgentsMenu(app);
+                    },
+                    24 => _ = try backAgentsMenu(app),
                     ' '...'~' => return false,
                     10 => _ = try completion_rt.routeAgentsMenuMove(app, agent, 1),
                     11 => _ = try completion_rt.routeAgentsMenuMove(app, agent, -1),
@@ -2571,9 +2595,7 @@ pub fn Runtime(comptime App: type) type {
             // double press: the Ctrl+C exit, or the next Ctrl+C after the
             // menu it opens would quit fx, and both double-Esc gestures, or
             // the next Esc would clear the draft or stop the turn.
-            disarmCtrlCExit(app, "bound_chord");
-            _ = disarmEscapeClear(app);
-            _ = disarmEscapeInterrupt(app, "bound_chord");
+            endArmedPresses(app, "bound_chord");
             switch (entry.action) {
                 .select_model => |*preset| try personal_shortcut_rt.applyPreset(app, agent, preset),
                 .command => |*command| try runBoundCommand(app, agent, command.text()),
@@ -3434,6 +3456,14 @@ pub fn Runtime(comptime App: type) type {
         /// again instead of quitting fx.
         fn endArmedExitOnCtrlC(app: *App, byte: u8) void {
             if (byte == 3) disarmCtrlCExit(app, "modal_ctrl_c");
+        }
+
+        /// Ends the armed Ctrl+C exit and both double-Esc gestures, as a key
+        /// the person pressed does.
+        fn endArmedPresses(app: *App, reason: []const u8) void {
+            disarmCtrlCExit(app, reason);
+            if (disarmEscapeClear(app)) app.shell.render_requests.request(.footer);
+            _ = disarmEscapeInterrupt(app, reason);
         }
 
         fn disarmEscapeClear(app: *App) bool {
@@ -9360,6 +9390,84 @@ test "Ctrl+C that a question or approval prompt takes ends an exit armed before 
 
         try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 200);
         try std.testing.expect(!app.should_exit);
+    }
+}
+
+const ArmedExitSurface = enum { sign_in_code, transcript_raw, transcript_kitty };
+
+/// Opens `surface`, arms the Ctrl+C exit as if the hint showed when the surface
+/// opened, and sends Ctrl+C. The surface takes the key, so the exit must end.
+fn expectSurfaceCtrlCEndsArmedExit(surface: ArmedExitSurface) !void {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sink = try tmp.dir.createFile(std.testing.io, "armed-exit-surface.out", .{ .read = true });
+    defer sink.close(io_mod.getIo());
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.shell.stdout_file = sink;
+
+    switch (surface) {
+        .sign_in_code => {
+            try enterPendingDecodedTestSignIn(&app, alloc);
+            try std.testing.expect(app.auth.toggleSignInCodeEntry());
+        },
+        .transcript_raw, .transcript_kitty => activateFullTranscriptForRoutingTest(&app),
+    }
+    armCtrlCExitForTest(&app.input_runtime, io_mod.milliTimestamp());
+
+    switch (surface) {
+        .transcript_kitty => try feedRoutingBytes(&app, "\x1b[99;5u"),
+        else => try feedRoutingBytes(&app, "\x03"),
+    }
+    try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
+    try std.testing.expect(!app.should_exit);
+}
+
+test "Ctrl+C that cancels sign-in code entry ends an armed exit" {
+    try expectSurfaceCtrlCEndsArmedExit(.sign_in_code);
+}
+
+test "Ctrl+C that the full transcript takes ends an armed exit" {
+    try expectSurfaceCtrlCEndsArmedExit(.transcript_raw);
+}
+
+test "a Kitty Ctrl+C that the full transcript takes ends an armed exit" {
+    try expectSurfaceCtrlCEndsArmedExit(.transcript_kitty);
+}
+
+test "an Alt chord that fx ignores ends an armed double-Esc clear or interrupt" {
+    const alloc = std.testing.allocator;
+    // Alt+J names a key but has no meaning in the composer.
+    const alt_j = "\x1b[106;3u";
+    const esc = "\x1b[27u";
+
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try app.input_runtime.edit_state.input.appendSlice(alloc, "draft");
+
+        try feedRoutingBytes(&app, esc);
+        try std.testing.expect(app.input_runtime.gestures.escapeClearArmed());
+        try feedRoutingBytes(&app, alt_j);
+        try std.testing.expect(!app.input_runtime.gestures.escapeClearArmed());
+        try feedRoutingBytes(&app, esc);
+        try std.testing.expectEqualStrings("draft", app.input_runtime.edit_state.input.items);
+    }
+
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.agent().stream.active = true;
+
+        try feedRoutingBytes(&app, esc);
+        try std.testing.expect(app.input_runtime.gestures.escapeInterruptArmed());
+        try feedRoutingBytes(&app, alt_j);
+        try std.testing.expect(!app.input_runtime.gestures.escapeInterruptArmed());
+        try feedRoutingBytes(&app, esc);
+        try std.testing.expect(!app.agent().worker.cancel_requested);
+        try std.testing.expect(app.agent().stream.active);
     }
 }
 
