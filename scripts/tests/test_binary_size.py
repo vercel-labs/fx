@@ -380,6 +380,24 @@ class BinarySizeWorkflowTests(unittest.TestCase):
         save = self.workflow.index("uses: actions/cache/save@v4")
         self.assertIn("if: github.event_name == 'push'", self.workflow[save - 200 : save])
 
+    def test_main_saves_from_the_path_pull_requests_restore(self) -> None:
+        # actions/cache folds the path list into the cache version, so a save
+        # and a restore with different paths never meet.
+        cache_steps = re.findall(
+            r"uses: actions/cache/(save|restore)@v4\n\s+(?:id: [\w-]+\n\s+)?with:\n\s+path: (.+)\n",
+            self.workflow,
+        )
+        self.assertEqual(
+            [
+                ("save", "${{ runner.temp }}/fx-binary-size-base-bin"),
+                ("restore", "${{ runner.temp }}/fx-binary-size-base-bin"),
+            ],
+            cache_steps,
+        )
+        keep = self.workflow.index("- name: Keep head binary for later pull requests")
+        save = self.workflow.index("uses: actions/cache/save@v4")
+        self.assertIn('"$RUNNER_TEMP/fx-binary-size-base-bin/fx"', self.workflow[keep:save])
+
     def test_a_base_that_does_not_build_warns_and_skips_the_comparison(self) -> None:
         self.assertIn("::warning title=Base commit does not build::", self.workflow)
         self.assertIn('echo "built=false" >> "$GITHUB_OUTPUT"', self.workflow)

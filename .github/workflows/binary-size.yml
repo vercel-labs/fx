@@ -103,19 +103,23 @@ jobs:
           VERCEL_OIDC_TOKEN: ""
         run: scripts/smoke-binary.sh "$RUNNER_TEMP/fx-binary-size-evidence/head-fx"
 
+      # The cache version covers the saved path, so the head binary is saved
+      # from the same folder that pull requests restore their base into. The
+      # restore or base build below replaces it, and the base is measured only
+      # after one of them succeeds.
       - name: Keep head binary for later pull requests
         if: github.event_name == 'push'
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/fx-binary-size-head-bin"
-          cp "$RUNNER_TEMP/fx-binary-size-evidence/head-fx" "$RUNNER_TEMP/fx-binary-size-head-bin/fx"
+          mkdir -p "$RUNNER_TEMP/fx-binary-size-base-bin"
+          cp "$RUNNER_TEMP/fx-binary-size-evidence/head-fx" "$RUNNER_TEMP/fx-binary-size-base-bin/fx"
 
       - name: Save head binary
         if: github.event_name == 'push'
         uses: actions/cache/save@v4
         with:
-          path: ${{ runner.temp }}/fx-binary-size-head-bin
+          path: ${{ runner.temp }}/fx-binary-size-base-bin
           key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.head }}-${{ env.HEAD_SHA }}
 
       - name: Restore base binary
