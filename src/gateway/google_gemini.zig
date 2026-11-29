@@ -70,7 +70,7 @@ pub fn resolveThinkingLevel(
 }
 
 /// Caller owns the returned slice.
-pub fn unsupportedThinkingLevelMessage(
+fn unsupportedThinkingLevelMessage(
     alloc: Allocator,
     model_id: []const u8,
     effort: types.ReasoningEffort,
@@ -155,7 +155,7 @@ fn selectBaseUrl(override_url: ?[]const u8) ![]const u8 {
 }
 
 /// Caller owns the returned endpoint URL.
-pub fn selectEndpointForRoute(alloc: Allocator, route: Route, override_url: ?[]const u8) ![]u8 {
+fn selectEndpointForRoute(alloc: Allocator, route: Route, override_url: ?[]const u8) ![]u8 {
     const path = switch (route) {
         .api_key => api_key_path,
         .plan => plan_path,
@@ -189,7 +189,7 @@ pub fn modelsUrl(alloc: Allocator, page_token: ?[]const u8) ![]u8 {
 }
 
 /// Caller owns the returned endpoint URL.
-pub fn selectInteractionsEndpoint(alloc: Allocator, override_url: ?[]const u8) ![]u8 {
+fn selectInteractionsEndpoint(alloc: Allocator, override_url: ?[]const u8) ![]u8 {
     return selectEndpointForRoute(alloc, .api_key, override_url);
 }
 
