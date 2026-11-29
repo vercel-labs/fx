@@ -88,22 +88,26 @@ jobs:
             fi
           }
 
-          while IFS= read -r VERSION; do
+          # The versions come in on fd 3, so gh and curl in the loop, which
+          # may read stdin, cannot take the versions still to come.
+          while IFS= read -r VERSION <&3; do
             [ -z "$VERSION" ] && continue
             echo ""
             echo "=== $VERSION ==="
 
-            TMPDIR=$(mktemp -d)
-            trap "rm -rf $TMPDIR" EXIT
+            # Each version gets its own folder. TMPDIR stays as the caller set
+            # it: mktemp -d makes the next version's folder inside it.
+            WORK_DIR=$(mktemp -d)
+            trap 'rm -rf "$WORK_DIR"' EXIT
 
             gh release download "$VERSION" \
               --repo "$GITHUB_REPOSITORY" \
-              --dir "$TMPDIR" \
+              --dir "$WORK_DIR" \
               --pattern "fx-*.tar.gz" \
               --pattern "fx-*.tar.gz.sha256" 2>/dev/null || {
               echo "  no assets found, skipping"
               SKIPPED=$((SKIPPED + 1))
-              rm -rf "$TMPDIR"
+              rm -rf "$WORK_DIR"
               continue
             }
 
@@ -111,23 +115,23 @@ jobs:
               TARBALL="fx-${PLATFORM}.tar.gz"
               CHECKSUM="${TARBALL}.sha256"
 
-              if [ -f "$TMPDIR/$TARBALL" ]; then
-                upload_blob "$TMPDIR/$TARBALL" "${CDN_BASE}/${VERSION}/${TARBALL}" "application/gzip" && \
+              if [ -f "$WORK_DIR/$TARBALL" ]; then
+                upload_blob "$WORK_DIR/$TARBALL" "${CDN_BASE}/${VERSION}/${TARBALL}" "application/gzip" && \
                   UPLOADED=$((UPLOADED + 1)) || FAILED=$((FAILED + 1))
               else
                 echo "  missing $TARBALL"
                 SKIPPED=$((SKIPPED + 1))
               fi
 
-              if [ -f "$TMPDIR/$CHECKSUM" ]; then
-                upload_blob "$TMPDIR/$CHECKSUM" "${CDN_BASE}/${VERSION}/${CHECKSUM}" "text/plain" && \
+              if [ -f "$WORK_DIR/$CHECKSUM" ]; then
+                upload_blob "$WORK_DIR/$CHECKSUM" "${CDN_BASE}/${VERSION}/${CHECKSUM}" "text/plain" && \
                   UPLOADED=$((UPLOADED + 1)) || FAILED=$((FAILED + 1))
               fi
             done
 
-            rm -rf "$TMPDIR"
+            rm -rf "$WORK_DIR"
             trap - EXIT
-          done <<< "${{ steps.versions.outputs.list }}"
+          done 3<<< "${{ steps.versions.outputs.list }}"
 
           echo ""
           echo "--- Summary ---"
@@ -145,7 +149,7 @@ jobs:
           BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
         run: |
           VERSION="${{ inputs.version }}"
-          echo -n "$VERSION" > /tmp/latest.txt
+          echo -n "$VERSION" > "$RUNNER_TEMP/latest.txt"
           HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
             -X PUT "https://blob.vercel-storage.com/${CDN_BASE}/latest.txt" \
             -H "Authorization: Bearer ${BLOB_READ_WRITE_TOKEN}" \
@@ -153,7 +157,7 @@ jobs:
             -H "x-content-type: text/plain" \
             -H "x-add-random-suffix: 0" \
             -H "x-cache-control-max-age: 60" \
-            --data-binary "@/tmp/latest.txt")
+            --data-binary "@$RUNNER_TEMP/latest.txt")
           if [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then
             echo "Updated latest.txt to $VERSION ($HTTP_CODE)"
           else

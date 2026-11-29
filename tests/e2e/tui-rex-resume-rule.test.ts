@@ -26,6 +26,9 @@ const TRACE_OUTCOME = "[rex_rule] outcome=";
 const ADDED_TRACE = "[rex_rule] outcome=added reason=rule added";
 const EXISTING_INIT = 'rex.set("resume.trust.claude.dir", "~/code")\nrex.bind("cmd+d", "pane.split", { direction = "right" })\n';
 const BROKEN_INIT = 'rex.bind("cmd+d", "BROKEN")\n';
+const REJECT_MARKER = "reject-rule-check";
+const REJECTED_TRACE = "[rex_rule] outcome=rolled_back reason=rex config check failed after the edit";
+const OLDER_FX_BIN = "/Users/example/old/fx";
 
 const FIRST_PROMPT = "rex resume rule first prompt";
 const SECOND_PROMPT = "rex resume rule second prompt";
@@ -57,6 +60,7 @@ function shellQuote(text: string): string {
 function fakeRexScript(dir: string): string {
   const calls = shellQuote(join(dir, "calls.log"));
   const reloaded = shellQuote(join(dir, "reloaded"));
+  const rejectMarker = shellQuote(join(dir, REJECT_MARKER));
   return [
     "#!/bin/sh",
     `echo "$*" >> ${calls}`,
@@ -68,7 +72,7 @@ function fakeRexScript(dir: string): string {
     "    ;;",
     "  config)",
     '    case "$2" in',
-    '      check) if grep -q BROKEN "$3"; then exit 1; fi; exit 0 ;;',
+    `      check) if grep -q BROKEN "$3"; then exit 1; fi; if [ -e ${rejectMarker} ] && grep -qF 'require("fx")' "$3"; then exit 1; fi; exit 0 ;;`,
     `      reload) : > ${reloaded}; exit 0 ;;`,
     "    esac",
     "    ;;",
@@ -272,6 +276,39 @@ test.skipIf(!tmuxAvailable())(
       await quit(session);
 
       expect(readFileSync(initPath(fixture), "utf8")).toBe(EXISTING_INIT + REQUIRE_TEXT);
+    } finally {
+      await session?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "an existing fx.lua comes back when Rex rejects the new one",
+  async () => {
+    const fixture = createFixtureRoot("restore-fx-lua");
+    const gateway = answerGateway([[FIRST_PROMPT, FIRST_ANSWER]]);
+    let session: TmuxSession | undefined;
+    try {
+      await addRuleOnFirstRun(fixture, gateway, runFiles(fixture, "first"));
+      const installed = readFileSync(fxLuaPath(fixture), "utf8");
+      const olderFxLua = installed.replaceAll(FX_BIN, OLDER_FX_BIN);
+      expect(olderFxLua).not.toBe(installed);
+      writeFileSync(fxLuaPath(fixture), olderFxLua);
+      writeFileSync(initPath(fixture), "-- mine\n");
+      rmSync(statePath(fixture));
+      writeFileSync(join(fixture.rexBin, REJECT_MARKER), "");
+
+      const files = runFiles(fixture, "second");
+      session = await launchFx(fixture, gateway, files, fixture.rexBin);
+      await sendPrompt(session, fixture.home, FIRST_PROMPT, FIRST_ANSWER, 1);
+      await waitForTrace(files.trace, REJECTED_TRACE);
+      await quit(session);
+
+      expect(readFileSync(fxLuaPath(fixture), "utf8")).toBe(olderFxLua);
+      expect(readFileSync(initPath(fixture), "utf8")).toBe("-- mine\n");
     } finally {
       await session?.kill();
       gateway.stop();

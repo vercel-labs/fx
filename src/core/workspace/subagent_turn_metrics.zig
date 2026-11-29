@@ -396,12 +396,23 @@ test "turns recorded from many threads stay bounded and each end lands on its st
     defer testing.allocator.free(out);
     var done = std.atomic.Value(bool).init(false);
     var errors = std.atomic.Value(u32).init(0);
-    const reader = try std.Thread.spawn(.{}, Reader.run, .{ &done, &errors, out });
     var threads: [thread_count]std.Thread = undefined;
-    for (&threads, 0..) |*thread, index| thread.* = try std.Thread.spawn(.{}, Worker.run, .{@as(u64, index)});
-    for (threads) |thread| thread.join();
-    done.store(true, .release);
-    reader.join();
+    // Every thread joins once when this block ends, so a failing assertion
+    // below cannot join one twice. The reader's defer runs after the workers'
+    // because it is registered first, and it sets `done` before it joins.
+    {
+        const reader = try std.Thread.spawn(.{}, Reader.run, .{ &done, &errors, out });
+        defer {
+            done.store(true, .release);
+            reader.join();
+        }
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&threads, 0..) |*thread, index| {
+            thread.* = try std.Thread.spawn(.{}, Worker.run, .{@as(u64, index)});
+            started += 1;
+        }
+    }
 
     try testing.expectEqual(@as(u32, 0), errors.load(.monotonic));
     try testing.expectEqual(@as(u64, thread_count * per_thread), totalTurns());

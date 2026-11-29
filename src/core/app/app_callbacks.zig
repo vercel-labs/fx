@@ -3,6 +3,7 @@ const agents = @import("../agents/agents.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
@@ -430,6 +431,7 @@ pub fn Bindings(comptime App: type) type {
                 .push_tool_lifecycle = agentPushToolLifecycle,
                 .push_diff_block = agentPushDiffBlock,
                 .push_system_notice = agentPushSystemNotice,
+                .push_hook_notice = agentPushHookNotice,
                 .push_interactive_notice = agentPushInteractiveNotice,
                 .push_context_notice = agentPushContextNotice,
                 .push_session_notice = agentPushSessionNotice,
@@ -1025,6 +1027,10 @@ pub fn Bindings(comptime App: type) type {
         fn resolveSubagentModelOverride(ctx: ?*anyopaque, alloc: Allocator, raw_model: []const u8) Allocator.Error!subagent_model_contract.ModelCatalogMatch {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx.?));
             const app = appOf(agent);
+            // Checked before any cached list is read, so a provider whose catalog
+            // is not authoritative never rejects an override.
+            if (comptime !@hasDecl(App, "providerSet")) return .no_catalog;
+            if (!app.providerSet().select(provider_runtime.providerOf(app, agent)).capabilities.authoritative_model_catalog) return .no_catalog;
             if (comptime @hasDecl(App, "resolveModelCapabilitiesForRequest")) {
                 // Wait out a still-loading catalog so early delegation does not
                 // skip matching. Only cancellation maps to passthrough.
@@ -1548,6 +1554,20 @@ pub fn Bindings(comptime App: type) type {
             });
         }
 
+        fn agentPushHookNotice(ctx: *anyopaque, tone: agent_runtime.HookNoticeTone, text: []const u8) !void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            // The hook's text is escaped where the notice is built (user_hooks.zig), so it is safe to draw here (R4.6).
+            try app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{
+                .topic = "hooks",
+                .tone = switch (tone) {
+                    .neutral => .neutral,
+                    .warning => .warning,
+                },
+                .body = text,
+            });
+        }
+
         fn agentPushInteractiveNotice(ctx: *anyopaque, notice: types.SemanticNotice) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
@@ -1644,7 +1664,7 @@ pub fn Bindings(comptime App: type) type {
                             .google_subscription => "Reconnect Google through /login to repair this source.",
                             .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key => "Run /provider to repair this source.",
                             .host_managed => credentials.host_managed_auth_message,
-                            .configured => "Check the configured provider auth environment variable.",
+                            .configured => "Check the connection's auth in ~/.fx/settings.json.",
                         },
                     },
                 )
@@ -1849,12 +1869,13 @@ pub fn Bindings(comptime App: type) type {
                 provider_runtime.supported(App) and
                 @hasDecl(App, "modelCompletions"))
             {
-                // The Ctrl+P picker owns the borrowed composer while a draft
-                // is stashed; seeding the inline "/model " flow there would
-                // overwrite the catalog query or the effort and fast stages.
+                // The Ctrl+P picker or a card's picker owns the borrowed
+                // composer while a draft is stashed; seeding the inline
+                // "/model " flow there would overwrite the catalog query or
+                // the effort and fast stages.
                 const InputRuntime = @TypeOf(app.input_runtime);
                 if (comptime @hasField(InputRuntime, "model_picker_draft")) {
-                    if (app.input_runtime.model_picker_draft != null) return;
+                    if (app.input_runtime.model_picker_draft != null or app.input_runtime.card_model_picker_draft != null) return;
                 }
                 // A picker this agent's own worker opened changes that agent's
                 // model, so the choice reaches the subagent that waits, not
@@ -1865,11 +1886,13 @@ pub fn Bindings(comptime App: type) type {
                 }
                 // The picker borrows the composer as its query box; the
                 // person's draft goes back when the pick or the close is done.
-                // An open `/effort` menu closes first, so its query is not
-                // kept as the draft.
+                // An open `/effort` or `/usage` menu or agent list closes
+                // first and gives its draft back, so its query is not kept as
+                // the draft.
                 if (comptime @hasField(App, "input_runtime")) {
                     if (comptime @hasDecl(InputRuntime, "cancelEffortMenu")) _ = app.input_runtime.cancelEffortMenu(app.alloc, "worker_model_picker");
                     if (comptime @hasField(InputRuntime, "usage_menu")) app_commands.Handlers(App).closeUsageMenu(app, "worker_model_picker");
+                    if (comptime @hasDecl(App, "openAgentsMenu")) _ = app_agents_runtime.Runtime(App).closeMenu(app);
                     app.input_runtime.stashModelPickerDraft();
                 }
                 try input_completion_runtime.CompletionRuntime(App).openCurrentModelPicker(app);
@@ -1885,7 +1908,7 @@ pub fn Bindings(comptime App: type) type {
             {
                 const InputRuntime = @TypeOf(app.input_runtime);
                 if (comptime @hasField(InputRuntime, "model_picker_draft")) {
-                    if (app.input_runtime.model_picker_draft != null) return;
+                    if (app.input_runtime.model_picker_draft != null or app.input_runtime.card_model_picker_draft != null) return;
                 }
                 try provider_picker_runtime.Runtime(App).openGoogleApiKeyPrompt(app);
             }
@@ -3340,6 +3363,28 @@ test "worker bridge model picker callback stays out of the borrowed composer" {
     // The borrowed composer stays empty for the catalog menu's query box.
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.input_runtime.model_picker_draft != null);
+}
+
+test "worker bridge model picker callback stays out of a card's model picker" {
+    const current_model = "anthropic/claude-opus-4.8";
+    const completions = [_][]const u8{
+        "provider/model-0",
+        current_model,
+    };
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    app.model_completion_values = &completions;
+    try app.selected_model.appendSlice(app.alloc, current_model);
+    try app.input_runtime.textReplacementState().replace(app.alloc, "typed draft");
+    app.input_runtime.stashModelPickerDraft();
+    try app.input_runtime.textReplacementState().replace(app.alloc, "/model pro");
+    const deps = Bindings(FakeApp).workerEventHandlers((&app).agent());
+
+    try deps.open_model_picker(deps.ctx);
+
+    // The open picker keeps its query, and the draft it set aside stays.
+    try std.testing.expectEqualStrings("/model pro", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("typed draft", app.input_runtime.card_model_picker_draft.?.edit.input.items);
 }
 
 test "B1829 T5: workerBridgeOpenModelPicker closes /usage, clears query, and restores usage_draft into model_picker_draft" {
