@@ -1312,7 +1312,8 @@ fn scanSchemaSection(
     defs: std.json.Value,
     listed: [][]const u8,
     failure: *SchemaFailure,
-) error{ UnknownType, DuplicateType, TooManyTypes, MissingTypes }!usize {
+) error{ DefsNotObject, UnknownType, DuplicateType, TooManyTypes, MissingTypes }!usize {
+    if (defs != .object) return error.DefsNotObject;
     var count: usize = 0;
     var lines = std.mem.splitScalar(u8, table, '\n');
     while (lines.next()) |line| {
@@ -1354,6 +1355,7 @@ test "the Schema section lists each type of sh-fx.schema.json once" {
             error.DuplicateType => std.debug.print("the Schema section lists {s} twice\n", .{failure.name}),
             error.TooManyTypes => std.debug.print("the Schema section lists more than {d} types\n", .{listed.len}),
             error.MissingTypes => std.debug.print("the Schema section lists {d} of the {d} types in sh-fx.schema.json\n", .{ failure.listed, failure.types }),
+            error.DefsNotObject => std.debug.print("sh-fx.schema.json's $defs is not an object\n", .{}),
         }
         return error.TestUnexpectedResult;
     };
