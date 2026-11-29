@@ -1413,12 +1413,13 @@ const SwapTest = struct {
 
     /// Whichever way the test ends: `next` if it was never swapped in, the state's host, and every retired host's
     /// server. A lease the test held is released before this, because a retired host stops at its last release. A server
-    /// still running at the limit is an error log, which fails the test, and not a wait.
+    /// still running at the limit panics: after an error log, the test runner would wait forever for that host's tasks on
+    /// the live server's pipes, and a run under `zig build test` would report nothing.
     fn deinit(t: *SwapTest) void {
         if (!t.swapped) t.next.destroy();
         t.state.replaceHost(null);
         if (!mcp_host.retiredGoneWithin(swap_stop_limit_ms)) {
-            std.log.err("a retired host's server was still up {d} ms after the test", .{swap_stop_limit_ms});
+            std.debug.panic("a retired host's server was still up {d} ms after the test", .{swap_stop_limit_ms});
         }
         t.f.deinit();
     }
