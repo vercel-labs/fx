@@ -1292,6 +1292,60 @@ test "a fenced block that is never closed fails the backticked name scan" {
     try expectNameScanError(error.UnclosedFence, unclosed_fence);
 }
 
+/// What the Schema section check got wrong. `name` is the type a row named, and `listed` and `types`
+/// are the counts when the check failed on the number of types.
+const SchemaFailure = struct {
+    name: []const u8 = "",
+    listed: usize = 0,
+    types: usize = 0,
+};
+
+/// Checks the Schema section of sh-fx.md: each row whose first cell is a type name must name a `$defs`
+/// entry of sh-fx.schema.json, once, and every type must be listed. Returns how many rows it lists. It
+/// prints nothing: `checkSchemaSection` says why a check failed.
+fn scanSchemaSection(
+    table: []const u8,
+    defs: std.json.Value,
+    listed: [][]const u8,
+    failure: *SchemaFailure,
+) error{ UnknownType, DuplicateType, TooManyTypes, MissingTypes }!usize {
+    var count: usize = 0;
+    var lines = std.mem.splitScalar(u8, table, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "| `")) continue;
+        var parts = std.mem.splitScalar(u8, line, '|');
+        _ = parts.next();
+        const name = codeCell(std.mem.trim(u8, parts.next() orelse "", " ")) orelse "";
+        failure.name = name;
+        if (field(defs, name) == null) return error.UnknownType;
+        if (count == listed.len) return error.TooManyTypes;
+        for (listed[0..count]) |seen| {
+            if (std.mem.eql(u8, seen, name)) return error.DuplicateType;
+        }
+        listed[count] = name;
+        count += 1;
+    }
+    failure.listed = count;
+    failure.types = defs.object.count();
+    if (count != failure.types) return error.MissingTypes;
+    return count;
+}
+
+/// Returns how many types the Schema section lists, and prints why the check failed.
+fn checkSchemaSection(table: []const u8, defs: std.json.Value) !usize {
+    var listed: [64][]const u8 = undefined;
+    var failure: SchemaFailure = .{};
+    return scanSchemaSection(table, defs, &listed, &failure) catch |err| {
+        switch (err) {
+            error.UnknownType => std.debug.print("the Schema section lists \"{s}\", which sh-fx.schema.json doesn't define\n", .{failure.name}),
+            error.DuplicateType => std.debug.print("the Schema section lists {s} twice\n", .{failure.name}),
+            error.TooManyTypes => std.debug.print("the Schema section lists more than {d} types\n", .{listed.len}),
+            error.MissingTypes => std.debug.print("the Schema section lists {d} of the {d} types in sh-fx.schema.json\n", .{ failure.listed, failure.types }),
+        }
+        return error.TestUnexpectedResult;
+    };
+}
+
 test "the Schema section lists each type of sh-fx.schema.json once" {
     const table = section(fx_spec.bytes, "Schema") orelse {
         std.debug.print("sh-fx.md has no \"Schema\" section\n", .{});
@@ -1300,32 +1354,31 @@ test "the Schema section lists each type of sh-fx.schema.json once" {
     const parsed = try parseSpecFile(fx_schema);
     defer parsed.deinit();
     const defs = field(parsed.value, "$defs") orelse return error.TestUnexpectedResult;
+    _ = try checkSchemaSection(table, defs);
+}
 
-    var listed: [64][]const u8 = undefined;
-    var count: usize = 0;
-    var lines = std.mem.splitScalar(u8, table, '\n');
-    while (lines.next()) |line| {
-        if (!std.mem.startsWith(u8, line, "| `")) continue;
-        var parts = std.mem.splitScalar(u8, line, '|');
-        _ = parts.next();
-        const name = codeCell(std.mem.trim(u8, parts.next() orelse "", " ")) orelse "";
-        if (field(defs, name) == null or count == listed.len) {
-            std.debug.print("the Schema section lists \"{s}\", which sh-fx.schema.json doesn't define\n", .{name});
-            return error.TestUnexpectedResult;
-        }
-        for (listed[0..count]) |seen| {
-            if (std.mem.eql(u8, seen, name)) {
-                std.debug.print("the Schema section lists {s} twice\n", .{name});
-                return error.TestUnexpectedResult;
-            }
-        }
-        listed[count] = name;
-        count += 1;
-    }
-    if (count != defs.object.count()) {
-        std.debug.print("the Schema section lists {d} of the {d} types in sh-fx.schema.json\n", .{ count, defs.object.count() });
-        return error.TestUnexpectedResult;
-    }
+test "scanSchemaSection reads a type row indented with a tab" {
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"$defs\": {\"Alpha\": {}, \"Beta\": {}}}", .{});
+    defer parsed.deinit();
+    const defs = field(parsed.value, "$defs") orelse return error.TestUnexpectedResult;
+    var listed: [4][]const u8 = undefined;
+    var failure: SchemaFailure = .{};
+    try std.testing.expectEqual(
+        @as(usize, 2),
+        try scanSchemaSection("| `Alpha` | Meaning |\n\t| `Beta` | Meaning |\n", defs, &listed, &failure),
+    );
+}
+
+test "scanSchemaSection reads a type name padded with tabs in its first cell" {
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"$defs\": {\"Alpha\": {}, \"Beta\": {}}}", .{});
+    defer parsed.deinit();
+    const defs = field(parsed.value, "$defs") orelse return error.TestUnexpectedResult;
+    var listed: [4][]const u8 = undefined;
+    var failure: SchemaFailure = .{};
+    try std.testing.expectEqual(
+        @as(usize, 2),
+        try scanSchemaSection("| \t`Alpha`\t | Meaning |\n| `Beta` | Meaning |\n", defs, &listed, &failure),
+    );
 }
 
 /// Returns the quoted values in the first column of the table in `doc` whose header row starts
@@ -1474,4 +1527,52 @@ test "scanTableValues fails when the table has more rows than its buffer and nam
     var failure: TableFailure = .{};
     try std.testing.expectError(error.TableTooLong, scanTableValues(doc, "| `sh.fx/delivery` |", &buffer, &failure));
     try std.testing.expectEqualStrings("| `\"queue\"` | Holds |", failure.line);
+}
+
+test "scanTableValues reads a row indented with a tab" {
+    const doc = "\n| `sh.fx/delivery` | Meaning |\n| --- | --- |\n| `\"steer\"` | Adds |\n\t| `\"queue\"` | Holds |\n";
+    var buffer: [4][]const u8 = undefined;
+    var failure: TableFailure = .{};
+    const values = try scanTableValues(doc, "| `sh.fx/delivery` |", &buffer, &failure);
+    try std.testing.expectEqual(@as(usize, 2), values.len);
+    try std.testing.expectEqualStrings("queue", values[1]);
+}
+
+test "scanTableValues reads a first cell padded with tabs" {
+    const doc = "\n| `sh.fx/delivery` | Meaning |\n| --- | --- |\n| \t`\"steer\"`\t | Adds |\n";
+    var buffer: [4][]const u8 = undefined;
+    var failure: TableFailure = .{};
+    const values = try scanTableValues(doc, "| `sh.fx/delivery` |", &buffer, &failure);
+    try std.testing.expectEqual(@as(usize, 1), values.len);
+    try std.testing.expectEqualStrings("steer", values[0]);
+}
+
+test "codeSpanShown returns an all-space span as it is" {
+    try std.testing.expectEqualStrings("  ", codeSpanShown("  "));
+    try std.testing.expectEqualStrings(" \n ", codeSpanShown(" \n "));
+}
+
+/// Checks that the backticked name scan fails on `doc` with a name, and that the name is `span`.
+fn expectBadNameSpan(doc: []const u8, span: []const u8) !void {
+    var failure: NameScanFailure = .{};
+    defer failure.deinit(std.testing.allocator);
+    try std.testing.expectError(error.BadName, scanBacktickedNames(std.testing.allocator, doc, &failure));
+    try std.testing.expectEqualStrings(span, failure.span);
+}
+
+test "the backticked name scan skips an all-space span and rejects padded bare prefixes" {
+    try std.testing.expectEqual(@as(usize, 0), try checkBacktickedNames(std.testing.allocator, "Use `  ` and ` \n ` here.\n"));
+    // CommonMark strips one space from each end of `  sh.fx/  ` only, so it shows " sh.fx/ " with spaces.
+    try expectBadNameSpan("Then `  sh.fx/  ` breaks the rules.\n", " sh.fx/ ");
+    // Only one end has a space, so Markdown keeps it: `_sh.fx/ ` shows "_sh.fx/ ".
+    try expectBadNameSpan("Then `_sh.fx/ ` breaks the rules.\n", "_sh.fx/ ");
+}
+
+test "a keys table skips a header and separator line indented with a tab" {
+    var failure: TableFailure = .{};
+    const rows = try checkKeysTable(
+        "\t| Today | Where | New | Kind | What it carries |\n\t| --- | --- | --- | --- | --- |\n| `_meta.fx.hooks` | `session/new` params | `sh.fx/hooks` | `_meta` key | The client's hook settings |\n",
+        &failure,
+    );
+    try std.testing.expectEqual(@as(usize, 1), rows);
 }
