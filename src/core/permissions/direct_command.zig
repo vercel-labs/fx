@@ -251,7 +251,7 @@ fn runDirectReadOnly(
     if (execution_cfg.timeout_ms != null and execution_cfg.timeout_started_ms == null) {
         execution_cfg.timeout_started_ms = io_mod.milliTimestamp();
     }
-    try checkControl(execution_cfg, false);
+    try checkControl(execution_cfg, 0);
 
     if (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) {
         return error.UnsupportedDirectPlatform;
@@ -273,7 +273,7 @@ fn runDirectReadOnly(
     const started_ms = io_mod.milliTimestamp();
 
     while (child_count < plan.stages.len) : (child_count += 1) {
-        try checkControl(execution_cfg, child_count > 0);
+        try checkControl(execution_cfg, child_count);
         const stage = plan.stages[child_count];
         var environment = try environmentForProfile(scratch, stage.environment_profile);
         defer environment.deinit();
@@ -789,11 +789,12 @@ fn allWorkersDone(workers: []const OutputWorker) bool {
 
 /// Before the first stage starts nothing has run, so a cancel is
 /// `CancelledBeforeExecution`, as on the shell route. Once a stage runs, what
-/// a cancel left done is unknown, so it is `Cancelled`.
-fn checkControl(cfg: command_runner.Config, stage_started: bool) !void {
+/// a cancel left done is unknown, so it is `Cancelled`. `started_stages`
+/// counts the stages already spawned.
+fn checkControl(cfg: command_runner.Config, started_stages: usize) !void {
     if (cfg.cancel_flag) |flag| {
         if (flag.load(.seq_cst)) {
-            return if (stage_started) error.Cancelled else error.CancelledBeforeExecution;
+            return if (started_stages > 0) error.Cancelled else error.CancelledBeforeExecution;
         }
     }
     if (deadlineExpired(cfg)) return error.TimeoutExpired;

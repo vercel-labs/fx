@@ -42,6 +42,7 @@ import {
   TmuxSession,
   tmuxAvailable,
   tmuxReportsServerGone,
+  turnSettled,
 } from "./tmux-helpers";
 
 const tmuxTest = test.skipIf(!tmuxAvailable());
@@ -51,7 +52,6 @@ const TMUX_DEFAULT_TEST_SWITCHES = new Set<string>([
 ]);
 const UNIT_ONLY_TEST_ENV_KEYS = new Set<string>([
   "FX_TEST_AI_GATEWAY_API_KEY",
-  "FX_TEST_C04_STREAM_ANSI_OSC8_FIXTURE",
   "FX_TEST_MCP_OAUTH_CREDENTIALS_V1",
   "FX_TEST_SETTINGS_TEAM",
   "FX_TEST_SHELL_PARITY_ALL_SHELLS",
@@ -957,3 +957,43 @@ test.skipIf(!existsSync(FX_BIN))(
     }
   },
 );
+
+test("FXC-1250: turnSettled is false for every live turn row and true once settled or on post-turn rows", () => {
+  const unsettledPanes = [
+    "• Running (0s) (↑6 ↓5)\n\n┃",
+    "  Running (0s) (↑6 ↓5)\n\n┃",
+    "• Generating (12s) (↑50k ↓1.2k)\n\n┃",
+    "  Generating (0s)\n\n┃",
+    "Generating (1s)\n\n┃",
+    "• Thinking\n\n┃",
+    "  Thinking\n\n┃",
+    "• Thinking (3s)\n\n┃",
+    "  Thinking (10m15s) (↑10 ↓20)\n\n┃",
+    "• Compacting 66% (12s)\n\n┃",
+    "  Compacting 0% (0s)\n\n┃",
+    "• Stopping compaction (2s)\n\n┃",
+    "  Stopping compaction (2s)\n\n┃",
+    "• Gateway error · retrying · attempt 2 · 3s\n\n┃",
+    "  Gateway error · retrying · attempt 2 · 3s\n\n┃",
+    "• Gateway error · retrying · attempt 4 · 1m 20s\n\n┃",
+    "⚠ Connection lost · next try in 4s · attempt 1 · 3s\n\n┃",
+  ];
+  for (const pane of unsettledPanes) {
+    expect({ pane, settled: turnSettled(pane) }).toEqual({ pane, settled: false });
+  }
+
+  const settledPanes = [
+    "● Ran ./command-output-controls.sh ✓\n\n  CONTROL_OUTPUT_DONE\n\n  Ran 1 command · 0s (↑6 ↓5)\n\n┃",
+    "  Ran 1 command · 0s (↑6 ↓5)\n\n┃",
+    "  ANSWER\n\n  (↑6 ↓5)\n\n┃",
+    "• waiting on 2 subagents (5s) · ctrl+x to view\n\n┃",
+    "• waiting on 3 subagents (12s) · ↓ to view\n\n┃",
+    "  waiting on 1 subagent (2s) · ↓ to view\n\n┃",
+    "● Running sleep 5\n\n  STARTED\n\n┃",
+    "⚠ Provider unavailable · stopped after 3 attempts\n\n┃",
+    "  Thinking about Running a test.\n\n┃",
+  ];
+  for (const pane of settledPanes) {
+    expect(turnSettled(pane)).toBe(true);
+  }
+});

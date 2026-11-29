@@ -6,7 +6,15 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
-import { startDynamicFakeGateway, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import {
+  fakeGatewayFinalText,
+  isComposerLine,
+  isEmptyComposerLine,
+  startDynamicFakeGateway,
+  startFakeGateway,
+  TmuxSession,
+  tmuxAvailable,
+} from "./tmux-helpers";
 import { rotateFxLogin, startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
 import {
   codexBreakdownBody,
@@ -48,14 +56,44 @@ function rows(start: string): ReportRow[] {
   return [{ model: "provider/week", request_count: 1, input_tokens: 4, output_tokens: 1, total_cost: 0.25 }];
 }
 
-function start(prefix: string, options: UsageFakeOptions) {
+function liveComposerLine(pane: string): string {
+  const lines = pane.split("\n").filter(isComposerLine);
+  return lines[lines.length - 1] ?? "";
+}
+
+function composerText(pane: string): string {
+  return liveComposerLine(pane).trim().replace(/^(?:┃|❯|>)\s*/, "");
+}
+
+/** Sets a typed draft aside by history browsing: Up recalls `recalled` over it and Ctrl+U clears that. */
+async function browseAwayFromDraft(active: TmuxSession, draft: string, recalled: string) {
+  await active.sendLiteralText(draft);
+  await active.waitForPane((pane) => liveComposerLine(pane).includes(draft), TIMEOUT);
+  await active.sendKeys("C-a");
+  await active.sendKeys("Up");
+  await active.waitForPane((pane) => liveComposerLine(pane).includes(recalled), TIMEOUT);
+  await active.sendKeys("C-u");
+  await active.waitForPane((pane) => isEmptyComposerLine(liveComposerLine(pane)), TIMEOUT);
+}
+
+/** Presses Down, then types Z, which shows only once fx has handled Down, and returns the composer's text. */
+async function composerAfterDown(active: TmuxSession): Promise<string> {
+  await active.sendKeys("Down");
+  await active.sendLiteralText("Z");
+  return composerText(await active.waitForPane((pane) => liveComposerLine(pane).includes("Z"), TIMEOUT));
+}
+
+/** `chat` answers model requests; without it, a model request fails. */
+function start(prefix: string, options: UsageFakeOptions, chat?: (body: string) => Response | Promise<Response>) {
   const root = mkdtempSync(join(tmpdir(), prefix));
   const home = join(root, "home");
   mkdirSync(home);
   const clock = join(root, "clock");
   writeUsageClock(clock, USAGE_NOW_MS);
   const fake = usageFake(options);
-  const gateway = startFakeGateway([], { usage: fake.handler });
+  const gateway = chat
+    ? startDynamicFakeGateway(chat, { usage: fake.handler })
+    : startFakeGateway([], { usage: fake.handler });
   stop = () => {
     gateway.stop();
     rmSync(root, { recursive: true, force: true });
@@ -443,6 +481,87 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.waitForPane((pane) => !pane.includes("tab period") && !pane.includes(draft), TIMEOUT);
     },
     TIMEOUT,
+  );
+
+  test(
+    "personal shortcut opening /usage keeps a draft history browsing set aside behind the empty composer across Esc",
+    async () => {
+      const { home, env } = start("fx-tui-usage-browsed-esc-", { report: (from) => rows(from) }, () =>
+        fakeGatewayFinalText("prior reply done"),
+      );
+      const fxDir = join(home, ".fx");
+      mkdirSync(fxDir, { recursive: true });
+      writeFileSync(
+        join(fxDir, "settings.json"),
+        JSON.stringify({ session_titles: false, shortcuts: { "ctrl+f": "/usage" } }),
+      );
+      session = await TmuxSession.create({
+        env: { ...env, AI_GATEWAY_API_KEY: "e2e-usage-key" },
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("prior prompt");
+      await session.waitForText("prior reply done", TIMEOUT);
+      await session.waitForPane((pane) => isEmptyComposerLine(liveComposerLine(pane)), TIMEOUT);
+
+      await browseAwayFromDraft(session, "keep my browsed draft", "prior prompt");
+      await session.sendHexBytes(["06"]);
+      await session.waitForText("tab period", TIMEOUT);
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("tab period"), TIMEOUT);
+
+      expect(await composerAfterDown(session)).toBe("keep my browsed draftZ");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "a failed prompt while a shortcut's /usage is open keeps a draft history browsing set aside behind the empty composer",
+    async () => {
+      let releaseFail!: () => void;
+      const failGate = new Promise<void>((r) => {
+        releaseFail = r;
+      });
+      let requestSeen!: () => void;
+      const seenGate = new Promise<void>((r) => {
+        requestSeen = r;
+      });
+      const { home, env } = start("fx-tui-usage-browsed-fail-", { report: (from) => rows(from) }, async () => {
+        requestSeen();
+        await failGate;
+        const body =
+          'data: {"type":"error","error":{"code":"invalid_request_error","message":"bad input"}}\n\n' +
+          'data: {"type":"finish","finishReason":{"unified":"error","raw":"provider_error"},"usage":{"inputTokens":{"total":1},"outputTokens":{"total":1}}}\n\n' +
+          "data: [DONE]\n\n";
+        return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      });
+      const stopGateway = stop;
+      stop = () => {
+        releaseFail();
+        stopGateway?.();
+      };
+      const fxDir = join(home, ".fx");
+      mkdirSync(fxDir, { recursive: true });
+      writeFileSync(
+        join(fxDir, "settings.json"),
+        JSON.stringify({ session_titles: false, shortcuts: { "ctrl+f": "/usage" } }),
+      );
+      session = await TmuxSession.create({
+        env: { ...env, AI_GATEWAY_API_KEY: "e2e-usage-key" },
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("failing prompt");
+      await seenGate;
+
+      await browseAwayFromDraft(session, "keep my browsed draft", "failing prompt");
+      await session.sendHexBytes(["06"]);
+      await session.waitForText("tab period", TIMEOUT);
+
+      // The failed prompt closes /usage and finds the composer holding the draft.
+      releaseFail();
+      await session.waitForPane((pane) => !pane.includes("tab period"), TIMEOUT);
+      expect(await composerAfterDown(session)).toBe("keep my browsed draftZ");
+    },
+    TIMEOUT * 2,
   );
 
   test(
@@ -1069,6 +1188,125 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       expect(afterStraddle).toContain("provider/week-d2");
       expect(afterStraddle).toMatch(/7d\s+\$22\.50/);
       expect(afterStraddle).not.toContain("press ctrl+r to retry");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "2065_E1: /usage keeps Day 1 7d when clock steps back from Day 2 to Day 1 mid-fetch and recovers forward",
+    async () => {
+      const DAY_MS = 24 * 60 * 60 * 1000;
+      const DAY1_MS = USAGE_NOW_MS - DAY_MS;
+      const DAY1 = utcDate(DAY1_MS);
+      const DAY2 = TODAY;
+      const root = mkdtempSync(join(tmpdir(), "fx-tui-usage-backjump-"));
+      const home = join(root, "home");
+      mkdirSync(home);
+      const clock = join(root, "clock");
+      writeUsageClock(clock, DAY1_MS);
+
+      let phase: "day1" | "day2-back" | "day2-forward" = "day1";
+      let monthCalls = 0;
+      let releaseDay2Week!: () => void;
+      const day2WeekGate = new Promise<void>((r) => {
+        releaseDay2Week = r;
+      });
+      let day2WeekSeen!: () => void;
+      const day2WeekSeenGate = new Promise<void>((r) => {
+        day2WeekSeen = r;
+      });
+
+      const fake = usageFake({
+        report: async (from) => {
+          if (phase === "day1") {
+            if (from === DAY1) {
+              return [{ model: "provider/day1-today", request_count: 1, input_tokens: 10, output_tokens: 5, total_cost: 1.0 }];
+            }
+            if (from === "2026-10-05") {
+              return [{ model: "provider/week-d1", request_count: 4, input_tokens: 40, output_tokens: 10, total_cost: 10.0 }];
+            }
+            if (from === "2026-10-01") monthCalls += 1;
+            return new Response("gateway error", { status: 500 });
+          }
+          if (phase === "day2-back") {
+            if (from === DAY2) {
+              return [{ model: "provider/day2-today", request_count: 2, input_tokens: 10, output_tokens: 5, total_cost: 0.5 }];
+            }
+            if (from === "2026-10-06") {
+              day2WeekSeen();
+              await day2WeekGate;
+              return [{ model: "provider/week-d2", request_count: 6, input_tokens: 60, output_tokens: 20, total_cost: 22.5 }];
+            }
+            if (from === "2026-10-01") monthCalls += 1;
+            return new Response("gateway error", { status: 500 });
+          }
+          if (from === DAY2) {
+            return [{ model: "provider/day2-today", request_count: 2, input_tokens: 10, output_tokens: 5, total_cost: 0.5 }];
+          }
+          if (from === "2026-10-06") {
+            return [{ model: "provider/week-d2", request_count: 6, input_tokens: 60, output_tokens: 20, total_cost: 22.5 }];
+          }
+          if (from === "2026-10-01") {
+            monthCalls += 1;
+            return [{ model: "provider/month-d2", request_count: 15, input_tokens: 150, output_tokens: 60, total_cost: 40.0 }];
+          }
+          return [];
+        },
+      });
+      const gateway = startFakeGateway([], { usage: fake.handler });
+      stop = () => {
+        releaseDay2Week();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      };
+      const env = {
+        ...usageEnv(gateway.baseUrl, clock),
+        HOME: realpathSync(home),
+        AI_GATEWAY_API_KEY: "e2e-usage-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+      };
+
+      session = await TmuxSession.create({ env });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/usage");
+
+      await session.waitForPane(
+        (pane) => monthCalls >= 1 && pane.includes("AI Gateway error") && /7d\s+\$11\.00/.test(pane),
+        TIMEOUT,
+      );
+      await session.sendKeys("Tab");
+      await session.waitForText("[today]", TIMEOUT);
+      await session.sendKeys("Tab");
+      const day1Pane = await session.waitForText("provider/week-d1", TIMEOUT);
+      expect(day1Pane).toContain("[7d]");
+
+      // Start Day 2 fetch, step clock back to Day 1 while Day 2 7d is in flight, then release Day 2 7d.
+      phase = "day2-back";
+      writeUsageClock(clock, USAGE_NOW_MS);
+      await session.sendHexBytes(["12"]);
+      await day2WeekSeenGate;
+      writeUsageClock(clock, DAY1_MS);
+      releaseDay2Week();
+
+      const afterBackJump = await session.waitForPane(
+        (pane) => monthCalls >= 2 && pane.includes("AI Gateway error") && !pane.includes("updating"),
+        TIMEOUT,
+      );
+      expect(afterBackJump).toContain("provider/week-d1");
+      expect(afterBackJump).not.toContain("provider/week-d2");
+      expect(afterBackJump).not.toContain("$22.50");
+
+      // Step clock forward to Day 2 and refresh: Day 2 7d and month now appear.
+      phase = "day2-forward";
+      writeUsageClock(clock, USAGE_NOW_MS);
+      await session.sendHexBytes(["12"]);
+      const recovered = await session.waitForPane(
+        (pane) => monthCalls >= 3 && pane.includes("provider/week-d2") && !pane.includes("updating"),
+        TIMEOUT,
+      );
+      expect(recovered).toMatch(/7d\s+\$23\.00/);
+      expect(recovered).toMatch(/month\s+\$40\.50/);
     },
     TIMEOUT * 2,
   );

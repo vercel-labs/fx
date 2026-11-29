@@ -171,7 +171,7 @@ Accepted endpoints are:
 
 URLs with embedded credentials or fragments are rejected. Arbitrary HTTPS hosts, non-loopback HTTP hosts, and other schemes are rejected. Loopback HTTP exists only for local development and deterministic tests.
 
-Keep the validation in `sdk/engine.js`, `src/napi_core_main.zig`, and `streamable_http.validateEndpoint()` aligned. Loosening only one layer creates inconsistent behavior and may create a server-side request forgery path for callers using the low-level addon directly.
+Keep the gateway rules in `sdk/engine.js` and `src/napi_core_main.zig` aligned. The native check first applies `http_config.validateEndpoint()`, the shared MCP endpoint rule, and then its own gateway rules: only the canonical URL over HTTPS, and an explicit port on loopback HTTP. The MCP rule accepts loopback HTTP with no port, so both gateway checks keep the explicit-port rule themselves, separate from `http_config.validateEndpoint()`. Loosening only one layer creates inconsistent behavior and may create a server-side request forgery path for callers using the low-level addon directly.
 
 ## Resource limits and backpressure
 
