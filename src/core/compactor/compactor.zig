@@ -736,6 +736,7 @@ fn fuzzProviderBlock(_: void, smith: *std.testing.Smith) anyerror!void {
 test {
     _ = window;
     _ = summarize;
+    _ = @import("lint.zig");
     _ = ledger;
     _ = model;
     _ = checkpoint;
