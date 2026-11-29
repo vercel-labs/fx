@@ -246,6 +246,14 @@ function latestUserText(body: string): string {
   return userTexts(body).at(-1) ?? "";
 }
 
+// The image placeholders the last user message lists in its
+// `<available_images>` block: a model without vision gets each attached image
+// there by name instead of its bytes.
+function availableImages(body: string): string[] {
+  const listed = /<available_images>([\s\S]*?)<\/available_images>/.exec(latestUserText(body))?.[1] ?? "";
+  return listed.match(/\[Image #\d+\]/g) ?? [];
+}
+
 // The text of the tool result `id` in a request body, or "" when it has none.
 function toolResultText(body: string, id: string): string {
   const texts = (value: unknown, out: string[] = []): string[] => {
@@ -6867,6 +6875,71 @@ describe("a subagent's wait shows in the view the person is on", () => {
           await session.waitForPane((pane) => pane.length > 0, 5_000);
         },
       );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S5b: Stop on the card keeps the image in main's draft after its Change model picker closes, and the draft sends it",
+    async () => {
+      let childCalls = 0;
+      const childWaits = held();
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            // The card shows only after the person's draft is in place.
+            await childWaits.promise;
+            return refused();
+          }
+          if (!body.includes('"main_s5b"')) {
+            return toolCall("main_s5b", "subagent", { request: { action: "message", agent: "stopper", message: "WAIT_S5B_CHILD" } });
+          }
+          return text("main_s5b_done", "WAIT_S5B_MAIN_DONE");
+        },
+        async (session, context) => {
+          await session.sendText("SWITCH_USER WAIT_S5B_TASK");
+          await session.waitForText("WAIT_S5B_MAIN_DONE", 30_000);
+          // Main's draft holds an image and text before the card takes the keys.
+          const image = join(context.workspace, "stop-draft.png");
+          copyFileSync(join(import.meta.dir, "fixtures", "favicon.png"), image);
+          await session.sendText(`/image ${image}`);
+          await session.waitForText("attached image: stop-draft.png", 15_000);
+          await session.sendLiteralText("SWITCH_USER WAIT_S5B_DRAFT");
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S5B_DRAFT") && pane.includes("[Image 1]"), 15_000);
+          childWaits.release();
+          const card = await session.waitForPane(
+            (pane) => pane.includes("stopper: The provider rejected this request") && pane.includes("Stop stopper"),
+            30_000,
+          );
+          // The card's picker borrows the composer, and Esc gives it back.
+          await session.sendKeys(cardDigit(card, "Change model"));
+          await session.waitForPane((pane) => /^┃ \/model *$/m.test(pane), 15_000);
+          await session.sendKeys("Escape");
+          const back = await session.waitForPane((pane) => pane.includes("Stop stopper"), 15_000);
+          // Stop closes the subagent; main's draft keeps its image.
+          await session.sendKeys(cardDigit(back, "Stop stopper"));
+          const after = await session.waitForPane(
+            (pane) => !pane.includes("Stop stopper") && composerContains(pane, "WAIT_S5B_DRAFT"),
+            15_000,
+          );
+          expect(after).toContain("[Image 1]");
+          expect(after).not.toContain("[Image #1]");
+          // The card drops the first Enter after its answer, so the second sends.
+          const mark = traceText().length;
+          await session.sendKeys("Enter");
+          await until("the dropped Enter", () => traceText().slice(mark).includes("wait card enter dropped reason=draft_after_answer"), 10_000);
+          await session.sendKeys("Enter");
+          const draftRequest = () => context.requests.find((request) => latestUserText(request.body).includes("WAIT_S5B_DRAFT"));
+          await until("the draft's request", () => draftRequest() !== undefined, 30_000);
+          expect(availableImages(draftRequest()!.body)).toEqual(["[Image #1]"]);
+        },
+        undefined,
+        false,
+        {},
+        { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] },
+      );
+      expect(childCalls).toBe(1);
     },
     TIMEOUT,
   );
