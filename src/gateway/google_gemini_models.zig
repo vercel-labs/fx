@@ -1,9 +1,9 @@
-//! The Google model list. fx reads the live list from Google's
-//! `GET /v1beta/models` with the credential of the route in use, keeps the
-//! models that can run a text chat with tools on that route, and falls back
-//! to the fixed table below when Google cannot be reached or answers with
-//! something fx cannot read. The table also gives the thinking levels and
-//! names of the models fx knows.
+//! The Google model list. With a Gemini API key, fx reads the live list from
+//! Google's `GET /v1beta/models`, keeps the models that can run a text chat
+//! with tools, and falls back to the fixed table below when Google cannot be
+//! reached in time or answers with something fx cannot read. The plan route
+//! always uses the table. The table also gives the thinking levels and names
+//! of the models fx knows.
 const std = @import("std");
 const collections = @import("../core/shared/collections.zig");
 const credentials = @import("../core/auth/credentials.zig");
@@ -12,7 +12,6 @@ const gateway_provider = @import("../core/gateway/gateway_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
 const json_decode = @import("../core/shared/json_decode.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
-const secret = @import("../core/auth/secret.zig");
 const types = @import("../core/shared/types.zig");
 const gateway_client = @import("client.zig");
 const gemini_interactions_protocol = @import("gemini_interactions_protocol.zig");
@@ -20,7 +19,6 @@ const google_gemini = @import("google_gemini.zig");
 
 const Allocator = std.mem.Allocator;
 const ThinkingLevel = gemini_interactions_protocol.ThinkingLevel;
-const Route = google_gemini.Route;
 
 const hydrogen_id = "gemini-4-hydrogen";
 const neon_id = "gemini-4-neon";
@@ -40,13 +38,16 @@ const max_list_pages: usize = 4;
 const max_listed_models: usize = 512;
 const max_model_id_bytes: usize = 128;
 const max_display_name_bytes: usize = 128;
-const fetch_timeout_ms: i64 = 30_000;
+/// A chat request waits for the first list of its session or `fx ask`, so a
+/// slow list gives way to the fixed table well before the 30 s catalog
+/// deadline. Google answers the list in about 0.3 s.
+const list_deadline_ms: i64 = 5_000;
 const listed_name_prefix = "models/";
 const text_generation_method = "generateContent";
 
 /// Listed models that answer `generateContent` but cannot run fx's text chat
 /// with tools: speech, music, image, embedding, live audio, and agent models.
-/// A listed id that contains one of these is left out on every route.
+/// A listed id that contains one of these is left out.
 const non_chat_markers = [_][]const u8{
     "-tts",
     "-image",
@@ -165,7 +166,7 @@ fn fetchCatalogForProvider(
         error.OutOfMemory => return error.OutOfMemory,
         error.Cancelled => return .{ .failure = .{ .category = .cancellation } },
         else => {
-            debug_trace.logf("catalog", "google_model_list_fallback route={t} reason={t}", .{ auth.route, err });
+            debug_trace.logf("catalog", "google_model_list_fallback reason={t}", .{err});
             return .{ .catalog = try catalogEntries(alloc) };
         },
     };
@@ -211,23 +212,23 @@ fn resourceExhausted(access: model_catalog.AccessMetadata) gateway_provider.CliM
 }
 
 const ListAuth = struct {
-    route: Route,
-    /// The Gemini API key, or the plan sign-in's access token.
-    credential: []const u8,
+    api_key: []const u8,
 };
 
+/// Only a Gemini API key reads the live list. Google refuses the list to a
+/// plan sign-in (403 PERMISSION_DENIED), and the plan route
+/// (`interactions:createPerUserQuota`) serves only the models in the table,
+/// refusing every other listed text model with 400 "model unavailable on
+/// this route" (checked Nov 2026), so the plan route uses the table and sends
+/// no list request.
 fn listAuth(access: credentials.CatalogAccess) ?ListAuth {
     const authenticated = switch (access) {
         .authenticated => |value| value,
         .public_only, .host_managed => return null,
     };
-    const route: Route = switch (authenticated.source) {
-        .gemini_api_key => .api_key,
-        .google_subscription => .plan,
-        else => return null,
-    };
+    if (authenticated.source != .gemini_api_key) return null;
     if (!google_gemini.validApiKey(authenticated.credential)) return null;
-    return .{ .route = route, .credential = authenticated.credential };
+    return .{ .api_key = authenticated.credential };
 }
 
 /// Reads every page of the live list. Caller owns the returned entries.
@@ -238,7 +239,7 @@ fn fetchLiveCatalog(
 ) !std.ArrayList(model_catalog.ModelCatalogEntry) {
     const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
         .clock = .awake,
-        .raw = .fromMilliseconds(fetch_timeout_ms),
+        .raw = .fromMilliseconds(list_deadline_ms),
     });
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -252,8 +253,7 @@ fn fetchLiveCatalog(
         var response = try fetchPage(alloc, url, auth, cancel_flag, deadline);
         defer response.deinit(alloc);
         if (response.status != .ok) {
-            debug_trace.logf("catalog", "google_model_list_status route={t} status={d} google_status={s}", .{
-                auth.route,
+            debug_trace.logf("catalog", "google_model_list_status status={d} google_status={s}", .{
                 @backingInt(response.status),
                 refusalStatus(arena, response.body),
             });
@@ -262,8 +262,8 @@ fn fetchLiveCatalog(
         const page = try parsePage(arena, response.body);
         if (listed.items.len + page.models.len > max_listed_models) return error.GoogleModelListTooLarge;
         try listed.appendSlice(arena, page.models);
-        page_token = page.nextPageToken orelse return catalogFromListed(alloc, auth.route, listed.items);
-        if (page_token.?.len == 0) return catalogFromListed(alloc, auth.route, listed.items);
+        page_token = page.nextPageToken orelse return catalogFromListed(alloc, listed.items);
+        if (page_token.?.len == 0) return catalogFromListed(alloc, listed.items);
     }
     return error.GoogleModelListTooManyPages;
 }
@@ -309,19 +309,18 @@ fn parsePage(arena: Allocator, body: []const u8) !ListPage {
     };
 }
 
-/// The catalog of the listed models that run a text chat on `route`, in
-/// Google's order. Fails when none does, so the caller falls back to the
-/// fixed table. Caller owns the returned entries.
+/// The catalog of the listed models that run a text chat, in Google's order.
+/// Fails when none does, so the caller falls back to the fixed table. Caller
+/// owns the returned entries.
 fn catalogFromListed(
     alloc: Allocator,
-    route: Route,
     listed: []const ListedModel,
 ) !std.ArrayList(model_catalog.ModelCatalogEntry) {
     var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
     errdefer model_catalog.freeModelCatalog(alloc, &entries);
     for (listed) |model| {
         const id = listedId(model.name) orelse continue;
-        if (!runsTextChat(model, id) or !worksOnRoute(id, route)) continue;
+        if (!runsTextChat(model, id) or retiredForNewProjects(id)) continue;
         if (containsId(entries.items, id)) continue;
         const entry = if (findModel(id)) |known|
             try knownEntry(alloc, known, id, model)
@@ -359,19 +358,12 @@ fn runsTextChat(model: ListedModel, id: []const u8) bool {
     return true;
 }
 
-/// Listed on the Gemini API key route, but refused with 404 "no longer
-/// available to new users" (checked Nov 2026).
-const api_key_retired_prefix = "gemini-2.5-";
+/// Listed, but refused with 404 "no longer available to new users"
+/// (checked Nov 2026).
+const retired_prefix = "gemini-2.5-";
 
-/// Whether Google serves `id` on `route`. Both routes list the same models,
-/// but the plan route (`interactions:createPerUserQuota`) answers only the
-/// models in the table above and refuses every other listed text model with
-/// 400 "model unavailable on this route" (checked Nov 2026).
-fn worksOnRoute(id: []const u8, route: Route) bool {
-    return switch (route) {
-        .plan => findModel(id) != null,
-        .api_key => !std.mem.startsWith(u8, id, api_key_retired_prefix),
-    };
+fn retiredForNewProjects(id: []const u8) bool {
+    return std.mem.startsWith(u8, id, retired_prefix);
 }
 
 fn containsId(entries: []const model_catalog.ModelCatalogEntry, id: []const u8) bool {
@@ -505,25 +497,14 @@ const PageFetch = struct {
     auth: ListAuth,
 
     pub fn run(self: *@This()) !PageResponse {
-        var auth_header: ?[]u8 = null;
-        defer if (auth_header) |value| secret.zeroAndFree(self.alloc, value);
-        var headers: std.http.Client.Request.Headers = .{
+        const headers: std.http.Client.Request.Headers = .{
             .user_agent = .{ .override = gateway_client.user_agent },
             .accept_encoding = .omit,
         };
-        var extra_headers_buffer: [2]std.http.Header = undefined;
-        extra_headers_buffer[0] = .{ .name = "accept", .value = "application/json" };
-        var extra_headers_len: usize = 1;
-        switch (self.auth.route) {
-            .api_key => {
-                extra_headers_buffer[1] = .{ .name = "x-goog-api-key", .value = self.auth.credential };
-                extra_headers_len += 1;
-            },
-            .plan => {
-                auth_header = try self.alloc.print("Bearer {s}", .{self.auth.credential});
-                headers.authorization = .{ .override = auth_header.? };
-            },
-        }
+        const extra_headers = [_]std.http.Header{
+            .{ .name = "accept", .value = "application/json" },
+            .{ .name = "x-goog-api-key", .value = self.auth.api_key },
+        };
         const body_buffer = try self.alloc.alloc(u8, max_list_bytes + 1);
         defer self.alloc.free(body_buffer);
         var response_writer = std.Io.Writer.fixed(body_buffer);
@@ -531,7 +512,7 @@ const PageFetch = struct {
             .location = .{ .url = self.url },
             .method = .GET,
             .headers = headers,
-            .extra_headers = extra_headers_buffer[0..extra_headers_len],
+            .extra_headers = &extra_headers,
             .response_writer = &response_writer,
             .redirect_behavior = .unhandled,
         }) catch |err| switch (err) {
@@ -677,25 +658,18 @@ fn findEntry(entries: []const model_catalog.ModelCatalogEntry, id: []const u8) !
     return error.TestModelMissing;
 }
 
-fn catalogFromBody(alloc: Allocator, route: Route, body: []const u8) !std.ArrayList(model_catalog.ModelCatalogEntry) {
+fn catalogFromBody(alloc: Allocator, body: []const u8) !std.ArrayList(model_catalog.ModelCatalogEntry) {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const page = try parsePage(arena_state.allocator(), body);
-    return catalogFromListed(alloc, route, page.models);
+    return catalogFromListed(alloc, page.models);
 }
 
-test "the API key route keeps text chat models in Google's order and leaves out the rest" {
+test "the live list keeps text chat models in Google's order and leaves out the rest" {
     const alloc = std.testing.allocator;
-    var catalog = try catalogFromBody(alloc, .api_key, live_list_fixture);
+    var catalog = try catalogFromBody(alloc, live_list_fixture);
     defer model_catalog.freeModelCatalog(alloc, &catalog);
     try expectIds(catalog.items, &.{ hydrogen_id, "gemini-3.8-flash", flash_lite_alias, "gemma-4-31b-it" });
-}
-
-test "the plan route keeps only the listed models Google serves on it" {
-    const alloc = std.testing.allocator;
-    var catalog = try catalogFromBody(alloc, .plan, live_list_fixture);
-    defer model_catalog.freeModelCatalog(alloc, &catalog);
-    try expectIds(catalog.items, &.{ hydrogen_id, flash_lite_alias });
 }
 
 test "a refused list traces only Google's upper-case error status" {
@@ -711,7 +685,7 @@ test "a refused list traces only Google's upper-case error status" {
 
 test "a model fx knows keeps its table name and thinking levels" {
     const alloc = std.testing.allocator;
-    var catalog = try catalogFromBody(alloc, .plan, live_list_fixture);
+    var catalog = try catalogFromBody(alloc, live_list_fixture);
     defer model_catalog.freeModelCatalog(alloc, &catalog);
     const hydrogen = try findEntry(catalog.items, hydrogen_id);
     try std.testing.expectEqualStrings("Gemini 4 Hydrogen", hydrogen.name.?);
@@ -724,7 +698,7 @@ test "a model fx knows keeps its table name and thinking levels" {
 
 test "a model only the live list names gets safe defaults" {
     const alloc = std.testing.allocator;
-    var catalog = try catalogFromBody(alloc, .api_key, live_list_fixture);
+    var catalog = try catalogFromBody(alloc, live_list_fixture);
     defer model_catalog.freeModelCatalog(alloc, &catalog);
     const flash = try findEntry(catalog.items, "gemini-3.8-flash");
     try std.testing.expectEqualStrings("Gemini 3.8 Flash", flash.name.?);
@@ -740,7 +714,7 @@ test "a model only the live list names gets safe defaults" {
 
 test "a listed name fx cannot send back or draw is refused or replaced" {
     const alloc = std.testing.allocator;
-    var catalog = try catalogFromBody(alloc, .api_key,
+    var catalog = try catalogFromBody(alloc,
         \\{"models":[
         \\{"name":"gemini-no-prefix","supportedGenerationMethods":["generateContent"]},
         \\{"name":"models/Gemini Upper","supportedGenerationMethods":["generateContent"]},
@@ -756,17 +730,16 @@ test "a listed name fx cannot send back or draw is refused or replaced" {
 
 test "a live list with no text chat model is refused" {
     const alloc = std.testing.allocator;
-    try std.testing.expectError(error.GoogleModelListEmpty, catalogFromBody(alloc, .api_key,
+    try std.testing.expectError(error.GoogleModelListEmpty, catalogFromBody(alloc,
         \\{"models":[{"name":"models/gemini-embedding-2","supportedGenerationMethods":["embedContent"]}]}
     ));
-    try std.testing.expectError(error.GoogleModelListMalformed, catalogFromBody(alloc, .api_key, "{\"models\":7}"));
+    try std.testing.expectError(error.GoogleModelListMalformed, catalogFromBody(alloc, "{\"models\":7}"));
 }
 
 fn fuzzLiveList(_: void, smith: *std.testing.Smith) !void {
     var body_buf: [4096]u8 = undefined;
     const body = body_buf[0..smith.slice(&body_buf)];
-    const route: Route = if (smith.value(bool)) .api_key else .plan;
-    var catalog = catalogFromBody(std.testing.allocator, route, body) catch |err| switch (err) {
+    var catalog = catalogFromBody(std.testing.allocator, body) catch |err| switch (err) {
         error.GoogleModelListMalformed, error.GoogleModelListEmpty => return,
         else => return err,
     };
@@ -915,7 +888,16 @@ test "the Gemini API key route lists models with x-goog-api-key and no Authoriza
     try std.testing.expect(headerValue(server.head(0), "authorization") == null);
 }
 
-test "the plan route lists models with its Bearer token and no API key, across pages" {
+test "a plan sign-in uses the fixed table and sends no list request" {
+    var server = try ListServer.init(&.{okAnswer(live_list_fixture)});
+    defer server.deinit();
+    var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.google_subscription, "ya29.plan-token", null)));
+    defer model_catalog.freeModelCatalog(std.testing.allocator, &catalog);
+    try expectIds(catalog.items, &.{ hydrogen_id, neon_id, carbon_id, flash_lite_id });
+    try std.testing.expectEqual(@as(usize, 0), server.served);
+}
+
+test "the live list reads every page and percent-encodes the page token" {
     const first =
         \\{"models":[{"name":"models/gemini-4-hydrogen","supportedGenerationMethods":["generateContent"]}],"nextPageToken":"pg/2+x="}
     ;
@@ -924,11 +906,10 @@ test "the plan route lists models with its Bearer token and no API key, across p
     ;
     var server = try ListServer.init(&.{ okAnswer(first), okAnswer(second) });
     defer server.deinit();
-    var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.google_subscription, "ya29.plan-token", null)));
+    var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null)));
     defer model_catalog.freeModelCatalog(std.testing.allocator, &catalog);
-    try expectIds(catalog.items, &.{hydrogen_id});
-    try std.testing.expectEqualStrings("Bearer ya29.plan-token", headerValue(server.head(0), "authorization").?);
-    try std.testing.expect(headerValue(server.head(0), "x-goog-api-key") == null);
+    try expectIds(catalog.items, &.{ hydrogen_id, "gemini-3.8-flash" });
+    try std.testing.expectEqualStrings("test-gemini-key", headerValue(server.head(1), "x-goog-api-key").?);
     try std.testing.expect(std.mem.startsWith(u8, server.head(1), "GET /v1beta/models?pageSize=1000&pageToken=pg%2F2%2Bx%3D HTTP/1.1\r\n"));
 }
 
