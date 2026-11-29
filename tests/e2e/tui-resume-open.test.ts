@@ -107,6 +107,15 @@ function framesWritten(tracePath: string): number {
   return readFileSync(tracePath, "utf8").split("\n").filter((line) => line.includes("[frame_commit] wire_frame")).length;
 }
 
+async function waitForFrameAfter(tracePath: string, seen: number, timeout = TIMEOUT): Promise<void> {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    if (framesWritten(tracePath) > seen) return;
+    await Bun.sleep(10);
+  }
+  throw new Error(`no frame after the ${seen} written`);
+}
+
 /// The frames fx writes over one second once nothing on screen changes: none,
 /// since the opening row's marker stopped with its open.
 async function framesWhileIdle(tracePath: string): Promise<number> {
@@ -154,10 +163,10 @@ test.skipIf(!tmuxAvailable())(
         return row.includes(OPENING) && !row.includes("•");
       }, TIMEOUT);
       expect(rowOf(dark, NEWER).indexOf(OPENING)).toBe(rowOf(opening, NEWER).indexOf(OPENING));
-      // The blink is frames: they keep coming while the row opens.
+      // The blink is frames: they keep coming while the row opens, though
+      // nothing else on screen changes.
       const blinking = framesWritten(fixture.tracePath);
-      await Bun.sleep(1_000);
-      expect(framesWritten(fixture.tracePath) - blinking).toBeGreaterThan(0);
+      await waitForFrameAfter(fixture.tracePath, blinking);
 
       await active.sendKeys("Enter");
       // Keys still reach the picker: the search filters the rows at once,
