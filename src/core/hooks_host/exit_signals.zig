@@ -1,10 +1,11 @@
 //! Stops every hook process group when a CLI surface ends by a signal (R3.9).
-//! The handler calls only async-signal-safe functions: `killAll`, which loads
-//! atomics and calls `kill(2)`, then `sigaction(2)` and `raise(3)`. It
-//! allocates nothing, takes no lock, and writes no trace.
+//! The handler calls only async-signal-safe functions: `killLive` and
+//! `killAll`, which load atomics and call `kill(2)`, then `sigaction(2)` and
+//! `raise(3)`. It allocates nothing, takes no lock, and writes no trace.
 
 const std = @import("std");
 const live_groups = @import("live_groups.zig");
+const process_group = @import("../shared/process_group.zig");
 
 /// The signals a CLI surface that runs hooks handles: a terminal's Ctrl-C, a `kill`, and a hang-up. Callers
 /// pass a subset of this list to `installExitSignals` and `restoreExitSignals`, so the list is defined once.
@@ -24,9 +25,12 @@ fn slotOf(sig: std.posix.SIG) usize {
     return std.mem.findScalar(std.posix.SIG, &surface_signals, sig) orelse @panic("exit signal is not in surface_signals");
 }
 
-/// Stops the hook groups, then re-raises the signal with its default action, so the process ends by that
-/// signal, as it would without this handler.
+/// Stops the groups of fx's runs in flight and the hook groups, then re-raises the signal with its default
+/// action, so the process ends by that signal, as it would without this handler. A run passes a signal at
+/// its default on to its group itself, but this handler replaces the default, so it stops those groups too,
+/// as the TUI's abnormal-exit handler does.
 fn handle(sig: std.posix.SIG) callconv(.c) void {
+    process_group.killLive();
     live_groups.killAll();
     const default_action: std.posix.Sigaction = .{
         .handler = .{ .handler = std.posix.SIG.DFL },
