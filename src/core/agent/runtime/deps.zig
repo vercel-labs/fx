@@ -215,6 +215,14 @@ pub const RefreshedGatewayCredential = struct {
     gateway_team_label: ?[]u8 = null,
 };
 
+/// The host's `refresh_gateway_credential`, bound to a context that outlives
+/// the conversation's cache warmer, which calls it from its own task between
+/// turns.
+pub const GatewayCredentialRefresher = struct {
+    context: *anyopaque,
+    refresh_fn: *const fn (ctx: *anyopaque, alloc: Allocator, source: types.CredentialSource, mode: CredentialRefreshMode, expected_account_id: ?[]const u8, rejected_token: ?[]const u8) anyerror!?RefreshedGatewayCredential,
+};
+
 /// The provider and model a waiting request continues with, as the worker
 /// holds them: its own copy, set under that worker's lock.
 pub const CurrentSelection = struct {
@@ -350,6 +358,9 @@ pub const AgentRuntimeDeps = struct {
     /// Owned by the conversation's `SessionRuntime`; null where no one waits
     /// on the conversation, as in `fx ask` and subagents.
     cache_warmer: ?*cache_warmer.Warmer = null,
+    /// Renews the credential the gateway refused a cache-warming ping for.
+    /// Null leaves a refused ping failed.
+    cache_warming_refresher: ?GatewayCredentialRefresher = null,
     /// Saves the turn's prompt images in the session before its first
     /// request is built, so the note naming each saved file is true when
     /// that request is sent (D89). It sets `blob_path`, allocated with

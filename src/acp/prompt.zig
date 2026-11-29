@@ -2630,6 +2630,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
             null,
         .record_usage = if (session.v2 != null) recordUsage else null,
         .cache_warmer = acpCacheWarmer(ctx.state, session),
+        .cache_warming_refresher = .{ .context = @ptrCast(ctx.state), .refresh_fn = refreshServerCredential },
         .save_prompt_images = if (session.v2 != null) savePromptImages else null,
         .start_workspace_capture = if (comptime !turn_capture.supported) null else if (session.v2 != null and session.capture_home != null) startWorkspaceCapture else null,
         .reach_workspace = if (comptime !turn_capture.supported) null else if (session.v2 != null and session.capture_home != null) reachWorkspace else null,
@@ -2837,16 +2838,21 @@ fn refreshGatewayCredential(
     rejected_token: ?[]const u8,
 ) !?agent_runtime.RefreshedGatewayCredential {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw));
-    // The server refuses a team change during a request, so the request
-    // keeps its team.
-    const token = (try server.refreshModelCredential(
-        @ptrCast(ctx.state),
-        alloc,
-        source,
-        mode,
-        expected_account_id,
-        rejected_token,
-    )) orelse return null;
+    return refreshServerCredential(@ptrCast(ctx.state), alloc, source, mode, expected_account_id, rejected_token);
+}
+
+/// The server's credential refresh, bound to its state, which outlives every
+/// session's cache warmer; a prompt's `AcpContext` does not. The server
+/// refuses a team change during a request, so the request keeps its team.
+fn refreshServerCredential(
+    raw_state: *anyopaque,
+    alloc: Allocator,
+    source: types.CredentialSource,
+    mode: auth_runtime.CredentialRefreshMode,
+    expected_account_id: ?[]const u8,
+    rejected_token: ?[]const u8,
+) !?agent_runtime.RefreshedGatewayCredential {
+    const token = (try server.refreshModelCredential(raw_state, alloc, source, mode, expected_account_id, rejected_token)) orelse return null;
     return .{ .token = token };
 }
 
