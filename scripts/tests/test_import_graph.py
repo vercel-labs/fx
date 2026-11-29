@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from collections import Counter
 from unittest import mock
 
 from scripts import import_graph as reader
@@ -40,6 +41,29 @@ def write_tree(root: pathlib.Path, files: dict[str, str]) -> None:
 
 def imports(*targets: str) -> str:
     return "".join(f'const _ = @import("{target}");\n' for target in targets)
+
+
+def build_zig_roots(build: str) -> dict[str, list[str | None]]:
+    """For each name that build.zig gives a module with addImport, the root
+    file of the module at each of those calls: a b.createModule with a
+    b.path root, also one that a build function returns. None when the
+    module has no such root or this reading cannot follow it."""
+    functions = dict(re.findall(r"^(?:pub )?fn (\w+)\((.*?)^\}", build, re.M | re.S))
+
+    def root(function: str, variable: str) -> str | None:
+        body = functions[function]
+        created = re.search(rf'const {variable} = b\.createModule\(\.\{{\s*\.root_source_file = b\.path\("([^"]+)"\)', body)
+        if created:
+            return created.group(1)
+        called = re.search(rf"const {variable} = (\w+)\(", body)
+        returned = called and called.group(1) in functions and re.search(r"return (\w+);", functions[called.group(1)])
+        return root(called.group(1), returned.group(1)) if returned else None
+
+    roots: dict[str, list[str | None]] = {}
+    for function, body in functions.items():
+        for name, module in re.findall(r'\.addImport\(\s*"(\w+)",\s*(\w+(?:\.\w+\(\))?),?\s*\)', body):
+            roots.setdefault(name, []).append(root(function, module) if module.isidentifier() else None)
+    return roots
 
 
 def run_reader(*args: str, timeout: float = 30) -> subprocess.CompletedProcess[str]:
@@ -192,12 +216,17 @@ class ImportGraphTests(unittest.TestCase):
 
     def test_named_build_modules_match_build_zig(self) -> None:
         build = (REPO_ROOT / "build.zig").read_text(encoding="utf-8")
-        named = set(re.findall(r'addImport\(\s*"([A-Za-z0-9_]+)"', build))
-        self.assertEqual(named, set(reader.BUILD_MODULES) | set(reader.GENERATED_MODULES))
+        roots = build_zig_roots(build)
+        every_call = Counter(re.findall(r'addImport\(\s*"([A-Za-z0-9_]+)"', build))
+        self.assertEqual(every_call, Counter({name: len(found) for name, found in roots.items()}))
+        self.assertEqual(set(roots), set(reader.BUILD_MODULES) | set(reader.GENERATED_MODULES))
         self.assertFalse(set(reader.BUILD_MODULES) & set(reader.GENERATED_MODULES))
         for name, root in reader.BUILD_MODULES.items():
             with self.subTest(module=name):
-                self.assertIn(f'b.path("{root}")', build)
+                self.assertEqual({root}, set(roots[name]))
+        for name in reader.GENERATED_MODULES:
+            with self.subTest(module=name):
+                self.assertEqual([], [found for found in roots[name] if found and found.startswith("src/")])
 
     def test_cli_side_and_modules(self) -> None:
         for path in (
