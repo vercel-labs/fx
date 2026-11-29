@@ -618,6 +618,7 @@ pub const FileExecutionAuthorization = struct {
     prepared: ?PreparedFileMutation = null,
     grant_offer: ?FileGrantOffer = null,
     approved_once_grants: []const types.PermissionGrant = &.{},
+    approved_always_read_grants: []const types.PermissionGrant = &.{},
     approval_intent: ?FileApprovalIntent = null,
     read_disclosure_required: bool = false,
     edit_failure_detail: EditFailureDetail = .plain,

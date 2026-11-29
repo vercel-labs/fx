@@ -2,6 +2,7 @@ const std = @import("std");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const display_width = @import("../core/shared/display_width.zig");
 const io_mod = @import("../core/shared/io.zig");
+const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const tool_result_display = @import("../core/tooling/tool_result_display.zig");
 const command_output_content = @import("../core/tooling/command_output_content.zig");
@@ -7175,29 +7176,16 @@ fn appendDetailContent(
                 builder.projection_cols,
             );
         } else if (owned_command_block_index) |block_index| {
-            var fallback: std.Io.Writer.Allocating = .init(alloc);
-            errdefer fallback.deinit();
-            const block = command_blocks[block_index];
-            _ = if (block.canReconstructEntries() or block.tail_trimmed)
-                try appendCommandBlock(&fallback.writer, alloc, block, styles, builder.projection_cols)
-            else
-                try appendRetainedCommandEntries(&fallback.writer, entries, block);
-            if (fallback.written().len > 0) {
-                stored.retained_command_fallback = try fallback.toOwnedSlice();
-            } else {
-                fallback.deinit();
-                if (stored.required_replay_unavailable) {
-                    stored.retained_command_fallback = try degradedInlineCommandFallback(
-                        alloc,
-                        entries,
-                        detail,
-                        command_blocks,
-                        owned_command_block_index,
-                        styles,
-                        builder.projection_cols,
-                    );
-                }
-            }
+            stored.retained_command_fallback = try retainedCommandFallback(
+                alloc,
+                entries,
+                detail,
+                command_blocks,
+                block_index,
+                styles,
+                builder.projection_cols,
+                stored.required_replay_unavailable,
+            );
         }
         try builder.appendStoredResult(stored);
         ends_with_newline = stored.kind != .tool_result;
@@ -7296,6 +7284,45 @@ fn appendDetailContent(
         }
     }
     return .{ .attached = true, .ends_with_newline = ends_with_newline };
+}
+
+/// The output a stored result shows from the command block it owns: the
+/// block's retained output, or the degraded inline fallback when the block
+/// has none and the required replay is unavailable. Null when neither
+/// applies. The caller owns the bytes.
+fn retainedCommandFallback(
+    alloc: Allocator,
+    entries: []const transcript_blocks.TranscriptEntry,
+    detail: *const ToolDetailRecord,
+    command_blocks: []const command_output_runtime.CommandOutputBlock,
+    block_index: usize,
+    styles: transcript_blocks.Styles,
+    cols: u16,
+    required_replay_unavailable: bool,
+) !?[]u8 {
+    const block = command_blocks[block_index];
+    if (try retainedCommandBlockOutput(alloc, entries, block, styles, cols)) |output| return output;
+    if (!required_replay_unavailable) return null;
+    return try degradedInlineCommandFallback(alloc, entries, detail, command_blocks, block_index, styles, cols);
+}
+
+/// The block's retained output, or null when it has none. The caller owns
+/// the bytes.
+fn retainedCommandBlockOutput(
+    alloc: Allocator,
+    entries: []const transcript_blocks.TranscriptEntry,
+    block: command_output_runtime.CommandOutputBlock,
+    styles: transcript_blocks.Styles,
+    cols: u16,
+) !?[]u8 {
+    var output: std.Io.Writer.Allocating = .init(alloc);
+    defer output.deinit();
+    _ = if (block.canReconstructEntries() or block.tail_trimmed)
+        try appendCommandBlock(&output.writer, alloc, block, styles, cols)
+    else
+        try appendRetainedCommandEntries(&output.writer, entries, block);
+    if (output.written().len == 0) return null;
+    return try output.toOwnedSlice();
 }
 
 fn degradedInlineCommandFallback(
@@ -7947,6 +7974,139 @@ test "deferred zero-output command block without result_handle preserves detail.
 
         try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, source, "… full output unavailable"));
     }
+}
+
+const EmptyRetainedBlockReplay = enum { unavailable, available_but_missing };
+
+/// The Ctrl+O page, with no session store, and whether its stored result
+/// kept a fallback. The caller owns `source`.
+const EmptyRetainedBlockPage = struct {
+    source: []u8,
+    has_retained_fallback: bool,
+};
+
+/// Renders a `shell` detail that is not a captured run and owns an empty
+/// retained command block.
+fn renderEmptyRetainedBlockDetail(
+    alloc: Allocator,
+    result: []const u8,
+    replay: EmptyRetainedBlockReplay,
+) !EmptyRetainedBlockPage {
+    const styles: transcript_blocks.Styles = .{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+    const entries = [_]transcript_blocks.TranscriptEntry{
+        .{ .raw_bytes = .{
+            .id = 1,
+            .created_at_ms = 0,
+            .bytes = @constCast("● Ran command\n"),
+            .class = .tool_status,
+        } },
+        .{ .raw_bytes = .{
+            .id = 2,
+            .created_at_ms = 0,
+            .bytes = @constCast(""),
+            .class = .command_output,
+        } },
+    };
+    var blocks = [_]command_output_runtime.CommandOutputBlock{.{
+        .entry_id = 2,
+        .total_lines = 0,
+    }};
+    defer blocks[0].deinit(alloc);
+    try blocks[0].lines.append(alloc, .{
+        .stream = .stdout,
+        .text = try alloc.alloc(u8, 0),
+        .entry_id = 2,
+        .visible = false,
+    });
+    try blocks[0].source_entry_ids.append(alloc, 2);
+
+    var details = [_]ToolDetailRecord{.{
+        .entry_id = 1,
+        .tool_name = try alloc.dupe(u8, "shell"),
+        .activity_kind = .command,
+        .command_output_replay = .unavailable,
+        .command_output_entry_id = 2,
+        .command_process_presentation = .{ .exit_code = 1 },
+        .outcome = .failed,
+    }};
+    defer details[0].deinit(alloc);
+    details[0].result = try alloc.dupe(u8, result);
+    if (replay == .available_but_missing) {
+        details[0].command_output_replay = .{ .available = .{
+            .handle = try alloc.dupe(u8, "missing-replay.bin"),
+            .framed_bytes = 64,
+        } };
+    }
+
+    var projection = try buildProjection(alloc, &entries, &details, &blocks, styles, 80, null);
+    defer projection.deinit(alloc);
+    var has_retained_fallback = false;
+    for (projection.segments.items) |segment| switch (segment) {
+        .static => {},
+        .stored_result => |stored| has_retained_fallback = stored.retained_command_fallback != null,
+    };
+    return .{
+        .source = try renderProjectionViewportSource(alloc, &projection, null, 80, 20, 0),
+        .has_retained_fallback = has_retained_fallback,
+    };
+}
+
+fn projectEmptyRetainedBlockWithUnavailableReplay(alloc: Allocator) !void {
+    const page = try renderEmptyRetainedBlockDetail(alloc, "EMPTY_RETAINED_BLOCK_ERR", .unavailable);
+    defer alloc.free(page.source);
+
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, page.source, "EMPTY_RETAINED_BLOCK_ERR"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, page.source, "… full output unavailable"));
+}
+
+test "an empty retained command block with unavailable replay shows a canonical result's output without its envelope" {
+    const alloc = std.testing.allocator;
+    const page = try renderEmptyRetainedBlockDetail(
+        alloc,
+        "exit_code=1\n<stdout>\nCANONICAL_STDOUT_BODY\n</stdout>\n",
+        .unavailable,
+    );
+    defer alloc.free(page.source);
+
+    try std.testing.expect(page.has_retained_fallback);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, page.source, "CANONICAL_STDOUT_BODY"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, page.source, "<stdout>"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, page.source, "Full saved result unavailable."));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, page.source, "… full output unavailable"));
+}
+
+test "an empty retained command block with replay available keeps no degraded fallback" {
+    const alloc = std.testing.allocator;
+    const page = try renderEmptyRetainedBlockDetail(alloc, "REPLAY_PREVIEW_ERR", .available_but_missing);
+    defer alloc.free(page.source);
+
+    try std.testing.expect(!page.has_retained_fallback);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, page.source, "REPLAY_PREVIEW_ERR"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, page.source, "Full saved result unavailable."));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, page.source, "… full output unavailable"));
+}
+
+test "an empty retained command block with unavailable replay frees its fallback once on every allocation failure" {
+    try std.testing.checkAllAllocationFailures(
+        testing_allocator.no_resize,
+        projectEmptyRetainedBlockReportingOutOfMemory,
+        .{},
+    );
+}
+
+/// An allocating writer reports a failed allocation as `error.WriteFailed`;
+/// the sweep accepts only `error.OutOfMemory`.
+fn projectEmptyRetainedBlockReportingOutOfMemory(alloc: Allocator) !void {
+    projectEmptyRetainedBlockWithUnavailableReplay(alloc) catch |err| return switch (err) {
+        error.WriteFailed => error.OutOfMemory,
+        else => err,
+    };
 }
 
 test "saved TranscriptRuntime zero-output placeholder command with missing result_handle and unavailable replay preserves stderr once" {

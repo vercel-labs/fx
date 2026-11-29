@@ -70,9 +70,11 @@ async function launch(options: {
   model?: string;
   width?: number;
   height?: number;
-  respond?: (body: string) => Response;
+  respond?: (body: string) => Response | Promise<Response>;
   /// Writes files into the workspace before fx starts, such as a skill.
   prepare?: (workspace: string) => void;
+  /// Command-line arguments for fx, such as `--instances 2`.
+  args?: string;
 } = {}): Promise<Shell> {
   const root = mkdtempSync(join(tmpdir(), "fx-effort-menu-"));
   roots.push(root);
@@ -92,6 +94,7 @@ async function launch(options: {
   const trace = join(root, "trace.log");
   const stderrPath = join(root, "stderr.log");
   const session = await TmuxSession.create({
+    cmd: options.args ? `${JSON.stringify(FX_BIN)} ${options.args}` : FX_BIN,
     cwd: workspace,
     stderrPath,
     isolated: true,
@@ -1165,6 +1168,70 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   await quit(current);
 }, TIMEOUT);
 
+function outOfCredits(): Response {
+  return new Response(JSON.stringify({
+    error: { code: "credit_card_required", message: "Buy credits to use AI Gateway." },
+  }), { status: 402, headers: { "content-type": "application/json" } });
+}
+
+/// Sends `prompt`, types `draft` while its turn runs, then lets the turn run
+/// out of credits once `release` is called and picks the card's "Switch to
+/// another model", which lends the composer to the model picker.
+async function openCardModelPicker(session: TmuxSession, prompt: string, draft: string, release: () => void): Promise<void> {
+  await session.sendText(prompt);
+  await session.waitForText("Thinking", 10_000);
+  await session.sendLiteral(draft);
+  await session.waitForPane((pane) => pane.includes(`┃ ${draft}`), 5_000);
+  release();
+  const card = await session.waitForPane(
+    (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
+    20_000,
+  );
+  const digit = card.split("\n").find((line) => line.includes("Switch to another model"))?.match(/([1-9])/)?.[1];
+  expect(digit).toBeDefined();
+  await session.sendKeys(digit!);
+  await session.waitForPane((pane) => /^┃ \/model *$/m.test(pane), 10_000);
+}
+
+test.skipIf(!tmuxAvailable())("Ctrl+X over a card's model picker gives the draft back, so it is in the composer when the agent list closes", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const current = await launch({
+    args: "--instances 2",
+    respond: (body) => body.includes("quota question") ? held.then(outOfCredits) : fakeGatewayFinalText("ANSWER"),
+  });
+  const { session } = current;
+  await openCardModelPicker(session, "quota question", "KEEP MY DRAFT", release);
+  await session.sendKeys("C-x");
+  // The list's search box starts empty and lists both instances.
+  await session.waitForPane((pane) => pane.includes("Agents 2") && /^┃ *$/m.test(pane), 5_000);
+  await session.sendKeys("Escape");
+  await session.waitForPane((pane) => !pane.includes("Agents ") && /^┃ KEEP MY DRAFT$/m.test(pane), 5_000);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("Enter on a pasted /model <id> <effort> in a card's model picker switches the model and gives the draft back", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let attempts = 0;
+  const current = await launch({
+    respond: (body) => {
+      if (!body.includes("quota question")) return fakeGatewayFinalText("ANSWER");
+      attempts += 1;
+      // The first attempt runs out of credits; the one the switch resends
+      // is answered.
+      return attempts === 1 ? held.then(outOfCredits) : fakeGatewayFinalText("ANSWER");
+    },
+  });
+  const { session } = current;
+  await openCardModelPicker(session, "quota question", "KEEP MY DRAFT", release);
+  await session.pasteText(`${MODEL} high`);
+  await session.waitForPane((pane) => pane.includes(`┃ /model ${MODEL} high`), 5_000);
+  await session.sendKeys("Enter");
+  await session.waitForPane((pane) => pane.includes(`Switched to ${MODEL}`) && /^┃ KEEP MY DRAFT$/m.test(pane), 10_000);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+}, TIMEOUT);
+
 /// The menus whose query box is the composer, each with the command that
 /// opens it and what shows while it is open. `/effort` and `/usage` have
 /// their own tests.
@@ -1245,5 +1312,84 @@ test.skipIf(!tmuxAvailable())("Ctrl+D on an empty query closes each menu that bo
   const trace = readFileSync(current.trace, "utf8");
   for (const { menu } of COMPOSER_MENUS) {
     expect(trace).toContain(`menu closed and its query cleared reason=ctrl_d menu=${menu} query_bytes=0`);
+  }
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("Right on /provider codex opens no picker under /effort, /help, and the Ctrl+X agent list", async () => {
+  {
+    const current = await launch();
+    const { session } = current;
+    for (const { open, shown } of [
+      { open: "/effort", shown: (pane: string) => pane.includes("↑↓ navigate") },
+      { open: "/help", shown: (pane: string) => pane.includes("Commands ") },
+    ]) {
+      await session.sendText(open);
+      await session.waitForPane(shown, 5_000);
+      await session.sendLiteral("/provider codex");
+      await session.waitForPane((pane) => shown(pane) && /^┃ \/provider codex$/m.test(pane), 5_000);
+      await session.sendKeys("Right");
+      await session.sendLiteral("!");
+      const kept = await session.waitForPane(
+        (pane) => shown(pane) && /^┃ \/provider codex!$/m.test(pane),
+        5_000,
+      );
+      expect(kept).not.toContain("Switched");
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !shown(pane) && /^┃ *$/m.test(pane), 5_000);
+    }
+    expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+    await quit(current);
+  }
+  {
+    const root = mkdtempSync(join(tmpdir(), "fx-right-agent-list-"));
+    roots.push(root);
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(home);
+    mkdirSync(workspace);
+    const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("ANSWER"), {
+      models: () => catalog,
+    });
+    const stderrPath = join(root, "stderr.log");
+    const session = await TmuxSession.create({
+      cmd: `${FX_BIN} --instances 2`,
+      cwd: workspace,
+      stderrPath,
+      isolated: true,
+      width: 80,
+      height: 24,
+      env: {
+        HOME: home,
+        AI_GATEWAY_API_KEY: "effort-menu-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_MODEL: MODEL,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_SOUND: "0",
+        FX_AUTO_UPGRADE: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_PERMISSION_MODE: "auto",
+      },
+    });
+    shell = { session, gateway, root, home, tape: join(root, "unused.fxtape"), trace: join(root, "unused.trace"), stderrPath };
+    await session.waitForComposer(10_000);
+    await session.sendHexBytes(["18"]);
+    await session.waitForText("Agents 2", 5_000);
+    await session.sendLiteral("/provider codex");
+    await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ \/provider codex$/m.test(pane), 5_000);
+    await session.sendKeys("Right");
+    await session.sendLiteral("!");
+    const kept = await session.waitForPane(
+      (pane) => pane.includes("Agents ") && /^┃ \/provider codex!$/m.test(pane),
+      5_000,
+    );
+    expect(kept).not.toContain("Switched");
+    await session.sendKeys("Escape");
+    await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
+    await session.sendKeys("Escape");
+    await session.waitForPane((pane) => !pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    await quit(shell);
   }
 }, TIMEOUT);

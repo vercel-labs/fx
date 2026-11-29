@@ -236,6 +236,27 @@ function collectFilesRecursively(dir: string): string[] {
 }
 
 describe("Google provider (Gemini API key)", () => {
+  test("lists the live-only gemini-3.8-flash and asks it with no thinking level", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("Hello from 3.8 Flash!"));
+
+    const models = await runFx(
+      ["models", "--json"],
+      { cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "google" }, timeoutMs: TIMEOUT },
+    );
+    expect(models.code).toBe(0);
+    expect(JSON.parse(models.stdout).ids).toContain("gemini-3.8-flash");
+
+    const ask = await runFx(
+      ["ask", "--provider", "google", "--model", "gemini-3.8-flash", "--no-save", "Say hello"],
+      { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+    );
+    expect(ask.code).toBe(0);
+    expect(ask.stdout).toContain("Hello from 3.8 Flash!");
+    expect(f.requests).toHaveLength(1);
+    expect(f.requests[0]!.body.model).toBe("gemini-3.8-flash");
+    expect(f.requests[0]!.body.generation_config?.thinking_level).toBeUndefined();
+  });
+
   test("streams text to stdout with required /v1beta/interactions headers and body shape", async () => {
     const f = createGeminiFixture(() => textTurnResponse("Hello from fake Gemini!"));
 
