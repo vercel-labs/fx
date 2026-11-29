@@ -1398,13 +1398,14 @@ test "scanSchemaSection fails with TooManyTypes on a row past its buffer and nam
     try std.testing.expectEqualStrings("Beta", failure.name);
 }
 
-test "scanSchemaSection fails with DefsNotObject when $defs is not an object, even with no rows" {
+test "scanSchemaSection fails with DefsNotObject when $defs is not an object, with rows or none" {
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"$defs\": []}", .{});
     defer parsed.deinit();
     const defs = field(parsed.value, "$defs") orelse return error.TestUnexpectedResult;
     var listed: [4][]const u8 = undefined;
     var failure: SchemaFailure = .{};
     try std.testing.expectError(error.DefsNotObject, scanSchemaSection("", defs, &listed, &failure));
+    try std.testing.expectError(error.DefsNotObject, scanSchemaSection("| `Alpha` | Meaning |\n", defs, &listed, &failure));
 }
 
 test "scanSchemaSection fails with UnknownType on a name that $defs does not define, and names it" {
