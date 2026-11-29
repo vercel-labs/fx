@@ -948,7 +948,7 @@ test "a provider compaction request rejected with 401 is sent once more with the
     }
 }
 
-test "the summary caller asks its Gateway stream which replies bind their reasoning, even one that writes no compaction block" {
+test "the summary caller asks its route's stream which replies bind their reasoning, even one that writes no compaction block" {
     const testing = std.testing;
     const Host = struct {
         fn stream(_: ?*anyopaque, _: Allocator, _: agent_stream_provider.ModelRequest) anyerror!agent_stream_provider.Result {

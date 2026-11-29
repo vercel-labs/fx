@@ -207,6 +207,78 @@ async function switchModel(terminal: InstanceType<typeof TmuxSession>, model: st
   await terminal.waitForStableComposer(10_000);
 }
 
+/** The turn the newest `TURN N` in a request names, or 0. */
+function turnOf(raw: string): number {
+  return Number([...raw.matchAll(/TURN (\d+)/g)].at(-1)?.[1] ?? 0);
+}
+
+/**
+ * A fake direct Google Gemini or Grok subscription route: a summary request
+ * gets notes, and every other request answers its turn. `env` points
+ * fx at it; the Grok login it reads goes in the profile `home` names.
+ */
+function startDirectRoute(route: "google" | "grok") {
+  const requests: string[] = [];
+  let replies = 0;
+  const reply = (raw: string) => {
+    if (raw.includes("You write compaction notes")) return "Turn 1\nIn between: none";
+    requests.push(raw);
+    return `Turn ${turnOf(raw)} done.`;
+  };
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (path === "/v1beta/models") return Response.json({ models: [{ name: "models/gemini-4-hydrogen", displayName: "Gemini 4 Hydrogen", inputTokenLimit: 400_000, outputTokenLimit: 8192, supportedGenerationMethods: ["generateContent"], thinking: true }] });
+      if (path === "/models") return Response.json({ data: [{ id: "grok-4.20", model: "grok-4.20", api_backend: "responses", context_window: 400_000, supports_reasoning_effort: false, reasoning_efforts: [] }] });
+      if (path === "/modalities") return Response.json({ models: [{ id: "grok-4.20", input_modalities: ["text"], output_modalities: ["text"] }] });
+      if (path === "/userinfo") return Response.json({ sub: "acct_direct_route" });
+      const text = reply(await request.text());
+      if (route === "grok") {
+        return new Response(
+          `data: ${JSON.stringify({ type: "response.output_text.delta", output_index: 0, delta: text })}\n\n` +
+            `data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", usage: { input_tokens: 40, output_tokens: 5 } } })}\n\n`,
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      replies += 1;
+      const id = `int_${replies}`;
+      const events: [string, unknown][] = [
+        ["interaction.created", { event_type: "interaction.created", interaction: { id, status: "in_progress", object: "interaction", model: "gemini-4-hydrogen" } }],
+        ["step.start", { event_type: "step.start", index: 0, step: { type: "model_output" } }],
+        ["step.delta", { event_type: "step.delta", index: 0, delta: { type: "text", text } }],
+        ["step.stop", { event_type: "step.stop", index: 0 }],
+        ["interaction.completed", { event_type: "interaction.completed", interaction: { id, status: "completed", usage: { total_input_tokens: 40, total_output_tokens: 5 } } }],
+        ["done", "[DONE]"],
+      ];
+      return new Response(events.map(([name, data]) => `event: ${name}\ndata: ${typeof data === "string" ? data : JSON.stringify(data)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  const base = `http://127.0.0.1:${server.port}`;
+  const env: Record<string, string> = route === "google"
+    ? { GEMINI_API_KEY: "AIza-fake-gemini-key-for-e2e-tests", FX_TEST_GEMINI_BASE_URL: base }
+    : {
+      FX_TEST_XAI_GROK_RESPONSES_URL: `${base}/responses`,
+      FX_TEST_XAI_GROK_MODELS_URL: `${base}/models`,
+      FX_TEST_XAI_GROK_MODALITIES_URL: `${base}/modalities`,
+      FX_TEST_GROK_TOKEN_URL: `${base}/token`,
+      FX_TEST_GROK_USERINFO_URL: `${base}/userinfo`,
+    };
+  return {
+    model: route === "google" ? "gemini-4-hydrogen" : "grok-4.20",
+    env,
+    /** Whether a turn's request on this route followed fx's summary. */
+    sentSummary: () => requests.some((raw) => raw.includes("<compacted_conversation>")),
+    stop: () => server.stop(true),
+  };
+}
+
+/** A Grok subscription login that stays fresh for the whole test. */
+function writeGrokLogin(home: string) {
+  writeFileSync(join(home, ".fx/grok-auth.json"), JSON.stringify({ version: 1, access_token: "grok-direct-route", refresh_token: "grok-refresh", expires_at_ms: Date.now() + 3_600_000, account_id: "acct_direct_route" }) + "\n", { mode: 0o600 });
+}
+
 function trace(root: string): string {
   return existsSync(join(root, "trace.log")) ? readFileSync(join(root, "trace.log"), "utf8") : "";
 }
@@ -474,6 +546,33 @@ describe("provider compaction", () => {
       expect(eighth.code).toBe(0);
     });
   }, 240_000);
+
+  for (const route of ["google", "grok"] as const) {
+    test(`a Gateway Claude turn after fx's summary on the direct ${route} route sends the kept Claude turns as Claude accepts them`, async () => {
+      // Gateway Claude turns 1 to 6, then the direct route, whose stream says
+      // which replies bind their reasoning for every model id it may hold.
+      // Its fx summary must keep none of the Claude turns, or Gateway Claude
+      // refuses their signatures after it.
+      const claude = "anthropic/claude-opus-4.6";
+      const models = [{ id: claude, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }];
+      const direct = startDirectRoute(route);
+      try {
+        await withSession(claude, { models }, async (session, { observed, edits }) => {
+          const { root, home, cwd, env, sessionId } = session;
+          if (route === "grok") writeGrokLogin(home);
+          const seventh = await ask({ ...env, ...direct.env, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId, "--provider", route, "--model", direct.model], "TURN 7 Continue.");
+          expect(seventh.code, seventh.stderr).toBe(0);
+          expect(direct.sentSummary()).toBe(true);
+          const eighth = await ask(env, cwd, root, "t8", ["--resume", sessionId, "--provider", "gateway", "--model", claude], "TURN 8 Continue.");
+          expect(edits).toEqual([]);
+          expect(eighth.code, eighth.stderr).toBe(0);
+          expect(isFxSummary(conversationOf(agentRequestFor(observed, 0, 8)!)[0]!)).toBe(true);
+        });
+      } finally {
+        direct.stop();
+      }
+    }, 240_000);
+  }
 
   test.skipIf(!tmuxAvailable())("a manual /compact on a model without provider compaction, then Claude, sends the kept Claude turns as Claude accepts them", async () => {
     const claude = FAMILIES.anthropic.model, gemini = "google/gemini-3-pro";

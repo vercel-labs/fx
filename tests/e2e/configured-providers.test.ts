@@ -1409,14 +1409,12 @@ describe.each(OTHER_PROTOCOLS)("custom connection on $protocol", ({ protocol, fa
   }, 45000);
 });
 
-// The bytes a real server sent, unedited (`fixtures/custom-endpoint-captures/`):
-// a tool call, then text, for each protocol.
 describe("fx's own summary on a connection whose model binds its reasoning", () => {
   // Claude signs its thinking for the exact messages it was written after.
   // The fake refuses a signed block sent after other messages, as Claude does,
-  // so no turn Claude signed may stay after fx's own summary unchanged.
-  test("an anthropic-messages connection keeps no turn whose thinking Claude signed after fx's summary", async () => {
-    const model = "claude-opus-4-6";
+  // so no turn Claude signed may stay after fx's own summary unchanged. Vertex,
+  // OpenRouter and the 1M context window name Claude 4.6 with a suffix.
+  for (const model of ["claude-opus-4-6", "claude-opus-4-6@20260115", "claude-opus-4-6:thinking", "claude-opus-4-6[1m]"]) test(`an anthropic-messages connection on ${model} keeps no turn whose thinking Claude signed after fx's summary`, async () => {
     const signature = /signature-t\d+/g;
     const firstPrefix = new Map<string, string>();
     const refused: string[] = [];
@@ -1469,6 +1467,8 @@ describe("fx's own summary on a connection whose model binds its reasoning", () 
   }, 240000);
 });
 
+// The bytes a real server sent, unedited (`fixtures/custom-endpoint-captures/`):
+// a tool call, then text, for each protocol.
 describe("replay: fx reads the replies a real local server sent", () => {
   const capture = (name: string) => new Response(readFileSync(join(REPO_ROOT, "tests/e2e/fixtures/custom-endpoint-captures", name)), { headers: { "content-type": "text/event-stream" } });
   test.each([

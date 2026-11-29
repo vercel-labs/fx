@@ -769,10 +769,11 @@ pub const Provider = struct {
     /// Whose own on-demand compaction writes `model`'s compaction block
     /// through this provider; null when none does.
     provider_compaction_fn: ?*const fn (model: []const u8) ?model_capabilities.ProviderCompaction = null,
-    /// A reply `model` wrote through this provider keeps its reasoning only
-    /// after the exact messages it was written after. Set it only where
-    /// `provider_compaction_fn` is not: a provider that writes a model's
-    /// compaction blocks binds that model's reasoning (`bindsReasoning`).
+    /// A reply `model` wrote keeps its reasoning only after the exact
+    /// messages it was written after, for any model whose replies a session
+    /// on this provider may hold. A provider that also sets
+    /// `provider_compaction_fn` answers true for every model whose
+    /// compaction blocks it writes; unset, `bindsReasoning` reads that policy.
     binds_reasoning_fn: ?*const fn (model: []const u8) bool = null,
     /// A reply's provider replay parts hold one compaction block.
     holds_compaction_block_fn: ?*const fn (alloc: Allocator, parts_json: []const u8) bool = null,
