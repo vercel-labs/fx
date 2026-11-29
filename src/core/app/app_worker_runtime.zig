@@ -1050,20 +1050,13 @@ pub fn Runtime(comptime App: type) type {
             app.writeProgramStatus(report);
         }
 
-        /// The action that waits for approval, with the prompt's choices.
         fn permissionMessage(agent: *const AppAgent, message: *program_status.MessageBuilder) []const u8 {
             const owned = if (agent.approval_prompt.request) |*request| request else return "";
-            const request = owned.view();
-            approval_ui.addProgramStatusChoices(request, message);
-            return message.finish(null, request.label);
+            return approval_ui.programStatusMessage(owned.view(), message);
         }
 
-        /// The question on screen, with its place in the batch and its choices.
         fn questionMessage(agent: *const AppAgent, message: *program_status.MessageBuilder) []const u8 {
-            const projection = agent.question_prompt.projection() orelse return "";
-            const entry = projection.current_entry orelse return "";
-            for (entry.options) |option| message.addChoice(option.label, option.is_freeform_slot);
-            return message.finish(.{ .number = projection.current_index + 1, .count = projection.entry_count }, entry.question);
+            return program_status.questionMessage(agent.question_prompt.projection() orelse return "", message);
         }
 
         /// A turn began with `author`'s prompt.
@@ -1691,7 +1684,7 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                         try handlers.error_text(handlers.ctx, notice);
                     },
-                    .restore_failed_prompt => |prompt| try restoreFailedPrompt(app, prompt),
+                    .restore_failed_prompt => |prompt| try restoreFailedPrompt(app, agent, prompt),
                 }
             }
 
@@ -1701,7 +1694,11 @@ pub fn Runtime(comptime App: type) type {
 
         /// Puts a failed prompt back into an empty composer. A draft typed
         /// while the turn retried stays, and the prompt is not restored.
-        fn restoreFailedPrompt(app: *App, prompt: []const u8) !void {
+        fn restoreFailedPrompt(app: *App, agent: *AppAgent, prompt: []const u8) !void {
+            // The composer and its menus belong to the agent on screen. A
+            // hidden agent's prompt goes back to the draft that agent keeps
+            // until it is on screen again.
+            if (offScreen(app, agent)) return restoreHiddenFailedPrompt(app, agent, prompt);
             if (giveBackBorrowedComposer(app)) app.shell.render_requests.request(.footer);
             if (app.input_runtime.edit_state.input.items.len > 0) {
                 debug_trace.logf("worker", "event=restore_failed_prompt_skipped reason=composer_occupied", .{});
@@ -1709,6 +1706,22 @@ pub fn Runtime(comptime App: type) type {
             }
             try app.input_runtime.textReplacementState().replace(app.alloc, prompt);
             app.shell.render_requests.request(.footer);
+        }
+
+        /// Puts a hidden agent's failed prompt into the draft it keeps off
+        /// screen, unless that draft already holds something.
+        fn restoreHiddenFailedPrompt(app: *App, agent: *AppAgent, prompt: []const u8) !void {
+            if (comptime !@hasField(App, "agent_on_screen")) return;
+            const draft = app_agents_runtime.Runtime(App).hiddenDraftOf(app, agent) orelse {
+                debug_trace.logf("input", "event=restore_failed_prompt_skipped reason=no_hidden_draft", .{});
+                return;
+            };
+            if (draft.hasDraft() or draft.entities.image_tokens.items.len > 0 or draft.entities.pasted_blocks.items.len > 0) {
+                debug_trace.logf("input", "event=restore_failed_prompt_skipped reason=hidden_draft_occupied", .{});
+                return;
+            }
+            try draft.edit.setText(app.alloc, prompt);
+            debug_trace.logf("input", "event=restore_failed_prompt_kept_with_hidden_agent prompt_bytes={d}", .{prompt.len});
         }
 
         /// Closes every menu that holds the composer as its query, as Esc

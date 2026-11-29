@@ -9,12 +9,13 @@ const std = @import("std");
 const display_width = @import("../../core/shared/display_width.zig");
 const compaction_activity = @import("../../core/output/compaction_activity.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const question_prompt = @import("../../core/agent/question_prompt.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const types = @import("../../core/shared/types.zig");
 
 /// Removes every record on the terminal, not only fx's. fx reports on the
-/// root record while it owns the terminal, and writes this when it exits or
-/// suspends.
+/// root record and on one record for each subagent while it owns the
+/// terminal, and writes this when it exits or suspends.
 pub const clear_sequence = prefix ++ "state=clear" ++ terminator;
 
 const prefix = "\x1b]7501;";
@@ -30,10 +31,18 @@ const max_report_bytes = prefix.len +
     "state=blocked:kind=permission:app=".len + app_name.len + ":msg=".len +
     base64.calcSize(max_message_bytes) + terminator.len;
 const cut_marker = "...";
+const protocol_max_title_bytes = 192;
+const protocol_max_id_segment_bytes = 32;
+const subagent_id_prefix = "subagent/";
+const max_subagent_report_bytes = prefix.len +
+    "state=blocked:kind=permission:id=".len + subagent_id_prefix.len + protocol_max_id_segment_bytes +
+    ":app=".len + app_name.len + ":title=".len + base64.calcSize(protocol_max_title_bytes) +
+    ":msg=".len + base64.calcSize(max_message_bytes) + terminator.len;
 
 comptime {
     std.debug.assert(base64.calcSize(max_message_bytes) <= protocol_max_encoded_message_bytes);
     std.debug.assert(max_report_bytes <= protocol_max_report_bytes);
+    std.debug.assert(max_subagent_report_bytes <= protocol_max_report_bytes);
 }
 
 const BlockedKind = enum { permission, question };
@@ -142,6 +151,88 @@ pub const Reporter = struct {
     }
 };
 
+pub const SubagentReportBuffer = [max_subagent_report_bytes]u8;
+
+/// Terminals keep at least 64 records and drop the one updated least
+/// recently to make room, so fx holds at most 63 subagent records and the
+/// root record is never the one dropped.
+pub const max_subagent_records = 63;
+
+/// A subagent's own record, `id=subagent/<session id>`, beside the root
+/// record, which follows the agent on screen. The id is flat, because
+/// clearing a parent id would clear its children's records too. Owned by
+/// the UI thread.
+pub const SubagentRecord = struct {
+    /// The last report written, so unchanged activity is not written again;
+    /// null while the terminal holds no record for the subagent.
+    last_hash: ?u64 = null,
+
+    /// Returns the report to write when `activity` changes the record: the
+    /// subagent's state while it works or waits on the user, and a clear
+    /// once it does neither (`settled`). `id` and `title` are the
+    /// subagent's session id and its name; an id that is not a valid record
+    /// id segment gets no record. The slice borrows `buffer`.
+    pub fn update(
+        self: *SubagentRecord,
+        buffer: *SubagentReportBuffer,
+        id: []const u8,
+        title: []const u8,
+        activity: Activity,
+    ) ?[]const u8 {
+        if (activity == .settled) return self.clear(buffer, id);
+        if (!validIdSegment(id)) return null;
+        // A working report changes only with the title, so the main loop
+        // finds an unchanged one without encoding it on every pass.
+        const working_key: ?u64 = if (activity == .working) std.hash.Wyhash.hash(working_report_seed, title) else null;
+        if (working_key != null and self.last_hash == working_key) return null;
+        var writer: std.Io.Writer = .fixed(buffer);
+        // `max_subagent_report_bytes` holds the largest report.
+        writeRecord(&writer, activity, .idle, .{ .id = id, .title = title }) catch unreachable;
+        const report = writer.buffered();
+        const hash = working_key orelse std.hash.Wyhash.hash(0, report);
+        if (self.last_hash == hash) return null;
+        self.last_hash = hash;
+        return report;
+    }
+
+    /// Returns the clear for a record the terminal still holds, such as when
+    /// the subagent is closed; null when it holds none.
+    pub fn clear(self: *SubagentRecord, buffer: *SubagentReportBuffer, id: []const u8) ?[]const u8 {
+        if (self.last_hash == null or !validIdSegment(id)) return null;
+        self.last_hash = null;
+        var writer: std.Io.Writer = .fixed(buffer);
+        writer.print(prefix ++ "state=clear:id=" ++ subagent_id_prefix ++ "{s}" ++ terminator, .{id}) catch unreachable; // A valid id fits.
+        return writer.buffered();
+    }
+
+    /// The terminal dropped every record, as when fx suspends, so the next
+    /// report is written even when it matches the last one.
+    pub fn invalidate(self: *SubagentRecord) void {
+        self.last_hash = null;
+    }
+};
+
+/// Keeps the key of a working report apart from the hash of a blocked one.
+const working_report_seed = 1;
+
+/// The protocol's id segment: 1 to 32 bytes of `[A-Za-z0-9_.+-]`.
+fn validIdSegment(id: []const u8) bool {
+    if (id.len == 0 or id.len > protocol_max_id_segment_bytes) return false;
+    for (id) |byte| switch (byte) {
+        'A'...'Z', 'a'...'z', '0'...'9', '_', '.', '+', '-' => {},
+        else => return false,
+    };
+    return true;
+}
+
+/// The question on screen of a question prompt's `projection`, with its
+/// place in the batch and its choices, in `message`'s form.
+pub fn questionMessage(projection: question_prompt.Projection, message: *MessageBuilder) []const u8 {
+    const entry = projection.current_entry orelse return "";
+    for (entry.options) |option| message.addChoice(option.label, option.is_freeform_slot);
+    return message.finish(.{ .number = projection.current_index + 1, .count = projection.entry_count }, entry.question);
+}
+
 /// Returns null when the report does not fit `max_report_bytes`.
 fn encode(buffer: *[max_report_bytes]u8, activity: Activity, settled: Settled) ?[]const u8 {
     var writer: std.Io.Writer = .fixed(buffer);
@@ -150,17 +241,36 @@ fn encode(buffer: *[max_report_bytes]u8, activity: Activity, settled: Settled) ?
 }
 
 fn writeReport(w: *std.Io.Writer, activity: Activity, settled: Settled) std.Io.Writer.Error!void {
+    return writeRecord(w, activity, settled, null);
+}
+
+/// A subagent's record: its id under `subagent/` and its untrusted title.
+const SubagentLabel = struct { id: []const u8, title: []const u8 };
+
+/// Writes the root record's report, or `subagent`'s record's when given.
+fn writeRecord(w: *std.Io.Writer, activity: Activity, settled: Settled, subagent: ?SubagentLabel) std.Io.Writer.Error!void {
     try w.writeAll(prefix ++ "state=");
     switch (activity) {
         .blocked => |blocked| try w.print("blocked:kind={s}", .{@tagName(blocked.kind)}),
         .working => try w.writeAll("working"),
         .settled => try w.writeAll(@tagName(settled)),
     }
-    // Each report replaces its record, so every report repeats `app`.
+    if (subagent) |label| try w.print(":id=" ++ subagent_id_prefix ++ "{s}", .{label.id});
+    // Each report replaces its record, so every report repeats `app` and
+    // `title`.
     try w.writeAll(":app=" ++ app_name);
+    if (subagent) |label| {
+        var title_buffer: [protocol_max_title_bytes]u8 = undefined;
+        const title = oneLine(label.title, &title_buffer);
+        if (title.len > 0) {
+            var encoded: [base64.calcSize(protocol_max_title_bytes)]u8 = undefined;
+            try w.writeAll(":title=");
+            try w.writeAll(base64.encode(&encoded, title));
+        }
+    }
     if (activity == .blocked) {
         var message_buffer: [max_message_bytes]u8 = undefined;
-        const message = oneLineMessage(activity.blocked.message, &message_buffer);
+        const message = oneLine(activity.blocked.message, &message_buffer);
         if (message.len > 0) {
             var encoded: [base64.calcSize(max_message_bytes)]u8 = undefined;
             try w.writeAll(":msg=");
@@ -249,10 +359,10 @@ pub const MessageBuilder = struct {
     }
 };
 
-/// Terminals discard a report whose message contains a control character, so
-/// whitespace and control runs collapse to one space and invalid UTF-8 is
-/// dropped. Long text ends with "..." within `max_message_bytes`.
-fn oneLineMessage(raw: []const u8, buffer: *[max_message_bytes]u8) []const u8 {
+/// Terminals discard a report whose message or title contains a control
+/// character, so whitespace and control runs collapse to one space and
+/// invalid UTF-8 is dropped. Long text ends with "..." within `buffer`.
+fn oneLine(raw: []const u8, buffer: []u8) []const u8 {
     const cleaned = appendOneLine(buffer, 0, raw);
     return buffer[0..if (cleaned.complete) cleaned.len else endWithMarker(buffer, cleaned.len)];
 }
@@ -563,6 +673,87 @@ test "program status shortens a long question first so its choices stay whole" {
     const report = reporter.update(.{ .blocked = .{ .kind = .question, .message = cut } }).?;
     try std.testing.expectEqualStrings(cut, try decodedMessage(report, &decoded));
     try std.testing.expect(report.len <= protocol_max_report_bytes);
+}
+
+fn expectSubagentReport(record: *SubagentRecord, id: []const u8, title: []const u8, activity: Activity, expected: []const u8) !void {
+    var buffer: SubagentReportBuffer = undefined;
+    const report = record.update(&buffer, id, title, activity) orelse return error.TestExpectedReport;
+    try std.testing.expectEqualStrings(expected, report);
+}
+
+test "program status reports a subagent in its own record until its work ends" {
+    var record = SubagentRecord{};
+    var buffer: SubagentReportBuffer = undefined;
+    // A subagent that has done nothing has no record to clear.
+    try std.testing.expect(record.update(&buffer, "Ab3_x-9.zQ+w", "reviewer", .settled) == null);
+
+    // "reviewer" is cmV2aWV3ZXI=.
+    try expectSubagentReport(&record, "Ab3_x-9.zQ+w", "reviewer", .working, "\x1b]7501;state=working:id=subagent/Ab3_x-9.zQ+w:app=fx:title=cmV2aWV3ZXI=\x1b\\");
+    try std.testing.expect(record.update(&buffer, "Ab3_x-9.zQ+w", "reviewer", .working) == null);
+    // A subagent named after its first run gets its name as the new title.
+    // "lead" is bGVhZA==.
+    try expectSubagentReport(&record, "Ab3_x-9.zQ+w", "lead", .working, "\x1b]7501;state=working:id=subagent/Ab3_x-9.zQ+w:app=fx:title=bGVhZA==\x1b\\");
+    try expectSubagentReport(&record, "Ab3_x-9.zQ+w", "reviewer", .working, "\x1b]7501;state=working:id=subagent/Ab3_x-9.zQ+w:app=fx:title=cmV2aWV3ZXI=\x1b\\");
+    try expectSubagentReport(
+        &record,
+        "Ab3_x-9.zQ+w",
+        "reviewer",
+        .{ .blocked = .{ .kind = .question, .message = "Q1 of 1: Ship? [1] Yes" } },
+        "\x1b]7501;state=blocked:kind=question:id=subagent/Ab3_x-9.zQ+w:app=fx:title=cmV2aWV3ZXI=:msg=UTEgb2YgMTogU2hpcD8gWzFdIFllcw==\x1b\\",
+    );
+    try expectSubagentReport(&record, "Ab3_x-9.zQ+w", "reviewer", .working, "\x1b]7501;state=working:id=subagent/Ab3_x-9.zQ+w:app=fx:title=cmV2aWV3ZXI=\x1b\\");
+    try expectSubagentReport(&record, "Ab3_x-9.zQ+w", "reviewer", .settled, "\x1b]7501;state=clear:id=subagent/Ab3_x-9.zQ+w\x1b\\");
+    try std.testing.expect(record.update(&buffer, "Ab3_x-9.zQ+w", "reviewer", .settled) == null);
+
+    // Closing a subagent clears a record the terminal holds, once.
+    try std.testing.expect(record.clear(&buffer, "Ab3_x-9.zQ+w") == null);
+    _ = record.update(&buffer, "Ab3_x-9.zQ+w", "reviewer", .working).?;
+    try std.testing.expectEqualStrings("\x1b]7501;state=clear:id=subagent/Ab3_x-9.zQ+w\x1b\\", record.clear(&buffer, "Ab3_x-9.zQ+w").?);
+    try std.testing.expect(record.clear(&buffer, "Ab3_x-9.zQ+w") == null);
+
+    // After the terminal dropped every record, the same state is sent again.
+    _ = record.update(&buffer, "Ab3_x-9.zQ+w", "reviewer", .working).?;
+    record.invalidate();
+    try std.testing.expect(record.update(&buffer, "Ab3_x-9.zQ+w", "reviewer", .working) != null);
+}
+
+test "program status gives no record to an id the protocol does not allow" {
+    var buffer: SubagentReportBuffer = undefined;
+    for ([_][]const u8{ "", "a/b", "has space", "x:y", "é", text_utils.repeat("a", 33) }) |id| {
+        var record = SubagentRecord{};
+        try std.testing.expect(record.update(&buffer, id, "reviewer", .working) == null);
+        try std.testing.expect(record.clear(&buffer, id) == null);
+    }
+    var record = SubagentRecord{};
+    try std.testing.expect(record.update(&buffer, text_utils.repeat("a", 32), "reviewer", .working) != null);
+}
+
+test "program status subagent titles and messages stay within the protocol's limits" {
+    var record = SubagentRecord{};
+    var buffer: SubagentReportBuffer = undefined;
+    var decoded: [max_message_bytes]u8 = undefined;
+    const id = text_utils.repeat("z", 32);
+    const report = record.update(&buffer, id, "a\nb\x1b]2;t\x07" ++ text_utils.repeat("é", 200), .{ .blocked = .{
+        .kind = .permission,
+        .message = text_utils.repeat("ü", 2000),
+    } }).?;
+    try std.testing.expect(report.len <= protocol_max_report_bytes);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, report, "\x1b"));
+
+    const title_start = std.mem.find(u8, report, ":title=").? + ":title=".len;
+    const title_end = std.mem.find(u8, report, ":msg=").?;
+    const decoder = std.base64.standard.Decoder;
+    const title_len = try decoder.calcSizeForSlice(report[title_start..title_end]);
+    try decoder.decode(decoded[0..title_len], report[title_start..title_end]);
+    const title = decoded[0..title_len];
+    try std.testing.expect(title.len <= protocol_max_title_bytes);
+    try std.testing.expect(std.mem.startsWith(u8, title, "a b ]2;t é"));
+    try std.testing.expect(std.mem.endsWith(u8, title, "..."));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(title));
+
+    const message = try decodedMessage(report, &decoded);
+    try std.testing.expect(message.len <= protocol_max_message_bytes);
+    try std.testing.expect(std.mem.endsWith(u8, message, "..."));
 }
 
 test "program status clear removes every record" {

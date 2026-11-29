@@ -17,8 +17,6 @@ pub const EndpointError = error{
     EndpointNoHost,
     /// Neither https nor http.
     EndpointScheme,
-    /// Plain http to localhost, 127.0.0.1 or [::1] with no port.
-    EndpointNeedsPort,
 };
 
 pub const HeaderError = error{
@@ -45,7 +43,6 @@ pub fn validateEndpoint(url: []const u8) EndpointError!void {
     {
         return error.InsecureEndpoint;
     }
-    if (uri.port == null) return error.EndpointNeedsPort;
 }
 
 /// An `oauth.resource`: an endpoint `validateEndpoint` takes, whose host and
@@ -132,16 +129,24 @@ fn isReservedHeader(name: []const u8) bool {
     return name.len >= prefix.len and std.ascii.eqlIgnoreCase(name[0..prefix.len], prefix);
 }
 
-test "MCP endpoint policy accepts HTTPS and explicit loopback HTTP" {
+test "MCP endpoint policy accepts HTTPS and loopback HTTP, with or without a port" {
     try validateEndpoint("https://mcp.example.com/rpc?workspace=one");
     try validateEndpoint("http://localhost:4321/mcp");
     try validateEndpoint("http://127.0.0.1:4321/mcp");
     try validateEndpoint("http://[::1]:4321/mcp");
+    try validateEndpoint("http://localhost/mcp");
+    try validateEndpoint("http://127.0.0.1/mcp");
+    try validateEndpoint("http://[::1]/mcp");
 
     try std.testing.expectError(error.InsecureEndpoint, validateEndpoint("http://example.com/mcp"));
-    try std.testing.expectError(error.EndpointNeedsPort, validateEndpoint("http://localhost/mcp"));
     try std.testing.expectError(error.EndpointHasCredentials, validateEndpoint("https://user@example.com/mcp"));
     try std.testing.expectError(error.EndpointHasFragment, validateEndpoint("https://example.com/mcp#fragment"));
+}
+
+test "plain http to a public host is InsecureEndpoint, with or without a port" {
+    try std.testing.expectError(error.InsecureEndpoint, validateEndpoint("http://example.com/mcp"));
+    try std.testing.expectError(error.InsecureEndpoint, validateEndpoint("http://example.com:80/mcp"));
+    try std.testing.expectError(error.InsecureEndpoint, validateEndpoint("http://192.168.1.10/mcp"));
 }
 
 test "MCP endpoint policy names why it refuses a URL, and accepts what it did" {
@@ -150,9 +155,6 @@ test "MCP endpoint policy names why it refuses a URL, and accepts what it did" {
         .{ .url = "http://example.com:8080/mcp", .why = error.InsecureEndpoint },
         .{ .url = "http://localhost.:8080/mcp", .why = error.InsecureEndpoint },
         .{ .url = "http://127.0.0.2:8080/mcp", .why = error.InsecureEndpoint },
-        .{ .url = "http://localhost/mcp", .why = error.EndpointNeedsPort },
-        .{ .url = "http://127.0.0.1/mcp", .why = error.EndpointNeedsPort },
-        .{ .url = "http://[::1]/mcp", .why = error.EndpointNeedsPort },
         .{ .url = "https://u:p@x.example/mcp", .why = error.EndpointHasCredentials },
         .{ .url = "https://x.example/mcp#part", .why = error.EndpointHasFragment },
         .{ .url = "https:///mcp", .why = error.EndpointNoHost },
@@ -169,7 +171,7 @@ test "an OAuth resource and client metadata URL follow fx's URL rules" {
     try validateOAuthResource("https://api.example.com/mcp?tenant=one");
     try validateOAuthResource("http://localhost:9876/mcp");
     try std.testing.expectError(error.InvalidOAuthResource, validateOAuthResource("http://api.example.com/mcp"));
-    try std.testing.expectError(error.InvalidOAuthResource, validateOAuthResource("http://localhost/mcp"));
+    try validateOAuthResource("http://localhost/mcp");
     try std.testing.expectError(error.InvalidOAuthResource, validateOAuthResource("https://user@api.example.com/mcp"));
     try std.testing.expectError(error.InvalidOAuthResource, validateOAuthResource("https://api.example.com/mcp#part"));
 
