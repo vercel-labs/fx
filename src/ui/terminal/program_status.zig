@@ -29,7 +29,8 @@ const base64 = std.base64.standard.Encoder;
 const max_report_bytes = prefix.len +
     "state=blocked:kind=permission:app=".len + app_name.len + ":msg=".len +
     base64.calcSize(max_message_bytes) + terminator.len;
-const cut_marker = "...";
+/// Ends text that was cut to fit.
+pub const cut_marker = "...";
 
 comptime {
     std.debug.assert(base64.calcSize(max_message_bytes) <= protocol_max_encoded_message_bytes);
