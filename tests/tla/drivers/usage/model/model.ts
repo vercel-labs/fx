@@ -12,7 +12,7 @@
 import { closeSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
-import { TLA_ROOT, outDir, tlcToolchain } from "../../lib/tlc";
+import { TLA_ROOT, outDir, summaryCountsOf, tlcToolchain } from "../../lib/tlc";
 
 export const here = import.meta.dirname;
 const tlaDir = join(TLA_ROOT, "usage");
@@ -144,14 +144,15 @@ export async function runChecks(outDir: string, only?: RegExp): Promise<CheckRes
     }
     const work = join(outDir, check.label);
     const run = await runTlc(work, check.config, moduleText);
-    const distinct = /([\d,]+) distinct states found, 0 states left/.exec(run.output)?.[1];
+    const counts = summaryCountsOf(run.output);
+    const distinct = counts?.left === 0 ? counts.distinct : undefined;
     const violated = /(?:Invariant|Action property|Temporal properties?) (\w+) (?:is|are) violated/.exec(run.output)?.[1];
     const completed = run.output.includes("Model checking completed. No error has been found.");
     const verdict: CheckResult["verdict"] = completed && run.exit === 0
       ? "PASS"
       : violated && check.mutant ? "CAUGHT" : violated ? "FINDING" : "ERROR";
     results.push({
-      ...check, exit: run.exit, seconds: run.seconds, distinct: distinct ? Number(distinct.replaceAll(",", "")) : undefined,
+      ...check, exit: run.exit, seconds: run.seconds, distinct,
       violated, verdict, log: run.log,
       passed: verdict === check.expect && (check.names === undefined || violated === check.names),
       modelSha256: createHash("sha256").update(moduleText).digest("hex"),
