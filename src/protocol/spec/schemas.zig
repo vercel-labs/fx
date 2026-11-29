@@ -434,9 +434,12 @@ test "sh-fx.md calls the list-changed hint a notification" {
 test "the List changes section says rewinds and forks are left out of its model" {
     const list_changes = std.mem.find(u8, fx_spec.bytes, "#### List changes") orelse return error.TestUnexpectedResult;
     const rest = fx_spec.bytes[list_changes..];
-    const at = std.mem.find(u8, rest, "The model leaves out these parts of this section:") orelse return error.TestUnexpectedResult;
-    const end = std.mem.find(u8, rest[at..], "\n\n") orelse rest.len - at;
-    try std.testing.expect(std.mem.find(u8, rest[at .. at + end], "rewinds and forks") != null);
+    const next_h3 = std.mem.find(u8, rest, "\n### ") orelse rest.len;
+    const next_h4 = std.mem.find(u8, rest, "\n#### ") orelse rest.len;
+    const list_changes_text = rest[0..@min(next_h3, next_h4)];
+    const at = std.mem.find(u8, list_changes_text, "The model leaves out these parts of this section:") orelse return error.TestUnexpectedResult;
+    const end = std.mem.find(u8, list_changes_text[at..], "\n\n") orelse list_changes_text.len - at;
+    try std.testing.expect(std.mem.find(u8, list_changes_text[at .. at + end], "rewinds and forks") != null);
 }
 
 test "sh-fx.md says the history_replaced message is a notification with no id and no reply" {
