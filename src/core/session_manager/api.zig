@@ -900,6 +900,15 @@ const boundary_tests = struct {
         try std.testing.expectEqualStrings("std", unterminated.import);
     }
 
+    test "boundary scanner reads a call over several lines" {
+        const over_lines = firstViolation("const x = @import(\n    // the path\n    \"../fx/src/main.zig\",\n);") orelse
+            return error.TestExpectedViolation;
+        try std.testing.expectEqualStrings("../fx/src/main.zig", over_lines.import);
+        const spaced = firstViolation("const z = @import ( \"zero\" );") orelse return error.TestExpectedViolation;
+        try std.testing.expectEqualStrings("zero", spaced.import);
+        try std.testing.expectEqual(@as(?Violation, null), firstViolation("const log = @import(\n    \"log.zig\",\n);"));
+    }
+
     test "every file under src stays inside the boundary" {
         const io = std.testing.io;
         const gpa = std.testing.allocator;
