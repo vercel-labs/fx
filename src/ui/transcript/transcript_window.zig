@@ -581,15 +581,78 @@ test "resume holds the log's last cycle and reprints it" {
 }
 
 /// The path of the first `@import` call in `source` that does not import
-/// std, as written.
+/// std, as written. Calls are read as scripts/zig_imports.py reads them: also
+/// one over several lines or with comments between its tokens, with its path
+/// decoded, and never an `@import` in a `//` comment, a `\\` line, or a
+/// string or char literal.
 fn firstImportOtherThanStd(source: []const u8) ?[]const u8 {
-    var lines = std.mem.splitScalar(u8, source, '\n');
-    while (lines.next()) |line| {
-        const at = std.mem.find(u8, line, "@import(\"") orelse continue;
-        if (std.mem.find(u8, line, "@embedFile") != null) continue;
-        if (!std.mem.startsWith(u8, line[at..], "@import(\"std\")")) return line[at + "@import(\"".len ..];
+    const builtin_name = "@import";
+    var at: usize = 0;
+    while (at < source.len) {
+        switch (source[at]) {
+            '/', '\\' => if (at + 1 < source.len and source[at + 1] == source[at]) {
+                at = std.mem.findScalarPos(u8, source, at, '\n') orelse source.len;
+                continue;
+            },
+            '"', '\'' => {
+                at = literalEnd(source, at);
+                continue;
+            },
+            '@' => if (std.mem.startsWith(u8, source[at..], builtin_name)) {
+                at += builtin_name.len;
+                const open = skipSpace(source, at);
+                if (open == source.len or source[open] != '(') continue;
+                const quote = skipSpace(source, open + 1);
+                if (quote == source.len or source[quote] != '"') continue;
+                at = literalEnd(source, quote);
+                const literal = source[quote..at];
+                if (!decodesToStd(literal)) return std.mem.trimEnd(u8, literal[1..], "\"");
+                continue;
+            },
+            else => {},
+        }
+        at += 1;
     }
     return null;
+}
+
+/// The index just past the string or char literal that starts at `start`, or
+/// of the new line that ends it when it has no closing quote, as Zig's
+/// tokenizer ends it.
+fn literalEnd(source: []const u8, start: usize) usize {
+    const quote = source[start];
+    var at = start + 1;
+    while (at < source.len) : (at += 1) {
+        if (source[at] == '\n') return at;
+        if (source[at] == quote) return at + 1;
+        if (source[at] == '\\' and at + 1 < source.len and source[at + 1] != '\n') at += 1;
+    }
+    return source.len;
+}
+
+/// The index of the first byte at or after `start` that is neither space nor
+/// in a `//` comment, or `source.len`.
+fn skipSpace(source: []const u8, start: usize) usize {
+    var at = start;
+    while (at < source.len) {
+        switch (source[at]) {
+            ' ', '\t', '\r', '\n' => at += 1,
+            '/' => {
+                if (at + 1 == source.len or source[at + 1] != '/') return at;
+                at = std.mem.findScalarPos(u8, source, at, '\n') orelse source.len;
+            },
+            else => return at,
+        }
+    }
+    return at;
+}
+
+/// Whether the string literal `literal`, with its quotes, decodes to `std`.
+fn decodesToStd(literal: []const u8) bool {
+    var decoded: [3]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&decoded);
+    const result = std.zig.string_literal.parseWrite(&writer, literal) catch return false;
+    return result == .success and std.mem.eql(u8, writer.buffered(), "std");
 }
 
 test "the core imports only std" {
