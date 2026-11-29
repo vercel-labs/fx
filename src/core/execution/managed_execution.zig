@@ -722,7 +722,7 @@ const Entry = struct {
             self.finalizeReplayLocked();
             self.error_name = @errorName(err);
             if (err == error.TimeoutExpired) self.host_note = timeoutNote(self.placement, self.timeout_ms);
-            self.state = state_for_worker_error(err, self.state == .stopping);
+            self.state = state_for_worker_error(err, self.state);
             debug_trace.logf(
                 "core",
                 "managed execution worker failed boundary=worker_route execution_id={s} err={s} state={s}",
@@ -2231,35 +2231,37 @@ fn statusFromResult(
     return .finished;
 }
 
+/// The state a worker error ends the entry in, from the state it was in.
 /// `CancelledBeforeExecution` comes only before the script reaches a shell,
-/// so when a requested stop caused it, the command surely ended. A plain
-/// `Cancelled` can come after the command started, so its end is unknown.
-fn state_for_worker_error(err: anyerror, stop_requested: bool) contract.State {
+/// so when a requested stop (`.stopping`) caused it, the command surely ended.
+/// A plain `Cancelled` can come after the command started, so its end is
+/// unknown.
+fn state_for_worker_error(err: anyerror, current: contract.State) contract.State {
     if (err == error.TimeoutExpired) return .{ .stopped = null };
-    if (err == error.CancelledBeforeExecution and stop_requested) return .{ .stopped = null };
+    if (err == error.CancelledBeforeExecution and current == .stopping) return .{ .stopped = null };
     return .lost;
 }
 
 test "worker errors do not turn ambiguous cancellation into success" {
     try std.testing.expectEqual(
         contract.State.lost,
-        state_for_worker_error(error.Cancelled, true),
+        state_for_worker_error(error.Cancelled, .stopping),
     );
     try std.testing.expectEqual(
         contract.State{ .stopped = null },
-        state_for_worker_error(error.TimeoutExpired, false),
+        state_for_worker_error(error.TimeoutExpired, .running),
     );
     try std.testing.expectEqual(
         contract.State.lost,
-        state_for_worker_error(error.Unexpected, true),
+        state_for_worker_error(error.Unexpected, .stopping),
     );
     try std.testing.expectEqual(
         contract.State{ .stopped = null },
-        state_for_worker_error(error.CancelledBeforeExecution, true),
+        state_for_worker_error(error.CancelledBeforeExecution, .stopping),
     );
     try std.testing.expectEqual(
         contract.State.lost,
-        state_for_worker_error(error.CancelledBeforeExecution, false),
+        state_for_worker_error(error.CancelledBeforeExecution, .running),
     );
 }
 
@@ -2312,7 +2314,7 @@ fn admitBehindClosedGate(runtime: *Runtime, route: GatedRoute) !*Entry {
     return entry;
 }
 
-fn expectStopBeforeStartReportsStopped(route: GatedRoute, force: bool) !void {
+fn expectStopBeforeStartReportsStopped(route: GatedRoute, mode: Runtime.StopMode) !void {
     const alloc = std.testing.allocator;
     var runtime = Runtime.init(alloc);
     defer runtime.deinit();
@@ -2320,7 +2322,7 @@ fn expectStopBeforeStartReportsStopped(route: GatedRoute, force: bool) !void {
 
     // A zero settle ceiling requests the stop and returns at once, while the
     // worker still waits at the gate. That unsettled answer is not under test.
-    var requested = try runtime.stop_with_ceiling(alloc, gated_execution_id, force, 0);
+    var requested = try runtime.stop_with_ceiling(alloc, gated_execution_id, mode == .force, 0);
     defer requested.deinit(alloc);
     try runtime.commitDelivery(requested.snapshot.execution_id, requested.reservation_id);
     entry.start_gate.set(io_mod.getIo());
@@ -2335,17 +2337,17 @@ fn expectStopBeforeStartReportsStopped(route: GatedRoute, force: bool) !void {
 
 test "a force stop that lands before its command starts reports it stopped" {
     if (comptime builtin.target.os.tag == .wasi) return;
-    try expectStopBeforeStartReportsStopped(.shell, true);
+    try expectStopBeforeStartReportsStopped(.shell, .force);
 }
 
 test "a cooperative stop that lands before its command starts reports it stopped" {
     if (comptime builtin.target.os.tag == .wasi) return;
-    try expectStopBeforeStartReportsStopped(.shell, false);
+    try expectStopBeforeStartReportsStopped(.shell, .cooperative);
 }
 
 test "a stop that lands before a direct command starts reports it stopped" {
     if (comptime builtin.target.os.tag == .wasi) return;
-    try expectStopBeforeStartReportsStopped(.direct, true);
+    try expectStopBeforeStartReportsStopped(.direct, .force);
 }
 
 fn expectNoStopCancelBeforeStartLeavesLost(route: GatedRoute) !void {
