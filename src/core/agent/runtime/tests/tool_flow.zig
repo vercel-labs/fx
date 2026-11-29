@@ -8343,9 +8343,9 @@ test "a question's result is the user's answer, also when toolbox ran it" {
     const question = "{\"questions\":[{\"question\":\"Choose next step?\",\"options\":[{\"label\":\"Run tests\"},{\"label\":\"Stop\"}]}]}";
     var answering: User = .{ .answer = "Run tests" };
     var cancelling: User = .{ .answer = null };
-    const answered = try ask_user_question.executeWithRequester(arena, question, .{ .ctx = &answering, .response_alloc = arena, .request = User.request });
-    const cancelled = try ask_user_question.executeWithRequester(arena, question, .{ .ctx = &cancelling, .response_alloc = arena, .request = User.request });
-    const invalid = try ask_user_question.executeWithRequester(arena, "{\"questions\":", .{ .ctx = &answering, .response_alloc = arena, .request = User.request });
+    const answered = try ask_user_question.executeWithRequester(arena, arena, question, .{ .ctx = &answering, .response_alloc = arena, .request = User.request });
+    const cancelled = try ask_user_question.executeWithRequester(arena, arena, question, .{ .ctx = &cancelling, .response_alloc = arena, .request = User.request });
+    const invalid = try ask_user_question.executeWithRequester(arena, arena, "{\"questions\":", .{ .ctx = &answering, .response_alloc = arena, .request = User.request });
     try std.testing.expectEqualStrings("[{\"question\":\"Choose next step?\",\"answer\":\"Run tests\"}]", answered);
     try std.testing.expectEqualStrings(ask_user_question.cancel_sentinel, cancelled);
     try std.testing.expect(std.mem.startsWith(u8, invalid, "(ask_user_question: invalid arguments"));
