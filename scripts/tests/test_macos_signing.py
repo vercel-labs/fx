@@ -635,7 +635,9 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         publish_libfx = PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
 
         release_job = release.split("  release:\n", 1)[1]
-        npm_publish_job = publish_libfx.split("  publish:\n", 1)[1]
+        npm_publish_job = re.split(
+            r"\n  [A-Za-z0-9_-]+:\n", publish_libfx.split("\n  publish:\n", 1)[1], maxsplit=1
+        )[0]
 
         self.assertIn("environment: release", release_job)
         self.assertIn(
@@ -652,16 +654,53 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         self,
     ) -> None:
         publish_libfx = PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
-        publish_step = publish_libfx.split(
+        publish_job = re.split(
+            r"\n  [A-Za-z0-9_-]+:\n", publish_libfx.split("\n  publish:\n", 1)[1], maxsplit=1
+        )[0]
+        publish_step = publish_job.split(
             "      - name: Publish the verified archive with npm trusted publishing\n", 1
         )[1].split("\n      - name: ", 1)[0]
+        _, step_script = publish_step.split("        run: |\n", 1)
 
-        self.assertIn("NPM_TAG: ${{ needs.metadata.outputs.npm_tag }}", publish_step)
-        self.assertIn("CHANNEL: ${{ needs.metadata.outputs.channel }}", publish_step)
-
-        script_lines = [
-            line.strip() for line in publish_step.split("        run: |\n", 1)[1].splitlines()
+        # Step keys sit at indent 8 and the run script at indent 10, so this also
+        # finds a second env: after run: |.
+        step_lines = publish_step.splitlines()
+        key_pattern = re.compile(r"""^( *)(["']?)([A-Za-z_][A-Za-z0-9_]*)\2\s*:\s*(.*?)\s*$""")
+        step_keys = [
+            (i, match.group(3), match.group(4))
+            for i, match in enumerate(map(key_pattern.match, step_lines))
+            if match and len(match.group(1)) == 8
         ]
+        env_entries = [(i, rest) for i, key, rest in step_keys if key == "env"]
+        self.assertEqual(1, len(env_entries), step_keys)
+        env_start, env_rest = env_entries[0]
+        self.assertTrue(
+            env_rest == "" or env_rest.startswith("#"),
+            f"the publish step's env: line is not a plain mapping: {env_rest!r}",
+        )
+        env_block = []
+        for line in step_lines[env_start + 1 :]:
+            if not line.strip() or line.strip().startswith("#"):
+                continue
+            if len(line) - len(line.lstrip()) <= 8:
+                break
+            env_block.append(line)
+        env_keys = []
+        for line in env_block:
+            match = key_pattern.match(line)
+            self.assertTrue(
+                match and len(match.group(1)) == 10,
+                f"the publish step's env block has a line that is not one plain key: {line!r}",
+            )
+            env_keys.append((match.group(3), match.group(4)))
+        for name, value in (
+            ("NPM_TAG", "${{ needs.metadata.outputs.npm_tag }}"),
+            ("CHANNEL", "${{ needs.metadata.outputs.channel }}"),
+        ):
+            with self.subTest(env=name):
+                self.assertEqual([value], [v for key, v in env_keys if key == name], env_keys)
+
+        script_lines = [line.strip() for line in step_script.splitlines()]
         # The guard must run before anything else in the step, so nothing can
         # publish or change CHANNEL or NPM_TAG before it decides.
         self.assertEqual("set -euo pipefail", script_lines[0])

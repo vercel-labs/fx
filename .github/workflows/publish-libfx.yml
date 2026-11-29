@@ -464,6 +464,10 @@ jobs:
             echo "::error::LIBFX_VERSION is empty, so there is no version to wait for"
             exit 1
           fi
+          # npm's errors go to this run's own file: a fixed /tmp path is shared
+          # with every other run on the machine.
+          npm_errors=$(mktemp)
+          trap 'rm -f "$npm_errors"' EXIT
           deadline_seconds=600
           poll_interval_seconds=15
           deadline=$((SECONDS + deadline_seconds))
@@ -475,7 +479,7 @@ jobs:
             missing=()
             for name in "${names[@]}"; do
               status=0
-              output=$(npm view "${name}@${LIBFX_VERSION}" version --json --prefer-online --fetch-timeout=30000 --fetch-retries=0 --registry=https://registry.npmjs.org/ 2>/tmp/npm-view.err) || status=$?
+              output=$(npm view "${name}@${LIBFX_VERSION}" version --json --prefer-online --fetch-timeout=30000 --fetch-retries=0 --registry=https://registry.npmjs.org/ 2>"$npm_errors") || status=$?
               if [ "$status" -eq 0 ] && [ "$(jq -r . <<<"$output" 2>/dev/null)" = "$LIBFX_VERSION" ]; then
                 continue
               fi
@@ -484,7 +488,7 @@ jobs:
                 missing+=("${name}@${LIBFX_VERSION}")
                 continue
               fi
-              cat /tmp/npm-view.err >&2
+              cat "$npm_errors" >&2
               # npm prints --json errors on several lines; an annotation keeps only its first line.
               one_line=$({ jq -c . <<<"$output" 2>/dev/null || printf '%s' "$output"; } | tr '\n' ' ')
               one_line=${one_line% }

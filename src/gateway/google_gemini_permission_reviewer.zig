@@ -34,16 +34,19 @@ fn reviewWithSend(
     };
     return responses_reviewer.review(alloc, input, request, .{
         .source = source,
-        .model = reviewerModel(input),
+        .model = reviewerModel(input, source),
         .validate_fn = validateCredential,
         .build_fn = google_gemini.buildRequest,
         .send_fn = send_fn,
     });
 }
 
-fn reviewerModel(input: permission_auto_classifier.ProviderInput) []const u8 {
+fn reviewerModel(input: permission_auto_classifier.ProviderInput, source: types.CredentialSource) []const u8 {
     if (input.reviewer_model.len > 0) return input.reviewer_model;
-    return google_gemini_models.title_model;
+    return switch (source) {
+        .google_subscription => google_gemini_models.plan_reviewer_model,
+        else => google_gemini_models.api_key_reviewer_model,
+    };
 }
 
 fn validateCredential(
@@ -128,7 +131,7 @@ test "Google reviewer request carries the forced decision tool and no response_f
     var cancelled = std.atomic.Value(bool).init(false);
     const body = try responses_reviewer.buildPayloadForTest(
         std.testing.allocator,
-        google_gemini_models.title_model,
+        google_gemini_models.api_key_reviewer_model,
         &instructions,
         &messages,
         "call_review",
@@ -141,13 +144,13 @@ test "Google reviewer request carries the forced decision tool and no response_f
     );
     defer std.testing.allocator.free(body);
 
-    try std.testing.expect(std.mem.find(u8, body, "\"model\":\"gemini-3.5-flash-lite\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"model\":\"gemini-3.8-flash\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"name\":\"permission_decision\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"tool_choice\":\"any\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"response_format\"") == null);
 }
 
-test "Google reviewer sends each review to gemini-3.5-flash-lite with the forced decision tool" {
+test "Google reviewer sends each API key review to gemini-3.8-flash with the forced decision tool" {
     const Fake = struct {
         var model: []const u8 = "";
         var has_decision_tool = false;
@@ -170,7 +173,7 @@ test "Google reviewer sends each review to gemini-3.5-flash-lite with the forced
     var outcome = try reviewWithSend(std.testing.allocator, testInput(""), testRequest(), Fake.send);
     defer outcome.deinit(std.testing.allocator);
 
-    try std.testing.expectEqualStrings("gemini-3.5-flash-lite", Fake.model);
+    try std.testing.expectEqualStrings("gemini-3.8-flash", Fake.model);
     try std.testing.expect(Fake.has_decision_tool);
     try std.testing.expect(Fake.has_tool_choice_any);
     try std.testing.expect(!Fake.has_response_format);
@@ -250,10 +253,11 @@ test "Google reviewer refuses a credential that is not a Gemini API key" {
     try std.testing.expectEqual(permission_auto_classifier.HostDisposition.unavailable, permission_auto_classifier.hostDisposition(outcome));
 }
 
-test "Google reviewer accepts the Google plan source and routes it as google_subscription" {
+test "Google reviewer routes a plan review as google_subscription to gemini-4-hydrogen" {
     const Fake = struct {
         var seen_source: ?types.CredentialSource = null;
         var seen_secret: []const u8 = "";
+        var model: []const u8 = "";
 
         fn send(
             _: Allocator,
@@ -263,6 +267,7 @@ test "Google reviewer accepts the Google plan source and routes it as google_sub
             try request.admission.admit();
             seen_source = request.credential.credentialSource();
             seen_secret = request.credential.secret() orelse "";
+            model = request.model;
             return decisionCompletion("{\"decision\":\"clear\",\"rationale\":\"Routine edit.\"}");
         }
     };
@@ -274,5 +279,6 @@ test "Google reviewer accepts the Google plan source and routes it as google_sub
 
     try std.testing.expectEqual(@as(?types.CredentialSource, .google_subscription), Fake.seen_source);
     try std.testing.expectEqualStrings("ya29.plan-review-token", Fake.seen_secret);
+    try std.testing.expectEqualStrings("gemini-4-hydrogen", Fake.model);
     try std.testing.expectEqual(permission_auto_classifier.HostDisposition.clear, permission_auto_classifier.hostDisposition(outcome));
 }
