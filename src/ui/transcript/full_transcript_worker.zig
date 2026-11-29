@@ -265,7 +265,7 @@ pub const Task = struct {
             self,
             Task.cancelled,
         );
-        const measurement = full_transcript_screen.measureProjectionInterruptible(
+        const measurement = full_transcript_screen.measureProjectionForPageCacheInterruptible(
             alloc,
             &projection,
             if (self.source.capability) |*capability| capability else null,

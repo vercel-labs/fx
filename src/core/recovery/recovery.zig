@@ -94,6 +94,12 @@ pub const Failure = struct {
     /// send carried, as a provider the AI Gateway falls back to that takes
     /// none does. Sending again without them is then a real option.
     updates_refused: bool = false,
+    /// fx's own words for what failed, such as a custom connection that sent
+    /// no first response within its bound. The status line shows them in
+    /// place of the kind's name until the next failure. Borrowed for the
+    /// `step` call; text longer than `max_cause_text_bytes` is left out. The
+    /// record never holds them, so a resumed request names its kind.
+    cause_text: ?[]const u8 = null,
 
     pub const Kind = enum(u8) {
         /// No path to the gateway; nothing was sent.
@@ -177,7 +183,9 @@ pub const Text = struct {
     len: u8 = 0,
     bytes: [capacity]u8 = @splat(0),
 
-    pub const capacity = 95;
+    /// The most `len` counts. A status that starts with a cause text of
+    /// `max_cause_text_bytes` still fits with any countdown and attempt.
+    pub const capacity = std.math.maxInt(u8);
 
     pub fn slice(text: *const Text) []const u8 {
         return text.bytes[0..text.len];
@@ -194,6 +202,8 @@ pub const State = struct {
     attempt: u16 = 0,
     /// The most recent failure, which the status line names.
     cause: ?Failure.Kind = null,
+    /// Its `Failure.cause_text`, empty when it had none. Never saved.
+    cause_text: Text = .{},
     /// Consecutive failures of `streak_kind`; offline never counts. A
     /// content filter's blocks count here too.
     streak: u8 = 0,
@@ -283,6 +293,10 @@ const max_sign_in_wait_seconds: u64 = 999 * 3600 + 59 * 60;
 const record_version: u8 = 1;
 /// Short forms must fit a 48-column row after the two-column status sign.
 const short_columns = 46;
+/// The longest `Failure.cause_text` the status line shows. A custom
+/// connection's longest one is 147 bytes: a 64-byte name, a bound such as
+/// `86399999 ms`, and its setting.
+pub const max_cause_text_bytes = 160;
 /// Default retry budget for `fx ask`: 5 minutes from the request's first
 /// failure (`tests/tla/recovery/Recovery.tla` BudgetEnds).
 pub const default_retry_budget_ms: u64 = 5 * 60 * 1_000;
@@ -526,7 +540,7 @@ fn sendPlanned(state: *State, now_ms: u64) Plan {
 fn waitAfter(state: *State, failure: Failure, now_ms: u64) Plan {
     if (state.first_failure_ms == null) state.first_failure_ms = now_ms;
     state.phase = .waiting;
-    state.cause = failure.kind;
+    noteCause(state, failure.kind, failure.cause_text);
     state.retry_label = .after_failure;
     const delay_ms = switch (failure.kind) {
         .offline => offlineDelay(state),
@@ -579,7 +593,7 @@ fn transientDelay(state: *State, failure: Failure) u32 {
 /// request, not a resend of the one that failed.
 fn compactAndSend(state: *State, now_ms: u64) Plan {
     state.flags.compacted = true;
-    state.cause = .too_long;
+    noteCause(state, .too_long, null);
     state.retry_label = .compacting;
     return sendNow(state, now_ms, .{ .compact_first = true });
 }
@@ -657,7 +671,7 @@ fn poll(state: *State, now_ms: u64) Plan {
 fn resendAfterContentFilter(state: *State, now_ms: u64) Plan {
     noteStreak(state, .content_filter);
     if (state.streak > content_filter_resends) return askUser(state, .content_filter, now_ms);
-    state.cause = .content_filter;
+    noteCause(state, .content_filter, null);
     state.retry_label = .after_content_filter;
     return sendNow(state, now_ms, .{});
 }
@@ -670,7 +684,7 @@ fn resendAfterContentFilter(state: *State, now_ms: u64) Plan {
 /// (`tests/tla/recovery/Recovery.tla` DropsUpdatesOnce).
 fn resendWithoutEffortUpdates(state: *State, now_ms: u64) Plan {
     state.no_effort_updates = true;
-    state.cause = .rejected;
+    noteCause(state, .rejected, null);
     state.retry_label = .without_effort_updates;
     return sendNow(state, now_ms, .{});
 }
@@ -679,6 +693,17 @@ fn resendAfterSignIn(state: *State, now_ms: u64) Plan {
     state.need = null;
     state.retry_label = .after_sign_in;
     return sendNow(state, now_ms, .{});
+}
+
+/// Records the failure the status line names, with fx's own words for it
+/// when they fit.
+fn noteCause(state: *State, kind: Failure.Kind, cause_text: ?[]const u8) void {
+    state.cause = kind;
+    state.cause_text = .{};
+    const text = cause_text orelse return;
+    if (text.len > max_cause_text_bytes) return;
+    @memcpy(state.cause_text.bytes[0..text.len], text);
+    state.cause_text.len = @intCast(text.len);
 }
 
 fn noteStreak(state: *State, kind: Failure.Kind) void {
@@ -727,6 +752,7 @@ fn elapsedMs(state: *const State, now_ms: u64) u64 {
 // Wording.
 
 fn reasonText(state: *const State) []const u8 {
+    if (state.cause_text.len > 0) return state.cause_text.slice();
     const cause = state.cause orelse return "Retrying";
     return switch (cause) {
         .offline => "Offline",
@@ -744,7 +770,7 @@ fn waitingStatus(state: *const State, now_ms: u64) Status {
     const remaining_ms = state.wait_until_ms -| now_ms;
     const next = Clock.of(@max(1, (remaining_ms +| 999) / 1000));
     const text = if (state.cause == .offline)
-        textOf("Offline · next try in {s}", .{next.slice()})
+        textOf("{s} · next try in {s}", .{ reasonText(state), next.slice() })
     else
         textOf("{s} · next try in {s} · attempt {d}", .{ reasonText(state), next.slice(), state.attempt });
     return .{ .kind = .waiting, .text = text };
@@ -1017,6 +1043,38 @@ fn columns(text: []const u8) usize {
 
 fn startsWith(text: []const u8, prefix: []const u8) bool {
     return std.mem.startsWith(u8, text, prefix);
+}
+
+test "a failure's own words name it in the wait and the resend, and a failure without them keeps its kind's name" {
+    const words = "local did not send a first response within 120 s; raise timeouts.first_response_ms";
+    var state: State = .{};
+    _ = startNew(&state, 10_000, false);
+
+    const named = step(&state, .{ .failed = .{ .kind = .dropped, .cause_text = words } }, 19_000);
+    try testing.expectEqual(Status.Kind.waiting, named.status.?.kind);
+    try testing.expectEqualStrings(words ++ " · next try in 1s · attempt 1", named.status.?.text.slice());
+    const named_retry = tickUntilSend(&state, 19_000);
+    try testing.expectEqualStrings(words ++ " · retrying · attempt 2", named_retry.plan.status.?.text.slice());
+    // The record never holds the words.
+    const restored = decode(encode(&state, named_retry.at_ms)) orelse return error.TestExpectedRecord;
+    try testing.expectEqual(@as(?Failure.Kind, .dropped), restored.cause);
+    try testing.expectEqual(@as(u8, 0), restored.cause_text.len);
+
+    const dropped = fail(&state, .dropped, named_retry.at_ms + 500);
+    try testing.expect(startsWith(dropped.status.?.text.slice(), "Connection lost · next try in "));
+    const dropped_retry = tickUntilSend(&state, named_retry.at_ms + 500);
+    try testing.expectEqualStrings("Connection lost · retrying · attempt 3", dropped_retry.plan.status.?.text.slice());
+
+    const server = fail(&state, .server, dropped_retry.at_ms + 500);
+    try testing.expect(startsWith(server.status.?.text.slice(), "Gateway error · next try in "));
+}
+
+test "words longer than the status line takes leave the kind's name" {
+    const words: [max_cause_text_bytes + 1]u8 = @splat('w');
+    var state: State = .{};
+    _ = startNew(&state, 10_000, false);
+    const failed = step(&state, .{ .failed = .{ .kind = .dropped, .cause_text = &words } }, 19_000);
+    try testing.expectEqualStrings("Connection lost · next try in 1s · attempt 1", failed.status.?.text.slice());
 }
 
 test "an unreadable reply waits and resends as a dropped connection does, under its own name" {
@@ -1750,6 +1808,10 @@ test "every status fits, and every short form fits 46 columns" {
     try testing.expect(!std.mem.eql(u8, "Recovering", waitingStatus(&state, 0).text.slice()));
     state.retry_label = .after_failure;
     try testing.expect(!std.mem.eql(u8, "Recovering", retryingStatus(&state).text.slice()));
+    const longest_words: [max_cause_text_bytes]u8 = @splat('w');
+    noteCause(&state, .dropped, &longest_words);
+    try testing.expect(startsWith(waitingStatus(&state, 0).text.slice(), &longest_words));
+    try testing.expect(startsWith(retryingStatus(&state).text.slice(), &longest_words));
     for ([_]bool{ false, true }) |polling| {
         const longest: State = .{ .phase = .need_user, .need = .sign_in, .polling = polling, .wait_until_ms = std.math.maxInt(u64) };
         const status = signInStatus(&longest, std.math.maxInt(u64));

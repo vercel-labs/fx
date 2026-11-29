@@ -1832,9 +1832,10 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             if (comptime !@hasDecl(App, "writeDomainNotice")) return;
-            var buffer: [640]u8 = undefined;
+            const moved: ?[]u8 = if (picker.active) movedSelectionFailureNotice(app.alloc, picker, task.request.session_id, failure) catch null else null;
+            defer if (moved) |text| app.alloc.free(text);
             const body = if (picker.active)
-                movedSelectionFailureNotice(&buffer, picker, task.request.session_id, failure)
+                moved orelse session_catalog.resumeFailureText(failure)
             else
                 config_runtime.sessionConnectionNotice(err) orelse "Unable to resume selected session.";
             app.writeDomainNotice(.{ .topic = "session", .tone = .@"error", .body = body }, true) catch |write_err|
@@ -1842,13 +1843,15 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// The failure of an open whose row is no longer selected, naming
-        /// the session by its title while the picker lists it.
-        fn movedSelectionFailureNotice(buffer: []u8, picker: *const session_persistence.SessionPicker, session_id: []const u8, failure: session_catalog.ResumeFailure) []const u8 {
-            const text = session_catalog.resumeFailureText(failure);
+        /// the session by its title while the picker lists it. Caller owns it.
+        fn movedSelectionFailureNotice(alloc: Allocator, picker: *const session_persistence.SessionPicker, session_id: []const u8, failure: session_catalog.ResumeFailure) ![]u8 {
             const title = for (picker.summaries.items) |summary| {
                 if (std.mem.eql(u8, summary.id, session_id)) break session_catalog.displayTitle(summary);
             } else session_id;
-            return std.mem.print(buffer, "{s}: {s}", .{ title, text }) catch text;
+            // A saved title is outside text (R4.6).
+            const safe_title = try text_utils.dupeTerminalSafeText(alloc, title);
+            defer alloc.free(safe_title);
+            return alloc.print("{s}: {s}", .{ safe_title, session_catalog.resumeFailureText(failure) });
         }
 
         /// The picker's replay of the opening session's newest cycle into a
@@ -5267,11 +5270,14 @@ pub fn Runtime(comptime App: type) type {
             display: *const session_display_metadata.DisplayMetadata,
             notice: ResumeNotice,
         ) !void {
+            // A saved title is outside text (R4.6).
+            const title = try text_utils.dupeTerminalSafeText(app.alloc, display.title);
+            defer app.alloc.free(title);
             switch (notice) {
                 .session => try sink.appendNotice(.{
                     .topic = "session resumed",
                     .tone = .neutral,
-                    .body = display.title,
+                    .body = title,
                 }),
                 .upgrade => |upgrade| {
                     var body: std.Io.Writer.Allocating = .init(app.alloc);
@@ -5289,7 +5295,7 @@ pub fn Runtime(comptime App: type) type {
                     try sink.appendNotice(.{
                         .topic = "session forked",
                         .tone = .neutral,
-                        .body = display.title,
+                        .body = title,
                     });
                     // Plain lines, and the command alone on its own, so
                     // selecting that line copies only the command. The blank
@@ -11123,6 +11129,61 @@ test "a failed open shows on its row while that row is selected, and in a notice
     try waitForSessionPickerOpen(&app);
     try std.testing.expectEqual(session_catalog.ResumeFailure.open_elsewhere, picker.selection_failure.?);
     try std.testing.expectEqual(notices_before + 1, app.notices.items.len);
+}
+
+test "a failure notice that names a moved-from session shows its saved title as terminal-safe text" {
+    const alloc = std.testing.allocator;
+    var picker: SessionPicker = .{ .active = true, .load_state = .ready };
+    defer picker.deinit(alloc);
+    var summary = session_store.SessionSummary{
+        .id = try alloc.dupe(u8, "titled"),
+        .title = try alloc.dupe(u8, "\x1b]999;owned\x07\x1b[31mInjectedTitle \u{1f469}\u{200d}\u{1f4bb}"),
+        .created_at_ms = 0,
+        .updated_at_ms = 0,
+        .conversation_language = session_runtime.ConversationLanguage.literal("en"),
+        .history_len = 1,
+    };
+    defer summary.deinit(alloc);
+    try picker.appendSummary(alloc, &summary);
+
+    const body = try Runtime(TestApp).movedSelectionFailureNotice(alloc, &picker, "titled", .open_elsewhere);
+    defer alloc.free(body);
+    try std.testing.expect(std.mem.findScalar(u8, body, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, body, 0x07) == null);
+    // A joined emoji keeps its joiner.
+    try std.testing.expect(std.mem.find(u8, body, "InjectedTitle \u{1f469}\u{200d}\u{1f4bb}: This session is open in another fx") != null);
+}
+
+test "the resume and fork lines show a saved title as terminal-safe text" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+
+    const Sink = struct {
+        bodies: std.ArrayList(u8) = .empty,
+
+        pub fn appendNotice(self: *@This(), notice: types.SemanticNotice) !void {
+            try self.bodies.appendSlice(std.testing.allocator, notice.body);
+            try self.bodies.append(std.testing.allocator, '\n');
+        }
+
+        pub fn appendRaw(_: *@This(), _: []const u8) !void {}
+    };
+    var sink: Sink = .{};
+    defer sink.bodies.deinit(alloc);
+    const display: session_display_metadata.DisplayMetadata = .{ .present = true, .title = @constCast("\x1b]0;owned\x07\x1b[31mInjectedTitle") };
+    try Runtime(TestApp).writeResumeNotice(&app, &sink, &display, .session);
+    try Runtime(TestApp).writeResumeNotice(&app, &sink, &display, .{ .fork = "source" });
+    try std.testing.expect(std.mem.findScalar(u8, sink.bodies.items, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, sink.bodies.items, 0x07) == null);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, sink.bodies.items, "InjectedTitle"));
 }
 
 test "the app's teardown ends the picker's open before the screen the open serves goes" {

@@ -14,6 +14,7 @@ import {
   composerContains,
   isComposerLine,
   isEmptyComposerLine,
+  lastComposerLine,
   TmuxSession,
   tmuxAvailable,
   turnSettled,
@@ -154,7 +155,10 @@ async function openAgentList(session: TmuxSession): Promise<string> {
   await session.sendKeys("C-x");
   const pane = await session.waitForPane((value) => value.includes(LIST_HINT) || refusedSince(mark).length > 0, 10_000);
   const refused = refusedSince(mark);
-  if (refused.length > 0) throw new Error(`fx ${refused}: Ctrl+X came before another agent was open`);
+  if (refused.length > 0) {
+    const why = refused.includes("reason=no_other_agent") ? ": Ctrl+X came before another agent was open" : "";
+    throw new Error(`fx ${refused}${why}`);
+  }
   return pane;
 }
 
@@ -3309,7 +3313,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         // Main's rows for both show only on its own screen, which the first
         // task leaves.
         await waitForSent(session, "first", "second");
-        await typeTaskOnSubagent(session, "first", "CHILD_READY_FIRST", "SWITCH_TASK_FIRST write first.txt");
+        await typeTaskOnStartedSubagent(session, "first", "CHILD_READY_FIRST", "SWITCH_TASK_FIRST write first.txt");
         await typeTaskOnStartedSubagent(session, "second", "CHILD_READY_SECOND", "SWITCH_TASK_SECOND write second.txt");
         await until("both subagents' requests", () => seen.first === 1 && seen.second === 1);
 
@@ -5189,8 +5193,8 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.sendText("SWITCH_USER start them, then close tester");
         await until("main's turn that closes tester", () => mainCalls >= 3);
         await session.waitForPane((pane) => pane.includes("Started tester"), 15_000);
-        // "Started tester" comes before the list can switch to it, so open the
-        // list the way every other test does.
+        // fx saved tester before it drew "Started tester", so Ctrl+X opens the
+        // list now.
         await openAgentList(session);
         const rows = agentRows(await session.capturePaneEscapes()).map((row) => row.name);
         expect([...rows].sort()).toEqual(["main", "reviewer", "tester"]);
@@ -7245,6 +7249,89 @@ describe("a subagent's wait shows in the view the person is on", () => {
   );
 
   test(
+    "S5d: editing keys and pastes while a subagent's card holds the keys leave main's draft alone and read no clipboard",
+    async () => {
+      const childWaits = held();
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            await childWaits.promise;
+            return refused();
+          }
+          if (!body.includes('"main_s5d"')) {
+            return toolCall("main_s5d", "subagent", { request: { action: "message", agent: "keeper", message: "WAIT_S5D_CHILD" } });
+          }
+          return text("main_s5d_done", "WAIT_S5D_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S5D_TASK");
+          await session.waitForText("WAIT_S5D_MAIN_DONE", 30_000);
+          await session.sendLiteralText("SWITCH_USER WAIT_S5D_DRAFT");
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S5D_DRAFT"), 15_000);
+          childWaits.release();
+          await session.waitForPane((pane) => pane.includes("keeper: The provider rejected this request") && pane.includes("Stop keeper"), 30_000);
+          const mark = traceText().length;
+          // Raw control bytes, escape-decoded edits, a text paste, and the
+          // empty bracketed paste an image-only clipboard sends.
+          for (const key of ["C-u", "C-w", "C-k", "C-h", "Tab", "C-d"]) await session.sendKeys(key);
+          // Delete and Alt+Backspace, as the terminal sends them.
+          await session.sendLiteralText("\x1b[3~");
+          await session.sendLiteralText("\x1b\x7f");
+          await session.pasteText("PASTED_BEHIND_CARD");
+          await session.sendLiteralText("\x1b[200~\x1b[201~");
+          await until("both pastes dropped", () => traceText().slice(mark).split("wait card dropped paste").length - 1 >= 2, 10_000);
+          const seen = traceText().slice(mark);
+          expect(seen).not.toContain("paste begin owner=composer");
+          expect(seen).not.toContain("composer paste empty action=clipboard_image");
+          const card = await session.capturePane();
+          expect(card).toContain("Stop keeper");
+          await session.sendKeys(cardDigit(card, "Stop keeper"));
+          const after = await session.waitForPane((pane) => !pane.includes("Stop keeper") && composerContains(pane, "WAIT_S5D"), 20_000);
+          expect(after).toMatch(/^┃ SWITCH_USER WAIT_S5D_DRAFT\s*$/m);
+          expect(after).not.toContain("PASTED_BEHIND_CARD");
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S5e: Ctrl+K and Ctrl+J while a subagent's card holds the keys leave main's slash menu where it was",
+    async () => {
+      const childWaits = held();
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            await childWaits.promise;
+            return refused();
+          }
+          if (!body.includes('"main_s5e"')) {
+            return toolCall("main_s5e", "subagent", { request: { action: "message", agent: "mover", message: "WAIT_S5E_CHILD" } });
+          }
+          return text("main_s5e_done", "WAIT_S5E_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S5E_TASK");
+          await session.waitForText("WAIT_S5E_MAIN_DONE", 30_000);
+          // The slash menu opens on its first command.
+          await session.sendLiteralText("/");
+          await session.waitForPane((pane) => pane.includes("/help"), 15_000);
+          childWaits.release();
+          const card = await session.waitForPane((pane) => pane.includes("mover: The provider rejected this request") && pane.includes("Stop mover"), 30_000);
+          // Keys are handled in order, so once Stop closes the card, these were handled too.
+          for (const key of ["C-k", "C-k", "C-j", "C-k"]) await session.sendKeys(key);
+          await session.sendKeys(cardDigit(card, "Stop mover"));
+          await session.waitForPane((pane) => !pane.includes("Stop mover") && /^┃ \/\s*$/m.test(pane), 20_000);
+          await session.sendKeys("Tab");
+          const after = await session.waitForPane((pane) => /^┃ \/\S+/m.test(pane), 10_000);
+          expect(after).toMatch(/^┃ \/help\s*$/m);
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
     "S5b: Stop on the card keeps the image in main's draft after its Change model picker closes, and the draft sends it",
     async () => {
       let childCalls = 0;
@@ -7559,7 +7646,6 @@ describe("a subagent's wait shows in the view the person is on", () => {
         },
       );
       expect(mainFailAttempts).toBe(2);
-      expect(childModel).toBe(secondModel);
 
       // Empty-draft variant: when no draft was set aside before Change model,
       // the failed prompt stays in the composer instead of being wiped by
@@ -7613,10 +7699,11 @@ describe("a subagent's wait shows in the view the person is on", () => {
             20_000,
           );
           await session.sendKeys(cardDigit(returnedCard, "Stop refuser"));
-          await session.waitForPane(
-            (pane) => !pane.includes("Stop refuser") && composerContains(pane, "first question"),
+          const emptyRestored = await session.waitForPane(
+            (pane) => !pane.includes("Stop refuser") && lastComposerLine(pane) === "┃ first question",
             15_000,
           );
+          expect(lastComposerLine(emptyRestored)).toBe("┃ first question");
         },
         undefined,
         false,

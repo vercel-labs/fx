@@ -15,6 +15,7 @@ import { createConfiguredProviderFixture as configuredProvider } from "./fixture
 import {
   fakeGatewayFinalText,
   heldFakeGatewayFinalText,
+  lastComposerLine,
   startDynamicFakeGateway,
   TmuxSession,
   tmuxAvailable,
@@ -67,7 +68,6 @@ afterEach(async () => {
 /// levels and `PLAIN_MODEL` none, recording every byte to a tape. Returns once
 /// the catalog has been served, so `/effort` sees the levels.
 async function launch(options: {
-  cmd?: string;
   model?: string;
   catalog?: typeof catalog;
   width?: number;
@@ -96,7 +96,7 @@ async function launch(options: {
   const trace = join(root, "trace.log");
   const stderrPath = join(root, "stderr.log");
   const session = await TmuxSession.create({
-    cmd: options.cmd ?? (options.args ? `${JSON.stringify(FX_BIN)} ${options.args}` : FX_BIN),
+    cmd: options.args ? `${JSON.stringify(FX_BIN)} ${options.args}` : FX_BIN,
     cwd: workspace,
     stderrPath,
     isolated: true,
@@ -534,7 +534,8 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   await session.sendLiteral("h");
   await session.waitForPane((pane) => pane.includes("Effort 2") && /^┃ h$/m.test(pane), 5_000);
   release();
-  await session.waitForPane((pane) => /^┃ first question$/m.test(pane) && !pane.includes("Effort "), 20_000);
+  const restored = await session.waitForPane((pane) => lastComposerLine(pane) === "┃ first question" && !pane.includes("Effort "), 20_000);
+  expect(lastComposerLine(restored)).toBe("┃ first question");
   expect(attempts).toBe(2);
   expect(savedEffort(current)).toBeUndefined();
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
@@ -567,7 +568,8 @@ test.skipIf(!tmuxAvailable())("switching models from the out-of-credits card clo
   await session.sendKeys("Enter");
   await session.waitForPane((pane) => /^┃ \/model *$/m.test(pane) && !pane.includes("Effort "), 5_000);
   await session.sendKeys("Escape");
-  await session.waitForPane((pane) => /^┃ first question$/m.test(pane), 5_000);
+  const restored = await session.waitForPane((pane) => lastComposerLine(pane) === "┃ first question", 5_000);
+  expect(lastComposerLine(restored)).toBe("┃ first question");
   expect(savedEffort(current)).toBeUndefined();
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await session.sendKeys("C-u");
@@ -1101,7 +1103,8 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   await session.sendLiteral("pla");
   await session.waitForPane((pane) => pane.includes("Models 1") && /^┃ pla$/m.test(pane), 5_000);
   release();
-  await session.waitForPane((pane) => /^┃ first question$/m.test(pane) && !pane.includes("Models "), 20_000);
+  const restored = await session.waitForPane((pane) => lastComposerLine(pane) === "┃ first question" && !pane.includes("Models "), 20_000);
+  expect(lastComposerLine(restored)).toBe("┃ first question");
   expect(attempts).toBe(2);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await session.sendKeys("C-u");
@@ -1113,7 +1116,7 @@ test.skipIf(!tmuxAvailable())("B1881 E1: a failed prompt that fx gives back clos
   const held = new Promise<void>((resolve) => { release = resolve; });
   let attempts = 0;
   const current = await launch({
-    cmd: `${FX_BIN} --instances 2`,
+    args: "--instances 2",
     respond: (body) => {
       if (!body.includes("first question")) return fakeGatewayFinalText("ANSWER");
       attempts += 1;
@@ -1130,7 +1133,8 @@ test.skipIf(!tmuxAvailable())("B1881 E1: a failed prompt that fx gives back clos
   await session.sendLiteral("pro");
   await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ pro$/m.test(pane), 5_000);
   release();
-  await session.waitForPane((pane) => /^┃ first question$/m.test(pane) && !pane.includes("Agents "), 20_000);
+  const restored = await session.waitForPane((pane) => lastComposerLine(pane) === "┃ first question" && !pane.includes("Agents "), 20_000);
+  expect(lastComposerLine(restored)).toBe("┃ first question");
   expect(attempts).toBe(2);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await session.sendKeys("C-u");
@@ -1156,7 +1160,8 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   await session.sendText("/help");
   await session.waitForPane((pane) => pane.includes("Commands ") && /^┃ *$/m.test(pane), 5_000);
   release();
-  await session.waitForPane((pane) => /^┃ first question$/m.test(pane) && !pane.includes("Commands "), 20_000);
+  const restored = await session.waitForPane((pane) => lastComposerLine(pane) === "┃ first question" && !pane.includes("Commands "), 20_000);
+  expect(lastComposerLine(restored)).toBe("┃ first question");
   expect(attempts).toBe(2);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await session.sendKeys("C-u");
@@ -1226,7 +1231,8 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   await session.sendText("/agents");
   await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
   release();
-  await session.waitForPane((pane) => /^┃ first question$/m.test(pane) && !pane.includes("Agents "), 20_000);
+  const restored = await session.waitForPane((pane) => lastComposerLine(pane) === "┃ first question" && !pane.includes("Agents "), 20_000);
+  expect(lastComposerLine(restored)).toBe("┃ first question");
   expect(attempts).toBe(2);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await session.sendKeys("C-u");

@@ -99,6 +99,34 @@ pub const ConversationToolboxMenu = struct {
     entries_hash: u64,
 };
 
+/// `T` without the fields `omitted` names: every other field, with its type
+/// and default. A type parses a frame or piece as this when some of its
+/// fields live only in memory or in items of their own, so strict parsing
+/// refuses one of them as any unknown field.
+fn WithoutFields(comptime T: type, comptime omitted: []const []const u8) type {
+    const info = @typeInfo(T).@"struct";
+    const count = info.field_names.len - omitted.len;
+    var names: [count][]const u8 = undefined;
+    var field_types: [count]type = undefined;
+    var attrs: [count]std.lang.Type.Struct.FieldAttributes = undefined;
+    var index: usize = 0;
+    for (info.field_names, info.field_types, info.field_attrs) |name, field_type, attr| {
+        if (isNamed(omitted, name)) continue;
+        names[index] = name;
+        field_types[index] = field_type;
+        attrs[index] = .{ .default_value_ptr = attr.default_value_ptr };
+        index += 1;
+    }
+    return @Struct(.auto, null, &names, &field_types, &attrs);
+}
+
+fn isNamed(comptime names: []const []const u8, comptime name: []const u8) bool {
+    for (names) |candidate| {
+        if (std.mem.eql(u8, candidate, name)) return true;
+    }
+    return false;
+}
+
 pub const ConversationAssistant = struct {
     text: []const u8,
     provider_replay: ?types.ProviderReplay = null,
@@ -112,6 +140,17 @@ pub const ConversationUser = struct {
     /// In-memory only: carried to `Session.writePieces` to emit `input_delivered`
     /// in the same batch; never written into item JSON.
     input_id: ?u64 = null,
+
+    /// The frame: every field but `input_id`, so a frame that names it is
+    /// refused as any unknown field.
+    const Wire = WithoutFields(ConversationUser, &.{"input_id"});
+
+    pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ConversationUser {
+        const wire = try json_decode.innerParse(Wire, alloc, source, options);
+        var user: ConversationUser = .{ .text = wire.text };
+        inline for (@typeInfo(Wire).@"struct".field_names) |name| @field(user, name) = @field(wire, name);
+        return user;
+    }
 
     pub fn jsonStringify(self: ConversationUser, writer: *std.json.Stringify) !void {
         try writer.beginObject();
@@ -130,6 +169,15 @@ pub const ConversationSteering = struct {
     /// In-memory only: carried to `Session.writePieces` to emit `input_delivered`
     /// in the same batch; never written into item JSON.
     input_id: ?u64 = null,
+
+    /// The frame: its text alone, so a frame that names `input_id` is refused
+    /// as any unknown field.
+    const Wire = WithoutFields(ConversationSteering, &.{"input_id"});
+
+    pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ConversationSteering {
+        const wire = try json_decode.innerParse(Wire, alloc, source, options);
+        return .{ .text = wire.text };
+    }
 
     pub fn jsonStringify(self: ConversationSteering, writer: *std.json.Stringify) !void {
         try writer.beginObject();
@@ -182,29 +230,11 @@ pub const ConversationToolResult = struct {
     const item_fields = [_][]const u8{ "subagent_started", "opened_record" };
 
     fn isItemField(comptime name: []const u8) bool {
-        for (item_fields) |item_field| {
-            if (std.mem.eql(u8, item_field, name)) return true;
-        }
-        return false;
+        return isNamed(&item_fields, name);
     }
 
-    /// The piece: every field above but `item_fields`, with its type and default.
-    const Piece = blk: {
-        const info = @typeInfo(ConversationToolResult).@"struct";
-        const count = info.field_names.len - item_fields.len;
-        var names: [count][]const u8 = undefined;
-        var field_types: [count]type = undefined;
-        var attrs: [count]std.lang.Type.Struct.FieldAttributes = undefined;
-        var index: usize = 0;
-        for (info.field_names, info.field_types, info.field_attrs) |name, field_type, attr| {
-            if (isItemField(name)) continue;
-            names[index] = name;
-            field_types[index] = field_type;
-            attrs[index] = .{ .default_value_ptr = attr.default_value_ptr };
-            index += 1;
-        }
-        break :blk @Struct(.auto, null, &names, &field_types, &attrs);
-    };
+    /// The piece: every field above but `item_fields`.
+    const Piece = WithoutFields(ConversationToolResult, &item_fields);
 
     pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ConversationToolResult {
         const piece = try json_decode.innerParse(Piece, alloc, source, options);
@@ -3424,6 +3454,45 @@ test "conversation cancellation provenance rejects invalid values and retains st
             try std.testing.expectError(error.InvalidConversationFrame, decodeConversationFrame(alloc, bytes));
         }
     }
+}
+
+test "a v1 user or steering frame that names input_id is refused as any unknown field, and one without it reads as before" {
+    const alloc = std.testing.allocator;
+    const user = "\"user\":{\"text\":\"look\",\"images\":[],\"work_id\":\"w1\"";
+    const steering = "\"steering\":{\"text\":\"and this\"";
+    for ([_][]const u8{ user, steering }) |event| {
+        const plain = try alloc.print("{{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":1,\"event\":{{{s}}}}}}}\n", .{event});
+        defer alloc.free(plain);
+        var decoded = try decodeConversationFrame(alloc, plain);
+        defer decoded.deinit();
+        switch (decoded.value.event) {
+            .user => |read| {
+                try std.testing.expectEqualStrings("look", read.text);
+                try std.testing.expectEqualStrings("w1", read.work_id.?);
+                try std.testing.expect(read.input_id == null);
+            },
+            .steering => |read| {
+                try std.testing.expectEqualStrings("and this", read.text);
+                try std.testing.expect(read.input_id == null);
+            },
+            else => return error.TestUnexpectedEvent,
+        }
+        for ([_][]const u8{ ",\"input_id\":7", ",\"future_field\":true" }) |extra| {
+            const bytes = try alloc.print("{{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":1,\"event\":{{{s}{s}}}}}}}\n", .{ event, extra });
+            defer alloc.free(bytes);
+            errdefer std.debug.print("frame: {s}", .{bytes});
+            try std.testing.expectError(error.InvalidConversationFrame, decodeConversationFrame(alloc, bytes));
+        }
+    }
+
+    // A user event that holds an input ID writes none, and reads back without it.
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try std.json.Stringify.value(ConversationEnvelope{ .seq = 1, .timestamp_ms = 1, .event = .{ .user = .{ .text = "look", .input_id = 7 } } }, .{}, &out.writer);
+    try out.writer.writeByte('\n');
+    var again = try decodeConversationFrame(alloc, out.written());
+    defer again.deinit();
+    try std.testing.expect(again.value.event.user.input_id == null);
 }
 
 test "a tool result piece refuses the fields a v2 session saves as items of their own, as any unknown field (D101, D105)" {
