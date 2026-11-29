@@ -5,7 +5,7 @@ const types = @import("../shared/types.zig");
 const profiles = @import("../profiles/profiles.zig");
 const reports = @import("reports.zig");
 const child_state = @import("child_state.zig");
-const session_commands = @import("../session/session_commands.zig");
+const model_score = @import("model_score.zig");
 const tool_projection = @import("../tooling/tool_projection.zig");
 
 const Allocator = std.mem.Allocator;
@@ -44,7 +44,7 @@ pub fn matchCatalogModel(
         }
     }
     // Confident matches contain the query verbatim (case-insensitive). Every
-    // fuzzyModelScore band that may resolve (prefix, substring, suffix after
+    // model_score.zig's fuzzyModelScore band that may resolve (prefix, substring, suffix after
     // the provider slash) requires substring membership, while its weaker
     // token and subsequence bands can reach the same numeric scores without
     // it, so a score threshold alone would let scrambled paraphrases resolve.
@@ -53,7 +53,7 @@ pub fn matchCatalogModel(
     var confident_id: ?[]const u8 = null;
     var weak_best: i32 = 0;
     for (ids) |id| {
-        const score = session_commands.fuzzyModelScore(id, query);
+        const score = model_score.fuzzyModelScore(id, query);
         if (containsIgnoreCase(id, query)) {
             if (confident_id == null or score > confident_best) {
                 confident_best = score;
@@ -101,7 +101,7 @@ fn collectScoredMatches(
     for (ids) |id| {
         if (out.items.len == max_model_match_candidates) break;
         if (require_substring and !containsIgnoreCase(id, query)) continue;
-        if (session_commands.fuzzyModelScore(id, query) != target_score) continue;
+        if (model_score.fuzzyModelScore(id, query) != target_score) continue;
         try out.append(alloc, try alloc.dupe(u8, id));
     }
     return out.toOwnedSlice(alloc);
