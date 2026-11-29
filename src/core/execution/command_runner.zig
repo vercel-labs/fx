@@ -4006,17 +4006,18 @@ fn collectSpawnedProcess(
         };
     };
 
+    var process_notified = false;
+    defer if (process_notified) if (cfg.on_process_exited) |cb| cb(cfg.process_observer_ctx);
+
     var wait_pending = true;
     defer if (wait_pending) observer.abort(process_group_id);
 
-    var process_notified = false;
     if (comptime builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) {
         if (cfg.on_process_started) |cb| {
             cb(cfg.process_observer_ctx, observer.process_id, termination_protocol != .foreground_supervisor);
             process_notified = true;
         }
     }
-    defer if (process_notified) if (cfg.on_process_exited) |cb| cb(cfg.process_observer_ctx);
 
     var leader_status: ?command_contract.CommandStatus = null;
     const collected_output = try collectOutputForProcess(
@@ -4035,12 +4036,14 @@ fn collectSpawnedProcess(
             "command output drain failed before process status; aborting command",
             .{},
         );
+        if (wait_pending) {
+            observer.abort(process_group_id);
+            wait_pending = false;
+        }
         if (process_notified) {
             if (cfg.on_process_exited) |cb| cb(cfg.process_observer_ctx);
             process_notified = false;
         }
-        observer.abort(process_group_id);
-        wait_pending = false;
         return .{
             .source = collected_output.source,
             .status = .indeterminate,
@@ -4053,11 +4056,11 @@ fn collectSpawnedProcess(
         process_group_id,
         leader_status,
     );
+    wait_pending = false;
     if (process_notified) {
         if (cfg.on_process_exited) |cb| cb(cfg.process_observer_ctx);
         process_notified = false;
     }
-    wait_pending = false;
     var output_incomplete = collected_output.output_incomplete;
     if (outputIncompleteAfterExitForced(io_mod.getenv("FX_TEST_COMMAND_OUTPUT_INCOMPLETE_AFTER_EXIT"))) {
         recordOutputDrainFailure(
@@ -7432,4 +7435,89 @@ test "only an on value makes a finished command's output incomplete" {
     try std.testing.expect(!outputIncompleteAfterExitForced(""));
     try std.testing.expect(!outputIncompleteAfterExitForced("false"));
     try std.testing.expect(outputIncompleteAfterExitForced("1"));
+}
+
+test "collectSpawnedProcess aborts process group before reporting exit on drain failure" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    const Recorder = struct {
+        started_count: usize = 0,
+        exited_count: usize = 0,
+        pgid: ?std.posix.pid_t = null,
+        exited_while_alive: bool = false,
+        started_before_exit: bool = false,
+
+        fn onStarted(raw: ?*anyopaque, pid: std.posix.pid_t, _: bool) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.started_count += 1;
+            self.pgid = pid;
+        }
+
+        fn onExited(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.started_count > 0) self.started_before_exit = true;
+            self.exited_count += 1;
+            if (remainingProcessGroupAlive(self.pgid)) {
+                self.exited_while_alive = true;
+            }
+        }
+    };
+
+    var recorder: Recorder = .{};
+    const cfg = Config{
+        .max_command_output_bytes = 1024,
+        .process_observer_ctx = @ptrCast(&recorder),
+        .on_process_started = Recorder.onStarted,
+        .on_process_exited = Recorder.onExited,
+    };
+
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "exec sleep 30" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .pgid = 0,
+    });
+    const pgid = child.id;
+    defer cleanupChild(&child);
+    if (child.stdout) |out| {
+        out.close(io);
+        child.stdout = null;
+    }
+    child.stdout = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .write_only });
+
+    var output = OutputCollector.init(alloc, cfg);
+    defer output.deinit();
+    const collected = try collectSpawnedProcess(
+        alloc,
+        &child,
+        &output,
+        cfg,
+        null,
+        pgid,
+        .process_group,
+    );
+
+    try std.testing.expectEqual(command_contract.CommandStatus.indeterminate, collected.status);
+    try std.testing.expect(collected.output_incomplete);
+    try std.testing.expectEqual(@as(usize, 1), recorder.started_count);
+    try std.testing.expectEqual(@as(usize, 1), recorder.exited_count);
+    try std.testing.expect(recorder.started_before_exit);
+    try std.testing.expect(!recorder.exited_while_alive);
+
+    // Normal completion keeps the same 1:1 callback order and post-wait guarantee.
+    var normal: Recorder = .{};
+    const normal_result = try executeCommand(.{
+        .max_command_output_bytes = 1024,
+        .process_observer_ctx = @ptrCast(&normal),
+        .on_process_started = Recorder.onStarted,
+        .on_process_exited = Recorder.onExited,
+    }, alloc, "printf ok", "/tmp");
+    defer alloc.free(normal_result.output);
+    try std.testing.expectEqual(@as(usize, 1), normal.started_count);
+    try std.testing.expectEqual(@as(usize, 1), normal.exited_count);
+    try std.testing.expect(normal.started_before_exit);
+    try std.testing.expect(!normal.exited_while_alive);
 }
