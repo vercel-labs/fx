@@ -391,27 +391,52 @@ test "every JSON example in sh-fx.md parses as a JSON object with sh.fx _meta ke
     try std.testing.expect(examples > 0);
 }
 
-test "the rewind response example puts sh.fx/position in the _meta of its result" {
-    // The rewind request is example id 6, so its response is the example with the same id.
+/// Whether the response example with the rewind request's id, 6, in `doc` holds `sh.fx/position` in the
+/// `_meta` of its result. Each example is parsed with `allocator`.
+fn rewindResponseHasPosition(allocator: std.mem.Allocator, doc: []const u8) !bool {
     const fence = "```json\n";
-    var found = false;
-    var rest = fx_spec.bytes;
+    var rest = doc;
     while (std.mem.find(u8, rest, fence)) |start| {
         const body = rest[start + fence.len ..];
         const end = std.mem.find(u8, body, "\n```") orelse return error.TestUnexpectedResult;
-        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body[0..end], .{});
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body[0..end], .{});
         defer parsed.deinit();
         const id = field(parsed.value, "id") orelse .null;
         if (id == .integer and id.integer == 6) {
             if (field(parsed.value, "result")) |result| {
                 if (field(result, "_meta")) |meta| {
-                    if (field(meta, "sh.fx/position") != null) found = true;
+                    if (stringField(meta, "sh.fx/position")) |position| {
+                        if (position.len > 0) return true;
+                    }
                 }
             }
         }
         rest = body[end..];
     }
-    try std.testing.expect(found);
+    return false;
+}
+
+test "the rewind response example puts sh.fx/position in the _meta of its result" {
+    try std.testing.expect(try rewindResponseHasPosition(std.testing.allocator, fx_spec.bytes));
+}
+
+test "the rewind response check rejects a sh.fx/position that is null or empty" {
+    const null_position = "```json\n{\"id\": 6, \"result\": {\"_meta\": {\"sh.fx/position\": null}}}\n```\n";
+    const empty_position = "```json\n{\"id\": 6, \"result\": {\"_meta\": {\"sh.fx/position\": \"\"}}}\n```\n";
+    try std.testing.expect(!try rewindResponseHasPosition(std.testing.allocator, null_position));
+    try std.testing.expect(!try rewindResponseHasPosition(std.testing.allocator, empty_position));
+}
+
+test "sh-fx.md calls the list-changed hint a notification" {
+    try std.testing.expect(std.mem.find(u8, fx_spec.bytes, "`_sh.fx/session/list_changed` notification, the draft's hint") != null);
+}
+
+test "the List changes section says rewinds and forks are left out of its model" {
+    const list_changes = std.mem.find(u8, fx_spec.bytes, "#### List changes") orelse return error.TestUnexpectedResult;
+    const rest = fx_spec.bytes[list_changes..];
+    const at = std.mem.find(u8, rest, "The model leaves out these parts of this section:") orelse return error.TestUnexpectedResult;
+    const end = std.mem.find(u8, rest[at..], "\n\n") orelse rest.len - at;
+    try std.testing.expect(std.mem.find(u8, rest[at .. at + end], "rewinds and forks") != null);
 }
 
 test "sh-fx.md says the history_replaced message is a notification with no id and no reply" {

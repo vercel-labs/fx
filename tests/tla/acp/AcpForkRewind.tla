@@ -179,6 +179,11 @@ RewindLeavesPrefix == [][rewinds' > rewinds => log' = SubSeq(log, 1, rw'.point -
 CallerNoNotice ==
     IF rw.point = 0 THEN TRUE ELSE \A j \in 1..Len(chan[rw.by]) : chan[rw.by][j].kind # "replaced"
 
+\* A rewind starts from a fresh copy: in every step that rewinds, the rewinding
+\* client is not stale before the step. It reads the flag before the rewind, so a
+\* rewind that cleared the flag itself would still break it.
+NoStaleRewinder == [][rewinds' > rewinds => ~stale[rw'.by]]_vars
+
 \* A client that has read everything fx sent, and wasn't told its history
 \* was replaced, holds the session's history.
 InSync == \A c \in Conns : (open[c] /\ ~Pending(c) /\ ~stale[c]) => copy[c] = log
