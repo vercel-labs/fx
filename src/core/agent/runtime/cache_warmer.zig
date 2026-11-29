@@ -13,6 +13,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const cache_warming = @import("cache_warming.zig");
 const gateway_step = @import("gateway_step.zig");
+const auth_runtime = @import("../../auth/auth_runtime.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const types = @import("../../shared/types.zig");
 const io_mod = @import("../../shared/io.zig");
@@ -255,7 +256,7 @@ pub const Warmer = struct {
         const started_ms = self.state.in_flight_started_ms;
         debug_trace.logf("cache_warming", "event=ping model={s} generation={d} ping={d}", .{ snapshot.model, generation, self.state.pings });
         self.mutex.unlock(io);
-        const answer = sendPing(snapshot, &self.cancel);
+        const answer = sendPingWithStoredCredential(snapshot, &self.cancel);
         self.mutex.lockUncancelable(io);
         self.sending = null;
         if (snapshot != self.armed) snapshot.destroy(std.heap.c_allocator);
@@ -280,6 +281,8 @@ const Answer = struct {
     outcome: cache_warming.Outcome,
     usage: ?types.Usage = null,
     err: []const u8 = "",
+    /// The gateway refused the ping's credential.
+    unauthorized: bool = false,
 };
 
 fn ignoreEvent(_: *anyopaque, _: agent_stream_provider.Event) void {}
@@ -320,9 +323,49 @@ fn sendPing(snapshot: *const Snapshot, cancel: *std.atomic.Value(bool)) Answer {
     }) catch |err| return .{ .outcome = .failed, .err = @errorName(err) };
     defer result.deinit(alloc);
     return switch (result) {
-        .failed => |failure| .{ .outcome = .failed, .err = @tagName(failure.kind) },
+        .failed => |failure| .{ .outcome = .failed, .err = @tagName(failure.kind), .unauthorized = failure.kind == .unauthorized },
         .completed => |completed| .{ .outcome = outcomeOf(completed.completion.usage), .usage = completed.completion.usage },
     };
+}
+
+/// Sends a ping, and when the gateway refuses its credential, sends it once
+/// more with the login another fx stored after renewing it. The ping only
+/// reads the store, as a session title does, and never calls the issuer: only
+/// the main turn renews the login every fx shares, so a login that expired
+/// with no fx to renew it stops warming. The stored token replaces the
+/// snapshot's, so later pings send it. Runs without the warmer's mutex: only
+/// the ping task reads or writes the snapshot on the wire.
+fn sendPingWithStoredCredential(snapshot: *Snapshot, cancel: *std.atomic.Value(bool)) Answer {
+    const first = sendPing(snapshot, cancel);
+    if (!first.unauthorized or cancel.load(.acquire)) return first;
+    if (!adoptStoredCredential(snapshot)) return first;
+    if (cancel.load(.acquire)) return first;
+    return sendPing(snapshot, cancel);
+}
+
+/// Replaces the snapshot's token with the stored one of the same sign-in:
+/// the same source, account, and team. False when the store holds none, the
+/// refused token, or another team's sign-in.
+fn adoptStoredCredential(snapshot: *Snapshot) bool {
+    const alloc = std.heap.c_allocator;
+    const sign_in = auth_runtime.SharedSignIn.forSource(snapshot.credential_source, snapshot.account_id, snapshot.gateway_team) orelse {
+        debug_trace.logf("cache_warming", "event=credential_not_renewed reason=not_shared", .{});
+        return false;
+    };
+    var stored = (auth_runtime.storedReplacement(alloc, sign_in, snapshot.api_key) catch |err| {
+        debug_trace.logf("cache_warming", "event=credential_not_renewed reason={s}", .{@errorName(err)});
+        return false;
+    }) orelse {
+        debug_trace.logf("cache_warming", "event=credential_not_renewed reason=no_stored_replacement", .{});
+        return false;
+    };
+    defer stored.deinit(alloc);
+    const api_key = alloc.dupe(u8, stored.token) catch return false;
+    std.crypto.secureZero(u8, snapshot.api_key);
+    alloc.free(snapshot.api_key);
+    snapshot.api_key = api_key;
+    debug_trace.logf("cache_warming", "event=credential_renewed from=store", .{});
+    return true;
 }
 
 /// A ping read the entry when the provider served most of it from the
