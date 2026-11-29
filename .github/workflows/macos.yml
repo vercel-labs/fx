@@ -194,8 +194,10 @@ jobs:
           printf '  %s\n' "${files[@]}"
           ./ci-run-files.sh "${files[@]}"
 
+      # A file that fails and then passes on its retry leaves the job green, so this runs whatever the job's result.
+      # The folder holds files only when a row failed, and nothing is uploaded when it is empty.
       - name: Keep what a failing E2E row saw
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: fx-e2e-evidence-shard-${{ matrix.shard.index }}
