@@ -9597,11 +9597,14 @@ const no_plan_message = "Your Google account needs an active Google AI Pro or Go
 /// host that can ask and presses Enter at any wait. Returns how many
 /// requests went out.
 fn runAccountChangeFailure(hooks: *FakeAgentRuntimeDeps, origin: runtime_config.TurnOrigin) !usize {
-    const completions = [_]FakeCompletion{
+    return runAccountChangeCompletions(hooks, origin, &.{
         .{ .status = .forbidden, .needs_account_change = true, .err_body = no_plan_message },
         .{ .content = "MUST_NOT_RUN" },
-    };
-    var gateway = FakeGateway.init(hooks.alloc, &completions);
+    });
+}
+
+fn runAccountChangeCompletions(hooks: *FakeAgentRuntimeDeps, origin: runtime_config.TurnOrigin, completions: []const FakeCompletion) !usize {
+    var gateway = FakeGateway.init(hooks.alloc, completions);
     defer gateway.deinit();
     hooks.enable_interactive_notices = true;
     var fixture = PromptFixture{};
@@ -9630,6 +9633,54 @@ test "processQueuedPrompt ends the turn on one notice when the account must chan
     try std.testing.expectEqualStrings(no_plan_message, hooks.interactive_notices.items[0].body);
     try std.testing.expectEqual(@as(usize, 0), hooks.system_notices.items.len);
     try std.testing.expect(hooks.http_status == null);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+}
+
+/// The one turn the request saved: ended as failed, with the user's
+/// message, so no launch finds it open and sends it again.
+fn expectOneFailedTurn(hooks: *const FakeAgentRuntimeDeps) !void {
+    try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items.len);
+    const turn = hooks.history_turns.items[0].interrupted;
+    try std.testing.expectEqual(types.InterruptedTerminalReason.failed, turn.terminal_reason);
+    try std.testing.expectEqualStrings("user prompt", turn.user.text);
+    try std.testing.expect(turn.assistant == null);
+}
+
+test "processQueuedPrompt saves the turn as failed when the account must change" {
+    var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer hooks.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), try runAccountChangeFailure(&hooks, .root));
+    try expectOneFailedTurn(&hooks);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+}
+
+test "processQueuedPrompt saves the turn a retry left open as failed when the account must change" {
+    var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer hooks.deinit();
+
+    try std.testing.expectEqual(@as(usize, 2), try runAccountChangeCompletions(&hooks, .root, &.{
+        .{ .status = .service_unavailable },
+        .{ .status = .forbidden, .needs_account_change = true, .err_body = no_plan_message },
+        .{ .content = "MUST_NOT_RUN" },
+    }));
+    try expectOneFailedTurn(&hooks);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+}
+
+test "processQueuedPrompt still ends a turn that failed for another reason without saving it" {
+    var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer hooks.deinit();
+    const completions = [_]FakeCompletion{.{ .status = .bad_request, .err_body = "bad request" }};
+    var gateway = FakeGateway.init(hooks.alloc, &completions);
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.provider = .google;
+    job.credential_source = .gemini_api_key;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+    try std.testing.expectEqual(@as(usize, 0), hooks.history_turns.items.len);
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
 }
 

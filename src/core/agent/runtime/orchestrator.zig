@@ -11226,6 +11226,23 @@ fn processQueuedPromptLoop(
                 &stop_state.terminal_materializing,
                 "http_error",
             )) return;
+            // No resend can fix a failure the account must fix, so its turn
+            // ends on disk as failed, with the user's message. Left open, a
+            // later launch would call it interrupted and send it again
+            // (`tests/tla/recovery/Resume.tla` EndFail).
+            if (failure.needs_account_change) {
+                try runtime_interruption.persistFailedTurnOnce(
+                    deps,
+                    finalization,
+                    job,
+                    &interrupted_persisted,
+                    step_ctx,
+                    within_turn_suffix.items,
+                    &stop_state.terminal_materializing,
+                );
+                finish_trace.finish("http_error");
+                return;
+            }
             try finalization.finish(.failed, null, null);
             finish_trace.finish("http_error");
             return;
