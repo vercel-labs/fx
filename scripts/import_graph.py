@@ -1,8 +1,11 @@
 """Read fx's Zig import graph and report where libfx crosses into the CLI side.
 
 Reads every relative `@import("....zig")` under `src/`, outside comments and
-multiline strings, resolves it against the importing file's folder, and keeps
-the edges whose target exists. It prints one JSON document:
+multiline strings, also one that zig fmt writes over several lines or with a
+trailing comma, resolves it against the importing file's folder, and keeps
+the edges whose target exists. A named import of a module that build.zig
+defines, such as @import("session_manager"), is an edge to the module's root
+file. It prints one JSON document:
 
   files      every .zig file under src/
   edges      every [from, to] import edge between those files
@@ -12,6 +15,10 @@ the edges whose target exists. It prints one JSON document:
              and the edges from outside the module that end past the door
   crossings  the first crossings: edges from a file libfx reaches through
              engine files only into a CLI-side file
+
+The reader refuses a tree whose src/ holds a symlink, or a .zig file that is
+not a regular file, and exits 2: the compiler follows a symlink, so skipping
+one could hide an edge, and following one could read outside the tree.
 
 The walk stops at the CLI side, so an engine file that libfx reaches only
 through a CLI file is not walked, and cutting a crossing removes everything
@@ -30,6 +37,7 @@ import os
 import pathlib
 import posixpath
 import re
+import stat
 import sys
 from collections.abc import Iterable, Iterator, Sequence
 
@@ -45,7 +53,24 @@ DOORS = {
     "src/core/session_manager": "src/core/session_manager/api.zig",
     "src/core/workspace_trust": "src/core/workspace_trust/workspace_trust.zig",
 }
-IMPORT_PATTERN = re.compile(r'@import\("([^"]+\.zig)"\)')
+# The named imports that build.zig defines with addImport, and the root file
+# of each. scripts/tests/test_import_graph.py fails when build.zig names one
+# that neither list holds.
+BUILD_MODULES = {
+    "benchmark_exports": "src/benchmark_exports.zig",
+    "file_index": "src/benchmark_exports.zig",
+    "fuzz_seed": "src/fuzz_seed.zig",
+    "session_manager": "src/core/session_manager/api.zig",
+}
+# The named imports whose module build.zig generates (build options, fuzz
+# inputs, test paths) or translates from C, so no file in src/ is their root.
+GENERATED_MODULES = ("build_options", "fuzz_corpus", "node_api", "test_paths")
+IMPORT_PATTERN = re.compile(r'@import\s*\(\s*"([^"\\\n]+)"\s*,?\s*\)')
+# The start of an @import call whose end is on a later line.
+IMPORT_PREFIX = re.compile(r'@import\s*(?:\(\s*(?:"[^"\\\n]*(?:"\s*(?:,\s*)?)?)?)?')
+# A string or char literal, which is kept so that a // or \\ in it starts no
+# comment, or a // comment or a \\ multiline string line, which is dropped.
+LITERAL_OR_COMMENT = re.compile(r'("(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\')|//[^\n]*|\\\\[^\n]*')
 
 Edge = tuple[str, str]
 
@@ -61,40 +86,59 @@ def module_of(path: str) -> str | None:
     return None
 
 
-def code_part(line: str) -> str:
-    """The line up to its `//` comment or `\\\\` multiline string, if any."""
-    quote = ""
-    index = 0
-    while index < len(line):
-        char = line[index]
-        if quote:
-            if char == "\\":
-                index += 1
-            elif char == quote:
-                quote = ""
-        elif line.startswith("//", index) or line.startswith("\\\\", index):
-            return line[:index]
-        elif char in "\"'":
-            quote = char
-        index += 1
-    return line
+def code_text(line: str) -> str:
+    """The line without its `//` comment or `\\\\` multiline string."""
+    return LITERAL_OR_COMMENT.sub(r"\1", line)
+
+
+def line_end(text: str, start: int) -> int:
+    end = text.find("\n", start)
+    return len(text) if end < 0 else end
 
 
 def import_targets(text: str) -> Iterator[str]:
-    for line in text.splitlines():
-        # code_part reads a line one character at a time, so skip the lines
-        # that cannot hold an import.
-        if "@import(" not in line:
-            continue
-        for match in IMPORT_PATTERN.finditer(code_part(line)):
-            yield match.group(1)
+    # A comment, string, or char literal never spans lines in Zig, so only the
+    # lines of an @import call need their comments dropped. A call that goes
+    # on, as zig fmt writes a long one, takes its next lines one at a time
+    # until it either matches or can no longer match.
+    start = text.find("@import")
+    while start >= 0:
+        first = text.rfind("\n", 0, start) + 1
+        end = line_end(text, start)
+        code = code_text(text[first:end])
+        if code.startswith("@import", start - first):
+            call = code[start - first :]
+            while not IMPORT_PATTERN.match(call) and end < len(text) and IMPORT_PREFIX.fullmatch(call):
+                next_end = line_end(text, end + 1)
+                call += "\n" + code_text(text[end + 1 : next_end])
+                end = next_end
+            match = IMPORT_PATTERN.match(call)
+            if match and (match.group(1).endswith(".zig") or match.group(1) in BUILD_MODULES):
+                yield match.group(1)
+        start = text.find("@import", start + 1)
+
+
+class TreeError(Exception):
+    """src/ holds something the reader refuses to read."""
 
 
 def zig_files(repo_root: pathlib.Path) -> list[str]:
-    found = []
-    for folder, _, names in os.walk(repo_root / "src"):
+    found: list[str] = []
+    refused: list[str] = []
+    if (repo_root / "src").is_symlink():
+        refused.append("src")
+    for folder, folders, names in os.walk(repo_root / "src"):
         relative = pathlib.Path(folder).relative_to(repo_root).as_posix()
-        found.extend(f"{relative}/{name}" for name in names if name.endswith(".zig"))
+        refused.extend(f"{relative}/{name}" for name in folders if os.path.islink(os.path.join(folder, name)))
+        for name in names:
+            if not name.endswith(".zig"):
+                continue
+            if stat.S_ISREG(os.lstat(os.path.join(folder, name)).st_mode):
+                found.append(f"{relative}/{name}")
+            else:
+                refused.append(f"{relative}/{name}")
+    if refused:
+        raise TreeError(f"not a regular file or folder (a symlink, pipe, or device): {', '.join(sorted(refused))}")
     return sorted(found)
 
 
@@ -104,7 +148,10 @@ def import_edges(repo_root: pathlib.Path, files: Sequence[str]) -> list[Edge]:
     for path in files:
         text = (repo_root / path).read_text(encoding="utf-8", errors="replace")
         for target in import_targets(text):
-            resolved = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
+            if target in BUILD_MODULES:
+                resolved = BUILD_MODULES[target]
+            else:
+                resolved = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
             if resolved in known:
                 edges.add((path, resolved))
     return sorted(edges)
@@ -168,7 +215,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not (repo_root / "src").is_dir():
         sys.stderr.write(f"{repo_root}: no src/ folder\n")
         return 2
-    json.dump(graph(repo_root), sys.stdout, indent=1)
+    try:
+        data = graph(repo_root)
+    except TreeError as error:
+        sys.stderr.write(f"{repo_root}: {error}\n")
+        return 2
+    json.dump(data, sys.stdout, indent=1)
     sys.stdout.write("\n")
     return 0
 
