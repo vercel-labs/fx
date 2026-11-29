@@ -3,6 +3,7 @@ const agents = @import("core/agents/agents.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("core/shared/io.zig");
+const hooks_host = @import("core/hooks_host/hooks_host.zig");
 const self_exe = @import("core/shared/self_exe.zig");
 const profile_paths = @import("core/shared/profile_paths.zig");
 const terminal_env = @import("core/shared/terminal_env.zig");
@@ -67,6 +68,7 @@ const app_profile_runtime = @import("core/app/app_profile_runtime.zig");
 const app_instances_runtime = @import("core/app/app_instances_runtime.zig");
 const profiles = @import("core/profiles/profiles.zig");
 const app_workspace_runtime = @import("core/app/app_workspace_runtime.zig");
+const terminal_clipboard_runtime = @import("core/app/terminal_clipboard_runtime.zig");
 const app_callbacks = @import("core/app/app_callbacks.zig");
 const app_commands = @import("core/app/app_commands.zig");
 const trace_report = @import("core/app/trace_report.zig");
@@ -107,6 +109,8 @@ const file_index_mod = @import("core/workspace/file_index.zig");
 const mcp_host = @import("core/mcp_host/host.zig");
 const mcp_access_policy = @import("core/mcp/access_policy.zig");
 const app_mcp_runtime = @import("core/app/app_mcp_runtime.zig");
+const app_hook_job_runtime = @import("core/app/app_hook_job_runtime.zig");
+const app_hook_gate_runtime = @import("core/app/app_hook_gate_runtime.zig");
 const app_mods_runtime = if (build_options.libfx) struct {} else @import("core/app/app_mods_runtime.zig");
 const skill_commands = @import("core/skills/skill_commands.zig");
 const skill_runtime = @import("core/skills/skill_runtime.zig");
@@ -382,6 +386,7 @@ test "skill submit snapshot keeps display spans exact while agent bindings dedup
 var resize_interlock = shell_runtime.ResizeApprovalInterlock{};
 const default_context_registry = context_contract.Registry{ .default_provider = builtin_context.provider };
 const WorkspaceHostRuntime = if (host_target.is_wasm) js_host_workspace.Runtime else struct {};
+const UserHooksSlot = if (host_target.is_wasm) void else ?hooks_host.Runtime;
 const selected_host_profile = host_runtime_profile.host;
 const app_api_key_validator = if (host_target.is_wasm)
     api_key_validator.unavailable_provider
@@ -437,6 +442,22 @@ const App = struct {
     const AgentsAppRuntime = app_agents_runtime.Runtime(Self);
     const InstancesAppRuntime = app_instances_runtime.Runtime(Self);
     const WorkspaceAppRuntime = app_workspace_runtime.Runtime(Self);
+    const TerminalClipboardAppRuntime = terminal_clipboard_runtime.Runtime(Self);
+
+    /// Ctrl+V and `/paste` call this where fx cannot read the clipboard itself.
+    pub fn requestTerminalClipboardImage(self: *Self) !void {
+        if (comptime host_target.is_wasm) {
+            return;
+        } else {
+            try TerminalClipboardAppRuntime.request(self);
+        }
+    }
+
+    /// Whether the terminal has shown paste-event support, which Ctrl+V needs
+    /// before it asks the terminal for an image on local Linux.
+    pub fn terminalPasteEventsProven(self: *const Self) bool {
+        return self.terminal_input_runtime.pasteEventsProven();
+    }
 
     pub fn contextRegistry(self: *const Self) context_contract.Registry {
         var registry = default_context_registry;
@@ -616,6 +637,8 @@ const App = struct {
     web_search_models_path: []const u8 = builtin_gateway.models_path,
     lifecycle_runtime: hooks.Runtime = hooks.Runtime.init(std.heap.c_allocator),
     lifecycle_view: hooks.RuntimeView = hooks.RuntimeView.empty(),
+    /// The user's hooks runtime for this process, or null when hooks are off or on Wasm.
+    user_hooks: UserHooksSlot = if (host_target.is_wasm) {} else null,
     notifications: builtin_hooks.notifications.State = .{},
     herdr: builtin_hooks.Client = .{},
     program_status: ui_program_status.Reporter = .{},
@@ -685,6 +708,10 @@ const App = struct {
 
     upgrader: auto_upgrade.AutoUpgrade = .{},
     mcp: app_mcp_runtime.State = .{},
+    /// The `/hook` verbs, run off the UI thread (app_hook_job_runtime.zig).
+    hook_job: app_hook_job_runtime.State = .{},
+    /// A setting change waiting for its ConfigChange hooks (app_hook_gate_runtime.zig).
+    hook_gate: app_hook_gate_runtime.State = .{},
     mods: if (build_options.libfx) struct {} else app_mods_runtime.State = .{},
     /// The profiles `/launch` completes.
     launch_completion: app_profile_runtime.LaunchCompletion = .{},
@@ -1092,6 +1119,9 @@ const App = struct {
     /// The caller must end the process without further teardown; the returned
     /// handoff is owned by the caller.
     pub fn shutdownForProcessExit(self: *App) app_session_runtime.ShutdownOutcome {
+        // The process ends here, so every session closed below reports exit, whatever brought it here. A hangup
+        // closes without setting should_exit, and its SessionEnd hooks would otherwise run as a switch.
+        self.should_exit = true;
         // Shutdown is main's own; its subagents stop in stopChildren and
         // shutdownChildren. Main is named here, not found as the agent on
         // screen, so quitting from a subagent's screen stops main.
@@ -1170,6 +1200,9 @@ const App = struct {
         self.mcp.deinitForProcessExit();
         if (comptime !build_options.libfx) self.mods.deinit();
         shutdown_trace.mark("mcp_children_terminated");
+        self.hook_gate.deinit();
+        self.hook_job.deinit();
+        shutdown_trace.mark("hook_job_joined");
         if (comptime !build_options.libfx) command_auth.shutdown();
         shutdown_trace.mark("complete");
         if (was_interactive) app_lifecycle.writeLastShutdownReport(self.alloc, &shutdown_trace);
@@ -1265,6 +1298,8 @@ const App = struct {
         main_agent.change_tracker.deinit(std.heap.c_allocator);
         for (main_agent.diff_entries.items) |*entry| entry.deinit(std.heap.c_allocator);
         main_agent.diff_entries.deinit(std.heap.c_allocator);
+        self.hook_job.deinit();
+        shutdown_trace.mark("hook_job_joined");
         self.mcp.deinit();
         if (comptime !build_options.libfx) self.mods.deinit();
         shutdown_trace.mark("mcp_deinit");
@@ -1274,6 +1309,11 @@ const App = struct {
         self.main_agent.profile.deinit();
         self.file_index.deinit(std.heap.c_allocator);
         self.lifecycle_runtime.deinit();
+        if (comptime !host_target.is_wasm) {
+            // The check holds the hook runtime, so it ends first (cancel, then join).
+            self.hook_gate.deinit();
+            if (self.user_hooks) |*rt| rt.deinit();
+        }
 
         self.auth.deinit(self.alloc);
         WorkspaceAppRuntime.deinit(self);
@@ -3563,7 +3603,7 @@ const App = struct {
 
     fn collectBracketedPasteFacts(self: *App) void {
         if (!self.terminal_input_runtime.bracketed_paste_rearm.take(io_mod.milliTimestamp())) return;
-        self.terminal.enableBracketedPaste() catch |err| {
+        self.terminal.enableBracketedPaste(self.terminal_input_runtime.paste_events_enabled) catch |err| {
             debug_trace.logf("input", "bracketed_paste_rearm_failed err={s}", .{@errorName(err)});
         };
     }
@@ -3592,12 +3632,15 @@ const App = struct {
             SessionAppRuntime.renameRexSessionAfterFirstFrame(self);
             try SessionAppRuntime.pollPendingInputRestore(self, self.screenAgent());
         }
+        // Before the submit facts: a held prompt starts with the settings the gate decided in this same tick (R2.1).
+        try app_commands.Handlers(App).collectHookGateFacts(self);
         InputSubmitRuntime.collectPendingSubmissionFacts(self, self.screenAgent());
         try InputSubmitRuntime.collectLaunchPromptFacts(self, max_prompt_history);
         InputAppRuntime.collectFilePickerFacts(self, self.screenAgent());
 
         try self.collectThemeFacts();
         self.collectBracketedPasteFacts();
+        if (comptime !host_target.is_wasm) try TerminalClipboardAppRuntime.collectFacts(self);
 
         if (comptime !host_target.is_wasm) {
             UpgradeAppRuntime.collectUpgradeFacts(self);
@@ -3619,6 +3662,7 @@ const App = struct {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
         try app_commands.Handlers(App).collectMcpHostFacts(self, self.screenAgent());
+        try app_commands.Handlers(App).collectHookVerbFacts(self);
         if (comptime !build_options.libfx) try app_commands.Handlers(App).collectModFacts(self);
         if (self.launch_completion.refresh(self.alloc, self.input_runtime.edit_state.input.items, io_mod.homeDir(), self.workspace_root, self.instances.seed.launchDefaults())) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
@@ -4128,11 +4172,20 @@ const App = struct {
     }
 
     fn handleThemeMonitorByte(self: *App, byte: u8) !void {
-        switch (self.terminal_input_runtime.terminal_theme_monitor.feed(
-            byte,
-            io_mod.milliTimestamp(),
-        )) {
+        const now_ms = io_mod.milliTimestamp();
+        const monitor = &self.terminal_input_runtime.terminal_theme_monitor;
+        if (comptime !host_target.is_wasm) {
+            monitor.expectClipboardReply(self.terminal_input_runtime.terminal_clipboard_reader.pending());
+        }
+        switch (monitor.feed(byte, now_ms)) {
             .pending, .consumed => {},
+            // The WebAssembly hosts never ask for the clipboard.
+            .clipboard_packet => if (comptime !host_target.is_wasm) {
+                self.terminal_input_runtime.terminal_clipboard_reader.beginPacket(self.alloc, now_ms);
+            },
+            .clipboard_mode => |support| if (comptime !host_target.is_wasm) {
+                self.terminal_input_runtime.terminal_clipboard_reader.noteModeReport(self.alloc, support, now_ms);
+            },
             .forward => |forwarded| {
                 for (forwarded.slice()) |forwarded_byte| {
                     try self.handleAfterThemeMonitorByte(forwarded_byte);
@@ -4156,6 +4209,17 @@ const App = struct {
                 .theme_monitor => try self.handleAfterThemeMonitorByte(byte),
             }
             return;
+        }
+
+        // A clipboard reply takes its bytes before anything else, so none of
+        // it reaches the composer. A byte it declines is ordinary input.
+        const clipboard_reader = &self.terminal_input_runtime.terminal_clipboard_reader;
+        if (comptime !host_target.is_wasm) {
+            if (clipboard_reader.ownsInput() and clipboard_reader.feedOwnedByte(
+                self.alloc,
+                byte,
+                io_mod.milliTimestamp(),
+            )) return;
         }
 
         switch (ui_input.terminalInputOwner(
@@ -4666,6 +4730,10 @@ fn needsEarlyThreadedIo(args: []const [:0]const u8) bool {
             std.mem.eql(u8, effective_args[1], "approve") or
             std.mem.eql(u8, effective_args[1], "reject");
     }
+    if (std.mem.eql(u8, command, "hook") or std.mem.eql(u8, command, "hooks")) {
+        // `fx hook test` starts the hook commands as child processes.
+        return effective_args.len >= 2 and std.mem.eql(u8, effective_args[1], "test");
+    }
     return std.mem.eql(u8, command, "slack") or
         std.mem.eql(u8, command, "login") or
         std.mem.eql(u8, command, "logout") or
@@ -4699,6 +4767,17 @@ test "auth and upgrade commands use early threaded io without full entry config"
     try std.testing.expect(needsEarlyThreadedIo(&.{@as([:0]const u8, "usage")}));
     try std.testing.expect(needsEarlyThreadedIo(&.{ @as([:0]const u8, "mod"), "add", "https://example.com/glm.git" }));
     try std.testing.expect(needsEarlyThreadedIo(&.{ @as([:0]const u8, "mods"), "update" }));
+}
+
+test "fx hook test uses early threaded io, and the other hook verbs do not" {
+    const test_pre = [_][:0]const u8{ "hook", "test", "PreToolUse" };
+    const test_stop = [_][:0]const u8{ "hooks", "test", "Stop" };
+    const list = [_][:0]const u8{ "hook", "list" };
+    const bare = [_][:0]const u8{"hook"};
+    try std.testing.expect(needsEarlyThreadedIo(&test_pre));
+    try std.testing.expect(needsEarlyThreadedIo(&test_stop));
+    try std.testing.expect(!needsEarlyThreadedIo(&list));
+    try std.testing.expect(!needsEarlyThreadedIo(&bare));
 }
 
 test "every alias of an early threaded io command uses early threaded io" {
@@ -5121,6 +5200,10 @@ fn emptyEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
 }
 
 fn runAcpServer(_: ?*anyopaque, alloc: Allocator, cfg: acp_runner.Config) anyerror!void {
+    // Only the `fx acp` command installs the signal handlers. The libfx addon starts the server through
+    // `acp_server.runWithTransport` (napi_core_main.zig) and never reaches this function (R1.4, R3.9).
+    hooks_host.installExitSignals(&hooks_host.surface_exit_signals);
+    defer hooks_host.restoreExitSignals(&hooks_host.surface_exit_signals);
     return acp_server.run(alloc, cfg);
 }
 
@@ -5873,6 +5956,9 @@ test {
     _ = @import("core/agent/runtime/journal.zig");
     _ = @import("acp/libfx_journal.zig");
     _ = @import("mcp/mcp.zig");
+    _ = @import("hooks/hooks.zig");
+    _ = @import("core/hooks_host/hooks_host.zig");
+    _ = @import("core/hooks_host/decoder_tests.zig");
     _ = @import("core/mcp_host/runtime.zig");
     _ = @import("core/mcp_host/owner_client.zig");
     _ = @import("core/mcp_host/wire_tests.zig");
@@ -5908,8 +5994,10 @@ test {
     _ = @import("core/agent/runtime/assistant_stream.zig");
     _ = @import("core/agent/runtime/execution_memory.zig");
     _ = @import("core/agent/runtime/tool_admission.zig");
+    _ = @import("core/agent/tool_preparation.zig");
     _ = @import("core/agent/runtime/prompt_context.zig");
     _ = @import("core/agent/runtime/runtime_context.zig");
+    _ = @import("core/agent/runtime/user_hooks.zig");
     _ = @import("core/app/app_agent_runtime.zig");
     _ = @import("core/app/app_auth_runtime.zig");
     _ = auth_runtime;
@@ -5932,6 +6020,8 @@ test {
     _ = @import("core/workspace/auto_review_metrics.zig");
     _ = @import("core/app/app_workspace_runtime.zig");
     _ = @import("core/app/app_bootstrap_runtime.zig");
+    _ = @import("core/app/app_hook_job_runtime.zig");
+    _ = @import("core/app/app_hook_gate_runtime.zig");
     _ = @import("core/app/app_callbacks.zig");
     _ = @import("core/app/app_commands.zig");
     _ = @import("core/app/usage_host.zig");
@@ -5974,6 +6064,7 @@ test {
     _ = @import("core/cli/cli_ask.zig");
     _ = @import("core/cli/cli_replay.zig");
     _ = @import("core/cli/cli_surface.zig");
+    _ = @import("core/cli/hook_verbs.zig");
     _ = @import("core/slack/install.zig");
     _ = @import("core/workspace/change_tracker.zig");
     _ = @import("core/shared/collections.zig");
@@ -7991,6 +8082,55 @@ test "the agent list previews each agent by switching, keeps every draft where i
     try std.testing.expectEqualStrings("main draft", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqualStrings("reviewer", first.displayName());
     try std.testing.expectEqualStrings("second", second.displayName());
+}
+
+test "terminal clipboard paste event closes the agents menu and pastes into composer" {
+    const alloc = std.testing.allocator;
+    var write_buf: [512]u8 = undefined;
+    var write_sink: std.Io.Writer = .fixed(&write_buf);
+    var app = App{ .alloc = alloc };
+    app.terminal.test_write_sink = &write_sink;
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer app.terminal_input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+
+    _ = try addTestChildAgent(&app, "reviewer");
+    try app.input_runtime.edit_state.setText(alloc, "draft");
+    app.input_runtime.edit_state.cursor = 5;
+    try app.openAgentsMenu();
+    try app.input_runtime.edit_state.setText(alloc, "search");
+    try std.testing.expect(App.AgentsAppRuntime.menuActive(&app));
+
+    const deliver = struct {
+        fn packet(target: *App, body: []const u8) void {
+            const reader = &target.terminal_input_runtime.terminal_clipboard_reader;
+            reader.beginPacket(target.alloc, 10);
+            for (body) |byte| _ = reader.feedOwnedByte(target.alloc, byte, 10);
+            for ("\x1b\\") |byte| _ = reader.feedOwnedByte(target.alloc, byte, 10);
+        }
+    }.packet;
+
+    deliver(&app, "type=read:status=OK:pw=c2VjcmV0MTIz");
+    deliver(&app, "type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==");
+    deliver(&app, "type=read:status=DONE");
+    try App.TerminalClipboardAppRuntime.collectFacts(&app);
+
+    try std.testing.expect(!App.AgentsAppRuntime.menuActive(&app));
+    try std.testing.expectEqualStrings("draft", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings(
+        "\x1b]5522;type=read:pw=c2VjcmV0MTIz:name=UGFzdGUgZXZlbnQ=;dGV4dC9wbGFpbg==\x1b\\",
+        write_sink.buffered(),
+    );
+
+    deliver(&app, "type=read:status=OK");
+    deliver(&app, "type=read:status=DATA:mime=dGV4dC9wbGFpbg==;IQ==");
+    deliver(&app, "type=read:status=DONE");
+    try App.TerminalClipboardAppRuntime.collectFacts(&app);
+
+    try std.testing.expectEqualStrings("draft!", app.input_runtime.edit_state.input.items);
 }
 
 test "a search edit that makes the agent list show another agent keeps the cursor and selection where they were in the search" {
@@ -11035,6 +11175,54 @@ test "wait card: Ctrl+X over the card's model picker gives the draft back and cl
     try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
 }
 
+test "a subagent's model picker that opens over the agent list closes the list and sets the draft aside, not the list's search" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    const payer = try addTestChildAgent(&app, "payer-id");
+    payer.name = try alloc.dupe(u8, "payer");
+    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+    // Ctrl+X reached fx in the same read as the card's "Switch to another
+    // model", so the list is open, its search empty, when the subagent's
+    // worker asks for the picker.
+    try sendTerminalBytes(&app, "\x18");
+    try std.testing.expect(App.AgentsAppRuntime.menuActive(&app));
+    const handlers = app_callbacks.Bindings(App).workerEventHandlers(&payer.agent);
+
+    try handlers.open_model_picker(handlers.ctx);
+
+    try std.testing.expect(!App.AgentsAppRuntime.menuActive(&app));
+    try std.testing.expect(app.model_choice_target == &payer.agent);
+    try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.card_model_picker_draft.?.edit.input.items);
+}
+
+test "a worker's Google API key prompt stays out of a card's model picker" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+    app.input_runtime.stashModelPickerDraft();
+    try app.input_runtime.textReplacementState().replace(alloc, "/model cl");
+    const handlers = app_callbacks.Bindings(App).workerEventHandlers(&app.main_agent);
+
+    try handlers.open_google_api_key_picker(handlers.ctx);
+
+    try std.testing.expect(!app.auth.picker_active);
+    try std.testing.expectEqualStrings("/model cl", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.card_model_picker_draft.?.edit.input.items);
+}
+
 test "a failed prompt of the agent the agent list opened on stays with it while the list previews another agent" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -11513,6 +11701,126 @@ test "wait card: a model chosen for a subagent in the view is kept in its sessio
     // The subagent's own session keeps it, and the person's settings are
     // never written at all.
     try std.testing.expectEqualStrings("openai/gpt-5-mini", payer.agent.session_persistence.session_preferences.?.model);
+    const settings = try readUserSettings(alloc, home);
+    defer if (settings) |text| alloc.free(text);
+    try std.testing.expect(settings == null);
+}
+
+test "wait card: a subagent's pick that a ConfigChange hook allows reaches the subagent after the picker closes" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const test_home = try TestHome.install(alloc, home);
+    defer test_home.deinit();
+    try test_home.map.put("PATH", "/usr/bin:/bin");
+
+    const hooks_text = "{\"hooks\":{\"ConfigChange\":[{\"hooks\":[{\"type\":\"command\",\"id\":\"gate\",\"command\":\"sleep 0.2\"}]}]}}";
+    try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+    const hooks_path = try profile_paths.rootPath(alloc, home, &.{"hooks.json"});
+    defer alloc.free(hooks_path);
+    try io_mod.writeFileAtomic(alloc, hooks_path, hooks_text);
+    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), hooks_path, std.Io.File.Permissions.fromMode(0o600), .{});
+    const hook_engine = @import("hooks/hooks.zig");
+    {
+        var parsed = try hook_engine.config.parse(alloc, hooks_text, .{ .layer = .profile, .workspace_root = home });
+        defer parsed.deinit(alloc);
+        var named = try hooks_host.trust.namedFiles(alloc, parsed.hooks[0].command, home, home);
+        defer named.deinit(alloc);
+        const digest = try hooks_host.trust.digest(alloc, &parsed.hooks[0], home, named.files);
+        var store = hooks_host.trust.Store{};
+        defer store.deinit(alloc);
+        try store.add(alloc, digest, "wait card gate test hook");
+        const trust_file = try hooks_host.trust.path(alloc, home);
+        defer alloc.free(trust_file);
+        try hooks_host.trust.save(alloc, trust_file, &store);
+    }
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer app.model_cache.deinit();
+    defer app.provider_selection.deinit();
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer {
+        app.hook_gate.deinit();
+        if (app.user_hooks) |*rt| rt.deinit();
+    }
+    app.workspace_root = try alloc.dupe(u8, home);
+    defer {
+        alloc.free(app.workspace_root);
+        app.workspace_root = "";
+    }
+    var hook_runtime = try hooks_host.Runtime.init(alloc, .{
+        .enabled = true,
+        .home = home,
+        .workspace_root = home,
+    });
+    hook_runtime.native.base_env = &test_home.map;
+    hook_runtime.refresh();
+    app.user_hooks = hook_runtime;
+
+    {
+        const cache_alloc = std.heap.c_allocator;
+        const id = try cache_alloc.dupe(u8, "openai/gpt-5-mini");
+        errdefer cache_alloc.free(id);
+        const model_type = try cache_alloc.dupe(u8, "language");
+        errdefer cache_alloc.free(model_type);
+        var efforts: std.ArrayList(types.ReasoningEffort) = .empty;
+        errdefer efforts.deinit(cache_alloc);
+        try efforts.append(cache_alloc, types.ReasoningEffort.literal("low"));
+        try efforts.append(cache_alloc, types.ReasoningEffort.literal("high"));
+        try app.model_cache.catalog.append(cache_alloc, .{
+            .id = id,
+            .model_type = model_type,
+            .has_reasoning = true,
+            .reasoning_efforts = efforts,
+        });
+        app.model_cache.state = .ready;
+    }
+
+    const payer = try addTestChildAgent(&app, "payer-id");
+    payer.name = try alloc.dupe(u8, "payer");
+    try giveTestPreferences(alloc, payer, "openai/gpt-5");
+    defer for ([_]*agents.Agent{ &app.main_agent, &payer.agent }) |agent| {
+        agent.approval_prompt.deinit(alloc);
+        agent.question_prompt.deinit(alloc);
+        if (agent.session_persistence.session_preferences) |*preferences| preferences.deinit(alloc);
+    };
+
+    const main_model_before = try alloc.dupe(u8, provider_runtime.modelOf(&app, &app.main_agent));
+    defer alloc.free(main_model_before);
+    const main_effort_before = app.main_agent.effort;
+
+    app.model_choice_target = &payer.agent;
+    const picked_effort = types.ReasoningEffort.literal("high");
+    try @import("core/session/session_commands.zig").Commands(App).selectModelFromPicker(
+        &app,
+        &app.main_agent,
+        "openai/gpt-5-mini",
+        picked_effort,
+        false,
+        false,
+    );
+
+    try std.testing.expect(app.hook_gate.pending != null);
+
+    // Simulates the next tick after the picker closes while the hook gate still waits.
+    App.AgentsAppRuntime.settleModelChoiceTarget(&app);
+
+    const job = app.hook_gate.gate.current orelse return error.HookGateNotStarted;
+    try std.testing.expect(@import("core/shared/testing_listener.zig").waitFor(&job.done, 10_000));
+    try app_commands.Handlers(App).collectHookGateFacts(&app);
+    try std.testing.expect(app.hook_gate.pending == null);
+
+    try std.testing.expectEqualStrings("openai/gpt-5-mini", payer.agent.session_persistence.session_preferences.?.model);
+    try std.testing.expectEqualStrings("high", payer.agent.effort.label());
+    try std.testing.expectEqualStrings(main_model_before, provider_runtime.modelOf(&app, &app.main_agent));
+    try std.testing.expectEqualStrings(main_effort_before.label(), app.main_agent.effort.label());
     const settings = try readUserSettings(alloc, home);
     defer if (settings) |text| alloc.free(text);
     try std.testing.expect(settings == null);

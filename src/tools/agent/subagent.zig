@@ -63,7 +63,7 @@ pub fn decode(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         debug_trace.logf("subagent", "request decode rejected code={s} field={s}", .{ decodeErrorCode(err), problem.field });
         const correction = try problemText(arena, err, problem);
-        return decodeFailure(ctx, decodeErrorCode(err), correction) catch return error.OutOfMemory;
+        return try decodeFailure(ctx, decodeErrorCode(err), correction);
     };
     const request = model_contract.validateRequest(ctx.allocator, request_input) catch |err| {
         const refused_with = try refusal.fromValidation(err);
@@ -99,7 +99,7 @@ fn decodeFailure(
 }
 
 fn refused(ctx: tool_dispatch.DispatchContext, why: refusal.Refusal) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    return .{ .failure = why.body(ctx.allocator) catch return error.OutOfMemory };
+    return .{ .failure = try why.body(ctx.allocator) };
 }
 
 /// Pure: the correction a model sees for a call that failed to decode.
@@ -330,7 +330,7 @@ pub fn call(
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const provider = ctx.subagent_provider orelse {
         const unavailable: refusal.Refusal = .host_unavailable;
-        const body = unavailable.body(ctx.allocator) catch return error.OutOfMemory;
+        const body = try unavailable.body(ctx.allocator);
         return .{ .failure = body };
     };
     const request = &erased.as(Input).request;

@@ -18396,6 +18396,82 @@ test("fx ask --json encodes control bytes once in grep_files and glob_files path
   }
 });
 
+test("fx ask --json encodes control bytes and quotes across grep_files FIFO, web_fetch, web_search, and read_tool_result failures", async () => {
+  const root = createFixtureRoot("encode-four-tool-failures");
+  const tracePath = join(root.root, "trace.log");
+  writeFileSync(
+    join(root.home, ".fx", "settings.json"),
+    JSON.stringify({ permission_mode: "full-access" }),
+  );
+  const fifoName = 'bad\u001b[31m\u0007\n"pipe';
+  const fifoPath = join(root.workspace, fifoName);
+  const mkfifo = spawnSync("mkfifo", [fifoPath]);
+  expect(mkfifo.status, mkfifo.stderr?.toString() ?? "").toBe(0);
+
+  const badFetchKey = 'bad\u001b[31m\u0007\n"fetch';
+  const badSearchKey = 'bad\u001b[31m\u0007\n"search';
+  const badHandle = 'bad\u001b[31m\u0007\n"handle';
+  const responses = [
+    fakeGatewaySse([
+      { type: "tool-call", toolCallId: "grep_fifo_1", toolName: "grep_files", input: { pattern: "needle", path: fifoName } },
+      { type: "tool-call", toolCallId: "fetch_bad_key_1", toolName: "web_fetch", input: { url: "http://127.0.0.1:9/unused", [badFetchKey]: 1 } },
+      { type: "tool-call", toolCallId: "search_bad_key_1", toolName: "web_search", input: { query: "zig", [badSearchKey]: 1 } },
+      { type: "tool-call", toolCallId: "read_bad_handle_1", toolName: "read_tool_result", input: { handle: badHandle } },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]),
+    fakeGatewayFinalText("Saw all four encoded tool failures."),
+  ];
+  const gateway = startGateway(() =>
+    responses.shift() ?? new Response("unexpected request", { status: 500 })
+  );
+  try {
+    const result = await runFx(
+      ["ask", "--json", "Run all four failing tool calls."],
+      {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway, tracePath),
+        timeoutMs: 15_000,
+      },
+    );
+    expect(result.code, `stdout=${result.stdout}\nstderr=${result.stderr}`).toBe(0);
+    const json = parseAskJson(result.stdout);
+    expect(json.exit_code).toBe(0);
+    expect(json.output).toBe("Saw all four encoded tool failures.");
+    expect(gateway.requestCount()).toBe(2);
+    const nextRequestBody = gateway.requests[1]!.body;
+
+    const grepOutput = toolResultOutput(nextRequestBody, "grep_fifo_1");
+    expect(grepOutput).not.toContain("\u001b");
+    expect(grepOutput).not.toContain("\u0007");
+    expect(grepOutput).not.toContain("\n");
+    expect(grepOutput).not.toContain('"');
+    expect(grepOutput).toContain("Not a regular file or directory: ");
+    expect(grepOutput).toContain("bad&#x1b;[31m&#x07;&#x0a;&quot;pipe");
+
+    const fetchOutput = toolResultOutput(nextRequestBody, "fetch_bad_key_1");
+    expect(fetchOutput).not.toContain("\u001b");
+    expect(fetchOutput).not.toContain("\u0007");
+    expect(fetchOutput).not.toContain("\n");
+    expect(fetchOutput).toContain('web_fetch field "bad&#x1b;[31m&#x07;&#x0a;&quot;fetch" is not allowed');
+
+    const searchOutput = toolResultOutput(nextRequestBody, "search_bad_key_1");
+    expect(searchOutput).not.toContain("\u001b");
+    expect(searchOutput).not.toContain("\u0007");
+    expect(searchOutput).not.toContain("\n");
+    expect(searchOutput).toContain('web_search field "bad&#x1b;[31m&#x07;&#x0a;&quot;search" is not supported');
+
+    const readOutput = toolResultOutput(nextRequestBody, "read_bad_handle_1");
+    expect(readOutput).not.toContain("\u001b");
+    expect(readOutput).not.toContain("\u0007");
+    expect(readOutput).not.toContain("\n");
+    expect(readOutput).not.toContain('"');
+    expect(readOutput).toContain("read_tool_result failed for handle bad&#x1b;[31m&#x07;&#x0a;&quot;handle:");
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+});
+
 test("fx ask --json reports unsupported tty shell as a failed tool result and continues", async () => {
   const root = createFixtureRoot("unsupported-shell-tool-result");
   const tracePath = join(root.root, "trace.log");
