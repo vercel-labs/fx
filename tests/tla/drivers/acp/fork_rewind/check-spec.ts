@@ -9,7 +9,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SPEC_DIR, outDir, runTlc, sha256File, tlcToolchain, writeJson } from "./tlc";
 
-type Mutant = { id: string; note: string; from: string; to: string; expect: string; rewinds?: number };
+type Mutant = { id: string; note: string; from: string; to: string; expect: string; rewinds?: number; also?: { from: string; to: string }[] };
 
 const MUTANTS: Mutant[] = [
   {
@@ -118,6 +118,18 @@ const MUTANTS: Mutant[] = [
     expect: "NoStaleRewinder",
     rewinds: 2,
   },
+  {
+    id: "stale-rewinder-clears-flag",
+    note: "the guard is gone and the rewind clears the client's stale flag, so a check of the state after the rewind sees a fresh client",
+    from: `/\\ ~stale[c] /\\ rewinds < MaxRewinds`,
+    to: `/\\ rewinds < MaxRewinds`,
+    also: [{
+      from: `    /\\ UNCHANGED <<running, turns, forks, open, stale>>`,
+      to: `    /\\ stale' = [stale EXCEPT ![c] = FALSE]\n    /\\ UNCHANGED <<running, turns, forks, open>>`,
+    }],
+    expect: "NoStaleRewinder",
+    rewinds: 2,
+  },
 ];
 
 const SPEC_FILES = ["AcpForkRewind.tla", "MCAcpForkRewind.tla", "MCAcpForkRewind.cfg"];
@@ -153,11 +165,15 @@ async function main() {
   const source = readFileSync(join(SPEC_DIR, "AcpForkRewind.tla"), "utf8");
   const mutants = [];
   for (const mutant of MUTANTS) {
-    const count = source.split(mutant.from).length - 1;
-    if (count !== 1) throw new Error(`mutant ${mutant.id}: pattern matched ${count} times`);
+    let text = source;
+    for (const edit of [{ from: mutant.from, to: mutant.to }, ...(mutant.also ?? [])]) {
+      const count = text.split(edit.from).length - 1;
+      if (count !== 1) throw new Error(`mutant ${mutant.id}: pattern matched ${count} times`);
+      text = text.replace(edit.from, edit.to);
+    }
     const dir = join(reportDir, "mutants", mutant.id);
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "AcpForkRewind.tla"), source.replace(mutant.from, mutant.to));
+    writeFileSync(join(dir, "AcpForkRewind.tla"), text);
     writeFileSync(join(dir, "Target.cfg"), targetCfg(mutant.expect, mutant.rewinds ?? 1));
     const run = await runTlc(dir, "MCAcpForkRewind.tla", "Target.cfg", ["MCAcpForkRewind.tla"]);
     const violated = ACTION_PROPERTIES.has(mutant.expect)
