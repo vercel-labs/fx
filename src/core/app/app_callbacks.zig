@@ -773,7 +773,6 @@ pub fn Bindings(comptime App: type) type {
                                     };
                                     defer if (session_display) |bytes| alloc.free(bytes);
                                     const session_label = tool_presentation.terminalSessionCompletedActionLabel(
-                                        alloc,
                                         app.toolRegistry(agent),
                                         session_call,
                                     ) catch |err| blk: {

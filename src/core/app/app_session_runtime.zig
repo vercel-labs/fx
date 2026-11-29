@@ -4473,7 +4473,6 @@ pub fn Runtime(comptime App: type) type {
                     defer mem_utils.deinit_arena(scratch_state);
                     const scratch = scratch_state.allocator();
                     const label = tooling_presentation.terminalSessionCompletedActionLabel(
-                        scratch,
                         self.app.toolRegistry(agents.screenAgentOf(self.app)),
                         call,
                     ) catch |err| {
@@ -7416,8 +7415,8 @@ const TestApp = struct {
         return builtin_tools.advertisement_set.registry;
     }
 
-    fn historicalToolActivityKind(self: *TestApp, _: anytype, call: types.ToolCall) types.ToolActivityKind {
-        return tool_dispatch.toolActivityKindForCall(self.alloc, builtin_tools.advertisement_set.registry, call);
+    fn historicalToolActivityKind(_: *TestApp, _: anytype, call: types.ToolCall) types.ToolActivityKind {
+        return tool_dispatch.toolActivityKindForCall(builtin_tools.advertisement_set.registry, call);
     }
 
     pub fn snapshotMcpToolNames(self: *TestApp, alloc: Allocator) ![][]u8 {
@@ -14034,8 +14033,8 @@ const Eb03SwitchApp = struct {
     fn toolRegistry(_: *const Eb03SwitchApp, _: anytype) tool_dispatch.Registry {
         return builtin_tools.advertisement_set.registry;
     }
-    fn historicalToolActivityKind(self: *Eb03SwitchApp, _: anytype, call: types.ToolCall) types.ToolActivityKind {
-        return tool_dispatch.toolActivityKindForCall(self.alloc, builtin_tools.advertisement_set.registry, call);
+    fn historicalToolActivityKind(_: *Eb03SwitchApp, _: anytype, call: types.ToolCall) types.ToolActivityKind {
+        return tool_dispatch.toolActivityKindForCall(builtin_tools.advertisement_set.registry, call);
     }
 };
 
