@@ -118,7 +118,7 @@ pub fn ApprovalRuntime(comptime App: type) type {
                         requestActiveSurfaceFrame(app);
                     }
                 },
-                .history_up, .cursor_up => {
+                .cursor_up => {
                     _ = try applyDecisionAction(
                         app,
                         agent,
@@ -127,7 +127,7 @@ pub fn ApprovalRuntime(comptime App: type) type {
                     );
                     requestActiveSurfaceFrame(app);
                 },
-                .history_down, .cursor_down => {
+                .cursor_down => {
                     _ = try applyDecisionAction(
                         app,
                         agent,

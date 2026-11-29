@@ -1868,13 +1868,17 @@ pub const WorkerRuntime = struct {
         hooks.record_withdrawn(hooks.ctx, input_id);
     }
 
-    /// Whether the steering preview shows `prompt` while it waits for the
-    /// running turn. A subagent's report or message joins the turn as
-    /// steering too, but once the turn takes it the transcript shows it as
-    /// that subagent's row (`subagent/reports.zig`), so the preview never
-    /// draws it as a message the user typed.
+    /// Whether the steering preview shows `prompt` while it waits in the queue.
+    /// Every newly submitted user/parent prompt stays visible from admission
+    /// until its turn paints it: as steering while it can join the running
+    /// turn, or queued once it must wait for a turn of its own. Subagent
+    /// reports/messages (`author == .child`) and already-presented resume
+    /// prompts are omitted so they are never shown as fresh user input or
+    /// painted twice.
     fn previewsAsSteering(prompt: QueuedPrompt) bool {
-        return prompt.delivery.isSteering() and prompt.author != .child;
+        if (prompt.author == .child) return false;
+        if (prompt.user_prompt_already_presented or prompt.recovery_checkpoint != null) return false;
+        return true;
     }
 
     /// Whether steering `prompt` moves a running shell command to the
@@ -3192,6 +3196,15 @@ pub const WorkerRuntime = struct {
         return self.active_turn_id;
     }
 
+    fn pendingFeedbackText(event: WorkerEvent) ?[]const u8 {
+        return switch (event) {
+            .append_user_feedback => |text| text,
+            .begin_prompt => |turn| if (turn.author != .child) turn.text else null,
+            .begin_prompt_with_skill_bindings => |begin| if (begin.prompt.author != .child) begin.prompt.text else null,
+            else => null,
+        };
+    }
+
     /// Returns one coherent, allocator-owned steering presentation snapshot.
     /// Its messages are the steering `previewsAsSteering` shows.
     pub fn snapshotSteeringPresentation(self: *WorkerRuntime, alloc: std.mem.Allocator) !SteeringPresentationSnapshot {
@@ -3209,7 +3222,7 @@ pub const WorkerRuntime = struct {
         snapshot.pending_feedback = pending: {
             var count: usize = 0;
             for (self.worker_events.items) |event| {
-                if (event == .append_user_feedback) count += 1;
+                if (pendingFeedbackText(event) != null) count += 1;
             }
             if (count == 0) break :pending &.{};
             const feedback = try alloc.alloc([]u8, count);
@@ -3217,8 +3230,8 @@ pub const WorkerRuntime = struct {
             var written: usize = 0;
             errdefer for (feedback[0..written]) |message| alloc.free(message);
             for (self.worker_events.items) |event| {
-                if (event == .append_user_feedback) {
-                    feedback[written] = try alloc.dupe(u8, event.append_user_feedback);
+                if (pendingFeedbackText(event)) |text| {
+                    feedback[written] = try alloc.dupe(u8, text);
                     written += 1;
                 }
             }
@@ -4291,7 +4304,7 @@ fn dupePendingBatchSnapshot(alloc: std.mem.Allocator, pending: OwnedQuestionBatc
 fn appendGrantToQueuedPrompt(alloc: std.mem.Allocator, prompt: *QueuedPrompt, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) !void {
     for (prompt.grants) |*grant| {
         if (!std.mem.eql(u8, grant.tool_name, tool_name) or !std.mem.eql(u8, grant.target_path, target_path)) continue;
-        if (!permissions.grantAppliesInShellEpoch(grant.*, shell_epoch)) grant.shell_epoch = shell_epoch;
+        permissions.advanceGrantShellEpoch(grant, shell_epoch);
         return;
     }
     const tool_name_dup = try alloc.dupe(u8, tool_name);
@@ -7223,6 +7236,58 @@ test "a rich message behind waiting work keeps a turn of its own" {
     const rich = (try runtime.tryTakeNextPrompt(alloc)).?;
     defer freeQueuedPrompt(alloc, rich);
     try std.testing.expectEqualStrings("newer with image", rich.prompt);
+}
+
+test "steered prompt stays visible through finishProcessing, next-turn claim, and ordinary fallback" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(41));
+
+    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "follow-up", "model"));
+    runtime.finishProcessing();
+
+    // After finishProcessing demotes untaken steering to .continuation, the
+    // snapshot still lists it.
+    {
+        var snapshot = try runtime.snapshotSteeringPresentation(alloc);
+        defer snapshot.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), snapshot.messages.len);
+        try std.testing.expectEqualStrings("follow-up", snapshot.messages[0]);
+        try std.testing.expect(!snapshot.waits_for_boundary);
+    }
+
+    // Once tryTakeNextPrompt moves it from queued_prompts into a pending
+    // begin_prompt worker event, the snapshot still shows it until drained.
+    const next_job = (try runtime.tryTakeNextPrompt(alloc)).?;
+    defer freeQueuedPrompt(alloc, next_job);
+    {
+        var claimed = try runtime.snapshotSteeringPresentation(alloc);
+        defer claimed.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), claimed.messages.len);
+        try std.testing.expectEqual(@as(usize, 1), claimed.pending_feedback.len);
+        try std.testing.expectEqualStrings("follow-up", claimed.pending_feedback[0]);
+    }
+
+    var events = runtime.takeEvents();
+    defer freeEventList(alloc, &events);
+    {
+        var drained = try runtime.snapshotSteeringPresentation(alloc);
+        defer drained.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), drained.pending_feedback.len);
+    }
+
+    // An ordinary user prompt queued behind an explicit cancel stays visible too.
+    runtime.requestInteractiveCancel();
+    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "after-cancel", "model"));
+    try std.testing.expect(runtime.queued_prompts.items[0].delivery == .ordinary);
+    {
+        var ordinary = try runtime.snapshotSteeringPresentation(alloc);
+        defer ordinary.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), ordinary.messages.len);
+        try std.testing.expectEqualStrings("after-cancel", ordinary.messages[0]);
+    }
+    runtime.finishProcessing();
 }
 
 test "a turn takes in only the messages right behind it, so none passes older work" {
@@ -11912,6 +11977,18 @@ test "a bash approval made again after a shell refresh keeps one queued grant at
 
     try appendGrantToQueuedPrompt(alloc, &prompt, "bash", "git status", 0);
     try appendGrantToQueuedPrompt(alloc, &prompt, "bash", "git status", 1);
+
+    try std.testing.expectEqual(@as(usize, 1), prompt.grants.len);
+    try std.testing.expectEqual(@as(u64, 1), prompt.grants[0].shell_epoch);
+}
+
+test "a late bash approval from an older shell epoch leaves a queued grant at its epoch" {
+    const alloc = std.testing.allocator;
+    var prompt = try makePrompt(alloc, "grant", "model");
+    defer freeQueuedPrompt(alloc, prompt);
+
+    try appendGrantToQueuedPrompt(alloc, &prompt, "bash", "git status", 1);
+    try appendGrantToQueuedPrompt(alloc, &prompt, "bash", "git status", 0);
 
     try std.testing.expectEqual(@as(usize, 1), prompt.grants.len);
     try std.testing.expectEqual(@as(u64, 1), prompt.grants[0].shell_epoch);

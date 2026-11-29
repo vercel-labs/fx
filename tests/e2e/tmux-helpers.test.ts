@@ -46,7 +46,6 @@ import {
 const tmuxTest = test.skipIf(!tmuxAvailable());
 const TMUX_DEFAULT_TEST_SWITCHES = new Set<string>([
   "FX_TEST_SKIP_ONBOARDING",
-  "FX_TEST_SKIP_WORKSPACE_TRUST",
   "FX_TEST_INPUT_LOOP_NETWORK_GUARD",
 ]);
 const UNIT_ONLY_TEST_ENV_KEYS = new Set<string>([
