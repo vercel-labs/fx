@@ -11,7 +11,6 @@ const app_permission_runtime = @import("app_permission_runtime.zig");
 const personal_shortcut_runtime = @import("personal_shortcut_runtime.zig");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
-const app_trust_runtime = @import("app_trust_runtime.zig");
 const app_workspace_runtime = @import("app_workspace_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const project_config = @import("../mcp/project_config.zig");
@@ -668,15 +667,12 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        /// True when no surface sits above the composer: trust, paste, approval,
+        /// True when no surface sits above the composer: paste, approval,
         /// question, transcript, agents, pickers, menus, and an open model
         /// picker all keep their own keys.
         fn composerOwnsKeyboard(app: *App, agent: *AppAgent) bool {
             if (comptime @hasField(AppAgent, "wait_card_prompt")) {
                 if (agent.wait_card_prompt.isActive()) return false;
-            }
-            if (comptime @hasField(App, "trust")) {
-                if (app.trust.asking()) return false;
             }
             if (terminalPasteActive(app)) return false;
             if (agent.question_prompt.isActive() or approvalOwnsCurrentSurface(app, agent)) return false;
@@ -714,9 +710,6 @@ pub fn Runtime(comptime App: type) type {
                     .action => |decoded| decoded.action != .ignore,
                 };
                 if (user_key) app_upgrade_runtime.Runtime(App).noteUserInput(app, io_mod.milliTimestamp());
-            }
-            if (comptime @hasField(App, "trust")) {
-                if (try app_trust_runtime.Runtime(App).routeIngress(app, ingress)) return null;
             }
             if (terminalIngressCancelsPendingFullTranscriptOpen(ingress)) {
                 _ = full_transcript_rt.cancelPendingOpenForInput(app);
