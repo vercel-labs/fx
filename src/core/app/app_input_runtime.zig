@@ -348,7 +348,7 @@ pub fn Runtime(comptime App: type) type {
                             // Enter on the highlighted row. Only from the end
                             // of the text, so Right keeps moving the cursor
                             // while editing.
-                            if (!paste_rt.composerBorrowedAsQuery(app) and
+                            if (!composerBorrowedForPicker(app) and
                                 !intent.extend_selection and
                                 app.input_runtime.edit_state.selectionRange() == null and
                                 !agent.stream.active and
@@ -3562,6 +3562,17 @@ pub fn Runtime(comptime App: type) type {
             return false;
         }
 
+        // `composerBorrowedAsQuery` omits the Ctrl+X agent list, which also
+        // borrows the composer as its search box (`agents_menu.draft`), so Right
+        // stays on cursor movement while the list is open.
+        fn composerBorrowedForPicker(app: *App) bool {
+            if (paste_rt.composerBorrowedAsQuery(app)) return true;
+            if (comptime @hasField(App, "instances")) {
+                if (app.instances.agents_menu.open) return true;
+            }
+            return false;
+        }
+
         fn cancelUsageMenu(app: *App, reason: []const u8) bool {
             if (!usageMenuActive(app)) return false;
             const query = app.input_runtime.edit_state.input.items;
@@ -4162,6 +4173,12 @@ const RoutingFakeApp = struct {
     subagents: RoutingSubagents = .{},
     permission_engine: permissions.PermissionEngine = .{},
     upgrader: RoutingUpgradeStatus = .{},
+    instances: struct {
+        agents_menu: struct {
+            open: bool = false,
+            draft: ?composer_stash.State = null,
+        } = .{},
+    } = .{},
     main_agent: struct {
         pending_images: std.ArrayList(types.ImageAttachment) = .empty,
         effort: types.ReasoningEffort = .auto,
@@ -8935,6 +8952,41 @@ test "B1829 T3b: bracketed paste of $skill under composer-borrowing catalog menu
         try input_paste_runtime.PasteEditRuntime(RoutingFakeApp).handlePastedBytes(&app, (&app).agent(), "$demo", 4096);
         try std.testing.expect(!app.skills.menu.active);
         try std.testing.expectEqualStrings("$demo", app.input_runtime.edit_state.input.items);
+    }
+}
+
+test "B1829 T3c: Right arrow and pasted $skill under open agents menu stay in search" {
+    const alloc = std.testing.allocator;
+    const skills = [_]skill_runtime.Skill{.{
+        .name = "skill",
+        .description = "skill",
+        .path = "/tmp/skill/SKILL.md",
+        .source = .workspace_shared,
+    }};
+
+    // (a) Right arrow at the end of `/provider codex` must not submit the provider picker.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.instances.agents_menu.open = true;
+        try app.input_runtime.textReplacementState().replace(alloc, "/provider codex");
+        try std.testing.expectEqual("/provider codex".len, app.input_runtime.edit_state.cursor);
+
+        try feedRoutingBytes(&app, "\x1b[C");
+        try std.testing.expectEqualStrings("/provider codex", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(picker_state.ProviderPickerStage.provider, app.input_runtime.picker.provider_picker_stage);
+    }
+
+    // (b) Bracketed paste of `$skill` must not open the skills menu.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.skills.items = @constCast(&skills);
+        app.instances.agents_menu.open = true;
+
+        try input_paste_runtime.PasteEditRuntime(RoutingFakeApp).handlePastedBytes(&app, (&app).agent(), "$skill", 4096);
+        try std.testing.expect(!app.skills.menu.active);
+        try std.testing.expectEqualStrings("$skill", app.input_runtime.edit_state.input.items);
     }
 }
 

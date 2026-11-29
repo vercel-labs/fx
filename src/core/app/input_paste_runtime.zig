@@ -799,6 +799,11 @@ pub fn PasteEditRuntime(comptime App: type) type {
             if (app.skills.menu.active) return;
             // A pasted `$name` is part of a borrowed query, not a mention.
             if (composerBorrowedAsQuery(app)) return;
+            // The Ctrl+X agent list also borrows the composer (`agents_menu.draft`)
+            // and is omitted by `composerBorrowedAsQuery`.
+            if (comptime @hasField(App, "instances")) {
+                if (app.instances.agents_menu.open) return;
+            }
 
             const input = app.input_runtime.edit_state.input.items;
             var index = @min(start, input.len);
