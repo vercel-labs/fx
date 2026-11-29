@@ -1310,8 +1310,9 @@ const App = struct {
 
     pub fn suspendToJobControl(self: *App) !void {
         try self.flushBeforeBlockingExternalWork();
-        // Suspending clears fx's program status record; report it again on resume.
+        // Suspending clears fx's program status records; report them again on resume.
         defer self.program_status.invalidate();
+        defer AgentsAppRuntime.invalidateSubagentStatus(self);
         try SessionAppRuntime.suspendToJobControl(self, footer_rows);
         // The suspend restore turned theme notifications off, and the theme
         // may have changed while fx was stopped.
@@ -3726,6 +3727,7 @@ const App = struct {
         AgentsAppRuntime.settleModelChoiceTarget(self);
         AgentsAppRuntime.settleLentWaitCard(self);
         AgentsAppRuntime.lendPrompt(self);
+        AgentsAppRuntime.reportSubagentStatus(self);
         HerdrAppRuntime.reconcile(self);
         SessionAppRuntime.reportProgramResume(self);
         SessionAppRuntime.noticeRexRule(self);
