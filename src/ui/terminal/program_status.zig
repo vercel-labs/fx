@@ -173,8 +173,9 @@ fn writeReport(w: *std.Io.Writer, activity: Activity, settled: Settled) std.Io.W
 /// Where a question stands in its batch, counted from 1.
 pub const Place = struct { number: usize, count: usize };
 
-/// A longer choice label could not fit in a message.
-pub const max_choice_label_bytes = max_message_bytes;
+/// A longer choice label is shortened with "...", so a question with the
+/// usual number of choices keeps every choice and most of its text.
+pub const max_choice_label_bytes = 160;
 
 /// Marks the choice where the user types an answer of their own.
 const free_text_marker = " (free text)";
@@ -201,13 +202,22 @@ pub const MessageBuilder = struct {
         const number = std.mem.print(&number_buffer, "{s}[{d}] ", .{ separator, self.choice_count }) catch unreachable; // 32 bytes hold any usize.
         var len = self.choices_len;
         if (appendBytes(&self.choices, &len, number)) {
-            const cleaned = appendOneLine(&self.choices, len, label);
-            // An empty label leaves "[2]" without a trailing space.
-            len = if (cleaned.len == len) len - 1 else cleaned.len;
-            if (cleaned.complete and (!free_text or appendBytes(&self.choices, &len, free_text_marker))) {
-                self.choices_len = len;
-                return;
-            }
+            const label_room = @min(self.choices.len, len + max_choice_label_bytes);
+            const cleaned = appendOneLine(self.choices[0..label_room], len, label);
+            const label_cut = !cleaned.complete and label_room < self.choices.len;
+            if (cleaned.complete or label_cut) {
+                len = if (label_cut)
+                    endWithMarker(self.choices[0..label_room], cleaned.len)
+                else if (cleaned.len == len)
+                    // An empty label leaves "[2]" without a trailing space.
+                    len - 1
+                else
+                    cleaned.len;
+                if (!free_text or appendBytes(&self.choices, &len, free_text_marker)) {
+                    self.choices_len = len;
+                    return;
+                }
+            } else len = cleaned.len;
         }
         self.choices_cut = true;
         self.choices_len = endWithMarker(&self.choices, len);
@@ -526,6 +536,17 @@ test "program status shortens a long question first so its choices stay whole" {
     try std.testing.expect(std.mem.startsWith(u8, message, "Q2 of 3: é"));
     try std.testing.expect(std.mem.endsWith(u8, message, "é... [1] main [2] Other (free text)"));
     try std.testing.expect(std.unicode.utf8ValidateSlice(message));
+
+    // Long labels are each shortened, so the question and every choice,
+    // with the free-text one, stay in the message.
+    var long_labels: MessageBuilder = .{};
+    for (0..6) |_| long_labels.addChoice(text_utils.repeat("w", 350), false);
+    long_labels.addChoice("Other", true);
+    const shortened = long_labels.finish(.{ .number = 1, .count = 1 }, "Which choice?");
+    try std.testing.expect(shortened.len <= protocol_max_message_bytes);
+    try std.testing.expect(std.mem.startsWith(u8, shortened, "Q1 of 1: Which choice? [1] www"));
+    try std.testing.expect(std.mem.find(u8, shortened, "w... [6] www") != null);
+    try std.testing.expect(std.mem.endsWith(u8, shortened, "w... [7] Other (free text)"));
 
     // Choices that cannot all fit end the message with "...".
     var crowded: MessageBuilder = .{};

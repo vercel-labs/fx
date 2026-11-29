@@ -1719,9 +1719,10 @@ pub fn addProgramStatusChoices(request: permission_request.PermissionRequest, me
     for (0..choice_count) |index| {
         const choice: u8 = @intCast(index);
         if (request.file) |file| {
-            var buffer: [program_status.max_choice_label_bytes]u8 = undefined;
+            // Longer than the cap, so the message marks a cut label with "...".
+            var buffer: [2 * program_status.max_choice_label_bytes]u8 = undefined;
             var label: std.Io.Writer = .fixed(&buffer);
-            // A label longer than the message is cut there anyway.
+            // A label cut here is cut further by the message.
             writeFileApprovalChoiceLabel(&label, file, choice) catch {};
             message.addChoice(label.buffered(), false);
             continue;
