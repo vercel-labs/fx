@@ -21,7 +21,8 @@
 (*    or stops first. A child's report reaches the parent: it joins the    *)
 (*    parent's turn, or runs as the parent's next turn.                    *)
 (*  - A reload replays every child's announcement and history before the   *)
-(*    response, and sends a request that still waits, never a decided one. *)
+(*    response, then sends each request that still waits, never a decided  *)
+(*    one, and never one in the replay.                                    *)
 (*                                                                         *)
 (* Today (Rules = FALSE): fx sends the client nothing of a child: no       *)
 (* announcement, no work, and no permission request. A child's request     *)
@@ -259,8 +260,9 @@ SteerChild(k) ==
                    cancels, loads>>
 
 \* The client loads the parent again. It forgets what it read, and fx replays
-\* every child's announcement and history, then each waiting request, then
-\* the response.
+\* every child's announcement and history, then the response, then each request
+\* that still waits. The replay never reissues a request (RFD, "Reconnection and
+\* replay"), and a request sent after the response is live.
 Reload ==
     /\ loads < MaxLoads /\ chan = <<>>
     /\ loads' = loads + 1
@@ -270,8 +272,8 @@ Reload ==
            replay(k) == ToClient(<<Msg("announce", k, 0), Work(k)>>)
            asksOut(k) == IF perm[k] # 0 THEN ToClient(<<Msg("req", k, perm[k])>>) ELSE <<>>
            all == Cat([i \in 1..Len(ordered) |-> replay(ordered[i])])
-                  \o Cat([i \in 1..Len(ordered) |-> asksOut(ordered[i])])
-       IN chan' = all \o <<[kind |-> "loaded", k |-> {k \in Kids : child[k] # "none"}, n |-> 0]>>
+           after == Cat([i \in 1..Len(ordered) |-> asksOut(ordered[i])])
+       IN chan' = all \o <<[kind |-> "loaded", k |-> {k \in Kids : child[k] # "none"}, n |-> 0]>> \o after
     /\ UNCHANGED <<parent, child, childTurns, perm, asks, steersSent, waiting, steersTaken,
                    reportsMade, reports, reportsTaken, cancels, flags>>
 
@@ -365,9 +367,12 @@ ParentStopStopsChildren ==
 \* Stopping a child leaves the parent's turn as it was.
 ChildStopLeavesParent == [][\A k \in Kids : CancelChild(k) => parent' = parent]_vars
 
-\* A message to a child that waits when its work stops runs as its next turn.
+\* A message to a child that waits runs as its next turn when the child's work
+\* stops, whether the child stops on its own or the parent's stop restarts it.
 SteerRunsNext ==
-    [][\A k \in Kids : (ChildStops(k, TRUE) /\ waiting[k] > 0) => childTurns' = childTurns + 1]_vars
+    [][(\A k \in Kids : (ChildStops(k, TRUE) /\ waiting[k] > 0) => childTurns' = childTurns + 1)
+       /\ ((Rules /\ CancelParent) =>
+           childTurns' = childTurns + Cardinality({k \in Kids : child[k] = "running" /\ waiting[k] > 0}))]_vars
 
 \* No message to a child is lost.
 NoSteerLost == steersSent = steersTaken + SumOver(waiting, Kids)

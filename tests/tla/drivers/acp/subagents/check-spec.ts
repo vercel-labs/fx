@@ -263,6 +263,17 @@ const MUTANTS: Mutant[] = [
     expect: "AnnouncedFirst",
   },
   {
+    id: "reload-requests-before-response",
+    note: "a reload sends each child's waiting request in the replay, before the response, as a recorded request is never reissued",
+    edits: [
+      {
+        from: String.raw`IN chan' = all \o <<[kind |-> "loaded", k |-> {k \in Kids : child[k] # "none"}, n |-> 0]>> \o after`,
+        to: String.raw`IN chan' = all \o after \o <<[kind |-> "loaded", k |-> {k \in Kids : child[k] # "none"}, n |-> 0]>>`,
+      },
+    ],
+    expect: "ReloadRequestsAfterResponse",
+  },
+  {
     id: "stop-children-keeps-turns",
     note: "stopping the parent restarts a child with a waiting message but counts no turn for it, so the message runs no next turn",
     edits: [{ from: String.raw`childTurns' = childTurns + Cardinality({k \in running : waiting[k] > 0})`, to: String.raw`childTurns' = childTurns` }],
@@ -281,6 +292,7 @@ const ACTION_PROPERTIES = new Set([
   "CancelReports",
   "SteerRunsNext",
   "ReplayHasHistory",
+  "ReloadRequestsAfterResponse",
 ]);
 
 /// Checks a mutant against its target property alone, so a kill shows that
