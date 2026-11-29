@@ -1,0 +1,256 @@
+"""The five scripts/check-*-boundary.sh scripts on small trees, and the import
+list that they read from scripts/zig_imports.py."""
+
+from __future__ import annotations
+
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+LIST_SCRIPT = REPO_ROOT / "scripts" / "zig_imports.py"
+
+# Each module: its check, its folder name under src/core, its front door, and
+# the first line of the message its check prints when the module imports what
+# it may not.
+MODULES = {
+    "agents": ("check-agents-boundary.sh", "agents.zig", "An agent holds no screen or terminal state"),
+    "compactor": ("check-compactor-boundary.sh", "compactor.zig", "The compactor may import only shared basics"),
+    "indexer": ("check-indexer-boundary.sh", "indexer.zig", "The indexer may import only std, its own files"),
+    "recovery": ("check-recovery-boundary.sh", "recovery.zig", "The recovery module may import only std and its own files"),
+    "workspace_trust": ("check-workspace-trust-boundary.sh", "workspace_trust.zig", "The workspace trust module may import only std"),
+}
+# The files that list files through the indexer, which its check reads.
+LISTING_FEATURES = (
+    "src/core/workspace/file_index.zig",
+    "src/core/workspace/tool_files.zig",
+    "src/core/workspace/grep_search.zig",
+    "src/tools/filesystem/glob_files.zig",
+    "src/tools/filesystem/grep_files.zig",
+)
+# What each module imports from outside when it imports what it may not: the
+# screen for agents, an app file for the others.
+FORBIDDEN = {name: "../../ui/render.zig" if name == "agents" else "../app/app.zig" for name in MODULES}
+FORBIDDEN_ESCAPED = {
+    name: "../../\\x75i/render.zig" if name == "agents" else "\\x2e\\x2e/app/app.zig" for name in MODULES
+}
+
+GIT_ENV = {
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_AUTHOR_NAME": "Test",
+    "GIT_AUTHOR_EMAIL": "test@example.com",
+    "GIT_COMMITTER_NAME": "Test",
+    "GIT_COMMITTER_EMAIL": "test@example.com",
+}
+
+
+def over_lines(path: str) -> str:
+    return f'const planted = @import(\n    // the planted import\n    "{path}",\n);\n'
+
+
+class Tree:
+    """A git repository with each module's front door, an app file that imports
+    every door, and the files the indexer's check reads."""
+
+    def __init__(self, root: pathlib.Path) -> None:
+        self.root = root
+        self.env = {"PATH": os.environ["PATH"], "HOME": str(root), **GIT_ENV}
+        self.git("init", "-q")
+        doors = "".join(f'const {name} = @import("../{name}/{door}");\n' for name, (_, door, _) in MODULES.items())
+        self.write("src/core/app/app.zig", doors)
+        self.write("src/ui/render.zig", "")
+        for name, (_, door, _) in MODULES.items():
+            self.write(f"src/core/{name}/{door}", 'const std = @import("std");\n')
+        for path in LISTING_FEATURES:
+            self.write(path, "")
+
+    def git(self, *args: str) -> None:
+        subprocess.run(["git", *args], cwd=self.root, env=self.env, check=True, capture_output=True)
+
+    def write(self, path: str, text: str) -> None:
+        target = self.root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+    def check(self, module: str) -> subprocess.CompletedProcess[str]:
+        # Tracked, as CI sees them: the compactor's check reads only tracked files.
+        self.git("add", "-A")
+        script = REPO_ROOT / "scripts" / MODULES[module][0]
+        return subprocess.run(
+            ["bash", str(script)], cwd=self.root, env=self.env, capture_output=True, text=True, timeout=60, check=False
+        )
+
+
+class BoundaryCheckTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="fx-boundary-")
+        self.root = pathlib.Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def tree(self, case: str) -> Tree:
+        root = self.root / case
+        root.mkdir()
+        return Tree(root)
+
+    def assert_refused(self, result: subprocess.CompletedProcess[str], *lines: str) -> None:
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        for line in lines:
+            self.assertIn(line, result.stderr)
+
+    def test_each_check_passes_a_tree_inside_its_boundary(self) -> None:
+        tree = self.tree("clean")
+        for module in MODULES:
+            with self.subTest(module=module):
+                result = tree.check(module)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual("", result.stderr)
+
+    def test_an_import_in_a_comment_is_not_an_import(self) -> None:
+        for module in MODULES:
+            with self.subTest(module=module):
+                tree = self.tree(f"comment-{module}")
+                tree.write("src/core/app/plant.zig", f'// const inner = @import("../{module}/inner.zig");\n')
+                tree.write(f"src/core/{module}/plant.zig", f'/// const app = @import("{FORBIDDEN[module]}");\n')
+                result = tree.check(module)
+                self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_an_import_past_the_door_over_several_lines_is_refused(self) -> None:
+        for module, (_, door, _) in MODULES.items():
+            with self.subTest(module=module):
+                tree = self.tree(f"in-lines-{module}")
+                tree.write("src/core/app/plant.zig", over_lines(f"../{module}/inner.zig"))
+                self.assert_refused(
+                    tree.check(module),
+                    f"Only src/core/{module}/{door} may be imported from outside",
+                    f'src/core/app/plant.zig:1:@import("../{module}/inner.zig")',
+                )
+
+    def test_an_import_past_the_door_with_an_escaped_path_is_refused(self) -> None:
+        for module, (_, door, _) in MODULES.items():
+            with self.subTest(module=module):
+                tree = self.tree(f"in-escaped-{module}")
+                tree.write("src/core/app/plant.zig", f'const inner = @import("../{module}/\\x69nner.zig");\n')
+                self.assert_refused(
+                    tree.check(module),
+                    f"Only src/core/{module}/{door} may be imported from outside",
+                    f'src/core/app/plant.zig:1:@import("../{module}/inner.zig")',
+                )
+
+    def test_a_forbidden_import_over_several_lines_is_refused(self) -> None:
+        for module, (_, _, message) in MODULES.items():
+            with self.subTest(module=module):
+                tree = self.tree(f"out-lines-{module}")
+                tree.write(f"src/core/{module}/plant.zig", over_lines(FORBIDDEN[module]))
+                self.assert_refused(
+                    tree.check(module), message, f'src/core/{module}/plant.zig:1:@import("{FORBIDDEN[module]}")'
+                )
+
+    def test_a_forbidden_import_with_an_escaped_path_is_refused(self) -> None:
+        for module, (_, _, message) in MODULES.items():
+            with self.subTest(module=module):
+                tree = self.tree(f"out-escaped-{module}")
+                tree.write(f"src/core/{module}/plant.zig", f'const out = @import("{FORBIDDEN_ESCAPED[module]}");\n')
+                decoded = FORBIDDEN_ESCAPED[module].replace("\\x75", "u").replace("\\x2e", ".")
+                self.assert_refused(tree.check(module), message, f'src/core/{module}/plant.zig:1:@import("{decoded}")')
+
+    def test_an_agent_import_of_a_file_that_imports_the_screen_over_several_lines_is_refused(self) -> None:
+        tree = self.tree("one-step")
+        tree.write("src/core/screen_holder.zig", over_lines("../ui/render.zig"))
+        tree.write("src/core/agents/plant.zig", 'const holder = @import("\\x2e\\x2e/screen_holder.zig");\n')
+        self.assert_refused(
+            tree.check("agents"),
+            "An agent reaches no screen through the files it imports",
+            "src/core/agents/plant.zig imports src/core/screen_holder.zig, which imports src/ui or main.zig",
+        )
+
+
+def list_imports(cwd: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(LIST_SCRIPT), *args], cwd=cwd, capture_output=True, text=True, timeout=30, check=False
+    )
+
+
+class ZigImportsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="fx-zig-imports-")
+        self.root = pathlib.Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def write(self, path: str, text: str) -> None:
+        target = self.root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+    def test_lists_every_call_with_its_first_line_and_decoded_path(self) -> None:
+        self.write(
+            "src/core/a.zig",
+            'const std = @import("std");\n'
+            "// const b = @import(\"b.zig\");\n"
+            "const c = @import(\n    // the path\n    \"c.zig\",\n);\n"
+            'const d = @import("\\x64.zig"); const e = @import("../e.zig");\n'
+            '    \\\\@import("f.zig")\n',
+        )
+        self.write("src/core/sub/g.zig", 'const sm = @import("session_manager");\n')
+        self.write("src/core/notes.txt", '@import("h.zig")\n')
+        result = list_imports(self.root, "src/core")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(
+            [
+                'src/core/a.zig:1:@import("std")',
+                'src/core/a.zig:3:@import("c.zig")',
+                'src/core/a.zig:7:@import("d.zig")',
+                'src/core/a.zig:7:@import("../e.zig")',
+                'src/core/sub/g.zig:1:@import("session_manager")',
+            ],
+            result.stdout.splitlines(),
+        )
+
+    def test_edges_name_the_lines_of_each_call_and_the_file_it_imports(self) -> None:
+        self.write("src/core/a.zig", 'const std = @import("std");\nconst b = @import(\n    "../b.zig",\n);\n')
+        self.write("src/core/c.zig", 'const sm = @import("session_manager");\n')
+        result = list_imports(self.root, "--edges", "src/core/a.zig", "src/core/c.zig")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(
+            [
+                "src/core/a.zig:1:1:std",
+                "src/core/a.zig:2:4:src/b.zig",
+                "src/core/c.zig:1:1:src/core/session_manager/api.zig",
+            ],
+            result.stdout.splitlines(),
+        )
+
+    def test_refuses_what_it_cannot_read_or_show(self) -> None:
+        self.write("src/outside/real.zig", "")
+        self.write("src/quote.zig", 'const q = @import("a\\x22b.zig");\n')
+        self.write("src/control.zig", 'const t = @import("a\\tb.zig");\n')
+        os.symlink(self.root / "src/outside/real.zig", self.root / "src/link.zig")
+        os.symlink(self.root / "src/outside", self.root / "linked")
+        cases = {
+            ("src/missing",): "src/missing: no such file or folder",
+            ("src/link.zig",): "not a regular file or folder (a symlink, pipe, or device): src/link.zig",
+            ("linked",): "not a regular file or folder (a symlink, pipe, or device): linked",
+            ("src/quote.zig",): 'src/quote.zig:1: an import path that a line cannot show: "a\\"b.zig"',
+            ("src/control.zig",): 'src/control.zig:1: an import path that a line cannot show: "a\\tb.zig"',
+            (): "Usage:",
+            ("--bad", "src"): "Usage:",
+        }
+        for args, message in cases.items():
+            with self.subTest(args=args):
+                result = list_imports(self.root, *args)
+                self.assertEqual(2, result.returncode, result.stdout)
+                self.assertEqual("", result.stdout)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
