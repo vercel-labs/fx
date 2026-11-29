@@ -4935,7 +4935,12 @@ fn readPromptFromFile(alloc: Allocator, file: std.Io.File, resource_byte_limit: 
     const zio = io_mod.getIo();
     var read_buf: [8192]u8 = undefined;
     var r = file.reader(zio, &read_buf);
-    return readPromptFromReader(alloc, &r.interface, resource_byte_limit);
+    return readPromptFromReader(alloc, &r.interface, resource_byte_limit) catch |err| {
+        if (err == error.PromptInputReadFailed and ui_terminal.lineReadGone(file.handle, error.ReadFailed, r.err)) {
+            return error.TerminalHungUp;
+        }
+        return err;
+    };
 }
 
 fn readPromptFromReader(
@@ -4948,10 +4953,7 @@ fn readPromptFromReader(
     const input = reader.allocRemaining(alloc, .limited(detection_limit)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StreamTooLong => return error.PromptResourceLimitExceeded,
-        else => {
-            if (ui_terminal.terminalInputGone(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
-            return error.PromptInputReadFailed;
-        },
+        else => return error.PromptInputReadFailed,
     };
     if (input.len > resource_byte_limit) {
         alloc.free(input);
