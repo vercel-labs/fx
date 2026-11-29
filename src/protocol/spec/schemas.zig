@@ -891,10 +891,13 @@ fn checkKeysTable(table: []const u8, failure: *TableFailure) !usize {
     return count;
 }
 
-/// Expects `checkKeysTable` to fail with `expected` on `table`.
+/// Expects `checkKeysTable` to fail with `expected` on `table`. A row error must also name the failing
+/// row, which is the last row of each such table in these tests.
 fn expectKeysTableError(expected: anyerror, table: []const u8) !void {
     var failure: TableFailure = .{};
     try std.testing.expectError(expected, checkKeysTable(table, &failure));
+    if (expected == error.TableTooLong or expected == error.TableHasNoRows) return;
+    try std.testing.expectEqualStrings(lastRow(table), failure.line);
 }
 
 /// Returns a keys table of `count` rows, each with its own names, for the row cap.
@@ -1413,14 +1416,34 @@ fn scanTableValues(
     return out[0..count];
 }
 
+/// Writes the message that `tableValues` prints for a read of `header` that failed with `err` into
+/// `buffer`, and returns it. `out_len` is how many values the read could hold, and `line` is the row
+/// that failed.
+fn tableValuesMessage(
+    buffer: []u8,
+    err: error{ NoTable, MalformedRow, TableTooLong },
+    header: []const u8,
+    out_len: usize,
+    line: []const u8,
+) ![]const u8 {
+    return switch (err) {
+        error.NoTable => std.mem.print(buffer, "sh-fx.md has no table that starts with {s}\n", .{header}),
+        error.MalformedRow => std.mem.print(buffer, "the table under {s} has a malformed row: {s}\n", .{ header, line }),
+        error.TableTooLong => std.mem.print(
+            buffer,
+            "the table under {s} has more rows than its buffer holds ({d}); the first row that does not fit is: {s}\n",
+            .{ header, out_len, line },
+        ),
+    };
+}
+
 /// Returns the values that `scanTableValues` reads, and prints why a read failed.
 fn tableValues(doc: []const u8, comptime header: []const u8, out: [][]const u8) ![]const []const u8 {
     var failure: TableFailure = .{};
     return scanTableValues(doc, header, out, &failure) catch |err| {
-        switch (err) {
-            error.NoTable => std.debug.print("sh-fx.md has no table that starts with {s}\n", .{header}),
-            error.MalformedRow, error.TableTooLong => std.debug.print("the table under {s} has a malformed row: {s}\n", .{ header, failure.line }),
-        }
+        var buffer: [1024]u8 = undefined;
+        const message = tableValuesMessage(&buffer, err, header, out.len, failure.line) catch "sh-fx.md has a table read failure too long to print\n";
+        std.debug.print("{s}", .{message});
         return error.TestUnexpectedResult;
     };
 }
@@ -1527,6 +1550,26 @@ test "scanTableValues fails when the table has more rows than its buffer and nam
     var failure: TableFailure = .{};
     try std.testing.expectError(error.TableTooLong, scanTableValues(doc, "| `sh.fx/delivery` |", &buffer, &failure));
     try std.testing.expectEqualStrings("| `\"queue\"` | Holds |", failure.line);
+}
+
+test "tableValuesMessage names a malformed row and a table that is missing" {
+    var buffer: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "the table under | `h` | has a malformed row: | `x` |\n",
+        try tableValuesMessage(&buffer, error.MalformedRow, "| `h` |", 4, "| `x` |"),
+    );
+    try std.testing.expectEqualStrings(
+        "sh-fx.md has no table that starts with | `h` |\n",
+        try tableValuesMessage(&buffer, error.NoTable, "| `h` |", 4, ""),
+    );
+}
+
+test "tableValuesMessage says a table has more rows than its buffer and names the first row that does not fit" {
+    var buffer: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "the table under | `h` | has more rows than its buffer holds (1); the first row that does not fit is: | `\"b\"` | y |\n",
+        try tableValuesMessage(&buffer, error.TableTooLong, "| `h` |", 1, "| `\"b\"` | y |"),
+    );
 }
 
 test "scanTableValues reads a row indented with a tab" {
