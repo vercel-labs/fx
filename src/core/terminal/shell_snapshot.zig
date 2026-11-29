@@ -2362,7 +2362,7 @@ test "snapshot capture records a ZDOTDIR the startup files set without exporting
     const folder = "zd it's\nhere";
     try tmp.dir.createDirPath(io_mod.getIo(), folder);
     try writeTestFile(tmp.dir, ".zshenv", "ZDOTDIR=\"$HOME/zd it's\n" ++ "here\"\n");
-    try writeTestFile(tmp.dir, folder ++ "/.zshrc", "export FX_TEST_ZDOTDIR_MARKER=read-from-zdotdir\n");
+    try writeTestFile(tmp.dir, folder ++ "/.zshrc", "export ZDOTDIR_MARKER=read-from-zdotdir\n");
 
     var environ = Environ.Map.init(scratch);
     try environ.put("HOME", home);
@@ -2370,7 +2370,7 @@ test "snapshot capture records a ZDOTDIR the startup files set without exporting
     try environ.put("TERM", "dumb");
     const generation = try captureForTest("/bin/zsh", home, &environ);
     defer generation.destroy();
-    try testing.expectEqualStrings("read-from-zdotdir", generation.environ.get("FX_TEST_ZDOTDIR_MARKER").?);
+    try testing.expectEqualStrings("read-from-zdotdir", generation.environ.get("ZDOTDIR_MARKER").?);
     try testing.expectEqualStrings(try std.mem.concat(scratch, u8, &.{ home, "/", folder }), generation.zdotdir orelse "");
     // It stays out of the environment, and the replay assigns it as a plain
     // parameter, never exported, as the login shell left it.
