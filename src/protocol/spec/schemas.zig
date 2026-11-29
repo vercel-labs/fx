@@ -1247,6 +1247,28 @@ fn tableValues(doc: []const u8, comptime header: []const u8, out: [][]const u8) 
     return out[0..count];
 }
 
+test "the Following a session section fails a request for a session the client does not have open with -32002" {
+    const doc = fx_spec.bytes;
+    const start = std.mem.find(u8, doc, "\n### Following a session\n") orelse return error.TestUnexpectedResult;
+    const body = doc[start + 1 ..];
+    const end = @min(std.mem.find(u8, body, "\n## ") orelse body.len, std.mem.find(u8, body, "\n### ") orelse body.len);
+    const following = body[0..end];
+    const rule_start = std.mem.find(u8, following, "A request that names a session the client does not have open") orelse return error.TestUnexpectedResult;
+    const rest = following[rule_start..];
+    const rule = rest[0 .. std.mem.find(u8, rest, "\n\n") orelse rest.len];
+    for ([_][]const u8{
+        "fails with `-32002`",
+        "`data.sessionId` set to the id it named",
+        "does not have a session open when it never loaded, resumed, or created it on this connection, or when it closed it",
+        "the `session/cancel` notification",
+        "`session/status`",
+        "`session/load` and `session/resume`",
+        "exempt",
+    }) |needle| {
+        try std.testing.expect(std.mem.find(u8, rule, needle) != null);
+    }
+}
+
 test "the value tables in sh-fx.md give the values of the schema's enums" {
     const parsed = try parseSpecFile(fx_schema);
     defer parsed.deinit();

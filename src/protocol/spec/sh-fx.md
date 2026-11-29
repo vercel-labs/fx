@@ -188,6 +188,8 @@ Every client of a session may send prompts. A prompt that arrives while a turn r
 
 `session/close` closes the session on the calling connection only. While the session is open on another connection, it stays open there, and a running turn goes on. A connection that closes acts the same way. When the last connection with the session open closes during a turn, fx stops the turn and saves it, as fx does today.
 
+A request that names a session the client does not have open fails with `-32002` ("Resource not found"), with `data.sessionId` set to the id it named. A client does not have a session open when it never loaded, resumed, or created it on this connection, or when it closed it. Three requests are exempt: the `session/cancel` notification; `session/status`, which answers for any session fx knows; and `session/load` and `session/resume`, which open the session.
+
 A compaction changes only what fx sends the model. The saved turns, their positions, and what a load replays stay as they are, so a compaction can happen while connections have the session open. fx sends ACP's `compaction_update` to each open connection that lists the `session.compaction` capability, and gives each other open connection one short text line when a compaction completes. fx never sends the summary text, so it sends no `compaction_summary_chunk`.
 
 #### Catching up
