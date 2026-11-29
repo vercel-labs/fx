@@ -1,0 +1,173 @@
+"""Read fx's Zig import graph and report where libfx crosses into the CLI side.
+
+Reads every relative `@import("....zig")` under `src/`, outside comments and
+multiline strings, resolves it against the importing file's folder, and keeps
+the edges whose target exists. It prints one JSON document:
+
+  files      every .zig file under src/
+  edges      every [from, to] import edge between those files
+  roots      the libfx roots that exist
+  cli_side   the files on the CLI side
+  doors      for each module with a front door: the door, the module's files,
+             and the edges from outside the module that end past the door
+  crossings  the first crossings: edges from a file libfx reaches through
+             engine files only into a CLI-side file
+
+The walk stops at the CLI side, so an engine file that libfx reaches only
+through a CLI file is not walked, and cutting a crossing removes everything
+libfx reached through it. tests/tla/import_rules/ImportRules.tla states the
+rules these lists feed, and tests/tla/drivers/import_rules/driver.ts checks
+two commits' graphs against it.
+
+Usage:
+  python3 scripts/import_graph.py [<repo-root>]
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import posixpath
+import re
+import sys
+from collections.abc import Iterable, Iterator, Sequence
+
+LIBFX_ROOTS = ("src/napi_core_main.zig", "src/wasm_core_main.zig")
+CLI_DIRECTORIES = ("src/cli/", "src/core/app/", "src/core/cli/", "src/ui/")
+CLI_FILES = ("src/main.zig", "src/wasm_term_main.zig")
+# Each module folder and its front door: outside code imports only the door.
+DOORS = {
+    "src/core/agents": "src/core/agents/agents.zig",
+    "src/core/compactor": "src/core/compactor/compactor.zig",
+    "src/core/indexer": "src/core/indexer/indexer.zig",
+    "src/core/recovery": "src/core/recovery/recovery.zig",
+    "src/core/session_manager": "src/core/session_manager/api.zig",
+    "src/core/workspace_trust": "src/core/workspace_trust/workspace_trust.zig",
+}
+IMPORT_PATTERN = re.compile(r'@import\("([^"]+\.zig)"\)')
+
+Edge = tuple[str, str]
+
+
+def is_cli(path: str) -> bool:
+    return path in CLI_FILES or path.startswith(CLI_DIRECTORIES)
+
+
+def module_of(path: str) -> str | None:
+    for folder in DOORS:
+        if path.startswith(folder + "/"):
+            return folder
+    return None
+
+
+def code_part(line: str) -> str:
+    """The line up to its `//` comment or `\\\\` multiline string, if any."""
+    quote = ""
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if quote:
+            if char == "\\":
+                index += 1
+            elif char == quote:
+                quote = ""
+        elif line.startswith("//", index) or line.startswith("\\\\", index):
+            return line[:index]
+        elif char in "\"'":
+            quote = char
+        index += 1
+    return line
+
+
+def import_targets(text: str) -> Iterator[str]:
+    for line in text.splitlines():
+        for match in IMPORT_PATTERN.finditer(code_part(line)):
+            yield match.group(1)
+
+
+def zig_files(repo_root: pathlib.Path) -> list[str]:
+    found = []
+    for folder, _, names in os.walk(repo_root / "src"):
+        relative = pathlib.Path(folder).relative_to(repo_root).as_posix()
+        found.extend(f"{relative}/{name}" for name in names if name.endswith(".zig"))
+    return sorted(found)
+
+
+def import_edges(repo_root: pathlib.Path, files: Sequence[str]) -> list[Edge]:
+    known = set(files)
+    edges = set()
+    for path in files:
+        text = (repo_root / path).read_text(encoding="utf-8", errors="replace")
+        for target in import_targets(text):
+            resolved = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
+            if resolved in known:
+                edges.add((path, resolved))
+    return sorted(edges)
+
+
+def first_crossings(edges: Iterable[Edge], roots: Iterable[str]) -> list[Edge]:
+    imports: dict[str, list[str]] = {}
+    for source, target in edges:
+        imports.setdefault(source, []).append(target)
+    walked: set[str] = set()
+    pending = [root for root in roots if not is_cli(root)]
+    crossings = set()
+    while pending:
+        path = pending.pop()
+        if path in walked:
+            continue
+        walked.add(path)
+        for target in imports.get(path, ()):
+            if is_cli(target):
+                crossings.add((path, target))
+            elif target not in walked:
+                pending.append(target)
+    return sorted(crossings)
+
+
+def doors(files: Sequence[str], edges: Iterable[Edge]) -> dict[str, dict[str, object]]:
+    report: dict[str, dict[str, object]] = {
+        folder: {"door": door, "files": [], "violations": []} for folder, door in DOORS.items()
+    }
+    for path in files:
+        folder = module_of(path)
+        if folder:
+            report[folder]["files"].append(path)
+    for source, target in edges:
+        folder = module_of(target)
+        if folder and module_of(source) != folder and target != DOORS[folder]:
+            report[folder]["violations"].append([source, target])
+    return report
+
+
+def graph(repo_root: pathlib.Path) -> dict[str, object]:
+    files = zig_files(pathlib.Path(repo_root))
+    edges = import_edges(pathlib.Path(repo_root), files)
+    roots = [root for root in LIBFX_ROOTS if root in set(files)]
+    return {
+        "files": files,
+        "edges": [list(edge) for edge in edges],
+        "roots": roots,
+        "cli_side": [path for path in files if is_cli(path)],
+        "doors": doors(files, edges),
+        "crossings": [list(edge) for edge in first_crossings(edges, roots)],
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if len(args) > 1 or (args and args[0].startswith("-")):
+        sys.stderr.write(__doc__)
+        return 2
+    repo_root = pathlib.Path(args[0]) if args else pathlib.Path(__file__).resolve().parents[1]
+    if not (repo_root / "src").is_dir():
+        sys.stderr.write(f"{repo_root}: no src/ folder\n")
+        return 2
+    json.dump(graph(repo_root), sys.stdout, indent=1)
+    sys.stdout.write("\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
