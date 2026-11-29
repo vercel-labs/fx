@@ -10184,11 +10184,12 @@ test.skipIf(!tmuxAvailable())(
       );
       expect(relaunched()).toBe(false);
 
+      // Ctrl+G never refuses: the image in instance 1 holds the restart until idle.
       await active.sendHexBytes(["07"]);
-      await active.waitForText("submit or clear pending images before updating", TIMEOUT);
+      await active.waitForText("update ready · restarts when idle · ctrl+g cancel · /quit skip", TIMEOUT);
       expect(relaunched()).toBe(false);
 
-      // Switch back to instance 1 and remove the attached image, then auto-restart proceeds.
+      // Switch back to instance 1 and remove the attached image, then the restart proceeds.
       await active.sendKeys("C-x");
       await active.waitForText("enter switch", TIMEOUT);
       await active.sendKeys("Up");
