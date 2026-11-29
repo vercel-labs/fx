@@ -298,6 +298,10 @@ async function main() {
   const seed = Number(argValue("--seed") ?? "20261006");
   const randomCount = Number(argValue("--random") ?? "24");
   const steps = Number(argValue("--steps") ?? "12");
+  const only = argValue("--only");
+  const plans = [...DIRECTED, ...randomPlans(randomCount, steps, seed)]
+    .filter((plan) => !only || new RegExp(only).test(plan.name));
+  if (plans.length === 0) throw new Error(`--only ${only} matches no plan`);
 
   const reportDir = outDir(`acp-speed-${label}`);
   mkdirSync(reportDir, { recursive: true });
@@ -321,9 +325,6 @@ async function main() {
   if (status) writeFileSync(join(reportDir, "worktree.diff"), git(worktree, "diff", "HEAD") + "\n");
 
   const helpers = await import(join(worktree, "tests", "e2e", "tmux-helpers.ts")) as Helpers;
-  const only = argValue("--only");
-  const plans = [...DIRECTED, ...randomPlans(randomCount, steps, seed)]
-    .filter((plan) => !only || new RegExp(only).test(plan.name));
   const results = [];
   for (const plan of plans) {
     const dir = join(reportDir, "traces", plan.name);
