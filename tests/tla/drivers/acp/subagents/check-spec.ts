@@ -332,7 +332,9 @@ async function main() {
   const tool = tlcToolchain();
   const reportDir = outDir("acp-subagents-spec");
 
-  const run0 = await runTlc(join(reportDir, "base"), "MCAcpSubagents.tla", "MCAcpSubagents.cfg", SPEC_FILES);
+  // The base run expects no violation, so auto workers are safe here. Mutant
+  // runs keep one worker: their violated rule must not change from run to run.
+  const run0 = await runTlc(join(reportDir, "base"), "MCAcpSubagents.tla", "MCAcpSubagents.cfg", SPEC_FILES, "auto");
   const basePassed = run0.exitCode === 0 && /No error has been found/.test(run0.output);
   console.log(`base MCAcpSubagents.cfg: ${basePassed ? "PASS" : "FAIL"} (exit ${run0.exitCode}, ${run0.distinctStates} distinct states, depth ${run0.depth})`);
 
