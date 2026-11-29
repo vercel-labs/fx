@@ -1716,10 +1716,10 @@ pub fn Runtime(comptime App: type) type {
                         agent,
                         resolveExplicitModelSelection(app, app.input_runtime.edit_state.input.items),
                     )) return;
-                    // A Ctrl+P flow's borrowed composer holds only a picker
-                    // query. Submitting it as a prompt or command would act
-                    // on the stashed draft's pending images.
-                    if (app.input_runtime.model_picker_draft != null) {
+                    // A Ctrl+P flow's or a card's borrowed composer holds only
+                    // a picker query. Submitting it as a prompt or command
+                    // would act on the stashed draft's pending images.
+                    if (app.input_runtime.model_picker_draft != null or app.input_runtime.card_model_picker_draft != null) {
                         debug_trace.logf("input", "submit skipped reason=model_picker_borrows_composer", .{});
                         app.shell.render_requests.request(.footer);
                         return;
@@ -1796,6 +1796,11 @@ pub fn Runtime(comptime App: type) type {
                 _ = closeModelMenu(app, true);
                 restoreModelPickerDraft(app);
             } else if (app.input_runtime.card_model_picker_draft != null) {
+                debug_trace.logf("input", "card model picker closed and its query cleared reason=ctrl_key query_bytes={d}", .{app.input_runtime.edit_state.input.items.len});
+                // Cleared before the draft comes back: a draft that itself
+                // reads `/model ...` would keep the picker's target, so the
+                // card would never return.
+                if (comptime @hasField(App, "model_choice_target")) app.model_choice_target = null;
                 app.input_runtime.inputResetState().clearCurrent(app.alloc);
                 _ = app.input_runtime.restoreModelPickerDraft(app.alloc);
             } else return false;
@@ -2622,6 +2627,7 @@ pub fn Runtime(comptime App: type) type {
         /// it (a model was applied, Esc dismissed a stage, or an edit left the
         /// `/model` query), the stashed draft comes back.
         fn settleModelPickerDraft(app: *App) void {
+            settleCardModelPickerDraft(app);
             if (app.input_runtime.model_picker_draft == null) return;
             if (modelMenuActive(app) or completion_rt.hasModelQuery(app)) return;
             const leftover_bytes = app.input_runtime.edit_state.input.items.len;
@@ -2633,6 +2639,26 @@ pub fn Runtime(comptime App: type) type {
                 );
             }
             restoreModelPickerDraft(app);
+        }
+
+        /// A card's "Change model" lends the composer the same way. Once its
+        /// picker no longer holds it (Esc dismissed it, or an edit left the
+        /// `/model` query), the draft comes back, so a stale stash never
+        /// keeps Enter from submitting. A picker opened for a subagent's
+        /// wait is settled with its target (`settleModelChoiceTarget`).
+        fn settleCardModelPickerDraft(app: *App) void {
+            if (app.input_runtime.card_model_picker_draft == null) return;
+            if (comptime @hasField(App, "model_choice_target")) {
+                if (app.model_choice_target != null) return;
+            }
+            if (modelMenuActive(app) or completion_rt.hasModelQuery(app)) return;
+            const leftover_bytes = app.input_runtime.edit_state.input.items.len;
+            if (leftover_bytes > 0) {
+                debug_trace.logf("input", "card model picker ended; discarding borrowed composer bytes={d} to restore the draft", .{leftover_bytes});
+            }
+            app.input_runtime.inputResetState().clearCurrent(app.alloc);
+            _ = app.input_runtime.restoreModelPickerDraft(app.alloc);
+            app.shell.render_requests.request(.footer);
         }
 
         /// Surfaces that own the keyboard make Ctrl+P a no-op instead of
@@ -10662,6 +10688,44 @@ test "app_input_runtime ctrl+d while the picker borrows the composer closes inst
     try std.testing.expectEqualStrings("keep me", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.input_runtime.model_picker_draft == null);
     try std.testing.expect(!app.should_exit);
+}
+
+test "app_input_runtime Enter on a query a card's model picker cannot match keeps the draft's image and runs nothing" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    defer app.clearPendingImages(app.agent());
+    try app.agent().pending_images.append(alloc, .{
+        .id = 1,
+        .path = try alloc.dupe(u8, "/tmp/image.png"),
+        .media_type = try alloc.dupe(u8, "image/png"),
+    });
+    try app.input_runtime.textReplacementState().replace(alloc, "draft [Image #1]");
+    app.input_runtime.stashModelPickerDraft();
+    try app.input_runtime.textReplacementState().replace(alloc, "/model zzz");
+
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+
+    try std.testing.expect(app.last_command == null);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
+    try std.testing.expect(app.input_runtime.card_model_picker_draft != null);
+}
+
+test "app_input_runtime Esc over a card's model picker gives the draft back, so the next Enter submits it" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try app.input_runtime.textReplacementState().replace(alloc, "/help");
+    app.input_runtime.stashModelPickerDraft();
+    try app.input_runtime.textReplacementState().replace(alloc, "/model ");
+
+    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, 4096, 100);
+    try Runtime(RoutingFakeApp).flushPendingEscape(&app, (&app).agent(), 0);
+
+    try std.testing.expect(app.input_runtime.card_model_picker_draft == null);
+    try std.testing.expectEqualStrings("/help", app.input_runtime.edit_state.input.items);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try std.testing.expectEqualStrings("/help", app.last_command.?);
 }
 
 test "app_input_runtime ctrl+c and ctrl+d over a card's model picker give the draft and its image back" {
