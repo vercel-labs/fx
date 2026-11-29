@@ -5449,8 +5449,8 @@ test "configuredProviderMessage names failed sign-in command without arguments a
     defer registry.deinit(alloc);
     const glm = registry.get("glm").?;
 
-    command_auth.shutdown();
-    defer command_auth.shutdown();
+    command_auth.resetForTest();
+    defer command_auth.resetForTest();
     const cancel = std.atomic.Value(bool).init(false);
     try std.testing.expectError(error.HelperFailed, command_auth.token(alloc, .{
         .identity = glm.binding_identity(),
@@ -5465,7 +5465,7 @@ test "configuredProviderMessage names failed sign-in command without arguments a
     try std.testing.expect(std.mem.find(u8, msg, "~/.fx/settings.json") != null);
     try std.testing.expect(std.mem.find(u8, msg, "--secret-arg") == null);
 
-    command_auth.shutdown();
+    command_auth.resetForTest();
     const esc_json =
         \\{"providers":{"esc":{"protocol":"openai-chat-completions","base_url":"https://example.com/v1","auth":{"type":"command","command":["/nonexistent/bad\u001b[31mprog","--secret-arg"]}}}}
     ;

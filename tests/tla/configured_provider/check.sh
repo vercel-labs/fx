@@ -134,6 +134,8 @@ ConfiguredAuth configured-auth-design-b-deep -
 ConfiguredAuth configured-auth-today TokenFromHelper
 ConfiguredAuth configured-auth-today-revoked RejectedOnlyAfterRefresh
 ConfiguredAuth configured-auth-today-waiter NoLostDelivery
+ConfiguredAuth configured-auth-today-shutdown NoRunAfterShutdown
+ConfiguredAuth configured-auth-mutation-shutdown-keeps-run NoRunAfterShutdown
 ConfiguredAuth configured-auth-mutation-no-single-flight OneRunPerConnection
 ConfiguredAuth configured-auth-mutation-refresh-loop RefreshCapped
 ConfiguredAuth configured-auth-mutation-resend-same ResendHasNewToken

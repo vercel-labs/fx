@@ -2136,6 +2136,55 @@ describe("custom connection command auth", () => {
     }
   }, 30000);
 
+  test("12b. SIGINT ends a helper that ignores TERM, HUP and INT, and leaves no helper running", async () => {
+    const f = fixture();
+    let helperPid: number | null = null;
+    try {
+      const pidFile = join(f.home, "helper.pid");
+      const helper = installCommandHelper(f.home, "ignores-signals.sh", [
+        "trap '' TERM HUP INT",
+        `echo $$ > "${pidFile}.part" && mv "${pidFile}.part" "${pidFile}"`,
+        "while true; do sleep 1; done",
+      ].join("\n"));
+      connection(f).auth = { type: "command", command: [helper] };
+      f.save();
+
+      const env = Object.fromEntries(Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0" })).filter((entry): entry is [string, string] => entry[1] !== undefined));
+      const child = Bun.spawn([FX_BIN, "ask", "--no-save", "hello"], {
+        cwd: f.workspace,
+        env,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+
+      const started = await waitForCondition(() => {
+        if (!existsSync(pidFile)) return false;
+        helperPid = Number(readFileSync(pidFile, "utf8").trim());
+        return Number.isInteger(helperPid) && helperPid > 0;
+      }, 5000);
+      expect(started).toBe(true);
+
+      child.kill("SIGINT");
+      const exitedInTime = await Promise.race([
+        child.exited.then(() => true),
+        Bun.sleep(10000).then(() => false),
+      ]);
+      if (!exitedInTime) {
+        child.kill("SIGKILL");
+        throw new Error("SIGINT did not end fx ask while waiting for a helper that ignores signals");
+      }
+
+      const helperGone = await waitForCondition(() => !processRuns(helperPid!), 3000);
+      expect(helperGone).toBe(true);
+    } finally {
+      if (helperPid !== null) {
+        try { process.kill(helperPid, "SIGKILL"); } catch {}
+      }
+      f.close();
+    }
+  }, 25000);
+
   test("13. SIGINT while waiting for helper also ends what the helper started", async () => {
     const f = fixture();
     let helperPid: number | null = null;

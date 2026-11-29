@@ -245,6 +245,24 @@ fn cancel(lab: *Lab, index: usize) ?[]const u8 {
     return null;
 }
 
+// fx begins to exit: every run stops, and every request that waits ends with
+// helper. The planner starts nothing afterwards.
+fn shutdownAll(lab: *Lab) void {
+    for (&lab.conns) |*conn| {
+        var next = conn.*;
+        switch (command_token.shutdown(&next.state)) {
+            .stop_run => helperEnded(&next),
+            else => {},
+        }
+        conn.* = next;
+    }
+    for (&lab.requests) |*request| {
+        if (request.phase != .waiting and request.phase != .woken) continue;
+        request.phase = .failed;
+        request.reason = .helper;
+    }
+}
+
 fn requestOp(lab: *Lab, name: []const u8, index: usize) ?[]const u8 {
     if (is(name, "need")) return need(lab, index);
     if (is(name, "replay")) return replay(lab, index);
@@ -268,6 +286,10 @@ fn connOp(lab: *Lab, name: []const u8, index: usize) ?[]const u8 {
 fn run(lab: *Lab, op: Op) ?[]const u8 {
     if (is(op.op, "walk")) {
         lab.* = .{};
+        return null;
+    }
+    if (is(op.op, "shutdown")) {
+        shutdownAll(lab);
         return null;
     }
     if (is(op.op, "need") or is(op.op, "replay") or is(op.op, "collect") or is(op.op, "accept") or is(op.op, "reject") or is(op.op, "cancel")) {

@@ -125,6 +125,9 @@ const Entry = struct {
 
 var mutex: std.Io.Mutex = .init;
 var entries: [configured_provider.max_providers]Entry = @splat(.{});
+/// Set by `shutdown` under `mutex`. No helper starts once it is set, and a
+/// request that waits when it is set fails.
+var closing: bool = false;
 
 /// Returns a lease for `connection`'s current token, running the helper if
 /// needed. Caller owns the returned `Lease` and calls `deinit`.
@@ -138,6 +141,7 @@ pub fn token(
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
 
+    if (closing) return error.HelperFailed;
     const entry = try findOrCreateEntryLocked(connection.identity);
     // A waiter returns null when the run it woke for printed a token that a
     // refusal dropped before the waiter took it. Each pass needs one more 401
@@ -189,8 +193,12 @@ pub fn shutdown() void {
     {
         mutex.lockUncancelable(io);
         defer mutex.unlock(io);
+        closing = true;
         for (&entries, 0..) |*entry, i| {
-            entry.run_cancel.store(true, .release);
+            if (command_token.shutdown(&entry.state) == .stop_run) {
+                entry.run_cancel.store(true, .release);
+            }
+            entry.changed.broadcast(io);
             tasks[i] = entry.task;
             entry.task = null;
         }
@@ -328,6 +336,7 @@ fn waitLocked(
     deadline: ?std.Io.Clock.Timestamp,
 ) TokenError!?Lease {
     while (true) {
+        if (closing) return error.HelperFailed;
         if (entry.completions > start_completions) {
             if (!entry.last_run_succeeded) return error.HelperFailed;
             if (entry.held_token == null) return null;
@@ -490,12 +499,15 @@ fn freeArgv(alloc: std.mem.Allocator, argv: [][]u8) void {
     alloc.free(argv);
 }
 
-fn resetForTest() void {
+/// Stops every run, clears every entry, and lets helpers start again. Tests
+/// call it instead of `shutdown`, which refuses new runs until the process ends.
+pub fn resetForTest() void {
     shutdown();
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
     for (&entries) |*entry| entry.clear();
+    closing = false;
 }
 
 fn waiterCountForTest(identity: [32]u8) u16 {
@@ -958,4 +970,31 @@ test "a waiter woken after another request's refusal runs the helper again inste
     try std.testing.expectEqualStrings("t1", lease.token);
     try std.testing.expectEqual(@as(command_token.Gen, 2), lease.gen);
     try expectCounter(tmp.dir, "1");
+}
+
+test "a token request after shutdown starts no helper run" {
+    resetForTest();
+    defer resetForTest();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(cwd);
+
+    const conn: Connection = .{
+        .identity = testIdentity(13),
+        .argv = &.{ "/bin/sh", "-c", counter_script },
+        .cwd = cwd,
+    };
+
+    shutdown();
+    const cancel = std.atomic.Value(bool).init(false);
+    if (token(std.testing.allocator, conn, &cancel, null)) |lease| {
+        var started = lease;
+        started.deinit(std.testing.allocator);
+        return error.HelperStartedAfterShutdown;
+    } else |err| {
+        try std.testing.expectEqual(error.HelperFailed, err);
+    }
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(io_mod.getIo(), "count", .{}));
 }

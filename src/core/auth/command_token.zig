@@ -20,6 +20,8 @@ pub const State = struct {
     running: bool = false,
     waiters: u16 = 0,
     newest: Gen = 0,
+    /// Set by `shutdown`: every later request fails.
+    closed: bool = false,
 };
 
 pub const Plan = union(enum) {
@@ -42,8 +44,19 @@ pub const Plan = union(enum) {
 
 /// ConfiguredAuth.tla Begin and Replay.
 pub fn need(state: *State) Plan {
+    if (state.closed) return .{ .fail = .helper };
     if (state.cached != 0 and !state.cached_expired) return .{ .send = state.cached };
     return joinOrStart(state);
+}
+
+/// ConfiguredAuth.tla Shutdown. The run stops, nobody waits on it, and every
+/// later request fails.
+pub fn shutdown(state: *State) Plan {
+    state.closed = true;
+    state.waiters = 0;
+    if (!state.running) return .none;
+    state.running = false;
+    return .stop_run;
 }
 
 /// ConfiguredAuth.tla HelperPrints.
@@ -210,6 +223,17 @@ test "the request past the waiter cap fails with helper" {
     var state: State = .{ .waiters = max_waiters, .running = true };
     try std.testing.expectEqual(Plan{ .fail = .helper }, need(&state));
     try std.testing.expectEqual(max_waiters, state.waiters);
+}
+
+test "shutdown stops the run, and every later request fails with helper" {
+    var state: State = .{};
+    _ = need(&state);
+    try std.testing.expectEqual(Plan.stop_run, shutdown(&state));
+    try std.testing.expect(!state.running);
+    try std.testing.expectEqual(0, state.waiters);
+    try std.testing.expectEqual(Plan{ .fail = .helper }, need(&state));
+    try std.testing.expect(!state.running);
+    try std.testing.expectEqual(Plan.none, shutdown(&state));
 }
 
 test "printed and runEnded with no run in flight change nothing" {
