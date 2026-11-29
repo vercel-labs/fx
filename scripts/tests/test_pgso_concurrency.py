@@ -107,6 +107,10 @@ class PgsoConcurrencyTests(unittest.TestCase):
     def test_trigger_reader_reads_quoted_keys_and_an_on_block_at_the_end(self) -> None:
         quoted = 'on:\n  "pull_request":\n    paths: [x]\n  workflow_dispatch:\n"jobs":\n'
         self.assertEqual({"pull_request", "workflow_dispatch"}, set(top_level_triggers(quoted)))
+        for end_key in ('"jobs":', "'jobs':"):
+            with self.subTest(end_key):
+                ended = f"on:\n  workflow_dispatch:\n{end_key}\n  build:\n    runs-on: x\n"
+                self.assertEqual({"workflow_dispatch"}, set(top_level_triggers(ended)))
         last = "name: x\non:\n  schedule:\n    - cron: \"1 2 * * *\"\n# the end\n"
         self.assertEqual({"schedule"}, set(top_level_triggers(last)))
 
