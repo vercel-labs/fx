@@ -25,7 +25,7 @@
 // Exit codes: 0 accepted (and all self-checks rejected), 1 mismatch or
 // self-check not rejected, 2 tool or setup failure.
 
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseValue } from "../graph.mjs";
@@ -102,6 +102,22 @@ const STORE_MUTANTS: Mutant[] = [
         planted: "            try root_dir.symLinkAtomic(io, target_rel, name, .{ .is_directory = true });",
       },
     ],
+  },
+  {
+    name: "mutates a foreign non-symlink entry",
+    patches: [{
+      file: "store",
+      target: "if (entry_kind != .sym_link) return .{ .invalid = .not_symlink };",
+      planted: "if (false and entry_kind != .sym_link) return .{ .invalid = .not_symlink };",
+    }],
+  },
+  {
+    name: "adds a mod past max_mods",
+    patches: [{
+      file: "store",
+      target: "if (scanned.entries.len >= manifest.max_mods or scanned.over_limit) {",
+      planted: "if (false and (scanned.entries.len >= manifest.max_mods or scanned.over_limit)) {",
+    }],
   },
 ];
 
@@ -384,6 +400,7 @@ function walksOf(graph: Graph, includeLoadInit = true): Walk[] {
 }
 
 function modelLoaded(state: Model): LoadedView {
+  if (state.foreign && state.foreign !== "none") return { state: "bad" };
   const linkOn: number = state.link_on;
   const linkOff: number = state.link_off;
   const folders: Array<{ v: number; complete: boolean }> = state.folders;
@@ -540,6 +557,17 @@ async function runOneWalk(
   try {
     const initState = graph.states.get(walk.init)!;
     const initCommitted = initState.committed;
+    if (initState.foreign === "on") {
+      mkdirSync(join(root, "m"), { recursive: true });
+    } else if (initState.foreign === "off") {
+      mkdirSync(join(root, "m.off"), { recursive: true });
+    }
+    if (initState.other_mods > 0) {
+      mkdirSync(join(root, ".other-target"), { recursive: true });
+      for (let k = 0; k < 32; k += 1) {
+        symlinkSync(".other-target", join(root, `other-${String(k).padStart(2, "0")}`));
+      }
+    }
     if (initCommitted.v === 1) {
       const err1 = await runSetupChange(bin, ["change", root, "add", "m", sources[0]]);
       if (err1) return `walk ${walkIndex} init: ${err1}`;

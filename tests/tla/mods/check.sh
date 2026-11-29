@@ -36,10 +36,13 @@ tlc_verdicts "$@" <<'VERDICTS'
 ModStore mods-current LoadsSeeCommitted
 ModStore mods-design-a -
 ModStore mods-design-b -
+ModStore mods-store-today StoreGuardsHold
 ModStore mods-mutant-a-no-lock LoadsSeeCommitted
 ModStore mods-mutant-b-no-lock LoadsSeeCommitted
 ModStore mods-mutant-b-gc-live LoadsSeeCommitted
 ModStore mods-mutant-b-add-replaces OneAddWins
+ModStore mods-mutant-b-foreign-mutated ForeignUntouched
+ModStore mods-mutant-b-over-limit WithinModLimit
 ModStore mods-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
 ModStore mods-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 ModUse mods-use-link-files UseFindsFiles
@@ -59,4 +62,8 @@ ModServe mods-serve-mutant-release-on-reload ServersFindFiles
 ModServe mods-serve-mutant-release-on-first-exit ServersFindFiles
 ModServe mods-serve-mutant-outlives-reader ServersFindFiles
 ModServe mods-serve-mutant-no-restart temporal
+ModJobs mods-jobs-current NoUseAfterFree
+ModJobs mods-jobs -
+ModJobs mods-jobs-mutant-late-notice NoLateNotice
+ModJobs mods-jobs-mutant-no-await NoUseAfterFree
 VERDICTS

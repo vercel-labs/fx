@@ -33,9 +33,10 @@ CONSTANTS N, MaxVersion, Design, Bug, Nonideal
 
 ASSUME N \in Nat /\ N >= 1 /\ MaxVersion \in Nat /\ MaxVersion >= 1
 ASSUME Design \in {"current", "a", "b"}
-ASSUME Bug \in {"none", "no_lock", "gc_live", "add_replaces"}
+ASSUME Bug \in {"none", "no_lock", "gc_live", "add_replaces", "foreign_mutated", "over_limit", "today"}
 ASSUME Nonideal \in BOOLEAN
 
+MaxMods == 1
 Installers == 1..N
 Ops == {"add", "update", "disable", "enable", "remove"}
 NoMod == [v |-> 0, off |-> FALSE]
@@ -72,17 +73,21 @@ VARIABLES
     mtemp,      \* design "a": each installer's temp manifest, or NoTemp
     link_on,    \* design "b": the token ~/.fx/mods/m points to, or NoTok
     link_off,   \* design "b": the token ~/.fx/mods/m.off points to, or NoTok
-    seen        \* design "b": the link an update saw when it took the lock
+    seen,       \* design "b": the link an update saw when it took the lock
+    foreign,    \* design "b": a non-symlink entry at m or m.off ("none", "on", "off")
+    foreign_untouched, \* whether any change mutated a foreign non-symlink entry
+    other_mods  \* design "b": count of other installed mods in ~/.fx/mods/
 
 vars == <<pc, op, ver, result, lock, committed, load_bad, dir, staged, aside,
-          folders, manifest, mtemp, link_on, link_off, seen>>
-Fs == <<dir, staged, aside, folders, manifest, mtemp, link_on, link_off>>
+          folders, manifest, mtemp, link_on, link_off, seen,
+          foreign, foreign_untouched, other_mods>>
+Fs == <<dir, staged, aside, folders, manifest, mtemp, link_on, link_off, foreign>>
 
 TypeOK ==
     /\ pc \in [Installers -> {"idle", "done", "crashed"} \cup Busy]
     /\ op \in [Installers -> Ops \cup {"none"}]
     /\ ver \in [Installers -> 0..MaxVersion]
-    /\ result \in [Installers -> {"none", "ok", "exists", "missing", "busy"}]
+    /\ result \in [Installers -> {"none", "ok", "exists", "missing", "busy", "not_symlink", "over_limit"}]
     /\ lock \in Installers \cup {0}
     /\ committed \in Mods
     /\ load_bad \in BOOLEAN
@@ -94,6 +99,9 @@ TypeOK ==
     /\ mtemp \in [Installers -> [has: BOOLEAN, tok: 0..MaxTok, off: BOOLEAN]]
     /\ link_on \in 0..MaxTok /\ link_off \in 0..MaxTok
     /\ seen \in [Installers -> {"on", "off", "none"}]
+    /\ foreign \in {"none", "on", "off"}
+    /\ foreign_untouched \in BOOLEAN
+    /\ other_mods \in 0..MaxMods
 
 \* What a load of m sees.
 Loaded ==
@@ -104,7 +112,8 @@ Loaded ==
                     THEN [v |-> folders[manifest.tok].v, off |-> manifest.off]
                     ELSE Bad
       [] Design = "b" ->
-            IF link_on # NoTok /\ link_off # NoTok THEN Bad
+            IF foreign # "none" THEN Bad
+            ELSE IF link_on # NoTok /\ link_off # NoTok THEN Bad
             ELSE IF link_on # NoTok
                     THEN IF folders[link_on].complete
                             THEN [v |-> folders[link_on].v, off |-> FALSE] ELSE Bad
@@ -133,14 +142,22 @@ Init ==
     /\ aside = [i \in Installers |-> NoMod]
     /\ mtemp = [i \in Installers |-> NoTemp]
     /\ seen = [i \in Installers |-> "none"]
-    \* The store starts empty, or with version 1 installed, on or off.
-    /\ \E m \in {NoMod, [v |-> 1, off |-> FALSE], [v |-> 1, off |-> TRUE]} : InitOf(m)
+    /\ foreign_untouched = TRUE
+    \* The store starts empty (optionally with a foreign entry or at max mods in design b),
+    \* or with version 1 installed, on or off.
+    /\ \E m \in {NoMod, [v |-> 1, off |-> FALSE], [v |-> 1, off |-> TRUE]} :
+        /\ InitOf(m)
+        /\ IF Design = "b" /\ m = NoMod
+           THEN /\ foreign \in {"none", "on", "off"}
+                /\ other_mods \in (IF foreign = "none" THEN {0, MaxMods} ELSE {0})
+           ELSE /\ foreign = "none"
+                /\ other_mods = 0
 
 \* A running fx reads the mod: when it starts a session, lists providers, or
 \* runs the mod's sign-in command.
 Load ==
-    /\ load_bad' = (load_bad \/ Loaded # committed)
-    /\ UNCHANGED <<pc, op, ver, result, lock, committed, seen>> /\ UNCHANGED Fs
+    /\ load_bad' = (load_bad \/ (foreign = "none" /\ Loaded # committed))
+    /\ UNCHANGED <<pc, op, ver, result, lock, committed, seen, foreign_untouched, other_mods>> /\ UNCHANGED Fs
 
 \* The person runs a command.
 Start(i, o, v) ==
@@ -148,7 +165,7 @@ Start(i, o, v) ==
     /\ pc' = [pc EXCEPT ![i] = "lock"]
     /\ op' = [op EXCEPT ![i] = o]
     /\ ver' = [ver EXCEPT ![i] = v]
-    /\ UNCHANGED <<result, lock, committed, load_bad, seen>> /\ UNCHANGED Fs
+    /\ UNCHANGED <<result, lock, committed, load_bad, seen, foreign_untouched, other_mods>> /\ UNCHANGED Fs
 
 Locks == Bug # "no_lock"
 
@@ -157,27 +174,37 @@ Finish(i, r) ==
     /\ result' = [result EXCEPT ![i] = r]
     /\ lock' = IF lock = i THEN 0 ELSE lock
 
-Exists == IF Design = "current" THEN dir # NoMod ELSE Loaded \notin {NoMod, Bad}
+Exists ==
+    IF Design = "current" THEN dir # NoMod
+    ELSE IF Design = "b" /\ foreign # "none" /\ Bug \in {"today", "foreign_mutated"} THEN TRUE
+    ELSE Loaded \notin {NoMod, Bad}
 
 \* An add needs the mod absent (unless add_replaces), every other command
 \* needs it present.
 CanRun(i) == IF op[i] = "add" THEN ~Exists \/ Bug = "add_replaces" ELSE Exists
 
 \* Take the mod's lock, or give up as busy at the lock's deadline (skills use
-\* 2 seconds). Then check the command can run at all.
+\* 2 seconds). Then check the command can run at all, is not blocked by a
+\* non-symlink foreign entry, and does not exceed MaxMods on add.
 TakeLock(i) ==
     /\ pc[i] = "lock"
     /\ IF Locks /\ lock # 0
           THEN /\ Finish(i, "busy")
-               /\ UNCHANGED <<op, ver, committed, load_bad, seen>> /\ UNCHANGED Fs
+               /\ UNCHANGED <<op, ver, committed, load_bad, seen, foreign_untouched, other_mods>> /\ UNCHANGED Fs
+          ELSE IF Design = "b" /\ foreign # "none" /\ Bug \notin {"today", "foreign_mutated"}
+          THEN /\ Finish(i, "not_symlink")
+               /\ UNCHANGED <<op, ver, committed, load_bad, seen, foreign_untouched, other_mods>> /\ UNCHANGED Fs
           ELSE IF ~CanRun(i)
           THEN /\ Finish(i, IF op[i] = "add" THEN "exists" ELSE "missing")
-               /\ UNCHANGED <<op, ver, committed, load_bad, seen>> /\ UNCHANGED Fs
+               /\ UNCHANGED <<op, ver, committed, load_bad, seen, foreign_untouched, other_mods>> /\ UNCHANGED Fs
+          ELSE IF Design = "b" /\ op[i] = "add" /\ ~Exists /\ other_mods >= MaxMods /\ Bug \notin {"today", "over_limit"}
+          THEN /\ Finish(i, "over_limit")
+               /\ UNCHANGED <<op, ver, committed, load_bad, seen, foreign_untouched, other_mods>> /\ UNCHANGED Fs
           ELSE /\ lock' = IF Locks THEN i ELSE lock
                /\ pc' = [pc EXCEPT ![i] = IF op[i] \in {"add", "update"} THEN "copy" ELSE "switched"]
-               /\ seen' = [seen EXCEPT ![i] = IF link_on # NoTok THEN "on"
-                                               ELSE IF link_off # NoTok THEN "off" ELSE "none"]
-               /\ UNCHANGED <<op, ver, result, committed, load_bad>> /\ UNCHANGED Fs
+               /\ seen' = [seen EXCEPT ![i] = IF link_on # NoTok \/ foreign = "on" THEN "on"
+                                               ELSE IF link_off # NoTok \/ foreign = "off" THEN "off" ELSE "none"]
+               /\ UNCHANGED <<op, ver, result, committed, load_bad, foreign_untouched, other_mods>> /\ UNCHANGED Fs
 
 \* Copy the mod's files into a place no load reads: a hidden folder, or a
 \* versioned folder nothing names yet.
@@ -189,7 +216,7 @@ CopyStart(i) ==
                /\ UNCHANGED folders
           ELSE /\ folders' = [folders EXCEPT ![i] = [v |-> ver[i], complete |-> FALSE]]
                /\ UNCHANGED staged
-    /\ UNCHANGED <<op, ver, result, lock, committed, load_bad, seen, dir, aside, manifest, mtemp, link_on, link_off>>
+    /\ UNCHANGED <<op, ver, result, lock, committed, load_bad, seen, dir, aside, manifest, mtemp, link_on, link_off, foreign, foreign_untouched, other_mods>>
 
 \* The copy is complete. In design "current" the copy carries the old
 \* folder's off marker, so an update keeps the mod off.
@@ -204,7 +231,7 @@ CopyDone(i) ==
           ELSE /\ folders' = [folders EXCEPT ![i] = [v |-> ver[i], complete |-> TRUE]]
                /\ pc' = [pc EXCEPT ![i] = IF Design = "a" THEN "temp" ELSE "switched"]
                /\ UNCHANGED staged
-    /\ UNCHANGED <<op, ver, result, lock, committed, load_bad, seen, dir, aside, manifest, mtemp, link_on, link_off>>
+    /\ UNCHANGED <<op, ver, result, lock, committed, load_bad, seen, dir, aside, manifest, mtemp, link_on, link_off, foreign, foreign_untouched, other_mods>>
 
 \* Design "current": rename the old folder aside, for an update or a remove.
 \* A remove is finished here; an update is not.
@@ -216,7 +243,7 @@ MoveAside(i) ==
     /\ dir' = NoMod
     /\ committed' = IF op[i] = "remove" THEN NoMod ELSE committed
     /\ pc' = [pc EXCEPT ![i] = IF op[i] = "remove" THEN "collect" ELSE "switched"]
-    /\ UNCHANGED <<op, ver, result, lock, load_bad, seen, staged, folders, manifest, mtemp, link_on, link_off>>
+    /\ UNCHANGED <<op, ver, result, lock, load_bad, seen, staged, folders, manifest, mtemp, link_on, link_off, foreign, foreign_untouched, other_mods>>
 
 \* Design "a": write the new manifest to a temp file, from the manifest as it
 \* reads it now.
@@ -231,7 +258,7 @@ WriteTemp(i) ==
                       [] op[i] = "enable" -> [has |-> TRUE, tok |-> manifest.tok, off |-> FALSE]
                       [] op[i] = "remove" -> [has |-> TRUE, tok |-> NoTok, off |-> FALSE]]
     /\ pc' = [pc EXCEPT ![i] = "switched"]
-    /\ UNCHANGED <<op, ver, result, lock, committed, load_bad, seen, dir, staged, aside, folders, manifest, link_on, link_off>>
+    /\ UNCHANGED <<op, ver, result, lock, committed, load_bad, seen, dir, staged, aside, folders, manifest, link_on, link_off, foreign, foreign_untouched, other_mods>>
 
 NextCommitted(i) ==
     CASE op[i] = "add" -> [v |-> ver[i], off |-> FALSE]
@@ -251,38 +278,52 @@ Switch(i) ==
           /\ dir = NoMod
           /\ dir' = staged[i].m
           /\ committed' = staged[i].m
-          /\ UNCHANGED <<staged, folders, manifest, mtemp, link_on, link_off>>
+          /\ UNCHANGED <<staged, folders, manifest, mtemp, link_on, link_off, foreign, foreign_untouched>>
        \/ /\ Design = "current"
           /\ op[i] \in {"disable", "enable"}
           /\ dir # NoMod
           /\ dir' = [dir EXCEPT !.off = (op[i] = "disable")]
           /\ committed' = NextCommitted(i)
-          /\ UNCHANGED <<staged, folders, manifest, mtemp, link_on, link_off>>
+          /\ UNCHANGED <<staged, folders, manifest, mtemp, link_on, link_off, foreign, foreign_untouched>>
        \/ /\ Design = "a"
           /\ mtemp[i].has
           /\ manifest' = [tok |-> mtemp[i].tok, off |-> mtemp[i].off]
           /\ mtemp' = [mtemp EXCEPT ![i] = NoTemp]
           /\ committed' = NextCommitted(i)
-          /\ UNCHANGED <<dir, staged, folders, link_on, link_off>>
+          /\ UNCHANGED <<dir, staged, folders, link_on, link_off, foreign, foreign_untouched>>
        \/ /\ Design = "b"
           /\ committed' = NextCommitted(i)
           \* An add creates m; an update replaces the link it saw when it
           \* took the lock; disable and enable rename it; remove deletes it.
+          \* Under today/foreign_mutated, mutating a foreign entry marks it touched.
           /\ CASE op[i] = "add" ->
-                     link_on' = i /\ UNCHANGED link_off
+                     link_on' = i /\ UNCHANGED <<link_off, foreign, foreign_untouched>>
                [] op[i] = "update" ->
-                     IF seen[i] = "on" THEN link_on' = i /\ UNCHANGED link_off
-                     ELSE link_off' = i /\ UNCHANGED link_on
+                     IF foreign # "none"
+                     THEN /\ foreign' = "none" /\ foreign_untouched' = FALSE
+                          /\ IF seen[i] = "on" THEN link_on' = i /\ UNCHANGED link_off
+                             ELSE link_off' = i /\ UNCHANGED link_on
+                     ELSE IF seen[i] = "on" THEN link_on' = i /\ UNCHANGED <<link_off, foreign, foreign_untouched>>
+                     ELSE link_off' = i /\ UNCHANGED <<link_on, foreign, foreign_untouched>>
                [] op[i] = "disable" ->
-                     /\ link_off' = (IF link_on # NoTok THEN link_on ELSE link_off)
-                     /\ link_on' = NoTok
+                     IF foreign # "none"
+                     THEN foreign' = "off" /\ foreign_untouched' = FALSE /\ UNCHANGED <<link_on, link_off>>
+                     ELSE /\ link_off' = (IF link_on # NoTok THEN link_on ELSE link_off)
+                          /\ link_on' = NoTok
+                          /\ UNCHANGED <<foreign, foreign_untouched>>
                [] op[i] = "enable" ->
-                     /\ link_on' = (IF link_off # NoTok THEN link_off ELSE link_on)
-                     /\ link_off' = NoTok
-               [] op[i] = "remove" -> link_on' = NoTok /\ link_off' = NoTok
+                     IF foreign # "none"
+                     THEN foreign' = "on" /\ foreign_untouched' = FALSE /\ UNCHANGED <<link_on, link_off>>
+                     ELSE /\ link_on' = (IF link_off # NoTok THEN link_off ELSE link_on)
+                          /\ link_off' = NoTok
+                          /\ UNCHANGED <<foreign, foreign_untouched>>
+               [] op[i] = "remove" ->
+                     IF foreign # "none"
+                     THEN foreign' = "none" /\ foreign_untouched' = FALSE /\ link_on' = NoTok /\ link_off' = NoTok
+                     ELSE link_on' = NoTok /\ link_off' = NoTok /\ UNCHANGED <<foreign, foreign_untouched>>
           /\ UNCHANGED <<dir, staged, folders, manifest, mtemp>>
     /\ pc' = [pc EXCEPT ![i] = "collect"]
-    /\ UNCHANGED <<op, ver, result, lock, load_bad, seen, aside>>
+    /\ UNCHANGED <<op, ver, result, lock, load_bad, seen, aside, other_mods>>
 
 \* Still under the lock, delete what no load reads any more: the aside
 \* folder, every versioned folder no link or manifest names, including what a
@@ -300,7 +341,7 @@ Collect(i) ==
                                   ELSE IF Named(t) THEN folders[t] ELSE Gone]
                /\ UNCHANGED aside
     /\ Finish(i, "ok")
-    /\ UNCHANGED <<op, ver, committed, load_bad, seen, dir, staged, manifest, mtemp, link_on, link_off>>
+    /\ UNCHANGED <<op, ver, committed, load_bad, seen, dir, staged, manifest, mtemp, link_on, link_off, foreign, foreign_untouched, other_mods>>
 
 \* The installer dies. The OS drops its lock; its files stay.
 Crash(i) ==
@@ -308,7 +349,7 @@ Crash(i) ==
     /\ pc[i] \in Busy
     /\ pc' = [pc EXCEPT ![i] = "crashed"]
     /\ lock' = IF lock = i THEN 0 ELSE lock
-    /\ UNCHANGED <<op, ver, result, committed, load_bad, seen>> /\ UNCHANGED Fs
+    /\ UNCHANGED <<op, ver, result, committed, load_bad, seen, foreign_untouched, other_mods>> /\ UNCHANGED Fs
 
 Step(i) == TakeLock(i) \/ CopyStart(i) \/ CopyDone(i) \/ MoveAside(i) \/ WriteTemp(i) \/ Switch(i) \/ Collect(i)
 
@@ -328,6 +369,15 @@ LoadsSeeCommitted == ~load_bad
 OneAddWins ==
     Cardinality({i \in Installers : op[i] = "add" /\ result[i] = "ok"})
         <= 1 + Cardinality({i \in Installers : op[i] = "remove" /\ result[i] = "ok"})
+
+\* A non-symlink entry in ~/.fx/mods/ is never overwritten, renamed, or deleted.
+ForeignUntouched == foreign_untouched
+
+\* Adding some mod never installs past MaxMods.
+WithinModLimit ==
+    Design # "b" \/ (other_mods + (IF link_on # NoTok \/ link_off # NoTok THEN 1 ELSE 0)) <= MaxMods
+
+StoreGuardsHold == ForeignUntouched /\ WithinModLimit
 
 \* Every command that starts ends, unless its process dies.
 CommandsEnd == \A i \in Installers : pc[i] \in Busy ~> pc[i] \in {"done", "crashed"}
