@@ -1,8 +1,9 @@
 // Checks driver.ts against a spec-compliant fx acp. sh-fx.md says that after
 // session/new fx sends idle after its response, so --model rules must accept
-// a server that does. Also checks that a bare --only fails, that --only with no
-// matching plan fails, and that the wait after session/new ends on this
-// session's idle, not on another session's.
+// a server that does. Also checks that --only refuses a bare, empty, or flag
+// value and an invalid pattern, that --only with no matching plan writes no
+// report, and that the wait after session/new ends on this session's idle, not
+// on another session's.
 //
 //   bun test ./tests/tla/drivers/acp/session_state/driver.test.ts
 
@@ -10,6 +11,7 @@ import { expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ONLY_REFUSALS, acpReports, runRefusal } from "../refusal";
 
 const driver = join(import.meta.dir, "driver.ts");
 
@@ -55,12 +57,12 @@ done
 }
 
 /// A scratch folder with the fake fx acp and an output folder for the driver.
-function scratch(options: MockOptions = {}): { root: string; bin: string; out: string } {
+function scratch(options: MockOptions = {}): { root: string; bin: string; out: string; log: string } {
   const root = mkdtempSync(join(tmpdir(), "fx-session-state-driver-"));
   const bin = join(root, "spec-fx.sh");
   writeFileSync(bin, mockScript(options));
   chmodSync(bin, 0o755);
-  return { root, bin, out: join(root, "out") };
+  return { root, bin, out: join(root, "out"), log: join(root, "driver.log") };
 }
 
 async function runDriver(args: string[], fxBin: string, out: string): Promise<{ exit: number; output: string }> {
@@ -94,36 +96,32 @@ test("driver.ts --model rules accepts a server that sends idle after its session
   }
 }, 180_000);
 
-test("driver.ts --only with no plan that matches fails", async () => {
+test("driver.ts --only with no plan that matches fails and writes no report", async () => {
   const s = scratch();
   try {
     const run = await runDriver(["--only", "no-such-plan"], s.bin, s.out);
     expect(run.exit).not.toBe(0);
     expect(run.output).toContain("matches no plan");
+    expect(acpReports(s.out)).toEqual([]);
   } finally {
     rmSync(s.root, { recursive: true, force: true });
   }
 }, 180_000);
 
-test("driver.ts with a bare --only fails instead of running every plan", async () => {
-  const s = scratch();
-  const log = join(s.root, "bare-only.log");
-  try {
-    // Output goes to a file, so no pipe can hold the test. A driver that runs
-    // every plan takes minutes, so it is stopped at the bound and the test fails.
-    const proc = Bun.spawn(["sh", "-c", `exec bun "$0" --only > "$1" 2>&1`, driver, log], {
-      env: { ...process.env, FX_BIN: s.bin, FX_SOUND: "0", FX_TLA_OUT: s.out },
-    });
-    const exit = await Promise.race([proc.exited, Bun.sleep(60_000).then(() => null)]);
-    if (exit === null) proc.kill();
-    await proc.exited;
-    expect(exit).not.toBeNull();
-    expect(exit).not.toBe(0);
-    expect(readFileSync(log, "utf8")).toContain("--only needs a plan pattern");
-  } finally {
-    rmSync(s.root, { recursive: true, force: true });
-  }
-}, 120_000);
+for (const [name, args, message] of ONLY_REFUSALS) {
+  test(`driver.ts refuses ${name} before it writes a report`, async () => {
+    const s = scratch();
+    try {
+      const run = await runRefusal(driver, args, { FX_BIN: s.bin, FX_TLA_OUT: s.out }, s.log);
+      expect(run.exit).not.toBeNull();
+      expect(run.exit).not.toBe(0);
+      expect(run.output).toContain(message);
+      expect(acpReports(s.out)).toEqual([]);
+    } finally {
+      rmSync(s.root, { recursive: true, force: true });
+    }
+  }, 120_000);
+}
 
 test("driver.ts --model rules waits for this session's idle, not another session's", async () => {
   const s = scratch({ foreignIdle: true });
