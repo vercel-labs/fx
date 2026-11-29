@@ -787,6 +787,13 @@ pub const RunCommandActivity = struct {
     compatibility_tool: ?*const tool_dispatch.Tool,
 };
 
+/// fx's own web search, or a provider's that a row counts as one: OpenAI's
+/// `web_search_preview` and Google's `google_search`. A provider's search
+/// under its own name, such as `exa_search`, is `isProviderSearchAlias`.
+pub fn isWebSearchName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "web_search") or std.mem.eql(u8, name, "web_search_preview") or std.mem.eql(u8, name, "google_search");
+}
+
 pub fn isProviderSearchAlias(name: []const u8) bool {
     return std.mem.eql(u8, name, "exa_search") or
         std.mem.eql(u8, name, "perplexity_search") or

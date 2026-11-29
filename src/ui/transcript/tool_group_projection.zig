@@ -1662,7 +1662,9 @@ const StoryTally = struct {
                     } else {
                         self.tool_opens += 1;
                     }
-                } else if (isWebSearchName(name)) {
+                } else if (tooling_presentation.isWebSearchName(name)) {
+                    // A provider's search under its own name, such as
+                    // `exa_search`, counts among the other searches.
                     self.web_searches += 1;
                 } else if (std.mem.eql(u8, name, "web_fetch")) {
                     self.web_reads += 1;
@@ -2079,13 +2081,6 @@ test "a command check row keeps one verb while its command runs" {
     defer alloc.free(sent);
     errdefer std.debug.print("sent:\n{s}\n", .{sent});
     try std.testing.expectEqualStrings("● Sent input to fx-cloud run zig build test · 2 calls ✓", std.mem.trim(u8, sent, "\n"));
-}
-
-/// fx's own web search, or a provider's that a header counts as one. A
-/// provider's search under its own tool name, such as `exa_search`, counts
-/// as a search.
-fn isWebSearchName(name: []const u8) bool {
-    return std.mem.eql(u8, name, "web_search") or std.mem.eql(u8, name, "web_search_preview") or std.mem.eql(u8, name, "google_search");
 }
 
 fn pluralWord(count: usize, singular: []const u8, plural_form: []const u8) []const u8 {
@@ -3370,7 +3365,7 @@ fn searchedOutputName(
 ) !OutputSourceName {
     if (output_sources.get(handle)) |index| {
         const tool = details[index].tool_name;
-        if (isWebSearchName(tool) or tooling_presentation.isProviderSearchAlias(tool)) return .{ .full = handle, .short = web_results_label };
+        if (tooling_presentation.isWebSearchName(tool) or tooling_presentation.isProviderSearchAlias(tool)) return .{ .full = handle, .short = web_results_label };
     }
     const name = try savedOutputName(scratch, handle, phrase_source, details, output_sources) orelse
         OutputSourceName{ .full = handle, .short = read_tool_result_presentation.savedOutputNoun(handle) };
