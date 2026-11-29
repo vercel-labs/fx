@@ -715,8 +715,51 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       );
       expect(closed).toContain("┃");
       const trace = readFileSync(tracePath, "utf8");
-      expect(trace).toContain("event=ctrl_c_exit_disarmed reason=usage_menu");
+      // The shortcut's key ends the armed exit before /usage opens.
+      expect(trace).toContain("event=ctrl_c_exit_disarmed reason=bound_chord");
       expect(trace).toContain("usage menu closed and its query cleared reason=ctrl_c ");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a personal shortcut that opens /help ends an armed Ctrl+C exit, so Ctrl+C then closes /help and fx stays",
+    async () => {
+      const { home, env } = start("fx-tui-usage-chord-armed-", { report: (from) => rows(from) });
+      const fxDir = join(home, ".fx");
+      mkdirSync(fxDir, { recursive: true });
+      writeFileSync(
+        join(fxDir, "settings.json"),
+        JSON.stringify({ session_titles: false, shortcuts: { "ctrl+f": "/help" } }),
+      );
+      const tracePath = join(home, "trace.log");
+      session = await TmuxSession.create({
+        env: {
+          ...env,
+          AI_GATEWAY_API_KEY: "e2e-usage-key",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "input",
+        },
+      });
+      await session.waitForComposer(TIMEOUT);
+
+      await session.sendHexBytes(["03"]);
+      await session.waitForText("press ctrl+c again to exit", 5_000);
+      await session.sendHexBytes(["06"]);
+      // The shortcut's key ends the armed exit, so /help shows its own hint.
+      await session.waitForPane(
+        (pane) => pane.includes("Commands ") && !pane.includes("press ctrl+c again to exit"),
+        5_000,
+      );
+
+      await session.sendHexBytes(["03"]);
+      await session.waitForPane(
+        (pane) => !pane.includes("Commands ") && !pane.includes("press ctrl+c again to exit"),
+        5_000,
+      );
+      expect(session.isAlive()).toBe(true);
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("event=ctrl_c_exit_disarmed reason=bound_chord");
     },
     TIMEOUT,
   );
