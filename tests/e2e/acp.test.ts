@@ -10569,6 +10569,135 @@ describe("acp: model-independent", () => {
 
 
   test(
+    "while a prompt runs, requests naming a session not open answer -32002 with that id",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-busy-unknown-session-");
+      const heldResponse = deferred<Response>();
+      const gateway = startFakeGateway([() => heldResponse.promise]);
+      let other: AcpClient | null = null;
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const closed = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+        await client.readLine();
+        const closedSessionId = closed.result.sessionId as string;
+        expect((await client.request("session/close", { sessionId: closedSessionId }, 3) as any).error).toBeUndefined();
+        const open = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 4) as any;
+        await client.readLine();
+        const openSessionId = open.result.sessionId as string;
+
+        client.send({
+          jsonrpc: "2.0",
+          id: 5,
+          method: "session/prompt",
+          params: { sessionId: openSessionId, prompt: [{ type: "text", text: "Wait for the held response." }] },
+        });
+        await waitForCondition(
+          "the prompt Gateway request",
+          () => gateway.requests.length === 1,
+        );
+
+        other = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+        });
+        const otherSessionId = await startAutoSession(other);
+
+        const notOpen = [
+          ["never-opened-session", "unknown"],
+          [closedSessionId, "closed"],
+          [otherSessionId, "another connection's"],
+        ] as const;
+        let id = 6;
+        for (const [sessionId] of notOpen) {
+          for (const [method, params] of [
+            ["session/prompt", { sessionId, prompt: [{ type: "text", text: "hello" }] }],
+            ["session/set_config_option", { sessionId, configId: "provider", value: "codex" }],
+          ] as const) {
+            const response = await client.request(method, params, id++) as any;
+            expect(response.error).toEqual({
+              code: -32002,
+              message: "Session is not active",
+              data: { sessionId },
+            });
+          }
+        }
+        expect(gateway.requests).toHaveLength(1);
+
+        heldResponse.resolve(finalText("held prompt complete"));
+        const prompt = await readResponse(client, 5);
+        expect(prompt.error).toBeUndefined();
+        expect(prompt.result.stopReason).toBe("end_turn");
+        expect(client.stderr).toBe("");
+      } finally {
+        heldResponse.resolve(finalText("held prompt cleanup"));
+        await other?.close();
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "while a prompt runs, requests naming the open session keep the busy answer",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-busy-open-session-");
+      const heldResponse = deferred<Response>();
+      const gateway = startFakeGateway([() => heldResponse.promise]);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+        });
+        const openSessionId = await startAutoSession(client);
+        sendPrompt(client, 96, "Wait for the held response.");
+        await waitForCondition(
+          "the prompt Gateway request",
+          () => gateway.requests.length === 1,
+        );
+
+        client.send({
+          jsonrpc: "2.0",
+          id: 97,
+          method: "session/prompt",
+          params: { sessionId: openSessionId, prompt: [{ type: "text", text: "hello" }] },
+        });
+        expect((await readResponse(client, 97)).error).toEqual({
+          code: -32600,
+          message: "Prompt already in progress",
+        });
+
+        client.send({
+          jsonrpc: "2.0",
+          id: 98,
+          method: "session/set_config_option",
+          params: { sessionId: openSessionId, configId: "provider", value: "codex" },
+        });
+        expect((await readResponse(client, 98)).error).toEqual({
+          code: -32600,
+          message: "Prompt already in progress",
+        });
+
+        heldResponse.resolve(finalText("held prompt complete"));
+        const prompt = await readResponse(client, 96);
+        expect(prompt.error).toBeUndefined();
+        expect(client.stderr).toBe("");
+      } finally {
+        heldResponse.resolve(finalText("held prompt cleanup"));
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "running prompt rejects non-cancel requests",
     async () => {
       const root = createIsolatedRoot("fx-acp-running-prompt-");
