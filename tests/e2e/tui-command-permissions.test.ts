@@ -517,7 +517,7 @@ function terminalProcessRows(ttyPath: string): TerminalProcessRow[] {
   try {
     output = execFileSync(
       "ps",
-      ["-t", tty, "-o", "pid=,pgid=,tpgid=,stat=,command="],
+      ["-ww", "-t", tty, "-o", "pid=,pgid=,tpgid=,stat=,command="],
       { encoding: "utf8" },
     );
   } catch (error: any) {

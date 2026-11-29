@@ -490,7 +490,7 @@ export function needsProcessSnapshot(
 
 function captureFxProcessState(): string {
   try {
-    return execFileSync("ps", ["-axo", "pid,ppid,stat,etime,command"], {
+    return execFileSync("ps", ["-ww", "-axo", "pid,ppid,stat,etime,command"], {
       encoding: "utf8",
     }).split("\n").filter((line) =>
       line.includes("/zig-out/bin/fx") ||
