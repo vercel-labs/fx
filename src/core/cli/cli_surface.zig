@@ -9142,7 +9142,8 @@ fn readMaskedKeyHangup(_: ?*anyopaque, _: Allocator, _: WriteFn, _: ?*anyopaque)
 }
 
 test "FXC-2126: MaskedKeyRawMode.enableFds returns TerminalHungUp when pty master closes" {
-    if (comptime builtin.target.os.tag == .windows or !builtin.link_libc) return error.SkipZigTest;
+    // macOS keeps a closed pty a terminal until the read, so this pre-enable race exists only on Linux.
+    if (comptime builtin.target.os.tag != .linux or !builtin.link_libc) return error.SkipZigTest;
     const pty = try openTestPtyPair();
     defer _ = std.c.close(pty.slave);
     _ = std.c.close(pty.master);
