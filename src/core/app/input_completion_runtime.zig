@@ -780,6 +780,11 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (comptime @hasField(App, "model_cache")) {
                 if (app.model_cache.menu.active) return true;
             }
+            if (comptime @hasField(App, "mcp")) {
+                if (comptime @hasDecl(@TypeOf(app.mcp), "hostMenuActive")) {
+                    if (app.mcp.hostMenuActive()) return true;
+                }
+            }
             if (app.input_runtime.effort_menu.active) return true;
             if (comptime @hasField(@TypeOf(app.input_runtime), "usage_menu")) {
                 if (app.input_runtime.usage_menu.active) return true;
@@ -2379,4 +2384,40 @@ test "file picker loading Tab preserves pending request and Enter never queues a
     try std.testing.expectEqual(edit_contract.InsertResult.inactive, (try rt.submitFilePickerOnEnter(&app, (&app).agent(), 4096)).?);
     rt.navigateFilePicker(&app, (&app).agent(), 1);
     try std.testing.expectEqual(edit_contract.InsertResult.inserted, (try rt.submitFilePickerOnEnter(&app, (&app).agent(), 4096)).?);
+}
+
+test "FXC-2023 T5: catalogMenuOwnsSurface treats active /mcp menu as owning composer surface" {
+    const alloc = std.testing.allocator;
+    const McpSurfaceTestApp = struct {
+        alloc: std.mem.Allocator,
+        input_runtime: core_input_runtime.Runtime = .{},
+        main_agent: struct {
+            pending_images: std.ArrayList(types.ImageAttachment) = .empty,
+            stream: types.StreamState = .{},
+        } = .{},
+        mcp: struct {
+            host_menu_active: bool = false,
+
+            pub fn hostMenuActive(self: *const @This()) bool {
+                return self.host_menu_active;
+            }
+        } = .{},
+
+        pub fn mcpHostMenuKey(_: *@This(), _: anytype) !void {}
+        pub fn slashRegistry(_: *const @This()) command_specs.SlashRegistry {
+            return .{};
+        }
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
+    };
+
+    var app: McpSurfaceTestApp = .{ .alloc = alloc };
+    defer app.input_runtime.deinit(alloc);
+    app.mcp.host_menu_active = true;
+
+    const rt = CompletionRuntime(McpSurfaceTestApp);
+    try std.testing.expect(rt.catalogMenuOwnsSurface(&app, app.agent()));
+    try std.testing.expect(!rt.inlineCompletionSurfaceAvailable(&app, app.agent()));
+    try std.testing.expect(!rt.filePickerEligible(&app, app.agent()));
 }

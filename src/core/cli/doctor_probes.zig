@@ -698,6 +698,16 @@ fn mcpCommand(alloc: Allocator, verb: []const u8, name: []const u8) Allocator.Er
     return alloc.print("fx mcp {s} {s}", .{ verb, quoted });
 }
 
+/// Appends a check whose fix is `fx mcp VERB NAME`. It takes `detail` and frees it when the fix cannot be made, which
+/// `appendCheck` could not do for a detail it never received.
+fn appendMcpCheck(checks: *std.ArrayList(Check), alloc: Allocator, status: CheckStatus, detail: []u8, verb: []const u8, name: []const u8) !void {
+    const fix = mcpCommand(alloc, verb, name) catch |err| {
+        alloc.free(detail);
+        return err;
+    };
+    try appendCheck(checks, alloc, "mcp", status, detail, fix);
+}
+
 fn serverChildCheck(checks: *std.ArrayList(Check), alloc: Allocator, c: *const ProcessProbe, deadline_ms: i64) !Found {
     const failed: Found = .{ .connection = .failed };
     const timed_out: Found = .{ .connection = .timed_out };
@@ -706,29 +716,29 @@ fn serverChildCheck(checks: *std.ArrayList(Check), alloc: Allocator, c: *const P
             try alloc.print("{s} was not checked: too little of doctor's {d} s limit was left to start it", .{ c.name, seconds(deadline_ms) })
         else
             try alloc.print("{s} was not checked: doctor reached its {d} s limit before it could start the check", .{ c.name, seconds(deadline_ms) });
-        try appendCheck(checks, alloc, "mcp", .fail, detail, try mcpCommand(alloc, "show", c.name));
+        try appendMcpCheck(checks, alloc, .fail, detail, "show", c.name);
         return timed_out;
     }
     if (c.stopped.load(.acquire)) {
         // Its own time, which a check started late in the limit had less of.
         const tenths = @divTrunc(c.stopped_after_ms + 50, 100);
-        try appendCheck(checks, alloc, "mcp", .fail, try alloc.print("{s} did not answer in {d}.{d} s, when doctor's {d} s limit ended", .{ c.name, @divTrunc(tenths, 10), @mod(tenths, 10), seconds(deadline_ms) }), try mcpCommand(alloc, "show", c.name));
+        try appendMcpCheck(checks, alloc, .fail, try alloc.print("{s} did not answer in {d}.{d} s, when doctor's {d} s limit ended", .{ c.name, @divTrunc(tenths, 10), @mod(tenths, 10), seconds(deadline_ms) }), "show", c.name);
         return timed_out;
     }
     if (c.spawn_error) |err| {
-        try appendCheck(checks, alloc, "mcp", .fail, try alloc.print("{s} could not be checked: fx could not start a check ({s})", .{ c.name, @errorName(err) }), try mcpCommand(alloc, "show", c.name));
+        try appendMcpCheck(checks, alloc, .fail, try alloc.print("{s} could not be checked: fx could not start a check ({s})", .{ c.name, @errorName(err) }), "show", c.name);
         return failed;
     }
     const term = c.term orelse {
-        try appendCheck(checks, alloc, "mcp", .fail, try alloc.print("{s} could not be checked: fx lost its check", .{c.name}), try mcpCommand(alloc, "show", c.name));
+        try appendMcpCheck(checks, alloc, .fail, try alloc.print("{s} could not be checked: fx lost its check", .{c.name}), "show", c.name);
         return failed;
     };
     if (term != .exited) {
-        try appendCheck(checks, alloc, "mcp", .fail, try alloc.print("{s}: fx crashed while checking it ({f})", .{ c.name, term }), try mcpCommand(alloc, "show", c.name));
+        try appendMcpCheck(checks, alloc, .fail, try alloc.print("{s}: fx crashed while checking it ({f})", .{ c.name, term }), "show", c.name);
         return failed;
     }
     const parsed = c.status.?.result() catch {
-        try appendCheck(checks, alloc, "mcp", .fail, try alloc.print("{s}: fx could not read its check", .{c.name}), try mcpCommand(alloc, "show", c.name));
+        try appendMcpCheck(checks, alloc, .fail, try alloc.print("{s}: fx could not read its check", .{c.name}), "show", c.name);
         return failed;
     };
     const word = std.meta.stringToEnum(ChildWord, parsed.status) orelse return wordFailure(checks, alloc, c.name, parsed.status, parsed.err);
@@ -738,11 +748,11 @@ fn serverChildCheck(checks: *std.ArrayList(Check), alloc: Allocator, c: *const P
             return .{ .connection = .ready, .authentication = .ok };
         },
         .needs_login => {
-            try appendCheck(checks, alloc, "mcp", .fail, try alloc.print("{s} needs sign-in", .{c.name}), try mcpCommand(alloc, "login", c.name));
+            try appendMcpCheck(checks, alloc, .fail, try alloc.print("{s} needs sign-in", .{c.name}), "login", c.name);
             return .{ .connection = .failed, .authentication = .needs_login };
         },
         .connecting, .retrying, .not_started => {
-            try appendCheck(checks, alloc, "mcp", .fail, try alloc.print("{s} did not start", .{c.name}), try mcpCommand(alloc, "show", c.name));
+            try appendMcpCheck(checks, alloc, .fail, try alloc.print("{s} did not start", .{c.name}), "show", c.name);
             return failed;
         },
         // Not connected yet, with a login saved: an idle server whose sign-in is in order gets no line (`statusLine`).
@@ -772,7 +782,7 @@ const ChildWord = enum {
 
 /// A failed line in the child's own word and error, for a status that has no finding of its own.
 fn wordFailure(checks: *std.ArrayList(Check), alloc: Allocator, name: []const u8, word: []const u8, err: ?[]const u8) !Found {
-    try appendCheck(checks, alloc, "mcp", .fail, try alloc.print("{s} {s}: {s}", .{ name, word, err orelse "no detail" }), try mcpCommand(alloc, "show", name));
+    try appendMcpCheck(checks, alloc, .fail, try alloc.print("{s} {s}: {s}", .{ name, word, err orelse "no detail" }), "show", name);
     return .{ .connection = .failed };
 }
 
@@ -1175,6 +1185,51 @@ test "doctor reads each status word that fx mcp show can write" {
         try std.testing.expectEqual(row.connection, results.items[0].connection);
         try std.testing.expectEqual(row.authentication, results.items[0].authentication);
     }
+}
+
+/// One check of a server for each way `serverChildCheck` ends: every `status` word the child can write, a word from a
+/// newer fx, an answer that is no JSON, and each state of a child that never answered.
+fn checkEveryServerChildCheck(alloc: Allocator) !void {
+    // Every word the child can write, from the enum `serverChildCheck` reads them with, and one it does not know.
+    inline for (std.enums.values(ChildWord)) |word| try checkChildWord(alloc, @tagName(word));
+    try checkChildWord(alloc, "a_word_from_a_newer_fx");
+    var unreadable_reader: ChildStatusReader = undefined;
+    answer(&unreadable_reader, "not json");
+    var unreadable: ProcessProbe = .{ .name = "unreadable", .term = .{ .exited = 0 }, .status = &unreadable_reader };
+    try runServerChildCheck(alloc, &unreadable);
+    var cut_off: ProcessProbe = .{ .name = "cut_off", .not_started = true, .start_cutoff = true };
+    try runServerChildCheck(alloc, &cut_off);
+    var not_reached: ProcessProbe = .{ .name = "not_reached", .not_started = true };
+    try runServerChildCheck(alloc, &not_reached);
+    var stopped: ProcessProbe = .{ .name = "stopped", .stopped_after_ms = 1_234 };
+    stopped.stopped.store(true, .release);
+    try runServerChildCheck(alloc, &stopped);
+    var no_spawn: ProcessProbe = .{ .name = "no_spawn", .spawn_error = error.FileNotFound };
+    try runServerChildCheck(alloc, &no_spawn);
+    var lost: ProcessProbe = .{ .name = "lost" };
+    try runServerChildCheck(alloc, &lost);
+    var crashed: ProcessProbe = .{ .name = "crashed", .term = .{ .signal = .SEGV } };
+    try runServerChildCheck(alloc, &crashed);
+}
+
+fn checkChildWord(alloc: Allocator, comptime word: []const u8) !void {
+    var reader: ChildStatusReader = undefined;
+    answer(&reader, "{\"status\":\"" ++ word ++ "\",\"error\":\"why\",\"tools\":[]}");
+    var probe: ProcessProbe = .{ .name = "server", .term = .{ .exited = 0 }, .status = &reader };
+    try runServerChildCheck(alloc, &probe);
+}
+
+fn runServerChildCheck(alloc: Allocator, probe: *ProcessProbe) !void {
+    var checks: std.ArrayList(Check) = .empty;
+    defer freeChecks(alloc, &checks);
+    var results: std.ArrayList(ServerResult) = .empty;
+    defer results.deinit(alloc);
+    try serverChildChecks(&checks, &results, alloc, &.{probe}, 5_000);
+}
+
+test "a server check that runs out of memory at any allocation leaks nothing, whatever the child said" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkEveryServerChildCheck, .{});
 }
 
 test "doctor knows every status word that fx mcp list and show can write" {

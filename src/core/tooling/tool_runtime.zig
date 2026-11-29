@@ -1190,20 +1190,12 @@ fn retainSuggestedNestedGrants(
     target_path: []const u8,
     shell_epoch: u64,
 ) !void {
-    const command_call = try tool_admission.callUsesCommandAuthority(ctx.tool_registry, arena, call);
-    const permission_name = if (command_call) "run_command" else call.name;
-    const target_kind: tool_dispatch.PermissionTargetKind = if (command_call)
-        .command_cwd
-    else if (ctx.tool_registry.lookup(call.name)) |tool|
-        tool.permission_target_kind
-    else
-        .none;
-    const grants = try permissions.suggestedSessionGrants(
-        arena,
+    const grants = try tool_admission.suggestedSessionGrantsForCall(
         ctx.workspace_root,
-        permission_name,
+        ctx.tool_registry,
+        arena,
+        call,
         target_path,
-        target_kind,
         shell_epoch,
     );
     for (grants) |grant| {
@@ -1284,7 +1276,7 @@ fn explainToolboxRun(raw: *anyopaque, arena: Allocator, tool: []const u8) anyerr
     return switch (try lookupToolboxMcpTool(ctx, arena, tool)) {
         .rejected => |why| why,
         .found => arena.print("{f} is available now; run it again with toolbox.", .{model_context_encoding.scalar(tool)}),
-        .missing => if (mcpAccessChanged(ctx))
+        .missing => if (types.isMcpToolName(tool) and mcpAccessChanged(ctx))
             staleViewRefusal(arena, tool)
         else
             arena.print("No tool named {f} is in the toolbox. Use toolbox search to find it.", .{model_context_encoding.scalar(tool)}),
@@ -2030,6 +2022,24 @@ test "a subagent whose MCP view the servers changed under hears why for toolbox 
     rt.mcp_access_changed = null;
     const same = try executeToolCall(rt.context(), arena, .{ .id = "4", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture_echo\",\"kind\":\"tool\"}" });
     try expectContains(same.model_output, "No tool named mcp_fixture_echo is in the toolbox menu.");
+}
+
+test "a subagent whose MCP view the servers changed under names a missing non-MCP tool for toolbox run" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var host: u8 = 0;
+    var rt = TestRuntime{ .mcp_ctx = &host, .mcp_tool_schema = goneMcpSchema, .mcp_access_changed = accessAlwaysChanged };
+    defer rt.deinit(std.testing.allocator);
+
+    const missing_bash = try executeToolCall(rt.context(), arena, .{ .id = "1", .name = "toolbox", .arguments_json = "{\"run\":\"bash\",\"arguments\":{}}" });
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, missing_bash.status);
+    try std.testing.expectEqualStrings("No tool named bash is in the toolbox. Use toolbox search to find it.", missing_bash.model_output);
+
+    const refusal = "mcp__server__tool is not available to this work: " ++ tool_mcp_runtime.servers_changed_reason;
+    const missing_mcp = try executeToolCall(rt.context(), arena, .{ .id = "2", .name = "toolbox", .arguments_json = "{\"run\":\"mcp__server__tool\",\"arguments\":{}}" });
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, missing_mcp.status);
+    try std.testing.expectEqualStrings(refusal, missing_mcp.model_output);
 }
 
 const ContextNoticeSinkState = struct {
@@ -9660,4 +9670,97 @@ test "the approve check refuses a name main cannot resolve" {
     );
     try std.testing.expect(refused != null);
     try expectContains(refused.?, "your parent's permissions cannot check this action");
+}
+
+test "2019_T3: checkNestedCall with allow_always on shell interact and stop stores terminal grant" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    const Recorder = struct {
+        grants: std.ArrayList(PermissionGrant) = .empty,
+        alloc: Allocator,
+
+        fn request(
+            _: *anyopaque,
+            resp_alloc: Allocator,
+            _: permission_request.PermissionRequest,
+            _: ToolCall,
+            _: ?*const @import("../output/diff.zig").FileReview,
+            _: ?[]const PermissionGrant,
+        ) anyerror!permission_request.OwnedPermissionResponse {
+            return permission_request.OwnedPermissionResponse.init(resp_alloc, .always, null);
+        }
+
+        fn retain(raw: *anyopaque, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.grants.append(self.alloc, .{
+                .tool_name = try self.alloc.dupe(u8, tool_name),
+                .target_path = try self.alloc.dupe(u8, target_path),
+                .shell_epoch = shell_epoch,
+            });
+        }
+
+        fn deinit(self: *@This()) void {
+            for (self.grants.items) |grant| {
+                self.alloc.free(grant.tool_name);
+                self.alloc.free(grant.target_path);
+            }
+            self.grants.deinit(self.alloc);
+        }
+    };
+
+    var recorder = Recorder{ .alloc = alloc };
+    defer recorder.deinit();
+
+    const tools = [_]tool_dispatch.Tool{test_builtin_tools.shell};
+    var rt = TestRuntime{
+        .workspace_root = workspace,
+        .tool_registry = .{ .tools = &tools },
+        .permission_mode = .ask,
+        .interactive = true,
+    };
+    defer rt.deinit(alloc);
+    var ctx = rt.context();
+    ctx.permission_prompter = .{
+        .context = &recorder,
+        .request_fn = Recorder.request,
+        .retain_grant_fn = Recorder.retain,
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const interact_call = ToolCall{
+        .id = "subagent:term:int1",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"interact\",\"session_id\":\"sh-1\",\"chars\":\"hi\\n\"}",
+    };
+    switch (try checkNestedCall(ctx, arena, interact_call, null)) {
+        .allow => {},
+        .deny => return error.TestExpectedAllowed,
+    }
+    try std.testing.expectEqual(@as(usize, 1), recorder.grants.items.len);
+    try std.testing.expectEqualStrings("terminal", recorder.grants.items[0].tool_name);
+    try std.testing.expect(permissions.sessionGrantAllowed(recorder.grants.items, "terminal", "shell"));
+
+    // A subsequent stop call now matches the retained "terminal" grant with no new prompt.
+    const stop_call = ToolCall{
+        .id = "subagent:term:stop1",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"stop\",\"session_id\":\"sh-1\"}",
+    };
+    const outcome = try tool_admission.requestPermissionOutcome(
+        ctx.admissionInput(),
+        arena,
+        stop_call,
+        .ask,
+        recorder.grants.items,
+    );
+    try std.testing.expect(!outcome.decision.isDenied());
+    try std.testing.expect(outcome.human_approval.kind == .none);
 }

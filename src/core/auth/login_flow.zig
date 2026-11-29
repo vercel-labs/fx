@@ -1401,7 +1401,7 @@ fn waitForEnterFrom(
 ) error{TerminalHungUp}!bool {
     var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
     const timeout: i32 = @intCast(@min(timeout_ms, @as(u64, @intCast(std.math.maxInt(i32)))));
-    const slice_ns = timeout_ms * std.time.ns_per_ms;
+    const slice_ns = timeout_ms *| std.time.ns_per_ms;
     const ready = pollFn(&fds, timeout) catch {
         sleepFn(slice_ns);
         return false;
@@ -2010,7 +2010,7 @@ fn readLineFromFile(alloc: Allocator, file: std.Io.File) ![]u8 {
     var read_buf: [1024]u8 = undefined;
     var reader = file.reader(io_mod.getIo(), &read_buf);
     const line = reader.interface.takeDelimiter('\n') catch |err| {
-        if (ui_terminal.terminalGone(file.handle, err) or
+        if (ui_terminal.lineReadGone(file.handle, err, reader.err) or
             ui_terminal.terminalInputGone(file.handle))
         {
             return error.TerminalHungUp;
@@ -3047,6 +3047,27 @@ const FakeEnterInput = struct {
         return waitForEnterFrom(std.posix.STDIN_FILENO, timeout_ms, poll, read, isGone, inputGone, sleep);
     }
 };
+
+test "waiting for Enter with a huge timeout does not overflow its slice" {
+    FakeEnterInput.reset();
+    try std.testing.expectEqual(false, try FakeEnterInput.waitForEnter(std.math.maxInt(u64)));
+    try std.testing.expectEqual(@as(usize, 0), FakeEnterInput.reads);
+}
+
+test "a team picker line read on a revoked terminal is a hang-up, not an empty answer" {
+    const shell_runtime = @import("../../ui/shell_runtime.zig");
+    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try shell_runtime.TestPty.open();
+    var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
+    defer if (master) |file| file.close(io_mod.getIo());
+    const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+    defer slave.close(io_mod.getIo());
+
+    master.?.close(io_mod.getIo());
+    master = null;
+    try std.testing.expectError(error.TerminalHungUp, readLineFromFile(std.testing.allocator, slave));
+}
 
 test "a gone terminal that reads EIO ends the wait for Enter with TerminalHungUp, without a browser" {
     FakeEnterInput.reset();
