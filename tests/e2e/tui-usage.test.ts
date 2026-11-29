@@ -6,7 +6,15 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
-import { startDynamicFakeGateway, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import {
+  fakeGatewayFinalText,
+  isComposerLine,
+  isEmptyComposerLine,
+  startDynamicFakeGateway,
+  startFakeGateway,
+  TmuxSession,
+  tmuxAvailable,
+} from "./tmux-helpers";
 import { rotateFxLogin, startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
 import {
   codexBreakdownBody,
@@ -48,14 +56,44 @@ function rows(start: string): ReportRow[] {
   return [{ model: "provider/week", request_count: 1, input_tokens: 4, output_tokens: 1, total_cost: 0.25 }];
 }
 
-function start(prefix: string, options: UsageFakeOptions) {
+function liveComposerLine(pane: string): string {
+  const lines = pane.split("\n").filter(isComposerLine);
+  return lines[lines.length - 1] ?? "";
+}
+
+function composerText(pane: string): string {
+  return liveComposerLine(pane).trim().replace(/^(?:┃|❯|>)\s*/, "");
+}
+
+/** Sets a typed draft aside by history browsing: Up recalls `recalled` over it and Ctrl+U clears that. */
+async function browseAwayFromDraft(active: TmuxSession, draft: string, recalled: string) {
+  await active.sendLiteralText(draft);
+  await active.waitForPane((pane) => liveComposerLine(pane).includes(draft), TIMEOUT);
+  await active.sendKeys("C-a");
+  await active.sendKeys("Up");
+  await active.waitForPane((pane) => liveComposerLine(pane).includes(recalled), TIMEOUT);
+  await active.sendKeys("C-u");
+  await active.waitForPane((pane) => isEmptyComposerLine(liveComposerLine(pane)), TIMEOUT);
+}
+
+/** Presses Down, then types Z, which shows only once fx has handled Down, and returns the composer's text. */
+async function composerAfterDown(active: TmuxSession): Promise<string> {
+  await active.sendKeys("Down");
+  await active.sendLiteralText("Z");
+  return composerText(await active.waitForPane((pane) => liveComposerLine(pane).includes("Z"), TIMEOUT));
+}
+
+/** `chat` answers model requests; without it, a model request fails. */
+function start(prefix: string, options: UsageFakeOptions, chat?: (body: string) => Response | Promise<Response>) {
   const root = mkdtempSync(join(tmpdir(), prefix));
   const home = join(root, "home");
   mkdirSync(home);
   const clock = join(root, "clock");
   writeUsageClock(clock, USAGE_NOW_MS);
   const fake = usageFake(options);
-  const gateway = startFakeGateway([], { usage: fake.handler });
+  const gateway = chat
+    ? startDynamicFakeGateway(chat, { usage: fake.handler })
+    : startFakeGateway([], { usage: fake.handler });
   stop = () => {
     gateway.stop();
     rmSync(root, { recursive: true, force: true });
@@ -443,6 +481,87 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.waitForPane((pane) => !pane.includes("tab period") && !pane.includes(draft), TIMEOUT);
     },
     TIMEOUT,
+  );
+
+  test(
+    "personal shortcut opening /usage keeps a draft history browsing set aside behind the empty composer across Esc",
+    async () => {
+      const { home, env } = start("fx-tui-usage-browsed-esc-", { report: (from) => rows(from) }, () =>
+        fakeGatewayFinalText("prior reply done"),
+      );
+      const fxDir = join(home, ".fx");
+      mkdirSync(fxDir, { recursive: true });
+      writeFileSync(
+        join(fxDir, "settings.json"),
+        JSON.stringify({ session_titles: false, shortcuts: { "ctrl+f": "/usage" } }),
+      );
+      session = await TmuxSession.create({
+        env: { ...env, AI_GATEWAY_API_KEY: "e2e-usage-key" },
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("prior prompt");
+      await session.waitForText("prior reply done", TIMEOUT);
+      await session.waitForPane((pane) => isEmptyComposerLine(liveComposerLine(pane)), TIMEOUT);
+
+      await browseAwayFromDraft(session, "keep my browsed draft", "prior prompt");
+      await session.sendHexBytes(["06"]);
+      await session.waitForText("tab period", TIMEOUT);
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("tab period"), TIMEOUT);
+
+      expect(await composerAfterDown(session)).toBe("keep my browsed draftZ");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "a failed prompt while a shortcut's /usage is open keeps a draft history browsing set aside behind the empty composer",
+    async () => {
+      let releaseFail!: () => void;
+      const failGate = new Promise<void>((r) => {
+        releaseFail = r;
+      });
+      let requestSeen!: () => void;
+      const seenGate = new Promise<void>((r) => {
+        requestSeen = r;
+      });
+      const { home, env } = start("fx-tui-usage-browsed-fail-", { report: (from) => rows(from) }, async () => {
+        requestSeen();
+        await failGate;
+        const body =
+          'data: {"type":"error","error":{"code":"invalid_request_error","message":"bad input"}}\n\n' +
+          'data: {"type":"finish","finishReason":{"unified":"error","raw":"provider_error"},"usage":{"inputTokens":{"total":1},"outputTokens":{"total":1}}}\n\n' +
+          "data: [DONE]\n\n";
+        return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      });
+      const stopGateway = stop;
+      stop = () => {
+        releaseFail();
+        stopGateway?.();
+      };
+      const fxDir = join(home, ".fx");
+      mkdirSync(fxDir, { recursive: true });
+      writeFileSync(
+        join(fxDir, "settings.json"),
+        JSON.stringify({ session_titles: false, shortcuts: { "ctrl+f": "/usage" } }),
+      );
+      session = await TmuxSession.create({
+        env: { ...env, AI_GATEWAY_API_KEY: "e2e-usage-key" },
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("failing prompt");
+      await seenGate;
+
+      await browseAwayFromDraft(session, "keep my browsed draft", "failing prompt");
+      await session.sendHexBytes(["06"]);
+      await session.waitForText("tab period", TIMEOUT);
+
+      // The failed prompt closes /usage and finds the composer holding the draft.
+      releaseFail();
+      await session.waitForPane((pane) => !pane.includes("tab period"), TIMEOUT);
+      expect(await composerAfterDown(session)).toBe("keep my browsed draftZ");
+    },
+    TIMEOUT * 2,
   );
 
   test(
