@@ -93,6 +93,7 @@ jobs:
   checks:
     name: Checks and models
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
@@ -199,7 +200,9 @@ jobs:
   drivers:
     name: Model drivers on the built fx
     needs: build
-    runs-on: ubuntu-latest
+    # The fx it downloads is built on ubuntu-24.04 and links that image's glibc.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     env:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
