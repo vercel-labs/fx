@@ -3731,7 +3731,7 @@ fn runReportTurns(
         name.* = tool.name;
     }
     while (true) {
-        switch (tree.awaitMailOrQuiet(&state.worker, &session.cancel_flag, true)) {
+        switch (tree.awaitMailOrQuiet(&state.worker, &session.cancel_flag)) {
             .quiet, .stopped => return null,
             .mail => {},
             // Main's turn left subagent approvals unanswered: ask the ACP

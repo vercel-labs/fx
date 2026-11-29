@@ -2183,7 +2183,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             tree.closeTree();
             break;
         }
-        switch (tree.awaitMailOrQuiet(&ctx.worker, ctx.cancelFlag(), true)) {
+        switch (tree.awaitMailOrQuiet(&ctx.worker, ctx.cancelFlag())) {
             .quiet, .stopped => break,
             .mail => {},
             // fx ask cannot show an approval, and main had its turn: refuse

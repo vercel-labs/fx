@@ -1381,22 +1381,18 @@ pub const Runtime = struct {
     pub const cancel_poll: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } };
 
     /// For a runtime that finishes only once its tree is quiet, as `fx ask`
-    /// does: blocks until mail is queued for `worker`, nothing in this host
-    /// can still post, or `worker` is stopped. A child posts its report
-    /// before it stops counting as working, so `quiet` never leaves one
-    /// behind.
-    /// A set `cancel` stops it too. It is rechecked every `cancel_poll`, so
-    /// a signal handler may set it without waking anything.
-    /// `ask_unanswered` is true for callers that settle unanswered approvals
-    /// when main's turn ends (`fx ask` refuses them as `Fallback`, and ACP
-    /// asks the client as `AskClient` in
-    /// `tests/tla/subagent/ParentApproval.tla`): when the only work left is
-    /// noted approval requests, returns `.approvals_unanswered`.
+    /// and `fx acp` do: blocks until mail is queued for `worker`, nothing in
+    /// this host can still post, `worker` is stopped, or the only work left is
+    /// noted approval requests (`fx ask` refuses them as `Fallback`, and ACP
+    /// asks the client as `AskClient` in `tests/tla/subagent/ParentApproval.tla`).
+    /// A child posts its report before it stops counting as working, so `quiet`
+    /// never leaves one behind. A set `cancel` stops it too. It is rechecked
+    /// every `cancel_poll`, so a signal handler may set it without waking
+    /// anything.
     pub fn awaitMailOrQuiet(
         self: *Runtime,
         worker: *worker_runtime.WorkerRuntime,
         cancel: ?*const std.atomic.Value(bool),
-        ask_unanswered: bool,
     ) TreeWake {
         self.setWaiter(worker);
         defer self.setWaiter(null);
@@ -1406,14 +1402,10 @@ pub const Runtime = struct {
             if (!self.anyWorking()) return .quiet;
             // The registry check is cheap and the phase read loads the state
             // store, so the cheap one decides first.
-            if (ask_unanswered and self.approvals.allPendingNoted(self.root_id) and self.onlyApprovalWaits()) return .approvals_unanswered;
-            // With unanswered checks on, the timed wait is the wake: the mark
-            // after `PostNote` wakes nobody, and each re-check finds it
-            // (`ParentApproval.tla` `Wake`).
-            const wake = if (cancel != null or ask_unanswered)
-                worker.waitForPostOrNudgeTimeout(cancel_poll) orelse continue
-            else
-                worker.waitForPostOrNudge();
+            if (self.approvals.allPendingNoted(self.root_id) and self.onlyApprovalWaits()) return .approvals_unanswered;
+            // The timed wait is the wake: the mark after `PostNote` wakes
+            // nobody, and each re-check finds it (`ParentApproval.tla` `Wake`).
+            const wake = worker.waitForPostOrNudgeTimeout(cancel_poll) orelse continue;
             switch (wake) {
                 .posted => return .mail,
                 .nudged => continue,
@@ -1497,47 +1489,13 @@ pub const Runtime = struct {
                 break :blk pending.child_id;
             };
 
-            if (cancel) |flag| if (flag.load(.seq_cst)) {
-                cancelled = true;
-            };
-
-            var decision: types.ToolPermissionDecision = .once;
-            var feedback: ?[]const u8 = null;
-            var reason_tag: []const u8 = "allow";
-            if (cancelled) {
-                decision = .deny;
-                feedback = unanswered_cancelled_approval_feedback;
-                reason_tag = "cancelled";
-            } else {
-                const denial = check.check_fn(check.context, a, agent, pending.call) catch |err| blk: {
-                    if (err == error.Cancelled or (if (cancel) |flag| flag.load(.seq_cst) else false)) {
-                        cancelled = true;
-                        reason_tag = "cancelled";
-                        break :blk unanswered_cancelled_approval_feedback;
-                    }
-                    debug_trace.logf("subagent", "unanswered approval check failed agent={s} err={s}", .{ agent, @errorName(err) });
-                    reason_tag = "check_error";
-                    break :blk unchecked_approval_feedback;
-                };
-                if (cancel) |flag| if (flag.load(.seq_cst)) {
-                    cancelled = true;
-                };
-                if (denial) |why| {
-                    decision = .deny;
-                    feedback = if (cancelled) unanswered_cancelled_approval_feedback else why;
-                    if (cancelled) reason_tag = "cancelled" else if (std.mem.eql(u8, reason_tag, "allow")) reason_tag = "deny";
-                } else if (cancelled) {
-                    decision = .deny;
-                    feedback = unanswered_cancelled_approval_feedback;
-                    reason_tag = "cancelled";
-                }
-            }
+            const outcome = decideUnansweredApproval(cancel, &cancelled, check, a, agent, pending.call);
 
             const resolution = self.approvals.resolve(
                 pending.request_id,
                 pending.child_id,
-                decision,
-                feedback,
+                outcome.decision,
+                outcome.feedback,
                 io_mod.milliTimestamp(),
             ) catch |err| switch (err) {
                 error.RequestNotFound => {
@@ -1553,7 +1511,7 @@ pub const Runtime = struct {
             switch (resolution) {
                 .accepted => {
                     answered += 1;
-                    debug_trace.eventf("mailbox", "approvals_asked_unanswered", .{}, "owner={s} agent={s} decision={s} reason={s}", .{ self.ownerName(), agent, @tagName(decision), reason_tag });
+                    debug_trace.eventf("mailbox", "approvals_asked_unanswered", .{}, "owner={s} agent={s} decision={s} reason={s}", .{ self.ownerName(), agent, @tagName(outcome.decision), outcome.reason_tag });
                 },
                 .rejected => {
                     gone += 1;
@@ -1562,6 +1520,49 @@ pub const Runtime = struct {
             }
         }
         return answered + gone;
+    }
+
+    const UnansweredDecision = struct {
+        decision: types.ToolPermissionDecision,
+        feedback: ?[]const u8,
+        reason_tag: []const u8,
+    };
+
+    fn decideUnansweredApproval(
+        cancel: ?*const std.atomic.Value(bool),
+        cancelled: *bool,
+        check: UnansweredApprovalCheck,
+        arena: Allocator,
+        agent: []const u8,
+        call: types.ToolCall,
+    ) UnansweredDecision {
+        if (cancel) |flag| if (flag.load(.seq_cst)) {
+            cancelled.* = true;
+        };
+        if (cancelled.*) {
+            return .{ .decision = .deny, .feedback = unanswered_cancelled_approval_feedback, .reason_tag = "cancelled" };
+        }
+        var reason_tag: []const u8 = "allow";
+        const denial = check.check_fn(check.context, arena, agent, call) catch |err| blk: {
+            if (err == error.Cancelled or (if (cancel) |flag| flag.load(.seq_cst) else false)) {
+                cancelled.* = true;
+                reason_tag = "cancelled";
+                break :blk unanswered_cancelled_approval_feedback;
+            }
+            debug_trace.logf("subagent", "unanswered approval check failed agent={s} err={s}", .{ agent, @errorName(err) });
+            reason_tag = "check_error";
+            break :blk unchecked_approval_feedback;
+        };
+        if (cancel) |flag| if (flag.load(.seq_cst)) {
+            cancelled.* = true;
+        };
+        if (cancelled.*) {
+            return .{ .decision = .deny, .feedback = unanswered_cancelled_approval_feedback, .reason_tag = "cancelled" };
+        }
+        if (denial) |why| {
+            return .{ .decision = .deny, .feedback = why, .reason_tag = if (std.mem.eql(u8, reason_tag, "allow")) "deny" else reason_tag };
+        }
+        return .{ .decision = .once, .feedback = null, .reason_tag = reason_tag };
     }
 
     /// How trace lines name this host's owner: `main` for a root host, as the
@@ -13449,7 +13450,7 @@ test "the waiting loop answers the fallback after a request is marked noted" {
     var done: std.Io.Event = .unset;
     const Runner = struct {
         fn run(rt: *Runtime, w: *worker_runtime.WorkerRuntime, c: *std.atomic.Value(bool), out: *?Runtime.TreeWake, event: *std.Io.Event) void {
-            out.* = rt.awaitMailOrQuiet(w, c, true);
+            out.* = rt.awaitMailOrQuiet(w, c);
             event.set(io_mod.getIo());
         }
     };
