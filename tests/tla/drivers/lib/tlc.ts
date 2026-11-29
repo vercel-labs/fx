@@ -78,6 +78,9 @@ export type TlcRun = {
 /// Runs TLC on `module` with `cfg` from `dir`, after copying `specs` from
 /// `specDir` into it, so each run keeps the exact files it checked. TLC's
 /// output is also written to `dir/tlc.log`.
+/// `workers` is TLC's `-workers`: 1 by default. More workers can report a
+/// different first violation on each run, so ask for "auto" only when a run
+/// expects no violation.
 export async function runTlc(
   dir: string,
   module: string,
@@ -85,6 +88,7 @@ export async function runTlc(
   specs: string[],
   specDir: string,
   extraArgs: string[] = [],
+  workers: number | "auto" = 1,
 ): Promise<TlcRun> {
   const { java, jar } = tlcToolchain();
   mkdirSync(dir, { recursive: true });
@@ -95,7 +99,7 @@ export async function runTlc(
   mkdirSync(javaTmp, { recursive: true });
   const argv = [
     java, "-XX:+UseParallelGC", "-Xss4m", `-Djava.io.tmpdir=${javaTmp}`, "-cp", jar, "tlc2.TLC",
-    "-config", cfg, "-workers", "1", "-metadir", join(dir, ".tlc-states"), "-cleanup", "-nowarning",
+    "-config", cfg, "-workers", String(workers), "-metadir", join(dir, ".tlc-states"), "-cleanup", "-nowarning",
     ...extraArgs, module,
   ];
   const started = performance.now();

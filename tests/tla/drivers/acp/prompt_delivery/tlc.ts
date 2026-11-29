@@ -7,6 +7,6 @@ export { outDir, sha256File, sha256Text, tlcToolchain, writeJson } from "../../l
 
 export const SPEC_DIR = join(TLA_ROOT, "acp");
 
-export function runTlc(dir: string, module: string, cfg: string, specs: string[]) {
-  return runShared(dir, module, cfg, specs, SPEC_DIR);
+export function runTlc(dir: string, module: string, cfg: string, specs: string[], workers: number | "auto" = 1) {
+  return runShared(dir, module, cfg, specs, SPEC_DIR, [], workers);
 }
