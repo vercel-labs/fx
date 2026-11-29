@@ -314,17 +314,29 @@ function firstZigFile(tree: string, folder: string): string {
   return `${folder}/${name}`;
 }
 
-/// Deletes the lines of `edge[0]` whose import resolves to `edge[1]`.
+// An @import call, also one that zig fmt writes over several lines.
+const IMPORT_CALL = /@import\s*\(\s*"([^"\\\n]+\.zig)"\s*,?\s*\)/g;
+
+/// Deletes the lines of `edge[0]` that hold an import of `edge[1]`, every
+/// line of a call written over several.
 function removeImport(tree: string, edge: Edge) {
   const [from, to] = edge;
   const path = join(tree, from);
-  const lines = readFileSync(path, "utf8").split("\n");
-  const kept = lines.filter((line) => {
-    const targets = [...line.matchAll(/@import\("([^"]+\.zig)"\)/g)].map((match) => match[1]!);
-    return !targets.some((target) => posix.normalize(posix.join(posix.dirname(from), target)) === to);
-  });
-  if (kept.length === lines.length) throw new ToolError(`no line of ${from} imports ${to}`);
-  writeFileSync(path, kept.join("\n"));
+  const text = readFileSync(path, "utf8");
+  const spans: [number, number][] = [];
+  for (const match of text.matchAll(IMPORT_CALL)) {
+    if (posix.normalize(posix.join(posix.dirname(from), match[1]!)) !== to) continue;
+    const start = text.lastIndexOf("\n", match.index! - 1) + 1;
+    const newline = text.indexOf("\n", match.index! + match[0].length);
+    const end = newline < 0 ? text.length : newline + 1;
+    const last = spans.at(-1);
+    if (last && start < last[1]) last[1] = Math.max(last[1], end);
+    else spans.push([start, end]);
+  }
+  if (spans.length === 0) throw new ToolError(`no line of ${from} imports ${to}`);
+  let kept = text;
+  for (const [start, end] of spans.reverse()) kept = kept.slice(0, start) + kept.slice(end);
+  writeFileSync(path, kept);
 }
 
 const NEW_CROSSING: Edge = ["src/core/agent/worker_runtime.zig", "src/ui/render.zig"];
