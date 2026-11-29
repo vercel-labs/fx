@@ -25,6 +25,7 @@ const session_catalog_cache = @import("../session/session_catalog_cache.zig");
 const session_summary_codec = @import("../session/session_summary_codec.zig");
 const subagent_tool_host = @import("../subagent/tool_host.zig");
 const subagent_child_state = @import("../subagent/child_state.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
@@ -771,7 +772,7 @@ pub const SessionPickerOpen = struct {
                     };
                 },
                 .finalize => {
-                    session_open_test_controls.holdFinalize(&self.cancel_requested);
+                    session_open_test_controls.holdFinalize();
                     const started = io_mod.nanoTimestamp();
                     defer self.finalize_ns = io_mod.nanoTimestamp() - started;
                     const replay = self.replay orelse {
@@ -818,7 +819,8 @@ pub const SessionPickerOpen = struct {
         fn keepNotice(context: ?*anyopaque, text: []const u8) void {
             const self: *Task = @ptrCast(@alignCast(context.?));
             if (std.mem.eql(u8, text, session_adapter.slow_conversion_text)) return;
-            const owned = alloc.dupe(u8, text) catch {
+            // It names files of the v1 folder, which is outside text (R4.6).
+            const owned = text_utils.dupeTerminalSafeText(alloc, text) catch {
                 debug_trace.logf("session", "event=picker_open_notice_dropped reason=out_of_memory bytes={d}", .{text.len});
                 return;
             };
@@ -929,10 +931,12 @@ pub const SessionPickerOpen = struct {
     /// Whether a theme change waits: the UI replays, or the worker
     /// finalizes, a transcript in the current theme, and the finalize
     /// reads the theme (`tests/tla/session_picker/SessionOpen.tla`
-    /// NoWorkerReadsAppState). An abandoned finalize holds it until the
-    /// poll frees it.
+    /// NoWorkerReadsAppState). An abandoned open never installs, so it
+    /// holds the theme only while its finalize runs: its instance may be
+    /// hidden, where no poll frees it (ThemeNotWedged).
     pub fn holdsTheme(self: *const SessionPickerOpen) bool {
         const task = self.task orelse return false;
+        if (task.abandoned) return task.stage == .finalize and !task.done.load(.acquire);
         return task.stage != .read;
     }
 
@@ -2293,6 +2297,11 @@ test "an open of a session that is gone fails with its reason and holds nothing"
 /// home's `~/.fx/sessions`, unconverted, with a symlink in its `terminal/`
 /// folder that a conversion leaves out and tells about. Caller owns the id.
 fn addV1SessionWithLeftOutFile(home: *OpenTestHome) ![]u8 {
+    return addV1SessionLeavingOut(home, "badlink");
+}
+
+/// As `addV1SessionWithLeftOutFile`, with the symlink named `link_name`.
+fn addV1SessionLeavingOut(home: *OpenTestHome, link_name: []const u8) ![]u8 {
     const io = io_mod.getIo();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -2327,7 +2336,7 @@ fn addV1SessionWithLeftOutFile(home: *OpenTestHome) ![]u8 {
         error.PathAlreadyExists => {},
         else => return err,
     };
-    try target.dir.symLink(io, "/etc/hosts", "terminal/badlink", .{});
+    try target.dir.symLink(io, "/etc/hosts", try std.Io.Dir.path.join(a, &.{ "terminal", link_name }), .{});
     return std.testing.allocator.dupe(u8, id);
 }
 
@@ -2372,6 +2381,26 @@ test "a converting open keeps what it left out for the install, and never tells 
     try open.finish();
 }
 
+test "a left-out file whose name holds escape bytes is kept as terminal-safe text" {
+    var home: OpenTestHome = undefined;
+    try home.init(0);
+    defer home.deinit();
+    const id = try addV1SessionLeavingOut(&home, "bad\x1b[31m\x1b]0;owned\x07link");
+    defer std.testing.allocator.free(id);
+    var open: SessionPickerOpen = .{};
+    defer open.deinit();
+
+    try std.testing.expect(try open.enter(&home.store, try SessionPickerOpen.Request.init(id, "/w")));
+    const task = try waitForOpenStage(&open);
+    try std.testing.expectEqual(@as(?anyerror, null), task.failure);
+    try std.testing.expectEqual(@as(usize, 1), task.notices.items.len);
+    const line = task.notices.items[0];
+    try std.testing.expect(std.mem.findScalar(u8, line, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, line, 0x07) == null);
+    try std.testing.expect(std.mem.find(u8, line, "converted without terminal/bad") != null);
+    try open.finish();
+}
+
 test "a theme change waits while the UI replays or the worker finalizes an open, even an abandoned one" {
     var home: OpenTestHome = undefined;
     try home.init(1);
@@ -2407,8 +2436,53 @@ test "a theme change waits while the UI replays or the worker finalizes an open,
     try std.testing.expect(open.holdsTheme());
     held.release.store(true, .release);
     _ = try waitForOpenStage(&open);
+    // Its worker ended, and it never installs: the theme is free before any
+    // poll, which an open on a hidden instance never gets.
+    try std.testing.expect(!open.holdsTheme());
+    try open.finish();
+    try std.testing.expect(!open.holdsTheme());
+}
+
+test "the theme hold ends on every path: an abandoned read at once, a failed finalize at its poll, and teardown" {
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    var open: SessionPickerOpen = .{};
+    defer open.deinit();
+
+    try std.testing.expect(try open.enter(&home.store, try home.request()));
+    open.cancel("test");
+    try std.testing.expect(!open.holdsTheme());
+    if (open.task != null) {
+        _ = try waitForOpenStage(&open);
+        try open.finish();
+    }
+
+    const FailingReplay = struct {
+        fn finalize(_: *anyopaque) anyerror!void {
+            return error.TestFinalizeFailed;
+        }
+
+        fn free(_: *anyopaque) void {}
+    };
+    var state: u8 = 0;
+    try std.testing.expect(try open.enter(&home.store, try home.request()));
+    _ = try waitForOpenStage(&open);
+    open.beginReplay().replay = .{ .state = &state, .finalize_fn = FailingReplay.finalize, .deinit_fn = FailingReplay.free };
+    try open.startFinalize();
+    const failed = try waitForOpenStage(&open);
+    try std.testing.expectEqual(SessionPickerOpen.DonePlan.fail, SessionPickerOpen.planDone(failed.abandoned, failed.stage, failed.failure));
+    // The poll that shows the failure frees it, and the hold with it.
     try std.testing.expect(open.holdsTheme());
     try open.finish();
+    try std.testing.expect(!open.holdsTheme());
+
+    try std.testing.expect(try open.enter(&home.store, try home.request()));
+    _ = try waitForOpenStage(&open);
+    var counting: CountingReplay = .{};
+    open.beginReplay().replay = counting.replay();
+    try std.testing.expect(open.holdsTheme());
+    open.deinit();
     try std.testing.expect(!open.holdsTheme());
 }
 
