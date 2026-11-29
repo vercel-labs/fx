@@ -271,7 +271,7 @@ def zig_files(repo_root: pathlib.Path, top: str = "src") -> list[str]:
     """Every .zig file in the folder `top` of `repo_root`, by its path from
     `repo_root`. Raises TreeError for a symlink, or a .zig name that is not a
     regular file, in it or on the way to it, and for a folder in it that it
-    cannot read."""
+    cannot read or search."""
     # os.walk follows its own top even with followlinks=False, so every
     # component of top is checked before the walk starts.
     top, mode = checked_path(repo_root, top)
@@ -284,13 +284,24 @@ def zig_files(repo_root: pathlib.Path, top: str = "src") -> list[str]:
         name = os.path.relpath(error.filename, repo_root) if error.filename else top
         raise TreeError(f"{name}: {error.strerror}")
 
+    def mode_of(path: str, shown: str) -> int:
+        try:
+            return os.lstat(path).st_mode
+        except OSError as error:
+            raise TreeError(f"{shown}: {error.strerror}") from None
+
     for folder, folders, names in os.walk(repo_root / top, onerror=unreadable):
         relative = pathlib.Path(folder).relative_to(repo_root).as_posix()
-        refused.extend(f"{relative}/{name}" for name in folders if os.path.islink(os.path.join(folder, name)))
+        # The walk lists a folder it can read but not search without the
+        # kinds of its names, so a symlinked folder there would pass as a name.
+        mode_of(os.path.join(folder, "."), relative)
+        for name in folders:
+            if stat.S_ISLNK(mode_of(os.path.join(folder, name), f"{relative}/{name}")):
+                refused.append(f"{relative}/{name}")
         for name in names:
             if not name.endswith(".zig"):
                 continue
-            if stat.S_ISREG(os.lstat(os.path.join(folder, name)).st_mode):
+            if stat.S_ISREG(mode_of(os.path.join(folder, name), f"{relative}/{name}")):
                 found.append(f"{relative}/{name}")
             else:
                 refused.append(f"{relative}/{name}")
