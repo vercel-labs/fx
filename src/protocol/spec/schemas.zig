@@ -1247,6 +1247,13 @@ fn tableValues(doc: []const u8, comptime header: []const u8, out: [][]const u8) 
     return out[0..count];
 }
 
+test "the shared session model's note names every request that is exempt from the -32002 answer" {
+    const note_start = std.mem.find(u8, fx_spec.bytes, "the `-32002` answer to a request from a client that doesn't have the session open") orelse return error.TestUnexpectedResult;
+    const rest = fx_spec.bytes[note_start..];
+    const note = rest[0 .. std.mem.findScalar(u8, rest, ';') orelse rest.len];
+    try std.testing.expect(std.mem.find(u8, note, "other than the requests that rule exempts") != null);
+}
+
 test "the Following a session section fails a request for a session the client does not have open with -32002" {
     const doc = fx_spec.bytes;
     const start = std.mem.find(u8, doc, "\n### Following a session\n") orelse return error.TestUnexpectedResult;
@@ -1263,6 +1270,7 @@ test "the Following a session section fails a request for a session the client d
         "the `session/cancel` notification",
         "`session/status`",
         "`session/load` and `session/resume`",
+        "`session/delete` and `session/fork`",
         "exempt",
     }) |needle| {
         try std.testing.expect(std.mem.find(u8, rule, needle) != null);
