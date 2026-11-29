@@ -6,6 +6,7 @@ const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const apply = @import("apply.zig");
+const process_tree = @import("../execution/process_tree.zig");
 const records = @import("records.zig");
 
 pub const default_deadline_ms: u64 = 5000;
@@ -74,8 +75,9 @@ pub const Cli = struct {
     }
 
     /// Runs `argv` with stdout piped, and returns stdout when the exit code is 0
-    /// and stdout fits in `out`. Otherwise returns null. Every path kills the
-    /// child's process group and reaps the child.
+    /// and stdout fits in `out`. Otherwise returns null. The watcher runs until
+    /// the child has exited, so a rex that closes stdout and then hangs is still
+    /// stopped. Every path kills the child's process group and reaps the child.
     fn capture(self: *Cli, argv: []const []const u8, out: []u8) ?[]const u8 {
         const io = io_mod.getIo();
         var child = std.process.spawn(io, .{
@@ -103,6 +105,8 @@ pub const Cli = struct {
             return null;
         };
         const bytes = readBounded(io, stdout, out);
+        if (bytes == null) killGroup(pid);
+        waitForLeader(pid);
         watch.done.store(true, .release);
         watcher.await(io);
 
@@ -120,8 +124,9 @@ pub const Cli = struct {
 };
 
 /// Kills the child's process group when the deadline passes or the cancel flag
-/// turns true. It runs as its own task, and the caller awaits it before the
-/// group is killed again, so no pid is signalled after it was reaped.
+/// turns true. It runs as its own task until the caller sets `done`, so it also
+/// stops a child that closed stdout and then hangs. The caller awaits it before
+/// the group is killed again, so no pid is signalled after it was reaped.
 const Watch = struct {
     pid: std.process.Child.Id,
     deadline_at_ms: i64,
@@ -140,6 +145,16 @@ const Watch = struct {
         }
     }
 };
+
+/// Waits until the child has exited, without collecting it, so its pid and its
+/// process group id stay reserved until `capture` reaps it. When the wait fails,
+/// the group is killed instead, so the child cannot outlive the call.
+fn waitForLeader(pid: std.process.Child.Id) void {
+    if (process_tree.waitUntilExitedUncollected(pid)) |_| {} else |err| {
+        traceFailure("wait for the leader", err);
+        killGroup(pid);
+    }
+}
 
 /// Kills every process in the group that the child leads. The child was spawned
 /// with `pgid = 0`, so the group id is the child's pid. ESRCH means the group is gone.
@@ -381,4 +396,43 @@ test "rex resume cli pause returns false at once when cancel is already set" {
     var cli = try fake.cli(&cancel);
     var r = cli.rex();
     try testing.expect(!r.pause(r.ctx, 60_000));
+}
+
+test "rex resume cli records keeps the answer when rex closes stdout and exits 0 later" {
+    var fake = try Fake.create(
+        \\#!/bin/sh
+        \\if [ "$1" = block ]; then printf '%s' '{"records":[{"owner":{"pid":7}}]}'; fi
+        \\exec 1>&-
+        \\sleep 0.05
+        \\exit 0
+        \\
+    );
+    defer fake.deinit();
+    var cancel = std.atomic.Value(bool).init(false);
+    var cli = try fake.cli(&cancel);
+    var r = cli.rex();
+    var buf: [records.max_answer_bytes]u8 = undefined;
+    const got = r.records(r.ctx, &buf) orelse return error.TestUnexpectedNull;
+    try testing.expectEqualStrings(block_answer, got);
+}
+
+test "rex resume cli stops a rex that closed stdout and then hangs, at its deadline" {
+    var fake = try Fake.create("");
+    defer fake.deinit();
+    const script = try fake.arena.allocator().print(
+        "#!/bin/sh\necho $$ > \"{s}\"\nprintf '%s' '{{\"records\":[{{\"owner\":{{\"pid\":7}}}}]}}'\nexec 1>&-\nexec sleep 60\n",
+        .{try fake.join("pid")},
+    );
+    try fake.writeRex(script);
+
+    var cancel = std.atomic.Value(bool).init(false);
+    var cli = try fake.cli(&cancel);
+    cli.deadline_ms = 300;
+    var r = cli.rex();
+    var buf: [records.max_answer_bytes]u8 = undefined;
+    const started = io_mod.awakeMilliTimestamp();
+    try testing.expect(r.records(r.ctx, &buf) == null);
+    try testing.expect(io_mod.awakeMilliTimestamp() - started < 2000);
+
+    try expectGone(try fake.readPid("pid"));
 }

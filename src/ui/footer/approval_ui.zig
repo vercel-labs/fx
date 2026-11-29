@@ -1711,10 +1711,17 @@ fn requestChoiceLabel(request: permission_request.PermissionRequest, choice: u8)
     };
 }
 
+/// The Program Status message for `request`: the action that waits for
+/// approval, with the prompt's choices.
+pub fn programStatusMessage(request: permission_request.PermissionRequest, message: *program_status.MessageBuilder) []const u8 {
+    addProgramStatusChoices(request, message);
+    return message.finish(null, request.label);
+}
+
 /// Adds `request`'s choices to a Program Status message as the prompt
 /// numbers them, without the person's draft, so the report does not change
 /// while they type.
-pub fn addProgramStatusChoices(request: permission_request.PermissionRequest, message: *program_status.MessageBuilder) void {
+fn addProgramStatusChoices(request: permission_request.PermissionRequest, message: *program_status.MessageBuilder) void {
     const choice_count: u8 = if (request.confirmation_only) 2 else 3;
     for (0..choice_count) |index| {
         const choice: u8 = @intCast(index);
@@ -2060,8 +2067,7 @@ fn firstUrlHost(text: []const u8) ?[]const u8 {
 
 fn expectProgramStatusChoices(request: permission_request.PermissionRequest, expected: []const u8) !void {
     var message: program_status.MessageBuilder = .{};
-    addProgramStatusChoices(request, &message);
-    try std.testing.expectEqualStrings(expected, message.finish(null, request.label));
+    try std.testing.expectEqualStrings(expected, programStatusMessage(request, &message));
 }
 
 test "program status permission choices match the prompt's numbered choices" {

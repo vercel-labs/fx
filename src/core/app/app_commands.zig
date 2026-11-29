@@ -67,6 +67,8 @@ const test_tool_dispatch = if (@import("builtin").is_test)
 else
     struct {};
 
+const mcp_unavailable_notice = "MCP servers are unavailable in this host; the embedding app provides MCP tools.";
+
 fn finish_trace_notice(app: anytype, entry_id: u32, tone: types.NoticeTone, body: []const u8) !void {
     const notice: types.SemanticNotice = .{
         .topic = "",
@@ -1073,7 +1075,7 @@ pub fn Handlers(comptime App: type) type {
                 try app.writeDomainNotice(.{
                     .topic = "mcp",
                     .tone = .warning,
-                    .body = "MCP servers are unavailable in this host; the embedding app provides MCP tools.",
+                    .body = mcp_unavailable_notice,
                 }, true);
                 return;
             }
@@ -1092,7 +1094,7 @@ pub fn Handlers(comptime App: type) type {
                 try app.writeDomainNotice(.{
                     .topic = "mcp",
                     .tone = .warning,
-                    .body = "MCP servers are unavailable in this host; the embedding app provides MCP tools.",
+                    .body = mcp_unavailable_notice,
                 }, true);
                 return;
             }

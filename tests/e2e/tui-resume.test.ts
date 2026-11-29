@@ -8166,6 +8166,21 @@ test.skipIf(!tmuxAvailable())(
       // report in the second.
       expect(tapesShowed([tapeBefore], ["update ready · restarts when the turn stops · ctrl+g cancel · esc esc stop turn · /quit skip"], join(frames, "before"))).toEqual(["update ready · restarts when the turn stops · ctrl+g cancel · esc esc stop turn · /quit skip"]);
       expect(tapesShowed([tapeAfter], ["MAIN_SAW_REPORT"], join(frames, "after"))).toEqual(["MAIN_SAW_REPORT"]);
+      // Program status: while the restart waits, the root record and solo's
+      // own record say working; the first process clears every record as it
+      // exits, and the new build leaves no subagent record behind.
+      const statusOf = (tape: string) =>
+        [...Buffer.concat(readTapeFrames(tape, { ignoreTruncatedTail: true }).filter((frame) => frame.kind === 1).map((frame) => frame.payload))
+          .toString("latin1").matchAll(/\x1b\]7501;([^\x1b]*)\x1b\\/g)]
+          .map((match) => match[1]!.replace(/:title=[^:]*/, "").replace(/:msg=.*$/, ""));
+      const before = statusOf(tapeBefore);
+      expect(before.at(-1)).toBe("state=clear");
+      expect(before.slice(0, -1).filter((report) => !report.includes(":id=")).at(-1)).toBe("state=working:app=fx");
+      expect(before.some((report) => /^state=working:id=subagent\/[A-Za-z0-9_-]+:app=fx$/.test(report))).toBe(true);
+      const after = statusOf(tapeAfter);
+      const lastOfEachRecord = new Map(after.filter((report) => report.includes(":id=")).map((report) => [/id=([^:]+)/.exec(report)![1], report]));
+      for (const report of lastOfEachRecord.values()) expect(report).toMatch(/^state=clear:id=/);
+      expect(after.at(-1)).toBe("state=clear");
       await active.kill();
       active = null;
     } finally {

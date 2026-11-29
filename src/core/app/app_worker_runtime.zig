@@ -1050,20 +1050,13 @@ pub fn Runtime(comptime App: type) type {
             app.writeProgramStatus(report);
         }
 
-        /// The action that waits for approval, with the prompt's choices.
         fn permissionMessage(agent: *const AppAgent, message: *program_status.MessageBuilder) []const u8 {
             const owned = if (agent.approval_prompt.request) |*request| request else return "";
-            const request = owned.view();
-            approval_ui.addProgramStatusChoices(request, message);
-            return message.finish(null, request.label);
+            return approval_ui.programStatusMessage(owned.view(), message);
         }
 
-        /// The question on screen, with its place in the batch and its choices.
         fn questionMessage(agent: *const AppAgent, message: *program_status.MessageBuilder) []const u8 {
-            const projection = agent.question_prompt.projection() orelse return "";
-            const entry = projection.current_entry orelse return "";
-            for (entry.options) |option| message.addChoice(option.label, option.is_freeform_slot);
-            return message.finish(.{ .number = projection.current_index + 1, .count = projection.entry_count }, entry.question);
+            return program_status.questionMessage(agent.question_prompt.projection() orelse return "", message);
         }
 
         /// A turn began with `author`'s prompt.
@@ -1761,6 +1754,21 @@ pub fn Runtime(comptime App: type) type {
                 app.input_runtime.inputResetState().clearCurrent(app.alloc);
                 pasted_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
                 closed = true;
+            }
+            // The agent list gives its draft back as it closes.
+            if (comptime @hasDecl(App, "openAgentsMenu")) {
+                if (app_agents_runtime.Runtime(App).closeMenu(app)) closed = true;
+            }
+            if (app.input_runtime.card_model_picker_draft != null) {
+                debug_trace.logf("input", "card model picker closed and its query cleared reason=failed_prompt_restored query_bytes={d}", .{app.input_runtime.edit_state.input.items.len});
+                if (comptime @hasField(App, "model_choice_target")) app.model_choice_target = null;
+                app.input_runtime.inputResetState().clearCurrent(app.alloc);
+                pasted_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
+                _ = app.input_runtime.restoreModelPickerDraft(app.alloc);
+                closed = true;
+            }
+            if (app.input_runtime.model_picker_draft != null) {
+                debug_trace.logf("input", "model picker closed and its query cleared reason=failed_prompt_restored query_bytes={d}", .{app.input_runtime.edit_state.input.items.len});
             }
             if (app.input_runtime.restoreShortcutModelPickerDraft(app.alloc)) closed = true;
             return closed;
@@ -3209,6 +3217,26 @@ test "core.app_worker_runtime a failed prompt that closes the /effort menu over 
     try std.testing.expect(!app.input_runtime.effort_menu.active);
     try std.testing.expectEqualStrings("my draft", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+}
+
+test "core.app_worker_runtime a failed prompt over a card's model picker gives the set-aside draft back instead of being dropped" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "", "my draft" }) |draft| {
+        var app = FakeApp.init(alloc);
+        defer app.deinit();
+        try app.input_runtime.textReplacementState().replace(alloc, draft);
+        app.input_runtime.stashModelPickerDraft();
+        try app.input_runtime.textReplacementState().replace(alloc, "/model ");
+        app.shell.render_requests = .{};
+        try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("failed prompt") });
+
+        try tickNoop(&app);
+
+        try std.testing.expect(app.input_runtime.card_model_picker_draft == null);
+        const expected = if (draft.len == 0) "failed prompt" else draft;
+        try std.testing.expectEqualStrings(expected, app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+    }
 }
 
 test "core.app_worker_runtime a failed prompt closes the help and settings menus instead of filling their query" {

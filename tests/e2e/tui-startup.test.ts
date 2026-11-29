@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   cleanupIsolatedTestHome,
   createIsolatedTestHome,
@@ -1908,6 +1908,108 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
         expect(trustSaved(settingsPath, repoKey)).toBe(false);
         expect(existsSync(pidPath)).toBe(false);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/mcp reject keeps a server off after /trust",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-trust-reject-")));
+      const home = realpathSync(createIsolatedTestHome());
+      const repo = join(root, "repo");
+      const stderrPath = join(root, "stderr.log");
+      const keepPidPath = join(repo, "keep-mcp.pid");
+      const keepWireLogPath = join(repo, "keep-mcp-wire.jsonl");
+      const nopePidPath = join(repo, "nope-mcp.pid");
+      const nopeWireLogPath = join(repo, "nope-mcp-wire.jsonl");
+      const settingsPath = join(home, ".fx", "settings.json");
+      const projectServer = (pidPath: string, wireLogPath: string) => ({
+        command: process.execPath,
+        args: [MODERN_FIXTURE],
+        env: {
+          FX_MCP_PID_PATH: pidPath,
+          FX_MCP_WIRE_LOG: wireLogPath,
+          FX_MCP_MODE: "normal",
+        },
+      });
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(repo);
+      execFileSync("git", ["init"], { cwd: repo, stdio: "pipe" });
+      writeFileSync(
+        join(repo, ".mcp.json"),
+        `${JSON.stringify({
+          mcpServers: {
+            keep: projectServer(keepPidPath, keepWireLogPath),
+            nope: projectServer(nopePidPath, nopeWireLogPath),
+          },
+        })}\n`,
+      );
+      const repoKey = realpathSync(repo);
+      writeFileSync(stderrPath, "");
+
+      try {
+        session = await startTrustSession(repo, home, stderrPath);
+        await session.waitForComposer(15_000);
+        await session.waitForText(TRUST_LINE, 15_000);
+
+        await session.sendText("/mcp reject nope");
+        await session.waitForText("Rejected nope. fx won't start it in this project.", 15_000);
+
+        await session.sendText("/trust");
+        await session.waitForPane(
+          () => trustSaved(settingsPath, repoKey) && projectServerStarted(keepPidPath, keepWireLogPath),
+          15_000,
+        );
+        expect(existsSync(nopePidPath)).toBe(false);
+        const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+        expect(settings.workspaces[repoKey].disabledMcpjsonServers).toContain("nope");
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/trust refuses a parent of the home folder and the profile folder",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-trust-special-")));
+      const home = realpathSync(createIsolatedTestHome());
+      const stderrPath = join(root, "stderr.log");
+      const settingsPath = join(home, ".fx", "settings.json");
+      const refusal = "fx doesn't trust this folder as a whole. Approve one server with /mcp approve NAME.";
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      writeFileSync(stderrPath, "");
+
+      try {
+        for (const folder of [realpathSync(dirname(home)), realpathSync(join(home, ".fx"))]) {
+          session = await startTrustSession(folder, home, stderrPath);
+          await session.waitForComposer(15_000);
+          await session.sendText("/trust");
+          await session.waitForText(refusal, 15_000);
+          const workspaces = existsSync(settingsPath)
+            ? JSON.parse(readFileSync(settingsPath, "utf8")).workspaces ?? {}
+            : {};
+          expect(workspaces[folder]).toBeUndefined();
+          await session.kill();
+          session = null;
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        }
       } finally {
         if (session) {
           await session.kill();
