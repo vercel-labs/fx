@@ -5,6 +5,7 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const process_tree = @import("../execution/process_tree.zig");
 
 /// A `rex` call talks to a local socket; a slower one is treated as failed.
 pub const default_deadline_ms: u64 = 5000;
@@ -57,9 +58,16 @@ pub const Cli = struct {
             return null;
         };
         const bytes = readBounded(io, stdout, out);
+        // Output over the cap or a failed read ends the call now.
+        if (bytes == null) killGroup(pid);
+        // The watcher still enforces the deadline and the cancel flag while
+        // the child finishes after closing its output. The child stays
+        // uncollected, so its group id stays reserved for the kill below.
+        waitForExit(pid);
         watch.done.store(true, .release);
         watcher.await(io);
 
+        // Anything the child left running in its group goes with it.
         killGroup(pid);
         const captured = bytes orelse return null;
         const term = child.wait(io) catch |err| {
@@ -100,6 +108,15 @@ const Watch = struct {
         }
     }
 };
+
+/// Waits until `pid` has exited, and leaves it for `child.wait` to collect.
+/// When the wait cannot run, the group is killed so `child.wait` returns.
+fn waitForExit(pid: std.process.Child.Id) void {
+    _ = process_tree.waitUntilExitedUncollected(pid) catch |err| {
+        traceFailure("wait for exit", err);
+        killGroup(pid);
+    };
+}
 
 /// Kills every process in the group that the child leads. The child was
 /// spawned with `pgid = 0`, so the group id is the child's pid.
@@ -200,6 +217,26 @@ test "a rex call that hangs past its deadline is killed with its group" {
     var cancel: std.atomic.Value(bool) = .init(false);
     // The child keeps stdout open in a grandchild, so only a group kill ends the read.
     var fake = try Fake.create("#!/bin/sh\nsleep 30 &\nsleep 30\n");
+    defer fake.deinit();
+    var out: [64]u8 = undefined;
+    const cli: Cli = .{ .rex_path = fake.rex_path, .cancel = &cancel, .deadline_ms = 200 };
+    const started = io_mod.awakeMilliTimestamp();
+    try testing.expect(cli.capture(&.{"ls"}, &out) == null);
+    try testing.expect(io_mod.awakeMilliTimestamp() - started < 10_000);
+}
+
+test "a rex call that closes its output and exits 0 soon after succeeds" {
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var fake = try Fake.create("#!/bin/sh\nprintf ok\nexec >&-\nsleep 0.05\nexit 0\n");
+    defer fake.deinit();
+    var out: [64]u8 = undefined;
+    const cli: Cli = .{ .rex_path = fake.rex_path, .cancel = &cancel };
+    try testing.expectEqualStrings("ok", cli.capture(&.{"ls"}, &out).?);
+}
+
+test "a rex call that closes its output and then hangs is killed at its deadline" {
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var fake = try Fake.create("#!/bin/sh\nprintf ok\nexec >&-\nsleep 30\n");
     defer fake.deinit();
     var out: [64]u8 = undefined;
     const cli: Cli = .{ .rex_path = fake.rex_path, .cancel = &cancel, .deadline_ms = 200 };
