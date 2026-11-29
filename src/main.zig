@@ -10580,6 +10580,63 @@ test "wait card: the card comes back with its choices once the picker closes wit
     try std.testing.expectEqualStrings("payer", app.main_agent.wait_card_prompt.nameText());
 }
 
+test "wait card: Ctrl+C over the card's model picker gives back a draft that reads /model and the card returns" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const payer = try addTestChildAgent(&app, "payer-id");
+    payer.name = try alloc.dupe(u8, "payer");
+    defer for ([_]*agents.Agent{ &app.main_agent, &payer.agent }) |agent| {
+        agent.approval_prompt.deinit(alloc);
+        agent.question_prompt.deinit(alloc);
+    };
+    try app.input_runtime.edit_state.setText(alloc, "/model claude");
+    testLiveWait(&app, payer, testWaitStatus(.quota, "Out of credits \u{b7} press Esc to end this turn"));
+    try app.openModelPickerFor(&payer.agent);
+    try std.testing.expect(app.model_choice_target == &payer.agent);
+
+    try app.handleTerminalInputByte(3);
+
+    try std.testing.expect(app.input_runtime.card_model_picker_draft == null);
+    try std.testing.expectEqualStrings("/model claude", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.model_choice_target == null);
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.wait_card_lender == payer);
+}
+
+test "the agent list holds the composer as its search, so a typed $ opens no skill list under it" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    _ = try addTestChildAgent(&app, "first");
+    const skills = [_]skill_runtime.Skill{.{
+        .name = "demo",
+        .description = "demo",
+        .path = "/tmp/demo/SKILL.md",
+        .source = .workspace_shared,
+    }};
+    app.skills.items = @constCast(&skills);
+    defer app.skills.items = &.{};
+    try App.AgentsAppRuntime.openMenu(&app);
+
+    try std.testing.expect(@import("core/app/input_paste_runtime.zig").PasteEditRuntime(App).composerBorrowedAsQuery(&app));
+    for ("$demo") |byte| try app.handleTerminalInputByte(byte);
+
+    try std.testing.expect(App.AgentsAppRuntime.menuActive(&app));
+    try std.testing.expect(!app.skills.menu.active);
+}
+
 test "wait card: the Enter after Change model reaches the /model picker the card opened" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
