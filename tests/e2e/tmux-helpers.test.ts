@@ -937,6 +937,8 @@ test("FXC-1250: turnSettled is false for every live turn row and true once settl
     "  Compacting 0% (0s)\n\n┃",
     "• Stopping compaction (2s)\n\n┃",
     "  Stopping compaction (2s)\n\n┃",
+    "• Gateway error · retrying · attempt 2 · 3s\n\n┃",
+    "  Gateway error · retrying · attempt 2 · 3s\n\n┃",
     "• Gateway error · retrying · attempt 4 · 1m 20s\n\n┃",
     "⚠ Connection lost · next try in 4s · attempt 1 · 3s\n\n┃",
   ];
@@ -946,7 +948,9 @@ test("FXC-1250: turnSettled is false for every live turn row and true once settl
 
   const settledPanes = [
     "● Ran ./command-output-controls.sh ✓\n\n  CONTROL_OUTPUT_DONE\n\n  Ran 1 command · 0s (↑6 ↓5)\n\n┃",
+    "  Ran 1 command · 0s (↑6 ↓5)\n\n┃",
     "  ANSWER\n\n  (↑6 ↓5)\n\n┃",
+    "• waiting on 2 subagents (5s) · ctrl+x to view\n\n┃",
     "• waiting on 3 subagents (12s) · ↓ to view\n\n┃",
     "  waiting on 1 subagent (2s) · ↓ to view\n\n┃",
     "● Running sleep 5\n\n  STARTED\n\n┃",

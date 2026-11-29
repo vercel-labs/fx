@@ -190,7 +190,7 @@ export function hasEmptyComposer(pane: string): boolean {
 const LIVE_TURN_STATUS_ROW =
   /^(?:•\s+|\s*)(?:Thinking|Generating|Running|Compacting \d+%|Stopping compaction)(?: \(|…|[ \t]*$)/m;
 const LIVE_TURN_RETRY_ROW =
-  /^(?:• .+ · retrying · attempt \d+|⚠ .+ · next try in \d+\w* · attempt \d+)/m;
+  /^(?:(?:•\s+|\s*).+ · retrying · attempt \d+|⚠ .+ · next try in \d+\w* · attempt \d+)/m;
 
 /** The pane shows no running turn: none of the live turn, compaction, or retry activity rows remain. A reply's last line can show before its turn ends, so a reply marker alone does not mean the turn is over or saved. Post-turn rows such as `• waiting on N subagents ...`, `● Running <command>`, and completed `Ran ...` / `(↑... ↓...)` lines do not block settling. */
 export function turnSettled(pane: string): boolean {
