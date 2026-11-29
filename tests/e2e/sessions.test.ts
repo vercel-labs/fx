@@ -7442,8 +7442,9 @@ function hasPendingAcceptedPromptInLog(logPath: string, promptText: string): boo
 }
 
 /// What a grid case saw, kept when one of its entries or checks fails, so a failure that shows only on one
-/// platform can be read afterwards. CI sets FX_E2E_ARTIFACT_DIR and uploads it when the job fails; elsewhere
-/// it goes under the system temp folder. Nothing is written for a case that passes.
+/// platform can be read afterwards. CI sets FX_E2E_ARTIFACT_DIR and uploads it after every shard, so a failed
+/// first try is kept even when its retry passes; elsewhere it goes under the system temp folder. Nothing is
+/// written for a case that passes.
 type GridTrial = { row: string; name: string; started: number; trail: string[]; kept: boolean };
 
 let gridTrial: GridTrial | undefined;
