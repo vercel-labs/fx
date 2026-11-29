@@ -37,10 +37,12 @@ export class Acp {
         this.buffer = parts.pop() ?? "";
         for (const line of parts) if (line.trim()) this.receive(JSON.parse(line));
       }
+      this.buffer += decoder.decode();
     })();
     (async () => {
       const decoder = new TextDecoder();
       for await (const chunk of proc.stderr as ReadableStream<Uint8Array>) this.stderr += decoder.decode(chunk, { stream: true });
+      this.stderr += decoder.decode();
     })();
   }
 
