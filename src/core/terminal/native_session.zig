@@ -2085,12 +2085,16 @@ const Session = struct {
     /// A launcher that has exited but is not collected yet still counts, and
     /// the host keeps it that way while its session has a process, so this
     /// finds it however early the PTY's output ended (`awaitLauncherEnd`).
+    /// A launcher whose identity cannot be read, or names another process,
+    /// leaves the session alone, and the trace says why. A launcher that is
+    /// gone and collected left nothing to end, so it says nothing.
     fn endLauncherSession(self: *Session) void {
         const target = self.launcherTarget() orelse return;
         const launcher_is_ours = switch (self.signalTargetMatch(target)) {
             .matched => true,
             .missing => process_tree.exitedUncollectedSince(target.pid, target.token),
-            .mismatched, .unavailable => false,
+            .mismatched => return self.traceExitSweepSkipped("launcher_identity_mismatched"),
+            .unavailable => return self.traceExitSweepSkipped("launcher_identity_unavailable"),
         };
         if (!launcher_is_ours) return;
         const summary = process_tree.endSession(self.alloc, target.pid) catch |err| {
@@ -2108,6 +2112,16 @@ const Session = struct {
                 .{ summary.delivered, self.id, summary.incomplete },
             );
         }
+    }
+
+    /// Nothing is signalled when the sweep is skipped, so the trace is the
+    /// only record that it did not run.
+    fn traceExitSweepSkipped(self: *const Session, reason: []const u8) void {
+        debug_trace.logf(
+            "terminal",
+            "terminal session not ended at exit id={s} reason={s}",
+            .{ self.id, reason },
+        );
     }
 
     /// Waits for the launcher to end and records how it ended, but leaves it
@@ -5684,6 +5698,68 @@ test "the exit close ends a launcher's session only while the launcher is the pr
     fds[0].revents = 0;
     try std.testing.expect(try std.posix.poll(&fds, 15_000) != 0);
     try std.testing.expectEqual(@as(usize, 0), try std.posix.read(reports, &line));
+}
+
+test "the exit close traces why it did not end a launcher's session" {
+    if (!isSupported()) return error.SkipZigTest;
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    const id = try alloc.dupe(u8, "terminal-launcher-skip");
+    var session = try Session.init(
+        alloc,
+        .{ .context = null, .update_fn = ignoreWorkUpdate },
+        &fixture.profile,
+        "test-host",
+        id,
+        .{
+            .cwd = "/workspace",
+            .shell = .{ .executable = .{ .path = "/bin/zsh" } },
+        },
+        testPersistence("/workspace"),
+    );
+    defer session.deinitUnlaunched();
+    // No process has this pid, so no answer below can signal anything.
+    session.launcher_target = .{
+        .pid = std.math.maxInt(std.posix.pid_t),
+        .token = try process_identity.ProcessInstanceToken.parse(
+            "linux:00112233445566778899aabbccddeeff:1",
+        ),
+    };
+    process_identity.process_token_match_for_test = &LauncherIdentity.match;
+    defer process_identity.process_token_match_for_test = null;
+
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ fixture.home, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "terminal");
+
+    for ([_]process_identity.TokenMatch{ .unavailable, .mismatched, .missing, .matched }) |answer| {
+        LauncherIdentity.answer = answer;
+        session.endLauncherSession();
+    }
+
+    debug_trace.shutdown();
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 1 << 20);
+    defer alloc.free(trace);
+    // Each answer that leaves the session alone for want of an identity says so,
+    // with the terminal's id. A launcher that is gone and collected has left
+    // nothing to end, so it says nothing, and neither does a match.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(
+        u8,
+        trace,
+        "terminal session not ended at exit id=terminal-launcher-skip reason=launcher_identity_unavailable\n",
+    ));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(
+        u8,
+        trace,
+        "terminal session not ended at exit id=terminal-launcher-skip reason=launcher_identity_mismatched\n",
+    ));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "terminal session not ended at exit"));
 }
 
 test "only an on value fails the next terminal cancellation open" {
