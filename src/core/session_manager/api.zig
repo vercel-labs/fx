@@ -965,8 +965,8 @@ const boundary_tests = struct {
     }
 
     test "boundary scanner stops at the end of the source" {
-        try std.testing.expectEqual(@as(?Violation, null), firstViolation("const x = @im" ++ "port //"));
-        try std.testing.expectEqual(@as(?Violation, null), firstViolation("const x = @im" ++ "port("));
+        try std.testing.expectEqual(@as(?Violation, null), firstViolation("const x = @import //"));
+        try std.testing.expectEqual(@as(?Violation, null), firstViolation("const x = @import("));
     }
 
     test "boundary scanner rejects an escaped path and reads a call over CRLF lines" {
