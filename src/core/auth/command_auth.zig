@@ -973,7 +973,8 @@ test "a waiter woken after another request's refusal runs the helper again inste
     while (waiterCountForTest(id) < 2 and io_mod.milliTimestamp() - wait_start < 2_000) {
         io_mod.sleep(5 * std.time.ns_per_ms);
     }
-    try std.testing.expectEqual(@as(u16, 2), waiterCountForTest(id));
+    // Checked after the join, so a failed check never leaves R2 running.
+    const waiters_before_wake = waiterCountForTest(id);
 
     {
         const io = io_mod.getIo();
@@ -992,6 +993,7 @@ test "a waiter woken after another request's refusal runs the helper again inste
     }
 
     thread.join();
+    try std.testing.expectEqual(@as(u16, 2), waiters_before_wake);
     try std.testing.expectEqual(@as(?TokenError, null), r2.err);
     var lease = r2.lease.?;
     defer lease.deinit(std.testing.allocator);
@@ -1096,7 +1098,8 @@ test "a woken waiter re-plans instead of taking a token marked expired" {
     while (waiterCountForTest(id) < 2 and io_mod.milliTimestamp() - wait_start < 2_000) {
         io_mod.sleep(5 * std.time.ns_per_ms);
     }
-    try std.testing.expectEqual(@as(u16, 2), waiterCountForTest(id));
+    // Checked after the join, so a failed check never leaves R2 running.
+    const waiters_before_wake = waiterCountForTest(id);
 
     {
         const io = io_mod.getIo();
@@ -1114,6 +1117,7 @@ test "a woken waiter re-plans instead of taking a token marked expired" {
     }
 
     thread.join();
+    try std.testing.expectEqual(@as(u16, 2), waiters_before_wake);
     try std.testing.expectEqual(@as(?TokenError, null), r2.err);
     var lease = r2.lease.?;
     defer lease.deinit(std.testing.allocator);
@@ -1142,7 +1146,10 @@ test "shutdown waits for a start that awaits an old task, and that start spawns 
         release: std.atomic.Value(bool) = .init(false),
 
         fn run(self: *@This()) void {
-            while (!self.release.load(.acquire)) io_mod.sleep(5 * std.time.ns_per_ms);
+            const started = io_mod.milliTimestamp();
+            while (!self.release.load(.acquire) and io_mod.milliTimestamp() - started < 10_000) {
+                io_mod.sleep(5 * std.time.ns_per_ms);
+            }
         }
     };
     var gate: Gate = .{};
