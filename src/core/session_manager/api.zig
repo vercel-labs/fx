@@ -858,11 +858,18 @@ const boundary_tests = struct {
     };
 
     /// Pure: returns the first import in `source` that crosses the boundary.
+    /// A call may hold space, new lines, and `//` comments between its tokens,
+    /// as zig fmt writes a long one.
     fn firstViolation(source: []const u8) ?Violation {
-        const marker = "@import(\"";
+        const builtin_name = "@import";
         var at: usize = 0;
-        while (std.mem.findPos(u8, source, at, marker)) |start| {
-            const name_start = start + marker.len;
+        while (std.mem.findPos(u8, source, at, builtin_name)) |start| {
+            at = start + builtin_name.len;
+            const open = skipSpace(source, at);
+            if (open == source.len or source[open] != '(') continue;
+            const quote = skipSpace(source, open + 1);
+            if (quote == source.len or source[quote] != '"') continue;
+            const name_start = quote + 1;
             const name_end = std.mem.findScalarPos(u8, source, name_start, '"') orelse
                 return .{ .import = source[name_start..] };
             const name = source[name_start..name_end];
@@ -870,6 +877,23 @@ const boundary_tests = struct {
             at = name_end;
         }
         return null;
+    }
+
+    /// The index of the first byte at or after `start` that is neither space
+    /// nor in a `//` comment, or `source.len`.
+    fn skipSpace(source: []const u8, start: usize) usize {
+        var at = start;
+        while (at < source.len) {
+            switch (source[at]) {
+                ' ', '\t', '\r', '\n' => at += 1,
+                '/' => {
+                    if (at + 1 == source.len or source[at + 1] != '/') return at;
+                    at = std.mem.findScalarPos(u8, source, at, '\n') orelse source.len;
+                },
+                else => return at,
+            }
+        }
+        return at;
     }
 
     fn allowed(name: []const u8) bool {
@@ -898,6 +922,15 @@ const boundary_tests = struct {
         try std.testing.expectEqualStrings("zero", foreign.import);
         const unterminated = firstViolation("@import(\"std").?;
         try std.testing.expectEqualStrings("std", unterminated.import);
+    }
+
+    test "boundary scanner reads a call over several lines" {
+        const over_lines = firstViolation("const x = @import(\n    // the path\n    \"../fx/src/main.zig\",\n);") orelse
+            return error.TestExpectedViolation;
+        try std.testing.expectEqualStrings("../fx/src/main.zig", over_lines.import);
+        const spaced = firstViolation("const z = @import ( \"zero\" );") orelse return error.TestExpectedViolation;
+        try std.testing.expectEqualStrings("zero", spaced.import);
+        try std.testing.expectEqual(@as(?Violation, null), firstViolation("const log = @import(\n    \"log.zig\",\n);"));
     }
 
     test "every file under src stays inside the boundary" {
