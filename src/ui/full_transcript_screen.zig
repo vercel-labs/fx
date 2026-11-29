@@ -491,6 +491,7 @@ const ProjectionBuilder = struct {
     projection: Projection,
     projection_cols: u16,
     out: std.Io.Writer.Allocating,
+    premarked_entries: std.AutoHashMapUnmanaged(u32, void) = .empty,
 
     fn init(
         alloc: Allocator,
@@ -506,6 +507,7 @@ const ProjectionBuilder = struct {
     }
 
     fn deinit(self: *ProjectionBuilder) void {
+        self.premarked_entries.deinit(self.alloc);
         self.out.deinit();
         self.projection.deinit(self.alloc);
         self.* = undefined;
@@ -522,6 +524,16 @@ const ProjectionBuilder = struct {
     fn markAnchor(self: *ProjectionBuilder) !void {
         try self.flushStatic();
         self.projection.anchor_segment_index = self.projection.segments.items.len;
+    }
+
+    fn markPremarkedEntry(self: *ProjectionBuilder, entry_id: u32) !void {
+        if (self.premarked_entries.contains(entry_id)) return;
+        try self.markEntry(entry_id);
+        try self.premarked_entries.put(self.alloc, entry_id, {});
+    }
+
+    fn hasPremarkedEntry(self: *const ProjectionBuilder, entry_id: u32) bool {
+        return self.premarked_entries.contains(entry_id);
     }
 
     fn markEntry(self: *ProjectionBuilder, entry_id: u32) !void {
@@ -548,6 +560,7 @@ const ProjectionBuilder = struct {
             self.alloc,
             self.projection.segments.items.len,
         );
+        self.premarked_entries.deinit(self.alloc);
         self.out.deinit();
         const projection = self.projection;
         self.* = undefined;
@@ -6108,7 +6121,9 @@ const ProjectionComposeContext = struct {
     ) !void {
         _ = out;
         const self = fromOpaque(context);
-        try self.builder.markEntry(entry_id);
+        if (!self.builder.hasPremarkedEntry(entry_id)) {
+            try self.builder.markEntry(entry_id);
+        }
         std.debug.assert(self.entries[self.entry_index].id() == entry_id);
         if (self.anchor_entry_id != null and self.anchor_entry_id.? == entry_id) {
             try self.builder.markAnchor();
@@ -6986,6 +7001,21 @@ fn appendDetailContent(
     var ends_with_newline = has_semantic_arguments or clock != null;
     if (has_semantic_arguments) try out.writer.writeAll(semantic_arguments.written());
     if (clock) |value| try writeDetailLine(&out.writer, styles, value);
+    // When finished command output is emitted under the detail entry instead of
+    // separate raw output entries, bind the command's entry ID to the first
+    // output row so scroll bookmarks stay on the same output line across rebuilds.
+    const output_entry_id: ?u32 = if (owned_command_block_index) |block_index|
+        command_blocks[block_index].entry_id orelse detail.command_output_entry_id
+    else
+        detail.command_output_entry_id;
+    if (!deferred_command_source) if (output_entry_id) |entry_id| {
+        if (entry_id != detail.entry_id and
+            (stored_result != null or active_partial or retained_complete_command_block or
+                (detail.result != null and isCapturedCommandDetail(detail))))
+        {
+            try builder.markPremarkedEntry(entry_id);
+        }
+    };
     if (stored_result) |stored_value| {
         var stored = stored_value;
         stored.line_prefix = detail_indent;
@@ -8253,4 +8283,53 @@ test "counted invisible-only and uncounted visible command blocks preserve detai
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "CAPTURED_NONCANONICAL_ZERO_ERR"));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "exit code 1"));
     }
+}
+
+test "full projection marks consolidated command entry at the first output row rather than after the output" {
+    const alloc = std.testing.allocator;
+    const styles: transcript_blocks.Styles = .{};
+    const entries = [_]transcript_blocks.TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .created_at_ms = 0, .bytes = @constCast("● Ran command\n"), .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .created_at_ms = 0, .bytes = @constCast("  │ line 1\n"), .class = .command_output } },
+        .{ .raw_bytes = .{ .id = 3, .created_at_ms = 0, .bytes = @constCast("Done\n"), .class = .unknown_raw } },
+    };
+    var blocks = [_]command_output_runtime.CommandOutputBlock{.{
+        .entry_id = 2,
+        .total_lines = 5,
+        .tail_trimmed = true,
+    }};
+    defer blocks[0].deinit(alloc);
+    try blocks[0].lines.append(alloc, .{
+        .stream = .stdout,
+        .text = try alloc.dupe(u8, "line 1"),
+        .entry_id = 2,
+        .visible = true,
+    });
+    try blocks[0].source_entry_ids.append(alloc, 2);
+
+    var details = [_]ToolDetailRecord{.{
+        .entry_id = 1,
+        .tool_name = try alloc.dupe(u8, "shell"),
+        .captured_command = true,
+        .activity_kind = .command,
+        .result = try alloc.dupe(u8, "line 1\nline 2\nline 3\nline 4\nline 5"),
+        .command_output_entry_id = 2,
+        .outcome = .completed,
+    }};
+    defer details[0].deinit(alloc);
+
+    var projection = try buildProjection(alloc, &entries, &details, &blocks, styles, 80, null);
+    defer projection.deinit(alloc);
+    const measurement = try measureProjection(alloc, &projection, null, 80);
+    var detail_row: ?u32 = null;
+    var output_row: ?u32 = null;
+    var done_row: ?u32 = null;
+    for (measurement.item_rows) |item| {
+        if (item.entry_id == 1) detail_row = item.row;
+        if (item.entry_id == 2) output_row = item.row;
+        if (item.entry_id == 3) done_row = item.row;
+    }
+    try std.testing.expect(detail_row != null and output_row != null and done_row != null);
+    try std.testing.expect(output_row.? > detail_row.?);
+    try std.testing.expect(output_row.? + 4 < done_row.?);
 }
