@@ -59,6 +59,7 @@ pub fn extract(alloc: Allocator, options: ExtractOptions) !tool_mcp_runtime.Call
                 .{ .parse_numbers = false },
             ) catch return error.McpInvalidJson;
             defer parsed.deinit();
+            try drop_duplicate_structured_text(parsed.arena.allocator(), &parsed.value);
             var images: []types.ToolImage = &.{};
             errdefer types.freeToolImages(alloc, images);
             if (parsed.value.object.getPtr("content")) |content| {
@@ -85,6 +86,64 @@ pub fn extract(alloc: Allocator, options: ExtractOptions) !tool_mcp_runtime.Call
                 options.max_tool_result_bytes,
             ),
             .status = .protocol_failure,
+        },
+    };
+}
+
+/// A server that sends `structuredContent` should also repeat it as JSON text.
+/// The model gets the structured copy, so a text item that holds the same JSON
+/// goes. Every other item and every other field of the result stays.
+fn drop_duplicate_structured_text(arena: Allocator, result: *std.json.Value) !void {
+    const structured = result.object.get("structuredContent") orelse return;
+    if (structured == .null) return;
+    const content = result.object.getPtr("content") orelse return;
+    if (content.* != .array) return;
+    var kept = std.json.Array.init(arena);
+    for (content.array.items) |item| {
+        const copy = try is_structured_text_copy(arena, item, structured);
+        if (!copy) try kept.append(item);
+    }
+    content.* = .{ .array = kept };
+}
+
+fn is_structured_text_copy(arena: Allocator, item: std.json.Value, structured: std.json.Value) !bool {
+    if (item != .object) return false;
+    const kind = item.object.get("type") orelse return false;
+    if (kind != .string or !std.mem.eql(u8, kind.string, "text")) return false;
+    const text = item.object.get("text") orelse return false;
+    if (text != .string) return false;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, text.string, .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    return json_values_equal(parsed, structured);
+}
+
+/// Equal as JSON values: object key order and whitespace do not matter.
+fn json_values_equal(a: std.json.Value, b: std.json.Value) bool {
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    return switch (a) {
+        .null => true,
+        .bool => |x| x == b.bool,
+        .integer => |x| x == b.integer,
+        .float => |x| x == b.float,
+        .number_string => |x| std.mem.eql(u8, x, b.number_string),
+        .string => |x| std.mem.eql(u8, x, b.string),
+        .array => |x| blk: {
+            if (x.items.len != b.array.items.len) break :blk false;
+            for (x.items, b.array.items) |p, q| {
+                if (!json_values_equal(p, q)) break :blk false;
+            }
+            break :blk true;
+        },
+        .object => |x| blk: {
+            if (x.count() != b.object.count()) break :blk false;
+            var it = x.iterator();
+            while (it.next()) |entry| {
+                const other = b.object.get(entry.key_ptr.*) orelse break :blk false;
+                if (!json_values_equal(entry.value_ptr.*, other)) break :blk false;
+            }
+            break :blk true;
         },
     };
 }
@@ -573,6 +632,97 @@ test "tool result extracts all content" {
     try std.testing.expectEqualStrings("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP0cAAAAASUVORK5CYII=", result.images[0].data);
     try std.testing.expectEqualStrings("image/png", result.images[0].mime_type);
     try std.testing.expectEqualStrings("world", content[2].object.get("text").?.string);
+}
+
+test "a text copy of structured content is dropped whatever its spacing and key order" {
+    const alloc = std.testing.allocator;
+    var result = try extract_legacy(alloc,
+        \\{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{ \"b\": [1, 2], \"a\": \"x\" }"}],"structuredContent":{"a":"x","b":[1,2]}}}
+    );
+    defer result.deinit(alloc);
+
+    try std.testing.expectEqualStrings(
+        "{\"server\":\"server\",\"tool\":\"mcp__server__tool\",\"result\":{\"content\":[],\"structuredContent\":{\"a\":\"x\",\"b\":[1,2]}}}",
+        result.model_output,
+    );
+}
+
+test "a text item that says something else beside structured content stays" {
+    const alloc = std.testing.allocator;
+    var result = try extract_legacy(alloc,
+        \\{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"a\":\"y\"}"}],"structuredContent":{"a":"x"}}}
+    );
+    defer result.deinit(alloc);
+
+    try std.testing.expectEqualStrings(
+        "{\"server\":\"server\",\"tool\":\"mcp__server__tool\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"a\\\":\\\"y\\\"}\"}],\"structuredContent\":{\"a\":\"x\"}}}",
+        result.model_output,
+    );
+}
+
+test "an image stays and a duplicate text goes when structured content is present" {
+    const alloc = std.testing.allocator;
+    var result = try extract_legacy(alloc,
+        \\{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"image","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP0cAAAAASUVORK5CYII=","mimeType":"image/png"},{"type":"text","text":"{\"a\":\"x\"}"}],"structuredContent":{"a":"x"}}}
+    );
+    defer result.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 1), result.images.len);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, result.model_output, .{});
+    defer parsed.deinit();
+    const body = parsed.value.object.get("result").?.object;
+    const content = body.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), content.len);
+    try std.testing.expectEqualStrings("image", content[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("x", body.get("structuredContent").?.object.get("a").?.string);
+}
+
+test "isError stays on a result whose structured content is repeated as text" {
+    const alloc = std.testing.allocator;
+    var result = try extract_legacy(alloc,
+        \\{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"a\":\"x\"}"}],"structuredContent":{"a":"x"},"isError":true}}
+    );
+    defer result.deinit(alloc);
+
+    try std.testing.expectEqual(tool_mcp_runtime.CallStatus.tool_failure, result.status);
+    try std.testing.expectEqualStrings(
+        "{\"server\":\"server\",\"tool\":\"mcp__server__tool\",\"result\":{\"content\":[],\"structuredContent\":{\"a\":\"x\"},\"isError\":true}}",
+        result.model_output,
+    );
+}
+
+test "a text item that is not JSON stays beside structured content" {
+    const alloc = std.testing.allocator;
+    var result = try extract_legacy(alloc,
+        \\{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"not json"}],"structuredContent":{"a":"x"}}}
+    );
+    defer result.deinit(alloc);
+
+    try std.testing.expectEqualStrings(
+        "{\"server\":\"server\",\"tool\":\"mcp__server__tool\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"not json\"}],\"structuredContent\":{\"a\":\"x\"}}}",
+        result.model_output,
+    );
+}
+
+test "without structured content the result keeps its text, absent or null" {
+    const alloc = std.testing.allocator;
+    var absent = try extract_legacy(alloc,
+        \\{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"a\":\"x\"}"}]}}
+    );
+    defer absent.deinit(alloc);
+    try std.testing.expectEqualStrings(
+        "{\"server\":\"server\",\"tool\":\"mcp__server__tool\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"a\\\":\\\"x\\\"}\"}]}}",
+        absent.model_output,
+    );
+
+    var null_structured = try extract_legacy(alloc,
+        \\{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"a\":\"x\"}"}],"structuredContent":null}}
+    );
+    defer null_structured.deinit(alloc);
+    try std.testing.expectEqualStrings(
+        "{\"server\":\"server\",\"tool\":\"mcp__server__tool\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"a\\\":\\\"x\\\"}\"}],\"structuredContent\":null}}",
+        null_structured.model_output,
+    );
 }
 
 test "tool result retains protocol error diagnostics" {

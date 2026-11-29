@@ -15,6 +15,7 @@ export type ModernHttpMode =
   | "version_retry_error_status"
   | "invalid_header_schema"
   | "server_authoritative_schema"
+  | "structured_duplicate"
   | "cache_subscription"
   | "cache_server_cancel"
   | "cache_partial_ack"
@@ -730,12 +731,21 @@ export function startModernMcpHttpFixture(
             type: "text",
             text: mode === "mrtr_form"
               ? "HTTP continued after elicitation"
+              : mode === "structured_duplicate"
+              ? `{ "ok": true, "echo": "${MODERN_HTTP_TOOL_RESULT}:${message.params?.arguments?.text ?? ""}" }`
               : `${MODERN_HTTP_TOOL_RESULT}:${message.params?.arguments?.text ?? ""}`,
           }],
           ...(mode === "server_authoritative_schema"
             ? {
                 structuredContent: {
                   echo: `${MODERN_HTTP_TOOL_RESULT}:${message.params?.arguments?.text ?? ""}`,
+                },
+              }
+            : mode === "structured_duplicate"
+            ? {
+                structuredContent: {
+                  echo: `${MODERN_HTTP_TOOL_RESULT}:${message.params?.arguments?.text ?? ""}`,
+                  ok: true,
                 },
               }
             : {}),

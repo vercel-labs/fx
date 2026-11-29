@@ -932,6 +932,32 @@ describe("modern MCP Streamable HTTP", () => {
     assertModernWire(fixture);
   }, 30_000);
 
+  test("fresh fx ask sends a structured tool result once when its text repeats it", async () => {
+    fixture = startModernMcpHttpFixture("structured_duplicate");
+    const root = createRoot("structured-duplicate", fixture, 5_000, true);
+    gateway = startToolGateway("Structured duplicate complete.");
+
+    const result = await runFx(
+      ["ask", "--json", "--auto", "--no-save", "Call the duplicate fixture."],
+      {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway),
+        timeoutMs: 20_000,
+      },
+    );
+
+    preserveHttpFailure("structured-duplicate", root, result, fixture, gateway);
+    expect(JSON.parse(result.stdout).output).toContain(
+      "Structured duplicate complete.",
+    );
+    const modelResult = toolResultText(gateway.requests[2]!.body, "call_mcp");
+    expect(modelResult).toBe(
+      `{"server":"fixture","tool":"${TOOL_NAME}","result":{"content":[],"structuredContent":{"echo":"${MODERN_HTTP_TOOL_RESULT}:hello","ok":true},"isError":false}}`,
+    );
+    expect(modelResult.split(`${MODERN_HTTP_TOOL_RESULT}:hello`)).toHaveLength(2);
+    assertModernWire(fixture);
+  }, 30_000);
+
   test.skipIf(!tmuxAvailable())(
     "the TUI resumes a modern HTTP operation after validated form elicitation",
     async () => {
