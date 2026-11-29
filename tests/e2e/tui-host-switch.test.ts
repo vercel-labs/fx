@@ -154,7 +154,10 @@ async function openAgentList(session: TmuxSession): Promise<string> {
   await session.sendKeys("C-x");
   const pane = await session.waitForPane((value) => value.includes(LIST_HINT) || refusedSince(mark).length > 0, 10_000);
   const refused = refusedSince(mark);
-  if (refused.length > 0) throw new Error(`fx ${refused}: Ctrl+X came before another agent was open`);
+  if (refused.length > 0) {
+    const why = refused.includes("reason=no_other_agent") ? ": Ctrl+X came before another agent was open" : "";
+    throw new Error(`fx ${refused}${why}`);
+  }
   return pane;
 }
 
@@ -3309,7 +3312,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         // Main's rows for both show only on its own screen, which the first
         // task leaves.
         await waitForSent(session, "first", "second");
-        await typeTaskOnSubagent(session, "first", "CHILD_READY_FIRST", "SWITCH_TASK_FIRST write first.txt");
+        await typeTaskOnStartedSubagent(session, "first", "CHILD_READY_FIRST", "SWITCH_TASK_FIRST write first.txt");
         await typeTaskOnStartedSubagent(session, "second", "CHILD_READY_SECOND", "SWITCH_TASK_SECOND write second.txt");
         await until("both subagents' requests", () => seen.first === 1 && seen.second === 1);
 
@@ -5189,8 +5192,8 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.sendText("SWITCH_USER start them, then close tester");
         await until("main's turn that closes tester", () => mainCalls >= 3);
         await session.waitForPane((pane) => pane.includes("Started tester"), 15_000);
-        // "Started tester" comes before the list can switch to it, so open the
-        // list the way every other test does.
+        // fx saved tester before it drew "Started tester", so Ctrl+X opens the
+        // list now.
         await openAgentList(session);
         const rows = agentRows(await session.capturePaneEscapes()).map((row) => row.name);
         expect([...rows].sort()).toEqual(["main", "reviewer", "tester"]);
