@@ -7081,3 +7081,49 @@ describe("a subagent's wait shows in the view the person is on", () => {
     TIMEOUT,
   );
 });
+
+test(
+  "main's prompt that fails while a subagent is on screen goes back to main's draft, not the subagent's composer",
+  async () => {
+    const mainHeld = held();
+    let failAttempts = 0;
+    await withFx(
+      async (body) => {
+        if (!isMainRequest(body)) return text("hf_child", "HIDDEN_FAIL_CHILD_DONE");
+        if (latestUserText(body).includes("HIDDEN_FAIL_PROMPT")) {
+          failAttempts += 1;
+          // A dropped stream, which fx resends, then a reply no retry can fix,
+          // so main's turn stops and gives the prompt back.
+          if (failAttempts === 1) {
+            await mainHeld.promise;
+            return new Response("", { headers: { "content-type": "text/event-stream" } });
+          }
+          return new Response(`data: ${"[".repeat(300)}${"]".repeat(300)}\n\n`, { headers: { "content-type": "text/event-stream" } });
+        }
+        if (!body.includes('"main_hf"')) {
+          return toolCall("main_hf", "subagent", { request: { action: "message", agent: "viewer", message: "HIDDEN_FAIL_CHILD" } });
+        }
+        return text("main_hf_done", "HIDDEN_FAIL_SETUP_DONE");
+      },
+      async (session) => {
+        await session.sendText("SWITCH_USER HIDDEN_FAIL_SETUP");
+        await session.waitForText("HIDDEN_FAIL_SETUP_DONE", 30_000);
+        await session.sendText("SWITCH_USER HIDDEN_FAIL_PROMPT");
+        await until("main's first attempt", () => failAttempts === 1, 30_000);
+        await showAgent(session, "viewer");
+        mainHeld.release();
+        // Either the prompt shows in the subagent's composer (the leak), or
+        // fx keeps it with main.
+        const pane = await session.waitForPane(
+          (current) => composerContains(current, "HIDDEN_FAIL_PROMPT") || traceText().includes("restore_failed_prompt_kept_with_hidden_agent"),
+          30_000,
+        );
+        expect(failAttempts).toBe(2);
+        expect(composerContains(pane, "HIDDEN_FAIL_PROMPT")).toBe(false);
+        await showAgent(session, "main");
+        await session.waitForPane((current) => composerContains(current, "SWITCH_USER HIDDEN_FAIL_PROMPT"), 10_000);
+      },
+    );
+  },
+  TIMEOUT,
+);
