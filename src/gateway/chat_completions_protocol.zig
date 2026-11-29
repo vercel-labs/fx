@@ -596,6 +596,7 @@ pub const Reducer = struct {
     limits: Limits,
     choice: types.ToolChoice,
     requested_model: []const u8,
+    gemini_compat: bool = false,
     call_ids: tool_call_ids.ReplyIds,
     tools: std.ArrayList(Tool) = .empty,
     content: std.ArrayList(u8) = .empty,
@@ -864,11 +865,18 @@ pub const Reducer = struct {
 
     fn accept_usage(self: *Reducer, value: std.json.Value, final: bool) Error!void {
         const fields = try object(value);
-        const incoming = types.Usage{
+        var incoming = types.Usage{
             .input_tokens = try token_count(fields, "prompt_tokens"),
             .output_tokens = try token_count(fields, "completion_tokens"),
         };
         const incoming_total = try token_count(fields, "total_tokens");
+        if (self.gemini_compat and incoming.input_tokens != null and incoming.output_tokens != null and incoming_total != null) {
+            const output_with_thoughts = incoming_total.? -| incoming.input_tokens.?;
+            if (output_with_thoughts > incoming.output_tokens.?) {
+                incoming.reasoning_tokens = output_with_thoughts - incoming.output_tokens.?;
+                incoming.output_tokens = output_with_thoughts;
+            }
+        }
         var usage = types.Usage{
             .input_tokens = incoming.input_tokens orelse self.usage.input_tokens,
             .output_tokens = incoming.output_tokens orelse self.usage.output_tokens,
@@ -877,7 +885,7 @@ pub const Reducer = struct {
         // more tokens, so one that is malformed or larger than its count is
         // left out and the reply stands.
         usage.cache_read_tokens = detail_count(fields, "prompt_tokens_details", "cached_tokens", usage.input_tokens) orelse self.usage.cache_read_tokens;
-        usage.reasoning_tokens = detail_count(fields, "completion_tokens_details", "reasoning_tokens", usage.output_tokens) orelse self.usage.reasoning_tokens;
+        usage.reasoning_tokens = incoming.reasoning_tokens orelse detail_count(fields, "completion_tokens_details", "reasoning_tokens", usage.output_tokens) orelse self.usage.reasoning_tokens;
         const total = incoming_total orelse self.usage_total;
         var final_fields = self.usage_final_fields;
         if (final) {
@@ -1054,9 +1062,19 @@ fn append_bounded(alloc: Allocator, destination: *std.ArrayList(u8), text: []con
 /// ignored fields/comments); total_wire_bytes bounds the entire consumed stream.
 /// `progress`, when set, is told about each data event.
 pub fn consume_stream(alloc: Allocator, source: *std.Io.Reader, request: stream_provider.RequestData, limits: Limits, events: ?stream_provider.EventSink, cancel_flag: *const std.atomic.Value(bool), progress: ?sse.Progress) Error!stream_provider.Result {
+    return consume_stream_with_usage(alloc, source, request, limits, events, cancel_flag, progress, false);
+}
+
+/// Gemini can report thought tokens in the total while omitting them from completion_tokens.
+pub fn consume_gemini_stream(alloc: Allocator, source: *std.Io.Reader, request: stream_provider.RequestData, limits: Limits, events: ?stream_provider.EventSink, cancel_flag: *const std.atomic.Value(bool), progress: ?sse.Progress) Error!stream_provider.Result {
+    return consume_stream_with_usage(alloc, source, request, limits, events, cancel_flag, progress, true);
+}
+
+fn consume_stream_with_usage(alloc: Allocator, source: *std.Io.Reader, request: stream_provider.RequestData, limits: Limits, events: ?stream_provider.EventSink, cancel_flag: *const std.atomic.Value(bool), progress: ?sse.Progress, gemini_compat: bool) Error!stream_provider.Result {
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
     var reducer = try Reducer.init(alloc, request, limits);
     defer reducer.deinit();
+    reducer.gemini_compat = gemini_compat;
     var framing = sse.Reader{ .max_event_bytes = limits.event_bytes, .progress = progress };
     defer framing.deinit(alloc);
     while (true) {
@@ -2506,6 +2524,25 @@ test "chat completions usage trailers preserve observations" {
         try test_accept(&bad, test_stop);
         try std.testing.expectError(error.InvalidChunk, bad.accept(invalid, false));
     }
+}
+
+test "Gemini Chat Completions counts thought tokens and completes after a usage trailer" {
+    const alloc = std.testing.allocator;
+    const usage = "{\"prompt_tokens\":3,\"completion_tokens\":1,\"total_tokens\":5}";
+    const wire =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"}}],\"usage\":" ++ usage ++ "}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"extra_content\":{\"google\":{\"thought_signature\":\"opaque\"}}},\"finish_reason\":\"stop\"}],\"usage\":" ++ usage ++ "}\n\n" ++
+        "data: {\"choices\":[],\"usage\":" ++ usage ++ "}\n\ndata: [DONE]\n\n";
+    const cancelled = std.atomic.Value(bool).init(false);
+    var source = std.Io.Reader.fixed(wire);
+    try std.testing.expectError(error.InvalidChunk, consume_stream(alloc, &source, test_request(), .{}, null, &cancelled, null));
+    source = std.Io.Reader.fixed(wire);
+    var result = try consume_gemini_stream(alloc, &source, test_request(), .{}, null, &cancelled, null);
+    defer result.deinit(alloc);
+    try std.testing.expectEqualStrings("ok", result.completed.completion.content.?);
+    try std.testing.expectEqual(@as(?u64, 3), result.completed.completion.usage.input_tokens);
+    try std.testing.expectEqual(@as(?u64, 2), result.completed.completion.usage.output_tokens);
+    try std.testing.expectEqual(@as(?u64, 1), result.completed.completion.usage.reasoning_tokens);
 }
 
 test "chat completions stream framing handles chunks trailers truncation and wire caps" {

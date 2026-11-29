@@ -114,12 +114,29 @@ pub fn build_for(definition: *const definitions.Definition, alloc: Allocator, re
 }
 
 /// How a connection's protocol reads a successful streamed reply.
-fn consumer(protocol: definitions.Protocol) transport.ConsumeFn {
-    return switch (protocol) {
-        .@"openai-chat-completions" => consume,
+pub fn consumer(definition: *const definitions.Definition) transport.ConsumeFn {
+    return switch (definition.protocol) {
+        .@"openai-chat-completions" => if (is_gemini_compat_url(definition.base_url)) consume_gemini else consume,
         .@"openai-responses" => responses.consume,
         .@"anthropic-messages" => consume_messages,
     };
+}
+
+fn is_gemini_compat_url(base_url: []const u8) bool {
+    const uri = std.Uri.parse(base_url) catch return false;
+    const host = uri.host orelse return false;
+    return std.ascii.eqlIgnoreCase(uri.scheme, "https") and
+        std.ascii.eqlIgnoreCase(host.percent_encoded, "generativelanguage.googleapis.com") and
+        (uri.port == null or uri.port == 443) and
+        std.mem.eql(u8, uri.path.percent_encoded, "/v1beta/openai");
+}
+
+test "configured Chat Completions selects Gemini usage only for its official endpoint" {
+    try std.testing.expect(is_gemini_compat_url("https://generativelanguage.googleapis.com/v1beta/openai"));
+    try std.testing.expect(is_gemini_compat_url("https://GenerativeLanguage.googleapis.com:443/v1beta/openai"));
+    try std.testing.expect(!is_gemini_compat_url("https://generativelanguage.googleapis.com.example/v1beta/openai"));
+    try std.testing.expect(!is_gemini_compat_url("https://generativelanguage.googleapis.com/v1beta/openai-test"));
+    try std.testing.expect(!is_gemini_compat_url("https://generativelanguage.googleapis.com:8443/v1beta/openai"));
 }
 
 /// Which replay parts a connection's protocol keeps for a later request.
@@ -195,15 +212,23 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: streams.ModelRequest) !st
     const payload = request.prepared_request_body orelse try build(raw, alloc, request.data());
     defer if (request.prepared_request_body == null) alloc.free(payload);
     const definition = definition_at(raw);
-    return transport.send(alloc, definition, request, payload, consumer(definition.protocol));
+    return transport.send(alloc, definition, request, payload, consumer(definition));
 }
 
 /// Parses a successful streamed Chat Completions reply from `reader`,
 /// telling `progress` about each event when it is set.
-pub fn consume(alloc: Allocator, reader: *std.Io.Reader, request: streams.ModelRequest, progress: ?sse.Progress) !streams.Result {
+fn consume(alloc: Allocator, reader: *std.Io.Reader, request: streams.ModelRequest, progress: ?sse.Progress) !streams.Result {
+    return consume_chat(alloc, reader, request, progress, codec.consume_stream);
+}
+
+fn consume_gemini(alloc: Allocator, reader: *std.Io.Reader, request: streams.ModelRequest, progress: ?sse.Progress) !streams.Result {
+    return consume_chat(alloc, reader, request, progress, codec.consume_gemini_stream);
+}
+
+fn consume_chat(alloc: Allocator, reader: *std.Io.Reader, request: streams.ModelRequest, progress: ?sse.Progress, comptime parse: @TypeOf(codec.consume_stream)) !streams.Result {
     var limits: codec.Limits = .{};
     if (request.content_capture_limit) |limit| limits.content_bytes = @min(limit, limits.content_bytes);
-    return codec.consume_stream(alloc, reader, request.data(), limits, request.events, request.cancel_flag, progress);
+    return parse(alloc, reader, request.data(), limits, request.events, request.cancel_flag, progress);
 }
 
 /// The same for an Anthropic Messages reply.
