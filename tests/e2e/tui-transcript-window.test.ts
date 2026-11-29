@@ -507,4 +507,120 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
     },
     180_000,
   );
+
+  test.skipIf(!tmuxAvailable())(
+    "Ctrl+O shows command output once in saved and store-blocked sessions and preserves a 0-line command result",
+    async () => {
+      for (const storeBlocked of [false, true]) {
+        const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-ctrlo-once-")));
+        const home = join(root, "home");
+        const workspace = join(root, "workspace");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(workspace, { recursive: true });
+        if (storeBlocked) {
+          writeFileSync(join(home, ".fx", "sessions"), "store-blocked\n");
+        }
+        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none" }));
+
+        const tag = storeBlocked ? "BLK" : "SAV";
+        let step = 0;
+        const gateway = startDynamicFakeGateway(
+          (raw) => {
+            const req = JSON.parse(raw);
+            const whole = JSON.stringify(req.prompt ?? []);
+            if (whole.includes("ONCE_AND_ZERO_PROMPT")) {
+              step += 1;
+              if (step === 1) {
+                return fakeGatewaySse([
+                  { type: "text-delta", id: "t1", delta: `${tag}_STEP1\n` },
+                  {
+                    type: "tool-call",
+                    toolCallId: "call_lines",
+                    toolName: "shell",
+                    input: {
+                      request: {
+                        action: "run",
+                        command: `python3 -c 'import sys; [sys.stdout.write("${tag}_ONCE_%02d\\n" % i) for i in range(8)]'`,
+                      },
+                    },
+                  },
+                  { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+                ]);
+              }
+              if (step === 2) {
+                return fakeGatewaySse([
+                  { type: "text-delta", id: "t2", delta: `${tag}_STEP2\n` },
+                  {
+                    type: "tool-call",
+                    toolCallId: "call_zero",
+                    toolName: "shell",
+                    input: {
+                      request: {
+                        action: "run",
+                        command: "python3 -c 'import sys; sys.exit(7)'",
+                      },
+                    },
+                  },
+                  { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+                ]);
+              }
+              return fakeGatewayFinalText(`${tag}_ONCE_DONE`);
+            }
+            return fakeGatewayFinalText("UNEXPECTED");
+          },
+          { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000, max_tokens: 4096 }] },
+        );
+
+        const session = await TmuxSession.create({
+          cmd: binary,
+          cwd: workspace,
+          env: {
+            HOME: home,
+            TERM: "xterm-256color",
+            NO_COLOR: "1",
+            AI_GATEWAY_API_KEY: "fake-ctrlo-once-key",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_PERMISSION_MODE: "full-access",
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+          },
+          width: 140,
+          height: 45,
+          isolated: true,
+          minimumHistoryLines: 10_000,
+        });
+        try {
+          await session.waitForComposer(TIMEOUT);
+          await session.sendText("ONCE_AND_ZERO_PROMPT");
+          await session.waitForPane(
+            (pane) => pane.includes(`${tag}_ONCE_DONE`) && hasEmptyComposer(pane) && turnSettled(pane),
+            60_000,
+          );
+
+          await session.sendHexBytes(["0f"]);
+          await session.waitForText(NAVIGATION, TIMEOUT);
+          const pane = await session.waitForPane(
+            (p) => p.includes(`${tag}_ONCE_07`) && p.includes("exit code 7"),
+            TIMEOUT,
+          );
+          await session.sendHexBytes(["0f"]);
+          await session.waitForComposer(TIMEOUT);
+
+          expect(pane).not.toContain("full output unavailable");
+          for (let i = 0; i < 8; i += 1) {
+            expect(countOccurrences(pane, `${tag}_ONCE_${String(i).padStart(2, "0")}`)).toBe(1);
+          }
+          expect(countOccurrences(pane, "exit code 7")).toBe(1);
+        } finally {
+          await session.kill();
+          gateway.stop();
+        }
+      }
+    },
+    180_000,
+  );
 });
