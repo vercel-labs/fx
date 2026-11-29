@@ -7,17 +7,23 @@
 # @-completion and the glob and grep tools list files only through it, so
 # their production code, everything above each file's first test, never
 # starts a process either.
+#
+# The imports come from scripts/zig_imports.py, which reads them as the import
+# graph reader does: also a call over several lines or with escapes in its
+# path, and never one in a comment.
 
 set -euo pipefail
 
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
 folder="src/core/indexer"
+# Read whole before any pattern, so a failed read stops the check.
+imports="$(python3 "$script_dir/zig_imports.py" src)"
+folder_imports="$(grep "^$folder/" <<<"$imports" || true)"
 
-reaching_in="$({
-  git grep --untracked -n -E '@import\("[^"]*indexer/[a-z_]+\.zig"\)' -- src ":(exclude)$folder" || true
-} | grep -v 'indexer/indexer\.zig")' || true)"
+reaching_in="$(grep -v "^$folder/" <<<"$imports" | grep -E '@import\("[^"]*indexer/[a-z_]+\.zig"\)' | grep -v 'indexer/indexer\.zig")' || true)"
 if [[ -n "$reaching_in" ]]; then
   printf 'Only %s/indexer.zig may be imported from outside the indexer:\n%s\n' "$folder" "$reaching_in" >&2
   exit 1
@@ -26,12 +32,13 @@ fi
 allowed='^(std|builtin|[a-z_]+\.zig|\.\./shared/(io|debug_trace)\.zig)$'
 reaching_out=""
 while IFS= read -r line; do
+  [[ -z "$line" ]] && continue
   target="${line#*@import(\"}"
   target="${target%\")}"
   if [[ ! "$target" =~ $allowed ]]; then
     reaching_out+="$line"$'\n'
   fi
-done < <(git grep --untracked -n -o -E '@import\("[^"]+"\)' -- "$folder" || true)
+done <<<"$folder_imports"
 if [[ -n "$reaching_out" ]]; then
   printf 'The indexer may import only std, its own files, io.zig and debug_trace.zig:\n%s' "$reaching_out" >&2
   exit 1
