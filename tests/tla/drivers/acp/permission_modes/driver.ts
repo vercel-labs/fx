@@ -13,7 +13,7 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Fixture, NO_VIEW, type Observation, loadHelpers, viewOf } from "./harness";
 import { REPO_ROOT, outDir } from "../../lib/tlc";
-import { sha256File, sha256Text, tlcToolchain, utcStamp, writeJson } from "./tlc";
+import { sha256File, sha256Text, tlcToolchain, writeJson } from "./tlc";
 import { validate } from "./trace";
 
 // ------------------------------------------------------------------ plans --
