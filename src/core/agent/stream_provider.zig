@@ -182,11 +182,11 @@ pub fn expiredWaitDiagnostic(expired: ExpiredWait) ?types.ModelFailureDiagnostic
     if (expired.wait != .awaiting_head) return null;
     var bound_buf: [32]u8 = undefined;
     const bound = if (expired.bound_ms % 1000 == 0)
-        std.fmt.bufPrint(&bound_buf, "{d} s", .{expired.bound_ms / 1000}) catch return null
+        std.mem.print(&bound_buf, "{d} s", .{expired.bound_ms / 1000}) catch return null
     else
-        std.fmt.bufPrint(&bound_buf, "{d} ms", .{expired.bound_ms}) catch return null;
+        std.mem.print(&bound_buf, "{d} ms", .{expired.bound_ms}) catch return null;
     var text_buf: [types.ModelFailureDiagnostic.max_bytes]u8 = undefined;
-    const text = std.fmt.bufPrint(
+    const text = std.mem.print(
         &text_buf,
         "{s} did not send a first response within {s}; raise {s} for this connection in settings",
         .{ expired.connection, bound, expired.wait.setting() },
