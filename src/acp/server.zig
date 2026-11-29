@@ -1294,7 +1294,7 @@ fn shouldRespondToMessage(msg: *const jsonrpc.Message) bool {
     return !msg.isResponse() and msg.id != null;
 }
 
-fn handleClientResponse(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Message) void {
+pub fn handleClientResponse(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Message) void {
     const id = msg.id orelse return;
     const numeric_id: u64 = switch (id) {
         .integer => |value| if (value > 0) @intCast(value) else return,
