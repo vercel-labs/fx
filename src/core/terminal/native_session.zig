@@ -5753,7 +5753,7 @@ test "the exit close traces why it did not end a launcher's session" {
     // which is not a skip.
     const matched = try traceOfExitClose(alloc, &session, fixture.home, .matched);
     defer alloc.free(matched);
-    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, matched, "terminal session not ended"));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, matched, "terminal session not ended"));
 }
 
 /// Runs the exit close once, with `answer` as the result of the launcher's
@@ -5784,7 +5784,7 @@ fn traceOfExitClose(
 /// `message`, which ends in a newline.
 fn expectOneTraceLine(trace: []const u8, message: []const u8) !void {
     const scope = " [terminal] ";
-    const at = std.mem.indexOf(u8, trace, scope) orelse return error.TestUnexpectedResult;
+    const at = std.mem.find(u8, trace, scope) orelse return error.TestUnexpectedResult;
     try std.testing.expect(at > 0);
     for (trace[0..at]) |digit| try std.testing.expect(std.ascii.isDigit(digit));
     try std.testing.expectEqualStrings(message, trace[at + scope.len ..]);
