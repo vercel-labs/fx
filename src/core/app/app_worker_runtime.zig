@@ -28,7 +28,6 @@ const ui_render = @import("../../ui/render.zig");
 const activity_runtime = @import("../output/activity_runtime.zig");
 const worker_status = @import("../output/worker_status.zig");
 const core_input_runtime = @import("../input/runtime.zig");
-const composer_stash = @import("../input/composer_stash.zig");
 const pasted_blocks = @import("../input/pasted_blocks.zig");
 const render_input = @import("../../ui/footer/render_input.zig");
 const interaction_state = @import("../../ui/footer/interaction_state.zig");
@@ -1726,10 +1725,9 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Closes every menu that holds the composer as its query, as Esc
-        /// would, and gives back the draft that `/effort`, the shortcut or
-        /// card model picker, or the agent list set aside, so a failed prompt
-        /// meets the person's real draft and never lands in a menu's query.
-        /// True when one closed.
+        /// would, and gives back the draft that `/effort` or the model picker
+        /// set aside, so a failed prompt meets the person's real draft and
+        /// never lands in a menu's query. True when one closed.
         fn giveBackBorrowedComposer(app: *App) bool {
             if (comptime !@hasDecl(@TypeOf(app.input_runtime), "cancelEffortMenu")) return false;
             var closed = app.input_runtime.cancelEffortMenu(app.alloc, "failed_prompt_restored");
@@ -1793,22 +1791,7 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("input", "model picker closed and its query cleared reason=failed_prompt_restored query_bytes={d}", .{app.input_runtime.edit_state.input.items.len});
             }
             if (app.input_runtime.restoreShortcutModelPickerDraft(app.alloc)) closed = true;
-            if (closeCardModelPicker(app)) closed = true;
-            if (comptime @hasField(App, "instances")) {
-                if (app_agents_runtime.Runtime(App).closeMenu(app)) closed = true;
-            }
             return closed;
-        }
-
-        fn closeCardModelPicker(app: *App) bool {
-            const has_target = (comptime @hasField(App, "model_choice_target")) and app.model_choice_target != null;
-            if (app.input_runtime.card_model_picker_draft == null and !has_target) return false;
-            app.input_runtime.inputResetState().clearCurrent(app.alloc);
-            pasted_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-            app.input_runtime.picker.clearModelPickerFlow();
-            app_agents_runtime.Runtime(App).settleModelChoiceTarget(app);
-            _ = app.input_runtime.restoreModelPickerDraft(app.alloc);
-            return true;
         }
 
         /// Replaces what the TUI showed of an answer attempt that restarts:
@@ -2590,7 +2573,6 @@ const FakeApp = struct {
     shell: FakeShell = .{},
     pacer: FakePacer = .{},
     subagents: FakeSubagents = .{},
-    model_choice_target: ?*anyopaque = null,
     should_exit: bool = false,
     frame_commits: usize = 0,
     transcript: std.ArrayList(u8) = .empty,
@@ -6804,94 +6786,4 @@ test "B1828 U5: restore_failed_prompt restores stashed draft over /usage and tra
     const trace = try io_mod.readFileToEnd(alloc, &file, 1024 * 1024);
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "event=restore_failed_prompt_skipped reason=composer_occupied") != null);
-}
-
-test "B1881 U1: restore_failed_prompt closes card model picker, restores draft, and clears model_choice_target" {
-    const alloc = std.testing.allocator;
-    // With a set-aside draft: restores the draft (occupied composer keeps it) and clears target.
-    {
-        var app = FakeApp.init(alloc);
-        defer app.deinit();
-
-        try app.input_runtime.textReplacementState().replace(alloc, "keep card draft");
-        app.input_runtime.stashModelPickerDraft();
-        app.model_choice_target = app.agent();
-        try app.input_runtime.textReplacementState().replace(alloc, "/model gpt");
-
-        try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("fix the bug") });
-        try tickNoop(&app);
-
-        try std.testing.expect(app.input_runtime.card_model_picker_draft == null);
-        try std.testing.expect(app.model_choice_target == null);
-        try std.testing.expectEqualStrings("keep card draft", app.input_runtime.edit_state.input.items);
-    }
-
-    // With an empty draft: clears query and model_choice_target, then restores the failed prompt.
-    {
-        var app = FakeApp.init(alloc);
-        defer app.deinit();
-
-        app.input_runtime.stashModelPickerDraft();
-        app.model_choice_target = app.agent();
-        try app.input_runtime.textReplacementState().replace(alloc, "/model gpt");
-
-        try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("fix the bug") });
-        try tickNoop(&app);
-
-        try std.testing.expect(app.input_runtime.card_model_picker_draft == null);
-        try std.testing.expect(app.model_choice_target == null);
-        try std.testing.expectEqualStrings("fix the bug", app.input_runtime.edit_state.input.items);
-    }
-}
-
-const AgentsMenuRestoreFakeApp = struct {
-    alloc: std.mem.Allocator,
-    input_runtime: InputRuntime = .{},
-    shell: FakeShell = .{},
-    agent_on_screen: ?*app_agents_runtime.ChildAgent = null,
-    instances: struct {
-        agents_menu: app_agents_runtime.AgentsMenu = .{},
-    } = .{},
-
-    fn deinit(self: *AgentsMenuRestoreFakeApp) void {
-        self.instances.agents_menu.deinit(self.alloc);
-        self.input_runtime.deinit(self.alloc);
-        self.shell.deinit(self.alloc);
-    }
-};
-
-test "B1881 U2: restore_failed_prompt closes agents menu and restores draft over search" {
-    const alloc = std.testing.allocator;
-    // With a set-aside draft "keep draft" and search "/pro": closes menu and restores "keep draft".
-    {
-        var app: AgentsMenuRestoreFakeApp = .{ .alloc = alloc };
-        defer app.deinit();
-
-        try app.input_runtime.textReplacementState().replace(alloc, "keep draft");
-        app.instances.agents_menu.draft = composer_stash.State.capture(app.input_runtime.composerStashView());
-        app.instances.agents_menu.open = true;
-        try app.input_runtime.textReplacementState().replace(alloc, "/pro");
-
-        try Runtime(AgentsMenuRestoreFakeApp).restoreFailedPrompt(&app, "fix the bug");
-
-        try std.testing.expect(!app.instances.agents_menu.open);
-        try std.testing.expect(app.instances.agents_menu.draft == null);
-        try std.testing.expectEqualStrings("keep draft", app.input_runtime.edit_state.input.items);
-    }
-
-    // With an empty set-aside draft and search "/pro": closes menu, drops search, and restores failed prompt.
-    {
-        var app: AgentsMenuRestoreFakeApp = .{ .alloc = alloc };
-        defer app.deinit();
-
-        app.instances.agents_menu.draft = composer_stash.State.capture(app.input_runtime.composerStashView());
-        app.instances.agents_menu.open = true;
-        try app.input_runtime.textReplacementState().replace(alloc, "/pro");
-
-        try Runtime(AgentsMenuRestoreFakeApp).restoreFailedPrompt(&app, "fix the bug");
-
-        try std.testing.expect(!app.instances.agents_menu.open);
-        try std.testing.expect(app.instances.agents_menu.draft == null);
-        try std.testing.expectEqualStrings("fix the bug", app.input_runtime.edit_state.input.items);
-    }
 }
