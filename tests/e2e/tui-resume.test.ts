@@ -5915,6 +5915,83 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "a session folder resumes its session, and a folder outside the profile exits two",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-resume-folder-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const outside = join(root, "outside", "session-789");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(home);
+    mkdirSync(workspace);
+    mkdirSync(outside, { recursive: true });
+    const workspaceRoot = realpathSync(workspace);
+    let active: TmuxSession | null = null;
+    const gateways: Array<ReturnType<typeof startFakeGateway>> = [];
+
+    try {
+      const savedMarker = "folder resume saved history";
+      const savedGateway = startFakeGateway([fakeGatewayFinalText(savedMarker)]);
+      gateways.push(savedGateway);
+      writeFileSync(stderrPath, "");
+      active = await TmuxSession.create({
+        cmd: FX_BIN,
+        cwd: workspaceRoot,
+        env: gatewayEnv(home, savedGateway),
+        stderrPath,
+        width: 100,
+        height: 32,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("Save a turn for folder resume.");
+      await active.waitForText(savedMarker, TIMEOUT);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+
+      const sessionId = sessionIdFromHome(home);
+      const folder = sessionDir(home, sessionId);
+      const invocations = [["--resume", folder], ["session", "resume", folder]];
+      for (const [index, args] of invocations.entries()) {
+        const followUp = `folder follow-up ${index}`;
+        const gateway = startFakeGateway([fakeGatewayFinalText(followUp)]);
+        gateways.push(gateway);
+        writeFileSync(stderrPath, "");
+        active = await TmuxSession.create({
+          cmd: `${FX_BIN} ${args.map(shellQuote).join(" ")}`,
+          cwd: workspaceRoot,
+          env: gatewayEnv(home, gateway),
+          stderrPath,
+        });
+        await active.waitForComposer(TIMEOUT);
+        expect(await waitForScrollback(active, savedMarker)).toContain(savedMarker);
+        await active.sendText(`Continue folder ${index}.`);
+        await active.waitForText(followUp, TIMEOUT);
+        expect(sessionIdFromHome(home)).toBe(sessionId);
+        await active.sendText("/quit");
+        expect(await active.waitForSessionEnd()).toBe(true);
+        await active.kill();
+        active = null;
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      }
+
+      for (const args of [["--resume", outside], ["session", "resume", outside]]) {
+        const refused = await runFx(args, { cwd: workspaceRoot, env: { HOME: home } });
+        expect(refused.code).toBe(2);
+        expect(refused.stdout).toBe("");
+        expect(refused.stderr).toBe(`fx: ${outside} is not a session folder in this profile\n`);
+      }
+    } finally {
+      if (active) await active.kill();
+      for (const gateway of gateways) gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
   "interactive resume aliases restore history and return to a live composer",
   async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-resume-")));
@@ -8089,6 +8166,21 @@ test.skipIf(!tmuxAvailable())(
       // report in the second.
       expect(tapesShowed([tapeBefore], ["update ready · restarts when the turn stops · ctrl+g cancel · esc esc stop turn · /quit skip"], join(frames, "before"))).toEqual(["update ready · restarts when the turn stops · ctrl+g cancel · esc esc stop turn · /quit skip"]);
       expect(tapesShowed([tapeAfter], ["MAIN_SAW_REPORT"], join(frames, "after"))).toEqual(["MAIN_SAW_REPORT"]);
+      // Program status: while the restart waits, the root record and solo's
+      // own record say working; the first process clears every record as it
+      // exits, and the new build leaves no subagent record behind.
+      const statusOf = (tape: string) =>
+        [...Buffer.concat(readTapeFrames(tape, { ignoreTruncatedTail: true }).filter((frame) => frame.kind === 1).map((frame) => frame.payload))
+          .toString("latin1").matchAll(/\x1b\]7501;([^\x1b]*)\x1b\\/g)]
+          .map((match) => match[1]!.replace(/:title=[^:]*/, "").replace(/:msg=.*$/, ""));
+      const before = statusOf(tapeBefore);
+      expect(before.at(-1)).toBe("state=clear");
+      expect(before.slice(0, -1).filter((report) => !report.includes(":id=")).at(-1)).toBe("state=working:app=fx");
+      expect(before.some((report) => /^state=working:id=subagent\/[A-Za-z0-9_-]+:app=fx$/.test(report))).toBe(true);
+      const after = statusOf(tapeAfter);
+      const lastOfEachRecord = new Map(after.filter((report) => report.includes(":id=")).map((report) => [/id=([^:]+)/.exec(report)![1], report]));
+      for (const report of lastOfEachRecord.values()) expect(report).toMatch(/^state=clear:id=/);
+      expect(after.at(-1)).toBe("state=clear");
       await active.kill();
       active = null;
     } finally {
@@ -9491,7 +9583,7 @@ test.skipIf(!tmuxAvailable())(
         250,
       );
       expect(relaunched()).toBe(false);
-      expect(await active.capturePane()).not.toContain("fx restarts for the update");
+      expect(await active.capturePane()).not.toContain("update ready · restarts when the turn stops");
 
       const version = (await runFx(["--version"])).stdout.trim();
       releaseTurn();

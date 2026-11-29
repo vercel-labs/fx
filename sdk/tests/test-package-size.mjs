@@ -17,6 +17,10 @@
 // switches as constants (libfx_kernel in build.zig), so the branches that
 // hold that text are not compiled in.
 //
+// It also checks that they leave out fx's own MCP engine, since libfx hosts
+// get MCP through sdk/mcp.js, and the TLS client that engine needs; the
+// addon's model requests go through the host's fetch.
+//
 //   node sdk/tests/test-package-size.mjs <libfx.tgz> --native-dir <dir> [--print]
 //
 // --print prints the measured sizes as budgets JSON instead of checking them.
@@ -44,6 +48,18 @@ for (const { text, source } of fullKernelOnly) {
   assert.ok(code.includes(text), `${source} no longer contains "${text}"; use other text that only the full kernel uses`);
 }
 const withFullKernel = [];
+// A text with a source must still be in that file, as above. The TLS text is
+// the label of the TLS 1.3 key schedule in Zig's standard library.
+const leftOutOfLibfx = [
+  { text: "Mcp-Session-Id", source: "src/mcp/protocol/http_headers.zig" },
+  { text: "c hs traffic", source: null },
+];
+for (const { text, source } of leftOutOfLibfx) {
+  if (!source) continue;
+  const code = await readFile(new URL(`../../${source}`, import.meta.url), "utf8");
+  assert.ok(code.includes(text), `${source} no longer contains "${text}"; use other text from that area`);
+}
+const withLeftOut = [];
 
 async function unpackedBytes(dir) {
   let total = 0;
@@ -73,6 +89,7 @@ try {
   }
   const coreWasm = await readFile(join(libfx.dir, "fx-core.wasm"));
   for (const { text } of fullKernelOnly) if (coreWasm.includes(text)) withFullKernel.push(`fx-core.wasm: "${text}"`);
+  for (const { text } of leftOutOfLibfx) if (coreWasm.includes(text)) withLeftOut.push(`fx-core.wasm: "${text}"`);
 } finally {
   await rm(libfx.dir, { recursive: true, force: true });
 }
@@ -114,6 +131,7 @@ for (const [name, path] of Object.entries(nativeTarballs(nativeDir))) {
   if (frames < 1000) miscompiled.push(`${name}: only ${frames} functions set up a frame record`);
   for (const text of toolDescriptions) if (addon.includes(text)) withTools.push(`${name}: "${text}"`);
   for (const { text } of fullKernelOnly) if (addon.includes(text)) withFullKernel.push(`${name}: "${text}"`);
+  for (const { text } of leftOutOfLibfx) if (addon.includes(text)) withLeftOut.push(`${name}: "${text}"`);
   if (addon.includes("FX_TRACE_SCOPES")) withTrace.push(name);
   await rm(platform.dir, { recursive: true, force: true });
 }
@@ -121,6 +139,7 @@ assert.deepEqual(miscompiled, [], `a native addon was built with the wrong code 
 assert.deepEqual(withTrace, [], `a native addon contains the trace log's environment settings; build it with trace_log false:\n${withTrace.join("\n")}`);
 assert.deepEqual(withTools, [], `a native addon contains fx's built-in tools; build it with builtin_tools false:\n${withTools.join("\n")}`);
 assert.deepEqual(withFullKernel, [], `libfx holds code that only the full ACP kernel runs; build it with libfx_kernel true:\n${withFullKernel.join("\n")}`);
+assert.deepEqual(withLeftOut, [], `libfx holds fx's own MCP engine or TLS client, which it never runs; gate them on the libfx kernel:\n${withLeftOut.join("\n")}`);
 
 if (process.argv.includes("--print")) {
   console.log(JSON.stringify(measured, null, 2));
