@@ -2342,7 +2342,7 @@ test "app_upgrade_runtime ctrl+g waits for idle while main_agent has pending ima
     try std.testing.expect(app.should_exit);
 }
 
-test "app_upgrade_runtime ctrl+g refuses while another instance keeps an off-screen draft" {
+test "app_upgrade_runtime ctrl+g waits for idle while another instance keeps an off-screen draft" {
     const alloc = std.testing.allocator;
     var app = TestApp{ .alloc = alloc };
     defer app.deinit();
@@ -2351,28 +2351,43 @@ test "app_upgrade_runtime ctrl+g refuses while another instance keeps an off-scr
     child.screen.draft = try captureStashText(alloc, "off-screen draft");
     try app.child_agents.append(alloc, &child);
 
+    // Ctrl+G never refuses: the draft holds the restart until it is cleared.
     var deps_state = TestDepsState{};
     const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, agents.screenAgentOf(&app), deps_state.deps());
-    try std.testing.expectEqual(ApplyOutcome.unavailable, outcome);
-    try std.testing.expectEqualStrings("submit or clear the prompt on another screen before updating", app.notices.items);
-    try std.testing.expectEqual(@as(usize, 0), deps_state.path_count);
+    try std.testing.expectEqual(ApplyOutcome.waiting, outcome);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.when_idle, app.upgrader.restart);
+    try std.testing.expectEqualStrings(restart_when_idle_notice, app.notices.items);
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expect(!app.should_exit);
+
+    child.screen.draft.deinit(alloc);
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expect(app.should_exit);
 }
 
-test "app_upgrade_runtime ctrl+g refuses while input_runtime keeps a stashed draft" {
+test "app_upgrade_runtime ctrl+g waits for idle while input_runtime keeps a stashed draft" {
     const alloc = std.testing.allocator;
     var app = TestApp{ .alloc = alloc };
     defer app.deinit();
     app.upgrader.state = .ready;
     app.input_runtime.usage_draft = try captureStashText(alloc, "usage stashed draft");
 
+    // Ctrl+G never refuses: the stashed draft holds the restart until it is cleared.
     var deps_state = TestDepsState{};
     const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, agents.screenAgentOf(&app), deps_state.deps());
-    try std.testing.expectEqual(ApplyOutcome.unavailable, outcome);
-    try std.testing.expectEqualStrings("submit or clear the prompt on another screen before updating", app.notices.items);
-    try std.testing.expectEqual(@as(usize, 0), deps_state.path_count);
+    try std.testing.expectEqual(ApplyOutcome.waiting, outcome);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.when_idle, app.upgrader.restart);
+    try std.testing.expectEqualStrings(restart_when_idle_notice, app.notices.items);
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expect(!app.should_exit);
+
+    if (app.input_runtime.usage_draft) |*draft| draft.deinit(alloc);
+    app.input_runtime.usage_draft = null;
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expect(app.should_exit);
 }
 
-test "app_upgrade_runtime ctrl+g refuses while a child agent has pending images" {
+test "app_upgrade_runtime ctrl+g waits for idle while a child agent has pending images" {
     const alloc = std.testing.allocator;
     var app = TestApp{ .alloc = alloc };
     defer app.deinit();
@@ -2381,11 +2396,18 @@ test "app_upgrade_runtime ctrl+g refuses while a child agent has pending images"
     try child.agent.pending_images.append(alloc, 1);
     try app.child_agents.append(alloc, &child);
 
+    // Ctrl+G never refuses: the images hold the restart until they are cleared.
     var deps_state = TestDepsState{};
     const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, agents.screenAgentOf(&app), deps_state.deps());
-    try std.testing.expectEqual(ApplyOutcome.unavailable, outcome);
-    try std.testing.expectEqualStrings("submit or clear pending images before updating", app.notices.items);
-    try std.testing.expectEqual(@as(usize, 0), deps_state.path_count);
+    try std.testing.expectEqual(ApplyOutcome.waiting, outcome);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.when_idle, app.upgrader.restart);
+    try std.testing.expectEqualStrings(restart_when_idle_notice, app.notices.items);
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expect(!app.should_exit);
+
+    child.agent.pending_images.clearRetainingCapacity();
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expect(app.should_exit);
 }
 
 test "app_upgrade_runtime lets a prompt sent while the restart waits go on, and restarts at the next idle moment" {

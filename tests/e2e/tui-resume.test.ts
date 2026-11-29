@@ -10175,7 +10175,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "upgrade ctrl-g holds while another instance keeps a text draft in its composer",
+  "upgrade ctrl-g waits for idle while another instance keeps a text draft in its composer",
   async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-upgrade-ctrl-g-offscreen-draft-")));
     const home = join(root, "home");
@@ -10219,9 +10219,9 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("Enter");
       await active.waitForPane((pane) => !pane.includes("enter switch") && !pane.includes("keep this draft"), TIMEOUT);
 
-      // Ctrl+G on instance 2 must refuse instead of dropping instance 1's draft.
+      // Ctrl+G on instance 2 waits for idle instead of dropping instance 1's draft.
       await active.sendHexBytes(["07"]);
-      await active.waitForText("submit or clear the prompt on another screen before updating", TIMEOUT);
+      await active.waitForText("update ready · restarts when idle · ctrl+g cancel · /quit skip", TIMEOUT);
       expect(relaunched()).toBe(false);
 
       // Switch back to instance 1 and confirm the draft text is intact.
@@ -10230,10 +10230,15 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("Up");
       await active.sendKeys("Enter");
       await active.waitForPane((pane) => !pane.includes("enter switch") && pane.includes("keep this draft"), TIMEOUT);
+      expect(relaunched()).toBe(false);
 
-      // Clear the intact draft so /quit runs as a slash command rather than submitting text.
+      // Clearing the draft leaves nothing waiting, so the restart proceeds.
+      const version = (await runFx(["--version"])).stdout.trim();
       await active.sendKeys(Array.from({ length: "keep this draft".length }, () => "BSpace").join(" "));
-      await active.waitForPane((pane) => !pane.includes("keep this draft"), TIMEOUT);
+      await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
+      expect(relaunched()).toBe(true);
+
+      await active.waitForComposer(TIMEOUT);
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd()).toBe(true);
       await active.kill();
