@@ -6436,7 +6436,8 @@ fn appendCommandBlockAtEntry(
         false;
     const has_full_in_memory = !block.retention_overflow and
         !block.tail_trimmed and
-        block.lines.items.len >= block.total_lines;
+        block.lines.items.len >= block.total_lines and
+        block.lines.items.len > 0;
     const stored_terminal_source = if (detail) |command_detail|
         if (!active_partial) terminalStoredCommandSource(command_detail) else null
     else
@@ -6947,7 +6948,8 @@ fn appendDetailContent(
             detail.command_artifact_handle == null;
         break :blk no_stored_command_replay and
             !block.retention_overflow and
-            block.lines.items.len >= block.total_lines;
+            block.lines.items.len >= block.total_lines and
+            block.lines.items.len > 0;
     } else false;
     const stored_result = if (deferred_command_source or retained_complete_command_block)
         null
@@ -7065,7 +7067,7 @@ fn appendDetailContent(
         }
         ends_with_newline = true;
     }
-    if (!deferred_command_source and stored_result == null and detail.result == null and !active_partial) {
+    if (!deferred_command_source and stored_result == null and detail.result == null and !active_partial and !retained_complete_command_block) {
         if (command_block_index) |block_index| {
             ends_with_newline = try appendCommandBlock(
                 &out.writer,
@@ -7241,4 +7243,135 @@ test "containsIgnoringSgr matches arguments inside styled tool headings" {
     try std.testing.expect(!containsIgnoringSgr("Sent input to python3", "y"));
     try std.testing.expect(containsIgnoringSgr("Read src/foo.zig:1-10", "src/foo.zig"));
     try std.testing.expect(containsIgnoringSgr("Sent y then python3", "y"));
+}
+
+test "retained complete command block renders output once when detail.result is null" {
+    const alloc = std.testing.allocator;
+    const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
+        .id = 1,
+        .created_at_ms = 0,
+        .bytes = @constCast("● Ran command\n"),
+        .class = .tool_status,
+    } }};
+    var blocks = [_]command_output_runtime.CommandOutputBlock{.{ .entry_id = 2 }};
+    defer blocks[0].deinit(alloc);
+    try blocks[0].lines.append(alloc, .{
+        .stream = .stdout,
+        .text = try alloc.dupe(u8, "DEDUP_CMD_LINE_0"),
+        .record_ordinal = 0,
+    });
+    try blocks[0].lines.append(alloc, .{
+        .stream = .stdout,
+        .text = try alloc.dupe(u8, "DEDUP_CMD_LINE_1"),
+        .record_ordinal = 1,
+    });
+    blocks[0].total_lines = 2;
+
+    var details = [_]ToolDetailRecord{.{
+        .entry_id = 1,
+        .tool_name = try alloc.dupe(u8, "shell"),
+        .result = null,
+        .command_output_replay = .unavailable,
+        .command_output_entry_id = 2,
+        .outcome = .completed,
+    }};
+    defer details[0].deinit(alloc);
+
+    var projection = try buildProjection(
+        alloc,
+        &entries,
+        &details,
+        &blocks,
+        .{ .system_notice_label_style = "", .system_notice_text_style = "", .reset_style = "", .dim_style = "", .red_style = "" },
+        80,
+        null,
+    );
+    defer projection.deinit(alloc);
+    const source = try renderProjectionViewportSource(alloc, &projection, null, 80, 20, 0);
+    defer alloc.free(source);
+
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "DEDUP_CMD_LINE_0"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "DEDUP_CMD_LINE_1"));
+}
+
+test "zero-line command output block preserves detail.result and unavailable replay notice in Ctrl+O" {
+    const alloc = std.testing.allocator;
+    const styles: transcript_blocks.Styles = .{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+
+    // Case A: split/non-deferred 0-line block still renders detail.result.
+    {
+        const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
+            .id = 1,
+            .created_at_ms = 0,
+            .bytes = @constCast("● Ran command\n"),
+            .class = .tool_status,
+        } }};
+        var blocks = [_]command_output_runtime.CommandOutputBlock{.{
+            .entry_id = 2,
+            .total_lines = 0,
+        }};
+        defer blocks[0].deinit(alloc);
+        var details = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .tool_name = try alloc.dupe(u8, "shell"),
+            .result = try alloc.dupe(u8, "exit_code=1\n<stderr>\nZERO_LINE_IMPORTANT_ERROR\n</stderr>\n"),
+            .command_output_replay = null,
+            .command_output_entry_id = 2,
+            .outcome = .failed,
+        }};
+        defer details[0].deinit(alloc);
+
+        var projection = try buildProjection(alloc, &entries, &details, &blocks, styles, 80, null);
+        defer projection.deinit(alloc);
+        const source = try renderProjectionViewportSource(alloc, &projection, null, 80, 20, 0);
+        defer alloc.free(source);
+
+        try std.testing.expect(std.mem.find(u8, source, "ZERO_LINE_IMPORTANT_ERROR") != null);
+    }
+
+    // Case B: deferred 0-line block with unavailable replay keeps the unavailable notice.
+    {
+        const entries = [_]transcript_blocks.TranscriptEntry{
+            .{ .raw_bytes = .{
+                .id = 1,
+                .created_at_ms = 0,
+                .bytes = @constCast("● Ran command\n"),
+                .class = .tool_status,
+            } },
+            .{ .raw_bytes = .{
+                .id = 2,
+                .created_at_ms = 0,
+                .bytes = @constCast("│ placeholder\n"),
+                .class = .command_output,
+            } },
+        };
+        var blocks = [_]command_output_runtime.CommandOutputBlock{.{
+            .entry_id = 2,
+            .total_lines = 0,
+        }};
+        defer blocks[0].deinit(alloc);
+        var details = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .tool_name = try alloc.dupe(u8, "shell"),
+            .result = try alloc.dupe(u8, "exit_code=1\n<stderr>\nZERO_LINE_UNAVAILABLE_ERR\n</stderr>\n"),
+            .result_handle = try alloc.dupe(u8, "missing-result.txt"),
+            .command_output_replay = .unavailable,
+            .command_output_entry_id = 2,
+            .outcome = .failed,
+        }};
+        defer details[0].deinit(alloc);
+
+        var projection = try buildProjection(alloc, &entries, &details, &blocks, styles, 80, null);
+        defer projection.deinit(alloc);
+        const source = try renderProjectionViewportSource(alloc, &projection, null, 80, 20, 0);
+        defer alloc.free(source);
+
+        try std.testing.expect(std.mem.find(u8, source, "… full output unavailable") != null);
+    }
 }
