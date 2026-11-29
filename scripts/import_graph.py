@@ -22,7 +22,10 @@ or holds a .zig name that is not a regular file (a symlink, pipe, or device),
 and exits 2 and names it, before it reads any file: the compiler follows a
 symlink, so skipping one could hide an edge, and following one could read
 outside the tree. A name that does not end in .zig is never read, so the
-reader lets it be, also when it is a symlink.
+reader lets it be, also when it is a symlink. It also exits 2 and names the
+folder or file when a folder under src/ cannot be read or searched, or a .zig
+file cannot be read: an edge could hide in either, and a folder that cannot
+be searched shows its names but not which of them are symlinked folders.
 
 The walk stops at the CLI side, so an engine file that libfx reaches only
 through a CLI file is not walked, and cutting a crossing removes everything
