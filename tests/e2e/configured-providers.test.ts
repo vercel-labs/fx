@@ -2028,13 +2028,9 @@ describe("custom connection command auth", () => {
       connection(f).auth = { type: "command", command: [helper] };
       f.save();
 
-      const cleanEnv: Record<string, string> = {};
-      for (const [key, value] of Object.entries({ ...process.env, ...f.env })) {
-        if (value !== undefined) cleanEnv[key] = value;
-      }
       const child = Bun.spawn([FX_BIN, "ask", "--no-save", "hello"], {
         cwd: f.workspace,
-        env: cleanEnv,
+        env: fxChildEnv(f.env),
         stdin: "ignore",
         stdout: "pipe",
         stderr: "pipe",
