@@ -8470,6 +8470,7 @@ test.skipIf(!tmuxAvailable())(
 
     let active: TmuxSession | null = null;
     let secondAnswer = "";
+    let secondRuns = 0;
     const userAsked = signal();
     const secondRan = signal();
     let releaseUser = () => {};
@@ -8477,6 +8478,7 @@ test.skipIf(!tmuxAvailable())(
     const gateway = startDynamicFakeGateway(async (body) => {
       if (isSoloSubagentRequest(body)) {
         if (body.includes("SOLO_SECOND")) {
+          secondRuns += 1;
           secondRan.fire();
           return fakeGatewayFinalText("SOLO_SECOND_DONE");
         }
@@ -8562,6 +8564,8 @@ test.skipIf(!tmuxAvailable())(
       expect(relaunched()).toBe(false);
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd()).toBe(true);
+      // The message ran once in the whole session: never dropped, never twice.
+      expect(secondRuns).toBe(1);
       await active.kill();
       active = null;
     } finally {
