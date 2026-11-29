@@ -818,6 +818,44 @@ pub const Tracker = struct {
         return true;
     }
 
+    /// Drops tracked descendants that have exited or whose PID was reused.
+    /// Keeps entries that temporarily cannot be read so cleanup still tries to
+    /// signal them.
+    pub fn pruneExited(self: *Tracker) void {
+        _ = self.compactTrackedProcesses(false);
+    }
+
+    fn compactTrackedProcesses(
+        self: *Tracker,
+        comptime sample_activity: bool,
+    ) ActivitySample {
+        var total: ActivitySample = .{};
+        var write_index: usize = 0;
+        for (self.processes.items) |process| {
+            const result = if (sample_activity)
+                sampleTrackedProcessActivity(self.alloc, process)
+            else
+                checkTrackedProcessAlive(self.alloc, process);
+            switch (result) {
+                .alive => |sample| {
+                    if (sample_activity) {
+                        total.cpu_time +|= sample.cpu_time;
+                        total.write_bytes +|= sample.write_bytes;
+                    }
+                    self.processes.items[write_index] = process;
+                    write_index += 1;
+                },
+                .keep_on_error => {
+                    self.processes.items[write_index] = process;
+                    write_index += 1;
+                },
+                .gone => {},
+            }
+        }
+        self.processes.items.len = write_index;
+        return total;
+    }
+
     /// Samples total CPU time and write bytes across `root_pid` (when
     /// `include_root` is true) and all tracked descendants. Read errors for a
     /// process count as zero activity and never fail the caller.
@@ -843,23 +881,9 @@ pub const Tracker = struct {
                 }
             }
         }
-        var write_index: usize = 0;
-        for (self.processes.items) |process| {
-            switch (sampleTrackedProcessActivity(self.alloc, process)) {
-                .alive => |sample| {
-                    total.cpu_time +|= sample.cpu_time;
-                    total.write_bytes +|= sample.write_bytes;
-                    self.processes.items[write_index] = process;
-                    write_index += 1;
-                },
-                .keep_on_error => {
-                    self.processes.items[write_index] = process;
-                    write_index += 1;
-                },
-                .gone => {},
-            }
-        }
-        self.processes.items.len = write_index;
+        const children = self.compactTrackedProcesses(true);
+        total.cpu_time +|= children.cpu_time;
+        total.write_bytes +|= children.write_bytes;
         return total;
     }
 
@@ -2507,6 +2531,18 @@ const TrackedActivityResult = union(enum) {
     gone,
 };
 
+fn checkTrackedProcessAlive(
+    alloc: Allocator,
+    process: TrackedProcess,
+) TrackedActivityResult {
+    const snapshot = captureSnapshot(alloc, process.pid) catch |err| switch (err) {
+        error.ProcessNotFound => return .gone,
+        else => return .keep_on_error,
+    };
+    if (!process.identity.eql(snapshot.identity) or !snapshotIsAlive(snapshot)) return .gone;
+    return .{ .alive = .{} };
+}
+
 fn sampleTrackedProcessActivity(
     alloc: Allocator,
     process: TrackedProcess,
@@ -2528,7 +2564,8 @@ fn sampleLinuxTrackedActivity(
         error.ProcessNotFound => return .gone,
         else => return .keep_on_error,
     };
-    if (!snapshot.identity.eql(expected_identity) or !snapshotIsAlive(snapshot)) return .gone;
+    // Unreaped zombies keep their CPU in /proc/<pid>/stat until wait() folds it into parent cutime/cstime.
+    if (!snapshot.identity.eql(expected_identity)) return .gone;
     return .{ .alive = .{
         .cpu_time = snapshot.cpu_time,
         .write_bytes = readLinuxProcIoWriteBytes(alloc, pid),
@@ -3247,4 +3284,99 @@ test "Tracker prunes exited short-lived children across sampleActivity calls whi
     try std.testing.expect(tracker.root != null);
     try std.testing.expectEqual(parent.id.?, tracker.root.?.pid);
     try std.testing.expectEqual(@as(usize, 0), tracker.processes.items.len);
+}
+
+test "Linux sampleActivity keeps unreaped zombie child CPU with a busy sibling" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const script =
+        \\import os, signal, sys, time
+        \\r1, w1 = os.pipe()
+        \\r2, w2 = os.pipe()
+        \\p1 = os.fork()
+        \\if p1 == 0:
+        \\    os.close(w1); os.close(r2)
+        \\    x = 0
+        \\    t0 = time.process_time()
+        \\    while time.process_time() - t0 < 0.15:
+        \\        x = (x + 1) & 0xFFFF
+        \\    os.write(w2, b"1")
+        \\    os.read(r1, 1)
+        \\    os._exit(0)
+        \\os.close(r1); os.close(w2)
+        \\p2 = os.fork()
+        \\if p2 == 0:
+        \\    os.close(w1); os.close(r2)
+        \\    signal.alarm(30)
+        \\    while True:
+        \\        pass
+        \\os.read(r2, 1)
+        \\sys.stdout.write(f"{p1} {p2}\n")
+        \\sys.stdout.flush()
+        \\sys.stdin.readline()
+        \\os.write(w1, b"x")
+        \\while True:
+        \\    with open(f"/proc/{p1}/stat") as f:
+        \\        st = f.read().rsplit(")", 1)[1].split()[0]
+        \\    if st == "Z":
+        \\        break
+        \\sys.stdout.write("Z\n")
+        \\sys.stdout.flush()
+        \\sys.stdin.readline()
+        \\os.waitpid(p1, 0)
+        \\sys.stdout.write("R\n")
+        \\sys.stdout.flush()
+        \\sys.stdin.readline()
+    ;
+    var parent = try std.process.spawn(io, .{
+        .argv = &.{ "python3", "-c", script },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    var tracker = try Tracker.init(alloc);
+    defer tracker.deinit();
+    defer {
+        if (parent.stdin) |in_pipe| {
+            in_pipe.close(io);
+            parent.stdin = null;
+        }
+        _ = tracker.signalAll(std.posix.SIG.KILL);
+        _ = parent.kill(io);
+    }
+
+    var line_buf: [64]u8 = undefined;
+    var filled: usize = 0;
+    while (filled < line_buf.len) {
+        const n = try parent.stdout.?.readStreaming(io, &.{line_buf[filled .. filled + 1]});
+        if (n == 0) return error.TestUnexpectedResult;
+        filled += 1;
+        if (line_buf[filled - 1] == '\n') break;
+    }
+    var parts = std.mem.tokenizeAny(u8, line_buf[0..filled], " \r\n");
+    const p1_pid = try std.fmt.parseInt(std.posix.pid_t, parts.next().?, 10);
+    _ = try std.fmt.parseInt(std.posix.pid_t, parts.next().?, 10);
+
+    const s1 = tracker.sampleActivity(parent.id.?, true);
+    try std.testing.expect(s1.cpu_time > 0);
+
+    try parent.stdin.?.writeStreamingAll(io, "\n");
+    var marker: [2]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 2), try parent.stdout.?.readStreaming(io, &.{&marker}));
+    try std.testing.expectEqualStrings("Z\n", &marker);
+    try std.testing.expect(!try processIsAlive(alloc, p1_pid));
+
+    const s2 = tracker.sampleActivity(parent.id.?, true);
+    try std.testing.expect(s2.cpu_time >= s1.cpu_time);
+
+    try parent.stdin.?.writeStreamingAll(io, "\n");
+    try std.testing.expectEqual(@as(usize, 2), try parent.stdout.?.readStreaming(io, &.{&marker}));
+    try std.testing.expectEqualStrings("R\n", &marker);
+
+    const s3 = tracker.sampleActivity(parent.id.?, true);
+    try std.testing.expect(s3.cpu_time >= s2.cpu_time);
+    for (tracker.processes.items) |proc| {
+        try std.testing.expect(proc.pid != p1_pid);
+    }
 }
