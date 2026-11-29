@@ -1096,9 +1096,10 @@ pub fn Runtime(comptime App: type) type {
                     }
                     _ = cancelEffortMenu(app, "agent_list_opened");
                     dismissActiveMenusThenRedraw(app, screen_agent);
-                    // The list sets the draft aside itself, so the model
-                    // picker's goes back to the composer first.
-                    restoreModelPickerDraft(app);
+                    // The list sets the draft aside itself, so the draft a
+                    // Ctrl+P or a card's model picker holds goes back to the
+                    // composer first, and a card's picker drops its target.
+                    _ = exitModelPickerShortcutIfActive(app);
                     try app.openAgentsMenu();
                 }
                 return .done;
@@ -1792,7 +1793,8 @@ pub fn Runtime(comptime App: type) type {
 
         /// While the model picker borrows the composer, Ctrl+C and Ctrl+D back
         /// out of it and give the draft back, instead of freeing that draft's
-        /// pending images or quitting. This covers a Ctrl+P flow, including
+        /// pending images or quitting; Ctrl+X does too before the agent list
+        /// sets the draft aside. This covers a Ctrl+P flow, including
         /// its inline stages, and a card's "Change model", whose card comes
         /// back once the query is gone (`settleModelChoiceTarget`).
         fn exitModelPickerShortcutIfActive(app: *App) bool {
@@ -3173,15 +3175,20 @@ pub fn Runtime(comptime App: type) type {
                     }, true);
                 },
                 .selection => |selection| {
+                    // `selection.model` points into the composer, which is
+                    // cleared before the choice applies: the choice gives a
+                    // card's stashed draft back in its place.
+                    const model = try app.alloc.dupe(u8, selection.model);
+                    defer app.alloc.free(model);
+                    app.input_runtime.inputResetState().clearCurrent(app.alloc);
                     try session_commands.Commands(App).selectModelFromPicker(
                         app,
                         agent,
-                        selection.model,
+                        model,
                         selection.effort,
                         selection.fast_mode,
                         selection.ultrafast_mode,
                     );
-                    app.input_runtime.inputResetState().clearCurrent(app.alloc);
                 },
             }
             app.shell.render_requests.request(.footer);
@@ -10761,6 +10768,25 @@ test "app_input_runtime Enter on a query a card's model picker cannot match keep
     try std.testing.expect(app.last_command == null);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
     try std.testing.expect(app.input_runtime.card_model_picker_draft != null);
+}
+
+test "app_input_runtime Enter on a typed /model <id> <effort> in a card's model picker switches the model and gives the draft back" {
+    const alloc = std.testing.allocator;
+    const model = "openai/gpt-5";
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
+    app.setGatewayControls(model, &efforts, false);
+    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+    app.input_runtime.stashModelPickerDraft();
+    try app.input_runtime.textReplacementState().replace(alloc, "/model " ++ model ++ " high");
+
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+
+    try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
+    try std.testing.expectEqualStrings(model, app.selected_model.items);
+    try std.testing.expect(app.input_runtime.card_model_picker_draft == null);
+    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
 }
 
 test "app_input_runtime Esc over a card's model picker gives the draft back, so the next Enter submits it" {
