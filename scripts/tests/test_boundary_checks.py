@@ -78,8 +78,6 @@ class Tree:
         target.write_text(text, encoding="utf-8")
 
     def check(self, module: str) -> subprocess.CompletedProcess[str]:
-        # Tracked, as CI sees them: the compactor's check reads only tracked files.
-        self.git("add", "-A")
         script = REPO_ROOT / "scripts" / MODULES[module][0]
         return subprocess.run(
             ["bash", str(script)], cwd=self.root, env=self.env, capture_output=True, text=True, timeout=60, check=False
@@ -121,6 +119,14 @@ class BoundaryCheckTests(unittest.TestCase):
                 result = tree.check(module)
                 self.assertEqual(0, result.returncode, result.stderr)
 
+    def test_an_import_text_inside_a_string_is_not_an_import(self) -> None:
+        for module in MODULES:
+            with self.subTest(module=module):
+                tree = self.tree(f"string-{module}")
+                tree.write(f"src/core/{module}/plant.zig", 'const std = @import("std");\nconst same = std.mem.eql(u8, "@import(", ")");\n')
+                result = tree.check(module)
+                self.assertEqual(0, result.returncode, result.stderr)
+
     def test_an_import_past_the_door_over_several_lines_is_refused(self) -> None:
         for module, (_, door, _) in MODULES.items():
             with self.subTest(module=module):
@@ -159,6 +165,33 @@ class BoundaryCheckTests(unittest.TestCase):
                 tree.write(f"src/core/{module}/plant.zig", f'const out = @import("{FORBIDDEN_ESCAPED[module]}");\n')
                 decoded = FORBIDDEN_ESCAPED[module].replace("\\x75", "u").replace("\\x2e", ".")
                 self.assert_refused(tree.check(module), message, f'src/core/{module}/plant.zig:1:@import("{decoded}")')
+
+    def test_the_agents_check_reads_the_import_list_once(self) -> None:
+        tree = self.tree("once")
+        names = ("one", "two", "three")
+        for name in names:
+            tree.write(f"src/core/{name}.zig", 'const std = @import("std");\n')
+        tree.write("src/core/agents/plant.zig", "".join(f'const {name} = @import("../{name}.zig");\n' for name in names))
+        shim = self.root / "shim"
+        shim.mkdir()
+        runs = self.root / "runs.log"
+        (shim / "python3").write_text(
+            f'#!/bin/sh\ncase "$*" in *zig_imports.py*) echo run >> "{runs}" ;; esac\nexec "{sys.executable}" "$@"\n'
+        )
+        (shim / "python3").chmod(0o755)
+        tree.env["PATH"] = f"{shim}:{tree.env['PATH']}"
+        result = tree.check("agents")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(["run"], runs.read_text().split())
+
+    def test_each_check_stops_with_exit_2_when_the_import_list_fails(self) -> None:
+        tree = self.tree("symlink")
+        os.symlink(tree.root / "src/ui/render.zig", tree.root / "src/core/app/link.zig")
+        for module in MODULES:
+            with self.subTest(module=module):
+                result = tree.check(module)
+                self.assertEqual(2, result.returncode, result.stdout + result.stderr)
+                self.assertIn("not a regular file or folder (a symlink, pipe, or device): src/core/app/link.zig", result.stderr)
 
     def test_an_agent_import_of_a_file_that_imports_the_screen_over_several_lines_is_refused(self) -> None:
         tree = self.tree("one-step")
@@ -227,6 +260,36 @@ class ZigImportsTests(unittest.TestCase):
             ],
             result.stdout.splitlines(),
         )
+
+    def test_refuses_a_path_that_is_empty_missing_symlinked_or_outside_the_tree(self) -> None:
+        self.write("outside/sub/secret.zig", 'const secret = @import("secret.zig");\n')
+        self.write("work/src/a.zig", 'const std = @import("std");\n')
+        os.symlink(self.root / "outside", self.root / "work/linked")
+        work = self.root / "work"
+        outside_file = str(self.root / "outside/sub/secret.zig")
+        cases = {
+            "": "an empty path names no file or folder",
+            "missing/..": "missing/..: no such file or folder",
+            "linked/sub": "not a regular file or folder (a symlink, pipe, or device): linked",
+            "linked/sub/secret.zig": "not a regular file or folder (a symlink, pipe, or device): linked",
+            "../outside/sub": "../outside/sub: names a file or folder outside the tree",
+            "../outside/sub/secret.zig": "../outside/sub/secret.zig: names a file or folder outside the tree",
+            outside_file: f"{outside_file}: names a file or folder outside the tree",
+            "src/a.zig/..": "src/a.zig/..: src/a.zig is not a folder",
+            ".": ".: names no file or folder in the tree",
+        }
+        for path, message in cases.items():
+            with self.subTest(path=path):
+                result = list_imports(work, path)
+                self.assertEqual(2, result.returncode, result.stdout)
+                self.assertEqual("", result.stdout)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+        for path in ("src", "./src/", "src/../src/a.zig"):
+            with self.subTest(path=path):
+                result = list_imports(work, path)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual('src/a.zig:1:@import("std")\n', result.stdout)
 
     def test_refuses_what_it_cannot_read_or_show(self) -> None:
         self.write("src/outside/real.zig", "")

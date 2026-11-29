@@ -128,6 +128,13 @@ class ImportGraphTests(unittest.TestCase):
         )
         self.assertEqual(["a.zig", "b.zig", "c.zig", "d.zig", "e.zig"], list(import_targets(text)))
 
+    def test_an_import_text_inside_a_string_literal_is_not_a_call(self) -> None:
+        text = (
+            'const a = std.mem.eql(u8, "@import(", ")"); const b = @import("b.zig");\n'
+            'const c = "x @import(\\"no.zig\\")"; const d = \'"\'; const e = @import(\n    "e.zig",\n);\n'
+        )
+        self.assertEqual([(1, 1, "b.zig"), (2, 4, "e.zig")], [tuple(call) for call in reader.import_calls(text)])
+
     def test_char_literals_before_an_import(self) -> None:
         text = "\n".join(
             [
@@ -419,6 +426,30 @@ class ImportGraphTests(unittest.TestCase):
         self.assertTrue(result.stderr.endswith(": not a regular file or folder (a symlink, pipe, or device): src\n"), result.stderr)
         for name in ("leaked", "deeper", "also", "broken"):
             self.assertNotIn(name, result.stderr)
+
+    def test_a_folder_under_a_symlinked_folder_is_refused_before_any_walk(self) -> None:
+        write_tree(self.root, {"outside/sub/secret.zig": "", "repo/src/a.zig": ""})
+        os.symlink(self.root / "outside", self.root / "repo/linked")
+        repo = self.root / "repo"
+        walked = []
+        real_walk = os.walk
+
+        def counting_walk(top, *args, **kwargs):
+            walked.append(top)
+            return real_walk(top, *args, **kwargs)
+
+        cases = {
+            "linked/sub": "not a regular file or folder (a symlink, pipe, or device): linked",
+            "src/../linked/sub": "not a regular file or folder (a symlink, pipe, or device): linked",
+            "../outside/sub": "../outside/sub: names a file or folder outside the tree",
+            "src/..": "src/..: names no file or folder in the tree",
+        }
+        for top, message in cases.items():
+            with self.subTest(top=top), mock.patch.object(reader.os, "walk", counting_walk):
+                with self.assertRaises(reader.TreeError) as refused:
+                    reader.zig_files(repo, top)
+                self.assertEqual(message, str(refused.exception))
+        self.assertEqual([], walked)
 
     def test_a_symlinked_folder_is_refused(self) -> None:
         write_tree(self.root, {"outside/render.zig": "", "src/napi_core_main.zig": imports("linked/render.zig")})

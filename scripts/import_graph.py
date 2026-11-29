@@ -37,6 +37,7 @@ Usage:
 
 from __future__ import annotations
 
+import bisect
 import json
 import os
 import pathlib
@@ -98,6 +99,12 @@ def module_of(path: str) -> str | None:
 def code_text(line: str) -> str:
     """The line without its `//` comment or `\\\\` multiline string."""
     return LITERAL_OR_COMMENT.sub(r"\1", line)
+
+
+def literal_spans(line: str) -> tuple[list[int], list[int]]:
+    """The starts and the ends of the string and char literals in `line`."""
+    spans = [match.span(1) for match in LITERAL_OR_COMMENT.finditer(line) if match.group(1)]
+    return [start for start, _ in spans], [end for _, end in spans]
 
 
 def line_end(text: str, start: int) -> int:
@@ -173,6 +180,8 @@ def import_calls(text: str) -> Iterator[ImportCall]:
     # A comment, string, or char literal never spans lines in Zig, so only the
     # lines of an @import call need their comments dropped, once for each line.
     first, end, code = 0, -1, ""
+    literal_starts: list[int] = []
+    literal_ends: list[int] = []
     line, counted = 1, 0
     start = text.find("@import")
     while start >= 0:
@@ -180,9 +189,13 @@ def import_calls(text: str) -> Iterator[ImportCall]:
             first = text.rfind("\n", 0, start) + 1
             end = line_end(text, start)
             code = code_text(text[first:end])
+            literal_starts, literal_ends = literal_spans(text[first:end])
             line += text.count("\n", counted, first)
             counted = first
-        if code.startswith("@import", start - first):
+        # An @import inside a string, such as "@import(", is text, not a call.
+        literal = bisect.bisect_right(literal_starts, start - first) - 1
+        in_literal = literal >= 0 and start - first < literal_ends[literal]
+        if not in_literal and code.startswith("@import", start - first):
             call = read_call(text, code, start - first, end)
             path = string_text(call[0]) if call else None
             if path is not None:
@@ -213,14 +226,52 @@ class TreeError(Exception):
     """The tree holds something the reader refuses to read."""
 
 
+def checked_path(repo_root: pathlib.Path, path: str) -> tuple[str, int]:
+    """`path`, a path in `repo_root` as a caller gave it, with its `.` and `..`
+    resolved, and the mode of the file or folder it names. Each component is
+    checked with os.lstat before the next one, and before a `..` after it is
+    resolved, so a missing or symlinked component, or a path that leaves
+    `repo_root`, raises TreeError before anything under it is read."""
+    if not path:
+        raise TreeError("an empty path names no file or folder")
+    if posixpath.isabs(path):
+        raise TreeError(f"{path}: names a file or folder outside the tree")
+    parts = [part for part in path.split("/") if part not in ("", ".")]
+    kept: list[str] = []
+    mode = stat.S_IFDIR
+    for index, part in enumerate(parts):
+        if part == "..":
+            if not kept:
+                raise TreeError(f"{path}: names a file or folder outside the tree")
+            kept.pop()
+            mode = stat.S_IFDIR
+            continue
+        kept.append(part)
+        prefix = "/".join(kept)
+        try:
+            mode = os.lstat(repo_root / prefix).st_mode
+        except FileNotFoundError:
+            raise TreeError(f"{path}: no such file or folder") from None
+        except OSError as error:
+            raise TreeError(f"{path}: {error.strerror}") from None
+        if stat.S_ISLNK(mode):
+            raise TreeError(f"not a regular file or folder (a symlink, pipe, or device): {prefix}")
+        if index < len(parts) - 1 and not stat.S_ISDIR(mode):
+            raise TreeError(f"{path}: {prefix} is not a folder")
+    if not kept:
+        raise TreeError(f"{path}: names no file or folder in the tree")
+    return "/".join(kept), mode
+
+
 def zig_files(repo_root: pathlib.Path, top: str = "src") -> list[str]:
     """Every .zig file in the folder `top` of `repo_root`, by its path from
     `repo_root`. Raises TreeError for a symlink, or a .zig name that is not a
-    regular file, in it."""
-    # os.walk follows its own top even with followlinks=False, so a symlinked
-    # top is refused before the walk starts.
-    if (repo_root / top).is_symlink():
-        raise TreeError(f"not a regular file or folder (a symlink, pipe, or device): {top}")
+    regular file, in it or on the way to it."""
+    # os.walk follows its own top even with followlinks=False, so every
+    # component of top is checked before the walk starts.
+    top, mode = checked_path(repo_root, top)
+    if not stat.S_ISDIR(mode):
+        raise TreeError(f"{top}: not a folder")
     found: list[str] = []
     refused: list[str] = []
     for folder, folders, names in os.walk(repo_root / top):
