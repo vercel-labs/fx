@@ -1383,6 +1383,28 @@ test "scanSchemaSection reads a type name padded with tabs in its first cell" {
     );
 }
 
+test "scanSchemaSection fails with TooManyTypes on a row past its buffer and names that row" {
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"$defs\": {\"Alpha\": {}, \"Beta\": {}}}", .{});
+    defer parsed.deinit();
+    const defs = field(parsed.value, "$defs") orelse return error.TestUnexpectedResult;
+    var listed: [1][]const u8 = undefined;
+    var failure: SchemaFailure = .{};
+    try std.testing.expectError(
+        error.TooManyTypes,
+        scanSchemaSection("| `Alpha` | Meaning |\n| `Beta` | Meaning |\n", defs, &listed, &failure),
+    );
+    try std.testing.expectEqualStrings("Beta", failure.name);
+}
+
+test "scanSchemaSection fails with DefsNotObject when $defs is not an object, even with no rows" {
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"$defs\": []}", .{});
+    defer parsed.deinit();
+    const defs = field(parsed.value, "$defs") orelse return error.TestUnexpectedResult;
+    var listed: [4][]const u8 = undefined;
+    var failure: SchemaFailure = .{};
+    try std.testing.expectError(error.DefsNotObject, scanSchemaSection("", defs, &listed, &failure));
+}
+
 /// Returns the quoted values in the first column of the table in `doc` whose header row starts
 /// with `header`, without their backticks and quotes. It prints nothing: `tableValues` says why a read failed.
 fn scanTableValues(
