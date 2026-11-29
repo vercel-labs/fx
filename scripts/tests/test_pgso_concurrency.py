@@ -26,17 +26,17 @@ def concurrency(workflow: str) -> tuple[str, str]:
 
 def top_level_triggers(workflow: str) -> dict[str, str]:
     """Returns each trigger under `on:` with the text indented below it."""
-    # The block ends at the next top-level key; a comment at column 0 can sit
-    # inside it.
-    block = re.search(r"^on:\n(.*?)(?=^[A-Za-z_])", workflow, re.MULTILINE | re.DOTALL)
+    # The block ends at the next top-level key, quoted or not, or at the end
+    # of the file; a comment at column 0 can sit inside it.
+    block = re.search(r"^on:\n(.*?)(?=^[\"']?[A-Za-z_]|\Z)", workflow, re.MULTILINE | re.DOTALL)
     if block is None:
         raise AssertionError("the workflow has no on: block")
     triggers: dict[str, str] = {}
     current = None
     for line in block.group(1).splitlines(keepends=True):
-        key = re.match(r"^  ([a-z_]+):", line)
+        key = re.match(r"^  ([\"']?)([a-z_]+)\1:", line)
         if key:
-            current = key.group(1)
+            current = key.group(2)
             triggers[current] = ""
         elif current is not None and line.startswith("    "):
             triggers[current] += line
@@ -103,6 +103,12 @@ class PgsoConcurrencyTests(unittest.TestCase):
     def test_trigger_reader_reads_past_a_comment_in_the_on_block(self) -> None:
         workflow = "on:\n  workflow_dispatch:\n# extra trigger\n  pull_request:\n    paths: [x]\n\njobs:\n"
         self.assertEqual({"workflow_dispatch", "pull_request"}, set(top_level_triggers(workflow)))
+
+    def test_trigger_reader_reads_quoted_keys_and_an_on_block_at_the_end(self) -> None:
+        quoted = 'on:\n  "pull_request":\n    paths: [x]\n  workflow_dispatch:\n"jobs":\n'
+        self.assertEqual({"pull_request", "workflow_dispatch"}, set(top_level_triggers(quoted)))
+        last = "name: x\non:\n  schedule:\n    - cron: \"1 2 * * *\"\n# the end\n"
+        self.assertEqual({"schedule"}, set(top_level_triggers(last)))
 
     def test_each_platform_keeps_its_own_group(self) -> None:
         context = {"workflow": "Release", "ref": "refs/heads/main"}

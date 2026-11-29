@@ -122,7 +122,7 @@ def shell_job_problems(workflow: str) -> list[str]:
     # depth-1 checkout leaves out.
     if "uses: actions/checkout@v4" not in checkout:
         problems.append("the first step is not the checkout")
-    if not re.search(r"^          fetch-depth: 2$", checkout, re.MULTILINE):
+    if not re.search(r"^          fetch-depth: 2(?:\s+#.*)?$", checkout, re.MULTILINE):
         problems.append("the checkout does not set fetch-depth: 2")
     if "id: need" not in steps[1]:
         problems.append("the second step is not the need step")
@@ -284,6 +284,13 @@ class ShellBenchmarkFilterTests(unittest.TestCase):
         depth = workflow.index("fetch-depth: 2", start)
         broken = workflow[:depth] + "# fetch-depth: 2" + workflow[depth + len("fetch-depth: 2") :]
         self.assertIn("the checkout does not set fetch-depth: 2", shell_job_problems(broken))
+
+    def test_the_job_check_accepts_a_comment_after_fetch_depth(self) -> None:
+        workflow = BENCH_WORKFLOW.read_text(encoding="utf-8")
+        start = workflow.index("  shell-command-overhead:\n")
+        depth = workflow.index("fetch-depth: 2", start) + len("fetch-depth: 2")
+        commented = workflow[:depth] + "  # the merge commit's first parent" + workflow[depth:]
+        self.assertEqual([], shell_job_problems(commented))
 
     def test_a_git_failure_stops_the_step_without_a_decision(self) -> None:
         clone = self.root / "shallow"
