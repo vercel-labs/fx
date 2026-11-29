@@ -859,24 +859,55 @@ const boundary_tests = struct {
 
     /// Pure: returns the first import in `source` that crosses the boundary.
     /// A call may hold space, new lines, and `//` comments between its tokens,
-    /// as zig fmt writes a long one.
+    /// as zig fmt writes a long one. An `@import` in a `//` comment, a `\\`
+    /// line, or a string or char literal is text, not a call, as
+    /// scripts/import_graph.py reads it.
     fn firstViolation(source: []const u8) ?Violation {
         const builtin_name = "@import";
         var at: usize = 0;
-        while (std.mem.findPos(u8, source, at, builtin_name)) |start| {
-            at = start + builtin_name.len;
-            const open = skipSpace(source, at);
-            if (open == source.len or source[open] != '(') continue;
-            const quote = skipSpace(source, open + 1);
-            if (quote == source.len or source[quote] != '"') continue;
-            const name_start = quote + 1;
-            const name_end = std.mem.findScalarPos(u8, source, name_start, '"') orelse
-                return .{ .import = source[name_start..] };
-            const name = source[name_start..name_end];
-            if (!allowed(name)) return .{ .import = name };
-            at = name_end;
+        while (at < source.len) {
+            switch (source[at]) {
+                '/', '\\' => if (at + 1 < source.len and source[at + 1] == source[at]) {
+                    at = std.mem.findScalarPos(u8, source, at, '\n') orelse source.len;
+                    continue;
+                },
+                '"', '\'' => {
+                    at = literalEnd(source, at);
+                    continue;
+                },
+                '@' => if (std.mem.startsWith(u8, source[at..], builtin_name)) {
+                    at += builtin_name.len;
+                    const open = skipSpace(source, at);
+                    if (open == source.len or source[open] != '(') continue;
+                    const quote = skipSpace(source, open + 1);
+                    if (quote == source.len or source[quote] != '"') continue;
+                    const name_start = quote + 1;
+                    const name_end = std.mem.findScalarPos(u8, source, name_start, '"') orelse
+                        return .{ .import = source[name_start..] };
+                    const name = source[name_start..name_end];
+                    if (!allowed(name)) return .{ .import = name };
+                    at = name_end + 1;
+                    continue;
+                },
+                else => {},
+            }
+            at += 1;
         }
         return null;
+    }
+
+    /// The index just past the string or char literal that starts at `start`,
+    /// or of the new line that ends it when it has no closing quote, as Zig's
+    /// tokenizer ends it.
+    fn literalEnd(source: []const u8, start: usize) usize {
+        const quote = source[start];
+        var at = start + 1;
+        while (at < source.len) : (at += 1) {
+            if (source[at] == '\n') return at;
+            if (source[at] == quote) return at + 1;
+            if (source[at] == '\\' and at + 1 < source.len and source[at + 1] != '\n') at += 1;
+        }
+        return source.len;
     }
 
     /// The index of the first byte at or after `start` that is neither space
