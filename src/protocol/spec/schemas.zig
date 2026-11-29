@@ -1326,10 +1326,10 @@ fn scanSchemaSection(
         const name = codeCell(cell) orelse "";
         failure.name = name;
         if (field(defs, name) == null) return error.UnknownType;
-        if (count == listed.len) return error.TooManyTypes;
         for (listed[0..count]) |seen| {
             if (std.mem.eql(u8, seen, name)) return error.DuplicateType;
         }
+        if (count == listed.len) return error.TooManyTypes;
         listed[count] = name;
         count += 1;
     }
