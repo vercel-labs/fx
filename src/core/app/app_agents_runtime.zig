@@ -2290,8 +2290,9 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn subagentActivity(app: *App, child: *ChildAgent, message: *program_status.MessageBuilder) program_status.Activity {
-            if (subagentApproval(app, child).request) |*request| {
-                return .{ .blocked = .{ .kind = .permission, .message = approval_ui.programStatusMessage(request.view(), message) } };
+            if (subagentWaitsOnApproval(app, child)) {
+                const request = subagentApproval(app, child).request.?.view();
+                return .{ .blocked = .{ .kind = .permission, .message = approval_ui.programStatusMessage(request, message) } };
             }
             if (subagentQuestion(app, child).projection()) |projection| {
                 return .{ .blocked = .{ .kind = .question, .message = program_status.questionMessage(projection, message) } };
@@ -2300,7 +2301,14 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn subagentWaits(app: *App, child: *ChildAgent) bool {
-            return subagentApproval(app, child).isActive() or subagentQuestion(app, child).isActive();
+            return subagentWaitsOnApproval(app, child) or subagentQuestion(app, child).isActive();
+        }
+
+        /// An approval on a run its parent started is the parent's to answer,
+        /// so the subagent still works rather than waiting on the person
+        /// (`tests/tla/subagent/TuiParentApproval.tla` NoPersonPromptForParentRouted).
+        fn subagentWaitsOnApproval(app: *App, child: *ChildAgent) bool {
+            return subagentApproval(app, child).isActive() and !parentRoutedApproval(child);
         }
 
         fn subagentWorking(app: *App, child: *ChildAgent) bool {
