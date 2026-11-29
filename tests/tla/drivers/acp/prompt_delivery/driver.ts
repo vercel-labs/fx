@@ -266,6 +266,8 @@ async function main() {
   const rules = model === "rules";
   const next = process.argv.includes("--next");
   const only = argValue("--only");
+  const plans = PLANS.filter((plan) => !only || new RegExp(only).test(plan.name));
+  if (plans.length === 0) throw new Error(`--only ${only} matches no plan`);
 
   const reportDir = outDir(`acp-prompt-delivery-${model}${next ? "-next" : ""}`);
   const status = git("status", "--porcelain");
@@ -276,7 +278,6 @@ async function main() {
   };
   writeJson(join(reportDir, "manifest.json"), manifest);
 
-  const plans = PLANS.filter((plan) => !only || new RegExp(only).test(plan.name));
   const results = [];
   for (const plan of plans) {
     const dir = join(reportDir, "traces", plan.name);
