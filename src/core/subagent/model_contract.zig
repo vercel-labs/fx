@@ -29,8 +29,8 @@ pub const ModelCatalogMatch = union(enum) {
     unknown: []const []const u8,
 };
 
-/// Matches a model override against catalog IDs using the same scoring as
-/// interactive `/model` selection. Exact (case-insensitive) IDs and unique
+/// Matches a model override against catalog IDs using the fixed score bands of
+/// `model_score.fuzzyModelScore`. Exact (case-insensitive) IDs and unique
 /// confident matches resolve; confident ties and weak matches do not.
 pub fn matchCatalogModel(
     alloc: Allocator,

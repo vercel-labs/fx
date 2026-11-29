@@ -1,7 +1,5 @@
 const std = @import("std");
-const text_utils = @import("../shared/text_utils.zig");
-
-const containsIgnoreCase = text_utils.containsIgnoreCase;
+const ascii_case = @import("../shared/ascii_case.zig");
 
 /// Scores prefix and substring matches above token, subsequence, and partial matches.
 /// Higher scores rank first; zero means no match.
@@ -9,7 +7,7 @@ pub fn fuzzyModelScore(id: []const u8, query: []const u8) i32 {
     if (query.len == 0) return 0;
     if (id.len == 0) return 0;
 
-    if (containsIgnoreCase(id, query)) {
+    if (ascii_case.containsIgnoreCase(id, query)) {
         const bonus: i32 = @intCast(@min(query.len, 50));
         if (std.mem.startsWith(u8, id, query) or
             (id.len > query.len and id[id.len - query.len - 1] == '/' and
@@ -25,7 +23,7 @@ pub fn fuzzyModelScore(id: []const u8, query: []const u8) i32 {
     if (token_count > 1) {
         var all_present = true;
         for (tokens_buf[0..token_count]) |token| {
-            if (!containsIgnoreCase(id, token)) {
+            if (!ascii_case.containsIgnoreCase(id, token)) {
                 all_present = false;
                 break;
             }
@@ -50,7 +48,7 @@ pub fn fuzzyModelScore(id: []const u8, query: []const u8) i32 {
     if (token_count >= 1) {
         var any_match = false;
         for (tokens_buf[0..token_count]) |token| {
-            if (containsIgnoreCase(id, token)) {
+            if (ascii_case.containsIgnoreCase(id, token)) {
                 any_match = true;
                 break;
             }
