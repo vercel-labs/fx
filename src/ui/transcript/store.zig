@@ -27,6 +27,7 @@ const types = @import("../../core/shared/types.zig");
 const command_output_content = @import("../../core/tooling/command_output_content.zig");
 const command_output_runtime = @import("command_output_runtime.zig");
 const render_engine = @import("../render_engine.zig");
+const question_resolution = render_engine.question_resolution;
 const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
 const source_preparation = @import("source_preparation.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
@@ -210,6 +211,7 @@ fn entryRetainedBytes(entry: TranscriptEntry) usize {
         .assistant_table => |e| tableRetainedBytes(e.table),
         .assistant_code_block => |e| e.block.language.len + e.block.code.len,
         .assistant_thematic_rule => 0,
+        .question_answers => |e| question_resolution.answersRetainedBytes(e.answers),
     };
 }
 
@@ -1946,6 +1948,12 @@ pub fn cloneEntryForSnapshot(alloc: Allocator, entry: TranscriptEntry) !Transcri
             .created_at_ms = assistant.created_at_ms,
             .inline_hidden = assistant.inline_hidden,
         } },
+        .question_answers => |resolved| .{ .question_answers = .{
+            .id = resolved.id,
+            .created_at_ms = resolved.created_at_ms,
+            .inline_hidden = resolved.inline_hidden,
+            .answers = try question_resolution.dupeAnswers(alloc, resolved.answers),
+        } },
     };
 }
 
@@ -2022,6 +2030,8 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
     errdefer if (mcp_server) |value| alloc.free(value);
     const mcp_tool = if (source.mcp_tool) |value| try alloc.dupe(u8, value) else null;
     errdefer if (mcp_tool) |value| alloc.free(value);
+    const opened_record = try types.dupeOpenedRecord(alloc, source.opened_record);
+    errdefer types.freeOpenedRecord(alloc, opened_record);
     const failure_reason = if (source.failure_reason) |value| try alloc.dupe(u8, value) else null;
     errdefer if (failure_reason) |value| alloc.free(value);
     const command_session_id = if (source.command_session_id) |value| try alloc.dupe(u8, value) else null;
@@ -2053,6 +2063,7 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
         .check_found_command_ended = source.check_found_command_ended,
         .resolved_path = resolved_path,
         .subagent_started = source.subagent_started,
+        .opened_record = opened_record,
         .command_placement = source.command_placement,
         .mcp_server = mcp_server,
         .mcp_tool = mcp_tool,
@@ -2144,6 +2155,39 @@ test "a snapshot copy of a tool detail keeps its subagent start mark" {
         defer copy.deinit(alloc);
         try std.testing.expectEqual(started, copy.subagent_started);
     }
+}
+
+test "a snapshot copy of a tool detail keeps what a reopened record's saved call did (D105)" {
+    const alloc = std.testing.allocator;
+    var copy = try cloneToolDetailForSnapshot(alloc, .{
+        .entry_id = 4,
+        .tool_name = @constCast("read_tool_result"),
+        .activity_kind = .read,
+        .arguments_json = @constCast("{\"handle\":\"T51\"}"),
+        .opened_record = .{ .kind = .search, .target = "ws.ping" },
+    });
+    defer copy.deinit(alloc);
+    try std.testing.expectEqual(types.OpenedRecord.Kind.search, copy.opened_record.?.kind);
+    try std.testing.expectEqualStrings("ws.ping", copy.opened_record.?.target);
+}
+
+test "a snapshot copy of a reopened record's detail leaks nothing when a later copy fails (D105)" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, cloneReopenedDetailForSnapshot, .{});
+}
+
+/// Copies a reopened record's detail that also holds the names a trimmed
+/// result keeps, so the copies after the saved call's name can each fail.
+fn cloneReopenedDetailForSnapshot(alloc: Allocator) !void {
+    var copy = try cloneToolDetailForSnapshot(alloc, .{
+        .entry_id = 4,
+        .tool_name = @constCast("read_tool_result"),
+        .activity_kind = .read,
+        .arguments_json = @constCast("{\"handle\":\"T51\"}"),
+        .opened_record = .{ .kind = .read, .target = "src/client.rs" },
+        .failure_reason = @constCast("record not found"),
+        .command_session_id = @constCast("session-7"),
+    });
+    copy.deinit(alloc);
 }
 
 fn cloneCommandLines(
@@ -2667,6 +2711,18 @@ pub fn appendAssistantThematicRule(self: anytype, alloc: Allocator) !u32 {
     return appendAssistantBlockAtomic(self, alloc, entry, "assistant_rule_append", "append_assistant_thematic_rule");
 }
 
+/// Copies `answers`; the caller keeps its own.
+pub fn appendQuestionAnswers(self: anytype, alloc: Allocator, answers: []const types.QuestionAnswer) !u32 {
+    const owned = try question_resolution.dupeAnswers(alloc, answers);
+    errdefer question_resolution.freeAnswers(alloc, owned);
+    const entry: TranscriptEntry = .{ .question_answers = .{
+        .id = self.notebook.next_entry_id,
+        .created_at_ms = io_mod.milliTimestamp(),
+        .answers = owned,
+    } };
+    return appendAssistantBlockAtomic(self, alloc, entry, "question_answers_append", "append_question_answers");
+}
+
 pub fn lookupAssistantSegments(self: anytype, id: u32) ?*AssistantTurnSegments {
     for (self.notebook.entries.items) |*entry| {
         switch (entry.*) {
@@ -3091,6 +3147,7 @@ fn finalizedPublicationEntry(self: anytype, next: anytype, entry: TranscriptEntr
             (next.notebook.entries.items.len == 0 or next.notebook.entries.items[next.notebook.entries.items.len - 1].id() != entry.id() or !self.notebook.transcript_release.assistant_tail_writable),
         .user_turn => |user| !user.inline_hidden,
         .assistant_table, .assistant_code_block, .assistant_thematic_rule => true,
+        .question_answers => |resolved| !resolved.inline_hidden,
     };
 }
 
@@ -3227,6 +3284,7 @@ pub fn streamAssistantChunk(
         .assistant_table => "assistant_table",
         .assistant_code_block => "assistant_code_block",
         .assistant_thematic_rule => "assistant_thematic_rule",
+        .question_answers => "question_answers",
     };
     const admission = try commitAssistantStreamChunkFast(self, alloc, metrics, text);
 
@@ -3282,7 +3340,7 @@ pub fn retintEntriesForTheme(
                 }
             },
             // Drawn from their source when painted, in the active theme.
-            .semantic_notice, .user_turn, .assistant_code_block, .assistant_thematic_rule => {},
+            .semantic_notice, .user_turn, .assistant_code_block, .assistant_thematic_rule, .question_answers => {},
         }
     }
 

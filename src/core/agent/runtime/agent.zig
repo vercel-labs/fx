@@ -325,6 +325,16 @@ pub const Agent = struct {
         // Replaced history no longer resembles the calibrated request.
         self.request_token_calibration = null;
         self.request_byte_limit = null;
+        // The replaced conversation's last request measured this; the next
+        // request of `history` measures its own.
+        self.request_fixed_tokens = null;
+        // A `/compact` asked for the replaced conversation, not this one.
+        if (self.compaction_requested) debug_trace.logf("agent", "dropping the requested compaction: the history was replaced turns={d}", .{history.len});
+        self.compaction_requested = false;
+        // The menu belonged to the history replaced here; the next request
+        // restores the one `history` saved, or renders one
+        // (`tests/tla/toolbox/Toolbox.tla` Resume).
+        self.toolbox_menu = .{};
         self.fresh = false;
     }
 };
@@ -412,6 +422,44 @@ fn menuTurn(execution: types.ExecutionMemory) types.HistoryTurn {
 
 fn checkpointTurn(summary: []const u8, compaction_count: usize) types.HistoryTurn {
     return .{ .compacted_summary = .{ .summary = @constCast(summary), .removed_turn_count = 1, .compaction_count = compaction_count } };
+}
+
+test "an Agent that kept one history's menu sends the menu of the history restored into it, never the old one" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+    agent.toolbox_menu.keep("", "- menu of A", 7);
+    agent.toolbox_menu.noted_hash = 11;
+
+    const saved_b = [_]types.HistoryTurn{menuTurn(.{ .toolbox_menu = .{ .text = @constCast("- menu of B"), .entries_hash = 9 } })};
+    try agent.restoreHistory(alloc, &saved_b);
+    try agent.restoreToolboxMenu(arena, agent.history.items, null);
+    try std.testing.expectEqualStrings("- menu of B", agent.toolbox_menu.get().?);
+    try std.testing.expectEqual(@as(u64, 9), agent.toolbox_menu.entries_hash);
+    try std.testing.expectEqual(@as(u64, 9), agent.toolbox_menu.noted_hash);
+
+    // A history that saved no menu leaves the next request to render one.
+    agent.toolbox_menu.keep("", "- menu of A", 7);
+    const unsaved = [_]types.HistoryTurn{menuTurn(.{})};
+    try agent.restoreHistory(alloc, &unsaved);
+    try agent.restoreToolboxMenu(arena, agent.history.items, null);
+    try std.testing.expectEqual(@as(?[]const u8, null), agent.toolbox_menu.get());
+}
+
+test "a restored history compacts only when it is due and measures its own fixed request part" {
+    const alloc = std.testing.allocator;
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+    agent.compaction_requested = true;
+    agent.request_fixed_tokens = 1200;
+
+    const saved = [_]types.HistoryTurn{menuTurn(.{})};
+    try agent.restoreHistory(alloc, &saved);
+    try std.testing.expect(!agent.compaction_requested);
+    try std.testing.expectEqual(@as(?usize, null), agent.request_fixed_tokens);
 }
 
 test "a resumed conversation sends the menu its history saved, and the newest change note counts as told (D103)" {

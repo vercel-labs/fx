@@ -5915,6 +5915,83 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "a session folder resumes its session, and a folder outside the profile exits two",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-resume-folder-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const outside = join(root, "outside", "session-789");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(home);
+    mkdirSync(workspace);
+    mkdirSync(outside, { recursive: true });
+    const workspaceRoot = realpathSync(workspace);
+    let active: TmuxSession | null = null;
+    const gateways: Array<ReturnType<typeof startFakeGateway>> = [];
+
+    try {
+      const savedMarker = "folder resume saved history";
+      const savedGateway = startFakeGateway([fakeGatewayFinalText(savedMarker)]);
+      gateways.push(savedGateway);
+      writeFileSync(stderrPath, "");
+      active = await TmuxSession.create({
+        cmd: FX_BIN,
+        cwd: workspaceRoot,
+        env: gatewayEnv(home, savedGateway),
+        stderrPath,
+        width: 100,
+        height: 32,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("Save a turn for folder resume.");
+      await active.waitForText(savedMarker, TIMEOUT);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+
+      const sessionId = sessionIdFromHome(home);
+      const folder = sessionDir(home, sessionId);
+      const invocations = [["--resume", folder], ["session", "resume", folder]];
+      for (const [index, args] of invocations.entries()) {
+        const followUp = `folder follow-up ${index}`;
+        const gateway = startFakeGateway([fakeGatewayFinalText(followUp)]);
+        gateways.push(gateway);
+        writeFileSync(stderrPath, "");
+        active = await TmuxSession.create({
+          cmd: `${FX_BIN} ${args.map(shellQuote).join(" ")}`,
+          cwd: workspaceRoot,
+          env: gatewayEnv(home, gateway),
+          stderrPath,
+        });
+        await active.waitForComposer(TIMEOUT);
+        expect(await waitForScrollback(active, savedMarker)).toContain(savedMarker);
+        await active.sendText(`Continue folder ${index}.`);
+        await active.waitForText(followUp, TIMEOUT);
+        expect(sessionIdFromHome(home)).toBe(sessionId);
+        await active.sendText("/quit");
+        expect(await active.waitForSessionEnd()).toBe(true);
+        await active.kill();
+        active = null;
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      }
+
+      for (const args of [["--resume", outside], ["session", "resume", outside]]) {
+        const refused = await runFx(args, { cwd: workspaceRoot, env: { HOME: home } });
+        expect(refused.code).toBe(2);
+        expect(refused.stdout).toBe("");
+        expect(refused.stderr).toBe(`fx: ${outside} is not a session folder in this profile\n`);
+      }
+    } finally {
+      if (active) await active.kill();
+      for (const gateway of gateways) gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
   "interactive resume aliases restore history and return to a live composer",
   async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-resume-")));
@@ -8356,6 +8433,21 @@ test.skipIf(!tmuxAvailable())(
       // report in the second.
       expect(tapesShowed([tapeBefore], ["update ready · restarts when the turn stops · ctrl+g cancel · esc esc stop turn · /quit skip"], join(frames, "before"))).toEqual(["update ready · restarts when the turn stops · ctrl+g cancel · esc esc stop turn · /quit skip"]);
       expect(tapesShowed([tapeAfter], ["MAIN_SAW_REPORT"], join(frames, "after"))).toEqual(["MAIN_SAW_REPORT"]);
+      // Program status: while the restart waits, the root record and solo's
+      // own record say working; the first process clears every record as it
+      // exits, and the new build leaves no subagent record behind.
+      const statusOf = (tape: string) =>
+        [...Buffer.concat(readTapeFrames(tape, { ignoreTruncatedTail: true }).filter((frame) => frame.kind === 1).map((frame) => frame.payload))
+          .toString("latin1").matchAll(/\x1b\]7501;([^\x1b]*)\x1b\\/g)]
+          .map((match) => match[1]!.replace(/:title=[^:]*/, "").replace(/:msg=.*$/, ""));
+      const before = statusOf(tapeBefore);
+      expect(before.at(-1)).toBe("state=clear");
+      expect(before.slice(0, -1).filter((report) => !report.includes(":id=")).at(-1)).toBe("state=working:app=fx");
+      expect(before.some((report) => /^state=working:id=subagent\/[A-Za-z0-9_-]+:app=fx$/.test(report))).toBe(true);
+      const after = statusOf(tapeAfter);
+      const lastOfEachRecord = new Map(after.filter((report) => report.includes(":id=")).map((report) => [/id=([^:]+)/.exec(report)![1], report]));
+      for (const report of lastOfEachRecord.values()) expect(report).toMatch(/^state=clear:id=/);
+      expect(after.at(-1)).toBe("state=clear");
       await active.kill();
       active = null;
     } finally {
@@ -9764,7 +9856,7 @@ test.skipIf(!tmuxAvailable())(
         250,
       );
       expect(relaunched()).toBe(false);
-      expect(await active.capturePane()).not.toContain("fx restarts for the update");
+      expect(await active.capturePane()).not.toContain("update ready · restarts when the turn stops");
 
       const version = (await runFx(["--version"])).stdout.trim();
       releaseTurn();
@@ -10063,6 +10155,85 @@ test.skipIf(!tmuxAvailable())(
       expect(relaunched()).toBe(true);
 
       await active.waitForComposer(TIMEOUT);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+    } finally {
+      if (active) {
+        try {
+          await active.sendText("/quit");
+        } catch {}
+        await active.kill();
+      }
+      release.stop();
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  UPGRADE_TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "upgrade ctrl-g holds while another instance keeps a text draft in its composer",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-upgrade-ctrl-g-offscreen-draft-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const installDir = join(root, "install");
+    const stderrPath = join(root, "stderr.log");
+    const argvLogPath = join(root, "upgrade-argv.log");
+    mkdirSync(home);
+    mkdirSync(workspace);
+    mkdirSync(installDir);
+    const workspaceRoot = realpathSync(workspace);
+    const installedFx = join(installDir, "fx");
+    copyFileSync(FX_BIN, installedFx);
+    chmodSync(installedFx, 0o755);
+
+    const gateway = startFakeGateway([]);
+    const release = startUpgradeServer(root, argvLogPath);
+    const relaunched = () => existsSync(argvLogPath) && readFileSync(argvLogPath, "utf8").includes("\t--upgrade-relaunch");
+    let active: TmuxSession | null = null;
+
+    try {
+      writeFileSync(stderrPath, "");
+      active = await TmuxSession.create({
+        cmd: `${shellQuote(installedFx)} --instances 2`,
+        cwd: workspaceRoot,
+        env: manualUpgradeEnv(home, gateway, release),
+        stderrPath,
+        width: 110,
+        height: 32,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+
+      await active.sendLiteralText("keep this draft");
+      await active.waitForText("keep this draft", TIMEOUT);
+
+      // Switch to instance 2 (`fx 2`), whose composer is empty.
+      await active.sendKeys("C-x");
+      await active.waitForText("enter switch", TIMEOUT);
+      await active.sendKeys("Down");
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => !pane.includes("enter switch") && !pane.includes("keep this draft"), TIMEOUT);
+
+      // Ctrl+G on instance 2 must refuse instead of dropping instance 1's draft.
+      await active.sendHexBytes(["07"]);
+      await active.waitForText("submit or clear the prompt on another screen before updating", TIMEOUT);
+      expect(relaunched()).toBe(false);
+
+      // Switch back to instance 1 and confirm the draft text is intact.
+      await active.sendKeys("C-x");
+      await active.waitForText("enter switch", TIMEOUT);
+      await active.sendKeys("Up");
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => !pane.includes("enter switch") && pane.includes("keep this draft"), TIMEOUT);
+
+      // Clear the intact draft so /quit runs as a slash command rather than submitting text.
+      await active.sendKeys(Array.from({ length: "keep this draft".length }, () => "BSpace").join(" "));
+      await active.waitForPane((pane) => !pane.includes("keep this draft"), TIMEOUT);
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd()).toBe(true);
       await active.kill();
@@ -14772,7 +14943,6 @@ async function resumeLongHistory(options: DrainCase) {
     PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
     TERM: "xterm-256color", AI_GATEWAY_API_KEY: "fake-tui-resume-key",
     FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1", FX_TEST_SKIP_ONBOARDING: "1",
-    FX_TEST_SKIP_WORKSPACE_TRUST: "1",
     FX_SOUND: "0", FX_AUTO_UPGRADE: "0", FX_MODEL: FAKE_GATEWAY_MODEL,
     FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
     FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
@@ -14969,7 +15139,6 @@ describe.skipIf(!tmuxAvailable())("tui: a prompt sent while resumed history is w
       PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
       TERM: "xterm-256color", AI_GATEWAY_API_KEY: "fake-tui-resume-key",
       FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1", FX_TEST_SKIP_ONBOARDING: "1",
-      FX_TEST_SKIP_WORKSPACE_TRUST: "1",
       FX_SOUND: "0", FX_AUTO_UPGRADE: "0", FX_MODEL: FAKE_GATEWAY_MODEL, FX_PERMISSION_MODE: "full-access",
       FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
       FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,

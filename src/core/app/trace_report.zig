@@ -199,17 +199,20 @@
 //!   `rotated` or `saved_login_used` with `saved_expired` and `ms`,
 //!   `failed` with the `step` and `err` where it stopped and `ms`, or
 //!   `no_saved_login` with only the `step`, `lock` or `load`, that found no
-//!   login); `issuer`, its request to the issuer (`outcome`, `step`, `err`,
-//!   `ms`, `login_deleted`, whether fx deleted the saved login after the
-//!   request failed); or `prompt`, a prompt that stopped for its credential
-//!   or went on after a sign-in (`outcome`, `screen` `main` or `subagent`,
-//!   `turn_id`; for a failure `source`, `reason`, `retryable`, `err`, and
-//!   `notice` `shown` or `not_shown`; for `resumed`, `trigger`:
-//!   `auth_completion` after a sign-in, `submit` when Enter found the
-//!   credential current, or `retry` when Enter started a new refresh). A
-//!   `detail` holds only these names, counts, and durations, never a token
-//!   or an account. Sign-in events are recorded
-//!   even when `FX_TRACE` is off.
+//!   login); `issuer`, its request to the issuer (`outcome` `rotated` with
+//!   `ms`, or `failed` with the `step` and `err` where it stopped, `ms`, and
+//!   `login_deleted`, whether fx deleted the saved login after the request
+//!   failed); or `prompt`, a prompt that stopped for its credential or went
+//!   on after a sign-in (`outcome`, then `screen` `main` or `subagent`:
+//!   `credential_failed` with `source`, `reason`, `retryable`, `err`, and
+//!   `notice` `shown` or `not_shown`, but no `turn_id`; `waits_for_sign_in`
+//!   with `turn_id`, when fx holds the prompt for a sign-in after a failed
+//!   credential or a failed or cancelled provider or team preparation; or
+//!   `resumed` with `turn_id` and `trigger`: `auth_completion` after a
+//!   sign-in, `submit` when Enter found the credential current, or `retry`
+//!   when Enter started a new refresh). A `detail` holds only these names,
+//!   counts, and durations, never a token or an account. Sign-in events are
+//!   recorded even when `FX_TRACE` is off.
 //! - `tool_calls`: `retained`, `outcomes` {`succeeded`, `rejected`,
 //!   `command_failed`, `tool_failed`, `runtime_failed`}, `total_ms`, `session`
 //!   {`calls`, `outcomes`, `total_ms`}, `complete`, `web_search_retained`,
@@ -396,6 +399,7 @@ const tool_presentation = @import("../tooling/tool_presentation.zig");
 const types = @import("../shared/types.zig");
 const assistant_presentation = @import("../agent/assistant_presentation.zig");
 const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
+const question_resolution = @import("../../ui/render_engine/question_resolution.zig");
 const crash_panic = @import("crash_panic.zig");
 
 pub const format_version: u32 = 1;
@@ -2898,6 +2902,7 @@ fn writeTranscriptEntry(
         .assistant_table => "assistant_table",
         .assistant_code_block => "assistant_code_block",
         .assistant_thematic_rule => "assistant_thematic_rule",
+        .question_answers => "question_answers",
         .semantic_notice => "semantic_notice",
     };
     const text = try entryText(arena, entry);
@@ -2920,6 +2925,11 @@ fn writeTranscriptEntry(
     try r.end();
 }
 
+/// The width an answered question block is laid out at in a report. A
+/// Markdown rule or code block in a question fills the width, so it is not
+/// unbounded.
+const question_answers_cols: u16 = 80;
+
 /// The text one transcript entry holds, before it is masked.
 fn entryText(arena: std.mem.Allocator, entry: anytype) ![]const u8 {
     return switch (entry) {
@@ -2941,6 +2951,7 @@ fn entryText(arena: std.mem.Allocator, entry: anytype) ![]const u8 {
             try assistant_presentation.writeHorizontalRule(arena, &rule_text);
             break :blk rule_text.items;
         },
+        .question_answers => |e| try question_resolution.compose(arena, e.answers, question_answers_cols),
         .semantic_notice => |e| try transcript_blocks.renderSemanticNotice(
             arena,
             .{
