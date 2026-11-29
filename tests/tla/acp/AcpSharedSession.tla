@@ -1,31 +1,31 @@
 ------------------------- MODULE AcpSharedSession -------------------------
 (***************************************************************************)
-(* The clients of one shared session in the sh.fx extension to ACP: the   *)
+(* The clients of one shared session in the sh.fx extension to ACP: the    *)
 (* "Prompts from other clients", "Permission requests", "Stopping a turn", *)
 (* and "Who is connected" parts of "Following a session" in                *)
 (* src/protocol/spec/sh-fx.md, which haven't landed in src/acp/ yet.       *)
 (*                                                                         *)
-(* One session, a few connections that open and close it. fx writes each  *)
+(* One session, a few connections that open and close it. fx writes each   *)
 (* connection's messages in order, and the client reads them later (Read): *)
 (* a permission request, its cancellation, another client's prompt, or     *)
 (* the list of connected clients.                                          *)
 (*                                                                         *)
 (* Rules (Rules = TRUE):                                                   *)
-(*  - fx sends a prompt that starts a turn to every other client that has *)
-(*    the session open, and never back to its sender. Steers, which every *)
+(*  - fx sends a prompt that starts a turn to every other client that has  *)
+(*    the session open, and never back to its sender. Steers, which every  *)
 (*    client sees, are not modeled here.                                   *)
-(*  - fx sends a permission request to every client that has the session  *)
-(*    open, and to one that opens it while the request waits. The first   *)
-(*    answer decides; fx cancels the request on the others and ignores    *)
-(*    later answers. session/cancel cancels a waiting request too.        *)
-(*  - Any client that has the session open can stop the running turn.     *)
-(*  - fx sends the list of connected clients to every client after one    *)
+(*  - fx sends a permission request to every client that has the session   *)
+(*    open, and to one that opens it while the request waits. The first    *)
+(*    answer decides; fx cancels the request on the others and ignores     *)
+(*    later answers. session/cancel cancels a waiting request too.         *)
+(*  - Any client that has the session open can stop the running turn.      *)
+(*  - fx sends the list of connected clients to every client after one     *)
 (*    opens or closes the session.                                         *)
 (*                                                                         *)
-(* Today (Rules = FALSE): fx serves one client per session, so it acts as *)
-(* if only the prompt's sender were there: the request goes to the sender *)
-(* only, no client sees another's prompt or the list of clients, and only *)
-(* the sender's session/cancel stops the turn.                            *)
+(* Today (Rules = FALSE): fx serves one client per session, so it acts as  *)
+(* if only the prompt's sender were there: the request goes to the sender  *)
+(* only, no client sees another's prompt or the list of clients, and only  *)
+(* the sender's session/cancel stops the turn.                             *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -246,8 +246,9 @@ ClosedQuiet == \A c \in Conns : ~open[c] => chan[c] = <<>>
 \* A session/cancel that comes from a client with the session open stops the turn.
 StopEffect == [][ (\E c \in Conns : open[c] /\ turn # None /\ Cancel(c)) => turn' = None ]_vars
 
-\* A session/cancel from a client that has closed the session does not change
-\* the turn: the client doesn't have the session open, so fx ignores its stop.
-\* (An action property: it is checked on every step.)
-ClosedNoStop == [][ (\E c \in Conns : ~open[c] /\ Cancel(c)) => UNCHANGED turn ]_vars
+\* fx ignores a session/cancel from a client that doesn't have the session
+\* open. It is a notification, which gets no reply, so it changes nothing: not
+\* the turn, a waiting request, or what fx sends any client. (An action
+\* property: it is checked on every step.)
+ClosedNoStop == [][ (\E c \in Conns : ~open[c] /\ Cancel(c)) => UNCHANGED vars ]_vars
 =============================================================================
