@@ -38,7 +38,7 @@ VARIABLES
     running,   \* a turn runs in the source
     turns,     \* turns run, which number them
     forks,     \* each fork: [log, src, point]
-    rw,        \* the latest rewind: [old, point]; point 0 is none
+    rw,        \* the latest rewind: [old, point, by]; point 0 is none
     rewinds,   \* rewinds done
     open,      \* [Conns -> BOOLEAN]
     copy,      \* [Conns -> Seq]: the client's copy of the source's history
@@ -58,7 +58,7 @@ Init ==
     /\ running = FALSE
     /\ turns = 0
     /\ forks = <<>>
-    /\ rw = [old |-> <<>>, point |-> 0]
+    /\ rw = [old |-> <<>>, point |-> 0, by |-> "none"]
     /\ rewinds = 0
     /\ open = [c \in Conns |-> FALSE]
     /\ copy = [c \in Conns |-> <<>>]
@@ -119,7 +119,7 @@ Rewind(c, i) ==
             /\ LET kept == SubSeq(log, 1, i - 1) IN
                /\ log' = kept
                /\ gen' = gen + 1
-               /\ rw' = [old |-> log, point |-> i]
+               /\ rw' = [old |-> log, point |-> i, by |-> c]
                /\ rewinds' = rewinds + 1
                /\ copy' = [copy EXCEPT ![c] = kept]
                /\ pos' = [pos EXCEPT ![c] = [g |-> gen + 1, n |-> Len(kept)]]
@@ -172,6 +172,11 @@ RewindIsPrefix ==
 
 \* A rewind leaves exactly the turns before its prompt: the named turn and every later one are gone.
 RewindLeavesPrefix == [][rewinds' > rewinds => log' = SubSeq(log, 1, rw'.point - 1)]_vars
+
+\* A rewind tells the other clients, not the client that rewound. A client rewinds only with nothing unread,
+\* so the latest rewind's client holds no history_replaced notice.
+CallerNoNotice ==
+    IF rw.point = 0 THEN TRUE ELSE \A j \in 1..Len(chan[rw.by]) : chan[rw.by][j].kind # "replaced"
 
 \* A client that has read everything fx sent, and wasn't told its history
 \* was replaced, holds the session's history.
