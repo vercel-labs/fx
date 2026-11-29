@@ -150,6 +150,7 @@ pub fn Runtime(comptime App: type) type {
             if (!app.trust.asking()) return false;
             if (ingress.replay_byte_after_routing != null) traceDroppedReplayByte();
             const event = ingress.event orelse return true;
+            if (pasteBelongsToFraming(app, event)) return false;
             const input = module.inputFor(event) orelse {
                 traceDroppedEvent(event);
                 return true;
@@ -160,6 +161,25 @@ pub fn Runtime(comptime App: type) type {
                 .exit => finishDeclined(app),
             }
             return true;
+        }
+
+        /// A paste never answers the prompt. Its start, and its bytes while it is
+        /// open, go to the paste framing, whose decision prompt owner drops them.
+        fn pasteBelongsToFraming(app: *const App, event: input_action.TerminalInputEvent) bool {
+            return switch (event) {
+                .action => |decoded| switch (decoded.action) {
+                    .paste_start => true,
+                    .paste_end => pasteActive(app),
+                    else => false,
+                },
+                .paste_byte => pasteActive(app),
+                .raw => false,
+            };
+        }
+
+        fn pasteActive(app: *const App) bool {
+            if (comptime !@hasField(App, "input_runtime")) return false;
+            return app.input_runtime.paste.active();
         }
 
         fn finishAllowed(app: *App) !void {
@@ -246,7 +266,7 @@ test "terminal keys map to folder access inputs" {
     try std.testing.expectEqual(@as(?Input, null), inputFor(.{ .paste_byte = '1' }));
 }
 
-test "routeIngress consumes all input while asking, finishes allow and decline cleanly" {
+test "routeIngress consumes key input while asking and finishes allow and decline cleanly" {
     const render_request = @import("../../ui/render_request.zig");
     const types = @import("../shared/types.zig");
     const FakeApp = struct {
@@ -287,7 +307,7 @@ test "routeIngress consumes all input while asking, finishes allow and decline c
     allowed_app.trust = try Gate.open(alloc, "/", null, false);
     allowed_app.mcp.holdForTrust();
     try std.testing.expect(allowed_app.trust.asking());
-    try std.testing.expect(try Rt.routeIngress(&allowed_app, .{ .event = .{ .action = .{ .action = .paste_start } } }));
+    try std.testing.expect(!(try Rt.routeIngress(&allowed_app, .{ .event = .{ .action = .{ .action = .paste_start } } })));
     try std.testing.expect(allowed_app.trust.asking());
     try std.testing.expect(try Rt.routeIngress(&allowed_app, .{ .event = .{ .action = .{ .action = .cursor_down } } }));
     try std.testing.expect(allowed_app.shell.render_requests.hasReason(.footer));
@@ -396,7 +416,7 @@ test "refreshFacts shows a symlinked AGENTS.md and agent profiles folder" {
     try std.testing.expectEqualStrings(".fx/agents", shown.rows[1].name);
 }
 
-test "a dropped key, paste, and replay byte leave a trace line with their kind and no text" {
+test "a dropped key and replay byte leave a trace line with their kind and no text" {
     const render_request = @import("../../ui/render_request.zig");
     const FakeApp = struct {
         alloc: std.mem.Allocator,
@@ -430,14 +450,14 @@ test "a dropped key, paste, and replay byte leave a trace line with their kind a
     app.trust = try Gate.open(alloc, "/", null, false);
     const Rt = Runtime(FakeApp);
     try std.testing.expect(try Rt.routeIngress(&app, .{ .event = .{ .raw = .{ .byte = 'q' } } }));
-    try std.testing.expect(try Rt.routeIngress(&app, .{ .event = .{ .action = .{ .action = .paste_start } } }));
+    try std.testing.expect(!(try Rt.routeIngress(&app, .{ .event = .{ .action = .{ .action = .paste_start } } })));
     try std.testing.expect(try Rt.routeIngress(&app, .{ .replay_byte_after_routing = 'z' }));
     try std.testing.expect(app.trust.asking());
 
     const trace = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, trace_path, alloc, .limited(64 * 1024));
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "event dropped kind=raw reason=folder_access_screen_open") != null);
-    try std.testing.expect(std.mem.find(u8, trace, "event dropped kind=action name=paste_start reason=folder_access_screen_open") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "name=paste_start") == null);
     try std.testing.expect(std.mem.find(u8, trace, "replay byte dropped reason=folder_access_screen_open") != null);
     try std.testing.expect(std.mem.find(u8, trace, "q") == null);
     try std.testing.expect(std.mem.find(u8, trace, "z") == null);

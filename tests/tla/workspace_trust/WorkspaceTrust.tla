@@ -16,11 +16,11 @@ EXTENDS FiniteSets, TLC
 
 CONSTANTS
   Design,  \* "current" | "a" | "b"
-  Mutant,  \* "none" | "skip_check" | "save_on_no" | "save_home" | "headless_prompt" | "lost_write" | "headless_content" | "trust_spoof"
+  Mutant,  \* "none" | "skip_check" | "save_on_no" | "save_home" | "headless_prompt" | "lost_write" | "headless_content" | "trust_spoof" | "paste_answers"
   Class    \* "all" | "ideal" | "nonideal"
 
 ASSUME Design \in {"current", "a", "b"}
-ASSUME Mutant \in {"none", "skip_check", "save_on_no", "save_home", "headless_prompt", "lost_write", "headless_content", "trust_spoof"}
+ASSUME Mutant \in {"none", "skip_check", "save_on_no", "save_home", "headless_prompt", "lost_write", "headless_content", "trust_spoof", "paste_answers"}
 ASSUME Class \in {"all", "ideal", "nonideal"}
 
 VARIABLES
@@ -53,7 +53,8 @@ Init ==
         yes: {FALSE},
         trust: {FALSE},
         repo: {FALSE},
-        notice: {FALSE}]]
+        notice: {FALSE},
+        pasted: {FALSE}]]
   /\ yesKeys = {}
 
 Decide(l) ==
@@ -108,6 +109,20 @@ AnswerNo(l) ==
        ELSE UNCHANGED store
   /\ UNCHANGED <<yesKeys, initStore>>
 
+\* A bracketed paste whose text is a Yes key, while the folder access screen
+\* asks. The paste framing owns those bytes, so the fixed design changes
+\* nothing. Mutant "paste_answers" lets the paste answer Yes, as the bug did.
+PasteAnswer(l) ==
+  /\ ln[l].phase = "asking"
+  /\ IF Mutant = "paste_answers"
+       THEN /\ ln' = [ln EXCEPT ![l].phase = "running",
+                                ![l].yes = TRUE,
+                                ![l].trust = TRUE,
+                                ![l].pasted = TRUE]
+            /\ store' = [store EXCEPT ![Key(ln[l].folder)] = "trusted"]
+            /\ UNCHANGED <<yesKeys, initStore>>
+       ELSE UNCHANGED vars
+
 LoadRepoContent(l) ==
   /\ ln[l].phase = "running"
   /\ ~ln[l].repo
@@ -136,6 +151,7 @@ Next ==
        \/ Decide(l)
        \/ AnswerYes(l)
        \/ AnswerNo(l)
+       \/ PasteAnswer(l)
        \/ LoadRepoContent(l)
        \/ Crash(l)
   \/ (Done /\ UNCHANGED vars)
@@ -151,6 +167,9 @@ NoNeverSaves ==
   \A k \in Keys : store[k] = "trusted" => (k \in yesKeys \/ InitiallyTrusted(k))
 
 HomeNeverSaved == store["home"] = "unknown"
+
+\* A paste never answers the folder access screen.
+PasteNeverAnswers == \A l \in Launches : ~ln[l].pasted
 
 HeadlessNeverWaits ==
   \A l \in Launches : ln[l].surface = "headless" => ln[l].phase # "asking"

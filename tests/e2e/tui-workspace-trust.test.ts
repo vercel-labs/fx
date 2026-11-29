@@ -400,4 +400,42 @@ describe.skipIf(SKIP_TMUX)("tui: workspace trust", () => {
     },
     TIMEOUT,
   );
+
+  test(
+    "a bracketed paste of 1 at the folder access screen never answers it",
+    async () => {
+      const home = newIsolatedHome();
+      const repo = newTempDir("fx-trust-paste-");
+      const stderrPath = join(repo, "stderr.log");
+      execFileSync("git", ["init"], { cwd: repo, stdio: "pipe" });
+      writeFileSync(stderrPath, "");
+      const bracketedPasteOfOne = ["1b", "5b", "32", "30", "30", "7e", "31", "1b", "5b", "32", "30", "31", "7e"];
+
+      activeSession = await TmuxSession.create({
+        cwd: repo,
+        env: trustEnv(home),
+        stderrPath,
+        width: 100,
+        height: 30,
+      });
+
+      await waitForTrustScreen(activeSession);
+      await activeSession.sendHexBytes(bracketedPasteOfOne);
+      await activeSession.waitForPane((pane) => pane.includes("doesn't take pasted text"), 10_000);
+      const grid = await activeSession.capturePaneGrid();
+      expect(grid.join("\n")).toContain("Folder access");
+      assertNoTrustedRecord(home, repo);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendKeys("1");
+      const pane = await activeSession.waitForComposer(10_000);
+      expect(pane).not.toContain("Folder access");
+      const settings = JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")) as {
+        workspaces?: Record<string, { trusted?: unknown }>;
+      };
+      expect(settings.workspaces?.[repo]?.trusted).toBe(true);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
 });

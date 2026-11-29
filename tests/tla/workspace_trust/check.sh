@@ -30,6 +30,7 @@ WorkspaceTrust mutant-headless-prompt HeadlessNeverWaits
 WorkspaceTrust mutant-lost-write SavedOrSaid
 WorkspaceTrust mutant-headless-content UntrustedHeadlessNoRepoContent
 WorkspaceTrust mutant-trust-spoof NoBorrowedTrust
+WorkspaceTrust mutant-paste-answers PasteNeverAnswers
 WorkspaceTrust simulate-ideal-a simulate $sim
 WorkspaceTrust simulate-nonideal-a simulate $sim
 WorkspaceTrust simulate-ideal-b simulate $sim

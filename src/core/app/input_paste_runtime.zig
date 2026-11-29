@@ -134,7 +134,9 @@ pub fn PasteEditRuntime(comptime App: type) type {
         /// The capture target for a paste that starts now: whichever prompt or
         /// the auth code entry owns input, otherwise the composer.
         pub fn pasteCaptureTarget(app: *App, agent: *AppAgent, max_input_len: usize) PasteCaptureTarget {
-            const owner: paste_framing.Owner = if (agent.question_prompt.isActive())
+            const owner: paste_framing.Owner = if (folderAccessAsking(app))
+                .decision_prompt
+            else if (agent.question_prompt.isActive())
                 if (agent.question_prompt.isFreeformSelected()) .question_freeform else .decision_prompt
             else if (agent.approval_prompt.isAmending())
                 .approval_amendment
@@ -274,6 +276,13 @@ pub fn PasteEditRuntime(comptime App: type) type {
             }, true);
         }
 
+        /// True while the folder access screen asks. It takes input before any
+        /// prompt, so a paste that starts while it asks is a decision prompt paste.
+        fn folderAccessAsking(app: *const App) bool {
+            if (comptime !@hasField(App, "trust")) return false;
+            return app.trust.asking();
+        }
+
         /// True when every payload byte of the paste was one the owner's filter dropped.
         fn onlyDroppedBytes(app: *const App) bool {
             return app.input_runtime.paste.buffer.items.len == 0 and app.input_runtime.paste.carried_bytes > 0;
@@ -349,7 +358,16 @@ pub fn PasteEditRuntime(comptime App: type) type {
 
             switch (app.input_runtime.paste.owner) {
                 .none => {},
-                .decision_prompt => app.input_runtime.paste.resetWithTrace(.decision_prompt_active),
+                .decision_prompt => {
+                    app.input_runtime.paste.resetWithTrace(.decision_prompt_active);
+                    if (folderAccessAsking(app)) {
+                        try app.writeDomainNotice(.{
+                            .topic = "workspace_trust",
+                            .tone = .warning,
+                            .body = "this prompt doesn't take pasted text",
+                        }, true);
+                    }
+                },
                 .question_freeform => {
                     if (comptime agents.hasAgentField(App, "question_prompt")) {
                         if (onlyDroppedBytes(app)) return rejectFilteredPaste(app, .question_freeform, .modal);
