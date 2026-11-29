@@ -225,9 +225,23 @@ pub const Renamer = struct {
             .rename => {},
         }
         var rename_buf: [max_rename_output_bytes]u8 = undefined;
-        _ = cli.capture(&.{ "session", "rename", "--", pending.block, wanted }, &rename_buf) orelse return .rename_failed;
+        if (cli.capture(&.{ "session", "rename", "--", pending.block, wanted }, &rename_buf) == null) {
+            // Rex can apply the label before the call fails, as with a rex
+            // that exits non-zero after renaming or a call the deadline
+            // ends late. A label that matches is fx's own.
+            if (labelIs(&cli, a, pending.block, view_buf, wanted)) self.rememberApplied(wanted);
+            return .rename_failed;
+        }
         self.rememberApplied(wanted);
         return .renamed;
+    }
+
+    /// True when Rex reports `label` for the session that holds `block`.
+    fn labelIs(cli: *const rex_cli.Cli, scratch: std.mem.Allocator, block: []const u8, view_buf: []u8, label: []const u8) bool {
+        const view = cli.capture(&.{ "session", "inspect", "--json", "--", block }, view_buf) orelse return false;
+        var current_buf: [plan.max_label_bytes]u8 = undefined;
+        const current = answers.sessionLabel(scratch, view, &current_buf) orelse return false;
+        return std.mem.eql(u8, current, label);
     }
 
     fn lastApplied(self: *const Renamer) ?[]const u8 {
@@ -289,7 +303,7 @@ const fake_rex =
     \\case "$1 $2" in
     \\"skill status") cat "$d/status.json" ;;
     \\"session inspect") [ "$4" = "--" ] && [ "$5" = "block:fx-test" ] || exit 4; printf '{"label":"%s","windows":[{"label":"w"}]}' "$(cat "$d/label")" ;;
-    \\"session rename") [ "$3" = "--" ] && [ "$4" = "block:fx-test" ] || exit 4; [ -e "$d/fail-rename" ] && exit 1; printf '%s' "$5" > "$d/label" ;;
+    \\"session rename") [ "$3" = "--" ] && [ "$4" = "block:fx-test" ] || exit 4; [ -e "$d/fail-rename" ] && exit 1; printf '%s' "$5" > "$d/label"; [ -e "$d/fail-after-rename" ] && exit 1; true ;;
     \\*) exit 3 ;;
     \\esac
     \\
@@ -401,6 +415,22 @@ test "a failed rename leaves fx free to rename on the next title" {
     try testing.expectEqualStrings("First title", try lab.label());
 
     try lab.rex_dir.dir.deleteFile(io_mod.getIo(), "fail-rename");
+    lab.ask("Third title", true);
+    try testing.expectEqual(Outcome.renamed, lab.renamer.last_outcome.?);
+    try testing.expectEqualStrings("Third title", try lab.label());
+}
+
+test "a rename that Rex applied before the call failed still counts as fx's own" {
+    const lab = try Lab.create();
+    defer lab.destroy();
+
+    lab.ask("First title", true);
+    try lab.write("fail-after-rename", "");
+    lab.ask("Second title", true);
+    try testing.expectEqual(Outcome.rename_failed, lab.renamer.last_outcome.?);
+    try testing.expectEqualStrings("Second title", try lab.label());
+
+    try lab.rex_dir.dir.deleteFile(io_mod.getIo(), "fail-after-rename");
     lab.ask("Third title", true);
     try testing.expectEqual(Outcome.renamed, lab.renamer.last_outcome.?);
     try testing.expectEqualStrings("Third title", try lab.label());
