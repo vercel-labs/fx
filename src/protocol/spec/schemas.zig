@@ -428,6 +428,15 @@ test "the List changes rule names a rewind and a fork" {
     try std.testing.expect(std.mem.find(u8, sentence, "fork") != null);
 }
 
+test "the Fork and rewind section says a fork sends list_changed for the new session's folder" {
+    const heading = "\n### Fork and rewind\n";
+    const start = (std.mem.find(u8, fx_spec.bytes, heading) orelse return error.TestUnexpectedResult) + heading.len;
+    const end = if (std.mem.find(u8, fx_spec.bytes[start..], "\n#### ")) |offset| start + offset else fx_spec.bytes.len;
+    const intro = fx_spec.bytes[start..end];
+    const hint = std.mem.find(u8, intro, "fx sends `_sh.fx/session/list_changed` for the folder of the new session") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.find(u8, intro[0..hint], "A fork saves its new session when it is made") != null);
+}
+
 /// Returns the text of the `## ` section of `doc` titled `title`, up to the next `## ` heading.
 fn section(doc: []const u8, comptime title: []const u8) ?[]const u8 {
     const heading = "\n## " ++ title ++ "\n";
