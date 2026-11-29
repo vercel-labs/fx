@@ -1836,25 +1836,32 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        fn handleSemanticCtrlC(app: *App, agent: *AppAgent) !void {
-            if (exitModelPickerShortcutIfActive(app)) return;
-            if (exitMcpHostMenuIfActive(app)) return;
-            if (exitEffortMenuIfActive(app, "ctrl_c")) return;
-            const usage_active = usageMenuActive(app);
-            if (usage_active and
-                (app.input_runtime.edit_state.input.items.len > 0 or
-                    app.input_runtime.entities.pasted_blocks.items.len > 0))
-            {
-                const query = app.input_runtime.edit_state.input.items;
+        /// Ctrl+C under `/usage` clears a typed search first and keeps the
+        /// selection; on an empty search it closes `/usage` and gives the
+        /// draft back, as Ctrl+D and `/effort` do, instead of arming the exit
+        /// behind a menu that stays open.
+        fn exitUsageMenuIfActive(app: *App) bool {
+            if (!usageMenuActive(app)) return false;
+            const query = app.input_runtime.edit_state.input.items;
+            if (query.len > 0 or app.input_runtime.entities.pasted_blocks.items.len > 0) {
                 const prev_name = app.input_runtime.usage_menu.selectedModelName(query);
                 debug_trace.logf("input", "usage search cleared bytes={d} reason=ctrl_c", .{query.len});
                 app.input_runtime.inputResetState().clearCurrent(app.alloc);
                 paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
                 app.input_runtime.usage_menu.preserveSelectionAfterQueryClear(prev_name);
-                app.shell.render_requests.request(.footer);
-                return;
+            } else {
+                app_commands.Handlers(App).closeUsageMenu(app, "ctrl_c");
             }
-            if (!usage_active and agent.stream.active and draftHasState(app, agent)) {
+            app.shell.render_requests.request(.footer);
+            return true;
+        }
+
+        fn handleSemanticCtrlC(app: *App, agent: *AppAgent) !void {
+            if (exitModelPickerShortcutIfActive(app)) return;
+            if (exitMcpHostMenuIfActive(app)) return;
+            if (exitEffortMenuIfActive(app, "ctrl_c")) return;
+            if (exitUsageMenuIfActive(app)) return;
+            if (agent.stream.active and draftHasState(app, agent)) {
                 clearDraftState(app, agent, "ctrl_c");
                 app.shell.render_requests.request(.footer);
                 return;
@@ -1868,7 +1875,6 @@ pub fn Runtime(comptime App: type) type {
             app.input_runtime.gestures = transition.next;
             if (transition.result == .activated) {
                 debug_trace.logf("shutdown", "ctrl_c_exit_activated", .{});
-                if (usage_active) app_commands.Handlers(App).closeUsageMenu(app, "ctrl_c_exit");
                 app_session_runtime.Runtime(App).requestResumeHandoff(agent);
                 app.should_exit = true;
                 return;
@@ -1886,7 +1892,7 @@ pub fn Runtime(comptime App: type) type {
                 if (App.cancelPendingSubmission(app, agent)) return;
             }
 
-            if (!usage_active and draftHasState(app, agent)) clearDraftState(app, agent, "ctrl_c");
+            if (draftHasState(app, agent)) clearDraftState(app, agent, "ctrl_c");
             app.shell.render_requests.request(.footer);
         }
 
@@ -8851,7 +8857,7 @@ test "app_input_runtime usage dashboard preserves a stashed draft across search 
     try std.testing.expectEqualStrings("keep my prompt", app.input_runtime.edit_state.input.items);
 }
 
-test "U1: Ctrl+C under /usage clears search first, arms exit hint second, then closes and restores draft on exit" {
+test "U1: Ctrl+C under /usage clears search first, then closes /usage and restores the draft without arming exit" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -8881,21 +8887,39 @@ test "U1: Ctrl+C under /usage clears search first, arms exit hint second, then c
     try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
     try std.testing.expect(!app.should_exit);
 
-    // 2nd Ctrl+C arms exit hint, keeps /usage active, and preserves the stashed draft and image.
+    // 2nd Ctrl+C closes /usage and gives back the stashed draft and image, as
+    // Ctrl+D and /effort do. Arming the exit here kept /usage open behind the
+    // exit hint, so it looked closed and came back when the hint timed out.
     try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 150);
-    try std.testing.expect(app.input_runtime.usage_menu.active);
-    try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
-    try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
-    try std.testing.expect(app.input_runtime.usage_draft != null);
-    try std.testing.expect(!app.should_exit);
-
-    // 3rd Ctrl+C inside the gesture window closes /usage, restores draft + image, and exits.
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 200);
-    try std.testing.expect(app.should_exit);
     try std.testing.expect(!app.input_runtime.usage_menu.active);
     try std.testing.expectEqualStrings("keep my prompt", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
     try std.testing.expect(app.input_runtime.usage_draft == null);
+    try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
+    try std.testing.expect(!app.should_exit);
+
+    // 3rd Ctrl+C is the plain composer's: it arms the exit hint.
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 200);
+    try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expect(!app.should_exit);
+}
+
+test "Ctrl+C on an empty /usage detail view closes /usage without arming exit" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+
+    app.input_runtime.usage_menu.open(
+        try makeUsageTestSnapshot(alloc, &.{ "anthropic/claude-opus-4-6", "openai/gpt-5" }),
+        1,
+    );
+    try std.testing.expect(app.input_runtime.usage_menu.openDetail(""));
+
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
+    try std.testing.expect(!app.should_exit);
 }
 
 test "U2: Ctrl+U under /usage clears only the query and preserves stashed draft images" {
@@ -9104,7 +9128,7 @@ test "U8: composerBorrowedAsQuery is true under /usage and pasted $demo does not
     try std.testing.expectEqualStrings("$demo", app.input_runtime.edit_state.input.items);
 }
 
-test "U9: Ctrl+C with empty search under /usage and no draft leaves /usage active" {
+test "U9: Ctrl+C with empty search under /usage and no draft closes /usage without arming exit" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -9113,7 +9137,9 @@ test "U9: Ctrl+C with empty search under /usage and no draft leaves /usage activ
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 
     try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
-    try std.testing.expect(app.input_runtime.usage_menu.active);
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
     try std.testing.expect(!app.should_exit);
 }
 
