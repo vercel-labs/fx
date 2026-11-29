@@ -11243,10 +11243,10 @@ tmuxTest(
         pane.includes("vercel") &&
         pane.includes("codex") &&
         pane.includes("grok") &&
-        pane.includes("google · Google (AI Pro or Ultra plan, or Gemini API key)"),
+        /^\s*google\s*$/m.test(pane),
       TIMEOUT,
     );
-    expect(providerList).toContain("Google (AI Pro or Ultra plan, or Gemini API key)");
+    expect(providerList).not.toContain("Gemini API key");
 
     await session.sendKeys("Down");
     await session.sendKeys("Down");
