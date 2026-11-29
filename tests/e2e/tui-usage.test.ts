@@ -339,6 +339,33 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.sendText("/usage");
       const unknownPane = await session.waitForText("This session", TIMEOUT);
       expect(unknownPane).toMatch(/total\s+2\.5K\s+600\s+700\s+cost unknown/);
+
+      // Quit, start a fresh process without -c, and pick the saved session via /resume.
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("This session"), TIMEOUT);
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd()).toBe(true);
+      await session.kill();
+      session = null;
+
+      session = await TmuxSession.create({
+        cwd: realpathSync(workspace),
+        env,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/resume");
+      await session.waitForPane(
+        (pane) => pane.includes("Sessions") && pane.includes("first prompt"),
+        TIMEOUT,
+      );
+      await session.sendKeys("Enter");
+      await session.waitForPane(
+        (pane) => pane.includes("STEP_THREE_NO_COST") && pane.includes("3.8k tok") && pane.includes("cost unknown"),
+        TIMEOUT,
+      );
+      await session.sendText("/usage");
+      const pickedPane = await session.waitForText("This session", TIMEOUT);
+      expect(pickedPane).toMatch(/total\s+2\.5K\s+600\s+700\s+cost unknown/);
     },
     TIMEOUT * 2,
   );
