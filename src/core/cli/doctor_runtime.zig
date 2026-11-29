@@ -17,31 +17,13 @@ const safe_git = @import("../shell_command/safe_git.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const app_runtime_setup = @import("../app/app_runtime_setup.zig");
+const doctor_check = @import("../output/doctor_check.zig");
 
 const Allocator = std.mem.Allocator;
 const default_session_diagnostics_limit: usize = 64;
 
-pub const CheckStatus = enum {
-    ok,
-    warn,
-    fail,
-};
-
-pub const Check = struct {
-    name: []const u8,
-    status: CheckStatus,
-    detail: []const u8,
-    owned_detail: ?[]u8 = null,
-    /// What to run or change, for a check that found a problem.
-    fix: ?[]const u8 = null,
-    owned_fix: ?[]u8 = null,
-
-    pub fn deinit(self: *Check, alloc: Allocator) void {
-        if (self.owned_detail) |detail| alloc.free(detail);
-        if (self.owned_fix) |fix| alloc.free(fix);
-        self.* = undefined;
-    }
-};
+const Check = doctor_check.Check;
+const CheckStatus = doctor_check.CheckStatus;
 
 pub const Snapshot = struct {
     workspace_root: []u8,

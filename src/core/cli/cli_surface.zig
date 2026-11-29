@@ -29,6 +29,7 @@ const model_provider = @import("../config/model_provider.zig");
 const profiles = @import("../profiles/profiles.zig");
 const app_profile_runtime = @import("../app/app_profile_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const doctor_check = @import("../output/doctor_check.zig");
 const doctor_runtime = @import("doctor_runtime.zig");
 const doctor_probes = @import("doctor_probes.zig");
 const mcp_runtime = @import("../mcp_host/runtime.zig");
@@ -5092,7 +5093,7 @@ const DoctorProbes = struct {
         alloc: Allocator,
         provider: model_provider.ProviderId,
         deadline_ms: i64,
-        out: *std.ArrayList(doctor_runtime.Check),
+        out: *std.ArrayList(doctor_check.Check),
         results: *std.ArrayList(output_contracts.McpServerResult),
     ) !void {
         if (self.catalog) |probe| try doctor_probes.catalogChecks(out, alloc, probe, provider, deadline_ms);
@@ -5175,10 +5176,10 @@ fn stderrIsTerminal() bool {
 /// `unconfirmed` holds that line's detail, which the caller frees.
 fn mergeDoctorChecks(
     alloc: Allocator,
-    local: []const doctor_runtime.Check,
-    probe_checks: []const doctor_runtime.Check,
+    local: []const doctor_check.Check,
+    probe_checks: []const doctor_check.Check,
     provider_asked: bool,
-    out: *std.ArrayList(doctor_runtime.Check),
+    out: *std.ArrayList(doctor_check.Check),
     unconfirmed: *?[]u8,
 ) !void {
     var verified_auth = false;
@@ -5236,7 +5237,7 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
         debug_trace.logf("doctor", "wait notice not written err={s}", .{@errorName(err)});
     };
 
-    var state_checks: std.ArrayList(doctor_runtime.Check) = .empty;
+    var state_checks: std.ArrayList(doctor_check.Check) = .empty;
     defer {
         for (state_checks.items) |*entry| entry.deinit(alloc);
         state_checks.deinit(alloc);
@@ -5259,7 +5260,7 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
     if (opts.deep) try doctor_runtime.appendStateChecks(&state_checks, alloc, state_options);
     progress.clear();
 
-    var probe_checks: std.ArrayList(doctor_runtime.Check) = .empty;
+    var probe_checks: std.ArrayList(doctor_check.Check) = .empty;
     defer {
         for (probe_checks.items) |*entry| entry.deinit(alloc);
         probe_checks.deinit(alloc);
@@ -5268,11 +5269,11 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
     defer server_results.deinit(alloc);
     try probes.checks(alloc, snapshot.provider, deadline_ms, &probe_checks, &server_results);
 
-    var local: std.ArrayList(doctor_runtime.Check) = .empty;
+    var local: std.ArrayList(doctor_check.Check) = .empty;
     defer local.deinit(alloc);
     try local.appendSlice(alloc, snapshot.checks);
     try local.appendSlice(alloc, state_checks.items);
-    var checks: std.ArrayList(doctor_runtime.Check) = .empty;
+    var checks: std.ArrayList(doctor_check.Check) = .empty;
     defer checks.deinit(alloc);
     var unconfirmed: ?[]u8 = null;
     defer if (unconfirmed) |detail| alloc.free(detail);
@@ -8243,7 +8244,7 @@ test "writeRenderedJsonLine renders doctor json through output contract" {
     var capture = CaptureOutput.init(std.testing.allocator);
     defer capture.deinit();
 
-    var checks = [_]doctor_runtime.Check{
+    var checks = [_]doctor_check.Check{
         .{ .name = "auth", .status = .ok, .detail = "AI_GATEWAY_API_KEY is configured" },
         .{ .name = "gh", .status = .warn, .detail = "GitHub CLI not found in PATH" },
     };
