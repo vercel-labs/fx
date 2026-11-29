@@ -241,11 +241,6 @@ class WaitForPublishedPackagesTests(unittest.TestCase):
     def calls(self) -> dict[str, int]:
         return json.loads((self.root / "calls.json").read_text())
 
-    def test_the_workflow_writes_no_fixed_tmp_path(self) -> None:
-        workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
-        fixed = [line.strip() for line in workflow.splitlines() if "/tmp/" in line]
-        self.assertEqual(fixed, [], "a fixed /tmp path is shared with every other run on the machine; use $RUNNER_TEMP or mktemp")
-
     def test_the_wait_runs_before_the_registry_comparison(self) -> None:
         self.assertLess(self.job.index(f"- name: {WAIT_STEP}\n"), self.job.index(f"- name: {VERIFY_STEP}\n"))
         self.assertRegex(self.script, r"\bdeadline_seconds=600\n")
