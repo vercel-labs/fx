@@ -15083,6 +15083,7 @@ describe("acp: model-independent", () => {
         ["child_open_tool", "toolbox", { open: MCP_TOOL_NAME, kind: "tool" }],
         ["child_open_server", "toolbox", { open: "fixture", kind: "mcp_server" }],
         ["child_search", "toolbox", { search: "echo" }],
+        ["child_run_bash", "toolbox", { run: "bash", arguments: {} }],
       ];
       const gateway = startDynamicFakeGateway((body) => {
         if (!body.includes('"name":"subagent"')) {
@@ -15119,6 +15120,7 @@ describe("acp: model-independent", () => {
         const search = JSON.parse(reloadMcpResult(gateway, "child_search"));
         expect(search.mcp_state).toBe("servers_changed");
         expect(search.mcp_error).toBe(`MCP search is not available to this work: ${reason}`);
+        expect(reloadMcpResult(gateway, "child_run_bash")).toBe("No tool named bash is in the toolbox. Use toolbox search to find it.");
         expect(client.stderr).toBe("");
       } finally {
         writeFileSync(hold.release, "");

@@ -14,6 +14,16 @@ var real_io: ?std.Io = null;
 // application installs `real_io` from main before spawning threads.
 var fallback_threaded: std.Io.Threaded = .init_single_threaded;
 
+// The fallback is built once, by the first thread that needs it, because
+// building it installs process storage: the Darwin process adapter,
+// `net_connect.wrap`, and `os_errors.wrap` each write one vtable there before
+// returning it, so a second builder would race with the first. The other
+// threads read the finished value after `fallback_phase` turns `ready`.
+var fallback_io: std.Io = undefined;
+
+const FallbackPhase = enum(u8) { empty, building, ready };
+var fallback_phase: std.atomic.Value(FallbackPhase) = .init(.empty);
+
 var global_environ: ?*const std.process.Environ.Map = null;
 var global_environ_block: ?std.process.Environ.Block = null;
 var global_raw_environ: ?RawEnviron = null;
@@ -48,6 +58,13 @@ pub fn restoreIoForTest(previous: ?std.Io) void {
     real_io = previous;
 }
 
+/// Tests only: forgets the fallback Io, so the next `getIo` call builds it
+/// again. A test starts several threads on that first call with it.
+fn forgetFallbackIoForTest() void {
+    comptime std.debug.assert(builtin.is_test);
+    fallback_phase.store(.empty, .monotonic);
+}
+
 fn process_io_for(comptime os_tag: std.Target.Os.Tag, zio: std.Io) std.Io {
     return if (os_tag == .macos) darwin_process_spawn.wrap(zio) else zio;
 }
@@ -61,6 +78,25 @@ pub noinline fn getIo() std.Io {
 }
 
 noinline fn fallbackIo() std.Io {
+    while (true) {
+        switch (fallback_phase.load(.acquire)) {
+            .ready => return fallback_io,
+            // Building installs one vtable and keeps no lock, so a waiter spins
+            // for a few stores. It cannot wait on `std.Io.Mutex` here: the
+            // fallback Io is that mutex's own `Io` parameter.
+            .building => std.atomic.spinLoopHint(),
+            .empty => {
+                if (fallback_phase.cmpxchgStrong(.empty, .building, .acquire, .acquire) != null) continue;
+                const io = buildFallbackIo();
+                fallback_io = io;
+                fallback_phase.store(.ready, .release);
+                return io;
+            },
+        }
+    }
+}
+
+fn buildFallbackIo() std.Io {
     if (comptime builtin.is_test) return processIo(std.testing.io);
     return processIo(fallback_threaded.io());
 }
@@ -147,6 +183,56 @@ test "getIo Darwin test fallback runs a child through the selected backend" {
     }
     try std.testing.expectEqualStrings("get-io-spawn-ok", result.stdout);
     try std.testing.expectEqualStrings("", result.stderr);
+}
+
+test "every thread on the first fallback getIo call gets the same complete vtable" {
+    const Caller = struct {
+        const thread_count = 4;
+
+        const Result = struct {
+            io: std.Io,
+            vtable: std.Io.VTable,
+        };
+
+        fn run(start: *std.atomic.Value(bool), results: *[thread_count]Result, index: usize) void {
+            while (!start.load(.acquire)) std.atomic.spinLoopHint();
+            const io = getIo();
+            // The copy is taken on the calling thread, so a caller that read a
+            // half-written vtable records it here.
+            results[index] = .{ .io = io, .vtable = io.vtable.* };
+        }
+    };
+
+    const previous = real_io;
+    real_io = null;
+    defer real_io = previous;
+    forgetFallbackIoForTest();
+
+    var results: [Caller.thread_count]Caller.Result = undefined;
+    var threads: [Caller.thread_count]std.Thread = undefined;
+    var start = std.atomic.Value(bool).init(false);
+    // Every thread joins once when this block ends, so a failing assertion
+    // below cannot join one twice.
+    {
+        var spawned: usize = 0;
+        defer {
+            // A failed spawn must not leave the threads already started waiting.
+            start.store(true, .release);
+            for (threads[0..spawned]) |*thread| thread.join();
+        }
+        for (&threads, 0..) |*thread, index| {
+            thread.* = try std.Thread.spawn(.{}, Caller.run, .{ &start, &results, index });
+            spawned += 1;
+        }
+        start.store(true, .release);
+    }
+
+    const expected = getIo();
+    for (results) |result| {
+        try std.testing.expectEqual(std.testing.io.userdata, result.io.userdata);
+        try std.testing.expectEqual(expected.vtable, result.io.vtable);
+        try std.testing.expectEqualDeep(expected.vtable.*, result.vtable);
+    }
 }
 
 test "process I/O connects TCP through net_connect, checks network errors, and keeps every other entry" {

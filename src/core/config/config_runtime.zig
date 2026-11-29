@@ -813,6 +813,30 @@ pub fn loadMergedSettings(alloc: Allocator, workspace_root: []const u8) !Setting
     return loadMergedSettingsFromPaths(alloc, paths);
 }
 
+pub fn loadProfileSettings(alloc: Allocator, workspace_root: []const u8) !Settings {
+    var paths = try discoverPathsWithOptionalHome(alloc, io_mod.homeDir(), workspace_root);
+    defer paths.deinit(alloc);
+    return loadProfileSettingsFromPaths(alloc, paths);
+}
+
+pub fn loadProfileSettingsFromHome(alloc: Allocator, home_dir: []const u8, workspace_root: []const u8) !Settings {
+    var paths = try discoverPathsFromHome(alloc, home_dir, workspace_root);
+    defer paths.deinit(alloc);
+    return loadProfileSettingsFromPaths(alloc, paths);
+}
+
+pub fn loadProfileSettingsFromFxHome(alloc: Allocator, fx_home: []const u8, workspace_root: []const u8) !Settings {
+    const trimmed_workspace = normalizeWorkspaceRoot(workspace_root);
+    if (trimmed_workspace.len == 0) return error.InvalidWorkspaceRoot;
+    const settings_path = try std.Io.Dir.path.join(alloc, &.{ fx_home, "settings.json" });
+    defer alloc.free(settings_path);
+    return loadProfileSettingsFromPaths(alloc, .{
+        .user_settings = settings_path,
+        .workspace_settings = &.{},
+        .workspace_root = @constCast(trimmed_workspace),
+    });
+}
+
 pub fn loadProjectMcpChoices(
     alloc: Allocator,
     workspace_root: []const u8,
@@ -1715,13 +1739,7 @@ pub fn loadMergedSettingsFromPaths(alloc: Allocator, paths: Paths) !Settings {
         if (parsed.value != .object) return error.InvalidSettingsShape;
 
         try mergeSettingsFile(&settings, alloc, paths.workspace_settings);
-
-        var user_settings = try parseSettingsValueForLayer(alloc, parsed.value, .profile, true);
-        defer user_settings.deinit(alloc);
-        user_settings.context_limits.retag(.user_global);
-        try mergeSettings(&settings, &user_settings, alloc);
-
-        try mergeWorkspaceOverridesFromValue(&settings, alloc, parsed.value, paths.workspace_root);
+        try mergeProfileSettingsFromValue(&settings, alloc, parsed.value, paths.workspace_root);
     } else {
         try mergeSettingsFile(&settings, alloc, paths.workspace_settings);
     }
@@ -1733,6 +1751,38 @@ pub fn loadMergedSettingsFromPaths(alloc: Allocator, paths: Paths) !Settings {
     }
     try resolve_provider_selection(&settings);
     return settings;
+}
+
+fn loadProfileSettingsFromPaths(alloc: Allocator, paths: Paths) !Settings {
+    var settings = Settings{};
+    errdefer settings.deinit(alloc);
+
+    const user_text = try readOptionalUserSettingsFile(alloc, paths);
+    defer if (user_text) |owned| alloc.free(owned);
+
+    if (user_text) |text| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, text, .{});
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidSettingsShape;
+
+        try mergeProfileSettingsFromValue(&settings, alloc, parsed.value, paths.workspace_root);
+    }
+    // Callers read only the sandbox keys, so the provider is left unbound: binding
+    // it needs the mods' connections, and a failed bind must not refuse remote runs.
+    return settings;
+}
+
+fn mergeProfileSettingsFromValue(
+    settings: *Settings,
+    alloc: Allocator,
+    value: std.json.Value,
+    workspace_root: []const u8,
+) !void {
+    var user_settings = try parseSettingsValueForLayer(alloc, value, .profile, true);
+    defer user_settings.deinit(alloc);
+    user_settings.context_limits.retag(.user_global);
+    try mergeSettings(settings, &user_settings, alloc);
+    try mergeWorkspaceOverridesFromValue(settings, alloc, value, workspace_root);
 }
 
 pub fn loadStartupStatusSettingsFromPaths(alloc: Allocator, paths: Paths) !StartupStatusSettings {
@@ -3613,8 +3663,12 @@ test "sandbox_team and sandbox_project parse, merge, and refuse what is not a Ve
 
     try std.testing.expectError(error.InvalidSandboxTeamType, parseSettingsJson(alloc, "{\"sandbox_team\":5}"));
     try std.testing.expectError(error.InvalidSandboxTeamValue, parseSettingsJson(alloc, "{\"sandbox_team\":\"\"}"));
+    try std.testing.expectError(error.InvalidSandboxTeamValue, parseSettingsJson(alloc, "{\"sandbox_team\":\".\"}"));
+    try std.testing.expectError(error.InvalidSandboxTeamValue, parseSettingsJson(alloc, "{\"sandbox_team\":\"..\"}"));
     try std.testing.expectError(error.InvalidSandboxTeamValue, parseSettingsJson(alloc, "{\"sandbox_team\":\"a b\"}"));
     try std.testing.expectError(error.InvalidSandboxTeamValue, parseSettingsJson(alloc, "{\"sandbox_team\":\"acme/evil\"}"));
+    try std.testing.expectError(error.InvalidSandboxProjectValue, parseSettingsJson(alloc, "{\"sandbox_project\":\".\"}"));
+    try std.testing.expectError(error.InvalidSandboxProjectValue, parseSettingsJson(alloc, "{\"sandbox_project\":\"..\"}"));
     const long_name: []const u8 = &@as([101]u8, @splat('a'));
     const too_long = try alloc.print("{{\"sandbox_team\":\"{s}\"}}", .{long_name});
     defer alloc.free(too_long);
@@ -3644,6 +3698,79 @@ test "sandbox names in a project .fx.json are ignored with the profile-only warn
     try std.testing.expectEqual(@as(usize, 2), result.diagnostics.len);
     try expectIgnoredProjectKey(result.diagnostics, "sandbox_team");
     try expectIgnoredProjectKey(result.diagnostics, "sandbox_project");
+}
+
+test "loadProfileSettings ignores malformed .fx.json and merges profile workspace overrides" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{not valid json}\n");
+
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const fx_home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx");
+    defer alloc.free(fx_home);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+
+    var buf: std.Io.Writer.Allocating = .init(alloc);
+    defer buf.deinit();
+    var jw: std.json.Stringify = .{ .writer = &buf.writer };
+    try jw.beginObject();
+    try jw.objectField("experimental");
+    try jw.beginObject();
+    try jw.objectField("sandbox_execution");
+    try jw.write(true);
+    try jw.endObject();
+    try jw.objectField("sandbox_team");
+    try jw.write("top-team");
+    try jw.objectField("sandbox_project");
+    try jw.write("top-project");
+    try jw.objectField("workspaces");
+    try jw.beginObject();
+    try jw.objectField(workspace_root);
+    try jw.beginObject();
+    try jw.objectField("sandbox_team");
+    try jw.write("ws-team");
+    try jw.endObject();
+    try jw.endObject();
+    try jw.endObject();
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", buf.written());
+
+    var from_home = try loadProfileSettingsFromHome(alloc, home_root, workspace_root);
+    defer from_home.deinit(alloc);
+    try std.testing.expectEqual(true, from_home.experimental_sandbox_execution.?);
+    try std.testing.expectEqualStrings("ws-team", from_home.sandbox_team.?);
+    try std.testing.expectEqualStrings("top-project", from_home.sandbox_project.?);
+
+    var from_fx_home = try loadProfileSettingsFromFxHome(alloc, fx_home, workspace_root);
+    defer from_fx_home.deinit(alloc);
+    try std.testing.expectEqual(true, from_fx_home.experimental_sandbox_execution.?);
+    try std.testing.expectEqualStrings("ws-team", from_fx_home.sandbox_team.?);
+    try std.testing.expectEqualStrings("top-project", from_fx_home.sandbox_project.?);
+}
+
+test "loadProfileSettings reads the sandbox keys when the profile's provider comes from a mod" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    // `my-connection` has no definition in settings.json, as when a mod installs it.
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"provider\":\"my-connection\",\"sandbox_team\":\"acme\"}");
+
+    const fx_home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx");
+    defer alloc.free(fx_home);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+
+    var settings = try loadProfileSettingsFromFxHome(alloc, fx_home, workspace_root);
+    defer settings.deinit(alloc);
+    try std.testing.expectEqualStrings("acme", settings.sandbox_team.?);
 }
 
 test "old renamed groups are not read; status_line and sound are" {

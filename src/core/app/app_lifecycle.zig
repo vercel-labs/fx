@@ -317,6 +317,10 @@ pub const StartupState = struct {
     /// `experimental.sandbox_execution`: run the shell commands that the
     /// sandbox config places in a sandbox.
     sandbox_execution: bool = false,
+    /// Resolved `sandbox_team` slug from the profile; empty when unset or rejected.
+    sandbox_team: []u8 = &.{},
+    /// Resolved `sandbox_project` name from the profile; empty when unset or rejected.
+    sandbox_project: []u8 = &.{},
     notification_attention_required: bool = false,
     notification_max: bool = false,
     experimental_hooks: bool = false,
@@ -333,6 +337,8 @@ pub const StartupState = struct {
         if (self.selected_model.len > 0) alloc.free(self.selected_model);
         if (self.configured_model.len > 0) alloc.free(self.configured_model);
         if (self.review_model.len > 0) alloc.free(self.review_model);
+        if (self.sandbox_team.len > 0) alloc.free(self.sandbox_team);
+        if (self.sandbox_project.len > 0) alloc.free(self.sandbox_project);
         if (self.provider_order.len > 0) {
             for (self.provider_order) |slug| alloc.free(@constCast(slug));
             alloc.free(self.provider_order);
@@ -1011,6 +1017,8 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.notification_turn_end = sound_on_override orelse settings.notification_turn_end orelse notification_sound.default_enabled;
     state.workspace_capture = settings.experimental_workspace_capture orelse false;
     state.sandbox_execution = settings.experimental_sandbox_execution orelse false;
+    state.sandbox_team = try alloc.dupe(u8, settings.sandbox_team orelse "");
+    state.sandbox_project = try alloc.dupe(u8, settings.sandbox_project orelse "");
     state.notification_attention_required = sound_on_override orelse settings.notification_attention_required orelse notification_sound.default_enabled;
     state.notification_max = max_override orelse settings.notification_max orelse false;
     state.experimental_hooks = settings.experimental_hooks orelse false;

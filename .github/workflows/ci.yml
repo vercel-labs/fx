@@ -44,7 +44,9 @@ jobs:
       matrix:
         include:
           - optimize: ReleaseSafe
-            test_timeout_seconds: 1500
+            # Passing runs take 950 to 1400 seconds, most of it compiling the
+            # test binary, so this limit catches a hang, not a slow runner.
+            test_timeout_seconds: 2100
     steps:
       - uses: actions/checkout@v4
 

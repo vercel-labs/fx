@@ -688,9 +688,9 @@ pub const Process = struct {
             p.pid_lock.lockUncancelable(p.io);
             var status: c_int = 0;
             const result = std.c.waitpid(pid, &status, std.c.W.NOHANG);
-            // -1 means the pid is no longer ours to wait for; treat it as gone.
-            const gone = result == pid or result == -1;
-            if (result == pid) p.exit = exitOf(@bitCast(status));
+            const step = classifyWait(pid, result, std.posix.errno(result));
+            if (step == .exited) p.exit = exitOf(@bitCast(status));
+            const gone = step == .exited or step == .gone;
             if (gone) {
                 // Told while its id can't yet come round.
                 helper.tell(p.io, '-', pid);
@@ -701,8 +701,22 @@ pub const Process = struct {
                 try p.awaitStderr(generation);
                 return p.post(.{ .exited = generation });
             }
+            if (step == .retry) continue;
             try p.io.sleep(.fromMilliseconds(p.options.poll_ms), .awake);
         }
+    }
+
+    const WaitStep = enum { running, exited, gone, retry };
+
+    /// What one `waitpid(pid, WNOHANG)` that returned `result` with errno
+    /// `err` says about the server. An interrupted call says nothing, so it
+    /// is asked again: counting the server gone would tell the exit helper
+    /// it was reaped while it runs (`tests/tla/mcp/ExitReaper.tla` Reap). Any
+    /// other -1 means the pid is no longer ours to wait for.
+    fn classifyWait(pid: std.posix.pid_t, result: std.posix.pid_t, err: std.posix.E) WaitStep {
+        if (result == pid) return .exited;
+        if (result == -1) return if (err == .INTR) .retry else .gone;
+        return .running;
     }
 
     /// Waits up to `stderr_drain_ms` for `generation`'s stderr reader to
@@ -1350,4 +1364,20 @@ test "a timed wait starts no task, so it works where none can run" {
     p.init(threaded.io(), testing.allocator, .{ .argv = &.{"/bin/true"}, .config = test_config });
     defer p.deinit();
     try testing.expect((try p.next(20)) == .timeout);
+}
+
+test "a server wait that a signal interrupted asks again" {
+    try testing.expectEqual(Process.WaitStep.retry, Process.classifyWait(7, -1, .INTR));
+}
+
+test "a server wait that finds no child to wait for counts the server gone" {
+    try testing.expectEqual(Process.WaitStep.gone, Process.classifyWait(7, -1, .CHILD));
+}
+
+test "a server wait that finds the server still running keeps it" {
+    try testing.expectEqual(Process.WaitStep.running, Process.classifyWait(7, 0, .SUCCESS));
+}
+
+test "a server wait that reaps the server counts it exited" {
+    try testing.expectEqual(Process.WaitStep.exited, Process.classifyWait(7, 7, .SUCCESS));
 }
