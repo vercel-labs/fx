@@ -9,7 +9,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runRefusal } from "../acp/refusal";
+import { runRefusal } from "../lib/refusal";
 
 const driver = join(import.meta.dir, "driver.ts");
 const NEEDS = "--only needs a surface name";

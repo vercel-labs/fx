@@ -1,0 +1,25 @@
+// Runs a driver with arguments it must refuse, for the driver tests under
+// tests/tla/drivers/ that check a driver refuses its arguments.
+import { readFileSync } from "node:fs";
+
+export type Refusal = { exit: number | null; output: string };
+
+/// Runs `bun driver args` with its output in `log`, so no pipe can hold the
+/// test. A driver that accepts its arguments runs its plans instead, which
+/// takes minutes, so it is stopped at `bound` ms and `exit` is null.
+export async function runRefusal(
+  driver: string,
+  args: string[],
+  env: Record<string, string>,
+  log: string,
+  bound = 60_000,
+): Promise<Refusal> {
+  // An ambient FX_TLA_CASE would name the driver's report folder fx-tla-<case>-*, which acpReports could count.
+  const proc = Bun.spawn(["sh", "-c", `log="$1"; shift; exec bun "$0" "$@" > "$log" 2>&1`, driver, log, ...args], {
+    env: { ...process.env, FX_SOUND: "0", FX_TLA_CASE: "driver", ...env },
+  });
+  const exit = await Promise.race([proc.exited, Bun.sleep(bound).then(() => null)]);
+  if (exit === null) proc.kill();
+  await proc.exited;
+  return { exit, output: readFileSync(log, "utf8") };
+}
