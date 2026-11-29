@@ -329,11 +329,11 @@ pub fn Runtime(comptime App: type) type {
                             if (!intent.extend_selection and
                                 app.input_runtime.edit_state.selectionRange() == null)
                             {
-                                if (!agent.stream.active and try provider_picker_rt.stepBack(app)) {
+                                if (!composerBorrowedForPicker(app) and !agent.stream.active and try provider_picker_rt.stepBack(app)) {
                                     app.shell.render_requests.request(.footer);
                                     return;
                                 }
-                                if (try completion_rt.stepBackModelPicker(app, agent)) {
+                                if (!paste_rt.catalogMenuOwnsComposer(app) and try completion_rt.stepBackModelPicker(app, agent)) {
                                     app.shell.render_requests.request(.footer);
                                     return;
                                 }
@@ -4326,6 +4326,13 @@ const RoutingFakeApp = struct {
     upgrade_apply_count: usize = 0,
     upgrade_denied_count: usize = 0,
     suspend_count: usize = 0,
+    mcp: struct {
+        host_menu_active: bool = false,
+
+        pub fn hostMenuActive(self: @This()) bool {
+            return self.host_menu_active;
+        }
+    } = .{},
     workspace_access: app_workspace_runtime.Access = .{},
     clipboard_image_reads: usize = 0,
     clipboard_text: ?[]const u8 = null,
@@ -9208,6 +9215,50 @@ test "B1829 T4: Ctrl+C under /usage with search and pasted block clears pasted_b
     try std.testing.expect(app.input_runtime.usage_menu.active);
     try std.testing.expect(app.input_runtime.usage_draft != null);
     try std.testing.expectEqualStrings("keep my prompt", app.input_runtime.usage_draft.?.edit.input.items);
+}
+
+test "FXC-2023 T3: Left arrow under borrowed composer moves cursor instead of stepping back provider or model picker" {
+    const alloc = std.testing.allocator;
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.instances.agents_menu.open = true;
+        try app.input_runtime.textReplacementState().replace(alloc, "/provider codex ");
+        try app.input_runtime.picker.beginProviderPickerFlow(alloc, "codex", "", .method);
+
+        try feedRoutingBytes(&app, "\x1b[D");
+        try std.testing.expectEqualStrings("/provider codex ", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual("/provider codex ".len - 1, app.input_runtime.edit_state.cursor);
+        try std.testing.expectEqual(picker_state.ProviderPickerStage.method, app.input_runtime.picker.provider_picker_stage);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.input_runtime.help_menu.active = true;
+        try app.input_runtime.textReplacementState().replace(alloc, "/model openai/gpt-5 ");
+        try app.input_runtime.picker.beginModelPickerFlow(alloc, "openai/gpt-5", 0, false, false, .effort);
+
+        try feedRoutingBytes(&app, "\x1b[D");
+        try std.testing.expectEqualStrings("/model openai/gpt-5 ", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual("/model openai/gpt-5 ".len - 1, app.input_runtime.edit_state.cursor);
+        try std.testing.expectEqual(ModelPickerStage.effort, app.input_runtime.picker.model_picker_stage);
+    }
+}
+
+test "FXC-2023 T4: Right arrow under /mcp menu moves cursor without inserting inline slash completion" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.shell.layout.cols = 96;
+    app.mcp.host_menu_active = true;
+
+    try feedRoutingBytes(&app, "explain /he");
+    try std.testing.expectEqualStrings("explain /he", app.input_runtime.edit_state.input.items);
+
+    try feedRoutingBytes(&app, "\x1b[C");
+    try std.testing.expectEqualStrings("explain /he", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual("explain /he".len, app.input_runtime.edit_state.cursor);
+    try std.testing.expect(app.mcp.hostMenuActive());
 }
 
 test "app_input_runtime usage dashboard preserves a stashed draft across search and clears search on Ctrl+C" {
