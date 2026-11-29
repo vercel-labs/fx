@@ -22,9 +22,11 @@
 # must pass.
 #
 # provider-compaction-refold.cfg resumes sessions an older fx saved with m1's
-# turns kept raw after u1's summary: the next turn summarizes them again
-# before its first request. It must pass; mutation-refold-keeps-bound, a
-# repair that leaves them raw, must violate SentAfterRead.
+# turns kept raw after its own summary, the steps of the turn running then
+# among them: the next turn summarizes them again before its first request.
+# It must pass; mutation-refold-keeps-bound, a repair that leaves them raw,
+# and mutation-refold-misses-open-turn, a resume that does not count the
+# running turn's kept steps, must violate SentAfterRead.
 #
 # Usage: ./check.sh [config ...]
 set -eu
@@ -43,4 +45,5 @@ ProviderCompaction provider-compaction-unbound - -deadlock
 ProviderCompaction provider-compaction-mutation-summary-keeps-bound NoDroppedReasoning -deadlock
 ProviderCompaction provider-compaction-refold - -deadlock
 ProviderCompaction provider-compaction-mutation-refold-keeps-bound SentAfterRead -deadlock
+ProviderCompaction provider-compaction-mutation-refold-misses-open-turn SentAfterRead -deadlock
 VERDICTS

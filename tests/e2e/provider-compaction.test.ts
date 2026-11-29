@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Body, Message, ProviderGatewayOptions } from "./provider-compaction-gateway";
-import { compactionRecordPath, logLines, rewriteLogLines, savedText } from "./saved-sessions";
+import { compactionRecordPath, logLines, rebuildLog, rewriteLogLines, savedText, sessionDir } from "./saved-sessions";
 
 process.env.FX_E2E_DISABLE_DOTENV = "1";
 const { FAMILIES, isCompactionRequest, isFxSummaryRequest, lastUserText, leadingSystem, startProviderGateway, withoutCacheMarkers, blockKeyOf } = await import("./provider-compaction-gateway");
@@ -521,6 +521,145 @@ describe("provider compaction", () => {
       for (const one of summaries) expect(JSON.stringify(one.body.prompt)).not.toMatch(/SIG_/);
       expect(compactions()).toBe(compactionsAfterSummary + 1);
       for (const signature of laterSignatures) expect(savedText(home, sessionId)).toContain(signature);
+    });
+  }, 240_000);
+
+  /**
+   * A session on `model` through the fake gateway with no turn yet, then
+   * `body` with it. The gateway's evidence is kept when `body` fails.
+   */
+  async function withEmptySession(model: string, options: Partial<ProviderGatewayOptions>, body: (session: Omit<Session, "sessionId" | "sixthConversation" | "sixthTurns" | "before">, gateway: Gateway) => Promise<void>) {
+    const { root, home, cwd } = fixture(model);
+    const started = startProviderGateway({ models: [], defaultModel: model, step, compaction: () => ({ kind: "block" }), ...options });
+    const { gateway, edits, observed, counts } = started;
+    const env: Record<string, string> = {
+      PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+      AI_GATEWAY_API_KEY: "synthetic-provider-compaction", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
+      ...sanitizerOptions(),
+      FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: model, FX_TRACE_LOG: join(root, "trace.log"),
+      FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    };
+    let passed = false;
+    try {
+      await body({ root, home, cwd, env }, started);
+      passed = true;
+    } finally {
+      gateway.stop();
+      if (passed) rmSync(root, { recursive: true, force: true });
+      else {
+        writeFileSync(join(root, "requests.json"), JSON.stringify(observed.map((request) => request.body), null, 1));
+        console.error(`provider compaction evidence retained: ${root} edits=${JSON.stringify(edits)} counts=${JSON.stringify(counts)}`);
+      }
+    }
+  }
+
+  /** The repair after a resume on `model`: the first request of `turn` starts
+   * with fx's new summary and sends no signed turn, no provider block was
+   * asked for, and the log gained one compaction after what it held. */
+  async function expectRefoldedResume(session: { root: string; home: string; cwd: string; env: Record<string, string> }, gateway: Gateway, sessionId: string, model: string, turn: number) {
+    const { root, home, cwd, env } = session;
+    const { observed, counts, edits } = gateway;
+    const log = join(sessionDir(home, sessionId), "log.jsonl");
+    const saved = readFileSync(log, "utf8");
+    const compactions = () => logLines(home, sessionId).filter((line) => line.kind === "compacted").length;
+    const compactionsBefore = compactions(), from = observed.length, providerBefore = counts.provider;
+    const resumed = await ask({ ...env, FX_MODEL: model }, cwd, root, `t${turn}`, ["--resume", sessionId, "--model", model], `TURN ${turn} Continue.`);
+    expect(edits).toEqual([]);
+    expect(resumed.code).toBe(0);
+    const conversation = conversationOf(agentRequestFor(observed, from, turn)!);
+    expect(isFxSummary(conversation[0]!)).toBe(true);
+    expect(JSON.stringify(conversation)).not.toMatch(/SIG_/);
+    expect(counts.provider).toBe(providerBefore);
+    const summaries = observed.slice(from).filter((one) => one.kind === "fx_summary");
+    expect(summaries.length).toBeGreaterThan(0);
+    for (const one of summaries) expect(JSON.stringify(one.body.prompt)).not.toMatch(/SIG_/);
+    expect(compactions()).toBe(compactionsBefore + 1);
+    // Nothing saved before is rewritten (RULES R3.5).
+    expect(readFileSync(log, "utf8").startsWith(saved)).toBe(true);
+  }
+
+  /** `head` with every reply `from` wrote named as `to`'s, the same length.
+   * The turn context fx saved keeps naming `from`: fx sends that text again
+   * after a resume, and the reasoning was written after it. */
+  function renameReplies(head: string, from: string, to: string): string {
+    return head.replaceAll(new RegExp(`(?<!model: )${from.replaceAll(".", "\\.")}`, "g"), to);
+  }
+
+  test("a session whose compaction kept steps Claude signed in the turn it cut inside writes a new summary first on resume, and Claude accepts the turn", async () => {
+    // fx counts Claude 4.5 as not binding. Turn 2's third request overflows,
+    // and the compaction that recovers it summarizes turn 1 and keeps turn
+    // 2's two steps raw: they were signed before the summary. Rewritten to
+    // 4.6, the log is what an older fx saved inside a 4.6 turn.
+    const sonnet = "anthropic/claude-sonnet-4.5", boundSonnet = "anthropic/claude-sonnet-4.6";
+    const models = [sonnet, boundSonnet].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
+    let secondTurnRequests = 0;
+    // The older fx sent the kept steps after its summary in turn 2 itself;
+    // only the resume is checked.
+    let checking = false;
+    const cutStep = (request: { body: Body }) => {
+      const turn = Number(lastUserText(request.body).match(/TURN (\d+)/)?.[1] ?? 0);
+      if (turn !== 2) return { kind: "final" as const, text: turn === 1 ? `Turn 1 done. ${OLDER_TEXT}` : `Turn ${turn} done.` };
+      secondTurnRequests += 1;
+      if (secondTurnRequests <= 2) return { kind: "tool" as const, text: `Step ${secondTurnRequests}.` };
+      if (secondTurnRequests === 3) return { kind: "overflow" as const };
+      return { kind: "final" as const, text: "Turn 2 done." };
+    };
+    await withEmptySession(sonnet, { models, step: cutStep, checksSignatures: () => checking }, async (session, gateway) => {
+      const { root, home, cwd, env } = session;
+      const first = await ask(env, cwd, root, "t1", [], "TURN 1 Start the work.");
+      expect(first.code).toBe(0);
+      const sessionId: string = first.json.session_id;
+      const second = await ask(env, cwd, root, "t2", ["--resume", sessionId], "TURN 2 Work in steps.");
+      expect(second.code).toBe(0);
+      // The compaction cuts inside turn 2 and covers none of its steps,
+      // both of which were saved before it.
+      const lines = logLines(home, sessionId) as any[];
+      const compactedAt = lines.findIndex((line) => line.kind === "compacted");
+      expect(lines.filter((line) => line.kind === "compacted").length).toBe(1);
+      const cut = typeof lines[compactedAt].data === "string" ? JSON.parse(lines[compactedAt].data) : lines[compactedAt].data;
+      expect([cut.keep_from_turn, cut.keep_tool_steps]).toEqual([2, 0]);
+      expect(lines.slice(0, compactedAt).filter((line) => line.turn === 2 && line.type === "tool_result").length).toBe(2);
+      expect(lines.slice(compactedAt).some((line) => line.turn === 2 && line.kind === "turn_committed")).toBe(true);
+
+      rewriteLogLines(home, sessionId, (head) => renameReplies(head, sonnet, boundSonnet));
+      checking = true;
+      await expectRefoldedResume(session, gateway, sessionId, boundSonnet, 3);
+    });
+  }, 240_000);
+
+  test("a session whose compaction kept a turn Claude signed that yielded right before it writes a new summary first on resume, and Claude accepts the turn", async () => {
+    // Turn 2 runs a tool on Claude 4.5; Gemini's compaction at turn 3 keeps
+    // it raw. Rebuilt with turn 2 stopped for an upgrade's restart and
+    // rewritten to 4.6, the log is what an older fx saved when a turn yielded
+    // right before its compaction.
+    const sonnet = "anthropic/claude-sonnet-4.5", boundSonnet = "anthropic/claude-sonnet-4.6", gemini = "google/gemini-3-pro";
+    const models = [sonnet, boundSonnet, gemini].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
+    const yieldStep = (request: { body: Body }) => {
+      const turn = Number(lastUserText(request.body).match(/TURN (\d+)/)?.[1] ?? 0);
+      if (turn === 2 && request.body.prompt.at(-1)?.role !== "tool") return { kind: "tool" as const, text: "Step before the yield." };
+      return { kind: "final" as const, text: turn === 1 ? `Turn 1 done. ${OLDER_TEXT}` : `Turn ${turn} done.` };
+    };
+    await withEmptySession(sonnet, { models, step: yieldStep }, async (session, gateway) => {
+      const { root, home, cwd, env } = session;
+      const first = await ask(env, cwd, root, "t1", [], "TURN 1 Start the work.");
+      expect(first.code).toBe(0);
+      const sessionId: string = first.json.session_id;
+      expect((await ask(env, cwd, root, "t2", ["--resume", sessionId], "TURN 2 Run a tool.")).code).toBe(0);
+      const third = await ask({ ...env, FX_MODEL: gemini, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t3", ["--resume", sessionId, "--model", gemini], "TURN 3 Continue.");
+      expect(third.code).toBe(0);
+
+      rebuildLog(home, sessionId, (line) => {
+        if (line.turn === 2 && line.kind === "item" && line.type === "turn_end") return { ...line, type: "turn_yielded", data: "{}" };
+        if (line.turn === 2 && line.kind === "turn_committed") return { ...line, kind: "turn_interrupted", reason: "closed" };
+        return JSON.parse(renameReplies(JSON.stringify(line), sonnet, boundSonnet));
+      });
+      // Turn 2's end, its yield, is the last turn end before the compaction.
+      const lines = logLines(home, sessionId) as any[];
+      const compactedAt = lines.findIndex((line) => line.kind === "compacted");
+      const lastEnd = lines.slice(0, compactedAt).filter((line) => line.kind === "turn_committed" || line.kind === "turn_interrupted").at(-1);
+      expect([lastEnd.turn, lastEnd.kind, lastEnd.reason]).toEqual([2, "turn_interrupted", "closed"]);
+      await expectRefoldedResume(session, gateway, sessionId, boundSonnet, 4);
     });
   }, 240_000);
 
