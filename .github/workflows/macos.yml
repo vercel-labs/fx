@@ -2,12 +2,15 @@ name: macOS
 
 # Linux CI covers everything that behaves the same on every platform. These
 # checks run only for changes that can behave differently on macOS; see
-# scripts/detect-macos-need.sh. Add the ci:macos label or dispatch this
-# workflow to request them for any other change.
+# scripts/detect-macos-need.sh. To request them for any other change, dispatch
+# this workflow, or add the ci:macos label: the next push or reopen reads it.
 
 on:
+  # Adding a label starts no run. A run per label used a second macOS runner,
+  # and a failed or cancelled label run kept the pull request blocked after
+  # its newer run passed.
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened]
   workflow_dispatch:
     inputs:
       sdk_native:
@@ -15,12 +18,10 @@ on:
         type: boolean
         default: false
 
-# A run started by a label waits for the run in progress instead of
-# cancelling it. A cancelled run still reports its macOS arm64 check, as a
-# failure, which reads as a broken pull request.
+# A new push cancels the run for the commit it replaces.
 concurrency:
   group: macos-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event.action != 'labeled' }}
+  cancel-in-progress: true
 
 permissions:
   contents: read

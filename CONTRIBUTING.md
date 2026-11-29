@@ -284,7 +284,7 @@ Other runs start only on request:
 
 | Run | Command |
 | --- | --- |
-| macOS checks | `gh workflow run macos.yml --ref your-branch`, or add the `ci:macos` label |
+| macOS checks | `gh workflow run macos.yml --ref your-branch`, or add the `ci:macos` label; the label takes effect on the next push |
 | libfx durable-session and MCP model checks | `gh workflow run ci.yml --ref your-branch` |
 | PGSO qualification | `gh workflow run pgso-macos-arm64.yml --ref your-branch` |
 | Linux PGSO qualification | `gh workflow run pgso-linux-arm64.yml --ref your-branch` or `pgso-linux-x86_64.yml` |

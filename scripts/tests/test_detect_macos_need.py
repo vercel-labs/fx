@@ -239,22 +239,33 @@ class DetectMacosNeedTests(unittest.TestCase):
         self.assertIn("failed", text)
 
 
-class MacosWorkflowConcurrencyTests(unittest.TestCase):
-    def test_only_a_label_run_waits_for_the_run_in_progress(self) -> None:
+class MacosWorkflowTriggerTests(unittest.TestCase):
+    def setUp(self) -> None:
         lines = (REPO_ROOT / ".github" / "workflows" / "macos.yml").read_text(encoding="utf-8").splitlines()
-        code = [line for line in lines if line.strip() and not line.lstrip().startswith("#")]
-        start = code.index("concurrency:")
+        self.code = [line for line in lines if line.strip() and not line.lstrip().startswith("#")]
 
+    def test_a_label_starts_no_run(self) -> None:
+        start = self.code.index("on:")
+        self.assertEqual(
+            ["on:", "  pull_request:", "    types: [opened, synchronize, reopened]"],
+            self.code[start : start + 3],
+        )
+        self.assertNotIn("labeled", "\n".join(self.code))
+
+    def test_a_new_push_cancels_the_run_it_replaces(self) -> None:
+        start = self.code.index("concurrency:")
         self.assertEqual(
             [
                 "concurrency:",
                 "  group: macos-${{ github.event.pull_request.number || github.ref }}",
-                "  cancel-in-progress: ${{ github.event.action != 'labeled' }}",
+                "  cancel-in-progress: true",
             ],
-            code[start : start + 3],
+            self.code[start : start + 3],
         )
-        self.assertFalse(code[start + 3].startswith(" "))
-        self.assertIn("    types: [opened, synchronize, reopened, labeled]", code[:start])
+        self.assertFalse(self.code[start + 3].startswith(" "))
+
+    def test_the_ci_macos_label_still_requests_macos_on_the_next_run(self) -> None:
+        self.assertIn("contains(github.event.pull_request.labels.*.name, 'ci:macos')", "\n".join(self.code))
 
 
 if __name__ == "__main__":
