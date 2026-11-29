@@ -170,6 +170,9 @@ ForkLeavesSource == [][Len(forks') > Len(forks) => log' = log]_vars
 RewindIsPrefix ==
     rw.point = 0 \/ (Len(log) >= rw.point - 1 /\ SubSeq(log, 1, rw.point - 1) = SubSeq(rw.old, 1, rw.point - 1))
 
+\* A rewind leaves exactly the turns before its prompt: the named turn and every later one are gone.
+RewindLeavesPrefix == [][rewinds' > rewinds => log' = SubSeq(log, 1, rw'.point - 1)]_vars
+
 \* A client that has read everything fx sent, and wasn't told its history
 \* was replaced, holds the session's history.
 InSync == \A c \in Conns : (open[c] /\ ~Pending(c) /\ ~stale[c]) => copy[c] = log
