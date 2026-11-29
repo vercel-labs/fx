@@ -1432,7 +1432,9 @@ pub fn Runtime(comptime App: type) type {
                 .renewal_deps = &deps,
             };
             defer summary_model.deinit();
-            const result = agent_runtime.compactContext(arena, &deps, .{
+            // The summary works in the allocator under the arena, which
+            // frees as the summary goes (`compactor.compact`).
+            const result = agent_runtime.compactContext(arena, std.heap.c_allocator, &deps, .{
                 .operation_id = operation_id,
                 .activity_origin = .manual,
                 .compactor = .{

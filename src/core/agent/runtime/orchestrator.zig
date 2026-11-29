@@ -8037,9 +8037,11 @@ pub fn compactionSize(agent: *const runtime_agent.Agent, capabilities: model_cap
 /// The one way context gets compacted: manual, automatic and provider-overflow
 /// compaction all come here. fx-compactor turns the raw conversation into a
 /// checkpoint; this saves it and reports progress. Null when there was
-/// nothing to compact. `alloc` owns the result.
+/// nothing to compact. `alloc` owns the result, and may be the turn's arena;
+/// `work` gives back what is freed with it, as `compactor.compact` needs.
 pub fn compactContext(
     alloc: Allocator,
+    work: Allocator,
     deps: *const AgentRuntimeDeps,
     request: ContextCompactionRequest,
 ) !?compactor.Result {
@@ -8054,7 +8056,7 @@ pub fn compactContext(
         .before_summary = request.before_summary,
     };
     if (progress.operation_id) |id| deps.compaction_activity.?.running(deps.ctx, id, .preparation);
-    return compactWithProgress(alloc, deps, request, &progress) catch |err| {
+    return compactWithProgress(alloc, work, deps, request, &progress) catch |err| {
         if (err == error.Cancelled) {
             compactor.traceEvent(trace_ctx, .transaction_failed, "stage={s} origin={s} err={s}", .{ @tagName(progress.stage), @tagName(request.activity_origin), @errorName(err) });
         } else {
@@ -8070,6 +8072,7 @@ pub fn compactContext(
 
 fn compactWithProgress(
     alloc: Allocator,
+    work: Allocator,
     deps: *const AgentRuntimeDeps,
     request: ContextCompactionRequest,
     progress: *CompactionProgress,
@@ -8078,7 +8081,7 @@ fn compactWithProgress(
     const cancel_flag = request.compactor.cancel_flag;
     var compactor_request = request.compactor;
     compactor_request.progress = progress.interface();
-    var result = try compactor.compact(alloc, compactor_request) orelse {
+    var result = try compactor.compact(alloc, work, compactor_request) orelse {
         compactor.traceEvent(trace_ctx, .decision, "decision=no_op origin={s} reason=nothing_to_compact", .{@tagName(request.activity_origin)});
         if (progress.operation_id) |id| deps.compaction_activity.?.settle(deps.ctx, id, .{ .outcome = .no_op });
         return null;
@@ -8501,7 +8504,20 @@ test "compaction activity transaction settles only after publication and preserv
                 .trace_ctx = .{ .turn_id = 19 },
             },
         };
-        const result = compactContext(alloc, &deps, request);
+        // The first case runs as a turn does: the turn's arena keeps the
+        // result, and the summary works in an allocator that frees, which
+        // holds nothing once `compactContext` returns.
+        var turn_arena: std.heap.ArenaAllocator = .init(alloc);
+        defer turn_arena.deinit();
+        var work: testing_allocator.LiveBytes = .{ .child = alloc };
+        const result = if (case == 0)
+            compactContext(turn_arena.allocator(), work.allocator(), &deps, request)
+        else
+            compactContext(alloc, alloc, &deps, request);
+        if (case == 0) {
+            try std.testing.expect(work.peak > 0);
+            try std.testing.expectEqual(@as(usize, 0), work.live);
+        }
         if (case < 2) {
             var outcome = (try result).?;
             defer outcome.deinit();
@@ -8536,7 +8552,7 @@ test "compaction activity transaction settles only after publication and preserv
         deps.compaction_activity = null;
         provenance = null;
         host.cancel.store(true, .seq_cst);
-        try std.testing.expectError(error.Cancelled, compactContext(alloc, &deps, request));
+        try std.testing.expectError(error.Cancelled, compactContext(alloc, alloc, &deps, request));
         try std.testing.expect(provenance == null);
     }
 }
@@ -9572,7 +9588,11 @@ fn processQueuedPromptLoop(
                     defer summary_model.deinit();
                     var compaction_failure: ?compaction_activity.ErrorProvenance = null;
                     const compaction_started_ms = io_mod.milliTimestamp();
-                    const compaction_result = compactContext(arena, deps, .{
+                    // The turn's arena keeps the result; the summary works in
+                    // the allocator under it, which frees as the summary goes,
+                    // so a compaction does not hold its working memory until
+                    // the turn ends.
+                    const compaction_result = compactContext(arena, std.heap.c_allocator, deps, .{
                         .activity_origin = if (overflow_pending) .provider_overflow else .automatic,
                         .failure_provenance = &compaction_failure,
                         .before_summary = source.hook(),

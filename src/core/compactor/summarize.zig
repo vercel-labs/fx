@@ -178,9 +178,11 @@ pub const system_prompt =
 
 /// The compaction step. `compactor.compact` calls it once per compaction.
 /// Blocks while the model writes the notes. `request` is borrowed and not
-/// modified; the returned `Result` owns copies of everything it keeps.
-/// Without a store nothing is saved, so the notes keep what tool calls
-/// showed.
+/// modified; the returned `Result` owns copies of everything it keeps, and
+/// the caller frees it with `deinit`. `alloc` must give back what is freed
+/// with it, so not an arena: the work of each part, which can be many times
+/// what the result keeps, is freed as the part ends. Without a store nothing
+/// is saved, so the notes keep what tool calls showed.
 pub fn compact(alloc: Allocator, request: Request, model: Model, store: ?compacted_records.Store) Error!Result {
     if (request.turns.len == 0) return error.NothingToCompact;
     const users = try userMessages(alloc, request);
@@ -198,21 +200,21 @@ pub fn compact(alloc: Allocator, request: Request, model: Model, store: ?compact
         earlier = folded.earlier;
         fold = folded.fold;
     };
-    // One arena holds the result. The previous compaction is copied into it
-    // once; each part then keeps the turns and entries before it by
-    // reference, so no part copies them again, and only the last part's
-    // text is written.
-    const arena = try alloc.create(std.heap.ArenaAllocator);
-    errdefer alloc.destroy(arena);
-    arena.* = .init(alloc);
-    errdefer arena.deinit();
-    const out = arena.allocator();
-    if (earlier) |before| earlier = try ownedEarlier(out, before);
+    // The parts borrow the exact texts of the turns from `request` and the
+    // previous compaction, and keep the notes, tool lines and entries they
+    // write here. The result copies what it shows once the last part ends.
+    var kept_state: std.heap.ArenaAllocator = .init(alloc);
+    defer kept_state.deinit();
+    // A part's lists of turns and entries add to the lists of the part
+    // before it, whose own are freed once the next part's are built.
+    var lists: [2]std.heap.ArenaAllocator = .{ .init(alloc), .init(alloc) };
+    defer for (&lists) |*part_lists| part_lists.deinit();
     // Turns too large for one request go oldest first. Each part adds its
     // turns and entries to what the one before it kept.
     if (request.counter) |counter| counter.begin(toolCallCount(request.turns), fold != null);
     var start: usize = 0;
-    while (true) {
+    var index: usize = 0;
+    while (true) : (index += 1) {
         // Only the first part summarizes the previous compaction.
         const part_fold = if (start == 0) fold else null;
         const end = partEnd(request, earlier, part_fold, start);
@@ -224,30 +226,58 @@ pub fn compact(alloc: Allocator, request: Request, model: Model, store: ?compact
         // The conversation holds every turn, so it serves only a request for
         // all of them.
         if (start > 0 or end < request.turns.len) part.conversation_room = null;
-        const compacted = try compactPart(alloc, out, part, users, model, store, part_fold);
-        if (end == request.turns.len) {
-            var result: Result = .{ .arena = arena, .compacted = compacted, .text = try checkpoint.render(out, compacted) };
-            try fitWithin(alloc, &result, request.max_text_tokens);
-            return result;
-        }
+        const part_lists = &lists[index % 2];
+        _ = part_lists.reset(.retain_capacity);
+        const compacted = try compactPart(alloc, kept_state.allocator(), part_lists.allocator(), part, users, model, store, part_fold);
+        if (end == request.turns.len) return finish(alloc, compacted, request.max_text_tokens);
         earlier = compacted;
         start = end;
     }
 }
 
-/// A copy in `out` of what the result keeps of `earlier`: its turns,
-/// entries and summary. The turn it left in progress stays borrowed; only
-/// the first part reads it, and copies what it keeps.
-fn ownedEarlier(out: Allocator, earlier: Compacted) Allocator.Error!Compacted {
-    var owned = earlier;
-    const turns = try out.alloc(checkpoint.Turn, earlier.turns.len);
-    for (turns, earlier.turns) |*slot, turn| slot.* = try copyTurn(out, turn);
-    owned.turns = turns;
-    const entries = try out.alloc(checkpoint.Entry, earlier.entries.len);
-    for (entries, earlier.entries) |*slot, entry| slot.* = .{ .id = try out.dupe(u8, entry.id), .text = try out.dupe(u8, entry.text) };
-    owned.entries = entries;
-    owned.earlier = try out.dupe(u8, earlier.earlier);
-    return owned;
+/// The result of a compaction: `compacted` fitted within `limit` tokens,
+/// copied into an arena of its own with the text the model reads.
+fn finish(alloc: Allocator, compacted: Compacted, limit: usize) Allocator.Error!Result {
+    var clipped_state: std.heap.ArenaAllocator = .init(alloc);
+    defer clipped_state.deinit();
+    const fitted = try fitWithin(alloc, clipped_state.allocator(), compacted, limit);
+    const arena = try alloc.create(std.heap.ArenaAllocator);
+    errdefer alloc.destroy(arena);
+    arena.* = .init(alloc);
+    errdefer arena.deinit();
+    const out = arena.allocator();
+    const owned = try copyCompacted(out, fitted);
+    // Written with `alloc`, so the steps the text grows by are freed.
+    const text = try checkpoint.render(alloc, owned);
+    defer alloc.free(text);
+    return .{ .arena = arena, .compacted = owned, .text = try out.dupe(u8, text) };
+}
+
+/// A copy of everything `compacted` shows, made with `out`.
+fn copyCompacted(out: Allocator, compacted: Compacted) Allocator.Error!Compacted {
+    var copy = compacted;
+    const entries = try out.alloc(checkpoint.Entry, compacted.entries.len);
+    for (entries, compacted.entries) |*slot, entry| slot.* = .{ .id = try out.dupe(u8, entry.id), .text = try out.dupe(u8, entry.text) };
+    copy.entries = entries;
+    const used = try out.alloc(checkpoint.Used, compacted.used.len);
+    for (used, compacted.used) |*slot, entry| {
+        slot.* = entry;
+        slot.name = try out.dupe(u8, entry.name);
+    }
+    copy.used = used;
+    copy.earlier = try out.dupe(u8, compacted.earlier);
+    const turns = try out.alloc(checkpoint.Turn, compacted.turns.len);
+    for (turns, compacted.turns) |*slot, turn| slot.* = try copyTurn(out, turn);
+    copy.turns = turns;
+    if (compacted.open) |open| copy.open = .{
+        .users = try dupeAll(out, open.users),
+        .work = try out.dupe(u8, open.work),
+        .text = try out.dupe(u8, open.text),
+        .first_tool = open.first_tool,
+        .last_tool = open.last_tool,
+        .tools = try copyTools(out, open.tools),
+    };
+    return copy;
 }
 
 /// The tool calls of `turns`, which the notes give a line each.
@@ -446,10 +476,12 @@ fn earlierTokens(earlier: Compacted) usize {
 
 /// Compacts turns that fit one notes request, clipping only its longest
 /// texts when a single turn does not fit. With `fold`, the request also asks
-/// for the summary that stands in for the previous compaction. The result
-/// is allocated with `out`, and keeps the turns, entries and summary of
-/// `request.earlier` by reference, so `out` must own them.
-fn compactPart(alloc: Allocator, out: Allocator, request: Request, users: []const []const u8, model: Model, store: ?compacted_records.Store, fold: ?Fold) Error!Compacted {
+/// for the summary that stands in for the previous compaction. What it
+/// shows of the notes, tool lines and entries it writes is copied into
+/// `kept`; the model's reply and the checks of it are freed with the part.
+/// Its lists of turns and entries are allocated with `lists`. The result
+/// borrows the exact texts of the turns from `request` and `request.earlier`.
+fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Request, users: []const []const u8, model: Model, store: ?compacted_records.Store, fold: ?Fold) Error!Compacted {
     const earlier: Compacted = request.earlier orelse .{};
 
     var scratch_state: std.heap.ArenaAllocator = .init(alloc);
@@ -508,7 +540,7 @@ fn compactPart(alloc: Allocator, out: Allocator, request: Request, users: []cons
     var written: ledger.Written = .{};
     if (request.notes and plan.needsModel()) notes: {
         const known = try plan.known(scratch);
-        const first = askFirstNotes(alloc, out, scratch, plan, request, model, known) catch |err| switch (err) {
+        const first = askFirstNotes(alloc, scratch, scratch, plan, request, model, known) catch |err| switch (err) {
             error.Cancelled, error.OutOfMemory => |fatal| return fatal,
             else => {
                 if (plan.needsNotes()) return err;
@@ -536,16 +568,16 @@ fn compactPart(alloc: Allocator, out: Allocator, request: Request, users: []cons
             for (missing_turns, asked_turns) |*number, turn| number.* = turn.number;
             var prompt = first.prompt;
             prompt.user = follow_up.items;
-            if (askNotes(out, model, prompt, .{ .turns = missing_turns, .tools = known.tools }, so_far, highest_so_far)) |more| {
+            if (askNotes(scratch, model, prompt, .{ .turns = missing_turns, .tools = known.tools }, so_far, highest_so_far)) |more| {
                 trace.log(false, "compaction notes follow-up: missing_turns={d} summary_missing={} noted={d} reply_bytes={d}", .{ asked_turns.len, summary_missing, more.written.noted.len, more.bytes });
-                read = try merged(out, read, more.written);
+                read = try merged(scratch, read, more.written);
             } else |err| switch (err) {
                 error.Cancelled, error.OutOfMemory => |fatal| return fatal,
                 else => trace.log(true, "compaction notes follow-up failed err={s}; keeping the first notes", .{@errorName(err)}),
             }
         }
         var counts: lint.Counts = .{};
-        written = try lint.check(out, read, earlier.entries, .{
+        written = try lint.check(scratch, read, earlier.entries, .{
             .turn_count = next_turn - 1,
             .tool_count = next_tool - 1,
             .turns = turn_records.items,
@@ -565,34 +597,34 @@ fn compactPart(alloc: Allocator, out: Allocator, request: Request, users: []cons
 
     // What the previous compaction kept stays as it is; the new turns and
     // entries follow it.
-    const shown = try out.alloc(checkpoint.Turn, earlier.turns.len + complete_end);
+    const shown = try lists.alloc(checkpoint.Turn, earlier.turns.len + complete_end);
     @memcpy(shown[0..earlier.turns.len], earlier.turns);
     for (shown[earlier.turns.len..], turns[0..complete_end]) |*slot, turn| slot.* = .{
         .number = turn.number,
-        .users = try dupeAll(out, turn.users),
-        .work = try turnWork(out, turn, written.work(turn.number)),
-        .final = try out.dupe(u8, turn.final),
+        .users = try kept.dupe([]const u8, turn.users),
+        .work = try turnWork(kept, turn, written.work(turn.number)),
+        .final = turn.final,
         .first_tool = turn.first_tool,
         .last_tool = turn.last_tool,
-        .tools = try toolLines(out, turn, written),
+        .tools = try toolLines(kept, turn, written),
     };
-    const entries = try out.alloc(checkpoint.Entry, earlier.entries.len + written.entries.len);
+    const entries = try lists.alloc(checkpoint.Entry, earlier.entries.len + written.entries.len);
     @memcpy(entries[0..earlier.entries.len], earlier.entries);
-    @memcpy(entries[earlier.entries.len..], written.entries);
+    for (entries[earlier.entries.len..], written.entries) |*slot, entry| slot.* = .{ .id = try kept.dupe(u8, entry.id), .text = try kept.dupe(u8, entry.text) };
     const compacted: Compacted = .{
         .entries = entries,
-        .used = try ledger.addUsed(out, earlier.used, try toolCalls(scratch, turns)),
-        .earlier = if (fold) |folded| try out.dupe(u8, foldSummary(folded, written)) else earlier.earlier,
+        .used = try ledger.addUsed(lists, earlier.used, try toolCalls(scratch, turns)),
+        .earlier = if (fold) |folded| try kept.dupe(u8, foldSummary(folded, written)) else earlier.earlier,
         .ledger_count = earlier.ledger_count,
         .highest = checkpoint.highestIds(.{ .entries = entries, .highest = earlier.highest }),
         .turns = shown,
         .open = if (open_index) |index| .{
-            .users = try dupeAll(out, turns[index].users),
-            .work = try turnWork(out, turns[index], written.work(0)),
-            .text = try out.dupe(u8, turns[index].text),
+            .users = try kept.dupe([]const u8, turns[index].users),
+            .work = try turnWork(kept, turns[index], written.work(0)),
+            .text = try kept.dupe(u8, turns[index].text),
             .first_tool = turns[index].first_tool,
             .last_tool = turns[index].last_tool,
-            .tools = try toolLines(out, turns[index], written),
+            .tools = try toolLines(kept, turns[index], written),
         } else null,
         .turn_count = next_turn - 1,
         .tool_count = next_tool - 1,
@@ -721,8 +753,6 @@ fn byNumber(_: void, a: lint.Record, b: lint.Record) bool {
 
 /// A copy of `turn` made with `alloc`.
 fn copyTurn(alloc: Allocator, turn: checkpoint.Turn) Allocator.Error!checkpoint.Turn {
-    const tools = try alloc.alloc(checkpoint.Tool, turn.tools.len);
-    for (tools, turn.tools) |*slot, tool| slot.* = .{ .number = tool.number, .line = try alloc.dupe(u8, tool.line), .why = try alloc.dupe(u8, tool.why) };
     return .{
         .number = turn.number,
         .users = try dupeAll(alloc, turn.users),
@@ -730,8 +760,14 @@ fn copyTurn(alloc: Allocator, turn: checkpoint.Turn) Allocator.Error!checkpoint.
         .final = try alloc.dupe(u8, turn.final),
         .first_tool = turn.first_tool,
         .last_tool = turn.last_tool,
-        .tools = tools,
+        .tools = try copyTools(alloc, turn.tools),
     };
+}
+
+fn copyTools(alloc: Allocator, tools: []const checkpoint.Tool) Allocator.Error![]const checkpoint.Tool {
+    const copies = try alloc.alloc(checkpoint.Tool, tools.len);
+    for (copies, tools) |*slot, tool| slot.* = .{ .number = tool.number, .line = try alloc.dupe(u8, tool.line), .why = try alloc.dupe(u8, tool.why) };
+    return copies;
 }
 
 /// What the assistant did in between: in a turn the previous compaction left
@@ -750,7 +786,7 @@ fn toolLines(alloc: Allocator, turn: Prepared, written: ledger.Written) Allocato
     const before = if (turn.continued) |part| part.tools else &.{};
     const lines = try alloc.alloc(checkpoint.Tool, before.len + turn.tools.len);
     for (lines[0..before.len], before) |*slot, tool| slot.* = .{ .number = tool.number, .line = try alloc.dupe(u8, tool.line), .why = try alloc.dupe(u8, tool.why) };
-    for (lines[before.len..], turn.tools) |*slot, tool| slot.* = .{ .number = tool.number, .line = try codeLine(alloc, tool), .why = written.tool(tool.number) };
+    for (lines[before.len..], turn.tools) |*slot, tool| slot.* = .{ .number = tool.number, .line = try codeLine(alloc, tool), .why = try alloc.dupe(u8, written.tool(tool.number)) };
     return lines;
 }
 
@@ -1249,33 +1285,57 @@ fn clipped(alloc: Allocator, text: []const u8, limit: usize, saved_in: []const u
 }
 
 /// A last resort for a session whose exact texts alone outgrow the room:
-/// while `result.text` is over `limit`, clips the longest user messages,
-/// final replies and in-between notes of its turns shorter, never below
-/// `min_clip_bytes`. The saved turns keep them whole, and each note names
-/// its turn.
-fn fitWithin(alloc: Allocator, result: *Result, limit: usize) Allocator.Error!void {
-    const before = tokens(&.{result.text});
-    if (before <= limit) return;
+/// while the compacted text is over `limit`, clips the longest user
+/// messages, final replies and in-between notes of its turns shorter, never
+/// below `min_clip_bytes`. The saved turns keep them whole, and each note
+/// names its turn. Returns `compacted` with its turns clipped, allocated
+/// with `clipped_out`; it counts each attempt one turn at a time
+/// (`renderedTokens`), so it never writes the whole text.
+fn fitWithin(alloc: Allocator, clipped_out: Allocator, compacted: Compacted, limit: usize) Allocator.Error!Compacted {
+    const before = try renderedTokens(alloc, compacted, null);
+    if (before <= limit) return compacted;
     var clip: usize = std.math.maxInt(usize);
     while (true) {
-        const next = @min(clip, longestExact(result.compacted.turns)) / 2;
+        const next = @min(clip, longestExact(compacted.turns)) / 2;
         if (next < min_clip_bytes) break;
         clip = next;
-        var attempt: std.heap.ArenaAllocator = .init(alloc);
-        defer attempt.deinit();
-        var fitted = result.compacted;
-        fitted.turns = try clippedTurns(attempt.allocator(), fitted, clip);
-        if (tokens(&.{try checkpoint.render(attempt.allocator(), fitted)}) <= limit) break;
+        if (try renderedTokens(alloc, compacted, clip) <= limit) break;
     }
     if (clip == std.math.maxInt(usize)) {
         trace.log(true, "compacted text over its room with no text long enough to clip tokens={d} limit={d}", .{ before, limit });
-        return;
+        return compacted;
     }
-    const out = result.arena.allocator();
-    result.compacted.turns = try clippedTurns(out, result.compacted, clip);
-    result.text = try checkpoint.render(out, result.compacted);
-    const after = tokens(&.{result.text});
+    var fitted = compacted;
+    fitted.turns = try clippedTurns(clipped_out, compacted, clip);
+    const after = try renderedTokens(alloc, fitted, null);
     trace.log(after > limit, "compacted text over its room; its longest texts were clipped, whole in their saved turns tokens={d} clipped_tokens={d} limit={d} clip_bytes={d}", .{ before, after, limit, clip });
+    return fitted;
+}
+
+/// Estimated tokens of `checkpoint.render(compacted)` as `tokens` counts
+/// it, with the texts of its turns longer than `clip` bytes clipped. It
+/// writes one turn at a time and counts it, so it holds neither the whole
+/// text nor more than one turn's clipped texts.
+fn renderedTokens(alloc: Allocator, compacted: Compacted, clip: ?usize) Allocator.Error!usize {
+    const frame_text = try checkpoint.renderFrame(alloc, compacted);
+    defer alloc.free(frame_text);
+    // Every part of the text, and each turn's, ends at a line break, so no
+    // word spans two of them and the counts add up to the whole text's.
+    var estimator: token_estimate.StreamingEstimator = .{};
+    estimator.consume(frame_text);
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    var turn_state: std.heap.ArenaAllocator = .init(alloc);
+    defer turn_state.deinit();
+    for (compacted.turns) |turn| {
+        _ = turn_state.reset(.retain_capacity);
+        const shown = if (clip) |limit| try clippedTurn(turn_state.allocator(), compacted.saved, turn, limit) else turn;
+        text.clearRetainingCapacity();
+        try checkpoint.renderTurn(alloc, &text, shown);
+        estimator.consume(text.items);
+    }
+    estimator.consume(" ");
+    return std.math.cast(usize, estimator.estimate()) orelse std.math.maxInt(usize);
 }
 
 fn longestExact(turns: []const checkpoint.Turn) usize {
@@ -1291,16 +1351,21 @@ fn longestExact(turns: []const checkpoint.Turn) usize {
 /// clipped, allocated with `alloc`.
 fn clippedTurns(alloc: Allocator, compacted: Compacted, clip: usize) Allocator.Error![]const checkpoint.Turn {
     const turns = try alloc.alloc(checkpoint.Turn, compacted.turns.len);
-    for (turns, compacted.turns) |*slot, turn| {
-        const saved_in = if (compacted.saved and turn.number > 0) try alloc.print("M{d}", .{turn.number}) else "";
-        const users = try alloc.alloc([]const u8, turn.users.len);
-        for (users, turn.users) |*user, text| user.* = try clipped(alloc, text, clip, saved_in);
-        slot.* = turn;
-        slot.users = users;
-        slot.work = try clipped(alloc, turn.work, clip, saved_in);
-        slot.final = try clipped(alloc, turn.final, clip, saved_in);
-    }
+    for (turns, compacted.turns) |*slot, turn| slot.* = try clippedTurn(alloc, compacted.saved, turn, clip);
     return turns;
+}
+
+/// `turn` with its texts longer than `clip` bytes clipped, each note naming
+/// the saved turn when the session is `saved`.
+fn clippedTurn(alloc: Allocator, saved: bool, turn: checkpoint.Turn, clip: usize) Allocator.Error!checkpoint.Turn {
+    const saved_in = if (saved and turn.number > 0) try alloc.print("M{d}", .{turn.number}) else "";
+    const users = try alloc.alloc([]const u8, turn.users.len);
+    for (users, turn.users) |*user, text| user.* = try clipped(alloc, text, clip, saved_in);
+    var shown = turn;
+    shown.users = users;
+    shown.work = try clipped(alloc, turn.work, clip, saved_in);
+    shown.final = try clipped(alloc, turn.final, clip, saved_in);
+    return shown;
 }
 
 /// Everything the model reads, followed by the one request, which starts at
@@ -2641,6 +2706,74 @@ test "a compaction in many parts allocates for each turn once, not again in ever
     // Three times the turns in three times the parts take about three times
     // the bytes; copying every earlier turn in each part takes about nine.
     try testing.expect(more < few * 4);
+}
+
+/// The bytes of every text `compacted` shows.
+fn shownBytes(compacted: Compacted) usize {
+    var total = compacted.earlier.len;
+    for (compacted.entries) |entry| total += entry.id.len + entry.text.len;
+    for (compacted.used) |used| total += used.name.len;
+    for (compacted.turns) |turn| {
+        for (turn.users) |user| total += user.len;
+        total += turn.work.len + turn.final.len;
+        for (turn.tools) |tool| total += tool.line.len + tool.why.len;
+    }
+    return total;
+}
+
+test "a compaction holds no more than the text it keeps and one part, and its result frees all of it" {
+    const turn_count = 24;
+    const turns = try testing.allocator.alloc(Turn, turn_count);
+    defer testing.allocator.free(turns);
+    @memset(turns, long_turn);
+    var model = FakeModel{};
+    defer model.deinit();
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    var counted: testing_allocator.LiveBytes = .{ .child = testing_allocator.no_resize };
+    const room = request_overhead_tokens + tokens(&.{system_prompt}) + turnTokens(long_turn) * 3 / 2;
+    // Room for a fraction of the exact texts, so the result keeps them
+    // clipped, one turn per request.
+    var result = try compact(counted.allocator(), .{ .model = "m", .turns = turns, .max_prompt_tokens = room, .max_text_tokens = 2_000 }, model.model(), store.store());
+    const kept = counted.live;
+    const shown = shownBytes(result.compacted) + result.text.len;
+    const one_turn = long_turn.user.len + long_turn.items[3].assistant.len;
+    result.deinit();
+    try testing.expectEqual(@as(usize, 0), counted.live);
+    // The result holds what it shows, not the whole texts it clipped.
+    try testing.expect(kept <= 3 * shown + 16 * 1024);
+    // While it works, a compaction holds one part's texts besides.
+    try testing.expect(counted.peak <= kept + 8 * one_turn + 64 * 1024);
+}
+
+test "the compacted text counted one turn at a time has the count of the whole text" {
+    var model = FakeModel{};
+    defer model.deinit();
+    const long_turns = [_]Turn{ long_turn, long_turn, long_turn };
+    var short = try compact(testing.allocator, .{ .model = "m", .turns = &sample }, model.model(), null);
+    defer short.deinit();
+    var long = try compact(testing.allocator, .{ .model = "m", .turns = &long_turns }, model.model(), null);
+    defer long.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A check mark only in a turn's notes, a turn in progress, and the
+    // summary of earlier ledgers.
+    var marked = long.compacted;
+    const turns = try arena.dupe(checkpoint.Turn, marked.turns);
+    turns[0].work = "Ran make" ++ checkpoint.check_mark ++ "not in the saved record: make]";
+    marked.turns = turns;
+    marked.open = .{ .users = &.{"Also run the tests."}, .work = "Started the tests.", .text = "running" };
+    marked.ledger_count = 2;
+    marked.earlier = "The user asked for a build fix.";
+    for ([_]Compacted{ short.compacted, long.compacted, marked }) |payload| {
+        try testing.expectEqual(tokens(&.{try checkpoint.render(arena, payload)}), try renderedTokens(testing.allocator, payload, null));
+        for ([_]usize{ 256, 1000, 5000 }) |clip| {
+            var clipped_payload = payload;
+            clipped_payload.turns = try clippedTurns(arena, payload, clip);
+            try testing.expectEqual(tokens(&.{try checkpoint.render(arena, clipped_payload)}), try renderedTokens(testing.allocator, payload, clip));
+        }
+    }
 }
 
 test "a compaction keeps its own copy of the previous one, which its caller may change or free" {
