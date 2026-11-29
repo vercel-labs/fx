@@ -3668,6 +3668,41 @@ test "a group that searches the web, fetches two pages, and searches the saved r
     }
 }
 
+test "a row and its Ctrl+O line show a control byte in core's status as its escape, a search's query or a command's" {
+    const alloc = std.testing.allocator;
+    // Core writes a provider search's query into its status as the model
+    // sent it, and the status keeps every byte from 0x20 up, so a C1 control
+    // reaches the row (`normalizeCanonicalStatus`).
+    const searched = TranscriptEntry{ .raw_bytes = .{ .id = 1, .bytes = "● Searched a\xc2\x9b31mred\n", .class = .tool_status } };
+    const ran = TranscriptEntry{ .raw_bytes = .{ .id = 2, .bytes = "● Ran printf a\xc2\x9b31mred\n", .class = .tool_status } };
+    // Any word of the phrase can hold one, its label too.
+    const labelled = TranscriptEntry{ .raw_bytes = .{ .id = 3, .bytes = "● Ran\xc2\x9b31m printf ok\n", .class = .tool_status } };
+    const Case = struct { entry: TranscriptEntry, detail: ToolDetailRecord, row: ?[]const u8, shown: []const u8 };
+    const cases = [_]Case{
+        .{ .entry = searched, .detail = .{ .entry_id = 1, .tool_name = @constCast("exa_search"), .activity_kind = .read, .arguments_json = @constCast("{\"query\":\"a\\u009b31mred\"}"), .outcome = .completed }, .row = "● Searched a\\u{009b}31mred", .shown = "a\\u{009b}31mred" },
+        .{ .entry = searched, .detail = .{ .entry_id = 1, .tool_name = @constCast("web_search"), .activity_kind = .read, .arguments_json = @constCast("{\"query\":\"a\\u009b31mred\"}"), .outcome = .completed }, .row = "● Searched a\\u{009b}31mred", .shown = "a\\u{009b}31mred" },
+        // A command's line colors its syntax.
+        .{ .entry = ran, .detail = storyCommandDetail(2, "{\"action\":\"run\",\"command\":\"printf a\\u009b31mred\"}", 0, null), .row = null, .shown = "a\\u{009b}31mred" },
+        // A command's row words it from the command the model sent, so only
+        // its Ctrl+O line shows core's label.
+        .{ .entry = labelled, .detail = storyCommandDetail(3, "{\"action\":\"run\",\"command\":\"printf ok\"}", 0, null), .row = null, .shown = "Ran\\u{009b}31m printf" },
+    };
+    for (cases) |case| {
+        const row = try groupTextForTest(alloc, &.{case.entry}, &.{case.detail});
+        defer alloc.free(row);
+        const line = try formatExpandedChild(alloc, case.entry, &case.detail);
+        defer alloc.free(line);
+        errdefer std.debug.print("{s}:\nrow: {f}\nCtrl+O: {f}\n", .{ case.detail.tool_name, text_utils.terminalSafe(row), text_utils.terminalSafe(line) });
+        if (case.row) |shown| try std.testing.expectEqualStrings(shown, std.mem.trim(u8, row, "\n"));
+        var scratch_state = std.heap.ArenaAllocator.init(alloc);
+        defer scratch_state.deinit();
+        for ([_][]const u8{ row, line }) |drawn| try std.testing.expect(std.mem.find(u8, drawn, "\xc2\x9b") == null);
+        // The words the terminal shows, without the syntax colors.
+        const visible = (try normalizeStatusPhrase(scratch_state.allocator(), std.mem.trim(u8, line, "\n"))).?;
+        try std.testing.expect(std.mem.find(u8, visible, case.shown) != null);
+    }
+}
+
 test "a search of a web search's saved results names them web results, and a search with a straight quote goes in curly quotes" {
     const alloc = std.testing.allocator;
     const handle = "result-a228d.txt";
@@ -5980,7 +6015,7 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
     else if (try shortenCommandPhrase(scratch, full_phrase, row.detail, row.launch_command, style.text_style)) |short|
         short
     else
-        try highlightCommandPhrase(scratch, full_phrase, row.detail, style.text_style) orelse full_phrase;
+        try shownStatusPhrase(scratch, full_phrase, row.detail, style.text_style);
     // A failed call says what it tried, whether its reason came in its
     // status or in its result. A command keeps core's label, such as
     // "Exited 1", which says how it ended.
@@ -8250,7 +8285,7 @@ fn heldCommandRowText(scratch: std.mem.Allocator, phrase: []const u8, record: *c
     // Core cuts a long command short in its row; the short form needs it whole.
     const full_phrase = try reprojectTruncatedCommandPhrase(scratch, phrase, record) orelse phrase;
     const shown = try shortenCommandPhrase(scratch, full_phrase, record, launch_command, style.text_style) orelse
-        try highlightCommandPhrase(scratch, full_phrase, record, style.text_style) orelse full_phrase;
+        try shownStatusPhrase(scratch, full_phrase, record, style.text_style);
     if (!std.mem.startsWith(u8, shown, label)) return null;
     return try heldRowText(scratch, shown[label.len..]);
 }
@@ -8421,6 +8456,23 @@ fn knownLabelPrefix(phrase: []const u8) ?usize {
     return null;
 }
 
+/// A status phrase as a row or a Ctrl+O line draws it: a command with its
+/// syntax colored, else the phrase terminal-safe. The phrase is core's status
+/// line, which can hold a model's words, such as a search's query, so a C1
+/// control or another byte the terminal acts on shows as its escape (RULES.md
+/// R4.6). Code that reads the phrase, to match a label or a command, reads it
+/// as core wrote it.
+fn shownStatusPhrase(
+    scratch: std.mem.Allocator,
+    phrase: []const u8,
+    detail: ?*const ToolDetailRecord,
+    base_style: []const u8,
+) ![]const u8 {
+    return try highlightCommandPhrase(scratch, phrase, detail, base_style) orelse try terminalSafeText(scratch, phrase);
+}
+
+/// A command's phrase with its command's syntax colored, terminal-safe; null
+/// when the phrase names no command or the command has nothing to color.
 fn highlightCommandPhrase(
     scratch: std.mem.Allocator,
     phrase: []const u8,
@@ -8452,8 +8504,8 @@ fn highlightCommandPhrase(
     else
         null;
     const split = label_end orelse display_end orelse knownLabelPrefix(phrase) orelse findByte(phrase, ' ') orelse return null;
-    const command = phrase[split + 1 ..];
-    if (command.len == 0) return null;
+    if (split + 1 >= phrase.len) return null;
+    const command = try terminalSafeText(scratch, phrase[split + 1 ..]);
     const theme = shared_theme.current();
     const profile = code_highlight_languages.resolve("sh") orelse return null;
     const variant: code_highlight.Theme = if (theme.light) .light else .dark;
@@ -8467,7 +8519,7 @@ fn highlightCommandPhrase(
         variant,
         if (base_style.len > 0) base_style else null,
     );
-    return try std.mem.concat(scratch, u8, &.{ phrase[0..split], " ", highlighted });
+    return try std.mem.concat(scratch, u8, &.{ try terminalSafeText(scratch, phrase[0..split]), " ", highlighted });
 }
 
 /// One expanded child as complete logical rows. Expanded rows are never
@@ -8499,7 +8551,7 @@ fn formatExpandedChild(
     const display_phrase = if (reopened) |call|
         try std.mem.concat(scratch, u8, &.{ call.phrase, " (", call.id, ")" })
     else
-        try highlightCommandPhrase(scratch, phrase, detail, "") orelse phrase;
+        try shownStatusPhrase(scratch, phrase, detail, "");
     const marker = statusMarker(entry);
     // A colored mark ends its color before the phrase.
     const marker_reset = if (findByte(marker, 0x1b) != null and
