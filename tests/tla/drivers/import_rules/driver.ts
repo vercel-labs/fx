@@ -60,11 +60,12 @@ type Result = {
 
 const SPEC_DIR = join(TLA_ROOT, "import_rules");
 const GRAPH_SCRIPT = join(REPO_ROOT, "scripts", "import_graph.py");
+const IMPORTS_SCRIPT = join(REPO_ROOT, "scripts", "zig_imports.py");
 
 class ToolError extends Error {}
 
-function run(argv: string[], stdin?: Uint8Array): Uint8Array {
-  const proc = Bun.spawnSync(argv, { cwd: REPO_ROOT, stdin, stdout: "pipe", stderr: "pipe" });
+function run(argv: string[], stdin?: Uint8Array, cwd = REPO_ROOT): Uint8Array {
+  const proc = Bun.spawnSync(argv, { cwd, stdin, stdout: "pipe", stderr: "pipe" });
   if (proc.exitCode !== 0) {
     throw new ToolError(`${argv.join(" ")} exited ${proc.exitCode}: ${proc.stderr.toString().trim()}`);
   }
@@ -316,29 +317,22 @@ function firstZigFile(tree: string, folder: string): string {
   return `${folder}/${name}`;
 }
 
-// An @import call, also one that zig fmt writes over several lines.
-const IMPORT_CALL = /@import\s*\(\s*"([^"\\\n]+\.zig)"\s*,?\s*\)/g;
-
-/// Deletes the lines of `edge[0]` that hold an import of `edge[1]`, every
-/// line of a call written over several.
+/// Deletes every line of each call in `edge[0]` that imports `edge[1]`, the
+/// calls as scripts/zig_imports.py reads them: also one over several lines,
+/// with a comment in it, or of a named module.
 function removeImport(tree: string, edge: Edge) {
   const [from, to] = edge;
-  const path = join(tree, from);
-  const text = readFileSync(path, "utf8");
-  const spans: [number, number][] = [];
-  for (const match of text.matchAll(IMPORT_CALL)) {
-    if (posix.normalize(posix.join(posix.dirname(from), match[1]!)) !== to) continue;
-    const start = text.lastIndexOf("\n", match.index! - 1) + 1;
-    const newline = text.indexOf("\n", match.index! + match[0].length);
-    const end = newline < 0 ? text.length : newline + 1;
-    const last = spans.at(-1);
-    if (last && start < last[1]) last[1] = Math.max(last[1], end);
-    else spans.push([start, end]);
+  const listed = new TextDecoder().decode(run(["python3", IMPORTS_SCRIPT, "--edges", from], undefined, tree));
+  const spanned = new Set<number>();
+  for (const line of listed.split("\n")) {
+    const call = /^(.+?):(\d+):(\d+):(.*)$/.exec(line);
+    if (!call || call[1] !== from || call[4] !== to) continue;
+    for (let number = Number(call[2]); number <= Number(call[3]); number++) spanned.add(number);
   }
-  if (spans.length === 0) throw new ToolError(`no line of ${from} imports ${to}`);
-  let kept = text;
-  for (const [start, end] of spans.reverse()) kept = kept.slice(0, start) + kept.slice(end);
-  writeFileSync(path, kept);
+  if (spanned.size === 0) throw new ToolError(`no line of ${from} imports ${to}`);
+  const path = join(tree, from);
+  const lines = readFileSync(path, "utf8").match(/[^\n]*\n|[^\n]+$/g) ?? [];
+  writeFileSync(path, lines.filter((_, index) => !spanned.has(index + 1)).join(""));
 }
 
 const NEW_CROSSING: Edge = ["src/core/agent/worker_runtime.zig", "src/ui/render.zig"];
