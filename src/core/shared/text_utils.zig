@@ -1311,6 +1311,8 @@ fn suffixStartStep(value: []const u8, start: usize) usize {
 pub fn joinLinesInsideSecrets(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var line_start: usize = 0;
+    // Where the first join in the current line put its line's start, if any.
+    var first_join: ?usize = null;
     var copied: usize = 0;
     var joined = false;
     for (text, 0..) |byte, at| {
@@ -1318,24 +1320,36 @@ pub fn joinLinesInsideSecrets(arena: std.mem.Allocator, text: []const u8) ![]con
         const line_end = if (at > 0 and text[at - 1] == '\r') at - 1 else at;
         try out.appendSlice(arena, text[copied..line_end]);
         copied = line_end;
-        if (at + 1 < text.len and inSecretRun(text[at + 1]) and secretEndsLine(out.items[line_start..])) {
+        const chain_bytes = if (first_join) |start| out.items.len - start else 0;
+        if (at + 1 < text.len and inSecretRun(text[at + 1]) and chain_bytes <= max_cut_short_secret_len and
+            secretEndsLine(out.items[line_start..]))
+        {
+            if (first_join == null) first_join = out.items.len;
             copied = at + 1;
             joined = true;
             continue;
         }
         line_start = out.items.len + (at + 1 - line_end);
+        first_join = null;
     }
     if (!joined) return text;
     try out.appendSlice(arena, text[copied..]);
     return out.items;
 }
 
-/// Whether the last secret that masking finds in `line` ends at its end.
+/// How many bytes at the end of a line `secretEndsLine` reads: room for the
+/// longest secret masking needs whole, joined from a line that ends with one
+/// that long. Reading only this much keeps a long run of joins linear.
+const secret_line_end_window_bytes = 2 * max_cut_short_secret_len;
+
+/// Whether the last secret that masking finds near the end of `line` ends at
+/// its end.
 fn secretEndsLine(line: []const u8) bool {
-    var spans: SecretSpans = .{ .text = line };
+    const tail = line[line.len -| secret_line_end_window_bytes..];
+    var spans: SecretSpans = .{ .text = tail };
     var last_end: ?usize = null;
     while (spans.next()) |span| last_end = span.prefix_end + span.value_len;
-    return last_end == line.len;
+    return last_end == tail.len;
 }
 
 test "joinLinesInsideSecrets rebuilds a secret that a line break splits" {
@@ -1364,6 +1378,21 @@ test "joinLinesInsideSecrets rebuilds a secret that a line break splits" {
     // Lines that hold no secret stay as they are.
     const kept = "one line\nnext line\nthe key is\nhere";
     try std.testing.expectEqual(kept.ptr, (try joinLinesInsideSecrets(arena, kept)).ptr);
+}
+
+test "joinLinesInsideSecrets stops joining past the longest secret it needs whole" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Two thousand lines of key bytes after a key: the joins stop once the
+    // joined part passes `max_cut_short_secret_len`, so the work stays linear.
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(arena, "sk-ant-api03-" ++ repeat("A", 40));
+    for (0..2000) |_| try text.appendSlice(arena, "\n" ++ repeat("A", 15));
+    const joined = try joinLinesInsideSecrets(arena, text.items);
+    const first_break = std.mem.findScalar(u8, joined, '\n').?;
+    try std.testing.expect(first_break > max_cut_short_secret_len);
+    try std.testing.expect(first_break < 2 * max_cut_short_secret_len);
 }
 
 /// How far back from a cut marker `maskSecretsCutShort` looks for the start
