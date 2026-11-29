@@ -691,6 +691,15 @@ pub fn toolActivityKind(registry: Registry, tool_name: []const u8) core_types.To
     return if (registry.lookup(tool_name)) |tool| tool.activity_kind else unregisteredActivityKind(tool_name);
 }
 
+/// Whether a cancel that lands while the call runs makes it a cancelled
+/// command, which drops its result. A command fx runs itself is one. A host
+/// tool reads as a command but runs in the client, which can answer as the user
+/// cancels, and that finished answer is kept like an MCP call's.
+pub fn cancelMakesCommandCancelled(registry: Registry, tool_name: []const u8) bool {
+    const tool = registry.lookup(tool_name) orelse return unregisteredActivityKind(tool_name) == .command;
+    return tool.activity_kind == .command and tool.executor_kind != .host;
+}
+
 /// A name the registry does not hold is an MCP server's tool when it has the
 /// `mcp_` prefix every MCP tool name gets, and is otherwise treated as a command.
 fn unregisteredActivityKind(tool_name: []const u8) core_types.ToolActivityKind {
