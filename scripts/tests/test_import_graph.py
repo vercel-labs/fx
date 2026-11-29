@@ -4,6 +4,7 @@ import json
 import os
 import pathlib
 import posixpath
+import random
 import re
 import subprocess
 import sys
@@ -178,6 +179,27 @@ class ImportGraphTests(unittest.TestCase):
             ["a.zig", "../../ui/render.zig", "c.zig", "d.zig", "session_manager", "f\\g.zig", 'h".zig', "\u00e9.zig"],
             list(import_targets(text)),
         )
+
+    def test_seeded_random_calls_are_read_as_zig_reads_them(self) -> None:
+        rng = random.Random(2809)
+        gaps = ["", " ", "\n", "\n    ", "  // a comment\n    ", "\n\n", '\n    // @import("no.zig")\n    ']
+        no_imports = ['// const n = @import("no.zig");', '    \\\\@import("no.zig")', 'const s = "@import(\\"no.zig\\")";', "const t = '\"';", ""]
+
+        def escaped(char: str) -> str:
+            return rng.choice([char, char, f"\\x{ord(char):02x}", f"\\u{{{ord(char):x}}}"])
+
+        for case in range(300):
+            expected, lines = [], []
+            for _ in range(rng.randint(1, 6)):
+                target = rng.choice(["a", "b/c", "../d", "e_f"]) + ".zig"
+                path = "".join(escaped(char) for char in target)
+                gap = [rng.choice(gaps) for _ in range(5)]
+                comma = rng.choice(["", ","])
+                lines.append(f'const m = @import{gap[0]}({gap[1]}"{path}"{gap[2]}{comma}{gap[3]});{gap[4]}')
+                lines.append(rng.choice(no_imports))
+                expected.append(target)
+            with self.subTest(case=case):
+                self.assertEqual(expected, list(import_targets("\n".join(lines))))
 
     def test_an_import_path_written_with_escapes_is_a_crossing(self) -> None:
         write_tree(
