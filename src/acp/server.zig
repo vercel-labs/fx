@@ -2908,7 +2908,10 @@ fn namedSessionIdOf(root: std.json.Value) ?[]const u8 {
 /// session, or none, keeps the busy answer. Params that do not parse keep it too.
 fn answerUnknownSessionWhileBusy(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Message) !bool {
     const params = msg.params_raw orelse return false;
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch return false;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
     defer parsed.deinit();
     if (parsedSessionTargetDecision(state, parsed.value) != .mismatch) return false;
     try writeSessionTargetError(state, alloc, msg.id, .mismatch, namedSessionIdOf(parsed.value));
