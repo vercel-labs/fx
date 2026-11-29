@@ -3549,6 +3549,9 @@ test "manual compaction worker call commits a checkpoint without a continuation"
         .assistant = @constCast("second response"),
     } });
     for (job.history) |turn| try app.agent().session.appendHistoryEntry(alloc, turn);
+    // An earlier `/compact` on a model whose provider compacts asked the next
+    // turn to compact; this one, after a switch to this model, does it.
+    app.agent().session.agent.compaction_requested = true;
 
     const Worker = struct {
         returned: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -3589,10 +3592,14 @@ test "manual compaction worker call commits a checkpoint without a continuation"
     const pending_activity = app.agent().worker.compactionActivitySnapshot();
     try std.testing.expectEqual(compaction_activity.Stage.publication, pending_activity.operation.?.phase.running);
     try std.testing.expectEqual(@as(usize, 2), app.agent().session.historyLen());
+    try std.testing.expect(app.agent().session.agent.compaction_requested);
     app.agent().worker.resolveContextCompaction(std.heap.c_allocator, events.items[0].context_compaction, &app, Worker.commit);
     thread.join();
     joined = true;
     if (worker.failure) |err| return err;
+    // The committed compaction did what was asked: the next turn does not
+    // compact again.
+    try std.testing.expect(!app.agent().session.agent.compaction_requested);
     try std.testing.expectEqual(@as(usize, 2), app.agent().session.historyLen());
     var tail_events = app.agent().worker.takeEvents();
     defer tail_events.deinit(std.heap.c_allocator);
