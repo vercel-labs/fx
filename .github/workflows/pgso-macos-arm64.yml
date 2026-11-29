@@ -1,8 +1,8 @@
 name: macOS arm64 PGSO candidate
 
-# Pull requests run PGSO only when the PGSO pipeline itself changes. Dispatch
-# this workflow on any branch to qualify other changes; the stable release
-# always runs it.
+# This runs every night on main, and the stable release always runs it.
+# Pull requests do not run it: dispatch this workflow on a branch to qualify a
+# change.
 on:
   workflow_call:
     inputs:

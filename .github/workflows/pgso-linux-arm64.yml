@@ -1,8 +1,8 @@
 name: Linux arm64 PGSO candidate
 
-# Pull requests run PGSO only when the PGSO pipeline itself changes. Dispatch
-# this workflow on any branch to qualify other changes; the stable release
-# always runs it. The release runs every PGSO workflow in one run, so each
+# This runs every night on main, and the stable release always runs it.
+# Pull requests do not run it: dispatch this workflow on a branch to qualify a
+# change. The release runs every PGSO workflow in one run, so each
 # artifact name starts with pgso-linux-arm64 to keep the platforms apart.
 on:
   workflow_call:
