@@ -2232,8 +2232,9 @@ fn statusFromResult(
 }
 
 /// The state a worker error ends the entry in, from the state it was in.
-/// `CancelledBeforeExecution` comes only before the script reaches a shell,
-/// so when a requested stop (`.stopping`) caused it, the command surely ended.
+/// `CancelledBeforeExecution` comes only before anything ran: before the script
+/// reaches a shell, or before a direct command's first stage starts. So when a
+/// requested stop (`.stopping`) caused it, the command surely ended.
 /// A plain `Cancelled` can come after the command started, so its end is
 /// unknown.
 fn state_for_worker_error(err: anyerror, current: contract.State) contract.State {
@@ -2348,6 +2349,11 @@ test "a cooperative stop that lands before its command starts reports it stopped
 test "a stop that lands before a direct command starts reports it stopped" {
     if (comptime builtin.target.os.tag == .wasi) return;
     try expectStopBeforeStartReportsStopped(.direct, .force);
+}
+
+test "a cooperative stop that lands before a direct command starts reports it stopped" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    try expectStopBeforeStartReportsStopped(.direct, .cooperative);
 }
 
 fn expectNoStopCancelBeforeStartLeavesLost(route: GatedRoute) !void {
