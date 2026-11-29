@@ -897,7 +897,7 @@ describe("cli: closed terminal", () => {
     "    proc.kill()",
     "    rc = proc.wait(timeout=2.0)",
     "if err_master is not None:",
-    "    stderr_txt = drain(err_master).decode('utf-8', 'replace')",
+    "    stderr_txt = (bytes(buf) + drain(err_master)).decode('utf-8', 'replace')",
     "    os.close(err_master)",
     "else:",
     "    stderr_txt = open(stderr_path, encoding='utf-8', errors='replace').read()",
