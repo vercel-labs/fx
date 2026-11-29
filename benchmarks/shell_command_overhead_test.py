@@ -2,12 +2,15 @@
 
 import importlib.util
 import json
+import os
 import pathlib
+import subprocess
 import tempfile
 import unittest
 
 
 MODULE_PATH = pathlib.Path(__file__).with_name("shell_command_overhead.py")
+BENCH_WORKFLOW = pathlib.Path(__file__).resolve().parents[1] / ".github" / "workflows" / "bench.yml"
 SPEC = importlib.util.spec_from_file_location("shell_command_overhead", MODULE_PATH)
 assert SPEC is not None and SPEC.loader is not None
 shell_command_overhead = importlib.util.module_from_spec(SPEC)
@@ -88,6 +91,173 @@ class ShellCommandOverheadTests(unittest.TestCase):
         self.assertIn("bridge_registrations", err)
         self.assertIn("101", err)
         self.assertIn("0", err)
+
+
+def need_step_script() -> str:
+    """Returns the run script of the Shell command overhead job's `need` step."""
+    lines = BENCH_WORKFLOW.read_text(encoding="utf-8").splitlines()
+    start = lines.index("        id: need")
+    if lines[start + 1] != "        run: |":
+        raise AssertionError("the need step's run block moved")
+    script = []
+    for line in lines[start + 2 :]:
+        if line and not line.startswith(" " * 10):
+            break
+        script.append(line[10:])
+    return "\n".join(script) + "\n"
+
+
+def git(repo: pathlib.Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+
+class ShellBenchmarkFilterTests(unittest.TestCase):
+    """Runs the workflow's own filter step on a pull request merge commit."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.tmp.name)
+        self.script = self.root / "need.sh"
+        self.script.write_text(need_step_script(), encoding="utf-8")
+        self.base = self.root / "base"
+        self.base.mkdir()
+        git(self.base, "init", "-q", "-b", "main")
+        git(self.base, "config", "user.email", "test@example.com")
+        git(self.base, "config", "user.name", "test")
+        git(self.base, "config", "core.quotePath", "true")
+        for path in ("src/core/execution/run.zig", "docs/guide.md", "build.zig"):
+            (self.base / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.base / path).write_text("base\n", encoding="utf-8")
+        git(self.base, "add", "-A")
+        git(self.base, "commit", "-q", "-m", "base")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def decide(self, change, event: str = "pull_request") -> tuple[int, str, str]:
+        """Makes `change` on a branch, merges it like GitHub's pull request
+        merge commit, and runs the step there."""
+        git(self.base, "checkout", "-q", "-B", "change", "main")
+        change(self.base)
+        git(self.base, "add", "-A")
+        git(self.base, "commit", "-q", "--allow-empty", "-m", "change")
+        git(self.base, "checkout", "-q", "--detach", "main")
+        git(self.base, "merge", "-q", "--no-ff", "--no-edit", "change")
+        output = self.root / "output"
+        summary = self.root / "summary"
+        output.write_text("", encoding="utf-8")
+        summary.write_text("", encoding="utf-8")
+        runner_temp = self.root / "runner-temp"
+        runner_temp.mkdir(exist_ok=True)
+        env = {
+            **os.environ,
+            "GITHUB_EVENT_NAME": event,
+            "GITHUB_OUTPUT": str(output),
+            "GITHUB_STEP_SUMMARY": str(summary),
+            "RUNNER_TEMP": str(runner_temp),
+        }
+        result = subprocess.run(
+            ["bash", "-eo", "pipefail", str(self.script)],
+            cwd=self.base,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        git(self.base, "checkout", "-q", "main")
+        return result.returncode, output.read_text(encoding="utf-8"), summary.read_text(encoding="utf-8")
+
+    def assert_decision(self, change, run: bool, event: str = "pull_request") -> None:
+        code, output, _ = self.decide(change, event)
+        self.assertEqual(0, code)
+        self.assertEqual(f"run={'true' if run else 'false'}\n", output)
+
+    @staticmethod
+    def write(path: str):
+        def change(repo: pathlib.Path) -> None:
+            (repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (repo / path).write_text("change\n", encoding="utf-8")
+
+        return change
+
+    def test_each_watched_path_runs_the_benchmark(self) -> None:
+        for path in (
+            "src/tools/shell/shell.zig",
+            "src/core/execution/run.zig",
+            "src/core/shell_command/command_effect.zig",
+            "src/core/tooling/tool_runtime.zig",
+            "src/core/mcp_host/mcp_call_wire.zig",
+            "benchmarks/shell_command_overhead.py",
+            ".github/workflows/bench.yml",
+            "build.zig",
+            "build.zig.zon",
+        ):
+            with self.subTest(path):
+                self.assert_decision(self.write(path), run=True)
+
+    def test_other_paths_skip_the_benchmark_and_say_why(self) -> None:
+        for path in (
+            "docs/guide.md",
+            "src/core/mcp_host/host.zig",
+            "src/tools/shell_other/x.zig",
+            "docs/build.zig",
+            "build.zig.bak",
+            ".github/workflows/bench.yml.bak",
+        ):
+            with self.subTest(path):
+                code, output, summary = self.decide(self.write(path))
+                self.assertEqual(0, code)
+                self.assertEqual("run=false\n", output)
+                self.assertIn("runs on main after the merge", summary)
+
+    def test_an_empty_change_skips_the_benchmark(self) -> None:
+        self.assert_decision(lambda repo: None, run=False)
+
+    def test_a_file_moved_out_of_watched_code_runs_the_benchmark(self) -> None:
+        self.assert_decision(
+            lambda repo: git(repo, "mv", "src/core/execution/run.zig", "docs/run.zig"),
+            run=True,
+        )
+
+    def test_a_deleted_watched_file_runs_the_benchmark(self) -> None:
+        self.assert_decision(lambda repo: git(repo, "rm", "-q", "src/core/execution/run.zig"), run=True)
+
+    def test_paths_git_would_quote_still_match(self) -> None:
+        for name in ("caf\u00e9-\u65e5\u672c.zig", "a\tb.zig", 'a"b.zig', "a\\b.zig", "a b.zig"):
+            with self.subTest(name):
+                self.assert_decision(self.write(f"src/tools/shell/{name}"), run=True)
+
+    def test_events_other_than_pull_request_always_run(self) -> None:
+        for event in ("push", "schedule", "workflow_dispatch"):
+            with self.subTest(event):
+                self.assert_decision(self.write("docs/guide.md"), run=True, event=event)
+
+    def test_a_git_failure_stops_the_step_without_a_decision(self) -> None:
+        clone = self.root / "shallow"
+        subprocess.run(
+            ["git", "clone", "-q", "--depth", "1", f"file://{self.base}", str(clone)],
+            check=True,
+            capture_output=True,
+        )
+        output = self.root / "shallow-output"
+        output.write_text("", encoding="utf-8")
+        runner_temp = self.root / "runner-temp"
+        runner_temp.mkdir(exist_ok=True)
+        env = {
+            **os.environ,
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_OUTPUT": str(output),
+            "GITHUB_STEP_SUMMARY": str(self.root / "shallow-summary"),
+            "RUNNER_TEMP": str(runner_temp),
+        }
+        result = subprocess.run(
+            ["bash", "-eo", "pipefail", str(self.script)],
+            cwd=clone,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual("", output.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
