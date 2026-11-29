@@ -5,7 +5,7 @@
 import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { TLA_ROOT, tlcToolchain } from "../lib/tlc";
+import { TLA_ROOT, distinctStatesOf, tlcToolchain } from "../lib/tlc";
 
 const tlaDir = join(TLA_ROOT, "sdk");
 
@@ -107,11 +107,11 @@ export function hashes(): Record<string, string> {
 }
 
 /** Checks one property exhaustively over the model fixed by `setup`. */
-export async function checkModel(root: string, label: string, setup: Setup, property: Property): Promise<{ verdict: Verdict; run: TlcRun; states?: string }> {
+export async function checkModel(root: string, label: string, setup: Setup, property: Property): Promise<{ verdict: Verdict; run: TlcRun; states: number | null }> {
   const module = ["---- MODULE MC ----", "EXTENDS ProviderAuth", constantDefinitions(setup), "===="].join("\n");
   const dir = stage(mkdtempSync(join(root, `${label}-${property}-`)), "model", { "MC.tla": module });
   const run = await runTlc(dir, "MC.tla", `SPECIFICATION Spec\nINVARIANT ${property}\nCONSTANTS\n${constantOverrides}\n`);
-  const states = /(\d+) distinct states found/.exec(run.log)?.[1];
+  const states = distinctStatesOf(run.log);
   if (run.exitCode === 0 && completed(run.log)) return { verdict: "HOLDS", run, states };
   if (run.exitCode === 12 && violated(run.log, property)) return { verdict: "VIOLATED", run, states };
   return { verdict: "TOOL_ERROR", run, states };
