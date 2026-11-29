@@ -133,7 +133,7 @@ const MUTANTS: Mutant[] = [
 ];
 
 const SPEC_FILES = ["AcpForkRewind.tla", "MCAcpForkRewind.tla", "MCAcpForkRewind.cfg"];
-const ACTION_PROPERTIES = new Set(["ForkLeavesSource", "NotWhileRunning", "RewindLeavesPrefix"]);
+const ACTION_PROPERTIES = new Set(["ForkLeavesSource", "NotWhileRunning", "RewindLeavesPrefix", "NoStaleRewinder"]);
 
 /// Checks a mutant against its target property alone, so a kill shows that
 /// property catches the mistake whichever one TLC would check first.
