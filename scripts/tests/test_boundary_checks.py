@@ -301,6 +301,8 @@ class ZigImportsTests(unittest.TestCase):
             "../outside/sub/secret.zig": "../outside/sub/secret.zig: names a file or folder outside the tree",
             outside_file: f"{outside_file}: names a file or folder outside the tree",
             "src/a.zig/..": "src/a.zig/..: src/a.zig is not a folder",
+            "src/a.zig/": "src/a.zig/: src/a.zig is not a folder",
+            "src/a.zig/.": "src/a.zig/.: src/a.zig is not a folder",
             ".": ".: names no file or folder in the tree",
         }
         for path, message in cases.items():
