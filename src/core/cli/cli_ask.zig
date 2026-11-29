@@ -5245,7 +5245,7 @@ fn promptRealPermissionApproval(
     var read_buf: [256]u8 = undefined;
     var reader = std.Io.File.stdin().reader(zio, &read_buf);
     const line = reader.interface.takeDelimiter('\n') catch |err| {
-        if (ui_terminal.terminalGone(std.posix.STDIN_FILENO, err)) return error.TerminalHungUp;
+        if (ui_terminal.lineReadGone(std.posix.STDIN_FILENO, err, reader.err)) return error.TerminalHungUp;
         return .deny;
     };
     if (line == null and ui_terminal.terminalInputGone(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
