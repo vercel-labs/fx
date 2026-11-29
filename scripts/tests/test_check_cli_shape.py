@@ -371,6 +371,10 @@ class CheckCliShapeTests(unittest.TestCase):
                 check_cli_shape.code_only(line)
                 self.assertLess(time.perf_counter() - start, 0.5)
 
+    def test_a_char_literal_of_a_quote_keeps_the_rest_of_its_line(self) -> None:
+        self.assertEqual("try w.writeByte(' ');", check_cli_shape.code_only("try w.writeByte('\"');"))
+        self.assertEqual("if (byte == ' ' and dollar_vars) {", check_cli_shape.code_only("if (byte == '\"' and dollar_vars) {"))
+
     def test_real_tree_passes(self) -> None:
         problems = check_cli_shape.Checker(REPO_ROOT).run()
         self.assertEqual([], [problem.render() for problem in problems])
