@@ -720,11 +720,19 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
 
       releaseFail();
-      const restored = await session.waitForPane(
-        (pane) => !pane.includes("tab period") && pane.includes("restore my failed prompt"),
-        5_000,
-      );
-      expect(restored).toContain("restore my failed prompt");
+      const restored = await session.waitForPane((pane) => {
+        if (pane.includes("tab period")) return false;
+        const barLines = pane
+          .split("\n")
+          .map((line) => line.trimEnd())
+          .filter((line) => line.startsWith("┃"));
+        return barLines.length >= 2 && barLines[barLines.length - 1] === "┃ restore my failed prompt";
+      }, 5_000);
+      const barLines = restored
+        .split("\n")
+        .map((line) => line.trimEnd())
+        .filter((line) => line.startsWith("┃"));
+      expect(barLines[barLines.length - 1]).toBe("┃ restore my failed prompt");
     },
     TIMEOUT,
   );

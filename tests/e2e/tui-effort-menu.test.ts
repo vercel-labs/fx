@@ -67,6 +67,7 @@ afterEach(async () => {
 /// levels and `PLAIN_MODEL` none, recording every byte to a tape. Returns once
 /// the catalog has been served, so `/effort` sees the levels.
 async function launch(options: {
+  cmd?: string;
   model?: string;
   width?: number;
   height?: number;
@@ -92,6 +93,7 @@ async function launch(options: {
   const trace = join(root, "trace.log");
   const stderrPath = join(root, "stderr.log");
   const session = await TmuxSession.create({
+    cmd: options.cmd,
     cwd: workspace,
     stderrPath,
     isolated: true,
@@ -1063,6 +1065,35 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   await session.waitForPane((pane) => pane.includes("Models 1") && /^┃ pla$/m.test(pane), 5_000);
   release();
   await session.waitForPane((pane) => /^┃ first question$/m.test(pane) && !pane.includes("Models "), 20_000);
+  expect(attempts).toBe(2);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await session.sendKeys("C-u");
+  await quit(current);
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("B1881 E1: a failed prompt that fx gives back closes the open agents menu and stays in the composer", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let attempts = 0;
+  const current = await launch({
+    cmd: `${FX_BIN} --instances 2`,
+    respond: (body) => {
+      if (!body.includes("first question")) return fakeGatewayFinalText("ANSWER");
+      attempts += 1;
+      // A dropped stream, which fx resends, then a reply no retry can fix.
+      if (attempts === 1) return held.then(() => new Response("", { headers: { "content-type": "text/event-stream" } }));
+      return new Response(`data: ${"[".repeat(300)}${"]".repeat(300)}\n\n`, { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  const { session } = current;
+  await session.sendText("first question");
+  await session.waitForText("Thinking", 10_000);
+  await session.sendHexBytes(["18"]);
+  await session.waitForText("Agents 2", 5_000);
+  await session.sendLiteral("pro");
+  await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ pro$/m.test(pane), 5_000);
+  release();
+  await session.waitForPane((pane) => /^┃ first question$/m.test(pane) && !pane.includes("Agents "), 20_000);
   expect(attempts).toBe(2);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await session.sendKeys("C-u");
