@@ -1080,7 +1080,15 @@ fn defaultLockNow(_: ?*anyopaque) i64 {
 }
 
 fn defaultLockSleep(_: ?*anyopaque, millis: u64) void {
-    sleep(millis * std.time.ns_per_ms);
+    sleep(lockSleepNanos(millis));
+}
+
+fn lockSleepNanos(millis: u64) u64 {
+    return millis * std.time.ns_per_ms;
+}
+
+test "a lock sleep of the largest millisecond count saturates instead of overflowing" {
+    try std.testing.expectEqual(std.math.maxInt(u64), lockSleepNanos(std.math.maxInt(u64)));
 }
 
 pub const LockOps = struct {
