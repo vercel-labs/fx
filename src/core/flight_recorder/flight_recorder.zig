@@ -1398,7 +1398,7 @@ test "a summary that cannot be read fails the pass closed, and a later pass clea
     try testing.expectEqual(@as(u64, 30), try accountedEvents(tmp.dir));
 }
 
-var fifo_start_state: std.atomic.Value(u8) = .init(0);
+var fifo_start_state: test_support.Outcome = .{};
 var fifo_started: ?*Recorder = null;
 
 fn startIntoState(folder: std.Io.Dir, io: std.Io) void {
@@ -1410,11 +1410,11 @@ fn startIntoState(folder: std.Io.Dir, io: std.Io) void {
         .max_session_bytes = cap_test_max_segments * cap_test_segment_bytes,
         .sync_interval_ms = 5000,
     }) catch {
-        fifo_start_state.store(2, .release);
+        fifo_start_state.finish(io, 2);
         return;
     };
     fifo_started = rec;
-    fifo_start_state.store(1, .release);
+    fifo_start_state.finish(io, 1);
 }
 
 test "a FIFO named gaps.json does not stop the recorder from starting, and the first tick replaces it" {
@@ -1425,7 +1425,7 @@ test "a FIFO named gaps.json does not stop the recorder from starting, and the f
     // Start runs on a worker so that a start which waits for a writer fails the test instead of hanging it.
     const worker = try std.Thread.spawn(.{}, startIntoState, .{ tmp.dir, testing.io });
     worker.detach();
-    try testing.expectEqual(@as(u8, 1), try test_support.awaitState(&fifo_start_state, 5000));
+    try testing.expectEqual(@as(u8, 1), try fifo_start_state.wait(testing.io, 5000));
 
     const rec = fifo_started.?;
     try waitForTicks(rec, 1);
@@ -1437,7 +1437,7 @@ test "a FIFO named gaps.json does not stop the recorder from starting, and the f
     try testing.expectEqual(std.Io.File.Kind.file, (try tmp.dir.statFile(testing.io, gaps.file_name, .{})).kind);
 }
 
-var fifo_evict_state: std.atomic.Value(u8) = .init(0);
+var fifo_evict_state: test_support.Outcome = .{};
 var fifo_evict_over_cap: bool = false;
 var fifo_evict_failures: u64 = 0;
 
@@ -1450,7 +1450,7 @@ fn evictIntoState(folder: std.Io.Dir, io: std.Io) void {
         .max_session_bytes = cap_test_max_segments * cap_test_segment_bytes,
         .sync_interval_ms = 5000,
     }) catch {
-        fifo_evict_state.store(2, .release);
+        fifo_evict_state.finish(io, 2);
         return;
     };
     waitForTicks(rec, 1) catch unreachable;
@@ -1458,7 +1458,7 @@ fn evictIntoState(folder: std.Io.Dir, io: std.Io) void {
     fifo_evict_over_cap = rec.inner.over_cap.load(.acquire);
     fifo_evict_failures = rec.stats().evict_failures;
     rec.stop();
-    fifo_evict_state.store(1, .release);
+    fifo_evict_state.finish(io, 1);
 }
 
 test "a FIFO named like a sealed or an open segment is skipped by eviction, and never blocks the recorder" {
@@ -1485,7 +1485,7 @@ test "a FIFO named like a sealed or an open segment is skipped by eviction, and 
 
     const worker = try std.Thread.spawn(.{}, evictIntoState, .{ tmp.dir, testing.io });
     worker.detach();
-    try testing.expectEqual(@as(u8, 1), try test_support.awaitState(&fifo_evict_state, 5000));
+    try testing.expectEqual(@as(u8, 1), try fifo_evict_state.wait(testing.io, 5000));
     try testing.expect(!fifo_evict_over_cap);
     try testing.expectEqual(@as(u64, 0), fifo_evict_failures);
     try testing.expectEqual(std.Io.File.Kind.named_pipe, (try tmp.dir.statFile(testing.io, "0000000000005d01-00000000.seg", .{ .follow_symlinks = false })).kind);

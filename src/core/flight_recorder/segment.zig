@@ -407,16 +407,16 @@ test "reading a directory is refused as not a regular file" {
     );
 }
 
-var fifo_seg_read_state: std.atomic.Value(u8) = .init(0);
-var fifo_open_read_state: std.atomic.Value(u8) = .init(0);
+var fifo_seg_read_outcome: test_support.Outcome = .{};
+var fifo_open_read_outcome: test_support.Outcome = .{};
 
-fn readFifoIntoState(dir: std.Io.Dir, io: std.Io, name: []const u8, state: *std.atomic.Value(u8)) void {
+fn readFifoIntoState(dir: std.Io.Dir, io: std.Io, name: []const u8, outcome: *test_support.Outcome) void {
     const bytes = readFileBounded(testing.allocator, dir, io, name, 4096) catch |err| {
-        state.store(if (err == error.NotRegularFile) 1 else 2, .release);
+        outcome.finish(io, if (err == error.NotRegularFile) 1 else 2);
         return;
     };
     testing.allocator.free(bytes);
-    state.store(3, .release);
+    outcome.finish(io, 3);
 }
 
 test "a FIFO named like a sealed or an open segment is refused without waiting for a writer" {
@@ -425,12 +425,12 @@ test "a FIFO named like a sealed or an open segment is refused without waiting f
     try test_support.makeFifo(tmp.dir, "0000000000000008-00000000.seg");
     try test_support.makeFifo(tmp.dir, "0000000000000008-00000001.open");
 
-    const sealed_worker = try std.Thread.spawn(.{}, readFifoIntoState, .{ tmp.dir, testing.io, "0000000000000008-00000000.seg", &fifo_seg_read_state });
+    const sealed_worker = try std.Thread.spawn(.{}, readFifoIntoState, .{ tmp.dir, testing.io, "0000000000000008-00000000.seg", &fifo_seg_read_outcome });
     sealed_worker.detach();
-    const open_worker = try std.Thread.spawn(.{}, readFifoIntoState, .{ tmp.dir, testing.io, "0000000000000008-00000001.open", &fifo_open_read_state });
+    const open_worker = try std.Thread.spawn(.{}, readFifoIntoState, .{ tmp.dir, testing.io, "0000000000000008-00000001.open", &fifo_open_read_outcome });
     open_worker.detach();
-    try testing.expectEqual(@as(u8, 1), try test_support.awaitState(&fifo_seg_read_state, 5000));
-    try testing.expectEqual(@as(u8, 1), try test_support.awaitState(&fifo_open_read_state, 5000));
+    try testing.expectEqual(@as(u8, 1), try fifo_seg_read_outcome.wait(testing.io, 5000));
+    try testing.expectEqual(@as(u8, 1), try fifo_open_read_outcome.wait(testing.io, 5000));
 }
 
 test "the largest segment fits the cursor's count and offset fields, with the racing headroom" {

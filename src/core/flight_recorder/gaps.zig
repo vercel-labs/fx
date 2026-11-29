@@ -358,15 +358,15 @@ test "more instances than one batch names is unreadable" {
     try testing.expectError(error.UnreadableSummary, Summary.parse(testing.allocator, out.written()));
 }
 
-var fifo_load_state: std.atomic.Value(u8) = .init(0);
+var fifo_load_outcome: test_support.Outcome = .{};
 
 fn loadIntoState(dir: std.Io.Dir, io: std.Io) void {
     var summary = Summary.load(testing.allocator, dir, io) catch |err| {
-        fifo_load_state.store(if (err == error.UnreadableSummary) 1 else 2, .release);
+        fifo_load_outcome.finish(io, if (err == error.UnreadableSummary) 1 else 2);
         return;
     };
     summary.deinit(testing.allocator);
-    fifo_load_state.store(3, .release);
+    fifo_load_outcome.finish(io, 3);
 }
 
 test "a gaps.json that is a FIFO is unreadable, and loading it never waits for a writer" {
@@ -376,7 +376,7 @@ test "a gaps.json that is a FIFO is unreadable, and loading it never waits for a
 
     const worker = try std.Thread.spawn(.{}, loadIntoState, .{ tmp.dir, testing.io });
     worker.detach();
-    try testing.expectEqual(@as(u8, 1), try test_support.awaitState(&fifo_load_state, 5000));
+    try testing.expectEqual(@as(u8, 1), try fifo_load_outcome.wait(testing.io, 5000));
 }
 
 test "a failed rename leaves no temporary file behind and reports the error" {

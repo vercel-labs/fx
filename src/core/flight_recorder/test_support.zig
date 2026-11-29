@@ -24,14 +24,24 @@ pub fn makeFifo(dir: std.Io.Dir, name: []const u8) !void {
     }
 }
 
-/// Waits up to `timeout_ms` for a worker to store a nonzero state, so a worker that waits forever fails the test with
-/// `error.TimedOut` instead of hanging it.
-pub fn awaitState(state: *const std.atomic.Value(u8), timeout_ms: u64) !u8 {
-    var waited: u64 = 0;
-    while (waited < timeout_ms) : (waited += 10) {
-        const value = state.load(.acquire);
-        if (value != 0) return value;
-        try testing.io.sleep(.fromMilliseconds(10), .awake);
+/// The result of a worker that a test waits for. The worker calls `finish` once. The test calls `wait`, which blocks on
+/// a semaphore until `finish` posts it or the timeout passes, so a worker that never finishes fails the test with
+/// `error.TimedOut` instead of hanging it. The value is written before the post and read after the wait, and the
+/// semaphore orders the two.
+pub const Outcome = struct {
+    done: std.Io.Semaphore = .{},
+    value: u8 = 0,
+
+    pub fn finish(self: *Outcome, io: std.Io, value: u8) void {
+        self.value = value;
+        self.done.post(io);
     }
-    return error.TimedOut;
-}
+
+    pub fn wait(self: *Outcome, io: std.Io, timeout_ms: i64) !u8 {
+        self.done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => return error.TimedOut,
+            else => |e| return e,
+        };
+        return self.value;
+    }
+};
