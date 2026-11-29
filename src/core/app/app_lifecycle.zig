@@ -13,6 +13,7 @@ const oauth_transport = @import("../auth/oauth_transport.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const process_group = @import("../shared/process_group.zig");
 const request_recovery = @import("../agent/runtime/request_recovery.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
@@ -71,10 +72,15 @@ fn restoreFoundTty(fd: std.posix.fd_t) void {
     _ = std.c.tcsetattr(fd, .NOW, &found);
 }
 
-/// Restores terminal state, installs the default disposition, and re-raises.
-/// Must remain async-signal-safe: only `tcsetattr(3)`, `write(2)`,
+/// Kills the process groups of fx's runs in flight, restores terminal state,
+/// installs the default disposition, and re-raises. Must remain
+/// async-signal-safe: only `kill(2)`, `tcsetattr(3)`, `write(2)`,
 /// `sigaction(2)`, and `raise(3)`.
 fn abnormalExitHandlerWithRestore(comptime restore: []const u8, sig: std.posix.SIG) void {
+    // A sign-in helper or git runs in a group of its own, so the terminal's
+    // signal never reached it (`tests/tla/process_group/ProcessGroup.tla`
+    // `NoGroupAfterEnd`). The closer has already stopped them with `stopAll`.
+    process_group.killLive();
     restoreFoundTty(std.posix.STDIN_FILENO);
     // Signal context cannot recover from a failed async-signal-safe write.
     _ = std.c.write(
@@ -132,6 +138,9 @@ fn closerMain() void {
     const sig: std.posix.SIG = @fromBackingInt(@intCast(close_signal.load(.seq_cst)));
     const saved = request_recovery.RequestRecovery.closeActive();
     debug_trace.logf("app", "event=closing signal={d} records_saved={d}", .{ close_signal.load(.seq_cst), saved });
+    // After the save, so a helper killed here cannot change the saved
+    // request (`tests/tla/process_group/ProcessGroup.tla` `OwnerStop`).
+    process_group.stopAll();
     if (closer_tmux) {
         abnormalExitHandlerWithRestore(tmux_abnormal_exit_restore, sig);
     } else {
@@ -147,9 +156,17 @@ fn closerMain() void {
 /// the turn as Esc does, and nothing would send it again. Returns only when
 /// no turn is running.
 pub fn closeOnHangup(turn_running: bool) void {
-    if (!turn_running) return;
+    if (!turn_running) {
+        // The terminal's hang-up never reached a sign-in helper or git in a
+        // group of its own, and releasing the terminal next puts SIGHUP's
+        // default back, so stop them first
+        // (`tests/tla/process_group/ProcessGroup.tla` `ForeignRestore`).
+        process_group.stopAll();
+        return;
+    }
     const saved = request_recovery.RequestRecovery.closeActive();
     debug_trace.logf("app", "event=closing cause=hangup records_saved={d} turn=left_open", .{saved});
+    process_group.stopAll();
     if (io_mod.getenv("TMUX") != null) {
         abnormalExitHandlerWithRestore(tmux_abnormal_exit_restore, std.posix.SIG.HUP);
     } else {
@@ -267,6 +284,7 @@ pub const StartupState = struct {
     slash_menu_categories: bool = true,
     collapse_tool_calls: bool = false,
     auto_upgrade: bool = true,
+    rex_resume_rule: bool = true,
     update_channel: update_target.Channel = .stable,
     prompt_history_enabled: bool = true,
     prompt_history_store_allowed: bool = true,
@@ -626,6 +644,7 @@ pub fn loadLibfxStartupState(
         .agent_step_limit = default_agent_step_limit,
         .context_enabled = false,
         .auto_upgrade = false,
+        .rex_resume_rule = false,
         .prompt_history_enabled = false,
         .prompt_history_store_allowed = false,
     };
@@ -951,6 +970,7 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.slash_menu_categories = settings.slash_menu_categories orelse true;
     state.collapse_tool_calls = settings.collapse_tool_calls orelse false;
     state.auto_upgrade = settings.auto_upgrade orelse true;
+    state.rex_resume_rule = settings.rex_resume_rule orelse true;
     state.update_channel = settings.update_channel orelse .stable;
     state.theme = if (settings.theme) |value| try alloc.dupe(u8, value) else null;
     state.effort = settings.effort orelse .auto;

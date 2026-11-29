@@ -310,7 +310,7 @@ manager:
   `context_note` (D93), `runtime_context` (D94), `toolbox_menu` and
   `toolbox_noted` (D103), `model_call` (D96),
   `mcp_bridge_call` (D99), `cancelled_command` (D100), `subagent_started`
-  (D101), `cancelled_wait` (D102), `turn_end` (files
+  (D101), `cancelled_wait` (D102), `opened_record` (D105), `turn_end` (files
   and turn summary), `interruption` (reason detail, partial text, command
   refs, origin), `recovery`, `model_recovery` (a model request's recovery
   status, for reading the log), `workspace_capture` (D98) and `continues`.
@@ -2247,6 +2247,20 @@ as it was sent):
   fx's strict reader rejects with the whole session; or the names of the
   turn's last completed wait, which miss a subagent that started or ended
   after it.
+- **D103 Decision:** `forkPoints` (D58) leaves out a turn whose user part
+  a subagent wrote (`author` is `child`): the turn that a subagent's
+  report or message opened. The `/fork` menu then lists only the prompts
+  that the user or a parent agent sent. The turn numbers of the other
+  prompts do not change, so a fork before a later prompt still holds the
+  report's turn. The log saves the author as an `author` item after the
+  user part (`{"by":"child"}`), and a resume reads it back, so the live
+  menu and the resumed menu list the same prompts.
+  **Why:** a report or message is agent output, not a prompt the user
+  wrote, and picking it would put that output back in the input box as
+  if the user had typed it. **Alternative:** filter in the menu by the
+  report and message headers, which would also hide a prompt that the
+  user pasted with such a header, and which a resume could read
+  differently.
 
 Settled for the toolbox menu (2026-11-27, so a resume does not rewrite a
 cached prompt prefix):
@@ -2305,11 +2319,14 @@ cached prompt prefix):
     an activity line. An index write gives the host using the session that
     time as its `opened` entry only when that host worked in it through the
     handle: it created the session with its first turn or a fork, or wrote
-    an activity line. The handle's first work writes the entry at once, so
-    the credit survives a crash before the close. Opening a session, even
-    another host's newer one, and leaving it without a turn changes no
-    `opened` entry, and an import is no host's work. `-c` (`.last_opened`) then picks the session the host
-    last worked in, not the one it last opened.
+    an activity line. An import's own lines are no host's work; a host that
+    works through the import handle after its publish is credited. Each
+    turn's start writes the entry at once, one index line per turn, so the
+    credit survives a crash before the close even when another window
+    worked meanwhile. Opening a session, even another host's newer one, and
+    leaving it without a turn changes no `opened` entry. `-c`
+    (`.last_opened`) then picks the session the host last worked in, not the
+    one it last opened.
   - **Read:** a resume, `peek`, and a rebuild find the newest activity line
     in the same backward scan that finds the newest snapshot; when only
     lines such as `closed` follow the snapshot, the scan goes on past it to
@@ -2326,6 +2343,40 @@ cached prompt prefix):
   **Alternative:** fold the activity time into the state and its snapshots,
   which adds a snapshot field, an older-snapshot path in verify, and a
   change to `ResumeSnapshot.tla`, for a time one backward scan finds.
+
+Settled for reopened records (2026-11-28, so a resumed row names a saved call
+as the live row did):
+- **D105 Decision:** when a `read_tool_result` call reopens a tool call
+  record that compaction saved (`T<n>`), by its ID, a search of it, or a
+  later page, the turn saves an `opened_record` item right after the call's
+  `tool_result`: `{"call_id":…,"kind":"read","target":"src/client.rs"}`, what
+  the saved call did and the one argument that names it. A resume then reads
+  the call's row as live, `Reopened earlier read of client.rs`.
+  - **Write:** the tool reads the head of the same record, at most 8 KiB, to
+    find the saved call's tool and arguments, and reports the kind and target
+    beside its result; the result the model reads keeps its bytes. The item
+    goes out in the same batch as the `tool_result` it follows, so it takes
+    the session's lock with it (`tests/tla/session/SessionWrite.tla`). Every
+    host saves it. A head with no whole arguments, a call no row names, or a
+    target over 1 KiB saves no item.
+  - **Reading:** the replay gives the item to the turn's `read_tool_result`
+    result of that call. An item it can't read, with a kind it does not
+    know, or one that names no such result of the turn, is left out with a
+    trace line, and the row reads `Reopened an earlier tool call`.
+  - **Older sessions:** a session saved before D105 has no item, so its rows
+    read `Reopened an earlier tool call`; fx reads no record on resume.
+  - **Not in the journal or checkpoints:** their codec rejects a key it
+    does not know, as for D102.
+  - **Older fx:** an fx from before D105 leaves the item out (D17).
+
+  **Why:** the result the model reads holds the record's first line only
+  when the read starts at its first byte, and that line joins every argument
+  into one, so neither a resume nor a later page could name the saved call.
+  **Alternative:** a new field in the `tool_result` piece, which an older
+  fx's strict reader rejects with the whole session; reading the record
+  again on resume, which reads the disk for every reopened record before
+  the transcript shows; or the record's first line alone, which reads `run
+  git log /repo` for a shell call and `ws.ping src` for a search.
 
 ## Design Risks And Failure Behavior
 

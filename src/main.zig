@@ -24,6 +24,7 @@ pub const debug = struct {
 const app_lifecycle = @import("core/app/app_lifecycle.zig");
 const provider_runtime = @import("core/app/provider_runtime.zig");
 const auth_runtime = @import("core/auth/auth_runtime.zig");
+const command_auth = if (build_options.libfx) struct {} else @import("core/auth/command_auth.zig");
 const api_key_validator = @import("core/auth/api_key_validator.zig");
 const oauth_transport = @import("core/auth/oauth_transport.zig");
 const js_host_auth = @import("core/auth/js_host_auth.zig");
@@ -48,8 +49,6 @@ const input_submit_runtime = @import("core/app/input_submit_runtime.zig");
 const core_input_runtime = @import("core/input/runtime.zig");
 const app_bootstrap_runtime = @import("core/app/app_bootstrap_runtime.zig");
 const sandbox_policy = @import("core/runner/runner.zig");
-const app_trust_runtime = @import("core/app/app_trust_runtime.zig");
-const workspace_trust = @import("core/workspace_trust/workspace_trust.zig");
 const rex_rename = @import("core/rex_rename/rex_rename.zig");
 const app_notification_runtime = @import("core/app/app_notification_runtime.zig");
 const app_permission_runtime = @import("core/app/app_permission_runtime.zig");
@@ -108,6 +107,7 @@ const file_index_mod = @import("core/workspace/file_index.zig");
 const mcp_host = @import("core/mcp_host/host.zig");
 const mcp_access_policy = @import("core/mcp/access_policy.zig");
 const app_mcp_runtime = @import("core/app/app_mcp_runtime.zig");
+const app_mods_runtime = if (build_options.libfx) struct {} else @import("core/app/app_mods_runtime.zig");
 const skill_commands = @import("core/skills/skill_commands.zig");
 const skill_runtime = @import("core/skills/skill_runtime.zig");
 const cli_surface = @import("core/cli/cli_surface.zig");
@@ -166,7 +166,6 @@ const url_opener = @import("core/hosts/url_opener.zig");
 const event_loop = @import("ui/event_loop.zig");
 const loop_timeout = @import("ui/loop_timeout.zig");
 const footer_runtime = @import("ui/footer/runtime.zig");
-const question_ui = @import("ui/footer/question_ui.zig");
 const ui_input = @import("ui/input/runtime.zig");
 const input_action = @import("core/input/input_action.zig");
 const paste_framing = @import("core/input/paste_framing.zig");
@@ -177,6 +176,7 @@ const ui_terminal = @import("ui/terminal/terminal.zig");
 const cursor_probe = @import("ui/terminal/cursor_probe.zig");
 const ui_program_status = @import("ui/terminal/program_status.zig");
 const ui_program_resume = @import("ui/terminal/program_resume.zig");
+const rex_rule = @import("core/rex_rule/rex_rule.zig");
 const transcript_runtime = @import("ui/transcript/runtime.zig");
 const resume_projection = @import("ui/transcript/resume_projection.zig");
 const assistant_pacer = @import("ui/assistant/pacer.zig");
@@ -590,8 +590,6 @@ const App = struct {
         app_oauth_transport,
         app_secret_store,
     ),
-    /// Folder access gate state; `Gate` owns its state and `app_trust_runtime` owns the app glue.
-    trust: workspace_trust.gate.Gate = .{},
     /// Names the Rex session after the main chat's title, in a Rex tab.
     rex_rename: rex_rename.Renamer = .{},
     provider_selection: provider_runtime.Runtime = provider_runtime.Runtime.init(std.heap.c_allocator),
@@ -622,6 +620,7 @@ const App = struct {
     herdr: builtin_hooks.Client = .{},
     program_status: ui_program_status.Reporter = .{},
     program_resume: ui_program_resume.Reporter = .{},
+    rex_rule: rex_rule.Installer = .{},
 
     prompt_history: PromptHistoryRuntime = .{},
     requested_resume: ?cli_surface.ResumeTarget = null,
@@ -686,6 +685,7 @@ const App = struct {
 
     upgrader: auto_upgrade.AutoUpgrade = .{},
     mcp: app_mcp_runtime.State = .{},
+    mods: if (build_options.libfx) struct {} else app_mods_runtime.State = .{},
     /// The profiles `/launch` completes.
     launch_completion: app_profile_runtime.LaunchCompletion = .{},
     skills: skill_runtime.Runtime = .{},
@@ -699,6 +699,7 @@ const App = struct {
     toolbox_behind: config_runtime.tool_placement.Behind = config_runtime.tool_placement.behindToolbox(.{}, &.{}),
     fast_mode: bool = false,
     auto_upgrade_enabled: bool = true,
+    rex_resume_rule_enabled: bool = true,
     /// Resolved review-model override for automatic permission review
     /// (`review_model` setting or FX_REVIEW_MODEL). Owned; empty keeps the
     /// reviewer's compiled default.
@@ -1115,6 +1116,7 @@ const App = struct {
         main_agent.worker.requestShutdown();
         SessionAppRuntime.requestPersistenceShutdown(main_agent);
         self.upgrader.stopForProcessExit();
+        self.rex_rule.stopForProcessExit();
         self.rex_rename.stopForProcessExit();
         self.file_index.requestStop();
         WorkspaceAppRuntime.requestStop(self);
@@ -1164,10 +1166,11 @@ const App = struct {
 
         // Waits for an in-flight API key or credential save to land.
         self.auth.deinit(self.alloc);
-        self.trust.deinit(self.alloc);
         shutdown_trace.mark("credentials_saved");
         self.mcp.deinitForProcessExit();
+        if (comptime !build_options.libfx) self.mods.deinit();
         shutdown_trace.mark("mcp_children_terminated");
+        if (comptime !build_options.libfx) command_auth.shutdown();
         shutdown_trace.mark("complete");
         if (was_interactive) app_lifecycle.writeLastShutdownReport(self.alloc, &shutdown_trace);
         return .{ .handoff = resume_handoff, .failure = shutdown_failure };
@@ -1201,6 +1204,7 @@ const App = struct {
         main_agent.managed_executions.shutdown();
         self.terminal_client.closeOwnedTerminals();
         self.upgrader.stop();
+        self.rex_rule.deinit();
         self.rex_rename.deinit();
         self.file_index.requestStop();
         WorkspaceAppRuntime.requestStop(self);
@@ -1262,6 +1266,7 @@ const App = struct {
         for (main_agent.diff_entries.items) |*entry| entry.deinit(std.heap.c_allocator);
         main_agent.diff_entries.deinit(std.heap.c_allocator);
         self.mcp.deinit();
+        if (comptime !build_options.libfx) self.mods.deinit();
         shutdown_trace.mark("mcp_deinit");
         self.launch_completion.deinit();
         self.skills.deinit(std.heap.c_allocator);
@@ -1271,7 +1276,6 @@ const App = struct {
         self.lifecycle_runtime.deinit();
 
         self.auth.deinit(self.alloc);
-        self.trust.deinit(self.alloc);
         WorkspaceAppRuntime.deinit(self);
         self.workspace_identity.deinit(self.alloc);
         if (self.workspace_root.len > 0) self.alloc.free(self.workspace_root);
@@ -1312,8 +1316,9 @@ const App = struct {
 
     pub fn suspendToJobControl(self: *App) !void {
         try self.flushBeforeBlockingExternalWork();
-        // Suspending clears fx's program status record; report it again on resume.
+        // Suspending clears fx's program status records; report them again on resume.
         defer self.program_status.invalidate();
+        defer AgentsAppRuntime.invalidateSubagentStatus(self);
         try SessionAppRuntime.suspendToJobControl(self, footer_rows);
         // The suspend restore turned theme notifications off, and the theme
         // may have changed while fx was stopped.
@@ -1422,7 +1427,8 @@ const App = struct {
 
     fn loopTimeoutFacts(self: *App) loop_timeout.Facts {
         return .{
-            .next_iteration_due = self.takeDrainContinuationDue(),
+            .next_iteration_due = self.takeDrainContinuationDue() or
+                self.screenAgent().session_persistence.session_picker_open.replayDue(),
             .first_frame_pending = self.shell.render_requests.hasReason(.first_frame),
             .auth_refresh_active = self.auth.sourceInventoryRefreshActive(),
             .skills_refresh_active = self.skills.refreshActive(),
@@ -1468,7 +1474,8 @@ const App = struct {
         const mcp_loading = self.mcp.host_menu.active and self.mcp.host_menu_tools == .loading;
         const session_picker = &self.screenAgent().session_persistence.session_picker;
         const session_loading = session_picker.isLoading() or
-            (session_picker.active and session_picker.loading_more);
+            (session_picker.active and session_picker.loading_more) or
+            self.screenAgent().session_persistence.session_picker_open.busy();
         return self.input_runtime.usage_menu.active or
             file_listing_in_flight or
             model_loading or
@@ -1770,14 +1777,21 @@ const App = struct {
     }
 
     pub fn resumeSelectedSession(self: *App, agent: *agents.Agent) !bool {
-        // The startup picker resumes a whole host; an in-app
-        // `/resume` brings back only the session chosen.
+        return SessionAppRuntime.resumeSelectedSession(self, agent);
+    }
+
+    /// As the picker's open installs its session: whether this is the
+    /// startup picker, which resumes a whole host, where an in-app
+    /// `/resume` brings back only the session chosen. Asked once.
+    pub fn takeStartupPickerGroupRestore(self: *App, agent: *agents.Agent) bool {
         const startup_pick = self.instances.restore_on_pick and agent == &self.main_agent and
             SessionAppRuntime.activeSessionId(agent) == null;
         if (agent == &self.main_agent) self.instances.restore_on_pick = false;
-        const resumed = try SessionAppRuntime.resumeSelectedSession(self, agent);
-        if (resumed and startup_pick) InstancesAppRuntime.restoreGroup(self);
-        return resumed;
+        return startup_pick;
+    }
+
+    pub fn restoreStartupPickerGroup(self: *App) void {
+        InstancesAppRuntime.restoreGroup(self);
     }
 
     pub fn submitForkMenu(self: *App, agent: *agents.Agent, bring: ?bool) !?[]u8 {
@@ -2127,6 +2141,20 @@ const App = struct {
         return self.mcp.takeHostNotices();
     }
 
+    pub fn takeStartupTrustNotice(self: *App) Allocator.Error!?[]const u8 {
+        return self.mcp.takeStartupTrustNotice(self.alloc, self.workspace_root);
+    }
+
+    pub fn runModVerbs(self: *App, rest: []const u8) !void {
+        if (comptime build_options.libfx or !host_profile.mods) return;
+        try self.mods.runVerbs(io_mod.homeDir() orelse "", rest);
+    }
+
+    pub fn takeModNotices(self: *App) if (build_options.libfx) []struct { text: []u8, warning: bool } else []app_mods_runtime.ModNotice {
+        if (comptime build_options.libfx or !host_profile.mods) return &.{};
+        return self.mods.takeNotices();
+    }
+
     pub fn refreshMcpCompletion(self: *App) void {
         self.mcp.refreshCompletion();
     }
@@ -2178,7 +2206,7 @@ const App = struct {
         self.mcp.signInAfterAdd();
     }
 
-    fn refreshMcpHostFromFiles(self: *App, agent: *agents.Agent) bool {
+    pub fn refreshMcpHostFromFiles(self: *App, agent: *agents.Agent) bool {
         return self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.toolRegistry(agent), .files);
     }
 
@@ -2616,6 +2644,12 @@ const App = struct {
         }
     }
 
+    pub fn noteFirstFrameForModelCache(self: *App) void {
+        if (self.model_cache.noteFirstFramePainted()) |trigger| {
+            self.loadModelCatalog(trigger);
+        }
+    }
+
     /// Opening the model picker revalidates the catalog in the background;
     /// the picker lists the cached models until the refresh lands.
     pub fn revalidateModelCache(self: *App) void {
@@ -2978,24 +3012,7 @@ const App = struct {
         self: *App,
         answers: []const types.QuestionAnswer,
     ) !u32 {
-        const text = try question_ui.composeResolvedQuestionAnswers(
-            self.alloc,
-            answers,
-            self.shell.layout.cols,
-        );
-        defer self.alloc.free(text);
-        return self.appendReplaceableTranscriptLine(text);
-    }
-
-    pub fn prepareHistoricalQuestionResolution(
-        self: *App,
-        answers: []const types.QuestionAnswer,
-    ) ![]u8 {
-        return question_ui.composeResolvedQuestionAnswers(
-            self.alloc,
-            answers,
-            self.shell.layout.cols,
-        );
+        return self.appendQuestionAnswers(answers);
     }
 
     pub fn attachHistoricalToolCallWithoutResult(
@@ -3041,6 +3058,11 @@ const App = struct {
 
     pub fn appendReplaceableTranscriptLine(self: *App, text: []const u8) !u32 {
         return self.shell.appendReplaceableTranscriptLine(self.alloc, &self.metrics, text);
+    }
+
+    /// Copies `answers`; the caller keeps its own.
+    pub fn appendQuestionAnswers(self: *App, answers: []const types.QuestionAnswer) !u32 {
+        return self.shell.appendQuestionAnswers(self.alloc, answers);
     }
 
     pub fn appendReplaceableTranscriptLineClassified(self: *App, text: []const u8, class: transcript_runtime.RawEntryClass) !u32 {
@@ -3584,6 +3606,7 @@ const App = struct {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
         try app_commands.Handlers(App).collectMcpHostFacts(self, self.screenAgent());
+        if (comptime !build_options.libfx) try app_commands.Handlers(App).collectModFacts(self);
         if (self.launch_completion.refresh(self.alloc, self.input_runtime.edit_state.input.items, io_mod.homeDir(), self.workspace_root, self.instances.seed.launchDefaults())) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
@@ -3727,8 +3750,10 @@ const App = struct {
         AgentsAppRuntime.settleModelChoiceTarget(self);
         AgentsAppRuntime.settleLentWaitCard(self);
         AgentsAppRuntime.lendPrompt(self);
+        AgentsAppRuntime.reportSubagentStatus(self);
         HerdrAppRuntime.reconcile(self);
         SessionAppRuntime.reportProgramResume(self);
+        SessionAppRuntime.noticeRexRule(self);
     }
 
     /// Gives a subagent's question lent to main's prompt back to it, before
@@ -4194,6 +4219,9 @@ pub fn runWasmTerminal(init: std.process.Init) !void {
         },
     };
     defer launch.deinit(alloc);
+    if (launch.requested_resume) |*target| {
+        if (try cli_surface.resolveResumeFolder(alloc, target)) |_| return error.WasmTerminalResumeFolderRefused;
+    }
     const outcome = try app_entry_runtime.runInteractiveCooperative(App, alloc, &launch, .local);
     switch (outcome) {
         .returned => {},
@@ -4432,8 +4460,14 @@ fn runNonBenchmark(raw_args: []const [*:0]const u8, raw_env: RawEnviron, cli_arg
                 .exit => |code| code,
             });
         },
-        .returned => exitFast(0),
-        .exit => |code| exitFast(code),
+        .returned => {
+            if (comptime !build_options.libfx) command_auth.shutdown();
+            exitFast(0);
+        },
+        .exit => |code| {
+            if (comptime !build_options.libfx) command_auth.shutdown();
+            exitFast(code);
+        },
     }
 }
 
@@ -4633,7 +4667,10 @@ fn needsEarlyThreadedIo(args: []const [:0]const u8) bool {
         std.mem.eql(u8, command, "credits") or
         std.mem.eql(u8, command, "balance") or
         // Reads AI Gateway usage reports over HTTP with a deadline.
-        std.mem.eql(u8, command, "usage");
+        std.mem.eql(u8, command, "usage") or
+        // `add` and `update` run git, and starting a program allocates.
+        std.mem.eql(u8, command, "mod") or
+        std.mem.eql(u8, command, "mods");
 }
 
 test "auth and upgrade commands use early threaded io without full entry config" {
@@ -4647,6 +4684,8 @@ test "auth and upgrade commands use early threaded io without full entry config"
     try std.testing.expect(needsEarlyThreadedIo(&.{@as([:0]const u8, "teams")}));
     try std.testing.expect(needsEarlyThreadedIo(&.{@as([:0]const u8, "provider")}));
     try std.testing.expect(needsEarlyThreadedIo(&.{@as([:0]const u8, "usage")}));
+    try std.testing.expect(needsEarlyThreadedIo(&.{ @as([:0]const u8, "mod"), "add", "https://example.com/glm.git" }));
+    try std.testing.expect(needsEarlyThreadedIo(&.{ @as([:0]const u8, "mods"), "update" }));
 }
 
 test "every alias of an early threaded io command uses early threaded io" {
@@ -5832,11 +5871,8 @@ test {
     _ = @import("core/mcp/tool_lookup.zig");
     _ = @import("core/recovery/recovery.zig");
     _ = @import("core/flight_recorder/flight_recorder.zig");
-    _ = @import("core/workspace_trust/workspace_trust.zig");
     _ = @import("core/rex_rename/rex_rename.zig");
-    _ = @import("core/app/app_trust_runtime.zig");
     _ = @import("core/app/personal_shortcut_runtime.zig");
-    _ = @import("ui/footer/trust_prompt_ui.zig");
     _ = @import("core/quiesce/quiesce.zig");
     _ = @import("napi_fetch_state.zig");
     _ = @import("core/config/model_provider.zig");
@@ -5864,6 +5900,14 @@ test {
     _ = @import("core/app/app_auth_runtime.zig");
     _ = auth_runtime;
     _ = @import("core/auth/auth_transition.zig");
+    _ = @import("core/auth/command_token.zig");
+    _ = @import("core/auth/command_helper.zig");
+    _ = @import("core/auth/command_auth.zig");
+    _ = @import("core/mods/manifest.zig");
+    _ = @import("core/mods/source.zig");
+    _ = @import("core/mods/mods.zig");
+    _ = @import("core/mods/verbs.zig");
+    _ = @import("core/app/app_mods_runtime.zig");
     _ = @import("core/app/provider_picker_runtime.zig");
     _ = @import("core/workspace/context_contract.zig");
     _ = @import("core/workspace/subagent_turn_metrics.zig");
@@ -5972,6 +6016,10 @@ test {
     _ = @import("core/auth/oauth_session.zig");
     _ = @import("core/auth/pending_revocation.zig");
     _ = @import("core/mcp_host/kept_sign_outs.zig");
+    _ = @import("core/auth/secret.zig");
+    _ = @import("core/auth/subscription_session.zig");
+    _ = @import("core/auth/browser_callback.zig");
+    _ = @import("core/shared/testing_allocator.zig");
     _ = @import("core/workspace/file_index.zig");
     _ = @import("core/workspace/workspace_capture.zig");
     _ = @import("core/workspace/capture_store.zig");
@@ -5999,6 +6047,7 @@ test {
     _ = @import("core/github/github_publish.zig");
     _ = @import("core/github/github_workflows.zig");
     _ = @import("core/hosts/host.zig");
+    _ = @import("core/hosts/native_keychain_reply_tests.zig");
     _ = @import("core/hosts/native.zig");
     _ = @import("core/hooks/common.zig");
     _ = @import("core/hooks/definitions.zig");
@@ -6018,10 +6067,13 @@ test {
     _ = @import("core/execution/command_runner.zig");
     _ = @import("core/permissions/direct_command.zig");
     _ = @import("core/permissions/auto_classifier.zig");
+    _ = @import("core/permissions/review_record.zig");
     _ = @import("core/permissions/command_admission.zig");
     _ = @import("core/mcp/tool_result.zig");
     _ = @import("core/mcp/tool_search.zig");
     _ = @import("core/mcp/http_config.zig");
+    _ = @import("core/mcp/project_config.zig");
+    _ = @import("acp/mcp_servers.zig");
     _ = @import("core/mcp/elicitation_interaction.zig");
     _ = @import("core/config/model_capabilities.zig");
     _ = @import("core/output/output_contracts.zig");
@@ -6093,6 +6145,7 @@ test {
     _ = @import("builtins/commands.zig");
     _ = @import("builtins/mcp.zig");
     _ = @import("builtins/modes.zig");
+    _ = @import("builtins/providers.zig");
     _ = @import("builtins/tools.zig");
     _ = @import("tools/agent/ask_user_question.zig");
     _ = @import("builtins/browser_workspace_tools.zig");
@@ -6775,6 +6828,36 @@ test "a hidden main agent with only a due tail is visited and its tail lands in 
         app.main_screen.transcript.assistant_tail.items[0].assistant_turn.segments.text.items,
     );
     try std.testing.expectEqual(@as(usize, 0), child.screen.transcript.assistant_tail.items.len);
+}
+
+test "a hidden agent's failed prompt goes back to its own draft, and the screen's composer and menus stay" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.main_screen.draft.deinit(alloc);
+    const viewer = try addTestChildAgent(&app, "viewer-id");
+    app.agent_on_screen = viewer;
+    defer app.agent_on_screen = null;
+    app.input_runtime.help_menu.open();
+
+    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("main failed prompt") });
+    try App.tickAgentInContext({}, &app, &app.main_agent);
+
+    try std.testing.expect(app.input_runtime.help_menu.active);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("main failed prompt", app.main_screen.draft.edit.input.items);
+
+    // A draft main already keeps stays as it is.
+    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("second failed prompt") });
+    try App.tickAgentInContext({}, &app, &app.main_agent);
+
+    try std.testing.expectEqualStrings("main failed prompt", app.main_screen.draft.edit.input.items);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 }
 
 test "the shown tail stays until the committed text replaces it in the same tick" {
@@ -9501,6 +9584,31 @@ test "a report reaches the agent that owns its host as its subagent's message" {
     try std.testing.expect(queued.delivery == .continuation);
 }
 
+test "dropping a closed subagent frees its own images and keeps the image in main's draft" {
+    const alloc = std.testing.allocator;
+    var app = App{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer app.main_agent.pending_images.deinit(alloc);
+    defer app.clearPendingImages(&app.main_agent);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const child = try addTestChildAgent(&app, "child-1");
+    try child.agent.pending_images.append(alloc, .{ .id = 1, .path = try alloc.dupe(u8, "/tmp/child.png"), .media_type = try alloc.dupe(u8, "image/png") });
+    // Main is on screen, and its draft's image token sits in the composer.
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "look [Image #1]");
+    try app.input_runtime.entities.image_tokens.append(alloc, .{ .span = .{ .raw_start = 5, .raw_end = 15 }, .id = 1 });
+    try app.main_agent.pending_images.append(alloc, .{ .id = 1, .path = try alloc.dupe(u8, "/tmp/main.png"), .media_type = try alloc.dupe(u8, "image/png") });
+
+    App.AgentsAppRuntime.dropHosted(&app, child);
+
+    try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
+    try std.testing.expectEqualStrings("look [Image #1]", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.main_agent.pending_images.items.len);
+    try std.testing.expectEqualStrings("/tmp/main.png", app.main_agent.pending_images.items[0].path);
+}
+
 test "a subagent's message to an agent that stops for fx's restart is refused before it is sent" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };
@@ -10582,6 +10690,63 @@ test "wait card: the card comes back with its choices once the picker closes wit
     try std.testing.expect(app.wait_card_lender == payer);
     try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
     try std.testing.expectEqualStrings("payer", app.main_agent.wait_card_prompt.nameText());
+}
+
+test "wait card: Ctrl+C over the card's model picker gives back a draft that reads /model and the card returns" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const payer = try addTestChildAgent(&app, "payer-id");
+    payer.name = try alloc.dupe(u8, "payer");
+    defer for ([_]*agents.Agent{ &app.main_agent, &payer.agent }) |agent| {
+        agent.approval_prompt.deinit(alloc);
+        agent.question_prompt.deinit(alloc);
+    };
+    try app.input_runtime.edit_state.setText(alloc, "/model claude");
+    testLiveWait(&app, payer, testWaitStatus(.quota, "Out of credits \u{b7} press Esc to end this turn"));
+    try app.openModelPickerFor(&payer.agent);
+    try std.testing.expect(app.model_choice_target == &payer.agent);
+
+    try app.handleTerminalInputByte(3);
+
+    try std.testing.expect(app.input_runtime.card_model_picker_draft == null);
+    try std.testing.expectEqualStrings("/model claude", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.model_choice_target == null);
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.wait_card_lender == payer);
+}
+
+test "the agent list holds the composer as its search, so a typed $ opens no skill list under it" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    _ = try addTestChildAgent(&app, "first");
+    const skills = [_]skill_runtime.Skill{.{
+        .name = "demo",
+        .description = "demo",
+        .path = "/tmp/demo/SKILL.md",
+        .source = .workspace_shared,
+    }};
+    app.skills.items = @constCast(&skills);
+    defer app.skills.items = &.{};
+    try App.AgentsAppRuntime.openMenu(&app);
+
+    try std.testing.expect(@import("core/app/input_paste_runtime.zig").PasteEditRuntime(App).composerBorrowedAsQuery(&app));
+    for ("$demo") |byte| try app.handleTerminalInputByte(byte);
+
+    try std.testing.expect(App.AgentsAppRuntime.menuActive(&app));
+    try std.testing.expect(!app.skills.menu.active);
 }
 
 test "wait card: the Enter after Change model reaches the /model picker the card opened" {
