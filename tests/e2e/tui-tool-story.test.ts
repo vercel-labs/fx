@@ -1658,8 +1658,7 @@ test.skipIf(!tmuxAvailable())(
 
     await session.sendText("CONFLICT_CLOSE");
     await session.waitForText("alpha finished", TIMEOUT);
-    await session.waitForText("REPORT_SEEN", TIMEOUT);
-    const live = await session.waitForComposer(TIMEOUT);
+    const live = await session.waitForReplyAndTurnEnd("REPORT_SEEN", TIMEOUT);
     expect(live).toContain("Couldn't close alpha");
     expect(live).toContain("Started alpha");
     expect(live).not.toContain("2nd try");

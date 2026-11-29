@@ -1012,10 +1012,10 @@ pub fn Runtime(comptime App: type) type {
             }
 
             if (comptime runtime_profile.allows(App, .native_auth)) {
-                if (try app_auth_runtime.Runtime(App).routeAuthPickerByte(app, agent, byte)) return;
+                if (try app_auth_runtime.Runtime(App).routeAuthPickerByte(app, agent, byte)) return endArmedExitOnCtrlC(app, byte);
             }
-            if (try full_transcript_rt.routeByte(app, agent, byte)) return;
-            if (try routeActiveModalInput(app, agent, raw, input_limits.decision_bytes)) return;
+            if (try full_transcript_rt.routeByte(app, agent, byte)) return endArmedExitOnCtrlC(app, byte);
+            if (try routeActiveModalInput(app, agent, raw, input_limits.decision_bytes)) return endArmedExitOnCtrlC(app, byte);
             if (byte >= 0x80) {
                 try handleTextByte(app, agent, .composer, byte, max_input_len);
                 return;
@@ -1096,9 +1096,10 @@ pub fn Runtime(comptime App: type) type {
                     }
                     _ = cancelEffortMenu(app, "agent_list_opened");
                     dismissActiveMenusThenRedraw(app, screen_agent);
-                    // The list sets the draft aside itself, so the model
-                    // picker's goes back to the composer first.
-                    restoreModelPickerDraft(app);
+                    // The list sets the draft aside itself, so the draft a
+                    // Ctrl+P or a card's model picker holds goes back to the
+                    // composer first, and a card's picker drops its target.
+                    _ = exitModelPickerShortcutIfActive(app);
                     try app.openAgentsMenu();
                 }
                 return .done;
@@ -1792,7 +1793,8 @@ pub fn Runtime(comptime App: type) type {
 
         /// While the model picker borrows the composer, Ctrl+C and Ctrl+D back
         /// out of it and give the draft back, instead of freeing that draft's
-        /// pending images or quitting. This covers a Ctrl+P flow, including
+        /// pending images or quitting; Ctrl+X does too before the agent list
+        /// sets the draft aside. This covers a Ctrl+P flow, including
         /// its inline stages, and a card's "Change model", whose card comes
         /// back once the query is gone (`settleModelChoiceTarget`).
         fn exitModelPickerShortcutIfActive(app: *App) bool {
@@ -1882,9 +1884,15 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn handleSemanticCtrlC(app: *App, agent: *AppAgent) !void {
-            if (exitModelPickerShortcutIfActive(app)) return;
-            if (exitEffortMenuIfActive(app, "ctrl_c")) return;
-            if (exitComposerMenuIfActive(app, agent, "ctrl_c")) return;
+            // A Ctrl+C that closes a menu is not the first of an exit pair,
+            // and it ends one armed before the menu opened, as `/usage`'s does.
+            if (exitModelPickerShortcutIfActive(app) or
+                exitEffortMenuIfActive(app, "ctrl_c") or
+                exitComposerMenuIfActive(app, agent, "ctrl_c"))
+            {
+                disarmCtrlCExit(app, "menu_closed");
+                return;
+            }
             if (exitUsageMenuIfActive(app)) return;
             if (agent.stream.active and draftHasState(app, agent)) {
                 clearDraftState(app, agent, "ctrl_c");
@@ -2559,6 +2567,13 @@ pub fn Runtime(comptime App: type) type {
             // fx keeps reserved keys for itself (shortcut_rules.reserved). The loader
             // refuses them; this is the same rule at the dispatch point.
             if (chord.reservedReason() != null) return false;
+            // A bound chord is a key like any other, so it ends every armed
+            // double press: the Ctrl+C exit, or the next Ctrl+C after the
+            // menu it opens would quit fx, and both double-Esc gestures, or
+            // the next Esc would clear the draft or stop the turn.
+            disarmCtrlCExit(app, "bound_chord");
+            _ = disarmEscapeClear(app);
+            _ = disarmEscapeInterrupt(app, "bound_chord");
             switch (entry.action) {
                 .select_model => |*preset| try personal_shortcut_rt.applyPreset(app, agent, preset),
                 .command => |*command| try runBoundCommand(app, agent, command.text()),
@@ -3163,15 +3178,20 @@ pub fn Runtime(comptime App: type) type {
                     }, true);
                 },
                 .selection => |selection| {
+                    // `selection.model` points into the composer, which is
+                    // cleared before the choice applies: the choice gives a
+                    // card's stashed draft back in its place.
+                    const model = try app.alloc.dupe(u8, selection.model);
+                    defer app.alloc.free(model);
+                    app.input_runtime.inputResetState().clearCurrent(app.alloc);
                     try session_commands.Commands(App).selectModelFromPicker(
                         app,
                         agent,
-                        selection.model,
+                        model,
                         selection.effort,
                         selection.fast_mode,
                         selection.ultrafast_mode,
                     );
-                    app.input_runtime.inputResetState().clearCurrent(app.alloc);
                 },
             }
             app.shell.render_requests.request(.footer);
@@ -3405,6 +3425,15 @@ pub fn Runtime(comptime App: type) type {
                 );
                 app.shell.render_requests.request(.footer);
             }
+        }
+
+        /// A Ctrl+C that a prompt, the sign-in picker, or the full transcript
+        /// takes as its own key ends an armed exit, as one that closes a menu
+        /// does. A prompt can open while the hint shows, and only
+        /// handleSemanticCtrlC arms the exit, so the next Ctrl+C arms it
+        /// again instead of quitting fx.
+        fn endArmedExitOnCtrlC(app: *App, byte: u8) void {
+            if (byte == 3) disarmCtrlCExit(app, "modal_ctrl_c");
         }
 
         fn disarmEscapeClear(app: *App) bool {
@@ -9273,6 +9302,67 @@ test "Ctrl+C that closes /usage also disarms an exit armed before /usage opened"
     try std.testing.expect(!app.should_exit);
 }
 
+test "Ctrl+C that closes help, settings, or /effort also disarms an exit armed before the menu opened" {
+    const alloc = std.testing.allocator;
+    const Menu = enum { help, settings, effort };
+    for ([_]Menu{ .help, .settings, .effort }) |menu| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+
+        // A personal shortcut can open the menu while the exit hint is armed.
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+        try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
+        switch (menu) {
+            .help => app.input_runtime.help_menu.open(),
+            .settings => app.input_runtime.settings_menu.open(),
+            .effort => try app.input_runtime.openEffortMenu(alloc, "test/model", .{ .reasoning_efforts = .fromSlice(&routing_cycle_efforts) }, .auto),
+        }
+
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 150);
+        try std.testing.expect(!app.input_runtime.help_menu.active);
+        try std.testing.expect(!app.input_runtime.settings_menu.active);
+        try std.testing.expect(!app.input_runtime.effort_menu.active);
+        try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
+        try std.testing.expect(!app.should_exit);
+
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 200);
+        try std.testing.expect(!app.should_exit);
+    }
+}
+
+test "Ctrl+C that a question or approval prompt takes ends an exit armed before the prompt opened" {
+    const alloc = std.testing.allocator;
+    const Prompt = enum { question, approval };
+    for ([_]Prompt{ .question, .approval }) |prompt| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+
+        // A running turn can open the prompt while the exit hint is armed.
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+        try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
+        switch (prompt) {
+            .question => {
+                const opts = [_]types.QuestionOption{
+                    .{ .label = "Alpha", .description = null },
+                    .{ .label = "Beta", .description = null },
+                };
+                const entries = [_]types.QuestionBatchEntry{
+                    .{ .question = "Continue?", .options = &opts },
+                };
+                try app.agent().question_prompt.syncFrom(alloc, &entries);
+            },
+            .approval => try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{ .label = "shell.run npm test" })),
+        }
+
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 150);
+        try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
+        try std.testing.expect(!app.should_exit);
+
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 200);
+        try std.testing.expect(!app.should_exit);
+    }
+}
+
 test "Ctrl+C on an empty /usage detail view closes /usage without arming exit" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
@@ -10723,6 +10813,25 @@ test "app_input_runtime Enter on a query a card's model picker cannot match keep
     try std.testing.expect(app.last_command == null);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
     try std.testing.expect(app.input_runtime.card_model_picker_draft != null);
+}
+
+test "app_input_runtime Enter on a typed /model <id> <effort> in a card's model picker switches the model and gives the draft back" {
+    const alloc = std.testing.allocator;
+    const model = "openai/gpt-5";
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
+    app.setGatewayControls(model, &efforts, false);
+    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+    app.input_runtime.stashModelPickerDraft();
+    try app.input_runtime.textReplacementState().replace(alloc, "/model " ++ model ++ " high");
+
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+
+    try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
+    try std.testing.expectEqualStrings(model, app.selected_model.items);
+    try std.testing.expect(app.input_runtime.card_model_picker_draft == null);
+    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
 }
 
 test "app_input_runtime Esc over a card's model picker gives the draft back, so the next Enter submits it" {
