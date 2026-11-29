@@ -1025,7 +1025,7 @@ fn executeRegisteredTool(
     execution.result_commit = result_commit_token;
     if (dispatch_ctx.cancel_flag) |cancel_flag| {
         if (cancel_flag.load(.seq_cst) and
-            tool_dispatch.toolActivityKind(registry, call.name) == .command)
+            tool_dispatch.cancelMakesCommandCancelled(registry, call.name))
         {
             execution.cancelled = true;
         }
@@ -1282,7 +1282,7 @@ fn explainToolboxRun(raw: *anyopaque, arena: Allocator, tool: []const u8) anyerr
     return switch (try lookupToolboxMcpTool(ctx, arena, tool)) {
         .rejected => |why| why,
         .found => arena.print("{f} is available now; run it again with toolbox.", .{model_context_encoding.scalar(tool)}),
-        .missing => if (mcpAccessChanged(ctx))
+        .missing => if (types.isMcpToolName(tool) and mcpAccessChanged(ctx))
             staleViewRefusal(arena, tool)
         else
             arena.print("No tool named {f} is in the toolbox. Use toolbox search to find it.", .{model_context_encoding.scalar(tool)}),
@@ -2028,6 +2028,24 @@ test "a subagent whose MCP view the servers changed under hears why for toolbox 
     rt.mcp_access_changed = null;
     const same = try executeToolCall(rt.context(), arena, .{ .id = "4", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture_echo\",\"kind\":\"tool\"}" });
     try expectContains(same.model_output, "No tool named mcp_fixture_echo is in the toolbox menu.");
+}
+
+test "a subagent whose MCP view the servers changed under names a missing non-MCP tool for toolbox run" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var host: u8 = 0;
+    var rt = TestRuntime{ .mcp_ctx = &host, .mcp_tool_schema = goneMcpSchema, .mcp_access_changed = accessAlwaysChanged };
+    defer rt.deinit(std.testing.allocator);
+
+    const missing_bash = try executeToolCall(rt.context(), arena, .{ .id = "1", .name = "toolbox", .arguments_json = "{\"run\":\"bash\",\"arguments\":{}}" });
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, missing_bash.status);
+    try std.testing.expectEqualStrings("No tool named bash is in the toolbox. Use toolbox search to find it.", missing_bash.model_output);
+
+    const refusal = "mcp__server__tool is not available to this work: " ++ tool_mcp_runtime.servers_changed_reason;
+    const missing_mcp = try executeToolCall(rt.context(), arena, .{ .id = "2", .name = "toolbox", .arguments_json = "{\"run\":\"mcp__server__tool\",\"arguments\":{}}" });
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, missing_mcp.status);
+    try std.testing.expectEqualStrings(refusal, missing_mcp.model_output);
 }
 
 const ContextNoticeSinkState = struct {
@@ -3493,6 +3511,7 @@ const TestRuntime = struct {
     ephemeral_command_replay: ?*command_replay_store.EphemeralStore = null,
     command_timeout_ms: ?usize = null,
     interactive: bool = true,
+    host_tool_provider: ?tool_dispatch.HostToolProvider = null,
     mcp_ctx: ?*anyopaque = null,
     mcp_has_tool: ?tool_mcp_runtime.HasToolFn = null,
     mcp_validate_tool: ?tool_mcp_runtime.ValidateToolFn = null,
@@ -3569,6 +3588,7 @@ const TestRuntime = struct {
             .ephemeral_command_replay = self.ephemeral_command_replay,
             .command_timeout_ms = self.command_timeout_ms,
             .tracker = self.tracker,
+            .host_tool_provider = self.host_tool_provider,
             .mcp_ctx = self.mcp_ctx,
             .mcp_has_tool = self.mcp_has_tool,
             .mcp_validate_tool = self.mcp_validate_tool,
@@ -7984,6 +8004,63 @@ test "an MCP call that finishes after a cancel is not a cancelled command" {
     });
     try std.testing.expectEqualStrings("mcp ok", result.model_output);
     try std.testing.expectEqual(false, result.cancelled);
+}
+
+test "a host tool that answers as the user cancels keeps its result" {
+    const host_tool_runtime = @import("host_tool_runtime.zig");
+    const CancelDuringCall = struct {
+        fn call(
+            raw: *anyopaque,
+            alloc: Allocator,
+            _: []const u8,
+            _: []const u8,
+            _: []const u8,
+            _: usize,
+            _: ?*std.atomic.Value(bool),
+        ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+            const flag: *std.atomic.Value(bool) = @ptrCast(@alignCast(raw));
+            flag.store(true, .seq_cst);
+            return .{ .success = try alloc.dupe(u8, "host ok") };
+        }
+    };
+    const alloc = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        alloc,
+        \\[{"name":"lookup","description":"Look up a value","inputSchema":{"type":"object"}}]
+    ,
+        .{},
+    );
+    defer parsed.deinit();
+    var host_tools = try host_tool_runtime.Runtime.init(alloc, parsed.value);
+    defer host_tools.deinit();
+    const host_tool = host_tools.toolSet().registry.lookup("lookup") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(types.ToolActivityKind.command, host_tool.activity_kind);
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var rt = TestRuntime{
+        .tool_registry = host_tools.toolSet().registry,
+        .host_tool_provider = .{ .context = @ptrCast(&cancel_flag), .call_fn = CancelDuringCall.call },
+        .cancel_flag = &cancel_flag,
+        .permission_mode = .yolo,
+        .interactive = false,
+    };
+    defer rt.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const result = try executeToolCall(rt.context(), arena_state.allocator(), .{
+        .id = "host",
+        .name = "lookup",
+        .arguments_json = "{}",
+    });
+    try std.testing.expectEqualStrings("host ok", result.model_output);
+    try std.testing.expectEqual(false, result.cancelled);
+}
+
+test "a cancel that lands during a call still cancels a command, and keeps an MCP call" {
+    try std.testing.expect(tool_dispatch.cancelMakesCommandCancelled(test_tool_registry, "shell"));
+    try std.testing.expect(tool_dispatch.cancelMakesCommandCancelled(test_tool_registry, "not_a_tool"));
+    try std.testing.expect(!tool_dispatch.cancelMakesCommandCancelled(test_tool_registry, "mcp_fs_read"));
 }
 
 test "MCP execution gives the transport the child's view and the expected generation, once" {

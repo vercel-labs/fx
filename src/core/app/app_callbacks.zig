@@ -1025,6 +1025,10 @@ pub fn Bindings(comptime App: type) type {
         fn resolveSubagentModelOverride(ctx: ?*anyopaque, alloc: Allocator, raw_model: []const u8) Allocator.Error!subagent_model_contract.ModelCatalogMatch {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx.?));
             const app = appOf(agent);
+            // Checked before any cached list is read, so a provider whose catalog
+            // is not authoritative never rejects an override.
+            if (comptime !@hasDecl(App, "providerSet")) return .no_catalog;
+            if (!app.providerSet().select(provider_runtime.providerOf(app, agent)).capabilities.authoritative_model_catalog) return .no_catalog;
             if (comptime @hasDecl(App, "resolveModelCapabilitiesForRequest")) {
                 // Wait out a still-loading catalog so early delegation does not
                 // skip matching. Only cancellation maps to passthrough.
@@ -1644,7 +1648,7 @@ pub fn Bindings(comptime App: type) type {
                             .google_subscription => "Reconnect Google through /login to repair this source.",
                             .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key => "Run /provider to repair this source.",
                             .host_managed => credentials.host_managed_auth_message,
-                            .configured => "Check the configured provider auth environment variable.",
+                            .configured => "Check the connection's auth in ~/.fx/settings.json.",
                         },
                     },
                 )

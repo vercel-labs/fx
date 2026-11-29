@@ -174,6 +174,7 @@ fn postCommitResolutionError(
             .manual_backup_available,
             .private_state_permissions_tightened,
             .reserved_provider_id,
+            .mod_provider_problem,
             => {},
         }
     }
