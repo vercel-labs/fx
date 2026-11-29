@@ -705,21 +705,22 @@ pub const Dashboard = struct {
         const existing: ?Partial = if (self.partial) |p| (if (std.mem.eql(u8, &p.identity, &job.identity)) p else null) else null;
         const base: ?cache.Entry = if (existing) |p| p.owned.entry else if (self.entry) |e| e.entry else null;
         const base_day_matches = if (base) |b| (if (b.finished) |f| f.day == today else false) else false;
-        const base_days_7 = if (existing) |p| p.has_days_7 and base_day_matches else base_day_matches;
-        const base_month = if (existing) |p| p.has_month and base_day_matches else base_day_matches;
+        const base_days_7 = if (existing) |p| p.has_days_7 else base_day_matches;
+        const base_month = if (existing) |p| p.has_month else base_day_matches;
         var incoming = fetched;
         const incoming_day_matches = if (incoming.finished) |f| f.day == today else false;
-        if (base_month and incoming_day_matches and !has_month) {
+        if (base_month and base_day_matches and incoming_day_matches and !has_month) {
             incoming.finished = null;
         }
         const merged = if (base) |b| cache.merge(b, incoming, now) else incoming;
         const owned = cache.own(self.gpa, job.identity, merged) catch return;
         if (self.partial) |*p| p.owned.deinit();
+        const keeps_existing = incoming.finished == null;
         self.partial = .{
             .identity = job.identity,
             .owned = owned,
-            .has_days_7 = base_days_7 or (has_days_7 and incoming_day_matches),
-            .has_month = base_month or (has_month and incoming_day_matches),
+            .has_days_7 = (keeps_existing and base_days_7) or (has_days_7 and incoming_day_matches),
+            .has_month = (keeps_existing and base_month) or (has_month and incoming_day_matches),
         };
         self.failure = null;
         self.adoptRenewedBearerLocked(job);
@@ -2271,4 +2272,204 @@ test "1874_U5: OOM in cache.own falls back to base with base availability" {
 
     gateway.slow_release.store(true, .release);
     dashboard.waitForFetch();
+}
+
+test "1875_U1: uncached in-memory 7d from yesterday stays visible across UTC midnight when today arrives" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    const day_ms = std.time.ms_per_day;
+    const day1_ms = 20736 * day_ms + 3 * std.time.ms_per_hour;
+    const day2_ms = day1_ms + day_ms;
+
+    // Day 1 with no disk cache: today and 7d succeed, month fails -> partial in memory only.
+    var day1_gw: FakeGateway = .{
+        .now_ms = day1_ms,
+        .gateway_body_fn = cachedDaysBody,
+        .fail_match = "start_date=2026-10-01",
+        .fail_status = 500,
+    };
+    var dashboard = Dashboard.init(testing.allocator, day1_gw.host(home));
+    defer dashboard.deinit();
+    dashboard.open(api_key);
+    dashboard.waitForFetch();
+
+    {
+        var day1_snap = try dashboard.snapshot(testing.allocator);
+        defer day1_snap.deinit();
+        try testing.expectEqual(Status{ .failed = .server }, day1_snap.status);
+        try testing.expectApproxEqAbs(@as(f64, 11), day1_snap.of(.days_7).totals.total_cost, 1e-9);
+        try testing.expect(day1_snap.of(.month).empty());
+    }
+
+    // Advance past UTC midnight to Day 2 in the same process; hold 7d after Day 2 today arrives.
+    var day2_gw: FakeGateway = .{
+        .now_ms = day2_ms,
+        .gateway_body_fn = cachedDaysBody,
+        .slow_match = "start_date=2026-10-05",
+        .slow_release = .init(false),
+    };
+    dashboard.host = day2_gw.host(home);
+    defer day2_gw.slow_release.store(true, .release);
+
+    try testing.expect(dashboard.refresh());
+    while (!day2_gw.slow_entered.load(.acquire)) std.atomic.spinLoopHint();
+
+    var day2_snap = try dashboard.snapshot(testing.allocator);
+    defer day2_snap.deinit();
+    try testing.expect(day2_snap.status == .fetching);
+    try testing.expect(day2_snap.of(.today).today_current);
+    try testing.expectApproxEqAbs(@as(f64, 2.5), day2_snap.of(.today).totals.total_cost, 1e-9);
+    try testing.expect(!day2_snap.of(.days_7).empty());
+    try testing.expect(!day2_snap.of(.days_7).today_current);
+    try testing.expect(!day2_snap.of(.days_7).finished_current);
+    try testing.expectApproxEqAbs(@as(f64, 10), day2_snap.of(.days_7).totals.total_cost, 1e-9);
+    try testing.expectEqualStrings("provider/week-cached", day2_snap.of(.days_7).models[0].model);
+    try testing.expect(day2_snap.of(.month).empty());
+
+    day2_gw.slow_release.store(true, .release);
+    dashboard.waitForFetch();
+}
+
+test "1875_U2: Codex shows limits while profile waits, then profile while breakdown waits" {
+    const codex_cred: Credential = .{ .scope = .codex, .bearer = "cgpt_tok", .team = null, .subject = "acct_1", .account_id = "acct_1" };
+
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try testHome(&tmp);
+        defer testing.allocator.free(home);
+        var gateway: FakeGateway = .{
+            .slow_match = codex.profile_path,
+            .slow_release = .init(false),
+        };
+        var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+        defer {
+            gateway.slow_release.store(true, .release);
+            dashboard.deinit();
+        }
+        dashboard.open(codex_cred);
+        while (!gateway.slow_entered.load(.acquire)) std.atomic.spinLoopHint();
+
+        var snap = try dashboard.snapshot(testing.allocator);
+        defer snap.deinit();
+        try testing.expect(snap.status == .fetching);
+        const u = snap.codex_usage orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings("plus", u.plan);
+        try testing.expect(u.profile == null);
+        try testing.expect(u.breakdown == null);
+
+        gateway.slow_release.store(true, .release);
+        dashboard.waitForFetch();
+    }
+
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try testHome(&tmp);
+        defer testing.allocator.free(home);
+        var gateway: FakeGateway = .{
+            .slow_match = codex.breakdown_path,
+            .slow_release = .init(false),
+        };
+        var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+        defer {
+            gateway.slow_release.store(true, .release);
+            dashboard.deinit();
+        }
+        dashboard.open(codex_cred);
+        while (!gateway.slow_entered.load(.acquire)) std.atomic.spinLoopHint();
+
+        var snap = try dashboard.snapshot(testing.allocator);
+        defer snap.deinit();
+        try testing.expect(snap.status == .fetching);
+        const u = snap.codex_usage orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings("samdoe", u.profile.?.name.?);
+        try testing.expect(u.breakdown == null);
+
+        gateway.slow_release.store(true, .release);
+        dashboard.waitForFetch();
+
+        var final_snap = try dashboard.snapshot(testing.allocator);
+        defer final_snap.deinit();
+        try testing.expect(final_snap.status == .ready);
+        try testing.expect(final_snap.codex_usage.?.breakdown != null);
+    }
+}
+
+test "1875_U3: Grok shows billing while settings waits" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var gateway: FakeGateway = .{
+        .slow_match = grok.settings_path,
+        .slow_release = .init(false),
+    };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer {
+        gateway.slow_release.store(true, .release);
+        dashboard.deinit();
+    }
+
+    const grok_cred: Credential = .{ .scope = .grok, .bearer = "grok_tok", .team = null, .subject = "grok_1", .account_id = "grok_1" };
+    dashboard.open(grok_cred);
+    while (!gateway.slow_entered.load(.acquire)) std.atomic.spinLoopHint();
+
+    {
+        var snap = try dashboard.snapshot(testing.allocator);
+        defer snap.deinit();
+        try testing.expect(snap.status == .fetching);
+        const u = snap.grok_usage orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(?f64, 42.5), u.used_percent);
+        try testing.expect(u.settings == null);
+    }
+
+    gateway.slow_release.store(true, .release);
+    dashboard.waitForFetch();
+
+    var final_snap = try dashboard.snapshot(testing.allocator);
+    defer final_snap.deinit();
+    try testing.expect(final_snap.status == .ready);
+    try testing.expectEqualStrings("SuperGrok", final_snap.grok_usage.?.settings.?.plan.?);
+}
+
+test "1875_U4: first day of month skips month range request and marks month current when 7d arrives" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    // 2026-10-01 is UTC day 20727.
+    const oct1_ms: i64 = 20727 * std.time.ms_per_day + 3 * std.time.ms_per_hour;
+    try testing.expect(policy.plan(.member, null, oct1_ms).monthRange() == null);
+
+    var gateway: FakeGateway = .{
+        .now_ms = oct1_ms,
+        .slow_match = "/ai-gateway/usage-report",
+        .slow_release = .init(false),
+    };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer {
+        gateway.slow_release.store(true, .release);
+        dashboard.deinit();
+    }
+
+    dashboard.open(member);
+    while (!gateway.slow_entered.load(.acquire)) std.atomic.spinLoopHint();
+
+    {
+        var snap = try dashboard.snapshot(testing.allocator);
+        defer snap.deinit();
+        try testing.expect(snap.status == .fetching);
+        try testing.expect(snap.of(.days_7).finished_current);
+        try testing.expect(snap.of(.month).finished_current);
+        try testing.expect(snap.of(.month).today_current);
+        try testing.expectApproxEqAbs(@as(f64, 40.5), snap.of(.month).totals.total_cost, 1e-9);
+    }
+
+    gateway.slow_release.store(true, .release);
+    dashboard.waitForFetch();
+    // Only today, 7d, and budget (no month report call).
+    try testing.expectEqual(@as(usize, 3), gateway.count);
 }
