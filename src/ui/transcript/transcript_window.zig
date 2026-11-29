@@ -677,3 +677,29 @@ test "the import check skips an import text in a comment, a string, or a multili
         try testing.expectEqual(@as(?[]const u8, null), firstImportOtherThanStd(text));
     }
 }
+
+test "the import check reads an import path with no closing quote as no import, as scripts/zig_imports.py does" {
+    const texts = [_][]const u8{
+        "const other = @import(\"other.zig",
+        "const also = @import(\"std",
+        "const other = @import(\"other.zig\n);",
+        "const other = @import(\"a\\\"\nconst b = 1;",
+    };
+    for (texts) |text| {
+        try testing.expectEqual(@as(?[]const u8, null), firstImportOtherThanStd(text));
+    }
+    const next_line = firstImportOtherThanStd("const open = @import(\"open\nconst other = @import(\"other.zig\");") orelse
+        return error.TestExpectedImport;
+    try testing.expectEqualStrings("other.zig", next_line);
+}
+
+test "the import check ends a literal with no closing quote at its new line" {
+    const texts = [_][]const u8{
+        "const open = \"text\nconst other = @import(\"other.zig\");",
+        "const open = 'text\nconst other = @import(\"other.zig\");",
+    };
+    for (texts) |text| {
+        const next_line = firstImportOtherThanStd(text) orelse return error.TestExpectedImport;
+        try testing.expectEqualStrings("other.zig", next_line);
+    }
+}

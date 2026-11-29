@@ -997,6 +997,17 @@ const boundary_tests = struct {
         try std.testing.expectEqualStrings("../fx/src/main.zig", after_literals.import);
     }
 
+    test "boundary scanner ends a literal with no closing quote at its new line" {
+        const texts = [_][]const u8{
+            "const open = \"text\nconst x = @import(\"../fx/src/main.zig\");",
+            "const open = 'text\nconst x = @import(\"../fx/src/main.zig\");",
+        };
+        for (texts) |text| {
+            const next_line = firstViolation(text) orelse return error.TestExpectedViolation;
+            try std.testing.expectEqualStrings("../fx/src/main.zig", next_line.import);
+        }
+    }
+
     test "every file under src stays inside the boundary" {
         const io = std.testing.io;
         const gpa = std.testing.allocator;

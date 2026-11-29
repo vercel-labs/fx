@@ -43,6 +43,12 @@ test("the tests may import other files", () => {
   expect(impurities(core('const std = @import("std");\n', 'const testing_helpers = @import("helpers.zig");\n'))).toEqual([]);
 });
 
+test("a reader failure stops the check with the reader's error", () => {
+  expect(() => impurities(core('const std = @import("std");\nconst odd = @import("a\\"b.zig");\n'))).toThrow(
+    /zig_imports\.py exited 2: .*core\.zig:2: an import path that a line cannot show/,
+  );
+});
+
 test("other impure text in the production code is found", () => {
   expect(impurities(core('const std = @import("std");\nconst now = std.time.milliTimestamp;\n'))).toEqual(["/std\\.time/"]);
 });
