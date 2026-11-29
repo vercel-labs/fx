@@ -180,8 +180,9 @@ test "chord unregistered command text is unknown and never routed" {
 
 /// What a keystroke means while the wait card holds the keys. The card's own
 /// keys arrive as question actions; every other control byte belongs to its
-/// own handler (Ctrl+O, Ctrl+P, Ctrl+X, Esc), and typed text and Ctrl+V are
-/// ignored so they never reach the view's agent.
+/// own handler (Ctrl+O, Ctrl+P, Ctrl+X, Esc), and typed text, Ctrl+V, Ctrl+D,
+/// and Tab are ignored so they never reach the view's agent. Composer
+/// shortcuts and pastes are dropped where they are routed.
 pub const WaitCardKey = union(enum) {
     choose: usize,
     run: void,
@@ -197,9 +198,12 @@ pub fn waitCardKey(byte: u8, action: ?question_prompt.Action) WaitCardKey {
         .select_ordinal => |index| return .{ .choose = index },
         else => {},
     };
-    // Ctrl+V would read the clipboard into the composer the card covers.
-    if (byte != ctrl_v_byte and byte < 0x20) return .pass_through;
-    return .ignore;
+    return switch (byte) {
+        // Ctrl+V would read the clipboard into the composer the card covers,
+        // and Ctrl+D and Tab would edit or complete its hidden draft.
+        ctrl_v_byte, 4, '\t' => .ignore,
+        else => if (byte < 0x20) .pass_through else .ignore,
+    };
 }
 
 pub fn Runtime(comptime App: type) type {
@@ -320,6 +324,10 @@ pub fn Runtime(comptime App: type) type {
         fn routeComposerShortcutAction(app: *App, agent: *AppAgent, action: input_action.ShortcutAction, max_input_len: usize) !void {
             if (forkMenuAsking(agent) and action != .redraw) {
                 debug_trace.logf("input", "fork question ignored shortcut reason=not_an_answer", .{});
+                return;
+            }
+            if (waitCardHoldsKeys(app, agent) and action != .redraw) {
+                debug_trace.logf("input", "wait card dropped shortcut reason=card_holds_keys", .{});
                 return;
             }
             switch (action) {
@@ -1118,6 +1126,12 @@ pub fn Runtime(comptime App: type) type {
                 }
                 if (forkMenuAsking(screen_agent)) {
                     debug_trace.logf("input", "fork question ignored action=paste_start reason=not_an_answer", .{});
+                    paste_rt.beginPaste(app, screen_agent, max_input_len);
+                    return .done;
+                }
+                // The paste goes to the card's prompt owner, which drops it.
+                if (waitCardHoldsKeys(app, screen_agent)) {
+                    debug_trace.logf("input", "wait card dropped paste reason=card_holds_keys", .{});
                     paste_rt.beginPaste(app, screen_agent, max_input_len);
                     return .done;
                 }
@@ -2351,6 +2365,13 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
             return agent.session_persistence.fork_menu.active();
+        }
+
+        /// Whether a subagent's wait card holds the keys. The agent list open
+        /// over the card takes them instead, its search box in the composer.
+        fn waitCardHoldsKeys(app: *App, agent: *AppAgent) bool {
+            if (comptime !@hasField(AppAgent, "wait_card_prompt")) return false;
+            return agent.wait_card_prompt.isActive() and !agentsMenuActive(app);
         }
 
         fn forkMenuAsking(agent: *AppAgent) bool {
@@ -3745,8 +3766,12 @@ test "wait card: digits choose, Enter runs, Esc and Ctrl+C cancel, Ctrl+V is ign
     try std.testing.expectEqual(std.meta.Tag(Key).pass_through, std.meta.activeTag(waitCardKey(0x0f, null)));
     try std.testing.expectEqual(std.meta.Tag(Key).pass_through, std.meta.activeTag(waitCardKey(0x10, null)));
     try std.testing.expectEqual(std.meta.Tag(Key).pass_through, std.meta.activeTag(waitCardKey(0x18, null)));
-    // Ctrl+V would read the clipboard into the composer the card covers.
+    try std.testing.expectEqual(std.meta.Tag(Key).pass_through, std.meta.activeTag(waitCardKey(ctrl_g_upgrade_byte, null)));
+    // Ctrl+V would read the clipboard into the composer the card covers, and
+    // Ctrl+D and Tab would edit or complete its hidden draft.
     try std.testing.expectEqual(std.meta.Tag(Key).ignore, std.meta.activeTag(waitCardKey(ctrl_v_byte, null)));
+    try std.testing.expectEqual(std.meta.Tag(Key).ignore, std.meta.activeTag(waitCardKey(4, null)));
+    try std.testing.expectEqual(std.meta.Tag(Key).ignore, std.meta.activeTag(waitCardKey('\t', null)));
     // Typed text never reaches the view's agent.
     try std.testing.expectEqual(std.meta.Tag(Key).ignore, std.meta.activeTag(waitCardKey('a', null)));
     try std.testing.expectEqual(std.meta.Tag(Key).ignore, std.meta.activeTag(waitCardKey(0xc3, null)));
