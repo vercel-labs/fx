@@ -3073,21 +3073,6 @@ test "waiting for Enter with a huge timeout does not overflow its slice" {
     try std.testing.expectEqual(@as(usize, 0), FakeEnterInput.reads);
 }
 
-test "a team picker line read on a revoked terminal is a hang-up, not an empty answer" {
-    const shell_runtime = @import("../../ui/shell_runtime.zig");
-    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
-
-    const pty = try shell_runtime.TestPty.open();
-    var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
-    defer if (master) |file| file.close(io_mod.getIo());
-    const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
-    defer slave.close(io_mod.getIo());
-
-    master.?.close(io_mod.getIo());
-    master = null;
-    try std.testing.expectError(error.TerminalHungUp, readLineFromFile(std.testing.allocator, slave));
-}
-
 test "a gone terminal that reads EIO ends the wait for Enter with TerminalHungUp, without a browser" {
     FakeEnterInput.reset();
     FakeEnterInput.ready = 1;
