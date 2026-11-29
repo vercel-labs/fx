@@ -1926,8 +1926,11 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         "state=clear",
       ]);
       const encodedMessage = reports[2]!.split(":msg=")[1] ?? "";
-      expect(Buffer.from(encodedMessage, "base64").toString("utf8"))
-        .toContain("touch generic-preview-accepted.txt");
+      const message = Buffer.from(encodedMessage, "base64").toString("utf8");
+      expect(message).toContain("touch generic-preview-accepted.txt");
+      expect(message).toEndWith(
+        " [1] Yes [2] Yes, and don't ask again for this exact command [3] No",
+      );
     },
     TIMEOUT,
   );
@@ -3406,7 +3409,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         (grid) => grid.some((row) => row.includes(TALL_QUESTION_PROMPT)),
       );
       // The question displaced earlier rows into scrollback; the first row
-      // still on screen is the anchor that must not move.
+      // still on screen is the anchor. The cancel refills the screen, so the anchor moves down.
       const anchorRow = questionGrid.findIndex((row) => row.includes("FILL_LINE_"));
       expect(anchorRow).toBeGreaterThanOrEqual(0);
       expect(anchorRow).toBeLessThanOrEqual(1);
@@ -3420,12 +3423,13 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
           grid.some((row) => row.includes("▪ Cancelled")) &&
           findFooterBlocks(grid).length > 0,
       );
-      expect(cancelledGrid.findIndex((row) => row.trim() === anchorText)).toBe(anchorRow);
+      expect(cancelledGrid.findIndex((row) => row.trim() === anchorText)).toBe(9);
       const cancelledRow = cancelledGrid.findIndex((row) => row.includes("▪ Cancelled"));
       const footer = findFooterBlocks(cancelledGrid).at(-1)!;
       expect(footer.topDivider).toBe(cancelledRow + 2);
       expect(cancelledGrid[cancelledRow + 1]!.trim()).toBe("");
-      expect(cancelledGrid.at(-1)!.trim()).toBe("");
+      expect(cancelledGrid.at(-1)!.trim()).toBe("ask · gpt-5");
+      expect(cancelledGrid.length - 1).toBe(footer.bottomDivider + 1);
 
       const history = (await ctx.session.captureFullScrollback()).split("\n");
       expect(longestBlankRunBetween(history, fillLine(1), "▪ Cancelled")).toBe(1);
@@ -3474,12 +3478,13 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       const cancelledFooter = findFooterBlocks(cancelledGrid).at(-1);
       const cancelledRow = cancelledGrid.findIndex((row) => row.includes("▪ Cancelled"));
       expect(cancelledFooter).toBeDefined();
-      // The transcript stays at the top and the rows the question freed go
-      // below the footer, not above the transcript.
-      expect(cancelledGrid[0]!.trim()).not.toBe("");
+      // The footer returns to the last row, and the transcript refills the
+      // rows above it, starting with a blank separator line.
+      expect(cancelledGrid[1]!.trim()).toBe("0s (↑9 ↓5)");
       expect(cancelledFooter!.topDivider).toBe(cancelledRow + 2);
       expect(cancelledGrid[cancelledRow + 1]!.trim()).toBe("");
-      expect(cancelledGrid.at(-1)!.trim()).toBe("");
+      expect(cancelledGrid.at(-1)!.trim()).toBe("ask · gpt-5");
+      expect(cancelledGrid.length - 1).toBe(cancelledFooter!.bottomDivider + 1);
 
       await ctx.session.sendLiteralText("x");
       const editedGrid = await waitForGridState(
@@ -3783,6 +3788,80 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         toolResultText(ctx.gateway.requests[1]!.body, "markdown_question_outer_1"),
       );
       expect(result).toEqual([{ question: MARKDOWN_QUESTION, answer: "Online" }]);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "answered question re-wraps at word boundaries on resize and on resume",
+    async () => {
+      const question =
+        "Should the whole monitor tool stay behind the experimental flag until the team approves it, or only the new indicator and the slash command?";
+      const answer =
+        "Whole tool behind the flag for now, and remove the flag once the team approves the functionality in a later pull request";
+      const handled = "answered wrap question handled";
+      const ctx = await launchScenario([
+        outerToolCalls([
+          {
+            id: "answered_wrap_question_1",
+            name: "ask_user_question",
+            input: { questions: [{ question, options: [{ label: "Whole tool" }, { label: "Only the UI" }] }] },
+          },
+        ]),
+        outerText(handled),
+      ]);
+      await ctx.session.sendText("Ask me the flag question.");
+      await waitForQuestionPane(ctx.session, "answered wrap question", (value) =>
+        value.includes("esc cancel"),
+      );
+      await ctx.session.sendLiteralText("3");
+      await waitForQuestionPane(ctx.session, "answered wrap freeform", (value) =>
+        hasQuestionSelection(value, 3, ""),
+      );
+      await ctx.session.sendLiteralText(answer);
+      await ctx.session.sendKeys("Enter");
+      await ctx.session.waitForText(handled, TIMEOUT);
+
+      // Each row fits the width, every row after the first hangs under the
+      // question text, and no word is split across rows.
+      const expectAnsweredBlock = async (label: string, width: number) => {
+        const grid = await waitForGridState(ctx.session, label, (rows) =>
+          rows.some((row) => row.startsWith("  1) ")) && rows.some((row) => row.includes(handled)),
+        );
+        const rows = grid.map((row) => row.trimEnd());
+        const first = rows.findIndex((row) => row.startsWith("  1) "));
+        const end = rows.findIndex((row, index) => index > first && row === "");
+        const block = rows.slice(first, end);
+        for (const row of block) expect(row.length).toBeLessThanOrEqual(width);
+        for (const row of block.slice(1)) expect(row).toMatch(/^ {5}\S/);
+        const words = block.join(" ").trim().split(/\s+/).slice(1);
+        expect(words).toEqual([...question.split(" "), ...answer.split(" ")]);
+        return block;
+      };
+
+      const wide = await expectAnsweredBlock("answered at 120", 120);
+      await ctx.session.resizeWindow(52, 40);
+      const narrow = await expectAnsweredBlock("answered after resize to 52", 52);
+      expect(narrow.length).toBeGreaterThan(wide.length);
+      await ctx.session.resizeWindow(120, 40);
+      expect(await expectAnsweredBlock("answered after resize back to 120", 120)).toEqual(wide);
+      await assertProcessAliveAndClean(ctx);
+
+      const id = onlySessionId(ctx.root.home);
+      await ctx.session.kill();
+      session = await TmuxSession.create({
+        cmd: `env -u VERCEL_OIDC_TOKEN ${FX_BIN} --resume ${id} 2>${ctx.stderrPath}`,
+        cwd: ctx.root.workspace,
+        env: definedStringEnv(fakeGatewayEnv(ctx.root, ctx.gateway)),
+        width: 52,
+        height: 40,
+      });
+      ctx.session = session;
+      await session.waitForComposer(TIMEOUT);
+      expect(await expectAnsweredBlock("resumed at 52", 52)).toEqual(narrow);
+      await session.resizeWindow(120, 40);
+      expect(await expectAnsweredBlock("resumed, then resized to 120", 120)).toEqual(wide);
       await assertProcessAliveAndClean(ctx);
     },
     TIMEOUT,

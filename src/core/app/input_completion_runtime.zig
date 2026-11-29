@@ -40,6 +40,7 @@ const agents_menu_presentation = @import("../../ui/footer/agents_menu_presentati
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const help_menu_presentation = @import("../../ui/footer/help_menu_presentation.zig");
 const settings_menu_presentation = @import("../../ui/footer/settings_menu_presentation.zig");
+const usage_presentation = @import("../../ui/footer/usage_presentation.zig");
 const surface_frame = @import("../../ui/footer/surface_frame.zig");
 const footer_paint_plan = @import("../../ui/footer/paint_plan.zig");
 const render_request = @import("../../ui/render_request.zig");
@@ -184,35 +185,6 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (count == 0) return false;
             navigateSlashCompletion(app, delta, count);
             return true;
-        }
-
-        pub fn routeModifiedHistory(app: *App, agent: *AppAgent, direction: visual_layout.Direction, delta: i32) !void {
-            app.input_runtime.vertical_navigation.reset();
-            if (try routeNonSlashPickerMove(app, agent, delta)) {
-                return;
-            } else if (!routeSlashCompletionMove(app, agent, delta)) {
-                if (app.input_runtime.composer_history.activeIndex() != null) {
-                    try navigatePromptHistory(app, agent, delta);
-                } else if (direction == .up and app.input_runtime.edit_state.cursor > 0) {
-                    _ = horizontal_navigation.move(
-                        .draft_start,
-                        &app.input_runtime.edit_state,
-                        &app.input_runtime.entities,
-                        &app.input_runtime.vertical_navigation,
-                    );
-                } else if (direction == .up) {
-                    try navigatePromptHistory(app, agent, -1);
-                } else if (app.input_runtime.edit_state.cursor < app.input_runtime.edit_state.input.items.len) {
-                    _ = horizontal_navigation.move(
-                        .draft_end,
-                        &app.input_runtime.edit_state,
-                        &app.input_runtime.entities,
-                        &app.input_runtime.vertical_navigation,
-                    );
-                } else {
-                    try navigatePromptHistory(app, agent, 1);
-                }
-            }
         }
 
         pub fn routePlainVertical(app: *App, agent: *AppAgent, direction: visual_layout.Direction, delta: i32) !void {
@@ -418,6 +390,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (try routeHelpMenuMove(app, agent, delta)) return true;
             if (try routeModelMenuMove(app, agent, delta)) return true;
             if (try routeEffortMenuMove(app, agent, delta)) return true;
+            if (try routeUsageMenuMove(app, agent, delta)) return true;
             if (routeAuthPickerMove(app, agent, delta)) return true;
             if (try routeSkillsMenuMove(app, agent, delta)) return true;
             if (comptime runtime_profile.allows(App, .durable_sessions)) {
@@ -553,6 +526,24 @@ pub fn CompletionRuntime(comptime App: type) type {
                 render_input.effortMenuProjection(menu),
                 try inlineMenuRowBudget(app, agent, effort_menu_presentation.max_inline_rows),
             );
+            return true;
+        }
+
+        fn routeUsageMenuMove(app: *App, agent: *AppAgent, delta: i32) !bool {
+            const menu = &app.input_runtime.usage_menu;
+            if (!menu.active) return false;
+            const query = app.input_runtime.edit_state.input.items;
+            const projection = render_input.usageMenuProjection(menu, query);
+            const visible_rows = try inlineMenuRowBudget(
+                app,
+                agent,
+                @intCast(@min(usage_presentation.desiredRowCount(projection), std.math.maxInt(u16))),
+            );
+            const visible_models = std.math.cast(
+                u16,
+                usage_presentation.visibleModelItems(projection, visible_rows),
+            ) orelse std.math.maxInt(u16);
+            _ = menu.moveModel(delta, visible_models, query);
             return true;
         }
 
@@ -794,6 +785,9 @@ pub fn CompletionRuntime(comptime App: type) type {
                 if (app.model_cache.menu.active) return true;
             }
             if (app.input_runtime.effort_menu.active) return true;
+            if (comptime @hasField(@TypeOf(app.input_runtime), "usage_menu")) {
+                if (app.input_runtime.usage_menu.active) return true;
+            }
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 if (agent.session_persistence.session_picker.active) return true;
             }

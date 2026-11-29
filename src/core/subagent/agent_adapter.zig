@@ -632,7 +632,7 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
                 .on_output_chunk = Fixture.output,
                 .cancel_flag = &parent_cancel,
             },
-            .provider_set = .{ .gateway = .{ .model_catalog = .{ .context = &fixture, .fetch_fn = Fixture.fetch } }, .codex = .{}, .grok = .{} },
+            .provider_set = .{ .gateway = .{ .model_catalog = .{ .context = &fixture, .fetch_fn = Fixture.fetch } }, .codex = .{}, .grok = .{}, .google = .{} },
             .system_prompt = "",
             .context_registry = registry,
             .context_enabled = false,
@@ -1045,7 +1045,7 @@ fn formatToolExecutionError(_: *anyopaque, arena: Allocator, tool_name: []const 
     return tool_result_errors.formatToolExecutionErrorJson(arena, tool_name, err);
 }
 
-fn discardGrant(_: *anyopaque, _: []const u8, _: []const u8) !void {}
+fn discardGrant(_: *anyopaque, _: []const u8, _: []const u8, _: u64) !void {}
 fn pushLiveText(raw: *anyopaque, emission: agent_runtime.TextEmission) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     switch (emission) {

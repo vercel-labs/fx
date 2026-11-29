@@ -29,6 +29,8 @@ const input_completion_runtime = @import("input_completion_runtime.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const core_input_runtime = @import("../input/runtime.zig");
 const io_mod = @import("../shared/io.zig");
+const profile_paths = @import("../shared/profile_paths.zig");
+const self_exe = @import("../shared/self_exe.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
 const list_window = @import("../shared/list_window.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -76,7 +78,6 @@ const shell_runtime = @import("../../ui/shell_runtime.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const resume_projection = @import("../../ui/transcript/resume_projection.zig");
 const tool_group_projection = @import("../../ui/transcript/tool_group_projection.zig");
-const question_ui = @import("../../ui/footer/question_ui.zig");
 const render_input = @import("../../ui/footer/render_input.zig");
 const ui_input = @import("../../ui/input/runtime.zig");
 const ui_render = @import("../../ui/render.zig");
@@ -1512,6 +1513,8 @@ pub fn Runtime(comptime App: type) type {
                 // The manager records the session each host last opened.
                 .remembered => .last_opened,
                 .id => |session_id| .{ .id = session_id },
+                // The launch turns a folder into its ID before the app starts.
+                .folder => return error.ResumeFolderUnresolved,
             };
             // A refusal's reason is the launch's exit message
             // (`conversionRefusal`).
@@ -1567,6 +1570,7 @@ pub fn Runtime(comptime App: type) type {
             const session_id = switch (target) {
                 .pick => unreachable,
                 .id => |id| id,
+                .folder => return error.ResumeFolderUnresolved,
                 .remembered, .last => latest: {
                     const entries = agent.session_persistence.js_host_store.list(app.alloc) catch |err| {
                         traceJsHostRestoreFailure("list", null, err);
@@ -1717,25 +1721,270 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(App, "child_agents")) @import("app_agents_runtime.zig").Runtime(App).listRestoredSubagents(app);
         }
 
+        /// Enter on the picker's selected session: starts opening it off the
+        /// UI thread (`SessionPickerOpen`), and its row shows it opening
+        /// until `pollSessionPickerOpen` installs it or says why it cannot.
+        /// While an open runs, Enter does nothing. Returns false when no
+        /// session row is selected.
         pub fn resumeSelectedSession(app: *App, agent: *AppAgent) !bool {
-            const selected_id = agent.session_persistence.session_picker.selectedId() orelse return false;
+            const picker = &agent.session_persistence.session_picker;
+            const selected_id = picker.selectedId() orelse return false;
             const v2_store = agent.session_persistence.v2_store orelse return false;
-            // A session open in another fx shows as busy at once (D38).
-            const v2 = session_adapter.Session.resumeSessionWithoutWaiting(app.alloc, v2_store, .{ .id = selected_id }, app.workspace_root, .app) catch |err| {
-                noteConversionProblem(app, v2_store, err);
-                return err;
+            const open = &agent.session_persistence.session_picker_open;
+            if (open.openingId() != null) return true;
+            picker.selection_failure = null;
+            const request = try session_persistence.SessionPickerOpen.Request.init(selected_id, app.workspace_root);
+            _ = try open.enter(v2_store, request);
+            requestPickerFrame(app);
+            return true;
+        }
+
+        /// The session the picker shows as opening, for its row.
+        pub fn openingSessionId(agent: *const AppAgent) ?[]const u8 {
+            return agent.session_persistence.session_picker_open.openingId();
+        }
+
+        /// Esc while a session opens: drops the open, and the picker stays.
+        /// Returns whether one was opening.
+        pub fn cancelSessionPickerOpen(app: *App, agent: *AppAgent) bool {
+            const open = &agent.session_persistence.session_picker_open;
+            if (open.openingId() == null) return false;
+            open.cancel("escape");
+            requestPickerFrame(app);
+            return true;
+        }
+
+        fn requestPickerFrame(app: *App) void {
+            if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
+        }
+
+        /// One loop turn of the picker's open: takes a finished worker
+        /// stage, or replays a slice of the session's newest cycle, and
+        /// installs the session once its transcript is finalized
+        /// (`tests/tla/session_picker/SessionOpen.tla`).
+        pub fn pollSessionPickerOpen(app: *App, agent: *AppAgent) !void {
+            const open = &agent.session_persistence.session_picker_open;
+            if (open.replaying()) |task| {
+                advancePickerReplay(app, agent, task) catch |err| failPickerOpen(app, agent, task, err);
+                return;
+            }
+            const task = open.completed() orelse return;
+            switch (session_persistence.SessionPickerOpen.planDone(task.abandoned, task.stage, task.failure)) {
+                .drop => {
+                    debug_trace.logf("session", "event=picker_open_dropped reason=cancelled stage={s} session={s}", .{ @tagName(task.stage), task.request.session_id });
+                    finishPickerOpen(app, agent);
+                },
+                .fail => failPickerOpen(app, agent, task, task.failure.?),
+                .replay => {
+                    if (comptime !@hasDecl(App, "beginResumeProjection")) {
+                        // A host without a detached transcript replays into
+                        // its live one as it installs.
+                        return installDetached(app, agent, null);
+                    }
+                    _ = open.beginReplay();
+                    const replay = PickerReplay.create(app, agent, task) catch |err| return failPickerOpen(app, agent, task, err);
+                    task.replay = .{ .state = replay, .finalize_fn = PickerReplay.finalize, .deinit_fn = PickerReplay.destroy };
+                    advancePickerReplay(app, agent, task) catch |err| failPickerOpen(app, agent, task, err);
+                },
+                .install => installDetached(app, agent, @ptrCast(@alignCast(task.replay.?.state))),
+            }
+        }
+
+        fn installDetached(app: *App, agent: *AppAgent, replay: ?*PickerReplay) void {
+            const task = agent.session_persistence.session_picker_open.detach();
+            defer task.destroy();
+            installPickedSession(app, agent, task, replay) catch |err| reportPickerOpenFailure(app, agent, task, err);
+            requestPickerFrame(app);
+        }
+
+        /// Frees the finished open and starts the one queued behind it.
+        fn finishPickerOpen(app: *App, agent: *AppAgent) void {
+            agent.session_persistence.session_picker_open.finish() catch |err| {
+                debug_trace.logf("session", "event=picker_open_failed stage=start err={s}", .{@errorName(err)});
+                const picker = &agent.session_persistence.session_picker;
+                if (picker.active) picker.selection_failure = session_catalog.classifyResumeFailure(err);
             };
-            var v2_owned = true;
-            errdefer if (v2_owned) v2.close();
+            requestPickerFrame(app);
+        }
+
+        /// The open failed before its install: its row says why, the picker
+        /// stays, and the open session is as it was.
+        fn failPickerOpen(app: *App, agent: *AppAgent, task: *session_persistence.SessionPickerOpen.Task, err: anyerror) void {
+            reportPickerOpenFailure(app, agent, task, err);
+            finishPickerOpen(app, agent);
+        }
+
+        /// The row says why the open failed, or, once the install closed
+        /// the picker, a notice does.
+        fn reportPickerOpenFailure(app: *App, agent: *AppAgent, task: *const session_persistence.SessionPickerOpen.Task, err: anyerror) void {
+            debug_trace.logf("session", "event=picker_open_failed stage={s} session={s} err={s}", .{ @tagName(task.stage), task.request.session_id, @errorName(err) });
+            noteConversionProblem(app, task.store, err);
+            const picker = &agent.session_persistence.session_picker;
+            if (picker.active) {
+                picker.selection_failure = session_catalog.classifyResumeFailure(err);
+            } else if (comptime @hasDecl(App, "writeDomainNotice")) {
+                app.writeDomainNotice(.{
+                    .topic = "session",
+                    .tone = .@"error",
+                    .body = config_runtime.sessionConnectionNotice(err) orelse "Unable to resume selected session.",
+                }, true) catch |write_err| debug_trace.logf("session", "event=picker_open_notice_dropped err={s}", .{@errorName(write_err)});
+            }
+        }
+
+        /// The picker's replay of the opening session's newest cycle into a
+        /// detached transcript, a few turns per loop turn, which the worker
+        /// then finalizes. Nothing here touches the open session.
+        const PickerReplay = struct {
+            alloc: Allocator,
+            projection: resume_projection.ResumeProjection,
+            labels: HistoricalSessionLabels,
+            display: session_display_metadata.DisplayMetadata,
+            /// The agent's diff id when the replay began: the projection
+            /// numbers its diffs from it.
+            first_diff_id: u32,
+            notice_written: bool = false,
+            has_prior_turns: bool = false,
+            next: usize = 0,
+            replay_ns: i128 = 0,
+            longest_slice_ns: i128 = 0,
+
+            fn create(app: *App, agent: *AppAgent, task: *session_persistence.SessionPickerOpen.Task) !*PickerReplay {
+                const resumed = &task.resumed.?;
+                const self = try app.alloc.create(PickerReplay);
+                errdefer app.alloc.destroy(self);
+                var display: session_display_metadata.DisplayMetadata = if (resumed.title) |title|
+                    .{ .present = true, .title = try app.alloc.dupe(u8, title) }
+                else
+                    try session_display_metadata.deriveFromHistory(app.alloc, resumed.state.history);
+                errdefer display.deinit(app.alloc);
+                var projection = try resume_projection.ResumeProjection.initEmpty(app.alloc, &app.shell, io_mod.milliTimestamp(), agent.next_diff_id);
+                errdefer projection.deinit();
+                // As `syncTranscriptWindowSaveMode` sets it for a saved
+                // session, before the replay copies the window's retention.
+                try projection.runtime.setTranscriptWindowSaved(app.alloc, true);
+                self.* = .{
+                    .alloc = app.alloc,
+                    .projection = projection,
+                    .labels = .{ .workspace_root = app.workspace_root },
+                    .display = display,
+                    .first_diff_id = agent.next_diff_id,
+                };
+                return self;
+            }
+
+            fn finalize(state: *anyopaque) anyerror!void {
+                const self: *PickerReplay = @ptrCast(@alignCast(state));
+                try self.projection.finalize();
+            }
+
+            fn destroy(state: *anyopaque) void {
+                const self: *PickerReplay = @ptrCast(@alignCast(state));
+                self.projection.deinit();
+                self.labels.deinit(self.alloc);
+                self.display.deinit(self.alloc);
+                self.alloc.destroy(self);
+            }
+        };
+
+        /// One loop turn of the picker's replay; after its last turn the
+        /// worker finalizes the transcript.
+        fn advancePickerReplay(app: *App, agent: *AppAgent, task: *session_persistence.SessionPickerOpen.Task) !void {
+            if (comptime !@hasDecl(App, "beginResumeProjection")) return;
+            const replay: *PickerReplay = @ptrCast(@alignCast(task.replay.?.state));
+            var sink = DetachedHistorySink(resume_projection.ResumeProjection){
+                .app = app,
+                .projection = &replay.projection,
+                .labels = &replay.labels,
+                .agent = agent,
+                .session = task.session,
+            };
+            // A saved call's relative path names a file here only when the
+            // session never ran elsewhere.
+            setSavedCallsRoot(app, if (task.ran_only_here) app.workspace_root else null);
+            defer setSavedCallsRoot(app, null);
+            const slice_started_ns = io_mod.nanoTimestamp();
+            if (!replay.notice_written) {
+                try writeResumeNotice(app, &sink, &replay.display, .session);
+                replay.notice_written = true;
+            }
+            const turns = task.cycle.items;
+            while (replay.next < turns.len) {
+                try replayHistoryToSinkIncremental(app, agent, &sink, turns[replay.next..][0..1], &replay.has_prior_turns, &replay.labels);
+                replay.next += 1;
+                if (io_mod.nanoTimestamp() - slice_started_ns >= archive_replay_slice_ns) break;
+            }
+            const slice_ns = io_mod.nanoTimestamp() - slice_started_ns;
+            replay.replay_ns += slice_ns;
+            replay.longest_slice_ns = @max(replay.longest_slice_ns, slice_ns);
+            if (replay.next < turns.len) return;
+            try agent.session_persistence.session_picker_open.startFinalize();
+        }
+
+        /// Makes the opened session the open one, in one step on the UI
+        /// thread: the session the picker replaced closes only here. A host
+        /// without `replay` replays into its live transcript.
+        fn installPickedSession(app: *App, agent: *AppAgent, task: *session_persistence.SessionPickerOpen.Task, replay: ?*PickerReplay) !void {
+            if (comptime @hasDecl(App, "beginResumeProjection")) {
+                // A turn of the open session numbered a diff meanwhile, so
+                // the replay's diff ids would collide with it.
+                if (replay.?.first_diff_id != agent.next_diff_id) return error.SessionPickerOpenStale;
+            }
+            const startup_pick = if (comptime @hasDecl(App, "takeStartupPickerGroupRestore")) app.takeStartupPickerGroupRestore(agent) else false;
             try app.prepareLiveSessionResume(agent);
-            v2_owned = false;
-            try installResumedV2Session(app, agent, v2, .session);
+            var resumed = task.resumed.?;
+            task.resumed = null;
+            defer resumed.deinit(std.heap.c_allocator);
+            const v2 = task.takeSession();
+            closeWritableSession(app, agent);
+            agent.session_persistence.v2 = v2;
+            errdefer closeWritableSession(app, agent);
+            syncTranscriptWindowSaveMode(app, agent);
+            setSavedCallsRoot(app, if (task.ran_only_here) app.workspace_root else null);
+            defer setSavedCallsRoot(app, null);
+            const previous_provider = provider_runtime.providerOf(app, agent);
+            try restoreResumedAgentState(app, agent, resumed.state);
+            if (comptime @hasDecl(App, "beginResumeProjection")) {
+                const held = replay.?;
+                if (held.display.present) try setCachedSessionTitle(app, agent, held.display.title);
+                try app.installResumeProjection(agent, &held.projection, task.holds_previous_cycle);
+                setResumedArchiveBoundary(app, agent, task.holds_previous_cycle);
+                debug_trace.logf("session", "event=picker_open_installed session={s} turns={d} read_us={d} replay_us={d} longest_slice_us={d} finalize_us={d} total_us={d}", .{
+                    v2.id(),
+                    task.cycle.items.len,
+                    @divTrunc(task.read_ns, std.time.ns_per_us),
+                    @divTrunc(held.replay_ns, std.time.ns_per_us),
+                    @divTrunc(held.longest_slice_ns, std.time.ns_per_us),
+                    @divTrunc(task.finalize_ns, std.time.ns_per_us),
+                    @divTrunc(io_mod.nanoTimestamp() - task.started_ns, std.time.ns_per_us),
+                });
+            } else {
+                var display: session_display_metadata.DisplayMetadata = if (resumed.title) |title|
+                    .{ .present = true, .title = try app.alloc.dupe(u8, title) }
+                else
+                    try session_display_metadata.deriveFromHistory(app.alloc, resumed.state.history);
+                defer display.deinit(app.alloc);
+                var labels = HistoricalSessionLabels{ .workspace_root = app.workspace_root };
+                defer labels.deinit(app.alloc);
+                var sink = LiveHistorySink(App){ .app = app, .agent = agent };
+                _ = try replayWithResumeNotice(app, agent, &sink, &display, .session, resumed.state.history, &labels);
+            }
+            if (comptime @hasDecl(App, "restoreSessionCredential")) {
+                try app.restoreSessionCredential(previous_provider);
+            }
+            enableSessionStores(app, agent);
+            syncTranscriptArchiveAvailable(app, agent);
+            noteInterruptedRequest(agent, v2);
+            if (comptime runtime_profile.allows(App, .durable_sessions)) {
+                try schedulePendingAcceptedInputsRestore(agent, v2);
+            }
             startResumedSessionWarmup(app);
             try app.finishLiveSessionResume();
             try noteStoppedSubagentTasks(app, agent);
             try noteKeptQueuedPrompts(app, agent);
             startPendingResume(app, agent);
-            return true;
+            if (startup_pick) {
+                if (comptime @hasDecl(App, "restoreStartupPickerGroup")) app.restoreStartupPickerGroup();
+            }
         }
 
         /// Opens `/fork`'s menu of the session's prompts, newest selected,
@@ -2413,15 +2662,9 @@ pub fn Runtime(comptime App: type) type {
             agents.storeTotal(&agent.total_web_search_requests, 0);
         }
 
-        fn hydrateResumedSession(
-            app: *App,
-            agent: *AppAgent,
-            loaded_state: session_codec.DurableSessionState,
-            display: *const session_display_metadata.DisplayMetadata,
-            notice: ResumeNotice,
-        ) !void {
-            const state = loaded_state;
-            const previous_provider = provider_runtime.providerOf(app, agent);
+        /// The agent's conversation, preferences, and totals from a resumed
+        /// session's state; the transcript comes from its replay.
+        fn restoreResumedAgentState(app: *App, agent: *AppAgent, state: session_codec.DurableSessionState) !void {
             if (comptime agents.hasAgentField(App, "next_image_id")) {
                 agent.next_image_id = try nextImageIdForResume(app.alloc, state.history);
             }
@@ -2442,6 +2685,18 @@ pub fn Runtime(comptime App: type) type {
             agents.storeTotal(&agent.total_input_tokens, state.total_input_tokens);
             agents.storeTotal(&agent.total_output_tokens, state.total_output_tokens);
             agents.storeTotal(&agent.total_web_search_requests, 0);
+        }
+
+        fn hydrateResumedSession(
+            app: *App,
+            agent: *AppAgent,
+            loaded_state: session_codec.DurableSessionState,
+            display: *const session_display_metadata.DisplayMetadata,
+            notice: ResumeNotice,
+        ) !void {
+            const state = loaded_state;
+            const previous_provider = provider_runtime.providerOf(app, agent);
+            try restoreResumedAgentState(app, agent, state);
 
             var historical_labels = HistoricalSessionLabels{ .workspace_root = app.workspace_root };
             defer historical_labels.deinit(app.alloc);
@@ -2461,6 +2716,7 @@ pub fn Runtime(comptime App: type) type {
                 try projection.finalize();
                 const finalization_finished_ns = io_mod.nanoTimestamp();
                 try app.installResumeProjection(agent, &projection, holds_previous);
+                setResumedArchiveBoundary(app, agent, holds_previous);
                 const install_finished_ns = io_mod.nanoTimestamp();
                 debug_trace.logf(
                     "session",
@@ -2605,7 +2861,9 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn pollSessionPicker(app: *App, agent: *AppAgent) !void {
+            try pollSessionPickerOpen(app, agent);
             const loader = &agent.session_persistence.session_picker_load;
+            if (loader.takeFirstPart()) |running| showFirstListingPart(app, agent, running);
             const task = loader.takeCompleted() orelse return;
             var task_owned = true;
             defer if (task_owned) task.deinit();
@@ -2679,6 +2937,37 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(App, "shell")) {
                 if (picker.active) app.shell.render_requests.request(.footer);
             }
+        }
+
+        /// Shows a running listing's v2 sessions while it reads v1's
+        /// folders; the whole listing replaces them, keeping the selected
+        /// row (`applySessionPickerCatalogPage`).
+        fn showFirstListingPart(app: *App, agent: *AppAgent, task: *SessionPickerLoad.Task) void {
+            const alloc = std.heap.c_allocator;
+            var part = task.first_part orelse return;
+            task.first_part = null;
+            defer part.deinit(alloc);
+            const picker = &agent.session_persistence.session_picker;
+            const source = pickerSource(app, agent) orelse return;
+            const current = !task.abandoned and picker.active and
+                picker.generation == task.request.generation and
+                optionalStringEql(task.request.active_id, pickerActiveId(agent));
+            // A held catalog already shows the rows, v1's too.
+            if (!current or picker.load_state == .ready) return;
+            const cache = &agent.session_persistence.session_picker_cache;
+            cache.installFirstPart(&part, task.request.active_id) catch |err| {
+                debug_trace.logf("core", "session picker first part not shown err={s}", .{@errorName(err)});
+                return;
+            };
+            const limit = if (comptime @hasField(App, "shell"))
+                resumePageLimitForRows(app.shell.layout.rows)
+            else
+                session_store.default_resume_page_limit;
+            applySessionPickerCatalogPage(picker, app.alloc, cache, source.workspace_root, null, limit, false) catch |err| {
+                debug_trace.logf("core", "session picker first part not shown err={s}", .{@errorName(err)});
+                return;
+            };
+            requestPickerFrame(app);
         }
 
         fn writeSessionPickerError(app: *App, err: anyerror) !void {
@@ -2757,6 +3046,7 @@ pub fn Runtime(comptime App: type) type {
             const loader = &agent.session_persistence.session_picker_load;
             if (loader.task) |task| loader.cancelGeneration(task.request.generation);
             if (loader.pending) |pending| loader.cancelGeneration(pending.generation);
+            agent.session_persistence.session_picker_open.cancel("picker_closed");
             picker.deinit(app.alloc);
         }
 
@@ -3350,25 +3640,133 @@ pub fn Runtime(comptime App: type) type {
         /// when the main chat's saved session changes. It runs only when the
         /// terminal gave fx a token. The main chat, not a subagent on screen, is
         /// what a restart brings back.
+        /// A resume report that names the session folder also starts the Rex
+        /// resume rule, once per process.
         pub fn reportProgramResume(app: *App) void {
             if (comptime (!@hasField(App, "program_resume") or !@hasDecl(App, "programResumeToken"))) return;
             const token = App.programResumeToken() orelse return;
             const session_id = savedSessionId(&app.main_agent) orelse return;
             if (!app.program_resume.changed(session_id)) return;
+            const folder = sessionFolderRealPath(app.alloc, &app.main_agent) catch |err| blk: {
+                debug_trace.logf("program_resume", "reason=folder_unavailable err={s}", .{@errorName(err)});
+                break :blk null;
+            };
+            defer if (folder) |path| app.alloc.free(path);
+            const report = programResumeBytes(app, token, session_id, folder) orelse return;
+            const resumed = app.program_resume.reported;
+            const kind: []const u8 = if (resumed) "resume" else "clear";
+            debug_trace.logf("program_resume", "report kind={s} bytes={d}", .{ kind, report.bytes.len });
+            app.writeProgramResume(report.bytes);
+            if (resumed and report.names_folder) {
+                if (folder) |path| startRexRule(app, path);
+            }
+        }
+
+        /// Shows one notice when the Rex resume rule was added. Every other
+        /// outcome is only traced.
+        pub fn noticeRexRule(app: *App) void {
+            if (comptime !@hasField(App, "rex_rule")) return;
+            const outcome = app.rex_rule.takeOutcome() orelse return;
+            if (outcome != .added) {
+                debug_trace.logf("rex_rule", "outcome={s}", .{@tagName(outcome)});
+                return;
+            }
+            app_worker_runtime.Runtime(App).pushSemanticNotice(app, &app.main_agent, .{
+                .topic = "rex",
+                .tone = .information,
+                .body = "fx added its Rex resume rule",
+            }) catch |err| debug_trace.logf("rex_rule", "notice dropped err={s}", .{@errorName(err)});
+        }
+
+        const ProgramResumeReport = struct {
+            bytes: []const u8,
+            /// True when the report names the session folder, not the session ID.
+            names_folder: bool,
+        };
+
+        /// The report for the main chat's session. It names `folder` when the
+        /// folder is known and fits, and the session ID otherwise. The caller
+        /// keeps ownership of `folder`.
+        fn programResumeBytes(app: *App, token: []const u8, session_id: []const u8, folder: ?[]const u8) ?ProgramResumeReport {
+            const Reporter = @TypeOf(app.program_resume);
             // pathForPeerReexec allocates two copies of the path, so twice the path size fits any path fx can hold.
             var path_buffer: [2 * std.Io.Dir.max_path_bytes]u8 = undefined;
             const executable: []const u8 = App.programResumeExecutable(&path_buffer) orelse "fx";
-            const pid: u32 = @intCast(std.c.getpid());
-            const time_s = @divFloor(io_mod.milliTimestamp(), std.time.ms_per_s);
-            const bytes = app.program_resume.update(token, .{
-                .pid = pid,
-                .time_s = time_s,
+            const process = Reporter.Process{
+                .pid = @intCast(std.c.getpid()),
+                .time_s = @divFloor(io_mod.milliTimestamp(), std.time.ms_per_s),
                 .executable = executable,
                 .cwd = app.workspace_root,
-            }, session_id) orelse return;
-            const kind: []const u8 = if (app.program_resume.reported) "resume" else "clear";
-            debug_trace.logf("program_resume", "report kind={s} bytes={d}", .{ kind, bytes.len });
-            app.writeProgramResume(bytes);
+            };
+            if (folder) |path| {
+                // `update` records the session before it encodes, so a folder that does not fit is checked here, not by a second call.
+                if (Reporter.resumeValueFits(token, process, path)) {
+                    const bytes = app.program_resume.update(token, process, session_id, path) orelse return null;
+                    return .{ .bytes = bytes, .names_folder = true };
+                }
+                debug_trace.logf("program_resume", "reason=folder_does_not_fit", .{});
+            }
+            const bytes = app.program_resume.update(token, process, session_id, session_id) orelse return null;
+            return .{ .bytes = bytes, .names_folder = false };
+        }
+
+        /// Starts the Rex resume rule for the session folder that a resume report
+        /// named. The Installer runs it once per process and ignores later calls,
+        /// and it copies what it keeps, so the arguments live in a scratch arena.
+        fn startRexRule(app: *App, session_folder: []const u8) void {
+            if (comptime !@hasField(App, "rex_rule")) return;
+            const sessions_dir = std.Io.Dir.path.dirname(session_folder) orelse return;
+            var scratch = std.heap.ArenaAllocator.init(app.alloc);
+            defer scratch.deinit();
+            const alloc = scratch.allocator();
+            const state_dir = rexStateDir(alloc, &app.main_agent) catch |err| {
+                debug_trace.logf("rex_rule", "state dir unavailable err={s}", .{@errorName(err)});
+                return;
+            };
+            app.rex_rule.start(app.alloc, .{
+                .env = .{
+                    .rex_bin_dir = io_mod.getenv("REX_BIN_DIR"),
+                    .rex_block = io_mod.getenv("REX_BLOCK"),
+                    .rex_server = io_mod.getenv("REX_SERVER"),
+                    .xdg_config_home = io_mod.getenv("XDG_CONFIG_HOME"),
+                    .home = io_mod.getenv("HOME"),
+                    .token_ok = true,
+                },
+                .workspace_root = app.workspace_root,
+                .state_dir = state_dir,
+                .sessions_dir = sessions_dir,
+                .exe_path = ownExePath(alloc),
+                .setting_on = app.rex_resume_rule_enabled,
+                .pid = @intCast(std.c.getpid()),
+            });
+        }
+
+        /// fx's own absolute path for the Rex rule. The Linux fallback is
+        /// `/proc/<pid>/exe`, which names one process, so a rule written with it
+        /// would never match again; that path counts as unknown.
+        fn ownExePath(alloc: Allocator) ?[]const u8 {
+            const path = self_exe.pathForPeerReexec(alloc) catch return null;
+            if (std.mem.startsWith(u8, path, "/proc/")) {
+                alloc.free(path);
+                return null;
+            }
+            return path;
+        }
+
+        const rex_state_dir_name = "rex";
+
+        /// `<profile root>/rex`, the folder the Rex resume rule keeps its state in.
+        fn rexStateDir(alloc: Allocator, agent: *AppAgent) ![]u8 {
+            const v2 = agent.session_persistence.v2 orelse return error.NoActiveSession;
+            return profile_paths.rootPath(alloc, v2.store.home, &.{rex_state_dir_name});
+        }
+
+        /// The real path of the main chat's saved session folder. Caller owns it.
+        fn sessionFolderRealPath(alloc: Allocator, agent: *AppAgent) ![]u8 {
+            const v2 = agent.session_persistence.v2 orelse return error.NoActiveSession;
+            const folder = try v2.folderPath(alloc);
+            defer alloc.free(folder);
+            return io_mod.realpathAlloc(alloc, folder);
         }
 
         /// Writes the report that removes this terminal's resume record, when fx
@@ -3389,6 +3787,46 @@ pub fn Runtime(comptime App: type) type {
             agent.session_title.clearRetainingCapacity();
             try appendTitleWithoutControlBytes(app, agent, title);
             syncTerminalTitle(app, agent);
+            renameRexSession(app, agent);
+        }
+
+        /// In a Rex tab, asks Rex to name its session after the main chat's
+        /// title. A subagent's title never reaches Rex. The rename runs in the
+        /// background and decides there whether Rex lets agents rename.
+        fn renameRexSession(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "rex_rename") or !@hasField(App, "main_agent")) return;
+            if (agent != &app.main_agent) return;
+            if (firstFramePending(app)) return app.rex_rename.deferUntilFirstFrame();
+            requestRexRename(app, agent);
+        }
+
+        /// Sends the rename that a resumed title asked for before the first
+        /// frame, once the frame is on screen.
+        pub fn renameRexSessionAfterFirstFrame(app: *App) void {
+            if (comptime !@hasField(App, "rex_rename") or !@hasField(App, "main_agent")) return;
+            if (firstFramePending(app)) return;
+            if (!app.rex_rename.takeDeferred()) return;
+            requestRexRename(app, &app.main_agent);
+        }
+
+        fn firstFramePending(app: *App) bool {
+            if (comptime !@hasField(App, "shell")) return false;
+            if (comptime !@hasField(@TypeOf(app.shell), "render_requests")) return false;
+            return app.shell.render_requests.hasReason(.first_frame);
+        }
+
+        fn requestRexRename(app: *App, agent: *AppAgent) void {
+            const title = cachedSessionTitle(agent) orelse return;
+            app.rex_rename.request(app.alloc, .{
+                .env = .{
+                    .rex_bin_dir = io_mod.getenv("REX_BIN_DIR"),
+                    .rex_block = io_mod.getenv("REX_BLOCK"),
+                    .rex_server = io_mod.getenv("REX_SERVER"),
+                },
+                .workspace_root = app.workspace_root,
+                .setting_on = app.rex_session_rename_enabled,
+                .title = title,
+            });
         }
 
         pub fn clearCachedSessionTitle(app: *App, agent: *AppAgent) void {
@@ -3793,6 +4231,7 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn requestPersistenceShutdown(agent: *AppAgent) void {
             agent.session_persistence.session_picker_load.requestStop();
+            agent.session_persistence.session_picker_open.cancel("shutdown");
             agent.session_persistence.title_generation.requestStop();
             if (comptime runtime_profile.allows(App, .durable_sessions)) {
                 agent.session_persistence.pending_input_restore.onSessionClosed();
@@ -4016,6 +4455,9 @@ pub fn Runtime(comptime App: type) type {
                 labels: *const HistoricalSessionLabels,
                 /// Whose history this is, for the names of its MCP calls.
                 agent: ?*AppAgent = null,
+                /// The session the history comes from, when it is not yet
+                /// the agent's open one: the picker's open replays first.
+                session: ?*session_adapter.Session = null,
 
                 const Self = @This();
 
@@ -4297,9 +4739,7 @@ pub fn Runtime(comptime App: type) type {
                     self: *Self,
                     answers: []const types.QuestionAnswer,
                 ) !u32 {
-                    const text = try self.app.prepareHistoricalQuestionResolution(answers);
-                    defer self.app.alloc.free(text);
-                    return self.projection.appendReplaceableLine(text);
+                    return self.projection.appendQuestionAnswers(answers);
                 }
 
                 fn appendDiff(self: *Self, payload: diff.DiffEntryPayload) !void {
@@ -4508,15 +4948,14 @@ pub fn Runtime(comptime App: type) type {
             if (read.pendingFor(back, generation)) return;
             const v2 = agent.session_persistence.v2 orelse return error.SessionPersistenceUnavailable;
             const started_ns = io_mod.nanoTimestamp();
-            const newest = (try v2.previousCompactionCursor(app.alloc, null)).cursor orelse return error.TranscriptArchiveUnavailable;
-            const holds_previous = app.shell.transcriptWindowHoldsPreviousCycle();
+            const held_start = agent.session_persistence.resumed_archive_boundary orelse return error.TranscriptArchiveUnavailable;
             const cache = &agent.session_persistence.transcript_archive_boundaries;
-            const stale = if (cache.key) |key| !std.meta.eql(key.newest, newest) or key.holds_previous != holds_previous else true;
+            const stale = if (cache.key) |key| !std.meta.eql(key.newest, held_start) else true;
             if (stale) {
                 cache.starts.clearRetainingCapacity();
-                cache.key = .{ .newest = newest, .holds_previous = holds_previous };
+                cache.key = .{ .newest = held_start, .holds_previous = false };
                 cache.damaged_from = null;
-                cache.held_start = if (holds_previous) cache.startOf(1, try v2.previousCompactionCursor(app.alloc, newest)) else newest;
+                cache.held_start = held_start;
             }
             while (cache.starts.items.len < back) {
                 // Below `back`, a u32, so the cast holds.
@@ -4667,18 +5106,31 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// Whether Ctrl+O can page into older compaction cycles: the window
-        /// holds only the newest cycle, and the log holds the older ones.
+        fn setResumedArchiveBoundary(app: *App, agent: *AppAgent, holds_previous: bool) void {
+            agent.session_persistence.resumed_archive_boundary = null;
+            if (comptime !runtime_profile.allows(App, .durable_sessions)) return;
+            const v2 = agent.session_persistence.v2 orelse return;
+            const newest = v2.previousCompactionCursor(app.alloc, null) catch return;
+            const boundary = if (!holds_previous)
+                newest.cursor
+            else if (newest.cursor) |cursor|
+                (v2.previousCompactionCursor(app.alloc, cursor) catch return).cursor
+            else
+                null;
+            agent.session_persistence.resumed_archive_boundary = boundary;
+        }
+
+        /// Whether Ctrl+O can page into older compaction cycles: only when a
+        /// resume left older cycles unloaded in the session log.
         fn syncTranscriptArchiveAvailable(app: *App, agent: *AppAgent) void {
             if (comptime !@hasField(App, "shell")) return;
             if (comptime !@hasField(@TypeOf(app.shell), "transcript_archive_available")) return;
             if (!transcriptInContext(app, agent)) return;
-            const v2 = agent.session_persistence.v2 orelse {
+            if (agent.session_persistence.v2 == null) {
                 app.shell.transcript_archive_available = false;
                 return;
-            };
-            const newest = v2.previousCompactionCursor(app.alloc, null) catch null;
-            app.shell.transcript_archive_available = if (newest) |found| found.cursor != null else false;
+            }
+            app.shell.transcript_archive_available = agent.session_persistence.resumed_archive_boundary != null;
         }
 
         /// Builds the notebook of the agent in context from `history`, as
@@ -4710,6 +5162,7 @@ pub fn Runtime(comptime App: type) type {
             scratch.swapSlot(&slot);
             app.shell.swapSlot(&slot);
             transcript_runtime.TranscriptRuntime.deinitSlot(&slot, app.alloc);
+            setResumedArchiveBoundary(app, agent, holds_previous);
             syncTranscriptArchiveAvailable(app, agent);
         }
 
@@ -4970,7 +5423,7 @@ pub fn Runtime(comptime App: type) type {
             var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
             defer arena_state.deinit();
             const arena = arena_state.allocator();
-            const name = try recordedMcpToolName(agent, arena, alias) orelse blk: {
+            const name = try recordedMcpToolNameIn(agent, replaySessionOf(agent, sink), arena, alias) orelse blk: {
                 if (comptime !@hasField(App, "mcp")) return;
                 const identity = try app.mcp.toolIdentity(arena, alias) orelse return;
                 break :blk types.McpToolName{ .server = identity.server, .tool = identity.tool };
@@ -4978,9 +5431,24 @@ pub fn Runtime(comptime App: type) type {
             try sink.attachHistoricalMcpToolName(entry_id, name);
         }
 
+        /// The session whose saved calls `sink` replays: one the picker is
+        /// still opening, else the agent's open one.
+        fn replaySessionOf(agent: *AppAgent, sink: anytype) ?*session_adapter.Session {
+            if (comptime @hasField(@TypeOf(sink.*), "session")) {
+                if (sink.session) |session| return session;
+            }
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return null;
+            return agent.session_persistence.v2;
+        }
+
         fn recordedMcpToolName(agent: *AppAgent, arena: std.mem.Allocator, alias: []const u8) !?types.McpToolName {
             if (comptime !agents.hasAgentField(App, "session_persistence")) return null;
-            const session = agent.session_persistence.v2 orelse return null;
+            return recordedMcpToolNameIn(agent, agent.session_persistence.v2, arena, alias);
+        }
+
+        fn recordedMcpToolNameIn(agent: *AppAgent, replayed: ?*session_adapter.Session, arena: std.mem.Allocator, alias: []const u8) !?types.McpToolName {
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return null;
+            const session = replayed orelse return null;
             const identity = try agent.session_persistence.tool_identities.lookup(std.heap.c_allocator, arena, session, alias) orelse return null;
             return .{ .server = identity.server, .tool = identity.tool };
         }
@@ -5901,6 +6369,7 @@ pub fn Runtime(comptime App: type) type {
             clearAcceptedInputHooks(agent);
             const handoff_intent = agent.session_persistence.resume_handoff_intent;
             agent.session_persistence.resume_handoff_intent = .none;
+            agent.session_persistence.resumed_archive_boundary = null;
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
             discardAnyPendingCancelledCommand(app, agent, "writable_session_close");
@@ -6625,11 +7094,12 @@ const TestResumeTarget = union(enum) {
     pick,
     last,
     id: []u8,
+    folder: []u8,
 
     fn deinit(self: *TestResumeTarget, alloc: Allocator) void {
         switch (self.*) {
             .remembered, .pick, .last => {},
-            .id => |id| alloc.free(id),
+            .id, .folder => |id| alloc.free(id),
         }
         self.* = .last;
     }
@@ -6948,14 +7418,6 @@ const TestApp = struct {
 
     fn historicalToolActivityKind(self: *TestApp, _: anytype, call: types.ToolCall) types.ToolActivityKind {
         return tool_dispatch.toolActivityKindForCall(self.alloc, builtin_tools.advertisement_set.registry, call);
-    }
-
-    fn prepareHistoricalQuestionResolution(self: *TestApp, answers: []const types.QuestionAnswer) ![]u8 {
-        return question_ui.composeResolvedQuestionAnswers(
-            self.alloc,
-            answers,
-            self.shell.layout.cols,
-        );
     }
 
     pub fn snapshotMcpToolNames(self: *TestApp, alloc: Allocator) ![][]u8 {
@@ -8215,7 +8677,7 @@ test "interactive subagent host resolves current tools rules grants and integrat
     defer initial.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), initial.integrations.len);
 
-    try app.permission_engine.allow(alloc, "run_command", "zig build test");
+    try app.permission_engine.allow(alloc, "run_command", "zig build test", 0);
     try app.mcp_tool_names.append(alloc, try alloc.dupe(u8, "mcp_fixture_echo"));
     var changed = try host.host_authority.resolve_fn(
         host.host_authority.context,
@@ -10436,6 +10898,11 @@ test "interactive session resume uses the live transition and shared restore pat
     try waitForSessionPickerLoad(&app);
 
     try std.testing.expect(try Runtime(TestApp).resumeSelectedSession(&app, (&app).agent()));
+    // Enter only starts the open: the session it replaces stays until the
+    // install (`tests/tla/session_picker/SessionOpen.tla` OldKeptUntilInstall).
+    try std.testing.expectEqual(@as(usize, 0), app.live_resume_prepare_count);
+    try std.testing.expectEqualStrings(saved_session_id, Runtime(TestApp).openingSessionId(app.agent()).?);
+    try waitForSessionPickerOpen(&app);
     try std.testing.expectEqual(@as(usize, 1), app.live_resume_prepare_count);
     try std.testing.expectEqual(@as(usize, 1), app.live_resume_finish_count);
     try std.testing.expectEqualStrings(
@@ -10488,17 +10955,70 @@ test "interactive session resume preserves the current writer when the target is
     defer missing_summary.deinit(alloc);
     try picker.appendSummary(alloc, &missing_summary);
 
-    try std.testing.expectError(
-        error.SessionNotFound,
-        Runtime(TestApp).resumeSelectedSession(&app, (&app).agent()),
-    );
+    try std.testing.expect(try Runtime(TestApp).resumeSelectedSession(&app, (&app).agent()));
+    try waitForSessionPickerOpen(&app);
     try std.testing.expectEqualStrings(
         current_id,
         app.agent().session_persistence.v2.?.id(),
     );
     try std.testing.expect(picker.active);
     try std.testing.expectEqualStrings("missing-session", picker.selectedId().?);
+    try std.testing.expectEqual(session_catalog.ResumeFailure.unavailable, picker.selection_failure.?);
+    try std.testing.expect(Runtime(TestApp).openingSessionId(app.agent()) == null);
     try std.testing.expectEqual(@as(usize, 0), app.live_resume_prepare_count);
+}
+
+test "Esc while a picked session opens keeps the open session, frees the pick, and a second Enter opens nothing extra" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    const history = [_]types.HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("saved prompt") },
+        .assistant = @constCast("saved response"),
+    } }};
+    const saved_session_id = try writeSessionFixture(&app, &history);
+    defer alloc.free(saved_session_id);
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    const current_id = try alloc.dupe(u8, app.agent().session_persistence.v2.?.id());
+    defer alloc.free(current_id);
+    try Runtime(TestApp).openSessionPicker(&app, (&app).agent());
+    try waitForSessionPickerLoad(&app);
+    const picker = &app.agent().session_persistence.session_picker;
+
+    try std.testing.expect(try Runtime(TestApp).resumeSelectedSession(&app, (&app).agent()));
+    try std.testing.expect(Runtime(TestApp).cancelSessionPickerOpen(&app, (&app).agent()));
+    try std.testing.expect(Runtime(TestApp).openingSessionId(app.agent()) == null);
+    try waitForSessionPickerOpen(&app);
+    try std.testing.expectEqualStrings(current_id, app.agent().session_persistence.v2.?.id());
+    try std.testing.expect(picker.active);
+    try std.testing.expectEqual(@as(usize, 0), app.live_resume_prepare_count);
+    // Nothing of the dropped open stays: its session's lock is free.
+    const store = app.agent().session_persistence.v2_store.?;
+    const probe = try session_adapter.Session.resumeSessionWithoutWaiting(std.heap.c_allocator, store, .{ .id = saved_session_id }, paths.workspace, .app);
+    probe.close();
+    // With nothing opening, Esc closes the picker as before.
+    try std.testing.expect(!Runtime(TestApp).cancelSessionPickerOpen(&app, (&app).agent()));
+
+    try std.testing.expect(try Runtime(TestApp).resumeSelectedSession(&app, (&app).agent()));
+    try std.testing.expect(try Runtime(TestApp).resumeSelectedSession(&app, (&app).agent()));
+    try waitForSessionPickerOpen(&app);
+    try std.testing.expectEqual(@as(usize, 1), app.live_resume_prepare_count);
+    try std.testing.expectEqualStrings(saved_session_id, app.agent().session_persistence.v2.?.id());
+    try std.testing.expect(!picker.active);
 }
 
 test "resumeRequestedSession replays persisted model Markdown without parsing generated summaries" {
@@ -12677,6 +13197,16 @@ fn waitForSessionPickerLoad(app: *TestApp) !void {
     return error.TestExpectedEqual;
 }
 
+fn waitForSessionPickerOpen(app: *TestApp) !void {
+    const deadline_ms = io_mod.milliTimestamp() + 5_000;
+    while (io_mod.milliTimestamp() < deadline_ms) {
+        try Runtime(TestApp).pollSessionPickerOpen(app, app.agent());
+        if (!app.agent().session_persistence.session_picker_open.busy()) return;
+        io_mod.sleep(std.time.ns_per_ms);
+    }
+    return error.TestSessionOpenTimedOut;
+}
+
 fn waitForSessionPickerPrewarm(app: *TestApp) !void {
     const deadline_ms = io_mod.milliTimestamp() + 5_000;
     while (io_mod.milliTimestamp() < deadline_ms) {
@@ -13506,9 +14036,6 @@ const Eb03SwitchApp = struct {
     }
     fn historicalToolActivityKind(self: *Eb03SwitchApp, _: anytype, call: types.ToolCall) types.ToolActivityKind {
         return tool_dispatch.toolActivityKindForCall(self.alloc, builtin_tools.advertisement_set.registry, call);
-    }
-    fn prepareHistoricalQuestionResolution(self: *Eb03SwitchApp, answers: []const types.QuestionAnswer) ![]u8 {
-        return question_ui.composeResolvedQuestionAnswers(self.alloc, answers, self.shell.layout.cols);
     }
 };
 
