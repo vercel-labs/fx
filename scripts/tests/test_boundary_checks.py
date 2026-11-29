@@ -228,6 +228,36 @@ class ZigImportsTests(unittest.TestCase):
             result.stdout.splitlines(),
         )
 
+    def test_refuses_a_path_that_is_empty_missing_symlinked_or_outside_the_tree(self) -> None:
+        self.write("outside/sub/secret.zig", 'const secret = @import("secret.zig");\n')
+        self.write("work/src/a.zig", 'const std = @import("std");\n')
+        os.symlink(self.root / "outside", self.root / "work/linked")
+        work = self.root / "work"
+        outside_file = str(self.root / "outside/sub/secret.zig")
+        cases = {
+            "": "an empty path names no file or folder",
+            "missing/..": "missing/..: no such file or folder",
+            "linked/sub": "not a regular file or folder (a symlink, pipe, or device): linked",
+            "linked/sub/secret.zig": "not a regular file or folder (a symlink, pipe, or device): linked",
+            "../outside/sub": "../outside/sub: names a file or folder outside the tree",
+            "../outside/sub/secret.zig": "../outside/sub/secret.zig: names a file or folder outside the tree",
+            outside_file: f"{outside_file}: names a file or folder outside the tree",
+            "src/a.zig/..": "src/a.zig/..: src/a.zig is not a folder",
+            ".": ".: names no file or folder in the tree",
+        }
+        for path, message in cases.items():
+            with self.subTest(path=path):
+                result = list_imports(work, path)
+                self.assertEqual(2, result.returncode, result.stdout)
+                self.assertEqual("", result.stdout)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+        for path in ("src", "./src/", "src/../src/a.zig"):
+            with self.subTest(path=path):
+                result = list_imports(work, path)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual('src/a.zig:1:@import("std")\n', result.stdout)
+
     def test_refuses_what_it_cannot_read_or_show(self) -> None:
         self.write("src/outside/real.zig", "")
         self.write("src/quote.zig", 'const q = @import("a\\x22b.zig");\n')
