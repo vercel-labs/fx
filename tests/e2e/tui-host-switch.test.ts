@@ -80,12 +80,32 @@ async function showAgent(session: TmuxSession, agent: string) {
   await session.waitForPane((pane) => !pane.includes(LIST_HINT), 10_000);
 }
 
+// Main's row for its message to subagent `name` once the message is sent:
+// "Started writer" when it made the subagent, "Messaged writer" after.
+function sentRow(name: string): RegExp {
+  return new RegExp(`^\\s*\\S+ (?:Started|Messaged) ${name}\\s*$`, "m");
+}
+
+// Waits until main, on screen, shows it sent each of `agents` its message. Main
+// starts a subagent a moment after the prompt that asks it to, and until then
+// Ctrl+X opens no list: fx drops the key while only one agent is open.
+async function waitForSent(session: TmuxSession, ...agents: string[]) {
+  await session.waitForPane((pane) => agents.every((agent) => sentRow(agent).test(pane)), 30_000);
+}
+
 // The person opens the subagent's own screen and types a task there, so its turn
 // is one the person started. A turn main started is answered by main and its
 // request is never lent; a turn the person typed still lends its approval to
 // main's screen, which is the path these tests keep
-// (`tests/tla/subagent/TuiParentApproval.tla` NoStaleLent).
+// (`tests/tla/subagent/TuiParentApproval.tla` NoStaleLent). Main is on screen.
 async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: string, task: string) {
+  await waitForSent(session, agent);
+  await typeTaskOnStartedSubagent(session, agent, ready, task);
+}
+
+// As `typeTaskOnSubagent`, for a subagent the test already saw main start,
+// from any agent's screen.
+async function typeTaskOnStartedSubagent(session: TmuxSession, agent: string, ready: string, task: string) {
   await showAgent(session, agent);
   await session.waitForPane((pane) => pane.includes(ready), 30_000);
   await session.sendText(task);
@@ -105,8 +125,8 @@ async function waitForSelectedRow(session: TmuxSession, agent: string, timeoutMs
 }
 
 // The trace file of the fx that `withFx` started last, which names why fx
-// refused a Ctrl+X. Empty when a test runs fx another way, which leaves
-// `openAgentList` no evidence to act on.
+// refused a Ctrl+X. Empty when a test runs fx another way, and then
+// `openAgentList` can only wait out its timeout.
 let switchTrace = "";
 
 // That trace file's text, "" when fx has written none yet.
@@ -124,28 +144,18 @@ function refusedSince(mark: number): string {
 }
 
 // Opens the agent list, which shows `LIST_HINT` while it is open. Ctrl+X opens
-// it whatever the composer holds, but fx drops the key when it has no other
-// agent to switch to: a subagent's "Started" row reaches the screen a moment
-// before the list can switch to it, so a send in that gap is lost. One more
-// send follows only fx's own trace line that says it refused the first one, so
-// a key fx handles late opens the list within the wait and nothing is sent to
-// close it. A test that runs fx without a trace file leaves no such evidence,
-// and its one send waits as long as this always did.
+// it whatever the composer holds, but fx drops the key while it has no other
+// agent to switch to, so a test that just asked main to start a subagent waits
+// for main's row for it first (`waitForSent`). fx saves a subagent before main's
+// row for it is drawn, so a key sent after that row is never refused. A refusal
+// fx traces fails the wait at once and names fx's reason.
 async function openAgentList(session: TmuxSession): Promise<string> {
   const mark = traceText().length;
   await session.sendKeys("C-x");
-  try {
-    return await session.waitForPane((pane) => pane.includes(LIST_HINT), 10_000);
-  } catch (error) {
-    // No refusal of that send in the trace: fx has not handled the key yet, or
-    // it is not tracing. A second Ctrl+X could then close the list the first
-    // one opens.
-    if (refusedSince(mark).length === 0) throw error;
-  }
-  // fx refused the key, so no list is open to close: one more send, and the
-  // list it opens stays.
-  await session.sendKeys("C-x");
-  return session.waitForText(LIST_HINT, 10_000);
+  const pane = await session.waitForPane((value) => value.includes(LIST_HINT) || refusedSince(mark).length > 0, 10_000);
+  const refused = refusedSince(mark);
+  if (refused.length > 0) throw new Error(`fx ${refused}: Ctrl+X came before another agent was open`);
+  return pane;
 }
 
 // Opens the agent list and moves its highlight to `agent`'s row.
@@ -3296,8 +3306,11 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         return text("main_idle", "SWITCH_MAIN_IDLE");
       }, async (session, { workspace }) => {
         await session.sendText("SWITCH_USER start them");
+        // Main's rows for both show only on its own screen, which the first
+        // task leaves.
+        await waitForSent(session, "first", "second");
         await typeTaskOnSubagent(session, "first", "CHILD_READY_FIRST", "SWITCH_TASK_FIRST write first.txt");
-        await typeTaskOnSubagent(session, "second", "CHILD_READY_SECOND", "SWITCH_TASK_SECOND write second.txt");
+        await typeTaskOnStartedSubagent(session, "second", "CHILD_READY_SECOND", "SWITCH_TASK_SECOND write second.txt");
         await until("both subagents' requests", () => seen.first === 1 && seen.second === 1);
 
         // On the first subagent's screen, the second asks, then the first.
@@ -6317,6 +6330,7 @@ describe.skipIf(!tmuxAvailable())("TUI subagent approvals go to main", () => {
         return text("main_e2_tail", "SPIKE_E2_DONE");
       }, async (session, { workspace }) => {
         await session.sendText("SPIKE_USER_e2");
+        await waitForSent(session, "writer");
         await showAgent(session, "writer");
         await session.waitForPane((pane) => pane.includes("SPIKE_E2_TASK"), 20_000);
         switched.release();
