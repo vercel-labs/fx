@@ -296,6 +296,12 @@ test "Nearest keeps the first closest candidate within its edit limit" {
     try std.testing.expectEqualStrings("fix", strict.best.?);
 }
 
+test "closest names the known word within two edits and nothing past them" {
+    try std.testing.expectEqualStrings("fast_mode", closest("fast_mdoe", &.{ "effort", "fast_mode" }).?);
+    try std.testing.expect(closest("colour", &.{"theme"}) == null);
+    try std.testing.expectEqualStrings("mode", closest("modle", &.{ "mode", "model" }).?);
+}
+
 test "the flag parser keeps its laws on fuzzed command lines" {
     try std.testing.fuzz({}, fuzzParserLaws, .{
         .corpus = &(@import("fuzz_seed").slices(.{
