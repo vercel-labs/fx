@@ -4468,30 +4468,13 @@ fn handleCloseSession(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messa
             .message = "Invalid params",
         });
     defer parsed.deinit();
-    const requested_id = if (parsed.value == .object)
-        if (parsed.value.object.get("sessionId")) |value|
-            if (value == .string and value.string.len > 0) value.string else null
-        else
-            null
-    else
-        null;
-    const session_id = requested_id orelse
+    const session_id = namedSessionIdOf(parsed.value) orelse
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
             .message = "Missing sessionId",
         });
-    const active = if (state.active_session) |*session| session else return state.writer.writeError(alloc, msg.id, .{
-        .code = ErrorCode.resource_not_found,
-        .message = "Session is not active",
-        .session_id = session_id,
-    });
-    if (!std.mem.eql(u8, active.session_id, session_id)) {
-        return state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.resource_not_found,
-            .message = "Session is not active",
-            .session_id = session_id,
-        });
-    }
+    const open = if (state.active_session) |*session| std.mem.eql(u8, session.session_id, session_id) else false;
+    if (!open) return writeSessionTargetError(state, alloc, msg.id, .mismatch, session_id);
 
     cancelAndReapActivePrompt(state);
     stopSubagentsForSwitch(state);
