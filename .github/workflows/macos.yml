@@ -181,7 +181,7 @@ jobs:
         shell: bash
         run: |
           bun ci-shards.ts --shard-count 2 --shard-index "$SHARD_INDEX" \
-            --only macos-platform-tests.json > "$RUNNER_TEMP/fx-macos-shard.txt"
+            --only macos-platform-tests.json --weights macos-shard-weights.json > "$RUNNER_TEMP/fx-macos-shard.txt"
           files=()
           while IFS= read -r test_file; do
             files+=("$test_file")

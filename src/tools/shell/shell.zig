@@ -332,7 +332,7 @@ fn isRunnerWord(value: std.json.Value) bool {
 fn runnerValueProblem(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!?[]u8 {
     if (comptime host_target.is_wasm) return null;
     if (ctx.sandbox_policy == null) return null;
-    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer mem_utils.deinit_arena(arena_state);
     const arena = arena_state.allocator();
     const raw = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err| switch (err) {
@@ -758,7 +758,7 @@ pub fn validate(
     erased: tool_dispatch.ToolInput,
 ) tool_dispatch.DispatchError!?[]u8 {
     const input = erased.as(OwnedInput).value;
-    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer mem_utils.deinit_arena(arena_state);
     const arena = arena_state.allocator();
     const refusal = switch (input.action) {
@@ -832,7 +832,7 @@ fn callRun(
     // Admission never lets a remembered grant authorize a reload, so the
     // command runs under the startup files its approval was given for.
     if (input.reload) shell_snapshot.processOwner().markDirty(.agent_reload);
-    var request_arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    var request_arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer mem_utils.deinit_arena(request_arena_state);
     const request_arena = request_arena_state.allocator();
     const cwd = resolveCwd(request_arena, ctx, input.cwd) catch |err| {
@@ -1714,7 +1714,7 @@ fn placementFailure(
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     if (comptime host_target.is_wasm) return unavailable(ctx);
     const sandbox = ctx.sandbox_policy orelse return unavailable(ctx);
-    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer mem_utils.deinit_arena(arena_state);
     const text = try tool_admission.placeErrorText(arena_state.allocator(), sandbox, err, refusal, false);
     tool_admission.traceRefusal("placement", text);
@@ -1778,13 +1778,7 @@ fn loadSetupIntent(
         else => workspace_root,
     };
     const settings_path = try std.Io.Dir.path.join(arena, &.{ fx_home, "settings.json" });
-    const workspace_settings = try std.Io.Dir.path.join(arena, &.{ canonical_root, ".fx.json" });
-    const paths: config_runtime.Paths = .{
-        .user_settings = @constCast(settings_path),
-        .workspace_settings = @constCast(workspace_settings),
-        .workspace_root = @constCast(canonical_root),
-    };
-    var settings = config_runtime.loadMergedSettingsFromPaths(gpa, paths) catch |err| switch (err) {
+    var settings = config_runtime.loadProfileSettingsFromFxHome(gpa, fx_home, canonical_root) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .refused = try sandbox_runner.settingsErrorText(arena, settings_path, err) },
     };
@@ -1843,7 +1837,7 @@ fn sandboxRefusal(
 ) tool_dispatch.DispatchError!?tool_dispatch.ToolResult {
     if (comptime host_target.is_wasm) return null;
     const sandbox = ctx.sandbox_policy orelse return null;
-    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer mem_utils.deinit_arena(arena_state);
     const text = (try tool_admission.shellRunRefusal(
         arena_state.allocator(),
@@ -3695,6 +3689,37 @@ test "remoteSetupRefusal reads live sandbox_team and sandbox_project settings an
     });
     const broken = (try remoteSetupRefusal(ctx, arena, "zig build test", .remote)) orelse return error.TestExpectedRefusal;
     try std.testing.expect(std.mem.find(u8, broken, "could not read settings") != null);
+}
+
+test "remoteSetupRefusal ignores malformed workspace .fx.json" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_ready_config);
+    defer policy.destroy();
+    try primeRemoteLoginUser(policy);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "work");
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "work/.fx.json",
+        .data = "{not valid json}",
+    });
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "fxhome/settings.json",
+        .data = "{\"sandbox_team\":\"acme\",\"sandbox_project\":\"fx-sandbox\"}",
+    });
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "work");
+    const key = try sandbox_runner.repoKey(arena, "usr_1", root);
+    try sandbox_runner.writeConsentForTest(arena, policy.fx_home, key, "team_1", "prj_1", 1_800_000_000);
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = std.testing.allocator,
+        .sandbox_policy = policy,
+        .workspace_root = root,
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+    };
+
+    try std.testing.expectEqual(@as(?[]const u8, null), try remoteSetupRefusal(ctx, arena, "zig build test", .remote));
 }
 
 test "runner with the runner field off gets the unknown field result that foo gets" {

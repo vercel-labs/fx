@@ -60,6 +60,7 @@ VERIFICATION_E2E_TESTS = (
     "sessions.test.ts",
     "review-model-override.test.ts",
     "configured-providers.test.ts",
+    "mods.test.ts",
     "oauth-keychain-migration.test.ts",
     "mcp-verbs.test.ts",
     "mcp-subagent-bridge.test.ts",
@@ -86,6 +87,7 @@ VERIFICATION_E2E_TESTS = (
     "tui-resume.test.ts",
     "tui-resume-open.test.ts",
     "tui-program-resume.test.ts",
+    "tui-rex-resume-rule.test.ts",
     "tui-rex-session-rename.test.ts",
     "tui-slash-commands.test.ts",
     "tui-slash-extra.test.ts",
@@ -435,7 +437,7 @@ class PgsoCorpusTests(unittest.TestCase):
             tuple(test_file for test_file, _ in corpus.intentional_exclusions),
         )
         self.assertEqual(37, len(corpus.scenarios))
-        self.assertEqual(83, len(corpus.candidate_scenarios))
+        self.assertEqual(86, len(corpus.candidate_scenarios))
         self.assertEqual(
             {
                 "direct-help": 100,

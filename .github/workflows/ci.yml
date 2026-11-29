@@ -14,8 +14,9 @@ on:
     branches: [main]
   pull_request:
   # Dev Release calls CI as the gate for a dev build. With dev_gate, only the
-  # build, the unit tests, the E2E shards, the MCP conformance baseline, and
-  # the SDK WASM, N-API, Node, and Browser jobs run.
+  # build, the unit tests, the checks and models, the model drivers, the E2E
+  # shards, the MCP conformance baseline, and the SDK WASM, N-API, Node, and
+  # Browser jobs run.
   workflow_call:
     inputs:
       dev_gate:
@@ -43,7 +44,9 @@ jobs:
       matrix:
         include:
           - optimize: ReleaseSafe
-            test_timeout_seconds: 1500
+            # Passing runs take 950 to 1400 seconds, most of it compiling the
+            # test binary, so this limit catches a hang, not a slow runner.
+            test_timeout_seconds: 2100
     steps:
       - uses: actions/checkout@v4
 
@@ -54,8 +57,53 @@ jobs:
           version: "0.17.1"
           cache-key: ci-unit-${{ matrix.optimize }}
 
+
       - name: Check formatting
         run: zig fmt --check src/
+
+      # The zsh user profile tests in src/core/execution/command_runner.zig
+      # skip without /bin/zsh. They start interactive zsh with no terminal,
+      # where Ubuntu's global zshrc runs compinit, and on this runner compinit
+      # aborts and writes an error to stderr, so the job turns it off. The
+      # shell parity tests in src/core/shell_command/command_effect.zig use
+      # zsh too.
+      - name: Install zsh
+        run: |
+          command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
+          echo 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null
+
+      - name: Test
+        env:
+          TEST_TIMEOUT_SECONDS: ${{ matrix.test_timeout_seconds }}
+          # Ubuntu has sh, dash, and bash, and the step above adds zsh, so the
+          # shell parity tests fail here if any of them is missing.
+          FX_TEST_SHELL_PARITY_ALL_SHELLS: "1"
+        run: |
+          started_at=$SECONDS
+          trap 'printf "Unit tests elapsed: %ss\n" "$((SECONDS - started_at))"' EXIT
+          timeout "${TEST_TIMEOUT_SECONDS}s" zig build test -Doptimize=${{ matrix.optimize }} --summary all
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+
+  # Checks and model checks that need no fx binary. They run beside the unit
+  # tests, and Build & Test requires them.
+  checks:
+    name: Checks and models
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-checks
 
       - name: Validate PGSO corpus classification
         run: |
@@ -130,7 +178,7 @@ jobs:
         run: python3 -m scripts.check_cli_shape
 
       - name: Test CI and release scripts
-        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency
+        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill
 
       - name: Test benchmark scripts
         run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test
@@ -141,8 +189,47 @@ jobs:
       - name: Check fx for deprecated Zig declarations
         run: python3 .fx/skills/zig/scripts/check_deprecated.py src build.zig benchmarks tests
 
-      - name: Build
-        run: zig build -Doptimize=${{ matrix.optimize }}
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+  # Drivers that walk a built fx along its model. They use the binary that
+  # Build fx (ReleaseSafe) shares, and Build & Test requires them.
+  drivers:
+    name: Model drivers on the built fx
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
 
       - name: Walk fx ask turns along the empty-reply model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/agent_runtime/driver.ts --self-check
@@ -171,40 +258,12 @@ jobs:
       - name: Walk fx along the CLI hang-up model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/cli_hangup/
 
-      # The zsh user profile tests in src/core/execution/command_runner.zig
-      # skip without /bin/zsh. They start interactive zsh with no terminal,
-      # where Ubuntu's global zshrc runs compinit, and on this runner compinit
-      # aborts and writes an error to stderr, so the job turns it off. The
-      # shell parity tests in src/core/shell_command/command_effect.zig use
-      # zsh too.
-      - name: Install zsh
-        run: |
-          command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
-          echo 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null
-
-      - name: Test
-        env:
-          TEST_TIMEOUT_SECONDS: ${{ matrix.test_timeout_seconds }}
-          # Ubuntu has sh, dash, and bash, and the step above adds zsh, so the
-          # shell parity tests fail here if any of them is missing.
-          FX_TEST_SHELL_PARITY_ALL_SHELLS: "1"
-        run: |
-          started_at=$SECONDS
-          trap 'printf "Unit tests elapsed: %ss\n" "$((SECONDS - started_at))"' EXIT
-          timeout "${TEST_TIMEOUT_SECONDS}s" zig build test -Doptimize=${{ matrix.optimize }} --summary all
-
-      - name: Save Zig cache
-        uses: ./.github/actions/save-zig-cache
-        with:
-          cache-key: ${{ steps.zig.outputs.cache-key }}
-          cache-hit: ${{ steps.zig.outputs.cache-hit }}
-
   # The SDK jobs are part of this required check because Publish libfx relies
   # on them instead of rerunning the package qualification before publishing.
   zig:
     name: Build & Test
     if: ${{ always() && !inputs.dev_gate }}
-    needs: [zig_mode, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host, tla-transcript-window, tla-subagent, tla-managed-execution, tla-acp]
+    needs: [zig_mode, checks, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host, tla-transcript-window, tla-subagent, tla-managed-execution, tla-acp]
     runs-on: ubuntu-latest
     steps:
       - name: Require unit tests and every SDK job
@@ -212,7 +271,7 @@ jobs:
           RESULTS: ${{ toJSON(needs.*.result) }}
         run: |
           printf '%s\n' "$RESULTS"
-          jq -e 'length == 12 and all(.[]; . == "success")' <<<"$RESULTS"
+          jq -e 'length == 14 and all(.[]; . == "success")' <<<"$RESULTS"
 
   build:
     name: Build fx (ReleaseSafe)
@@ -452,6 +511,7 @@ jobs:
           node --experimental-wasm-jspi sdk/tests/test-durable.mjs memory wasm
           env LIBFX_TEST_HOOKS=1 node --experimental-wasm-jspi sdk/tests/test-durable.mjs memory wasm
           node --experimental-wasm-jspi sdk/tests/test-durable.mjs local wasm
+          node --experimental-wasm-jspi sdk/tests/test-agent-steering-tool.mjs wasm
           node --experimental-wasm-jspi sdk/tests/test-durable-provider-crash.mjs wasm
 
       - name: Type-check the TypeScript declarations
@@ -502,6 +562,7 @@ jobs:
           node sdk/tests/test-durable.mjs memory native
           env LIBFX_TEST_HOOKS=1 node sdk/tests/test-durable.mjs memory native
           node sdk/tests/test-durable.mjs local native
+          node sdk/tests/test-agent-steering-tool.mjs native
           node sdk/tests/test-durable.mjs world native
           node sdk/tests/test-durable-provider-crash.mjs native
           node sdk/tests/test-durable-core.mjs memory
@@ -1129,19 +1190,27 @@ jobs:
       matrix:
         shard:
           - index: 0
-            label: "1/4"
+            label: "1/8"
           - index: 1
-            label: "2/4"
+            label: "2/8"
           - index: 2
-            label: "3/4"
+            label: "3/8"
           - index: 3
-            label: "4/4"
+            label: "4/8"
+          - index: 4
+            label: "5/8"
+          - index: 5
+            label: "6/8"
+          - index: 6
+            label: "7/8"
+          - index: 7
+            label: "8/8"
     env:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
       FX_REQUIRE_TMUX: "1"
       SHARD_INDEX: ${{ matrix.shard.index }}
-      SHARD_COUNT: 4
+      SHARD_COUNT: 8
     steps:
       - uses: actions/checkout@v4
         with:

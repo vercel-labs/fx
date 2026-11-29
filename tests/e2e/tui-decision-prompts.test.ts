@@ -1926,8 +1926,11 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         "state=clear",
       ]);
       const encodedMessage = reports[2]!.split(":msg=")[1] ?? "";
-      expect(Buffer.from(encodedMessage, "base64").toString("utf8"))
-        .toContain("touch generic-preview-accepted.txt");
+      const message = Buffer.from(encodedMessage, "base64").toString("utf8");
+      expect(message).toContain("touch generic-preview-accepted.txt");
+      expect(message).toEndWith(
+        " [1] Yes [2] Yes, and don't ask again for this exact command [3] No",
+      );
     },
     TIMEOUT,
   );

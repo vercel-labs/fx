@@ -156,6 +156,7 @@ class DetectMacosNeedTests(unittest.TestCase):
             "scripts/smoke-binary.sh",
             "tests/e2e/ci-run-files.sh",
             "tests/e2e/ci-shards.ts",
+            "tests/e2e/macos-shard-weights.json",
         ):
             with self.subTest(path=path):
                 self.write(path, f"# {path}\n")

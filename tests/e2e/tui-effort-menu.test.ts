@@ -70,9 +70,11 @@ async function launch(options: {
   model?: string;
   width?: number;
   height?: number;
-  respond?: (body: string) => Response;
+  respond?: (body: string) => Response | Promise<Response>;
   /// Writes files into the workspace before fx starts, such as a skill.
   prepare?: (workspace: string) => void;
+  /// Command-line arguments for fx, such as `--instances 2`.
+  args?: string;
 } = {}): Promise<Shell> {
   const root = mkdtempSync(join(tmpdir(), "fx-effort-menu-"));
   roots.push(root);
@@ -92,6 +94,7 @@ async function launch(options: {
   const trace = join(root, "trace.log");
   const stderrPath = join(root, "stderr.log");
   const session = await TmuxSession.create({
+    cmd: options.args ? `${JSON.stringify(FX_BIN)} ${options.args}` : FX_BIN,
     cwd: workspace,
     stderrPath,
     isolated: true,
@@ -1094,4 +1097,220 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   await session.sendKeys("C-u");
   await quit(current);
   expect(readFileSync(current.trace, "utf8")).toContain("menu closed and its query cleared reason=failed_prompt_restored menu=help query_bytes=0");
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("in the agent list, Space after a model name switches no model", async () => {
+  const current = await launch();
+  const { session } = current;
+  await session.sendText("/agents");
+  await session.waitForText("Agents ", 5_000);
+  await session.sendLiteral(`/model ${PLAIN_MODEL}`);
+  await session.waitForPane((pane) => pane.includes(`┃ /model ${PLAIN_MODEL}`), 5_000);
+  await session.sendLiteral(" x");
+  await session.waitForPane((pane) => pane.includes(`┃ /model ${PLAIN_MODEL} x`) && pane.includes("Agents "), 5_000);
+  // The first Esc clears the search, the second closes the list.
+  await session.sendKeys("Escape");
+  await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
+  await session.sendKeys("Escape");
+  await session.waitForPane((pane) => !pane.includes("Agents "), 5_000);
+  const pane = await session.capturePane();
+  expect(pane).not.toContain("Switched to");
+  expect(pane).toMatch(/^auto · thinker/m);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("in the agent list, a typed $skill opens no skill list, so none shows once the list closes", async () => {
+  const current = await launch({
+    prepare: (workspace) => {
+      const dir = join(workspace, ".agents", "skills", "demo");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "SKILL.md"), "---\nname: demo\ndescription: A skill for the menu test\n---\n\nbody\n");
+    },
+  });
+  const { session } = current;
+  await session.sendText("/agents");
+  await session.waitForText("Agents ", 5_000);
+  await session.sendLiteral("$demo");
+  await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ \$demo$/m.test(pane), 5_000);
+  await session.sendKeys("Escape");
+  await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
+  await session.sendKeys("Escape");
+  await session.waitForPane((pane) => !pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
+  expect(await session.capturePane()).not.toContain("Skills ");
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the open agent list instead of becoming its search", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let attempts = 0;
+  const current = await launch({
+    respond: (body) => {
+      if (!body.includes("first question")) return fakeGatewayFinalText("ANSWER");
+      attempts += 1;
+      // A dropped stream, which fx resends, then a reply no retry can fix.
+      if (attempts === 1) return held.then(() => new Response("", { headers: { "content-type": "text/event-stream" } }));
+      return new Response(`data: ${"[".repeat(300)}${"]".repeat(300)}\n\n`, { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  const { session } = current;
+  await session.sendText("first question");
+  await session.waitForText("Thinking", 10_000);
+  await session.sendText("/agents");
+  await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
+  release();
+  await session.waitForPane((pane) => /^┃ first question$/m.test(pane) && !pane.includes("Agents "), 20_000);
+  expect(attempts).toBe(2);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await session.sendKeys("C-u");
+  await quit(current);
+}, TIMEOUT);
+
+function outOfCredits(): Response {
+  return new Response(JSON.stringify({
+    error: { code: "credit_card_required", message: "Buy credits to use AI Gateway." },
+  }), { status: 402, headers: { "content-type": "application/json" } });
+}
+
+/// Sends `prompt`, types `draft` while its turn runs, then lets the turn run
+/// out of credits once `release` is called and picks the card's "Switch to
+/// another model", which lends the composer to the model picker.
+async function openCardModelPicker(session: TmuxSession, prompt: string, draft: string, release: () => void): Promise<void> {
+  await session.sendText(prompt);
+  await session.waitForText("Thinking", 10_000);
+  await session.sendLiteral(draft);
+  await session.waitForPane((pane) => pane.includes(`┃ ${draft}`), 5_000);
+  release();
+  const card = await session.waitForPane(
+    (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
+    20_000,
+  );
+  const digit = card.split("\n").find((line) => line.includes("Switch to another model"))?.match(/([1-9])/)?.[1];
+  expect(digit).toBeDefined();
+  await session.sendKeys(digit!);
+  await session.waitForPane((pane) => /^┃ \/model *$/m.test(pane), 10_000);
+}
+
+test.skipIf(!tmuxAvailable())("Ctrl+X over a card's model picker gives the draft back, so it is in the composer when the agent list closes", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const current = await launch({
+    args: "--instances 2",
+    respond: (body) => body.includes("quota question") ? held.then(outOfCredits) : fakeGatewayFinalText("ANSWER"),
+  });
+  const { session } = current;
+  await openCardModelPicker(session, "quota question", "KEEP MY DRAFT", release);
+  await session.sendKeys("C-x");
+  // The list's search box starts empty and lists both instances.
+  await session.waitForPane((pane) => pane.includes("Agents 2") && /^┃ *$/m.test(pane), 5_000);
+  await session.sendKeys("Escape");
+  await session.waitForPane((pane) => !pane.includes("Agents ") && /^┃ KEEP MY DRAFT$/m.test(pane), 5_000);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("Enter on a pasted /model <id> <effort> in a card's model picker switches the model and gives the draft back", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let attempts = 0;
+  const current = await launch({
+    respond: (body) => {
+      if (!body.includes("quota question")) return fakeGatewayFinalText("ANSWER");
+      attempts += 1;
+      // The first attempt runs out of credits; the one the switch resends
+      // is answered.
+      return attempts === 1 ? held.then(outOfCredits) : fakeGatewayFinalText("ANSWER");
+    },
+  });
+  const { session } = current;
+  await openCardModelPicker(session, "quota question", "KEEP MY DRAFT", release);
+  await session.pasteText(`${MODEL} high`);
+  await session.waitForPane((pane) => pane.includes(`┃ /model ${MODEL} high`), 5_000);
+  await session.sendKeys("Enter");
+  await session.waitForPane((pane) => pane.includes(`Switched to ${MODEL}`) && /^┃ KEEP MY DRAFT$/m.test(pane), 10_000);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+}, TIMEOUT);
+
+/// The menus whose query box is the composer, each with the command that
+/// opens it and what shows while it is open. `/effort` and `/usage` have
+/// their own tests.
+const COMPOSER_MENUS: { menu: string; open: string; shown: (pane: string) => boolean }[] = [
+  { menu: "help", open: "/help", shown: (pane) => pane.includes("Commands ") },
+  { menu: "settings", open: "/settings", shown: (pane) => pane.includes("←→ change") },
+  { menu: "model", open: "/model", shown: (pane) => pane.includes("Models ") },
+  { menu: "skills", open: "/skills", shown: (pane) => pane.includes("Skills ") },
+  { menu: "sessions", open: "/resume", shown: (pane) => pane.includes("Sessions") },
+  { menu: "mcp", open: "/mcp", shown: (pane) => pane.includes("MCP servers") },
+];
+
+/// A demo skill for `/skills`, and a project MCP server for `/mcp` that
+/// waits for approval, so it never starts.
+function prepareComposerMenus(workspace: string): void {
+  const dir = join(workspace, ".agents", "skills", "demo");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "SKILL.md"), "---\nname: demo\ndescription: A skill for the menu test\n---\n\nbody\n");
+  writeFileSync(join(workspace, ".mcp.json"), JSON.stringify({ mcpServers: { proj: { command: "node", args: ["proj.js"] } } }));
+}
+
+test.skipIf(!tmuxAvailable())("Ctrl+C closes each menu that borrows the composer and clears its query, and a later Ctrl+C still arms the exit", async () => {
+  const current = await launch({ prepare: prepareComposerMenus });
+  const { session } = current;
+  // A saved turn gives /resume a session to list.
+  await session.sendText("hello");
+  await session.waitForText("ANSWER", 10_000);
+  await session.waitForComposer(10_000);
+  for (const { menu, open, shown } of COMPOSER_MENUS) {
+    await session.sendText(open);
+    await session.waitForPane(shown, 10_000);
+    await session.sendLiteral("zq");
+    await session.waitForPane((pane) => shown(pane) && /^┃ zq$/m.test(pane), 5_000);
+    await session.sendKeys("C-c");
+    try {
+      await session.waitForPane((pane) => !shown(pane) && /^┃ *$/m.test(pane), 5_000);
+    } catch (error) {
+      throw new Error(`Ctrl+C left the ${menu} menu open:\n${await session.capturePane()}`, { cause: error });
+    }
+    expect(await session.capturePane()).not.toContain("press ctrl+c again to exit");
+    expect(session.isAlive()).toBe(true);
+  }
+  // With no menu open, Ctrl+C arms the exit as before, and Ctrl+D on the
+  // empty composer exits.
+  await session.sendKeys("C-c");
+  await session.waitForText("press ctrl+c again to exit", 5_000);
+  await session.sendKeys("C-d");
+  expect(await session.waitForSessionEnd(10_000)).toBe(true);
+  current.gateway.stop();
+  shell = null;
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  const trace = readFileSync(current.trace, "utf8");
+  for (const { menu } of COMPOSER_MENUS) {
+    expect(trace).toContain(`menu closed and its query cleared reason=ctrl_c menu=${menu} query_bytes=2`);
+  }
+  expect(trace).not.toContain("draft cleared reason=ctrl_c");
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("Ctrl+D on an empty query closes each menu that borrows the composer instead of exiting fx", async () => {
+  const current = await launch({ prepare: prepareComposerMenus });
+  const { session } = current;
+  await session.sendText("hello");
+  await session.waitForText("ANSWER", 10_000);
+  await session.waitForComposer(10_000);
+  for (const { menu, open, shown } of COMPOSER_MENUS) {
+    await session.sendText(open);
+    await session.waitForPane(shown, 10_000);
+    await session.sendKeys("C-d");
+    try {
+      await session.waitForPane((pane) => !shown(pane) && /^┃ *$/m.test(pane), 5_000);
+    } catch (error) {
+      throw new Error(`Ctrl+D did not close the ${menu} menu (alive=${session.isAlive()}):\n${await session.capturePane()}`, { cause: error });
+    }
+    expect(session.isAlive()).toBe(true);
+  }
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+  const trace = readFileSync(current.trace, "utf8");
+  for (const { menu } of COMPOSER_MENUS) {
+    expect(trace).toContain(`menu closed and its query cleared reason=ctrl_d menu=${menu} query_bytes=0`);
+  }
 }, TIMEOUT);

@@ -512,6 +512,11 @@ var test_load_wait_cancelled: std.Io.Event = .unset;
 /// How long a test waits for `CapabilityResolver.loadWithin` to wait, or for
 /// its wait to be cancelled, before it fails.
 const test_load_wait_limit_ms: i64 = 3_000;
+/// How long a `GatedCatalog` fetch waits for its release before it fails.
+/// Longer than every test wait, so the test's own check fails first; it only
+/// keeps a catalog that is never released from hanging the thread that joins
+/// its load.
+const gated_catalog_hold_limit_ms: i64 = 2 * test_load_wait_limit_ms;
 
 /// Waits until `load` ended, for at most `test_load_wait_limit_ms`. Returns
 /// whether it ended.
@@ -1044,11 +1049,16 @@ const GatedCatalog = struct {
         if (std.mem.eql(u8, input.access.authorizationCredential() orelse "", "test-key")) {
             self.saw_credential.store(true, .seq_cst);
         }
+        const zio = io_mod.getIo();
+        const started = std.Io.Clock.Timestamp.now(zio, .awake);
         while (!self.released.load(.seq_cst)) {
             if (self.honors_cancel) if (input.cancel_flag) |flag| if (flag.load(.seq_cst)) {
                 self.saw_cancel.store(true, .seq_cst);
                 return .{ .failure = .{ .category = .cancellation } };
             };
+            if (started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds() >= gated_catalog_hold_limit_ms) {
+                return .{ .failure = .{ .category = .runtime } };
+            }
             io_mod.sleep(std.time.ns_per_ms);
         }
         var ready = FakeCatalog{ .outcome = .ready };
@@ -1081,6 +1091,10 @@ test "a first catalog load that never connects answers from the fallback after i
     const alloc = std.testing.allocator;
     var gated: GatedCatalog = .{};
     var resolver: CapabilityResolver = .{};
+    // Frees the resolver, and joins its load, when a check fails before the
+    // test frees it below. `deinit` may run only once.
+    var resolver_freed = false;
+    errdefer if (!resolver_freed) resolver.deinit(alloc);
     const input = model_catalog.FetchInput{
         .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team_123"),
         .endpoint = "/v1/models",
@@ -1100,6 +1114,7 @@ test "a first catalog load that never connects answers from the fallback after i
     try std.testing.expect(resolver.catalogEntries() == null);
 
     resolver.deinit(alloc);
+    resolver_freed = true;
     try std.testing.expectEqual(@as(usize, 1), gated.calls.load(.seq_cst));
     try std.testing.expect(gated.saw_credential.load(.seq_cst));
     try std.testing.expect(gated.saw_cancel.load(.seq_cst));
@@ -1140,6 +1155,10 @@ test "a catalog that answers after its wait ended is freed, not adopted" {
     const alloc = std.testing.allocator;
     var gated: GatedCatalog = .{ .honors_cancel = false };
     var resolver: CapabilityResolver = .{};
+    // Frees the resolver, and joins its load, when a check fails before the
+    // test frees it below. `deinit` may run only once.
+    var resolver_freed = false;
+    errdefer if (!resolver_freed) resolver.deinit(alloc);
     const input = model_catalog.FetchInput{ .endpoint = "/v1/models" };
 
     _ = try resolver.resolveWithin(alloc, gated.provider(), input, "provider/model", .{}, 20);
@@ -1152,6 +1171,7 @@ test "a catalog that answers after its wait ended is freed, not adopted" {
     try std.testing.expect(resolver.catalogEntries() == null);
     // The testing allocator fails the test if the late catalog leaks.
     resolver.deinit(alloc);
+    resolver_freed = true;
     try std.testing.expectEqual(@as(usize, 1), gated.calls.load(.seq_cst));
 }
 
@@ -1303,6 +1323,10 @@ test "a due catalog refresh that never connects keeps the catalog after its wait
     const alloc = std.testing.allocator;
     var gated: GatedCatalog = .{};
     var resolver: CapabilityResolver = .{};
+    // Frees the resolver, and joins its load, when a check fails before the
+    // test frees it below. `deinit` may run only once.
+    var resolver_freed = false;
+    errdefer if (!resolver_freed) resolver.deinit(alloc);
     const provider = try loadRefreshableCatalogForTest(alloc, &resolver, &gated);
     gated.connects = false;
 
@@ -1314,6 +1338,7 @@ test "a due catalog refresh that never connects keeps the catalog after its wait
     // The refresh given up on counts as this interval's attempt.
     try resolver.refreshWithin(alloc, provider, .{ .endpoint = "/v1/models" }, 60_000);
     resolver.deinit(alloc);
+    resolver_freed = true;
     try std.testing.expectEqual(@as(usize, 2), gated.calls.load(.seq_cst));
     try std.testing.expect(gated.saw_cancel.load(.seq_cst));
 }

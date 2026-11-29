@@ -1153,6 +1153,28 @@ pub fn appendFrozenFileMutationGrants(
     }
 }
 
+pub fn appendOnceFileMutationExecutionGrants(
+    arena: Allocator,
+    grants: *std.ArrayList(PermissionGrant),
+    file_auth: file_mutation_contract.FileExecutionAuthorization,
+    shell_epoch: u64,
+) !void {
+    const once_grants: []const PermissionGrant = if (file_auth.read_disclosure_required and
+        file_auth.approval_intent == .equality_disclosure)
+    blk: {
+        if (file_auth.approved_once_grants.len > 0) break :blk file_auth.approved_once_grants;
+        break :blk try tooling_tool_admission.exactTargetReadGrants(
+            arena,
+            file_auth.policy_targets,
+            shell_epoch,
+        );
+    } else if (file_auth.grant_offer) |offer|
+        offer.grants
+    else
+        return;
+    try appendFrozenFileMutationGrants(arena, grants, once_grants);
+}
+
 fn propagateGrant(hooks: *const AgentRuntimeDeps, grant: PermissionGrant) !void {
     try hooks.propagate_grant(hooks.ctx, grant.tool_name, grant.target_path, grant.shell_epoch);
     try hooks.push_event(hooks.ctx, .{ .session_grant = .{

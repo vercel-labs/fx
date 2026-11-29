@@ -34,6 +34,7 @@ const interaction_state = @import("../../ui/footer/interaction_state.zig");
 const render_request = @import("../../ui/render_request.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const program_status = @import("../../ui/terminal/program_status.zig");
+const approval_ui = @import("../../ui/footer/approval_ui.zig");
 
 const WorkerEvent = worker_runtime.WorkerEvent;
 const HeadSegmentScan = worker_runtime.HeadSegmentScan;
@@ -1032,13 +1033,11 @@ pub fn Runtime(comptime App: type) type {
         fn reportProgramStatus(app: *App, agent: *AppAgent, busy: bool, compaction: compaction_activity.Snapshot) void {
             if (offScreen(app, agent)) return;
             app.program_status.noteCompaction(compaction);
+            var message: program_status.MessageBuilder = .{};
             const activity: program_status.Activity = if (agent.approval_prompt.isActive())
-                .{ .blocked = .{
-                    .kind = .permission,
-                    .message = if (agent.approval_prompt.request) |*request| request.view().label else "",
-                } }
+                .{ .blocked = .{ .kind = .permission, .message = permissionMessage(agent, &message) } }
             else if (agent.question_prompt.isActive())
-                .{ .blocked = .{ .kind = .question, .message = activeQuestionText(app, agent) } }
+                .{ .blocked = .{ .kind = .question, .message = questionMessage(agent, &message) } }
             else if (busy or screenSubagentsWorking(app))
                 .working
             else
@@ -1051,10 +1050,13 @@ pub fn Runtime(comptime App: type) type {
             app.writeProgramStatus(report);
         }
 
-        fn activeQuestionText(_: *const App, agent: *const AppAgent) []const u8 {
-            const projection = agent.question_prompt.projection() orelse return "";
-            const entry = projection.current_entry orelse return "";
-            return entry.question;
+        fn permissionMessage(agent: *const AppAgent, message: *program_status.MessageBuilder) []const u8 {
+            const owned = if (agent.approval_prompt.request) |*request| request else return "";
+            return approval_ui.programStatusMessage(owned.view(), message);
+        }
+
+        fn questionMessage(agent: *const AppAgent, message: *program_status.MessageBuilder) []const u8 {
+            return program_status.questionMessage(agent.question_prompt.projection() orelse return "", message);
         }
 
         /// A turn began with `author`'s prompt.
@@ -1682,7 +1684,7 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                         try handlers.error_text(handlers.ctx, notice);
                     },
-                    .restore_failed_prompt => |prompt| try restoreFailedPrompt(app, prompt),
+                    .restore_failed_prompt => |prompt| try restoreFailedPrompt(app, agent, prompt),
                 }
             }
 
@@ -1692,7 +1694,11 @@ pub fn Runtime(comptime App: type) type {
 
         /// Puts a failed prompt back into an empty composer. A draft typed
         /// while the turn retried stays, and the prompt is not restored.
-        fn restoreFailedPrompt(app: *App, prompt: []const u8) !void {
+        fn restoreFailedPrompt(app: *App, agent: *AppAgent, prompt: []const u8) !void {
+            // The composer and its menus belong to the agent on screen. A
+            // hidden agent's prompt goes back to the draft that agent keeps
+            // until it is on screen again.
+            if (offScreen(app, agent)) return restoreHiddenFailedPrompt(app, agent, prompt);
             if (giveBackBorrowedComposer(app)) app.shell.render_requests.request(.footer);
             if (app.input_runtime.edit_state.input.items.len > 0) {
                 debug_trace.logf("worker", "event=restore_failed_prompt_skipped reason=composer_occupied", .{});
@@ -1700,6 +1706,22 @@ pub fn Runtime(comptime App: type) type {
             }
             try app.input_runtime.textReplacementState().replace(app.alloc, prompt);
             app.shell.render_requests.request(.footer);
+        }
+
+        /// Puts a hidden agent's failed prompt into the draft it keeps off
+        /// screen, unless that draft already holds something.
+        fn restoreHiddenFailedPrompt(app: *App, agent: *AppAgent, prompt: []const u8) !void {
+            if (comptime !@hasField(App, "agent_on_screen")) return;
+            const draft = app_agents_runtime.Runtime(App).hiddenDraftOf(app, agent) orelse {
+                debug_trace.logf("input", "event=restore_failed_prompt_skipped reason=no_hidden_draft", .{});
+                return;
+            };
+            if (draft.holdsInput()) {
+                debug_trace.logf("input", "event=restore_failed_prompt_skipped reason=hidden_draft_occupied prompt_bytes={d}", .{prompt.len});
+                return;
+            }
+            try draft.fillEmpty(app.alloc, prompt);
+            debug_trace.logf("input", "event=restore_failed_prompt_kept_with_hidden_agent prompt_bytes={d}", .{prompt.len});
         }
 
         /// Closes every menu that holds the composer as its query, as Esc
@@ -1752,6 +1774,21 @@ pub fn Runtime(comptime App: type) type {
                 app.input_runtime.inputResetState().clearCurrent(app.alloc);
                 pasted_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
                 closed = true;
+            }
+            // The agent list gives its draft back as it closes.
+            if (comptime @hasDecl(App, "openAgentsMenu")) {
+                if (app_agents_runtime.Runtime(App).closeMenu(app)) closed = true;
+            }
+            if (app.input_runtime.card_model_picker_draft != null) {
+                debug_trace.logf("input", "card model picker closed and its query cleared reason=failed_prompt_restored query_bytes={d}", .{app.input_runtime.edit_state.input.items.len});
+                if (comptime @hasField(App, "model_choice_target")) app.model_choice_target = null;
+                app.input_runtime.inputResetState().clearCurrent(app.alloc);
+                pasted_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
+                _ = app.input_runtime.restoreModelPickerDraft(app.alloc);
+                closed = true;
+            }
+            if (app.input_runtime.model_picker_draft != null) {
+                debug_trace.logf("input", "model picker closed and its query cleared reason=failed_prompt_restored query_bytes={d}", .{app.input_runtime.edit_state.input.items.len});
             }
             if (app.input_runtime.restoreShortcutModelPickerDraft(app.alloc)) closed = true;
             return closed;
@@ -2281,16 +2318,30 @@ const FakeApprovalPrompt = struct {
     }
 };
 
+const question_prompt = @import("../agent/question_prompt.zig");
+
 const FakeQuestionPrompt = struct {
     active: bool = false,
     activate_on_sync: bool = true,
     sync_count: usize = 0,
     clear_count: usize = 0,
     question: []const u8 = "",
+    options: []const question_prompt.OwnedQuestionOption = &.{},
+    entry_count: usize = 1,
 
-    fn projection(self: *const FakeQuestionPrompt) ?struct { current_entry: ?struct { question: []const u8 } } {
+    fn projection(self: *const FakeQuestionPrompt) ?question_prompt.Projection {
         if (!self.active) return null;
-        return .{ .current_entry = .{ .question = self.question } };
+        return .{
+            .current_entry = .{
+                .question = self.question,
+                .options = self.options,
+                .choice_index = 0,
+                .freeform_buffer = "",
+                .freeform_cursor = 0,
+            },
+            .current_index = 0,
+            .entry_count = self.entry_count,
+        };
     }
 
     fn syncFrom(self: *FakeQuestionPrompt, alloc: std.mem.Allocator, entries: anytype) !void {
@@ -2665,15 +2716,22 @@ test "core.app_worker_runtime program status follows decision prompts to the tur
     try tickNoop(&app);
     try expectProgramStatusReports(
         &app,
-        "\x1b]7501;state=blocked:kind=permission:app=fx:msg=c2hlbGwucnVuIGdpdCBwdXNo\x1b\\",
+        // shell.run git push [1] Yes [2] Yes, and don't ask again for this exact command [3] No
+        "\x1b]7501;state=blocked:kind=permission:app=fx:msg=c2hlbGwucnVuIGdpdCBwdXNoIFsxXSBZZXMgWzJdIFllcywgYW5kIGRvbid0IGFzayBhZ2FpbiBmb3IgdGhpcyBleGFjdCBjb21tYW5kIFszXSBObw==\x1b\\",
     );
 
     app.agent().worker.pending_permission_request = null;
     app.agent().worker.pending_question = true;
     app.agent().question_prompt.question = "Which branch?";
+    app.agent().question_prompt.options = &.{
+        .{ .label = "main" },
+        .{ .label = question_prompt.freeform_option_label, .is_freeform_slot = true },
+    };
+    app.agent().question_prompt.entry_count = 2;
     try app.agent().worker.pushEvent(std.heap.c_allocator, .question_requested);
     try tickNoop(&app);
-    try expectProgramStatusReports(&app, "\x1b]7501;state=blocked:kind=question:app=fx:msg=V2hpY2ggYnJhbmNoPw==\x1b\\");
+    // Q1 of 2: Which branch? [1] main [2] Other (free text)
+    try expectProgramStatusReports(&app, "\x1b]7501;state=blocked:kind=question:app=fx:msg=UTEgb2YgMjogV2hpY2ggYnJhbmNoPyBbMV0gbWFpbiBbMl0gT3RoZXIgKGZyZWUgdGV4dCk=\x1b\\");
 
     app.agent().worker.pending_question = false;
     try tickNoop(&app);
@@ -2730,7 +2788,7 @@ test "core.app_worker_runtime program status follows decision prompts to the tur
     try tickNoop(&app);
     try expectProgramStatusReports(
         &app,
-        "\x1b]7501;state=blocked:kind=permission:app=fx:msg=UmVtZW1iZXIgYWxsb3cgZm9yIHRoaXMgc2F2ZWQgc2Vzc2lvbg==\x1b\\" ++
+        "\x1b]7501;state=blocked:kind=permission:app=fx:msg=UmVtZW1iZXIgYWxsb3cgZm9yIHRoaXMgc2F2ZWQgc2Vzc2lvbiBbMV0gWWVzIFsyXSBZZXMsIGFuZCBkb24ndCBhc2sgYWdhaW4gZm9yIHRoaXMgcmVxdWVzdCBbM10gTm8=\x1b\\" ++
             "\x1b]7501;state=idle:app=fx\x1b\\",
     );
 }
@@ -3179,6 +3237,26 @@ test "core.app_worker_runtime a failed prompt that closes the /effort menu over 
     try std.testing.expect(!app.input_runtime.effort_menu.active);
     try std.testing.expectEqualStrings("my draft", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+}
+
+test "core.app_worker_runtime a failed prompt over a card's model picker gives the set-aside draft back instead of being dropped" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "", "my draft" }) |draft| {
+        var app = FakeApp.init(alloc);
+        defer app.deinit();
+        try app.input_runtime.textReplacementState().replace(alloc, draft);
+        app.input_runtime.stashModelPickerDraft();
+        try app.input_runtime.textReplacementState().replace(alloc, "/model ");
+        app.shell.render_requests = .{};
+        try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("failed prompt") });
+
+        try tickNoop(&app);
+
+        try std.testing.expect(app.input_runtime.card_model_picker_draft == null);
+        const expected = if (draft.len == 0) "failed prompt" else draft;
+        try std.testing.expectEqualStrings(expected, app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+    }
 }
 
 test "core.app_worker_runtime a failed prompt closes the help and settings menus instead of filling their query" {
