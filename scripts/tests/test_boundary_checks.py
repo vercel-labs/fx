@@ -281,6 +281,14 @@ class SessionManagerBoundaryTests(unittest.TestCase):
                 result = self.tree.run(SESSION_MANAGER_CHECK)
                 self.assertEqual(0, result.returncode, result.stderr)
 
+    def test_the_check_stops_with_exit_2_when_it_sees_no_import_by_the_adapter(self) -> None:
+        # Without the adapter's own import, the check would pass on any tree
+        # whose imports of the module it no longer sees.
+        self.tree.write(ADAPTER, 'const std = @import("std");\n')
+        result = self.tree.run(SESSION_MANAGER_CHECK)
+        self.assertEqual(2, result.returncode, result.stderr)
+        self.assertIn(f"{ADAPTER} does not import the session manager", result.stderr)
+
     def test_the_check_stops_with_exit_2_when_the_import_list_fails(self) -> None:
         os.symlink(self.tree.root / "src/ui/render.zig", self.tree.root / "src/core/app/link.zig")
         result = self.tree.run(SESSION_MANAGER_CHECK)
