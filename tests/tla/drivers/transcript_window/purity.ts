@@ -18,7 +18,9 @@ export function impurities(path: string): string[] {
   const source = readFileSync(path, "utf8");
   const testsAt = source.indexOf("// Tests");
   const code = testsAt < 0 ? source : source.slice(0, testsAt);
-  const testsLine = code.split("\n").length;
+  // The line of `// Tests`, or the file's last line when it has none. An
+  // import before `// Tests` on its line is production code, so it counts.
+  const lastProductionLine = code.split("\n").length;
   const listed = Bun.spawnSync(["python3", IMPORTS_SCRIPT, basename(path)], { cwd: dirname(path), stdout: "pipe", stderr: "pipe" });
   if (listed.exitCode !== 0) throw new Error(`scripts/zig_imports.py exited ${listed.exitCode}: ${listed.stderr.toString().trim()}`);
   const imports = listed.stdout
@@ -26,7 +28,7 @@ export function impurities(path: string): string[] {
     .split("\n")
     .flatMap((line) => {
       const call = /^.+?:(\d+):@import\("(.*)"\)$/.exec(line);
-      return call && Number(call[1]) < testsLine && call[2] !== "std" ? [`@import("${call[2]}") at line ${call[1]}`] : [];
+      return call && Number(call[1]) <= lastProductionLine && call[2] !== "std" ? [`@import("${call[2]}") at line ${call[1]}`] : [];
     });
   return [...imports, ...IMPURE.filter((pattern) => pattern.test(code)).map(String)];
 }
