@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import posixpath
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,18 @@ from scripts.import_graph import graph, import_targets, is_cli, module_of
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+# Every module with a front door today, and its door. FrontDoorOnly in
+# tests/tla/import_rules/ImportRules.tla sees only the modules the reader
+# reports, so a change to the reader's list must change this one too.
+FRONT_DOORS = {
+    "src/core/agents": "agents.zig",
+    "src/core/compactor": "compactor.zig",
+    "src/core/indexer": "indexer.zig",
+    "src/core/recovery": "recovery.zig",
+    "src/core/session_manager": "api.zig",
+    "src/core/workspace_trust": "workspace_trust.zig",
+}
 
 
 def write_tree(root: pathlib.Path, files: dict[str, str]) -> None:
@@ -134,6 +147,26 @@ class ImportGraphTests(unittest.TestCase):
         )
         self.assertEqual([], doors["src/core/recovery"]["violations"])
         self.assertEqual([], doors["src/core/recovery"]["files"])
+
+    def test_every_module_is_reached_only_through_its_door(self) -> None:
+        outside = "src/core/app/app.zig"
+        files = {outside: ""}
+        for folder, door in FRONT_DOORS.items():
+            files[f"{folder}/{door}"] = imports("inside.zig", "nested/deep.zig")
+            files[f"{folder}/inside.zig"] = ""
+            files[f"{folder}/nested/deep.zig"] = ""
+            files[outside] += imports(
+                *(posixpath.relpath(f"{folder}/{name}", "src/core/app") for name in (door, "inside.zig", "nested/deep.zig"))
+            )
+        write_tree(self.root, files)
+        doors = graph(self.root)["doors"]
+        self.assertEqual(set(FRONT_DOORS), set(doors))
+        for folder, door in FRONT_DOORS.items():
+            with self.subTest(module=folder):
+                inner = [f"{folder}/inside.zig", f"{folder}/nested/deep.zig"]
+                self.assertEqual(f"{folder}/{door}", doors[folder]["door"])
+                self.assertEqual(sorted([f"{folder}/{door}", *inner]), doors[folder]["files"])
+                self.assertEqual([[outside, path] for path in inner], doors[folder]["violations"])
 
     def test_prints_one_json_document_with_six_keys(self) -> None:
         write_tree(self.root, {"src/napi_core_main.zig": imports("ui/x.zig"), "src/ui/x.zig": ""})
