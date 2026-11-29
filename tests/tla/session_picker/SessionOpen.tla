@@ -17,6 +17,15 @@
 (* app state (tool registry, labels) the UI thread changes. Mode          *)
 (* "design-b" is the design: replay in slices on the UI thread, every      *)
 (* slow step that touches no app state on the worker.                      *)
+(*                                                                         *)
+(* The worker never writes the screen: what a conversion says goes to its  *)
+(* task and shows in the opened session at the install. A theme change    *)
+(* waits while a transcript is replayed or finalized, since the finalize   *)
+(* reads the theme. Teardown joins the worker before it frees the screen.  *)
+(* A failed open marks its own row only while that row is selected. With  *)
+(* the picker closed, another instance may show: this one is then hidden *)
+(* and never polled, so an open abandoned there holds the theme only while *)
+(* its finalize runs.                                                     *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -30,7 +39,12 @@ CONSTANTS
     BugSecondEnter,         \* Enter while an open runs starts another one
     BugEscFreesWorkerResult,\* Esc frees the result the worker still holds
     BugDropKeepsLock,       \* a dropped result is freed without closing it
-    BugPendingStartsEarly   \* a queued open takes the worker from an abandoned one
+    BugPendingStartsEarly,  \* a queued open takes the worker from an abandoned one
+    BugNoticeToShell,       \* a conversion's notice goes to the store's hook: the screen
+    BugThemeDuringFinalize, \* a theme change lands while the worker finalizes
+    BugShellFreedBeforeJoin,\* teardown frees the screen before the worker ends
+    BugFailOnSelection,     \* a failure marks whatever row is selected
+    BugHoldUntilPolled      \* an abandoned open holds the theme until a poll frees it
 
 None == "none"
 
@@ -49,13 +63,24 @@ VARIABLES
     oldOpen,     \* the session open before the picker (or the startup state)
     pickerOpen,
     quitting,
-    exited
+    exited,
+    sel,         \* the selected row
+    failMark,    \* <<row marked failed, row whose open failed>>, or <<None, None>>
+    workerRace,  \* the worker touched state the UI thread writes or frees
+    oldTold,     \* a conversion's notice reached the open session's transcript
+    shellFreed,  \* teardown freed the screen
+    hidden       \* another instance shows; this one is not polled
 
 vars == <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
-          installed, oldOpen, pickerOpen, quitting, exited>>
+          installed, oldOpen, pickerOpen, quitting, exited, sel, failMark,
+          workerRace, oldTold, shellFreed, hidden>>
+
+\* Variables only the new actions change, for the old actions' UNCHANGED.
+extra == <<sel, failMark, workerRace, oldTold, shellFreed, hidden>>
 
 Reqs == 1..MaxRequests
-NoTask == [stage |-> "none", req |-> 0, done |-> FALSE, abandoned |-> FALSE]
+NoTask == [stage |-> "none", req |-> 0, done |-> FALSE, abandoned |-> FALSE, told |-> FALSE]
+NoMark == <<None, None>>
 
 TypeOK ==
     /\ ui \in {"free", "busy"}
@@ -66,6 +91,12 @@ TypeOK ==
     /\ pending \in 0..MaxRequests
     /\ owner \in [Reqs -> {"none", "worker", "ui", "freed", "failed", "installed"}]
     /\ locks \in [Rows -> 0..3]
+    /\ sel \in Rows
+    /\ failMark \in ((Rows \cup {None}) \X (Rows \cup {None}))
+    /\ workerRace \in BOOLEAN
+    /\ oldTold \in BOOLEAN
+    /\ shellFreed \in BOOLEAN
+    /\ hidden \in BOOLEAN
 
 Init ==
     /\ ui = "free"
@@ -83,19 +114,28 @@ Init ==
     /\ pickerOpen = TRUE
     /\ quitting = FALSE
     /\ exited = FALSE
+    /\ sel \in Rows
+    /\ failMark = NoMark
+    /\ workerRace = FALSE
+    /\ oldTold = FALSE
+    /\ shellFreed = FALSE
+    /\ hidden = FALSE
 
 KeysTaken == ui = "free" /\ ~exited /\ ~quitting
 
-StartTask(r) == task' = [stage |-> "read", req |-> r, done |-> FALSE, abandoned |-> FALSE]
+StartTask(r) == task' = [stage |-> "read", req |-> r, done |-> FALSE, abandoned |-> FALSE, told |-> FALSE]
 
-(* Enter on a row. A second Enter while an open runs does nothing. *)
-Enter(row) ==
+(* Enter on the selected row. A second Enter while an open runs does     *)
+(* nothing.                                                               *)
+Enter ==
     /\ KeysTaken
+    /\ failMark' = NoMark
     /\ pickerOpen
     /\ installed = 0
     /\ nextReq <= MaxRequests
     /\ (phase = "idle" \/ BugSecondEnter)
-    /\ LET r == nextReq IN
+    /\ LET r == nextReq
+           row == sel IN
        /\ nextReq' = nextReq + 1
        /\ reqRow' = [reqRow EXCEPT ![r] = row]
        /\ req' = r
@@ -113,6 +153,16 @@ Enter(row) ==
                         THEN /\ StartTask(r) /\ pending' = pending
                         ELSE /\ pending' = r /\ UNCHANGED task
     /\ UNCHANGED <<owner, locks, cancelled, installed, oldOpen, pickerOpen, quitting, exited>>
+    /\ UNCHANGED <<sel, workerRace, oldTold, shellFreed, hidden>>
+
+(* Arrow keys move the selection, which clears a failure the row showed. *)
+Move ==
+    /\ KeysTaken
+    /\ pickerOpen
+    /\ \E row \in Rows \ {sel} : sel' = row
+    /\ failMark' = NoMark
+    /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
+                   installed, oldOpen, pickerOpen, quitting, exited, workerRace, oldTold, shellFreed, hidden>>
 
 (* Today's synchronous open, step by step on the UI thread. *)
 CurrentOpen ==
@@ -130,6 +180,7 @@ CurrentOpen ==
           /\ ui' = "free"
           /\ UNCHANGED locks
     /\ UNCHANGED <<req, reqRow, nextReq, task, pending, cancelled, installed, oldOpen, pickerOpen, quitting, exited>>
+    /\ UNCHANGED extra
 
 CurrentInstall ==
     /\ Mode = "current"
@@ -142,6 +193,7 @@ CurrentInstall ==
     /\ phase' = "idle"
     /\ ui' = "free"
     /\ UNCHANGED <<req, reqRow, nextReq, task, pending, locks, cancelled, quitting, exited>>
+    /\ UNCHANGED extra
 
 (* The worker's read: open (and convert), durable state, newest cycle.   *)
 (* It checks the cancel flag before it opens; once open, it finishes.     *)
@@ -161,6 +213,24 @@ WorkerRead ==
                  /\ owner' = [owner EXCEPT ![task.req] = "failed"]
                  /\ UNCHANGED locks
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, pending, cancelled, installed, oldOpen, pickerOpen, quitting, exited>>
+    /\ UNCHANGED extra
+
+(* A conversion says something as it runs, such as a file it left out, at *)
+(* most once per open: to the task, which the install shows in the opened *)
+(* session. Under BugNoticeToShell it goes to the store's hook, which     *)
+(* writes the screen: the open transcript, as the UI thread draws it, or  *)
+(* a freed one. Esc does not stop a conversion midway.                    *)
+WorkerNotice ==
+    /\ task.stage = "read"
+    /\ ~task.done
+    /\ ~task.told
+    /\ task' = [task EXCEPT !.told = TRUE]
+    /\ IF BugNoticeToShell
+         THEN /\ workerRace' = TRUE
+              /\ oldTold' = (oldTold \/ installed = 0)
+         ELSE UNCHANGED <<workerRace, oldTold>>
+    /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, pending, owner, locks, cancelled, installed,
+                   oldOpen, pickerOpen, quitting, exited, sel, failMark, shellFreed, hidden>>
 
 (* design-a's replay on the worker. *)
 WorkerReplay ==
@@ -169,12 +239,14 @@ WorkerReplay ==
     /\ ~task.done
     /\ task' = [task EXCEPT !.done = TRUE]
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, pending, owner, locks, cancelled, installed, oldOpen, pickerOpen, quitting, exited>>
+    /\ UNCHANGED extra
 
 WorkerFinalize ==
     /\ task.stage = "finalize"
     /\ ~task.done
     /\ task' = [task EXCEPT !.done = TRUE]
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, pending, owner, locks, cancelled, installed, oldOpen, pickerOpen, quitting, exited>>
+    /\ UNCHANGED extra
 
 Free(r) ==
     /\ owner' = [owner EXCEPT ![r] = "freed"]
@@ -191,6 +263,7 @@ NextTask ==
 (* The UI takes a finished task. *)
 PollTask ==
     /\ Mode # "current"
+    /\ ~hidden
     /\ task.stage # "none"
     /\ task.done
     /\ ~exited
@@ -198,28 +271,31 @@ PollTask ==
        IF (task.abandoned \/ r \in cancelled) /\ ~(BugInstallAfterCancel /\ owner[r] = "worker")
          THEN /\ (IF owner[r] = "worker" THEN Free(r) ELSE UNCHANGED <<owner, locks>>)
               /\ NextTask
-              /\ UNCHANGED <<phase, req, installed, oldOpen, pickerOpen>>
+              /\ UNCHANGED <<phase, req, installed, oldOpen, pickerOpen, failMark>>
          ELSE IF owner[r] # "worker"
            \* The open failed: the row says why, and the picker stays.
            THEN /\ NextTask
                 /\ phase' = "idle" /\ req' = 0
+                /\ failMark' = IF reqRow[r] = sel \/ BugFailOnSelection
+                                  THEN <<sel, reqRow[r]>>
+                                  ELSE NoMark   \* a notice names the session
                 /\ UNCHANGED <<owner, locks, installed, oldOpen, pickerOpen>>
            ELSE CASE task.stage = "read" ->
                        IF Mode = "design-a"
                          THEN /\ task' = [task EXCEPT !.stage = "replay", !.done = FALSE]
                               /\ phase' = "replaying"
                               /\ req' = r
-                              /\ UNCHANGED <<owner, locks, pending, installed, oldOpen, pickerOpen>>
+                              /\ UNCHANGED <<owner, locks, pending, installed, oldOpen, pickerOpen, failMark>>
                          ELSE /\ owner' = [owner EXCEPT ![r] = "ui"]
                               /\ task' = NoTask
                               /\ phase' = "replaying"
                               /\ req' = r
-                              /\ UNCHANGED <<locks, pending, installed, oldOpen, pickerOpen>>
+                              /\ UNCHANGED <<locks, pending, installed, oldOpen, pickerOpen, failMark>>
                   [] task.stage = "replay" ->
                        /\ task' = [task EXCEPT !.stage = "finalize", !.done = FALSE]
                        /\ phase' = "finalizing"
                        /\ req' = r
-                       /\ UNCHANGED <<owner, locks, pending, installed, oldOpen, pickerOpen>>
+                       /\ UNCHANGED <<owner, locks, pending, installed, oldOpen, pickerOpen, failMark>>
                   [] task.stage = "finalize" ->
                        \* The one atomic install: the old session closes here.
                        /\ owner' = [owner EXCEPT ![r] = "installed"]
@@ -229,8 +305,9 @@ PollTask ==
                        /\ task' = NoTask
                        /\ phase' = "idle"
                        /\ req' = 0
-                       /\ UNCHANGED <<locks, pending>>
+                       /\ UNCHANGED <<locks, pending, failMark>>
     /\ UNCHANGED <<ui, reqRow, nextReq, cancelled, quitting, exited>>
+    /\ UNCHANGED <<sel, workerRace, oldTold, shellFreed, hidden>>
 
 (* design-b: the UI replays a slice, and after the last one hands the    *)
 (* projection to the worker to finalize.                                  *)
@@ -243,9 +320,10 @@ ReplaySlice ==
     /\ owner[req] = "ui"
     /\ \/ UNCHANGED <<phase, task, owner>>      \* another slice to go
        \/ /\ phase' = "finalizing"
-          /\ task' = [stage |-> "finalize", req |-> req, done |-> FALSE, abandoned |-> FALSE]
+          /\ task' = [stage |-> "finalize", req |-> req, done |-> FALSE, abandoned |-> FALSE, told |-> FALSE]
           /\ owner' = [owner EXCEPT ![req] = "worker"]
     /\ UNCHANGED <<ui, req, reqRow, nextReq, pending, locks, cancelled, installed, oldOpen, pickerOpen, quitting, exited>>
+    /\ UNCHANGED extra
 
 (* Esc while a row opens: cancel it, keep the picker. *)
 CancelOpen ==
@@ -265,6 +343,7 @@ CancelOpen ==
            ELSE \* The UI holds the replay: free it now.
                 /\ Free(req) /\ UNCHANGED <<task, pending>>
     /\ UNCHANGED <<ui, reqRow, nextReq, installed, oldOpen, pickerOpen, quitting, exited>>
+    /\ UNCHANGED extra
 
 (* Esc with nothing opening closes the picker. *)
 ClosePicker ==
@@ -273,6 +352,7 @@ ClosePicker ==
     /\ phase = "idle"
     /\ pickerOpen' = FALSE
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled, installed, oldOpen, quitting, exited>>
+    /\ UNCHANGED extra
 
 (* Ctrl+C twice, or a signal: stop the open, then exit once the worker is *)
 (* done, freeing what it left.                                            *)
@@ -289,24 +369,75 @@ Quit ==
     /\ phase' = "idle"
     /\ req' = 0
     /\ UNCHANGED <<ui, reqRow, nextReq, installed, oldOpen, pickerOpen, exited>>
+    /\ UNCHANGED extra
+
+(* Teardown frees the screen once the worker ended: `finalizePersistence` *)
+(* joins the picker's open before `App.deinit` frees the shell.           *)
+FreeShell ==
+    /\ quitting
+    /\ ~shellFreed
+    /\ (task.stage = "none" \/ task.done \/ BugShellFreedBeforeJoin)
+    /\ shellFreed' = TRUE
+    /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
+                   installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, workerRace, oldTold, hidden>>
 
 Exit ==
     /\ quitting
     /\ ~exited
+    /\ shellFreed
     /\ (task.stage = "none" \/ task.done)
     /\ LET r == task.req IN
        IF task.stage # "none" /\ owner[r] = "worker" THEN Free(r) ELSE UNCHANGED <<owner, locks>>
     /\ task' = NoTask
     /\ exited' = TRUE
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, pending, cancelled, installed, oldOpen, pickerOpen, quitting>>
+    /\ UNCHANGED extra
+
+(* The terminal reports a new theme. It waits while the UI replays, or the *)
+(* worker finalizes, a transcript in the current theme                    *)
+(* (`SessionPickerOpen.holdsTheme`). Under BugThemeDuringFinalize it lands *)
+(* at once, as the finalize reads the theme.                              *)
+ThemeHeld ==
+    \/ phase \in {"replaying", "finalizing"}
+    \/ /\ task.stage \in {"replay", "finalize"}
+       \* An abandoned open never installs: once its worker ended, nothing
+       \* reads the theme for it.
+       /\ (BugHoldUntilPolled \/ ~(task.abandoned /\ task.done))
+ThemeChange ==
+    /\ ui = "free"
+    /\ ~exited
+    /\ (~ThemeHeld \/ BugThemeDuringFinalize)
+    /\ workerRace' = (workerRace \/ (task.stage = "finalize" /\ ~task.done))
+    /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
+                   installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, oldTold, shellFreed, hidden>>
+
+(* With the picker closed, the person shows another instance, and later  *)
+(* this one again.                                                        *)
+SwitchAway ==
+    /\ ui = "free"
+    /\ ~exited
+    /\ ~pickerOpen
+    /\ ~hidden
+    /\ hidden' = TRUE
+    /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
+                   installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, workerRace, oldTold, shellFreed>>
+
+SwitchBack ==
+    /\ ~exited
+    /\ hidden
+    /\ hidden' = FALSE
+    /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
+                   installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, workerRace, oldTold, shellFreed>>
 
 Next ==
-    \/ \E row \in Rows : Enter(row)
+    \/ Enter \/ Move
+    \/ SwitchAway \/ SwitchBack
     \/ CurrentOpen \/ CurrentInstall
-    \/ WorkerRead \/ WorkerReplay \/ WorkerFinalize
+    \/ WorkerRead \/ WorkerNotice \/ WorkerReplay \/ WorkerFinalize
     \/ PollTask \/ ReplaySlice
     \/ CancelOpen \/ ClosePicker
-    \/ Quit \/ Exit
+    \/ ThemeChange
+    \/ Quit \/ FreeShell \/ Exit
 
 Spec == Init /\ [][Next]_vars
 
@@ -319,7 +450,7 @@ FairSpec ==
     /\ Spec
     /\ WF_vars(CurrentOpen) /\ WF_vars(CurrentInstall)
     /\ WF_vars(WorkerRead) /\ WF_vars(WorkerReplay) /\ WF_vars(WorkerFinalize)
-    /\ WF_vars(PollTask) /\ WF_vars(ReplayLast) /\ WF_vars(Exit)
+    /\ WF_vars(PollTask) /\ WF_vars(ReplayLast) /\ WF_vars(FreeShell) /\ WF_vars(Exit)
 
 -----------------------------------------------------------------------------
 (* Rules. *)
@@ -327,8 +458,9 @@ FairSpec ==
 (* R2.1: the UI thread never does the slow steps, so keys and paints go on. *)
 UiNeverSlow == ui = "free"
 
-(* design-a's flaw: the replay reads app state the UI thread changes. *)
-NoWorkerReadsAppState == task.stage # "replay"
+(* design-a's flaw: the replay reads app state the UI thread changes. Nor *)
+(* does the worker write the screen, or read a theme a change rewrites.   *)
+NoWorkerReadsAppState == task.stage # "replay" /\ ~workerRace
 
 (* An open Esc, a picker close, or quit cancelled never installs. *)
 NoHalfOpen == installed # 0 => installed \notin cancelled
@@ -354,8 +486,15 @@ LocksOwned ==
     Quiet => \A row \in Rows :
         locks[row] = IF installed # 0 /\ reqRow[installed] = row THEN 1 ELSE 0
 
-(* The open session stays open until the one atomic install. *)
-OldKeptUntilInstall == (installed = 0) = oldOpen
+(* The open session stays open, its transcript as it was, until the one  *)
+(* atomic install.                                                        *)
+OldKeptUntilInstall == (installed = 0) = oldOpen /\ ~oldTold
+
+(* Teardown frees the screen only once the worker cannot touch it.       *)
+ShellOutlivesWorker == shellFreed => (task.stage = "none" \/ task.done)
+
+(* A failure marks the row whose open failed, never another one (R2.3). *)
+FailureOnItsRow == failMark[1] = failMark[2]
 
 (* No thread or lock outlives exit. *)
 ExitClean == exited => (task.stage = "none" /\ LocksOwned)
@@ -369,10 +508,17 @@ Rules ==
     /\ LocksOwned
     /\ OldKeptUntilInstall
     /\ ExitClean
+    /\ ShellOutlivesWorker
+    /\ FailureOnItsRow
 (* An open nobody cancels ends: installed, or failed with its reason   *)
 (* shown. And a cancelled one gives its lock back.                      *)
 OpensSettle ==
     \A r \in Reqs :
-        (reqRow[r] # None) ~> (installed = r \/ owner[r] \in {"failed", "freed"} \/ (r \in cancelled /\ owner[r] = "none"))
+        (reqRow[r] # None) ~> (installed = r \/ owner[r] \in {"failed", "freed"} \/ (r \in cancelled /\ owner[r] = "none")
+                               \* An open abandoned on a hidden instance is freed only once it
+                               \* shows again (FXC-2075).
+                               \/ hidden)
 LocksComeBack == <>[](Quiet \/ exited) => <>[]LocksOwned
+(* A hidden instance's abandoned open does not hold the theme for ever.  *)
+ThemeNotWedged == <>[]hidden => <>[]~ThemeHeld
 =============================================================================

@@ -105,11 +105,13 @@ const SurfaceFrameShell = struct {
     shadow_vt: ?*vt_emulator.Grid,
     committed_frame_layout: render_engine.frame_layout.CommittedLayoutSnapshot,
     history_reset_uses_ris: bool,
+    paste_events_enabled: bool,
 
     fn init(
         output: *transcript_runtime.TranscriptRuntime,
         invalidation_owner: *transcript_runtime.TranscriptRuntime,
         committed_frame_layout: render_engine.frame_layout.CommittedLayoutSnapshot,
+        paste_events_enabled: bool,
     ) SurfaceFrameShell {
         return .{
             .output = output,
@@ -117,6 +119,7 @@ const SurfaceFrameShell = struct {
             .shadow_vt = output.shadow_vt,
             .committed_frame_layout = committed_frame_layout,
             .history_reset_uses_ris = output.history_reset_uses_ris,
+            .paste_events_enabled = paste_events_enabled,
         };
     }
 
@@ -232,7 +235,7 @@ fn buildPendingCardProjection(
     const pending = agents.screenAgentOf(app).submission.pending orelse return null;
     switch (pending.phase) {
         .awaiting_frame, .awaiting_adoption => {},
-        .adopted, .awaiting_auth, .queued => return null,
+        .adopted, .awaiting_auth, .awaiting_hook_check, .queued => return null,
     }
 
     const spans = pending.draft.skill_display_spans;
@@ -291,7 +294,8 @@ fn buildPendingCardProjection(
 fn pendingPromptActivityVisible(app: anytype) bool {
     if (comptime !agents.hasAgentField(@TypeOf(app.*), "submission")) return false;
     const pending = agents.screenAgentOf(app).submission.pending orelse return false;
-    return pending.phase != .awaiting_auth;
+    // A held prompt shows its own state: the credential or the hook check's working line.
+    return pending.phase != .awaiting_auth and pending.phase != .awaiting_hook_check;
 }
 
 fn buildPendingSteeringCardProjection(
@@ -528,8 +532,12 @@ pub fn Runtime(comptime App: type) type {
             var resolved_target: ?shared_theme.Theme = null;
             if (shared_theme.sourceName() orelse ui_render.explicitThemeName()) |name| {
                 // Custom themes re-resolve on live flips: sibling swap or
-                // builtin fallback, same rule as startup.
-                resolved_target = shared_theme.resolveNamed(app.alloc, name, light, .{ .truecolor = ui_render.truecolorIsEnabled() }) catch |err| blk: {
+                // builtin fallback, same rule as startup, keeping the mod pin
+                // taken at startup so mid-session updates never mix versions.
+                resolved_target = (if (comptime @hasField(App, "theme_source"))
+                    app.theme_source.resolveNamed(app.alloc, name, light, .{ .truecolor = ui_render.truecolorIsEnabled() })
+                else
+                    shared_theme.resolveNamed(app.alloc, name, light, .{ .truecolor = ui_render.truecolorIsEnabled() })) catch |err| blk: {
                     debug_trace.logf("theme", "live_theme_resolve_failed name={s} err={s}", .{ name, @errorName(err) });
                     break :blk null;
                 };
@@ -931,6 +939,8 @@ pub fn Runtime(comptime App: type) type {
                 .subagent_wait = subagent_wait.label,
                 .subagent_wait_since_ms = subagent_wait.since_ms,
                 .mcp_status = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusText() else "",
+                .hook_status = if (comptime @hasField(App, "hook_job")) app.hook_job.statusText() else "",
+                .gate_status = if (comptime @hasField(App, "hook_gate")) app.hook_gate.statusText() else "",
                 .danger_status = if (yolo_warning_active)
                     app_permission_runtime.yolo_warning_text
                 else
@@ -1873,10 +1883,15 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
             }
+            const paste_events_enabled = if (comptime @hasField(App, "terminal_input_runtime"))
+                app.terminal_input_runtime.paste_events_enabled
+            else
+                true;
             var frame_shell = SurfaceFrameShell.init(
                 &app.shell,
                 presentation_shell,
                 active_committed_layout,
+                paste_events_enabled,
             );
             const result = try render_engine.frame_builder.buildAndFlushFrame(
                 app.alloc,

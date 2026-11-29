@@ -1186,29 +1186,18 @@ const StreamTraceEntry = union(enum) {
     turn_phase: types.TurnPhase,
 };
 
-const ansi_span_fixture_env = "FX_TEST_C04_STREAM_ANSI_OSC8_FIXTURE";
-const ansi_span_test_name = "streamed presentation preserves ANSI OSC 8 code fence and table spans";
-
-fn ansi_span_fixture_enabled() bool {
-    const value = std.process.Environ.getAlloc(
-        std.testing.environ,
-        std.testing.allocator,
-        ansi_span_fixture_env,
-    ) catch return false;
-    defer std.testing.allocator.free(value);
-    return std.mem.eql(u8, value, "1");
-}
-
 fn assert_frozen_ansi_span_fixture() !void {
     const alloc = std.testing.allocator;
     var capture = StreamCapture{};
     defer capture.deinit(alloc);
     var hook_set = capture.hooks();
+    var local_link_ids: u32 = 1;
     var stream_ctx = StreamChunkContext{
         .hooks = &hook_set,
         .semantic_presentation = null,
         .turn_id = 1,
         .alloc = alloc,
+        .markdown = .{ .link_ids = &local_link_ids },
     };
     defer stream_ctx.deinit();
 
@@ -1624,56 +1613,7 @@ test "streamed definition list retains source and clears before a tool" {
 }
 
 test "streamed presentation preserves ANSI OSC 8 code fence and table spans" {
-    if (ansi_span_fixture_enabled()) return assert_frozen_ansi_span_fixture();
-
-    const alloc = std.testing.allocator;
-    var environ = try std.process.Environ.createMap(std.testing.environ, alloc);
-    defer environ.deinit();
-    try environ.put(ansi_span_fixture_env, "1");
-
-    // The fixture reaches the shell tool, which imports the `test_paths`
-    // module that `zig build test` generates, so the nested compile needs the
-    // same module.
-    const test_paths = @import("test_paths");
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const test_paths_source = try alloc.print(
-        "pub const product_exe: []const u8 = \"{f}\";\npub const source_root: []const u8 = \"{f}\";\n",
-        .{ std.zig.fmtString(test_paths.product_exe), std.zig.fmtString(test_paths.source_root) },
-    );
-    defer alloc.free(test_paths_source);
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "test_paths.zig", .data = test_paths_source });
-    const test_paths_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "test_paths.zig");
-    defer alloc.free(test_paths_path);
-    const test_paths_module = try alloc.print("-Mtest_paths={s}", .{test_paths_path});
-    defer alloc.free(test_paths_module);
-
-    // `debug_trace.zig` reads `trace_log` from `build_options`, and the
-    // settings loader reads `libfx`; the nested compile is a native fx build
-    // with the trace log on.
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "build_options.zig", .data = "pub const trace_log = true;\npub const libfx = false;\n" });
-    const build_options_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "build_options.zig");
-    defer alloc.free(build_options_path);
-    const build_options_module = try alloc.print("-Mbuild_options={s}", .{build_options_path});
-    defer alloc.free(build_options_module);
-
-    const cwd = try std.process.currentPathAlloc(std.testing.io, alloc);
-    defer alloc.free(cwd);
-    const result = try std.process.run(alloc, std.testing.io, .{
-        .argv = &.{ "zig", "test", "-lc", "--dep", "test_paths", "--dep", "build_options", "-Mroot=src/main.zig", test_paths_module, build_options_module, "--test-filter", ansi_span_test_name },
-        .cwd = .{ .path = cwd },
-        .environ_map = &environ,
-        .stdout_limit = .limited(64 * 1024),
-        .stderr_limit = .limited(64 * 1024),
-    });
-    defer alloc.free(result.stdout);
-    defer alloc.free(result.stderr);
-
-    switch (result.term) {
-        .exited => |code| try std.testing.expectEqual(@as(u8, 0), code),
-        else => return error.TestExpectedEqual,
-    }
-    try std.testing.expect(std.mem.find(u8, result.stderr, ansi_span_test_name) != null);
+    try assert_frozen_ansi_span_fixture();
 }
 
 test "streamed footnotes retain raw source and flush before a tool" {

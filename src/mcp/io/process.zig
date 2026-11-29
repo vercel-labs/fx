@@ -115,6 +115,40 @@ const helper = struct {
     }
 };
 
+/// One waitpid call and the errno it set, read right after the call.
+const WaitReply = struct {
+    result: std.posix.pid_t,
+    err: std.posix.E,
+};
+
+/// Makes the real waitpid calls. Tests pass a fake with the same methods.
+const SystemWaiter = struct {
+    /// Asks without blocking whether `pid` has ended.
+    fn poll(_: *SystemWaiter, pid: std.posix.pid_t, status: *c_int) WaitReply {
+        const result = std.c.waitpid(pid, status, std.c.W.NOHANG);
+        return .{ .result = result, .err = std.posix.errno(result) };
+    }
+
+    /// Waits until `pid` has ended.
+    fn block(_: *SystemWaiter, pid: std.posix.pid_t) WaitReply {
+        const result = std.c.waitpid(pid, null, 0);
+        return .{ .result = result, .err = std.posix.errno(result) };
+    }
+};
+
+/// Reaps `pid`, already sent SIGKILL, then tells the exit helper its group
+/// is gone. An interrupted wait is asked again: an unreaped server told gone
+/// stays a zombie the helper no longer lists (`tests/tla/mcp/ExitReaper.tla`
+/// Reap). `waiter.block(pid)` makes each blocking waitpid call.
+fn reapKilledAndTell(io: std.Io, pid: std.posix.pid_t, waiter: anytype) void {
+    while (true) {
+        const reply = waiter.block(pid);
+        if (reply.result == -1 and reply.err == .INTR) continue;
+        break;
+    }
+    helper.tell(io, '-', pid);
+}
+
 pub const Options = struct {
     argv: []const []const u8,
     environ_map: ?*const std.process.Environ.Map = null,
@@ -319,8 +353,8 @@ pub const Process = struct {
         if (p.pid) |pid| {
             // The whole group, as `signal` does.
             std.posix.kill(-pid, .KILL) catch std.posix.kill(pid, .KILL) catch {};
-            _ = std.c.waitpid(pid, null, 0);
-            helper.tell(p.io, '-', pid);
+            var system: SystemWaiter = .{};
+            reapKilledAndTell(p.io, pid, &system);
             p.pid = null;
         }
         p.pid_lock.unlock(p.io);
@@ -535,8 +569,8 @@ pub const Process = struct {
         p.signal(.kill);
         p.pid_lock.lockUncancelable(p.io);
         if (p.pid) |pid| {
-            _ = std.c.waitpid(pid, null, 0);
-            helper.tell(p.io, '-', pid);
+            var system: SystemWaiter = .{};
+            reapKilledAndTell(p.io, pid, &system);
         }
         p.pid = null;
         p.pid_lock.unlock(p.io);
@@ -684,13 +718,20 @@ pub const Process = struct {
     }
 
     fn watch(p: *Process, generation: core.Generation, pid: std.posix.pid_t) std.Io.Cancelable!void {
+        var system: SystemWaiter = .{};
+        return p.watchWith(generation, pid, &system);
+    }
+
+    /// `watch`, with `waiter.poll(pid, status)` making each non-blocking
+    /// waitpid call. Tests pass a fake waiter.
+    fn watchWith(p: *Process, generation: core.Generation, pid: std.posix.pid_t, waiter: anytype) std.Io.Cancelable!void {
         while (true) {
             p.pid_lock.lockUncancelable(p.io);
             var status: c_int = 0;
-            const result = std.c.waitpid(pid, &status, std.c.W.NOHANG);
-            // -1 means the pid is no longer ours to wait for; treat it as gone.
-            const gone = result == pid or result == -1;
-            if (result == pid) p.exit = exitOf(@bitCast(status));
+            const reply = waiter.poll(pid, &status);
+            const step = classifyWait(pid, reply.result, reply.err);
+            if (step == .exited) p.exit = exitOf(@bitCast(status));
+            const gone = step == .exited or step == .gone;
             if (gone) {
                 // Told while its id can't yet come round.
                 helper.tell(p.io, '-', pid);
@@ -701,8 +742,22 @@ pub const Process = struct {
                 try p.awaitStderr(generation);
                 return p.post(.{ .exited = generation });
             }
+            if (step == .retry) continue;
             try p.io.sleep(.fromMilliseconds(p.options.poll_ms), .awake);
         }
+    }
+
+    const WaitStep = enum { running, exited, gone, retry };
+
+    /// What one `waitpid(pid, WNOHANG)` that returned `result` with errno
+    /// `err` says about the server. An interrupted call says nothing, so it
+    /// is asked again: counting the server gone would tell the exit helper
+    /// it was reaped while it runs (`tests/tla/mcp/ExitReaper.tla` Reap). Any
+    /// other -1 means the pid is no longer ours to wait for.
+    fn classifyWait(pid: std.posix.pid_t, result: std.posix.pid_t, err: std.posix.E) WaitStep {
+        if (result == pid) return .exited;
+        if (result == -1) return if (err == .INTR) .retry else .gone;
+        return .running;
     }
 
     /// Waits up to `stderr_drain_ms` for `generation`'s stderr reader to
@@ -1350,4 +1405,76 @@ test "a timed wait starts no task, so it works where none can run" {
     p.init(threaded.io(), testing.allocator, .{ .argv = &.{"/bin/true"}, .config = test_config });
     defer p.deinit();
     try testing.expect((try p.next(20)) == .timeout);
+}
+
+test "a server wait that a signal interrupted asks again" {
+    try testing.expectEqual(Process.WaitStep.retry, Process.classifyWait(7, -1, .INTR));
+}
+
+test "a server wait that finds no child to wait for counts the server gone" {
+    try testing.expectEqual(Process.WaitStep.gone, Process.classifyWait(7, -1, .CHILD));
+}
+
+test "a server wait that finds the server still running keeps it" {
+    try testing.expectEqual(Process.WaitStep.running, Process.classifyWait(7, 0, .SUCCESS));
+}
+
+test "a server wait that reaps the server counts it exited" {
+    try testing.expectEqual(Process.WaitStep.exited, Process.classifyWait(7, 7, .SUCCESS));
+}
+
+/// Replays a fixed list of waitpid replies to `poll` and `block` and counts
+/// the calls. Past the end it reports ECHILD, so a loop that asks too often
+/// shows in `calls`.
+const FakeWaiter = struct {
+    replies: []const WaitReply,
+    exit_status: c_int = 0,
+    calls: usize = 0,
+
+    fn next(self: *FakeWaiter) WaitReply {
+        self.calls += 1;
+        if (self.calls > self.replies.len) return .{ .result = -1, .err = .CHILD };
+        return self.replies[self.calls - 1];
+    }
+
+    fn poll(self: *FakeWaiter, _: std.posix.pid_t, status: *c_int) WaitReply {
+        status.* = self.exit_status;
+        return self.next();
+    }
+
+    fn block(self: *FakeWaiter, _: std.posix.pid_t) WaitReply {
+        return self.next();
+    }
+};
+
+test "reaping a killed server that a signal interrupted waits again before the helper is told" {
+    var fake = FakeWaiter{ .replies = &.{
+        .{ .result = -1, .err = .INTR },
+        .{ .result = 7, .err = .SUCCESS },
+    } };
+    reapKilledAndTell(testing.io, 7, &fake);
+    try testing.expectEqual(@as(usize, 2), fake.calls);
+}
+
+test "an exit watch that a signal interrupted asks again and reports the exit" {
+    var p: Process = undefined;
+    initTest(&p, &.{"/bin/true"});
+    defer p.deinit();
+    const generation: core.Generation = 1;
+    // A pid the test makes up: `deinit` must find none to kill.
+    p.pid = 7;
+    defer p.pid = null;
+    // Its stderr reader is done, so the watch posts the exit at once.
+    p.stderr_done.store(generation, .release);
+    var fake = FakeWaiter{
+        .replies = &.{
+            .{ .result = -1, .err = .INTR },
+            .{ .result = 7, .err = .SUCCESS },
+        },
+        .exit_status = 3 << 8,
+    };
+    try p.watchWith(generation, 7, &fake);
+    try testing.expectEqual(@as(usize, 2), fake.calls);
+    try testing.expectEqual(@as(?Exit, .{ .code = 3 }), p.exitStatus());
+    try testing.expectEqual(@as(?std.posix.pid_t, null), p.pid);
 }

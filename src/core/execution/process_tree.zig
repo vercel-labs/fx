@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const darwin_process_spawn = @import("../shared/darwin_process_spawn.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const process_identity = @import("process_identity.zig");
 
@@ -202,6 +203,10 @@ pub const Tracker = struct {
     darwin_process_witness: ?DarwinPipeIdentity = null,
     darwin_process_witness_fd: ?std.posix.fd_t = null,
     macos_root_started_at_us: ?u64 = null,
+    /// A scan skipped a process it could not read. The tracker never tracks
+    /// it, so no signal reaches it. The mark is for the trace: it does not
+    /// change what a signal pass returns.
+    scan_incomplete: bool = false,
 
     pub fn init(alloc: Allocator) !Tracker {
         var tracker = Tracker{ .alloc = alloc };
@@ -250,10 +255,15 @@ pub const Tracker = struct {
     }
 
     pub fn refresh(self: *Tracker, root_pid: std.posix.pid_t) !void {
-        const root_snapshot: ?ProcessSnapshot = captureSnapshot(self.alloc, root_pid) catch |err| switch (err) {
-            error.ProcessNotFound => null,
-            else => return err,
-        };
+        return self.refreshWith(root_pid, SystemSignalEffects);
+    }
+
+    fn refreshWith(
+        self: *Tracker,
+        root_pid: std.posix.pid_t,
+        comptime Effects: type,
+    ) !void {
+        const root_snapshot = try self.scanSnapshotWith(root_pid, Effects);
         var traverse_root = false;
         if (root_snapshot) |snapshot| {
             if (self.root) |root| {
@@ -276,7 +286,7 @@ pub const Tracker = struct {
         var parent_index: usize = 0;
         while (parent_index < self.processes.items.len) : (parent_index += 1) {
             const parent = self.processes.items[parent_index];
-            const actual = captureSnapshot(self.alloc, parent.pid) catch continue;
+            const actual = (self.scanSnapshotWith(parent.pid, Effects) catch continue) orelse continue;
             if (!shouldTraverseParent(parent.identity, actual.identity)) continue;
             try self.appendDirectChildren(parent);
         }
@@ -715,11 +725,47 @@ pub const Tracker = struct {
         }
     }
 
-    fn parentIdentityMatches(self: *Tracker, parent: TrackedProcess) !bool {
-        const snapshot = captureSnapshot(self.alloc, parent.pid) catch |err| switch (err) {
-            error.ProcessNotFound => return false,
-            else => return err,
+    /// Reads `pid` for a scan. Null means the scan has nothing to track: the
+    /// process is gone, or it exists and cannot be read, such as one a
+    /// setuid program owns. An unread process has no identity to check, so the
+    /// scan skips it and the tracker never signals it.
+    fn scanSnapshotWith(
+        self: *Tracker,
+        pid: std.posix.pid_t,
+        comptime Effects: type,
+    ) !?ProcessSnapshot {
+        return Effects.capture(self.alloc, pid) catch |err| {
+            if (err == error.ProcessNotFound) return null;
+            if (err == error.ProcessIdentityUnavailable) {
+                self.noteUnreadable(pid);
+                return null;
+            }
+            return err;
         };
+    }
+
+    fn noteUnreadable(self: *Tracker, pid: std.posix.pid_t) void {
+        // One line for each tracker: scans repeat many times a second.
+        if (!self.scan_incomplete) {
+            debug_trace.logf(
+                "process_tree",
+                "scan skipped a process it cannot read pid={d}",
+                .{pid},
+            );
+        }
+        self.scan_incomplete = true;
+    }
+
+    fn parentIdentityMatches(self: *Tracker, parent: TrackedProcess) !bool {
+        return self.parentIdentityMatchesWith(parent, SystemSignalEffects);
+    }
+
+    fn parentIdentityMatchesWith(
+        self: *Tracker,
+        parent: TrackedProcess,
+        comptime Effects: type,
+    ) !bool {
+        const snapshot = (try self.scanSnapshotWith(parent.pid, Effects)) orelse return false;
         return parent.identity.eql(snapshot.identity);
     }
 
@@ -728,10 +774,16 @@ pub const Tracker = struct {
         pid: std.posix.pid_t,
         expected_parent_pid: std.posix.pid_t,
     ) !void {
-        const snapshot = captureSnapshot(self.alloc, pid) catch |err| switch (err) {
-            error.ProcessNotFound => return,
-            else => return err,
-        };
+        return self.trackChildWith(pid, expected_parent_pid, SystemSignalEffects);
+    }
+
+    fn trackChildWith(
+        self: *Tracker,
+        pid: std.posix.pid_t,
+        expected_parent_pid: std.posix.pid_t,
+        comptime Effects: type,
+    ) !void {
+        const snapshot = (try self.scanSnapshotWith(pid, Effects)) orelse return;
         if (!snapshotBelongsToParent(snapshot, expected_parent_pid)) return;
         if (self.root) |root| {
             if (root.pid == pid and root.identity.eql(snapshot.identity)) return;
@@ -818,6 +870,44 @@ pub const Tracker = struct {
         return true;
     }
 
+    /// Drops tracked descendants that have exited or whose PID was reused.
+    /// Keeps entries that temporarily cannot be read so cleanup still tries to
+    /// signal them.
+    pub fn pruneExited(self: *Tracker) void {
+        _ = self.compactTrackedProcesses(false);
+    }
+
+    fn compactTrackedProcesses(
+        self: *Tracker,
+        comptime sample_activity: bool,
+    ) ActivitySample {
+        var total: ActivitySample = .{};
+        var write_index: usize = 0;
+        for (self.processes.items) |process| {
+            const result = if (sample_activity)
+                sampleTrackedProcessActivity(self.alloc, process)
+            else
+                checkTrackedProcessAlive(self.alloc, process);
+            switch (result) {
+                .alive => |sample| {
+                    if (sample_activity) {
+                        total.cpu_time +|= sample.cpu_time;
+                        total.write_bytes +|= sample.write_bytes;
+                    }
+                    self.processes.items[write_index] = process;
+                    write_index += 1;
+                },
+                .keep_on_error => {
+                    self.processes.items[write_index] = process;
+                    write_index += 1;
+                },
+                .gone => {},
+            }
+        }
+        self.processes.items.len = write_index;
+        return total;
+    }
+
     /// Samples total CPU time and write bytes across `root_pid` (when
     /// `include_root` is true) and all tracked descendants. Read errors for a
     /// process count as zero activity and never fail the caller.
@@ -843,23 +933,9 @@ pub const Tracker = struct {
                 }
             }
         }
-        var write_index: usize = 0;
-        for (self.processes.items) |process| {
-            switch (sampleTrackedProcessActivity(self.alloc, process)) {
-                .alive => |sample| {
-                    total.cpu_time +|= sample.cpu_time;
-                    total.write_bytes +|= sample.write_bytes;
-                    self.processes.items[write_index] = process;
-                    write_index += 1;
-                },
-                .keep_on_error => {
-                    self.processes.items[write_index] = process;
-                    write_index += 1;
-                },
-                .gone => {},
-            }
-        }
-        self.processes.items.len = write_index;
+        const children = self.compactTrackedProcesses(true);
+        total.cpu_time +|= children.cpu_time;
+        total.write_bytes +|= children.write_bytes;
         return total;
     }
 
@@ -1202,7 +1278,7 @@ pub fn exitedUncollectedSince(pid: std.posix.pid_t, token: process_identity.Proc
     const start = token.macos_start orelse return false;
     var info: Darwin.ProcBsdInfo = undefined;
     // The last argument asks for exited processes as well.
-    const read_len = Darwin.proc_pidinfo(pid, 3, 1, &info, @sizeOf(Darwin.ProcBsdInfo));
+    const read_len = Darwin.proc_pidinfo(pid, Darwin.proc_pid_bsd_info, 1, &info, @sizeOf(Darwin.ProcBsdInfo));
     if (read_len != @sizeOf(Darwin.ProcBsdInfo)) return false;
     return info.pbi_status == Darwin.process_status_zombie and
         info.pbi_start_tvsec == start.seconds and
@@ -1457,6 +1533,143 @@ test "checked signal delivery keeps vanished stale and excluded targets complete
     );
     try std.testing.expectEqual(@as(usize, 0), summary.delivered);
     try std.testing.expect(!summary.incomplete);
+}
+
+/// Process 41 exists and cannot be read, like a process `sudo` owns. 42 reads
+/// fine, and every other process is gone.
+const UnreadableProcessEffects = struct {
+    var sent: [4]std.posix.pid_t = undefined;
+    var sent_count: usize = 0;
+
+    fn reset() void {
+        sent_count = 0;
+    }
+
+    fn capture(_: Allocator, pid: std.posix.pid_t) !ProcessSnapshot {
+        return switch (pid) {
+            41 => error.ProcessIdentityUnavailable,
+            42 => .{
+                .identity = .{ .linux_start_ticks = 42 },
+                .parent_pid = 40,
+            },
+            else => error.ProcessNotFound,
+        };
+    }
+
+    fn processGroup(pid: std.posix.pid_t) ProcessGroupState {
+        return .{ .found = pid };
+    }
+
+    fn send(pid: std.posix.pid_t, _: std.posix.SIG) std.posix.KillError!void {
+        sent[sent_count] = pid;
+        sent_count += 1;
+    }
+};
+
+test "a scan skips a child it cannot read and still tracks its sibling" {
+    var tracker = Tracker{ .alloc = std.testing.allocator };
+    defer tracker.deinit();
+
+    try tracker.trackChildWith(41, 40, UnreadableProcessEffects);
+    try tracker.trackChildWith(42, 40, UnreadableProcessEffects);
+
+    try std.testing.expectEqual(@as(usize, 1), tracker.processes.items.len);
+    try std.testing.expectEqual(@as(std.posix.pid_t, 42), tracker.processes.items[0].pid);
+    try std.testing.expect(tracker.scan_incomplete);
+}
+
+test "a scan does not say incomplete for a child that ended" {
+    var tracker = Tracker{ .alloc = std.testing.allocator };
+    defer tracker.deinit();
+
+    try tracker.trackChildWith(43, 40, UnreadableProcessEffects);
+
+    try std.testing.expectEqual(@as(usize, 0), tracker.processes.items.len);
+    try std.testing.expect(!tracker.scan_incomplete);
+}
+
+test "a signal pass reaches the readable child, never the unreadable one, and reports complete" {
+    const effects = UnreadableProcessEffects;
+    effects.reset();
+    var tracker = Tracker{ .alloc = std.testing.allocator };
+    defer tracker.deinit();
+    try tracker.trackChildWith(41, 40, effects);
+    try tracker.trackChildWith(42, 40, effects);
+
+    const summary = tracker.signalProcessesWith(std.posix.SIG.TERM, null, effects);
+
+    try std.testing.expectEqual(@as(usize, 1), summary.delivered);
+    try std.testing.expect(!summary.incomplete);
+    try std.testing.expect(tracker.scan_incomplete);
+    try std.testing.expectEqualSlices(std.posix.pid_t, &.{42}, effects.sent[0..effects.sent_count]);
+}
+
+test "a signal pass after a scan that skipped nothing is complete" {
+    const effects = UnreadableProcessEffects;
+    effects.reset();
+    var tracker = Tracker{ .alloc = std.testing.allocator };
+    defer tracker.deinit();
+    try tracker.trackChildWith(42, 40, effects);
+
+    const summary = tracker.signalProcessesWith(std.posix.SIG.TERM, null, effects);
+
+    try std.testing.expectEqual(@as(usize, 1), summary.delivered);
+    try std.testing.expect(!summary.incomplete);
+}
+
+test "a refresh whose root cannot be read succeeds and says incomplete" {
+    var tracker = try Tracker.init(std.testing.allocator);
+    defer tracker.deinit();
+
+    try tracker.refreshWith(41, UnreadableProcessEffects);
+
+    try std.testing.expect(tracker.root == null);
+    try std.testing.expect(tracker.scan_incomplete);
+}
+
+test "a refresh finds a tracked parent that can no longer be read and says incomplete" {
+    var tracker = try Tracker.init(std.testing.allocator);
+    defer tracker.deinit();
+    try tracker.processes.append(std.testing.allocator, .{
+        .pid = 41,
+        .identity = .{ .linux_start_ticks = 41 },
+    });
+
+    // The root ended, so only the tracked parent is read.
+    try tracker.refreshWith(43, UnreadableProcessEffects);
+
+    try std.testing.expect(tracker.scan_incomplete);
+}
+
+test "a refresh whose root and tracked parents ended says complete" {
+    var tracker = try Tracker.init(std.testing.allocator);
+    defer tracker.deinit();
+    try tracker.processes.append(std.testing.allocator, .{
+        .pid = 44,
+        .identity = .{ .linux_start_ticks = 44 },
+    });
+
+    try tracker.refreshWith(43, UnreadableProcessEffects);
+
+    try std.testing.expect(!tracker.scan_incomplete);
+}
+
+test "a parent that cannot be read does not match and the scan says incomplete" {
+    var tracker = Tracker{ .alloc = std.testing.allocator };
+    defer tracker.deinit();
+
+    const unreadable: TrackedProcess = .{ .pid = 41, .identity = .{ .linux_start_ticks = 41 } };
+    try std.testing.expect(!try tracker.parentIdentityMatchesWith(unreadable, UnreadableProcessEffects));
+    try std.testing.expect(tracker.scan_incomplete);
+}
+
+test "a parent that ended does not match and the scan stays complete" {
+    var tracker = Tracker{ .alloc = std.testing.allocator };
+    defer tracker.deinit();
+
+    const ended: TrackedProcess = .{ .pid = 43, .identity = .{ .linux_start_ticks = 43 } };
+    try std.testing.expect(!try tracker.parentIdentityMatchesWith(ended, UnreadableProcessEffects));
+    try std.testing.expect(!tracker.scan_incomplete);
 }
 
 test "natural completion detaches only processes that left the command session" {
@@ -2507,6 +2720,18 @@ const TrackedActivityResult = union(enum) {
     gone,
 };
 
+fn checkTrackedProcessAlive(
+    alloc: Allocator,
+    process: TrackedProcess,
+) TrackedActivityResult {
+    const snapshot = captureSnapshot(alloc, process.pid) catch |err| switch (err) {
+        error.ProcessNotFound => return .gone,
+        else => return .keep_on_error,
+    };
+    if (!process.identity.eql(snapshot.identity) or !snapshotIsAlive(snapshot)) return .gone;
+    return .{ .alive = .{} };
+}
+
 fn sampleTrackedProcessActivity(
     alloc: Allocator,
     process: TrackedProcess,
@@ -2528,7 +2753,8 @@ fn sampleLinuxTrackedActivity(
         error.ProcessNotFound => return .gone,
         else => return .keep_on_error,
     };
-    if (!snapshot.identity.eql(expected_identity) or !snapshotIsAlive(snapshot)) return .gone;
+    // Unreaped zombies keep their CPU in /proc/<pid>/stat until wait() folds it into parent cutime/cstime.
+    if (!snapshot.identity.eql(expected_identity)) return .gone;
     return .{ .alive = .{
         .cpu_time = snapshot.cpu_time,
         .write_bytes = readLinuxProcIoWriteBytes(alloc, pid),
@@ -2655,32 +2881,50 @@ fn readLinuxProcFile(file: std.Io.File, buffer: []u8) !usize {
     }
 }
 
+/// One `proc_pidinfo` call: the bytes it filled, and why it failed when it
+/// filled none.
+const PidInfoRead = struct {
+    len: c_int,
+    errno: std.c.E,
+};
+
+const SystemLibproc = struct {
+    fn pidInfo(pid: std.posix.pid_t, flavor: c_int, buffer: []u8) PidInfoRead {
+        const len = Darwin.proc_pidinfo(pid, flavor, 0, buffer.ptr, @intCast(buffer.len));
+        // Read at once: nothing else may run between the call and this read.
+        const errno: std.c.E = if (len == 0) @fromBackingInt(@intCast(std.c._errno().*)) else .SUCCESS;
+        return .{ .len = len, .errno = errno };
+    }
+};
+
+/// Reads one `proc_pidinfo` flavor into `buffer`. A zero return says why in
+/// errno: ESRCH means the process is gone. Anything else, such as EPERM for a
+/// process that a setuid program such as `sudo` owns, means it exists and this
+/// user cannot read it, so it must not count as gone.
+fn readPidInfo(
+    comptime Libproc: type,
+    pid: std.posix.pid_t,
+    flavor: c_int,
+    buffer: []u8,
+) error{ ProcessNotFound, ProcessIdentityUnavailable }!void {
+    const read = Libproc.pidInfo(pid, flavor, buffer);
+    if (read.len == 0) return switch (read.errno) {
+        .SRCH => error.ProcessNotFound,
+        else => error.ProcessIdentityUnavailable,
+    };
+    if (read.len != @as(c_int, @intCast(buffer.len))) return error.ProcessIdentityUnavailable;
+}
+
 fn captureMacOSSnapshot(pid: std.posix.pid_t) !ProcessSnapshot {
     if (comptime builtin.target.os.tag != .macos) return error.ProcessTreeUnsupported;
+    return captureMacOSSnapshotWith(SystemLibproc, pid);
+}
+
+fn captureMacOSSnapshotWith(comptime Libproc: type, pid: std.posix.pid_t) !ProcessSnapshot {
     var unique: Darwin.ProcUniqueIdentifierInfo = undefined;
-    const unique_len = Darwin.proc_pidinfo(
-        pid,
-        Darwin.proc_pid_unique_identifier_info,
-        0,
-        &unique,
-        @sizeOf(Darwin.ProcUniqueIdentifierInfo),
-    );
-    if (unique_len == 0) return error.ProcessNotFound;
-    if (unique_len != @sizeOf(Darwin.ProcUniqueIdentifierInfo)) {
-        return error.ProcessIdentityUnavailable;
-    }
+    try readPidInfo(Libproc, pid, Darwin.proc_pid_unique_identifier_info, std.mem.asBytes(&unique));
     var info: Darwin.ProcBsdInfo = undefined;
-    const read_len = Darwin.proc_pidinfo(
-        pid,
-        3,
-        0,
-        &info,
-        @sizeOf(Darwin.ProcBsdInfo),
-    );
-    if (read_len == 0) return error.ProcessNotFound;
-    if (read_len != @sizeOf(Darwin.ProcBsdInfo)) {
-        return error.ProcessIdentityUnavailable;
-    }
+    try readPidInfo(Libproc, pid, Darwin.proc_pid_bsd_info, std.mem.asBytes(&info));
     return .{
         .identity = .{ .macos_unique_id = unique.p_uniqueid },
         .parent_pid = @intCast(info.pbi_ppid),
@@ -2746,17 +2990,134 @@ fn linuxProcessIsStopped(alloc: Allocator, pid: std.posix.pid_t) !bool {
 
 fn macOSProcessIsStopped(pid: std.posix.pid_t) !bool {
     if (comptime builtin.target.os.tag != .macos) return error.ProcessTreeUnsupported;
+    return macOSProcessIsStoppedWith(SystemLibproc, pid);
+}
+
+fn macOSProcessIsStoppedWith(comptime Libproc: type, pid: std.posix.pid_t) !bool {
     var info: Darwin.ProcBsdInfo = undefined;
-    const read_len = Darwin.proc_pidinfo(pid, 3, 0, &info, @sizeOf(Darwin.ProcBsdInfo));
-    if (read_len == 0) return true;
-    if (read_len != @sizeOf(Darwin.ProcBsdInfo)) return error.ProcessIdentityUnavailable;
+    readPidInfo(Libproc, pid, Darwin.proc_pid_bsd_info, std.mem.asBytes(&info)) catch |err| {
+        if (err == error.ProcessNotFound) return true;
+        return err;
+    };
     return info.pbi_status == Darwin.process_status_stopped or info.pbi_status == Darwin.process_status_zombie;
+}
+
+const ScriptedRead = union(enum) {
+    filled,
+    short,
+    failed: std.c.E,
+};
+
+/// A `proc_pidinfo` that answers each flavor as the test scripted it, so the
+/// zero-return cases run on every platform.
+const ScriptedLibproc = struct {
+    var unique: ScriptedRead = .filled;
+    var bsd: ScriptedRead = .filled;
+
+    fn reset() void {
+        unique = .filled;
+        bsd = .filled;
+    }
+
+    fn pidInfo(_: std.posix.pid_t, flavor: c_int, buffer: []u8) PidInfoRead {
+        @memset(buffer, 0);
+        const script = if (flavor == Darwin.proc_pid_unique_identifier_info) unique else bsd;
+        return switch (script) {
+            .filled => .{ .len = @intCast(buffer.len), .errno = .SUCCESS },
+            .short => .{ .len = @intCast(buffer.len - 1), .errno = .SUCCESS },
+            .failed => |errno| .{ .len = 0, .errno = errno },
+        };
+    }
+};
+
+test "a proc_pidinfo read denied with EPERM is a process that cannot be read" {
+    ScriptedLibproc.reset();
+    ScriptedLibproc.unique = .{ .failed = .PERM };
+    try std.testing.expectError(
+        error.ProcessIdentityUnavailable,
+        captureMacOSSnapshotWith(ScriptedLibproc, 7),
+    );
+
+    ScriptedLibproc.reset();
+    ScriptedLibproc.bsd = .{ .failed = .PERM };
+    try std.testing.expectError(
+        error.ProcessIdentityUnavailable,
+        captureMacOSSnapshotWith(ScriptedLibproc, 7),
+    );
+}
+
+test "a proc_pidinfo read that finds no process is a process that is gone" {
+    ScriptedLibproc.reset();
+    ScriptedLibproc.unique = .{ .failed = .SRCH };
+    try std.testing.expectError(
+        error.ProcessNotFound,
+        captureMacOSSnapshotWith(ScriptedLibproc, 7),
+    );
+
+    ScriptedLibproc.reset();
+    ScriptedLibproc.bsd = .{ .failed = .SRCH };
+    try std.testing.expectError(
+        error.ProcessNotFound,
+        captureMacOSSnapshotWith(ScriptedLibproc, 7),
+    );
+}
+
+test "a proc_pidinfo read that fails another way or comes back short cannot be read" {
+    ScriptedLibproc.reset();
+    ScriptedLibproc.bsd = .{ .failed = .NOMEM };
+    try std.testing.expectError(
+        error.ProcessIdentityUnavailable,
+        captureMacOSSnapshotWith(ScriptedLibproc, 7),
+    );
+
+    ScriptedLibproc.reset();
+    ScriptedLibproc.unique = .short;
+    try std.testing.expectError(
+        error.ProcessIdentityUnavailable,
+        captureMacOSSnapshotWith(ScriptedLibproc, 7),
+    );
+}
+
+test "a proc_pidinfo read that fills both flavors gives a snapshot" {
+    ScriptedLibproc.reset();
+    const snapshot = try captureMacOSSnapshotWith(ScriptedLibproc, 7);
+    try std.testing.expectEqual(Identity{ .macos_unique_id = 0 }, snapshot.identity);
+    try std.testing.expect(!snapshot.zombie);
+}
+
+test "a process that is gone counts as stopped and one that cannot be read does not" {
+    ScriptedLibproc.reset();
+    ScriptedLibproc.bsd = .{ .failed = .SRCH };
+    try std.testing.expect(try macOSProcessIsStoppedWith(ScriptedLibproc, 7));
+
+    ScriptedLibproc.reset();
+    ScriptedLibproc.bsd = .{ .failed = .PERM };
+    try std.testing.expectError(
+        error.ProcessIdentityUnavailable,
+        macOSProcessIsStoppedWith(ScriptedLibproc, 7),
+    );
+
+    ScriptedLibproc.reset();
+    try std.testing.expect(!try macOSProcessIsStoppedWith(ScriptedLibproc, 7));
+}
+
+test "macOS reports pid 1 as unreadable to a normal user, never as gone" {
+    if (builtin.target.os.tag != .macos) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    // pid 1 always exists. A macOS that lets this user read it has no denial
+    // to show.
+    _ = captureMacOSSnapshot(1) catch |err| {
+        try std.testing.expect(err == error.ProcessIdentityUnavailable);
+        return;
+    };
+    return error.SkipZigTest;
 }
 
 const Darwin = struct {
     // Stable libproc process-identity flavor; the SDK omits this constant from
     // its public header, but XNU defines the record as API with a fixed size.
     const proc_pid_unique_identifier_info: c_int = 17;
+    const proc_pid_bsd_info: c_int = 3;
     const proc_pid_fd_pipe_info: c_int = 6;
     const proc_pid_task_info: c_int = 4;
     const rusage_info_v2: c_int = 2;
@@ -3247,4 +3608,99 @@ test "Tracker prunes exited short-lived children across sampleActivity calls whi
     try std.testing.expect(tracker.root != null);
     try std.testing.expectEqual(parent.id.?, tracker.root.?.pid);
     try std.testing.expectEqual(@as(usize, 0), tracker.processes.items.len);
+}
+
+test "Linux sampleActivity keeps unreaped zombie child CPU with a busy sibling" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const script =
+        \\import os, signal, sys, time
+        \\r1, w1 = os.pipe()
+        \\r2, w2 = os.pipe()
+        \\p1 = os.fork()
+        \\if p1 == 0:
+        \\    os.close(w1); os.close(r2)
+        \\    x = 0
+        \\    t0 = time.process_time()
+        \\    while time.process_time() - t0 < 0.15:
+        \\        x = (x + 1) & 0xFFFF
+        \\    os.write(w2, b"1")
+        \\    os.read(r1, 1)
+        \\    os._exit(0)
+        \\os.close(r1); os.close(w2)
+        \\p2 = os.fork()
+        \\if p2 == 0:
+        \\    os.close(w1); os.close(r2)
+        \\    signal.alarm(30)
+        \\    while True:
+        \\        pass
+        \\os.read(r2, 1)
+        \\sys.stdout.write(f"{p1} {p2}\n")
+        \\sys.stdout.flush()
+        \\sys.stdin.readline()
+        \\os.write(w1, b"x")
+        \\while True:
+        \\    with open(f"/proc/{p1}/stat") as f:
+        \\        st = f.read().rsplit(")", 1)[1].split()[0]
+        \\    if st == "Z":
+        \\        break
+        \\sys.stdout.write("Z\n")
+        \\sys.stdout.flush()
+        \\sys.stdin.readline()
+        \\os.waitpid(p1, 0)
+        \\sys.stdout.write("R\n")
+        \\sys.stdout.flush()
+        \\sys.stdin.readline()
+    ;
+    var parent = try std.process.spawn(io, .{
+        .argv = &.{ "python3", "-c", script },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    var tracker = try Tracker.init(alloc);
+    defer tracker.deinit();
+    defer {
+        if (parent.stdin) |in_pipe| {
+            in_pipe.close(io);
+            parent.stdin = null;
+        }
+        _ = tracker.signalAll(std.posix.SIG.KILL);
+        _ = parent.kill(io);
+    }
+
+    var line_buf: [64]u8 = undefined;
+    var filled: usize = 0;
+    while (filled < line_buf.len) {
+        const n = try parent.stdout.?.readStreaming(io, &.{line_buf[filled .. filled + 1]});
+        if (n == 0) return error.TestUnexpectedResult;
+        filled += 1;
+        if (line_buf[filled - 1] == '\n') break;
+    }
+    var parts = std.mem.tokenizeAny(u8, line_buf[0..filled], " \r\n");
+    const p1_pid = try std.fmt.parseInt(std.posix.pid_t, parts.next().?, 10);
+    _ = try std.fmt.parseInt(std.posix.pid_t, parts.next().?, 10);
+
+    const s1 = tracker.sampleActivity(parent.id.?, true);
+    try std.testing.expect(s1.cpu_time > 0);
+
+    try parent.stdin.?.writeStreamingAll(io, "\n");
+    var marker: [2]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 2), try parent.stdout.?.readStreaming(io, &.{&marker}));
+    try std.testing.expectEqualStrings("Z\n", &marker);
+    try std.testing.expect(!try processIsAlive(alloc, p1_pid));
+
+    const s2 = tracker.sampleActivity(parent.id.?, true);
+    try std.testing.expect(s2.cpu_time >= s1.cpu_time);
+
+    try parent.stdin.?.writeStreamingAll(io, "\n");
+    try std.testing.expectEqual(@as(usize, 2), try parent.stdout.?.readStreaming(io, &.{&marker}));
+    try std.testing.expectEqualStrings("R\n", &marker);
+
+    const s3 = tracker.sampleActivity(parent.id.?, true);
+    try std.testing.expect(s3.cpu_time >= s2.cpu_time);
+    for (tracker.processes.items) |proc| {
+        try std.testing.expect(proc.pid != p1_pid);
+    }
 }

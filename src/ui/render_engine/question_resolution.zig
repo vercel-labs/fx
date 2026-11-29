@@ -4,6 +4,7 @@
 //! every paint, so it wraps like the text around it after a resize.
 
 const std = @import("std");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const types = @import("../../core/shared/types.zig");
@@ -18,7 +19,13 @@ const Allocator = std.mem.Allocator;
 pub fn dupeAnswers(alloc: Allocator, answers: []const types.QuestionAnswer) ![]types.QuestionAnswer {
     const owned = try alloc.alloc(types.QuestionAnswer, answers.len);
     var copied: usize = 0;
-    errdefer freeAnswers(alloc, owned[0..copied]);
+    errdefer {
+        for (owned[0..copied]) |answer| {
+            alloc.free(answer.question);
+            alloc.free(answer.answer);
+        }
+        alloc.free(owned);
+    }
     for (answers, owned) |answer, *slot| {
         const question = try alloc.dupe(u8, answer.question);
         errdefer alloc.free(question);
@@ -204,4 +211,21 @@ pub fn nextWrappedTextLine(text: []const u8, start: usize, content_width: usize)
         .content_end = segment_end,
         .next_start = if (segment_end < text.len) segment_end + 1 else segment_end,
     };
+}
+
+test "dupeAnswers frees what it copied when an allocation fails" {
+    const Check = struct {
+        fn run(alloc: Allocator) !void {
+            const answers = [_]types.QuestionAnswer{
+                .{ .question = "Ship it?", .answer = "Yes" },
+                .{ .question = "Which branch?", .answer = "main" },
+                .{ .question = "Notify the team?", .answer = "" },
+            };
+            const owned = try dupeAnswers(alloc, &answers);
+            defer freeAnswers(alloc, owned);
+            try std.testing.expectEqualStrings("Which branch?", owned[1].question);
+            try std.testing.expectEqualStrings("main", owned[1].answer);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Check.run, .{});
 }

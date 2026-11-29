@@ -17,6 +17,17 @@
 #   pending-starts-early    a queued open takes the worker slot an
 #                           abandoned open still runs in, so that
 #                           open's result loses its owner          NoUseAfterFree
+#   notice-to-shell         a conversion's notice goes to the
+#                           store's hook, into the open transcript OldKeptUntilInstall
+#   theme-during-finalize   a theme change lands while the worker
+#                           finalizes, which reads the theme       NoWorkerReadsAppState
+#   shell-freed-before-join teardown frees the screen before the
+#                           worker ends                            ShellOutlivesWorker
+#   failure-on-selection    a failed open marks whatever row is
+#                           selected                               FailureOnItsRow
+#   hold-until-polled       an abandoned open holds the theme until
+#                           a poll frees it, which never comes on a
+#                           hidden instance                        ThemeNotWedged (temporal)
 #
 # current.cfg, design-a.cfg, and each mutant check only TypeOK and the rule
 # they must break, so the verdict does not depend on which TLC worker finds a
@@ -42,6 +53,11 @@ SessionOpen mutant-second-enter OneOpen
 SessionOpen mutant-esc-frees-worker-result NoUseAfterFree
 SessionOpen mutant-drop-keeps-lock LocksOwned
 SessionOpen mutant-pending-starts-early NoUseAfterFree
+SessionOpen mutant-notice-to-shell OldKeptUntilInstall
+SessionOpen mutant-theme-during-finalize NoWorkerReadsAppState
+SessionOpen mutant-shell-freed-before-join ShellOutlivesWorker
+SessionOpen mutant-failure-on-selection FailureOnItsRow
+SessionOpen mutant-hold-until-polled temporal
 SessionOpen simulate-ideal simulate $sim
 SessionOpen simulate-nonideal simulate $sim
 EOF2

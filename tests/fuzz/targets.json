@@ -135,6 +135,11 @@
     {"name": "vercel_consent_record", "module": "fx", "test": "a consent record parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 300000},
     {"name": "vercel_wait_answer", "module": "fx", "test": "a wait answer parses or is refused, and a parsed exit code holds when it is written back, on fuzzed bytes", "iterations": 200000},
     {"name": "gateway_json_decode", "module": "fx", "test": "gateway JSON body decode stays bounded and round-trips gzip on fuzzed bytes", "iterations": 20000},
+    {"name": "hook_file_parse", "module": "fx", "test": "a hook file parses into owned hooks and diagnostics for fuzzed bytes", "iterations": 500000},
+    {"name": "hook_matcher_compile", "module": "fx", "test": "a hook matcher compiles or is refused, and a compiled matcher answers any name for fuzzed bytes", "iterations": 140000},
+    {"name": "hook_output_read", "module": "fx", "test": "a hook's stdout and exit code read as one answer or failure, borrowing from the output for fuzzed bytes", "iterations": 1000000},
+    {"name": "hook_trust_load", "module": "fx", "test": "a trust file loads into digests and disabled hooks, or is refused, for fuzzed bytes", "iterations": 60000},
+    {"name": "hook_log_line", "module": "fx", "test": "a run-log line is read as one run, or skipped, for fuzzed bytes", "iterations": 900000},
     {"name": "file_index_snapshot", "module": "fx", "test": "a saved file-index snapshot loads or is refused on fuzzed bytes", "iterations": 3000},
     {"name": "shortcut_map", "module": "fx", "test": "shortcut map parses or is refused on fuzzed bytes", "iterations": 400000},
     {"name": "rex_rule_line", "module": "fx", "test": "rex_rule line edits round-trip", "iterations": 300000},
@@ -144,6 +149,8 @@
     {"name": "paste_framing", "module": "fx", "test": "paste_framing keeps its laws on fuzzed bytes", "iterations": 15000},
     {"name": "command_auth_output", "module": "fx", "test": "command helper output decodes or is refused on fuzzed bytes", "iterations": 1000000},
     {"name": "mod_json", "module": "fx", "test": "mod.json decodes or is refused on fuzzed bytes", "iterations": 1000000},
-    {"name": "mod_source_record", "module": "fx", "test": "a source record decodes or is refused on fuzzed bytes, and its fields obey their limits", "iterations": 1000000}
+    {"name": "mod_source_record", "module": "fx", "test": "a source record decodes or is refused on fuzzed bytes, and its fields obey their limits", "iterations": 1000000},
+    {"name": "terminal_clipboard_reply", "module": "fx", "test": "the clipboard reader stays bounded and gives one outcome per request on fuzzed terminal input", "iterations": 700000},
+    {"name": "response_language_expectation", "module": "fx", "test": "response language expectation stays conservative on fuzzed prompts", "iterations": 100000}
   ]
 }

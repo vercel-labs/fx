@@ -1692,7 +1692,8 @@ pub fn Runtime(comptime App: type) type {
             try handlers.tool_lifecycle.finish_batch(app.alloc);
         }
 
-        /// Puts a failed prompt back into an empty composer. A draft typed
+        /// Puts a failed prompt back into an empty composer as one fresh
+        /// edit, so Undo and Down find nothing from before it. A draft typed
         /// while the turn retried stays, and the prompt is not restored.
         fn restoreFailedPrompt(app: *App, agent: *AppAgent, prompt: []const u8) !void {
             // The composer and its menus belong to the agent on screen. A
@@ -1700,11 +1701,12 @@ pub fn Runtime(comptime App: type) type {
             // until it is on screen again.
             if (offScreen(app, agent)) return restoreHiddenFailedPrompt(app, agent, prompt);
             if (giveBackBorrowedComposer(app)) app.shell.render_requests.request(.footer);
-            if (app.input_runtime.edit_state.input.items.len > 0) {
-                debug_trace.logf("worker", "event=restore_failed_prompt_skipped reason=composer_occupied", .{});
+            if (app.input_runtime.composerHoldsInput()) {
+                debug_trace.logf("worker", "event=restore_failed_prompt_skipped reason=composer_occupied prompt_bytes={d}", .{prompt.len});
                 return;
             }
             try app.input_runtime.textReplacementState().replace(app.alloc, prompt);
+            app.input_runtime.composer_history.resetNavigation(app.alloc);
             app.shell.render_requests.request(.footer);
         }
 
@@ -1713,14 +1715,14 @@ pub fn Runtime(comptime App: type) type {
         fn restoreHiddenFailedPrompt(app: *App, agent: *AppAgent, prompt: []const u8) !void {
             if (comptime !@hasField(App, "agent_on_screen")) return;
             const draft = app_agents_runtime.Runtime(App).hiddenDraftOf(app, agent) orelse {
-                debug_trace.logf("input", "event=restore_failed_prompt_skipped reason=no_hidden_draft", .{});
+                debug_trace.logf("input", "event=restore_failed_prompt_skipped reason=no_hidden_draft prompt_bytes={d}", .{prompt.len});
                 return;
             };
-            if (draft.hasDraft() or draft.entities.image_tokens.items.len > 0 or draft.entities.pasted_blocks.items.len > 0) {
-                debug_trace.logf("input", "event=restore_failed_prompt_skipped reason=hidden_draft_occupied", .{});
+            if (draft.holdsInput()) {
+                debug_trace.logf("input", "event=restore_failed_prompt_skipped reason=hidden_draft_occupied prompt_bytes={d}", .{prompt.len});
                 return;
             }
-            try draft.edit.setText(app.alloc, prompt);
+            try draft.fillEmpty(app.alloc, prompt);
             debug_trace.logf("input", "event=restore_failed_prompt_kept_with_hidden_agent prompt_bytes={d}", .{prompt.len});
         }
 
@@ -6786,4 +6788,45 @@ test "B1828 U5: restore_failed_prompt restores stashed draft over /usage and tra
     const trace = try io_mod.readFileToEnd(alloc, &file, 1024 * 1024);
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "event=restore_failed_prompt_skipped reason=composer_occupied") != null);
+}
+
+test "restore_failed_prompt over /usage keeps a draft history browsing set aside behind the empty composer" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "restore-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "worker");
+
+    var app = FakeApp.init(alloc);
+    defer app.deinit();
+
+    // Up recalled an entry over a typed draft, and the entry was cleared.
+    try app.input_runtime.composer_history.installTextEntries(alloc, &.{"history entry"});
+    app.input_runtime.composer_history.index = 0;
+    app.input_runtime.composer_history.draft = .{};
+    try app.input_runtime.composer_history.draft.?.text.appendSlice(alloc, "kept draft");
+    app.input_runtime.stashUsageDraft();
+    app.input_runtime.usage_menu.active = true;
+
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("fix the bug") });
+    try tickNoop(&app);
+
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    const browsed = app.input_runtime.composer_history.draftView();
+    try std.testing.expect(browsed != null);
+    try std.testing.expectEqualStrings("kept draft", browsed.?.text);
+
+    debug_trace.shutdown();
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &file, 1024 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "event=restore_failed_prompt_skipped reason=composer_occupied prompt_bytes=11") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "fix the bug") == null);
 }

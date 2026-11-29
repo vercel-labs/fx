@@ -57,6 +57,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
+const testing_threads = @import("../shared/testing_threads.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const capture_store = @import("capture_store.zig");
 const capture_retention = @import("capture_retention.zig");
@@ -1178,7 +1179,8 @@ fn releaseOnceCalling() void {
     GateRecorder.release();
 }
 
-test "the start capture runs beside the turn, and each tool's settle waits until it is saved" {
+/// Runs the turn's start capture beside three settlers; `starter` starts them.
+fn startCaptureBesideSettlers(starter: *testing_threads.Starter) !void {
     var t: TestSession = undefined;
     try t.init();
     defer t.deinit();
@@ -1196,10 +1198,21 @@ test "the start capture runs beside the turn, and each tool's settle waits until
     GateRecorder.waitStarted();
     try std.testing.expectEqual(@as(u32, 0), GateRecorder.start_at.load(.seq_cst));
     var threads: [Settlers.returned_at.len]std.Thread = undefined;
-    for (&threads, 0..) |*thread, index| thread.* = try std.Thread.spawn(.{}, Settlers.run, .{ &captures, index });
-    Settlers.all_entering.waitUncancelable(std.testing.io);
-    GateRecorder.release();
-    for (threads) |thread| thread.join();
+    // Every settler joins once when this block ends, so a failing step below
+    // cannot join one twice.
+    {
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        // A settler waits in `settle` until the release, and the release runs
+        // after this block, so a failed start must release it before the join.
+        errdefer GateRecorder.release();
+        for (&threads, 0..) |*thread, index| {
+            thread.* = try starter.spawn(Settlers.run, .{ &captures, index });
+            started += 1;
+        }
+        Settlers.all_entering.waitUncancelable(std.testing.io);
+        GateRecorder.release();
+    }
     // Every settle returned after the start capture was saved.
     const saved = GateRecorder.start_at.load(.seq_cst);
     try std.testing.expect(saved > 0);
@@ -1207,6 +1220,20 @@ test "the start capture runs beside the turn, and each tool's settle waits until
     try std.testing.expect(captures.start_task == null and !captures.start_running);
     // Settling again, as every later tool does, returns at once.
     captures.settle();
+}
+
+test "the start capture runs beside the turn, and each tool's settle waits until it is saved" {
+    var starter: testing_threads.Starter = .{};
+    try startCaptureBesideSettlers(&starter);
+}
+
+test "a settler that cannot start still ends the turn's start capture" {
+    // Each settler waits in `settle` until the release, so a failed start must
+    // release it before the join, or the join never returns.
+    for ([_]usize{ 1, 2 }) |fail_at| {
+        var starter: testing_threads.Starter = .{ .fail_at = fail_at };
+        try std.testing.expectError(error.SystemResources, startCaptureBesideSettlers(&starter));
+    }
 }
 
 test "the end capture of a turn that ran no tool waits for its start capture" {
@@ -1403,10 +1430,14 @@ test "parallel reaches of different repositories capture at once" {
     const b = try t.repository("b");
     defer std.testing.allocator.free(b);
     captures.begin(context, true);
-    const first = try std.Thread.spawn(.{}, reachIn, .{ &captures, context, a, &lock });
-    const second = try std.Thread.spawn(.{}, reachIn, .{ &captures, context, b, &lock });
-    first.join();
-    second.join();
+    // Both threads join once when this block ends, so a failing assertion below
+    // cannot join one twice.
+    {
+        const first = try std.Thread.spawn(.{}, reachIn, .{ &captures, context, a, &lock });
+        defer first.join();
+        const second = try std.Thread.spawn(.{}, reachIn, .{ &captures, context, b, &lock });
+        defer second.join();
+    }
     // Serialized captures would each wait 2 s alone and never overlap.
     try std.testing.expectEqual(@as(usize, 2), FakeRecorder.max_active.load(.seq_cst));
     try std.testing.expectEqual(@as(usize, 2), FakeRecorder.starts.load(.seq_cst));

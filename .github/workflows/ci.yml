@@ -14,8 +14,9 @@ on:
     branches: [main]
   pull_request:
   # Dev Release calls CI as the gate for a dev build. With dev_gate, only the
-  # build, the unit tests, the E2E shards, the MCP conformance baseline, and
-  # the SDK WASM, N-API, Node, and Browser jobs run.
+  # build, the unit tests, the checks and models, the model drivers, the E2E
+  # shards, the MCP conformance baseline, and the SDK WASM, N-API, Node, and
+  # Browser jobs run.
   workflow_call:
     inputs:
       dev_gate:
@@ -43,7 +44,9 @@ jobs:
       matrix:
         include:
           - optimize: ReleaseSafe
-            test_timeout_seconds: 1500
+            # Passing runs take 950 to 1400 seconds, most of it compiling the
+            # test binary, so this limit catches a hang, not a slow runner.
+            test_timeout_seconds: 2100
     steps:
       - uses: actions/checkout@v4
 
@@ -54,8 +57,54 @@ jobs:
           version: "0.17.1"
           cache-key: ci-unit-${{ matrix.optimize }}
 
+
       - name: Check formatting
         run: zig fmt --check src/
+
+      # The zsh user profile tests in src/core/execution/command_runner.zig
+      # skip without /bin/zsh. They start interactive zsh with no terminal,
+      # where Ubuntu's global zshrc runs compinit, and on this runner compinit
+      # aborts and writes an error to stderr, so the job turns it off. The
+      # shell parity tests in src/core/shell_command/command_effect.zig use
+      # zsh too.
+      - name: Install zsh
+        run: |
+          command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
+          echo 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null
+
+      - name: Test
+        env:
+          TEST_TIMEOUT_SECONDS: ${{ matrix.test_timeout_seconds }}
+          # Ubuntu has sh, dash, and bash, and the step above adds zsh, so the
+          # shell parity tests fail here if any of them is missing.
+          FX_TEST_SHELL_PARITY_ALL_SHELLS: "1"
+        run: |
+          started_at=$SECONDS
+          trap 'printf "Unit tests elapsed: %ss\n" "$((SECONDS - started_at))"' EXIT
+          timeout "${TEST_TIMEOUT_SECONDS}s" zig build test -Doptimize=${{ matrix.optimize }} --summary all
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+
+  # Checks and model checks that need no fx binary. They run beside the unit
+  # tests, and Build & Test requires them.
+  checks:
+    name: Checks and models
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-checks
 
       - name: Validate PGSO corpus classification
         run: |
@@ -77,6 +126,9 @@ jobs:
       - name: Check recovery boundary
         run: ./scripts/check-recovery-boundary.sh
 
+      - name: Check hooks boundary
+        run: ./scripts/check-hooks-boundary.sh
+
       - name: Model-check request recovery
         run: |
           set -euo pipefail
@@ -96,6 +148,8 @@ jobs:
 
       - name: Model-check the compaction row's number
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/compaction_progress/check.sh
+      - name: Model-check one turn with user hooks and its planted bugs
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/hooks/check.sh
 
       - name: Model-check ACP EOF outbound requests
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/acp_eof/check.sh design-a design-b
@@ -130,10 +184,10 @@ jobs:
         run: python3 -m scripts.check_cli_shape
 
       - name: Test CI and release scripts
-        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency
+        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill
 
       - name: Test benchmark scripts
-        run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test
+        run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test
 
       - name: Test the zig skill's scripts and examples
         run: python3 -m unittest discover -s .fx/skills/zig/scripts
@@ -141,14 +195,57 @@ jobs:
       - name: Check fx for deprecated Zig declarations
         run: python3 .fx/skills/zig/scripts/check_deprecated.py src build.zig benchmarks tests
 
-      - name: Build
-        run: zig build -Doptimize=${{ matrix.optimize }}
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+  # Drivers that walk a built fx along its model. They use the binary that
+  # Build fx (ReleaseSafe) shares, and Build & Test requires them.
+  drivers:
+    name: Model drivers on the built fx
+    needs: build
+    # The fx it downloads is built on ubuntu-24.04 and links that image's glibc.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
 
       - name: Walk fx ask turns along the empty-reply model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/agent_runtime/driver.ts --self-check
 
       - name: Walk fx ask turns along the malformed tool call model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/agent_runtime/malformed.ts --self-check
+      - name: Walk fx ask turns along the response language model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/agent_runtime/response_language.ts --self-check
 
       - name: Walk fx ask turns along the output limit model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/agent_runtime/output_limit.ts --self-check
@@ -171,40 +268,12 @@ jobs:
       - name: Walk fx along the CLI hang-up model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/cli_hangup/
 
-      # The zsh user profile tests in src/core/execution/command_runner.zig
-      # skip without /bin/zsh. They start interactive zsh with no terminal,
-      # where Ubuntu's global zshrc runs compinit, and on this runner compinit
-      # aborts and writes an error to stderr, so the job turns it off. The
-      # shell parity tests in src/core/shell_command/command_effect.zig use
-      # zsh too.
-      - name: Install zsh
-        run: |
-          command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
-          echo 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null
-
-      - name: Test
-        env:
-          TEST_TIMEOUT_SECONDS: ${{ matrix.test_timeout_seconds }}
-          # Ubuntu has sh, dash, and bash, and the step above adds zsh, so the
-          # shell parity tests fail here if any of them is missing.
-          FX_TEST_SHELL_PARITY_ALL_SHELLS: "1"
-        run: |
-          started_at=$SECONDS
-          trap 'printf "Unit tests elapsed: %ss\n" "$((SECONDS - started_at))"' EXIT
-          timeout "${TEST_TIMEOUT_SECONDS}s" zig build test -Doptimize=${{ matrix.optimize }} --summary all
-
-      - name: Save Zig cache
-        uses: ./.github/actions/save-zig-cache
-        with:
-          cache-key: ${{ steps.zig.outputs.cache-key }}
-          cache-hit: ${{ steps.zig.outputs.cache-hit }}
-
   # The SDK jobs are part of this required check because Publish libfx relies
   # on them instead of rerunning the package qualification before publishing.
   zig:
     name: Build & Test
     if: ${{ always() && !inputs.dev_gate }}
-    needs: [zig_mode, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host, tla-transcript-window, tla-subagent, tla-managed-execution, tla-acp]
+    needs: [zig_mode, checks, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host, tla-transcript-window, tla-subagent, tla-managed-execution, tla-acp]
     runs-on: ubuntu-latest
     steps:
       - name: Require unit tests and every SDK job
@@ -212,7 +281,7 @@ jobs:
           RESULTS: ${{ toJSON(needs.*.result) }}
         run: |
           printf '%s\n' "$RESULTS"
-          jq -e 'length == 12 and all(.[]; . == "success")' <<<"$RESULTS"
+          jq -e 'length == 14 and all(.[]; . == "success")' <<<"$RESULTS"
 
   build:
     name: Build fx (ReleaseSafe)
@@ -651,18 +720,18 @@ jobs:
           node sdk/tests/test-term-demo-package.mjs
           node sdk/scripts/package-libfx.mjs sdk/dist native-addons/libfx.linux-x64.node native-addons/libfx.linux-arm64.node native-addons/libfx.darwin-x64.node native-addons/libfx.darwin-arm64.node
           node --experimental-wasm-jspi sdk/tests/test-node-async-assets.mjs sdk/dist/libfx
-          npm pack ./sdk/dist/libfx --ignore-scripts --json > /tmp/libfx-pack.json
-          mv "$(node -p 'require("/tmp/libfx-pack.json")[0].filename')" /tmp/libfx-package.tgz
-          mkdir -p /tmp/libfx-native
-          for package in sdk/dist/libfx-*/; do npm pack "./$package" --ignore-scripts --pack-destination /tmp/libfx-native; done
-          node sdk/tests/test-packed-example.mjs /tmp/libfx-package.tgz native esm --native-dir /tmp/libfx-native
-          node sdk/tests/test-packed-example.mjs /tmp/libfx-package.tgz native cjs --native-dir /tmp/libfx-native
-          node --experimental-wasm-jspi sdk/tests/test-packed-example.mjs /tmp/libfx-package.tgz wasm esm
-          node --experimental-wasm-jspi sdk/tests/test-packed-example.mjs /tmp/libfx-package.tgz wasm cjs
+          npm pack ./sdk/dist/libfx --ignore-scripts --json > "$RUNNER_TEMP/libfx-pack.json"
+          mv "$(node -p 'require(process.env.RUNNER_TEMP + "/libfx-pack.json")[0].filename')" "$RUNNER_TEMP/libfx-package.tgz"
+          mkdir -p "$RUNNER_TEMP/libfx-native"
+          for package in sdk/dist/libfx-*/; do npm pack "./$package" --ignore-scripts --pack-destination "$RUNNER_TEMP/libfx-native"; done
+          node sdk/tests/test-packed-example.mjs "$RUNNER_TEMP/libfx-package.tgz" native esm --native-dir "$RUNNER_TEMP/libfx-native"
+          node sdk/tests/test-packed-example.mjs "$RUNNER_TEMP/libfx-package.tgz" native cjs --native-dir "$RUNNER_TEMP/libfx-native"
+          node --experimental-wasm-jspi sdk/tests/test-packed-example.mjs "$RUNNER_TEMP/libfx-package.tgz" wasm esm
+          node --experimental-wasm-jspi sdk/tests/test-packed-example.mjs "$RUNNER_TEMP/libfx-package.tgz" wasm cjs
 
       - name: Test package recovery and lifecycle boundaries
         run: |
-          node sdk/tests/test-package-resilience.mjs --package /tmp/libfx-package.tgz --native-dir /tmp/libfx-native \
+          node sdk/tests/test-package-resilience.mjs --package "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native" \
             --cheap-cycles 100 --tool-workflows 20 --duration-ms 5000 --concurrency 4 \
             --json-out "${{ runner.temp }}/libfx-package-evidence/resilience.json"
 
@@ -673,9 +742,9 @@ jobs:
         env:
           LIBFX_TEST_ARTIFACT_ROOT: ${{ runner.temp }}/libfx-package-evidence
         run: |
-          node sdk/tests/test-next-package.mjs /tmp/libfx-package.tgz --native-dir /tmp/libfx-native
-          node sdk/tests/test-next-package.mjs /tmp/libfx-package.tgz --native-dir /tmp/libfx-native --webpack
-          node sdk/tests/test-next-package.mjs /tmp/libfx-package.tgz --native-dir /tmp/libfx-native --next15
+          node sdk/tests/test-next-package.mjs "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native"
+          node sdk/tests/test-next-package.mjs "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native" --webpack
+          node sdk/tests/test-next-package.mjs "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native" --next15
 
       - name: Retain package qualification evidence
         if: always()
@@ -729,21 +798,21 @@ jobs:
       - name: Package libfx and its platform packages
         run: |
           node sdk/scripts/package-libfx.mjs sdk/dist native-addons/libfx.linux-x64.node native-addons/libfx.linux-arm64.node native-addons/libfx.darwin-x64.node native-addons/libfx.darwin-arm64.node
-          npm pack ./sdk/dist/libfx --ignore-scripts --json > /tmp/libfx-pack.json
-          mv "$(node -p 'require("/tmp/libfx-pack.json")[0].filename')" /tmp/libfx-package.tgz
-          mkdir -p /tmp/libfx-native
-          for package in sdk/dist/libfx-*/; do npm pack "./$package" --ignore-scripts --pack-destination /tmp/libfx-native; done
+          npm pack ./sdk/dist/libfx --ignore-scripts --json > "$RUNNER_TEMP/libfx-pack.json"
+          mv "$(node -p 'require(process.env.RUNNER_TEMP + "/libfx-pack.json")[0].filename')" "$RUNNER_TEMP/libfx-package.tgz"
+          mkdir -p "$RUNNER_TEMP/libfx-native"
+          for package in sdk/dist/libfx-*/; do npm pack "./$package" --ignore-scripts --pack-destination "$RUNNER_TEMP/libfx-native"; done
 
       # With the platform package, Node.js loads no WebAssembly host code;
       # with only the macOS package, libfx names the Linux one it needs.
       - name: Check what Node.js loads from libfx
-        run: node sdk/tests/test-node-load-graph.mjs /tmp/libfx-package.tgz --native-dir /tmp/libfx-native
+        run: node sdk/tests/test-node-load-graph.mjs "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native"
 
       - name: Check browser bundles
-        run: node sdk/tests/test-browser-bundles.mjs /tmp/libfx-package.tgz
+        run: node sdk/tests/test-browser-bundles.mjs "$RUNNER_TEMP/libfx-package.tgz"
 
       - name: Check package sizes
-        run: node sdk/tests/test-package-size.mjs /tmp/libfx-package.tgz --native-dir /tmp/libfx-native
+        run: node sdk/tests/test-package-size.mjs "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native"
 
       # Information only: which areas the libfx builds ship, as code bytes
       # per Zig namespace, in the job summary.
@@ -763,8 +832,8 @@ jobs:
       # supports.
       - name: Lint the package and its types
         run: |
-          sdk/tests/tools/node_modules/.bin/publint /tmp/libfx-package.tgz
-          sdk/tests/tools/node_modules/.bin/attw /tmp/libfx-package.tgz --profile node16 --ignore-rules cjs-resolves-to-esm
+          sdk/tests/tools/node_modules/.bin/publint "$RUNNER_TEMP/libfx-package.tgz"
+          sdk/tests/tools/node_modules/.bin/attw "$RUNNER_TEMP/libfx-package.tgz" --profile node16 --ignore-rules cjs-resolves-to-esm
 
   sdk-browser-wasm:
     name: SDK (Browser + WASM)
@@ -1131,19 +1200,27 @@ jobs:
       matrix:
         shard:
           - index: 0
-            label: "1/4"
+            label: "1/8"
           - index: 1
-            label: "2/4"
+            label: "2/8"
           - index: 2
-            label: "3/4"
+            label: "3/8"
           - index: 3
-            label: "4/4"
+            label: "4/8"
+          - index: 4
+            label: "5/8"
+          - index: 5
+            label: "6/8"
+          - index: 6
+            label: "7/8"
+          - index: 7
+            label: "8/8"
     env:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
       FX_REQUIRE_TMUX: "1"
       SHARD_INDEX: ${{ matrix.shard.index }}
-      SHARD_COUNT: 4
+      SHARD_COUNT: 8
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1319,6 +1396,7 @@ jobs:
             benchmarks/startup.sh
             scripts/check-agents-boundary.sh
             scripts/check-compactor-boundary.sh
+            scripts/check-hooks-boundary.sh
             scripts/check-indexer-boundary.sh
             scripts/check-public-surface.sh
             scripts/check-recovery-boundary.sh
