@@ -1355,7 +1355,17 @@ pub fn handlePromptWithInputId(
     };
     var unused_v2_input_id = v2_input_id;
     errdefer withdrawUnusedV2Input(session, unused_v2_input_id);
-    if (!try server.selectCredentialForProvider(state, session.provider)) {
+    const selected = server.selectCredentialForProvider(state, session.provider) catch |err| {
+        const message = switch (err) {
+            error.GoogleSignInRequired => credentials.google_sign_in_required_message,
+            error.GoogleSessionDamaged => credentials.google_session_damaged_message,
+            else => return err,
+        };
+        withdrawUnusedV2Input(session, unused_v2_input_id);
+        unused_v2_input_id = null;
+        return .{ .rpc_error = .{ .code = ErrorCode.invalid_request, .message = message } };
+    };
+    if (!selected) {
         withdrawUnusedV2Input(session, unused_v2_input_id);
         unused_v2_input_id = null;
         return .{ .rpc_error = .{
@@ -3669,6 +3679,18 @@ fn handBackUnplacedSteersLocked(alloc: Allocator, backing: Allocator, session: *
 /// started this way is the child's, never the user's, so its root context
 /// stays the user's own request. Returns the prompt's outcome when a turn
 /// ends it early. Each turn's usage is added to `usage_total` when it ends.
+const AcpUnansweredApprovalCheck = struct {
+    ctx: *AcpContext,
+    root_user_intent_context: []const u8,
+
+    fn check(raw: *anyopaque, arena: Allocator, agent: []const u8, call: ToolCall) anyerror!?[]const u8 {
+        const self: *AcpUnansweredApprovalCheck = @ptrCast(@alignCast(raw));
+        var tool_ctx = try self.ctx.toolContext(arena);
+        tool_ctx.root_user_intent_context = self.root_user_intent_context;
+        return tool_runtime.checkSubagentApprovalCall(tool_ctx, arena, agent, call);
+    }
+};
+
 fn runReportTurns(
     state: *server.ServerState,
     session: *server.ActiveSessionState,
@@ -3681,12 +3703,27 @@ fn runReportTurns(
 ) !?TerminalOutcome {
     const tree = state.subagent_host orelse return null;
     while (true) {
-        switch (tree.awaitMailOrQuiet(&state.worker, &session.cancel_flag, false)) {
+        switch (tree.awaitMailOrQuiet(&state.worker, &session.cancel_flag, true)) {
             .quiet, .stopped => return null,
             .mail => {},
-            // ACP never asks for the fallback: a person can still answer the
-            // approval there, so it keeps waiting.
-            .approvals_unanswered => {},
+            // Main's turn left subagent approvals unanswered: ask the ACP
+            // client directly (`tests/tla/subagent/ParentApproval.tla` `AskClient`).
+            .approvals_unanswered => {
+                var check = AcpUnansweredApprovalCheck{
+                    .ctx = ctx,
+                    .root_user_intent_context = base.root_user_intent_context,
+                };
+                const resolved = tree.askUnansweredApprovals(&session.cancel_flag, .{
+                    .context = &check,
+                    .check_fn = AcpUnansweredApprovalCheck.check,
+                });
+                if (resolved == 0) {
+                    debug_trace.eventf("mailbox", "approvals_prompt_empty", .{}, "reason=nothing_answered", .{});
+                    if (session.cancel_flag.load(.seq_cst)) return null;
+                    _ = state.worker.waitForPostOrNudgeTimeout(@TypeOf(tree.*).cancel_poll);
+                }
+                continue;
+            },
         }
         const next = state.worker.takeQueuedPrompt(std.heap.c_allocator) orelse continue;
         defer worker_runtime.freeQueuedPrompt(std.heap.c_allocator, next);
@@ -5726,34 +5763,59 @@ test "a refresh and a tool call share the server's sign-in" {
     var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
 
     const Caller = struct {
-        fn run(context: *AcpContext, a: Allocator, seen: *std.atomic.Value(usize)) void {
-            for (0..100) |_| {
+        const rounds: usize = 100;
+        /// Reads a key on every round and counts it: a call that fails is
+        /// counted too, so a thread that stopped early shows in the round
+        /// count instead of passing unseen.
+        fn run(context: *AcpContext, a: Allocator, calls: *std.atomic.Value(usize), failures: *std.atomic.Value(usize)) void {
+            for (0..rounds) |_| {
                 var arena = std.heap.ArenaAllocator.init(a);
                 defer arena.deinit();
-                const tool_ctx = context.toolContext(arena.allocator()) catch return;
-                _ = seen.fetchAdd(tool_ctx.api_key.len, .monotonic);
+                const tool_ctx = context.toolContext(arena.allocator()) catch {
+                    _ = failures.fetchAdd(1, .monotonic);
+                    continue;
+                };
+                if (tool_ctx.api_key.len == 0) {
+                    _ = failures.fetchAdd(1, .monotonic);
+                    continue;
+                }
+                _ = calls.fetchAdd(1, .monotonic);
             }
         }
     };
     const Adopter = struct {
-        fn run(server_state: *server.ServerState, a: Allocator) void {
-            for (0..100) |_| {
+        const rounds: usize = 100;
+        fn run(server_state: *server.ServerState, a: Allocator, adopted: *std.atomic.Value(usize), failures: *std.atomic.Value(usize)) void {
+            for (0..rounds) |_| {
                 var credential: credentials.Credential = .{
-                    .token = a.dupe(u8, "rotating-token") catch return,
+                    .token = a.dupe(u8, "rotating-token") catch {
+                        _ = failures.fetchAdd(1, .monotonic);
+                        continue;
+                    },
                     .source = .ai_gateway_api_key,
                 };
                 server_state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
                 defer server_state.subagent_authority_mutex.unlock(io_mod.getIo());
                 server.adoptServerCredential(server_state, &credential);
+                _ = adopted.fetchAdd(1, .monotonic);
             }
         }
     };
-    var seen = std.atomic.Value(usize).init(0);
-    const caller = try std.Thread.spawn(.{}, Caller.run, .{ &ctx, alloc, &seen });
-    const adopter = try std.Thread.spawn(.{}, Adopter.run, .{ &state, alloc });
-    caller.join();
-    adopter.join();
-    try std.testing.expect(seen.load(.monotonic) > 0);
+    var calls = std.atomic.Value(usize).init(0);
+    var adopted = std.atomic.Value(usize).init(0);
+    var failures = std.atomic.Value(usize).init(0);
+    // Both threads join once when this block ends, so a failing assertion
+    // below cannot join one twice.
+    {
+        const caller = try std.Thread.spawn(.{}, Caller.run, .{ &ctx, alloc, &calls, &failures });
+        defer caller.join();
+        const adopter = try std.Thread.spawn(.{}, Adopter.run, .{ &state, alloc, &adopted, &failures });
+        defer adopter.join();
+    }
+    // Both threads ran every round without a failure, so neither stopped early.
+    try std.testing.expectEqual(Caller.rounds, calls.load(.monotonic));
+    try std.testing.expectEqual(Adopter.rounds, adopted.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), failures.load(.monotonic));
 }
 
 test "a tool call keeps the sign-in a refresh replaces" {
@@ -6985,7 +7047,9 @@ test "ACP turn sign-in outlives a refreshed credential the server publishes" {
 const SignInRace = struct {
     state: *server.ServerState,
     publishes: u32,
+    rounds: u32,
     publisher_done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    published: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     captures: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     torn: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
@@ -7006,12 +7070,20 @@ const SignInRace = struct {
     fn runPublisher(self: *SignInRace) void {
         defer self.publisher_done.store(true, .release);
         var number: u32 = 1;
-        while (number <= self.publishes) : (number += 1) publish(self.state, number) catch return;
+        while (number <= self.publishes) : (number += 1) {
+            publish(self.state, number) catch return;
+            _ = self.published.fetchAdd(1, .release);
+        }
     }
 
+    /// Takes exactly `rounds` captures whatever order the threads run in: it
+    /// waits for the first credential beside a running publisher, and it never
+    /// stops because the publisher finished (RULES.md R7.3: a signal, no sleep).
     fn runCapturer(self: *SignInRace) void {
         const alloc = std.testing.allocator;
-        while (!self.publisher_done.load(.acquire)) {
+        while (self.published.load(.acquire) == 0 and
+            !self.publisher_done.load(.acquire)) std.atomic.spinLoopHint();
+        for (0..self.rounds) |_| {
             var sign_in = TurnSignIn.capture(alloc, self.state, &self.state.active_session.?) catch {
                 _ = self.torn.fetchAdd(1, .monotonic);
                 continue;
@@ -7046,13 +7118,20 @@ test "ACP turn sign-in is one whole credential while a refresh publishes beside 
     defer state.deinit();
     try SignInRace.publish(&state, 0);
 
-    var race: SignInRace = .{ .state = &state, .publishes = 4000 };
-    const publisher = try std.Thread.spawn(.{}, SignInRace.runPublisher, .{&race});
-    const capturer = try std.Thread.spawn(.{}, SignInRace.runCapturer, .{&race});
-    publisher.join();
-    capturer.join();
+    var race: SignInRace = .{ .state = &state, .publishes = 4000, .rounds = 4000 };
+    // Both threads join once when this block ends, so a failing assertion
+    // below cannot join one twice.
+    {
+        const publisher = try std.Thread.spawn(.{}, SignInRace.runPublisher, .{&race});
+        defer publisher.join();
+        const capturer = try std.Thread.spawn(.{}, SignInRace.runCapturer, .{&race});
+        defer capturer.join();
+    }
 
-    try std.testing.expect(race.captures.load(.monotonic) > 0);
+    // Both threads ran every round, so neither finished before it began, and no
+    // capture between two publishes was torn.
+    try std.testing.expectEqual(race.publishes, race.published.load(.monotonic));
+    try std.testing.expectEqual(race.rounds, race.captures.load(.monotonic));
     try std.testing.expectEqual(@as(u32, 0), race.torn.load(.monotonic));
 }
 

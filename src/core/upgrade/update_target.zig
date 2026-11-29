@@ -402,3 +402,92 @@ test "a dev manifest ignores a build number that is not a positive whole number"
         try std.testing.expectEqual(@as(u32, 0), target.build());
     }
 }
+
+test "a dev manifest keeps the largest u32 build number and ignores one past i64" {
+    const alloc = std.testing.allocator;
+    var largest = try Target.parseDevManifest(alloc, "{\"version\":\"0.0.18\",\"commit\":\"1111111111111111111111111111111111111111\",\"build\":4294967295}");
+    defer largest.deinit(alloc);
+    try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), largest.build());
+
+    var past_i64 = try Target.parseDevManifest(alloc, "{\"version\":\"0.0.18\",\"commit\":\"1111111111111111111111111111111111111111\",\"build\":9223372036854775808}");
+    defer past_i64.deinit(alloc);
+    try std.testing.expectEqual(@as(u32, 0), past_i64.build());
+}
+
+fn fuzzDevManifest(_: void, smith: *std.testing.Smith) anyerror!void {
+    const alloc = std.testing.allocator;
+    var buffer: [max_manifest_bytes + 64]u8 = undefined;
+    const bytes = buffer[0..@intCast(smith.slice(&buffer))];
+    var target = Target.parseDevManifest(alloc, bytes) catch |err| switch (err) {
+        error.ManifestTooLarge => return std.testing.expect(bytes.len > max_manifest_bytes),
+        error.InvalidManifest => return std.testing.expect(bytes.len <= max_manifest_bytes),
+        else => return err,
+    };
+    defer target.deinit(alloc);
+    // What parses is a dev target whose parts a download path can use as is.
+    try std.testing.expect(bytes.len <= max_manifest_bytes);
+    const dev = target.dev;
+    try std.testing.expect(isValidVersion(dev.version));
+    try std.testing.expect(isValidRevision(dev.revision));
+    try std.testing.expect(std.mem.startsWith(u8, dev.artifact_ref, "dev/"));
+    try std.testing.expectEqualStrings(dev.revision, dev.artifact_ref["dev/".len..]);
+}
+
+fn fuzzStableTarget(_: void, smith: *std.testing.Smith) anyerror!void {
+    const alloc = std.testing.allocator;
+    // `latest.txt` is read with a 128-byte bound (`upgrade_helpers.zig`).
+    var buffer: [128]u8 = undefined;
+    const bytes = buffer[0..@intCast(smith.slice(&buffer))];
+    var target = Target.initStable(alloc, bytes) catch |err| switch (err) {
+        error.InvalidVersion => return,
+        else => return err,
+    };
+    defer target.deinit(alloc);
+    // What parses is a stable target whose artifact path is the trimmed text,
+    // made only of digits and dots after an optional leading `v`.
+    const stable = target.stable;
+    // Checked apart from isValidVersion, so a broken range check still fails
+    // here: three parts, each a whole number that fits a u32.
+    var parts = std.mem.splitScalar(u8, stable.version, '.');
+    var count: usize = 0;
+    while (parts.next()) |part| : (count += 1) {
+        try std.testing.expect(part.len > 0);
+        _ = try std.fmt.parseUnsigned(u32, part, 10);
+    }
+    try std.testing.expectEqual(@as(usize, 3), count);
+    try std.testing.expectEqualStrings(std.mem.trim(u8, bytes, " \t\r\n"), stable.artifact_ref);
+    try std.testing.expectEqualStrings(normalizeVersion(stable.artifact_ref), stable.version);
+    for (stable.artifact_ref, 0..) |byte, i| {
+        try std.testing.expect(std.ascii.isDigit(byte) or byte == '.' or (i == 0 and byte == 'v'));
+    }
+}
+
+test "a stable latest.txt parses into a safe target or is refused on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzStableTarget, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "v0.0.18\n",
+            "0.3.62",
+            " \tv1.2.3\r\n",
+            "v4294967295.0.0",
+            "v4294967296.0.0",
+            "vv1.2.3",
+            "v1.2",
+            "../v1.2.3",
+            "\xff\x00",
+        }) ++ @import("fuzz_corpus").stable_target.*),
+    });
+}
+
+test "a dev manifest parses into a safe target or is refused on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzDevManifest, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "{\"version\":\"0.3.62\",\"commit\":\"0123456789abcdef0123456789abcdef01234567\"}",
+            "{\"version\":\"v0.0.18\",\"commit\":\"1111111111111111111111111111111111111111\",\"build\":4294967295}",
+            "{\"version\":\"0.0.18\",\"commit\":\"\\u0031111111\",\"build\":9223372036854775808}",
+            "{\"version\":\"0.3.62\",\"commit\":\"../escape\"}",
+            "[\"0.3.62\"]",
+            "{\"version\":",
+            "\xff\x00{",
+        }) ++ @import("fuzz_corpus").dev_manifest.*),
+    });
+}

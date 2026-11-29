@@ -50,6 +50,7 @@ const app_bootstrap_runtime = @import("core/app/app_bootstrap_runtime.zig");
 const sandbox_policy = @import("core/runner/runner.zig");
 const app_trust_runtime = @import("core/app/app_trust_runtime.zig");
 const workspace_trust = @import("core/workspace_trust/workspace_trust.zig");
+const rex_rename = @import("core/rex_rename/rex_rename.zig");
 const app_notification_runtime = @import("core/app/app_notification_runtime.zig");
 const app_permission_runtime = @import("core/app/app_permission_runtime.zig");
 const app_process_runtime = @import("core/app/app_process_runtime.zig");
@@ -591,6 +592,8 @@ const App = struct {
     ),
     /// Folder access gate state; `Gate` owns its state and `app_trust_runtime` owns the app glue.
     trust: workspace_trust.gate.Gate = .{},
+    /// Names the Rex session after the main chat's title, in a Rex tab.
+    rex_rename: rex_rename.Renamer = .{},
     provider_selection: provider_runtime.Runtime = provider_runtime.Runtime.init(std.heap.c_allocator),
     model_cache: model_cache_runtime.Runtime = model_cache_runtime.Runtime.init(std.heap.c_allocator, builtin_gateway.models_path),
     /// Personal keyboard shortcuts from the profile, reloaded at turn ends.
@@ -706,6 +709,9 @@ const App = struct {
     /// Resolved `session_titles` preference: generate a model-written session
     /// title from the first prompt of a fresh session.
     session_title_generation: bool = true,
+    /// Resolved `rex_session_rename` preference: name the Rex session after
+    /// the main chat's title when Rex lets agents rename sessions.
+    rex_session_rename_enabled: bool = true,
     /// Resolved `cache_warming` preference: ping a waiting Claude
     /// conversation's prompt cache so it stays alive.
     cache_warming: bool = true,
@@ -718,10 +724,6 @@ const App = struct {
 
     pub fn anyMenuOrPickerActive(self: *const Self, agent: *const agents.Agent) bool {
         return RenderAppRuntime.anyMenuOrPickerActive(self, agent);
-    }
-
-    pub fn anyDraftNonEmpty(self: *const Self, agent: *const agents.Agent) bool {
-        return UpgradeAppRuntime.anyDraftNonEmpty(self, agent);
     }
 
     pub fn init(
@@ -1113,6 +1115,7 @@ const App = struct {
         main_agent.worker.requestShutdown();
         SessionAppRuntime.requestPersistenceShutdown(main_agent);
         self.upgrader.stopForProcessExit();
+        self.rex_rename.stopForProcessExit();
         self.file_index.requestStop();
         WorkspaceAppRuntime.requestStop(self);
         main_agent.managed_executions.terminateForProcessExit();
@@ -1198,6 +1201,7 @@ const App = struct {
         main_agent.managed_executions.shutdown();
         self.terminal_client.closeOwnedTerminals();
         self.upgrader.stop();
+        self.rex_rename.deinit();
         self.file_index.requestStop();
         WorkspaceAppRuntime.requestStop(self);
         shutdown_trace.mark("background_stops_requested");
@@ -2057,6 +2061,10 @@ const App = struct {
         try InputSubmitRuntime.request_context_compaction(self, agent);
     }
 
+    pub fn submitUserPrompt(self: *App, text: []const u8) !void {
+        try InputSubmitRuntime.submitUserPrompt(self, text);
+    }
+
     pub fn enqueueContextCompaction(self: *App, agent: *agents.Agent, operation_id: @import("core/output/compaction_activity.zig").OperationId) !bool {
         if (agent.worker.isProcessing() or agent.worker.queuedPromptCount() > 0) return false;
         const model = try std.heap.c_allocator.dupe(u8, provider_runtime.modelOf(self, agent));
@@ -2142,6 +2150,11 @@ const App = struct {
 
     pub fn mcpHostStatusesNow(self: *App, alloc: Allocator) Allocator.Error!?[]mcp_host.Status {
         return self.mcp.hostStatusesNow(alloc);
+    }
+
+    /// How this process's MCP sign-ins ended, for `/trace`.
+    pub fn mcpHostSignInEvents(_: *App, alloc: Allocator) Allocator.Error!mcp_host.sign_in_events.Snapshot {
+        return mcp_host.sign_in_events.snapshot(alloc);
     }
 
     pub fn refreshMcpHostStatus(self: *App) void {
@@ -2457,7 +2470,7 @@ const App = struct {
     }
 
     pub fn providerSet(self: *const App) provider_set.Set {
-        if (self.provider_selection.model_requests_blocked) return .{ .gateway = .{}, .codex = .{}, .grok = .{} };
+        if (self.provider_selection.model_requests_blocked) return .{ .gateway = .{}, .codex = .{}, .grok = .{}, .google = .{} };
         if (comptime host_target.is_wasm) {
             return provider_set.gateway_only(.{
                 .capabilities = .{
@@ -2490,6 +2503,7 @@ const App = struct {
             providers.gateway.permission_reviewer = null;
             providers.codex.permission_reviewer = null;
             providers.grok.permission_reviewer = null;
+            providers.google.permission_reviewer = null;
         }
         return providers;
     }
@@ -3540,6 +3554,7 @@ const App = struct {
         }
         if (comptime host_profile.durable_sessions) {
             SessionAppRuntime.collectInterruptedTurnHint(self);
+            SessionAppRuntime.renameRexSessionAfterFirstFrame(self);
             try SessionAppRuntime.pollPendingInputRestore(self, self.screenAgent());
         }
         InputSubmitRuntime.collectPendingSubmissionFacts(self, self.screenAgent());
@@ -3897,11 +3912,11 @@ const App = struct {
         return AgentsAppRuntime.keepLentApproval(self, agent, pending);
     }
 
-    /// The worker and id of the subagent whose approval main's prompt
-    /// shows, while main is on screen, or null for main's own.
-    pub fn lentApproval(self: *App) ?struct { worker: *WorkerRuntime, id: []const u8 } {
+    /// The id of the subagent whose approval main's prompt shows, while main
+    /// is on screen, or null for main's own.
+    pub fn lentApproval(self: *App) ?[]const u8 {
         const child = AgentsAppRuntime.lentApproval(self, self.screenAgent()) orelse return null;
-        return .{ .worker = &child.agent.worker, .id = child.id };
+        return child.id;
     }
 
     /// The worker that owns the approval on screen: the subagent's while its
@@ -5816,7 +5831,9 @@ test {
     _ = @import("core/mcp_host/login_words.zig");
     _ = @import("core/mcp/tool_lookup.zig");
     _ = @import("core/recovery/recovery.zig");
+    _ = @import("core/flight_recorder/flight_recorder.zig");
     _ = @import("core/workspace_trust/workspace_trust.zig");
+    _ = @import("core/rex_rename/rex_rename.zig");
     _ = @import("core/app/app_trust_runtime.zig");
     _ = @import("core/app/personal_shortcut_runtime.zig");
     _ = @import("ui/footer/trust_prompt_ui.zig");
@@ -5860,6 +5877,7 @@ test {
     _ = @import("core/app/app_callbacks.zig");
     _ = @import("core/app/app_commands.zig");
     _ = @import("core/app/usage_host.zig");
+    _ = @import("usage/usage.zig");
     _ = credits_lookup;
     _ = @import("core/app/app_entry_runtime.zig");
     _ = @import("core/app/app_input_runtime.zig");
@@ -5905,6 +5923,8 @@ test {
     _ = @import("core/slash_commands/command_specs.zig");
     _ = @import("core/config/config_runtime.zig");
     _ = @import("core/config/settings_store.zig");
+    _ = @import("core/config/settings_schema.zig");
+    _ = @import("core/cli/cli_config.zig");
     _ = @import("core/session/session_title_generation.zig");
     _ = @import("ui/footer/agents_menu_presentation.zig");
     _ = @import("ui/footer/compact_command_menu_presentation.zig");
@@ -5938,8 +5958,17 @@ test {
     _ = @import("core/gateway/provider_versions.zig");
     _ = @import("gateway/xai_grok.zig");
     _ = @import("gateway/xai_grok_permission_reviewer.zig");
+    _ = @import("gateway/gemini_errors.zig");
+    _ = @import("gateway/gemini_interactions_protocol.zig");
+    _ = @import("gateway/google_gemini.zig");
+    _ = @import("gateway/google_gemini_models.zig");
+    _ = @import("gateway/google_gemini_permission_reviewer.zig");
     _ = credentials;
     _ = @import("core/auth/oauth.zig");
+    _ = @import("core/auth/dpop.zig");
+    _ = @import("core/auth/google_oauth.zig");
+    _ = @import("core/auth/google_refresh.zig");
+    _ = @import("core/auth/google_session.zig");
     _ = @import("core/auth/oauth_session.zig");
     _ = @import("core/auth/pending_revocation.zig");
     _ = @import("core/mcp_host/kept_sign_outs.zig");
@@ -5970,6 +5999,7 @@ test {
     _ = @import("core/github/github_publish.zig");
     _ = @import("core/github/github_workflows.zig");
     _ = @import("core/hosts/host.zig");
+    _ = @import("core/hosts/native.zig");
     _ = @import("core/hooks/common.zig");
     _ = @import("core/hooks/definitions.zig");
     _ = @import("core/hooks/prompt.zig");
@@ -6113,6 +6143,7 @@ test {
     _ = @import("gateway/host_model_catalog.zig");
     _ = @import("gateway/host_openai_codex.zig");
     _ = @import("gateway/host_xai_grok.zig");
+    _ = @import("gateway/host_google_gemini.zig");
     _ = @import("gateway/host_chat_completions.zig");
 }
 
@@ -8587,7 +8618,8 @@ test "a hidden subagent's approval is lent to main's screen, answered on its wor
     try std.testing.expect(app.approval_lender == writer);
     try std.testing.expect(app.main_agent.approval_prompt.isActive());
     try std.testing.expect(!writer.agent.approval_prompt.isActive());
-    try std.testing.expect(app.lentApproval().?.worker == &writer.agent.worker);
+    try std.testing.expectEqualStrings("writer-id", app.lentApproval().?);
+    try std.testing.expect(app.approvalWorker(&app.main_agent) == &writer.agent.worker);
     // Main keeps it while its own worker asks nothing, and no question is
     // lent over it.
     try std.testing.expect(app.keepLentApproval(app.screenAgent(), null));
@@ -9374,28 +9406,34 @@ test "subagents' workers and main's worker add approvals while main's worker and
         }
     };
     var race = Race{ .app = app };
-    const first_writer = try std.Thread.spawn(.{}, Race.write, .{ &race, &first.agent, "a" });
-    const second_writer = try std.Thread.spawn(.{}, Race.write, .{ &race, &second.agent, "b" });
-    // Main's worker writes its own answers, each at once. Main's thread writes
-    // the same answers below, as it does when it handles the events that carry
-    // them.
-    const main_writer = try std.Thread.spawn(.{}, Race.write, .{ &race, &app.main_agent, "m" });
-    const worker_reader = try std.Thread.spawn(.{}, Race.readAsWorker, .{&race});
-    const main_reader = try std.Thread.spawn(.{}, Race.readAsMainThread, .{&race});
-    const display_reader = try std.Thread.spawn(.{}, Race.readForDisplay, .{&race});
-    // Main's thread handles the events for main's own answers meanwhile: the
-    // same approvals its worker has written, which add no second row.
-    for (0..Race.approvals) |i| {
-        var buf: [16]u8 = undefined;
-        const target = try std.mem.print(&buf, "m-{d}", .{i});
-        try Permission.allowForSession(app, &app.main_agent, "skill", target, 0);
+    // Every thread joins once when this block ends, so a failing assertion
+    // below cannot join one twice. The three writers decrement `writers_left`
+    // themselves and every reader starts only after all three, so a started
+    // reader always sees it reach zero and a join cannot hang.
+    {
+        const first_writer = try std.Thread.spawn(.{}, Race.write, .{ &race, &first.agent, "a" });
+        defer first_writer.join();
+        const second_writer = try std.Thread.spawn(.{}, Race.write, .{ &race, &second.agent, "b" });
+        defer second_writer.join();
+        // Main's worker writes its own answers, each at once. Main's thread writes
+        // the same answers below, as it does when it handles the events that carry
+        // them.
+        const main_writer = try std.Thread.spawn(.{}, Race.write, .{ &race, &app.main_agent, "m" });
+        defer main_writer.join();
+        const worker_reader = try std.Thread.spawn(.{}, Race.readAsWorker, .{&race});
+        defer worker_reader.join();
+        const main_reader = try std.Thread.spawn(.{}, Race.readAsMainThread, .{&race});
+        defer main_reader.join();
+        const display_reader = try std.Thread.spawn(.{}, Race.readForDisplay, .{&race});
+        defer display_reader.join();
+        // Main's thread handles the events for main's own answers meanwhile: the
+        // same approvals its worker has written, which add no second row.
+        for (0..Race.approvals) |i| {
+            var buf: [16]u8 = undefined;
+            const target = try std.mem.print(&buf, "m-{d}", .{i});
+            try Permission.allowForSession(app, &app.main_agent, "skill", target, 0);
+        }
     }
-    first_writer.join();
-    second_writer.join();
-    main_writer.join();
-    worker_reader.join();
-    main_reader.join();
-    display_reader.join();
 
     try std.testing.expectEqual(@as(u32, 0), race.torn.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 3 * Race.approvals), grantCount(app, &app.main_agent));
