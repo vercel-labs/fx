@@ -462,6 +462,14 @@ test "the Fork and rewind section says a fork sends list_changed for the new ses
     try std.testing.expect(std.mem.find(u8, intro[0..hint], "A fork saves its new session when it is made") != null);
 }
 
+test "the Fork and rewind model summary says TLC checks a stale client cannot rewind before it loads again" {
+    const start = std.mem.find(u8, fx_spec.bytes, "`tests/tla/acp/AcpForkRewind.tla` models these rules") orelse return error.TestUnexpectedResult;
+    const rest = fx_spec.bytes[start..];
+    const summary = rest[0 .. std.mem.find(u8, rest, "\n\n") orelse rest.len];
+    try std.testing.expect(std.mem.find(u8, summary, "`NoStaleRewinder`") != null);
+    try std.testing.expect(std.mem.find(u8, summary, "a stale client cannot rewind before it loads again") != null);
+}
+
 /// Returns the text of the `## ` section of `doc` titled `title`, up to the next `## ` heading.
 fn section(doc: []const u8, comptime title: []const u8) ?[]const u8 {
     const heading = "\n## " ++ title ++ "\n";
