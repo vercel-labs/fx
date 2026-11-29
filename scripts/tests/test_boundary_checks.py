@@ -160,6 +160,24 @@ class BoundaryCheckTests(unittest.TestCase):
                 decoded = FORBIDDEN_ESCAPED[module].replace("\\x75", "u").replace("\\x2e", ".")
                 self.assert_refused(tree.check(module), message, f'src/core/{module}/plant.zig:1:@import("{decoded}")')
 
+    def test_the_agents_check_reads_the_import_list_once(self) -> None:
+        tree = self.tree("once")
+        names = ("one", "two", "three")
+        for name in names:
+            tree.write(f"src/core/{name}.zig", 'const std = @import("std");\n')
+        tree.write("src/core/agents/plant.zig", "".join(f'const {name} = @import("../{name}.zig");\n' for name in names))
+        shim = self.root / "shim"
+        shim.mkdir()
+        runs = self.root / "runs.log"
+        (shim / "python3").write_text(
+            f'#!/bin/sh\ncase "$*" in *zig_imports.py*) echo run >> "{runs}" ;; esac\nexec "{sys.executable}" "$@"\n'
+        )
+        (shim / "python3").chmod(0o755)
+        tree.env["PATH"] = f"{shim}:{tree.env['PATH']}"
+        result = tree.check("agents")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(["run"], runs.read_text().split())
+
     def test_each_check_stops_with_exit_2_when_the_import_list_fails(self) -> None:
         tree = self.tree("symlink")
         os.symlink(tree.root / "src/ui/render.zig", tree.root / "src/core/app/link.zig")
