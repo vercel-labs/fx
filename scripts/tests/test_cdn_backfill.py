@@ -64,38 +64,55 @@ def step_script() -> str:
 
 
 class BackfillLoopTests(unittest.TestCase):
+    def run_backfill(self, root: pathlib.Path, **env: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        tools = root / "tools"
+        tools.mkdir()
+        for name, body in (("gh", FAKE_GH), ("curl", FAKE_CURL)):
+            (tools / name).write_text(body, encoding="utf-8")
+            (tools / name).chmod(0o755)
+        log = root / "curl.log"
+        result = subprocess.run(
+            ["bash", "-c", step_script()],
+            env={
+                **os.environ,
+                "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
+                "PLATFORMS": " ".join(PLATFORMS),
+                "CDN_BASE": "cli",
+                "GITHUB_REPOSITORY": "vercel-labs/fx",
+                "BLOB_READ_WRITE_TOKEN": "token",
+                "FAKE_CURL_LOG": str(log),
+                **env,
+            },
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        return result, log.read_text().split() if log.exists() else []
+
+    def assert_every_version_uploaded(self, result: subprocess.CompletedProcess[str], uploaded: list[str]) -> None:
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for version in VERSIONS:
+            for platform in PLATFORMS:
+                self.assertIn(f"https://blob.vercel-storage.com/cli/{version}/fx-{platform}.tar.gz", uploaded)
+                self.assertIn(f"https://blob.vercel-storage.com/cli/{version}/fx-{platform}.tar.gz.sha256", uploaded)
+        self.assertIn(f"Uploaded: {len(VERSIONS) * len(PLATFORMS) * 2}", result.stdout)
+
     def test_every_version_is_uploaded_when_commands_read_stdin(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
+            self.assert_every_version_uploaded(*self.run_backfill(pathlib.Path(temp)))
+
+    def test_every_version_is_uploaded_with_tmpdir_exported(self) -> None:
+        # Runners and many Linux hosts export TMPDIR, and mktemp -d makes each
+        # version's folder inside it, so the step must not replace or remove it.
+        with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp)
-            tools = root / "tools"
-            tools.mkdir()
-            for name, body in (("gh", FAKE_GH), ("curl", FAKE_CURL)):
-                (tools / name).write_text(body, encoding="utf-8")
-                (tools / name).chmod(0o755)
-            log = root / "curl.log"
-            result = subprocess.run(
-                ["bash", "-c", step_script()],
-                env={
-                    **os.environ,
-                    "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
-                    "PLATFORMS": " ".join(PLATFORMS),
-                    "CDN_BASE": "cli",
-                    "GITHUB_REPOSITORY": "vercel-labs/fx",
-                    "BLOB_READ_WRITE_TOKEN": "token",
-                    "FAKE_CURL_LOG": str(log),
-                },
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            uploaded = log.read_text().split() if log.exists() else []
-            for version in VERSIONS:
-                for platform in PLATFORMS:
-                    self.assertIn(f"https://blob.vercel-storage.com/cli/{version}/fx-{platform}.tar.gz", uploaded)
-                    self.assertIn(f"https://blob.vercel-storage.com/cli/{version}/fx-{platform}.tar.gz.sha256", uploaded)
-            self.assertIn(f"Uploaded: {len(VERSIONS) * len(PLATFORMS) * 2}", result.stdout)
+            tmp = root / "tmp"
+            tmp.mkdir()
+            result, uploaded = self.run_backfill(root, TMPDIR=str(tmp))
+            self.assert_every_version_uploaded(result, uploaded)
+            self.assertTrue(tmp.is_dir(), "the step removed the caller's TMPDIR")
+            self.assertEqual(list(tmp.iterdir()), [], "the step left a version folder behind")
 
     def test_ci_runs_this_test(self) -> None:
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
