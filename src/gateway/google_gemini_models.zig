@@ -975,37 +975,93 @@ test "a list of max_list_pages pages is read whole" {
     try expectIds(catalog.items, &.{ "gemini-3.8-flash", hydrogen_id });
 }
 
-test "a list one model over max_listed_models falls back to the fixed table" {
-    const alloc = std.testing.allocator;
+/// A list of `count` text chat models, gemini-x-0 and up. Caller owns it.
+fn listOfModels(alloc: Allocator, count: usize) ![]u8 {
     var body: std.Io.Writer.Allocating = .init(alloc);
-    defer body.deinit();
+    errdefer body.deinit();
     try body.writer.writeAll("{\"models\":[");
-    for (0..max_listed_models + 1) |index| {
+    for (0..count) |index| {
         if (index != 0) try body.writer.writeByte(',');
         try body.writer.print("{{\"name\":\"models/gemini-x-{d}\",\"supportedGenerationMethods\":[\"generateContent\"]}}", .{index});
     }
     try body.writer.writeAll("]}");
-    const answer = try okAnswerAlloc(alloc, body.written());
-    defer alloc.free(answer);
-    try expectFixedTableFrom(&.{answer}, 1);
+    return body.toOwnedSlice();
 }
 
-test "a list body one byte over max_list_bytes falls back to the fixed table" {
-    const alloc = std.testing.allocator;
-    const prefix = "{\"models\":[],\"pad\":\"";
+/// A list with gemini-3.8-flash, padded to exactly `size` bytes. Caller owns it.
+fn paddedList(alloc: Allocator, size: usize) ![]u8 {
+    const prefix = "{\"models\":[{\"name\":\"models/gemini-3.8-flash\",\"supportedGenerationMethods\":[\"generateContent\"]}],\"pad\":\"";
     const suffix = "\"}";
-    const body = try alloc.alloc(u8, max_list_bytes + 1);
-    defer alloc.free(body);
+    const body = try alloc.alloc(u8, size);
     @memset(body, 'a');
     @memcpy(body[0..prefix.len], prefix);
     @memcpy(body[body.len - suffix.len ..], suffix);
-    const answer = try okAnswerAlloc(alloc, body);
-    defer alloc.free(answer);
-    try expectFixedTableFrom(&.{answer}, 1);
+    return body;
+}
+
+fn fetchApiKeyCatalogFrom(answer: []const u8) !std.ArrayList(model_catalog.ModelCatalogEntry) {
+    var server = try ListServer.init(&.{answer});
+    defer server.deinit();
+    return expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null)));
+}
+
+test "a list of 512 models is kept and a list of 513 falls back to the fixed table" {
+    const alloc = std.testing.allocator;
+    const at_limit = try listOfModels(alloc, 512);
+    defer alloc.free(at_limit);
+    const at_limit_answer = try okAnswerAlloc(alloc, at_limit);
+    defer alloc.free(at_limit_answer);
+    var kept = try fetchApiKeyCatalogFrom(at_limit_answer);
+    defer model_catalog.freeModelCatalog(alloc, &kept);
+    try std.testing.expectEqual(@as(usize, 512), kept.items.len);
+
+    const over = try listOfModels(alloc, 513);
+    defer alloc.free(over);
+    const over_answer = try okAnswerAlloc(alloc, over);
+    defer alloc.free(over_answer);
+    try expectFixedTableFrom(&.{over_answer}, 1);
+}
+
+test "a list body of exactly 1 MiB is kept and one byte more falls back to the fixed table" {
+    const alloc = std.testing.allocator;
+    const at_limit = try paddedList(alloc, 1024 * 1024);
+    defer alloc.free(at_limit);
+    const at_limit_answer = try okAnswerAlloc(alloc, at_limit);
+    defer alloc.free(at_limit_answer);
+    var kept = try fetchApiKeyCatalogFrom(at_limit_answer);
+    defer model_catalog.freeModelCatalog(alloc, &kept);
+    try expectIds(kept.items, &.{"gemini-3.8-flash"});
+
+    const over = try paddedList(alloc, 1024 * 1024 + 1);
+    defer alloc.free(over);
+    const over_answer = try okAnswerAlloc(alloc, over);
+    defer alloc.free(over_answer);
+    try expectFixedTableFrom(&.{over_answer}, 1);
 }
 
 test "a redirected list is not followed and falls back to the fixed table" {
-    try expectFixedTableFrom(&.{"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/v1beta/models\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"}, 1);
+    const alloc = std.testing.allocator;
+    // The redirect points back at this server, which would answer a followed
+    // request with a live list, so following it changes the result.
+    var answers: [2][]const u8 = .{
+        "",
+        okAnswer(
+            \\{"models":[{"name":"models/gemini-3.8-flash","supportedGenerationMethods":["generateContent"]}]}
+        ),
+    };
+    var server = try ListServer.init(&answers);
+    defer server.deinit();
+    const redirect = try alloc.print(
+        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{d}/v1beta/models?pageSize=1000\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        .{server.server.socket.address.getPort()},
+    );
+    defer alloc.free(redirect);
+    answers[0] = redirect;
+    var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null)));
+    defer model_catalog.freeModelCatalog(alloc, &catalog);
+    try expectIds(catalog.items, &.{ hydrogen_id, neon_id, carbon_id, flash_lite_id });
+    server.deinit();
+    try std.testing.expectEqual(@as(usize, 1), server.served);
 }
 
 test "without a Google credential the list is the fixed table and fx sends nothing" {
