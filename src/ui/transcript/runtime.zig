@@ -270,6 +270,10 @@ const CommittedTranscriptAnchor = struct {
     /// The offset gap alone is insufficient because footer displacement can
     /// create the same shape without content debt.
     history_catchup_pending: bool = false,
+    /// The catch-up repays rows a resumed history's paced write still owed
+    /// when a source rewrite ended it, so it writes them a byte budget a
+    /// frame as the fill did.
+    history_catchup_paced: bool = false,
     /// The emulator's presentation states at prefixes of `flow`, so the
     /// next append resumes from one instead of feeding the whole flow
     /// through the emulator again. Set only from states computed for these
@@ -724,6 +728,7 @@ pub const TranscriptTransition = struct {
     row_provenance: []transcript_blocks.RowProvenance = &.{},
     normal_buffer_recovery_pending: bool = false,
     history_catchup_pending: bool = false,
+    history_catchup_paced: bool = false,
     consumed: bool = false,
 
     pub fn deinit(self: *TranscriptTransition, alloc: Allocator) void {
@@ -5243,6 +5248,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "pending_resize_observation",
     "viewport_clear_pending",
     "terminal_reset_pending",
+    "resume_publication_reset",
     "render_requests",
     "has_committed_frame",
     "committed_frame_layout",
@@ -5381,6 +5387,10 @@ pub const TranscriptRuntime = struct {
     /// A settled terminal resize needs a canonical repaint from row one.
     /// It remains pending until the reset frame commits successfully.
     terminal_reset_pending: bool = false,
+    /// The pending reset clears the terminal for a session the picker
+    /// opened (`requestResumePublicationReset`). Any later reset, such as a
+    /// resize, clears it and replays the whole flow in one frame.
+    resume_publication_reset: bool = false,
     render_requests: render_request.RenderRequestState = .{},
     /// Set after the frame commit path has successfully written and fed
     /// a frame. Resize-time invalid terminal dimensions before this point
@@ -8372,6 +8382,7 @@ pub const TranscriptRuntime = struct {
 
     pub fn repaintRestoredPrimaryTranscriptAfterResize(self: *TranscriptRuntime) void {
         self.terminal_reset_pending = true;
+        self.resume_publication_reset = false;
         self.resize_history_row_delta = null;
         self.pending_resize_observation = null;
         self.render_requests.acknowledgeSettledResizeCommit();
@@ -8922,7 +8933,15 @@ pub const TranscriptRuntime = struct {
         self.footer_viewport.has_frame = false;
         self.footer_viewport.clearExternalInvalidation();
         self.terminal_reset_pending = true;
+        self.resume_publication_reset = false;
         try self.initViewportWithReservedRows(metrics, 1, min_body_rows);
+    }
+
+    /// The reset a session switch asks for: its resumed history is written
+    /// a byte budget a frame, as startup writes it (`resetStartsResumePublication`).
+    pub fn requestResumePublicationReset(self: *TranscriptRuntime, metrics: *Metrics) !void {
+        try self.requestTerminalReset(metrics);
+        self.resume_publication_reset = true;
     }
 
     fn footerCloseStrandsTranscript(
@@ -9768,9 +9787,11 @@ pub const TranscriptRuntime = struct {
     /// A reset that clears the terminal for a resumed history no frame has
     /// drawn yet, as a session switch asks for it: its frames write that
     /// history as startup does, a byte budget each, not all of it in one
-    /// replay that keeps input waiting until the terminal took it.
+    /// replay that keeps input waiting until the terminal took it. A resize
+    /// reset keeps the one-frame replay.
     fn resetStartsResumePublication(self: *const TranscriptRuntime) bool {
         return self.terminal_reset_pending and
+            self.resume_publication_reset and
             self.transcript_commit_state == .invalid and
             self.pendingResumeFlow().len > 0;
     }
@@ -10089,7 +10110,10 @@ pub const TranscriptRuntime = struct {
             // displaced into scrollback; that restore is display repair,
             // not a content release, so the finality clamp does not apply.
             if (anchor.normal_buffer_recovery_pending)
-                target_offset -| anchor.history_visual_offset
+                if (anchor.history_catchup_paced and anchor.history_catchup_pending)
+                    @min(target_offset -| anchor.history_visual_offset, resumePublicationRowCap(prepared, self.layout.cols, anchor.history_visual_offset))
+                else
+                    target_offset -| anchor.history_visual_offset
             else if (anchor.history_catchup_pending)
                 // The owed rows sit above the viewport; without a replay
                 // range nothing can write them, so they stay owed.
@@ -10100,7 +10124,10 @@ pub const TranscriptRuntime = struct {
                         prepared.bytes,
                         releasable_offset,
                     ) != null)
-                    releasable_advance
+                    if (anchor.history_catchup_paced)
+                        @min(releasable_advance, resumePublicationRowCap(prepared, self.layout.cols, anchor.history_visual_offset))
+                    else
+                        releasable_advance
                 else
                     0
             else
@@ -10116,7 +10143,10 @@ pub const TranscriptRuntime = struct {
                 prepared.bytes,
                 releasable_offset,
             ) != null)
-            releasable_advance
+            if (anchor.history_catchup_paced and anchor.history_catchup_pending)
+                @min(releasable_advance, resumePublicationRowCap(prepared, self.layout.cols, anchor.history_visual_offset))
+            else
+                releasable_advance
         else
             0;
         // A finality hold is either the floor sitting below the viewport
@@ -10300,6 +10330,7 @@ pub const TranscriptRuntime = struct {
         measured_history_origin: ?transcript_painter.MeasuredHistoryOrigin,
         normal_buffer_recovery_pending: bool = false,
         history_catchup_pending: bool = false,
+        history_catchup_paced: bool = false,
         staged_flow_end: ?usize = null,
         projection_staged: bool = false,
         // The frame slides the viewport past withheld release with an
@@ -10573,6 +10604,7 @@ pub const TranscriptRuntime = struct {
                 target.normal_buffer_recovery_pending =
                     anchor.normal_buffer_recovery_pending;
                 target.history_catchup_pending = anchor.history_catchup_pending;
+                target.history_catchup_paced = anchor.history_catchup_paced;
                 // A retained body advances only by the released rows. When
                 // the finality clamp withholds release from the plan itself
                 // (as opposed to a partial acceptance, which the recovery
@@ -10692,6 +10724,7 @@ pub const TranscriptRuntime = struct {
                         target.visual_offset > target.history_visual_offset;
                 } else if (target.history_visual_offset >= target.visual_offset) {
                     target.history_catchup_pending = false;
+                    target.history_catchup_paced = false;
                 } else if (scroll_facts.finality_hold) {
                     // Finality withheld release. Preserve the obligation on
                     // stable anchors until history catches the viewport;
@@ -10753,15 +10786,17 @@ pub const TranscriptRuntime = struct {
                     target.history_visual_offset < target.visual_offset)
                 {
                     target.history_catchup_pending = true;
+                    target.history_catchup_paced = self.notebook.pending_resume_source != null;
                     debug_trace.logf(
                         "scroll",
-                        "transcript_history_debt_flagged owed_rows={d} history={d} viewport={d} receipt_remaining_rows={d} receipt_dropped_rows={d}",
+                        "transcript_history_debt_flagged owed_rows={d} history={d} viewport={d} receipt_remaining_rows={d} receipt_dropped_rows={d} paced={s}",
                         .{
                             target.visual_offset - target.history_visual_offset,
                             target.history_visual_offset,
                             target.visual_offset,
                             receipt.remaining_semantic_rows,
                             receipt.dropped_semantic_rows,
+                            if (target.history_catchup_paced) "true" else "false",
                         },
                     );
                 }
@@ -11902,13 +11937,15 @@ pub const TranscriptRuntime = struct {
             .scroll_plan = scroll_plan,
             .document_append = document_append,
             .document_append_bytes = document_append_bytes,
-            .history_settle_pending = scroll_facts.recovery_rebase and
-                !self.fullTranscriptActive() and
-                self.finalityReleasableOffset(
-                    prepared,
-                    target.history_visual_offset,
-                    scroll_facts.target_visual_offset,
-                ) > target.history_visual_offset,
+            .history_settle_pending = !self.fullTranscriptActive() and
+                ((scroll_facts.recovery_rebase and
+                    self.finalityReleasableOffset(
+                        prepared,
+                        target.history_visual_offset,
+                        scroll_facts.target_visual_offset,
+                    ) > target.history_visual_offset) or
+                    // A paced catch-up still owes rows after this frame.
+                    (target.history_catchup_paced and target.history_catchup_pending)),
             .resize_reflow_rows = scroll_facts.resize_reflow_rows,
             .semantic_rows = scroll_facts.semantic_rows,
             .semantic_progress_rows = scroll_facts.semantic_progress_rows,
@@ -11952,6 +11989,7 @@ pub const TranscriptRuntime = struct {
             .row_provenance = row_provenance,
             .normal_buffer_recovery_pending = target.normal_buffer_recovery_pending,
             .history_catchup_pending = target.history_catchup_pending,
+            .history_catchup_paced = target.history_catchup_paced,
         };
     }
 
@@ -12135,6 +12173,7 @@ pub const TranscriptRuntime = struct {
                 .normal_buffer_recovery_pending = transition.normal_buffer_recovery_pending and
                     (transition.retention_identity.publication_entries.len == 0 or transition.history_catchup_pending or transition.history_visual_offset < transition.visual_offset),
                 .history_catchup_pending = transition.history_catchup_pending,
+                .history_catchup_paced = transition.history_catchup_paced,
                 .flow_boundaries = takeCommittedFlowBoundaries(transition, &previous_state, stable_flow),
             } };
             transition.row_provenance = &.{};

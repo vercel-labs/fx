@@ -5918,6 +5918,8 @@ const ResumeGrowth = enum {
     /// A notice in the transcript right after the frame that hands the
     /// resumed history off, as a restored prompt's notice lands.
     notice_after_handoff,
+    /// A settled resize's reset after the first frame.
+    resize_reset,
 };
 
 /// How the resumed history reaches the screen.
@@ -6078,7 +6080,7 @@ fn publishResumedHistory(
         .startup => app.shell.render_requests.request(.first_frame),
         // As `finishLiveSessionResume` asks for it.
         .session_switch => {
-            try app.shell.requestTerminalReset(&app.metrics);
+            try app.shell.requestResumePublicationReset(&app.metrics);
             app.shell.render_requests.request(.footer);
         },
     }
@@ -6105,6 +6107,7 @@ fn publishResumedHistory(
                 try app.input_runtime.edit_state.setText(alloc, resumed_history_composer);
                 app.shell.render_requests.request(.footer);
             },
+            .resize_reset => try app.shell.requestTerminalResetAfterResize(&app.metrics, null),
         };
         const rows_before = std.mem.count(u8, scrollback.items, "\n");
         app.shell.render_requests.request(.transcript);
@@ -6136,7 +6139,7 @@ fn publishResumedHistory(
     }
     try std.testing.expectEqual(@as(usize, history.rows), next_row);
     const grown = switch (history.growth) {
-        .none => return,
+        .none, .resize_reset => return,
         .prompt_card => resumed_history_prompt,
         .taller_composer => "COMPOSER_LINE_THREE",
         .notice_after_handoff => "RESTORED_NOTICE",
@@ -6229,6 +6232,22 @@ test "core.app_render_runtime a session switch publishes its history in paced fr
     // One frame that writes the whole conversation keeps keys from showing
     // until the terminal took all of it.
     try frames.expectEachWithinBudget();
+}
+
+test "core.app_render_runtime a resize during a resumed history's paced write replays it once and finishes" {
+    const alloc = std.testing.allocator;
+    var frames: ResumedHistoryFrames = .{};
+    defer frames.deinit(alloc);
+    errdefer std.debug.print("rows per frame: {any}\nbytes per frame: {any}\n", .{ frames.rows.items, frames.bytes.items });
+    var history = resumed_history_several_frames;
+    history.growth = .resize_reset;
+    try publishResumedHistory(alloc, history, &frames);
+
+    // A resize keeps its one-frame replay of the whole flow; it never starts
+    // the paced write again from the first row.
+    var largest: usize = 0;
+    for (frames.bytes.items) |bytes| largest = @max(largest, bytes);
+    try std.testing.expect(largest > transcript_runtime.resume_publication_bytes_per_frame);
 }
 
 test "core.app_render_runtime a prompt sent while a switched session publishes keeps each frame within its byte budget" {

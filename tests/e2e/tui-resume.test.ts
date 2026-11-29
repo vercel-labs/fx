@@ -14558,11 +14558,17 @@ test.skipIf(!tmuxAvailable())(
 // prompt's card, a resent request's activity row, or a composer of several
 // lines, used to stop the batches: a turn drew nothing until it ended, and
 // the history landed in scrollback with gaps and repeats. The first frame
-// that sees the taller footer now writes the rest at once.
+// that sees the taller footer now owes the rest of the history, and fx writes
+// it a byte budget a frame like the batches before it, so no frame is large.
 const DRAIN_PROMPT = "Read the three files.";
 const DRAIN_DONE = "DRAIN_ROWS_DONE_41c2";
 const DRAIN_HISTORY = /^  history line (\d{5}) /;
-const DRAIN_ROWS_PER_FRAME = 64;
+/// The resumed history's byte budget a frame (128 KiB) plus the footer and
+/// cursor bytes the same frame writes.
+const DRAIN_FRAME_BYTES = 160 * 1024;
+/// Long enough that 1600 lines take several frames, so a prompt sent as soon
+/// as the composer shows lands while the history is still being written.
+const DRAIN_LINE_FILL = "alpha beta gamma delta ".repeat(15).trimEnd();
 const DRAIN_TYPED = "typed while the history lands";
 
 type DrainCase = {
@@ -14574,7 +14580,7 @@ type DrainCase = {
   send: "launch" | "typed" | "pasted" | "none";
   /// Runs while the history is still being written, before a typed prompt.
   duringDrain?: (terminal: TmuxSession, committed: () => boolean) => Promise<void>;
-  /// Types `DRAIN_TYPED` while the frame after the prompt is written.
+  /// Types `DRAIN_TYPED` while the history owed after the prompt is written.
   typeDuringFinish?: boolean;
   /// `duringDrain` writes the rest of the history itself, so a typed
   /// prompt finds it written.
@@ -14615,21 +14621,32 @@ function drainScrollbackFacts(scrollback: string, lines: number) {
 }
 
 /// The publication frames in the trace: the rows each one planned before the
-/// footer grew, the rows the frame that saw the taller footer planned, and
-/// how many frames after it still left part of the history unwritten.
+/// footer grew, whether a frame saw the taller footer, and the most bytes any
+/// frame wrote.
 function drainFrames(trace: string) {
   const lines = trace.split("\n");
   const finishAt = lines.findIndex((line) => line.includes("source_state=recovering") && line.includes("finish_at_new_top=true"));
   const planned = (line: string) => Number(/transcript_transition_plan source_state=recovering .*? planned_rows=(\d+)/.exec(line)?.[1] ?? 0);
   const before = lines.filter((line, index) => (finishAt < 0 || index < finishAt) && planned(line) > 0).map(planned);
-  const after = finishAt < 0 ? [] : lines.slice(finishAt + 1);
+  const frameBytes = lines.flatMap((line) => {
+    const match = /document_append_plan raw_bytes=\d+ wire_bytes=(\d+)/.exec(line);
+    return match ? [Number(match[1])] : [];
+  });
   return {
     finished: finishAt >= 0,
     committed: lines.some((line) => line.includes("resume historical flow committed")),
     before,
-    finish_frame_rows: finishAt < 0 ? 0 : planned(lines[finishAt]!),
-    partial_frames_after: after.filter((line) => line.includes("transcript_transition_commit state=recovering")).length,
+    max_frame_bytes: frameBytes.reduce((most, bytes) => Math.max(most, bytes), 0),
   };
+}
+
+/// Whether the last frame left no history rows owed behind the screen. A
+/// prompt sent during the fill can leave the rest owed past the frame that
+/// commits the resumed flow; fx writes those rows a byte budget a frame.
+function historyCaughtUp(trace: string): boolean {
+  const commits = [...trace.matchAll(/transcript_transition_commit state=stable start=\d+ visual_offset=(\d+) history_visual_offset=(\d+)/g)];
+  const last = commits.at(-1);
+  return last !== undefined && last[1] === last[2];
 }
 
 /// Saves a session whose answer is `lines` numbered lines, resumes it, and
@@ -14643,7 +14660,7 @@ async function resumeLongHistory(options: DrainCase) {
   writeFileSync(join(workspace, "seed-notes.txt"), "seed notes\n");
   writeFileSync(join(workspace, "a.txt"), "alpha\n");
   writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model: FAKE_GATEWAY_MODEL, auto_upgrade: false }));
-  const history = Array.from({ length: options.lines }, (_, i) => `history line ${String(i + 1).padStart(5, "0")} alpha beta gamma`);
+  const history = Array.from({ length: options.lines }, (_, i) => `history line ${String(i + 1).padStart(5, "0")} ${DRAIN_LINE_FILL}`);
   const hold = heldFakeGatewayFinalText();
   let seeding = true;
   let steps = 0;
@@ -14662,8 +14679,8 @@ async function resumeLongHistory(options: DrainCase) {
     return hold.response;
   }, { models: [{
     id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"],
-    // Large enough that 18000 lines do not start a compaction.
-    context_window: 2_000_000, max_tokens: 8192,
+    // Large enough that 18000 long lines do not start a compaction.
+    context_window: 8_000_000, max_tokens: 8192,
   }] });
   const env = {
     PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
@@ -14690,14 +14707,14 @@ async function resumeLongHistory(options: DrainCase) {
     const command = `/usr/bin/env -i ${Object.entries(terminalEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)} --resume ${shellQuote(sessionId)}${prompt}`;
     terminal = await TmuxSession.create({
       cmd: command, cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true,
-      width: 100, height: 40, startupWaitMs: 0, minimumHistoryLines: options.lines + 5000, stderrPath,
+      width: 100, height: 40, startupWaitMs: 0, minimumHistoryLines: options.lines * 5 + 5000, stderrPath,
     });
     const trace = () => readFileSync(tracePath, "utf8");
     const committed = () => trace().includes("resume historical flow committed");
     let pastedScrollback: ReturnType<typeof drainScrollbackFacts> | null = null;
     if (options.typeDuringFinish) {
-      // The frame after the prompt has planned the rest and is writing it.
-      await waitForCondition(() => drainFrames(trace()).finish_frame_rows > DRAIN_ROWS_PER_FRAME, "the frame after the prompt");
+      // The frame after the prompt owes the rest, and fx is writing it.
+      await waitForCondition(() => drainFrames(trace()).finished, "the frame after the prompt");
       await terminal.sendLiteral(DRAIN_TYPED);
     }
     if (options.send !== "launch") await terminal.waitForComposer(TIMEOUT);
@@ -14730,6 +14747,7 @@ async function resumeLongHistory(options: DrainCase) {
       hold.release(DRAIN_DONE);
       await terminal.waitForReplyAndTurnEnd(DRAIN_DONE, TIMEOUT);
     }
+    await waitForCondition(() => historyCaughtUp(trace()), "every history row in scrollback", 90_000);
     const scrollback = await terminal.captureFullScrollback();
     const frames = drainFrames(trace());
     expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -14745,16 +14763,15 @@ async function resumeLongHistory(options: DrainCase) {
 }
 
 /// What every prompt case must show: the whole history once and in order
-/// above the prompt, and one frame that wrote the rest once the footer grew.
+/// above the prompt, a frame that saw the taller footer while the history was
+/// still being written, and no frame over the byte budget.
 function expectFinishedDrain(result: Awaited<ReturnType<typeof resumeLongHistory>>, lines: number) {
   expect(result.scrollback).toEqual({
     history_rows: lines, repeats: 0, out_of_order: 0, first_missing: [], prompt_rows: 1, prompt_below_history: true,
   });
   expect(result.frames.finished).toBe(true);
   expect(result.frames.committed).toBe(true);
-  for (const rows of result.frames.before) expect(rows).toBeLessThanOrEqual(DRAIN_ROWS_PER_FRAME);
-  expect(result.frames.finish_frame_rows).toBeGreaterThan(DRAIN_ROWS_PER_FRAME);
-  expect(result.frames.partial_frames_after).toBe(0);
+  expect(result.frames.max_frame_bytes).toBeLessThanOrEqual(DRAIN_FRAME_BYTES);
 }
 
 describe.skipIf(!tmuxAvailable())("tui: a prompt sent while resumed history is written into scrollback", () => {
@@ -14773,15 +14790,13 @@ describe.skipIf(!tmuxAvailable())("tui: a prompt sent while resumed history is w
     // Before the prompt is sent, the whole history is there.
     expect(result.pastedScrollback).toMatchObject({ history_rows: 6000, repeats: 0, out_of_order: 0, first_missing: [] });
     expect(result.frames.finished).toBe(true);
-    expect(result.frames.finish_frame_rows).toBeGreaterThan(DRAIN_ROWS_PER_FRAME);
-    expect(result.frames.partial_frames_after).toBe(0);
-    for (const rows of result.frames.before) expect(rows).toBeLessThanOrEqual(DRAIN_ROWS_PER_FRAME);
+    expect(result.frames.max_frame_bytes).toBeLessThanOrEqual(DRAIN_FRAME_BYTES);
     expect(result.scrollback).toEqual({
       history_rows: 6000, repeats: 0, out_of_order: 0, first_missing: [], prompt_rows: 1, prompt_below_history: true,
     });
   }, TIMEOUT * 4);
 
-  test("fx --resume with a prompt, 18000 lines: the history lands once, in order, and keys typed during the long frame reach the composer", async () => {
+  test("fx --resume with a prompt, 18000 lines: the history lands once, in order, and keys typed while it is written reach the composer", async () => {
     expectFinishedDrain(await resumeLongHistory({ lines: 18_000, send: "launch", typeDuringFinish: true }), 18_000);
   }, TIMEOUT * 6);
 
@@ -14821,11 +14836,11 @@ describe.skipIf(!tmuxAvailable())("tui: a prompt sent while resumed history is w
     expectFinishedDrain(result, 6000);
   }, TIMEOUT * 4);
 
-  for (const lines of [40, 6000]) test(`a request sent again at resume writes the history at once, and a restored prompt comes back once, ${lines} lines`, async () => {
+  for (const lines of [40, 6000]) test(`a request sent again at resume writes the whole history, and a restored prompt comes back once, ${lines} lines`, async () => {
     // A prompt that waited in the queue when fx was killed comes back in the
     // composer once the resumed history is written. The killed turn's request
     // goes out again at resume, and its activity row makes the footer taller,
-    // so the history is written in one frame while that request waits. The
+    // so the history is written a byte budget a frame while that request waits. The
     // prompt waits behind a stalled MCP call, as in the restore tests above.
     // 40 lines fit in the first frame, so no batches run; the notices that
     // land right after it must not paint over its last rows either.
@@ -14913,9 +14928,7 @@ describe.skipIf(!tmuxAvailable())("tui: a prompt sent while resumed history is w
       const frames = drainFrames(trace());
       expect(frames.committed).toBe(true);
       expect(frames.finished).toBe(lines > 40);
-      if (frames.finished) expect(frames.finish_frame_rows).toBeGreaterThan(DRAIN_ROWS_PER_FRAME);
-      expect(frames.partial_frames_after).toBe(0);
-      for (const rows of frames.before) expect(rows).toBeLessThanOrEqual(DRAIN_ROWS_PER_FRAME);
+      expect(frames.max_frame_bytes).toBeLessThanOrEqual(DRAIN_FRAME_BYTES);
 
       resumedHold.release("RESUMED_ANSWER_4b17");
       const settled = await terminal.waitForReplyAndTurnEnd("RESUMED_ANSWER_4b17", TIMEOUT);
@@ -14944,7 +14957,7 @@ describe.skipIf(!tmuxAvailable())("tui: a prompt sent while resumed history is w
     const result = await resumeLongHistory({ lines: 6000, send: "none" });
     expect(result.scrollback).toMatchObject({ history_rows: 6000, repeats: 0, out_of_order: 0, first_missing: [] });
     expect(result.frames.finished).toBe(false);
-    expect(result.frames.before.length).toBeGreaterThan(6000 / DRAIN_ROWS_PER_FRAME - 5);
-    for (const rows of result.frames.before) expect(rows).toBeLessThanOrEqual(DRAIN_ROWS_PER_FRAME);
+    expect(result.frames.before.length).toBeGreaterThan(1);
+    expect(result.frames.max_frame_bytes).toBeLessThanOrEqual(DRAIN_FRAME_BYTES);
   }, TIMEOUT * 4);
 });

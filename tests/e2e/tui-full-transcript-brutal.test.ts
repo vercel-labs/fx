@@ -1228,8 +1228,11 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
         minimumHistoryLines: config.minimumHistoryLines ?? 50_000,
         startupWaitMs: 0,
       });
+      // The resumed history is written a byte budget a frame, so this short
+      // history fills in two frames. Ctrl-O goes in while the first one runs,
+      // and fx must read it before the fill ends.
       await waitForTraceAfter(paths.resumedTracePath, 0, [
-        "transcript_transition_commit state=recovering",
+        "attempt_begin reasons=first_frame",
       ]);
       const resumeTraceStart = traceSize(paths.resumedTracePath);
       const resumeInputStarted = performance.now();
@@ -1241,9 +1244,19 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
           "depth_transition from=inline to=full route=root trigger=ctrl_o",
         ],
       );
-      expect(resumeInputTrace).not.toContain(
-        "transcript_transition_commit state=stable",
+      const resumeInputLines = resumeInputTrace.split("\n");
+      const firstRecovering = resumeInputLines.findIndex((line) =>
+        line.includes("transcript_transition_commit state=recovering"),
       );
+      const openRequested = resumeInputLines.findIndex((line) =>
+        line.includes("[full_transcript] open_request state=pending"),
+      );
+      const firstStable = resumeInputLines.findIndex((line) =>
+        line.includes("transcript_transition_commit state=stable"),
+      );
+      expect(firstRecovering).toBeGreaterThanOrEqual(0);
+      expect(openRequested).toBeGreaterThanOrEqual(0);
+      if (firstStable >= 0) expect(openRequested).toBeLessThan(firstStable);
       await waitForMode(session, "full", RESUME_DRAFT);
       expect(performance.now() - resumeInputStarted).toBeLessThan(
         INPUT_SANITY_BUDGET_MS,
