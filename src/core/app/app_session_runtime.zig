@@ -1726,7 +1726,10 @@ pub fn Runtime(comptime App: type) type {
             const selected_id = picker.selectedId() orelse return false;
             const v2_store = agent.session_persistence.v2_store orelse return false;
             const open = &agent.session_persistence.session_picker_open;
-            if (open.openingId() != null) return true;
+            if (open.openingId() != null) {
+                debug_trace.logf("session", "event=picker_open_ignored reason=open_in_flight session={s}", .{selected_id});
+                return true;
+            }
             picker.selection_failure = null;
             const request = try session_persistence.SessionPickerOpen.Request.init(selected_id, app.workspace_root);
             _ = try open.enter(v2_store, request);
@@ -1735,7 +1738,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// The session the picker shows as opening, for its row.
-        pub fn openingSessionId(agent: *const AppAgent) ?[]const u8 {
+        fn openingSessionId(agent: *const AppAgent) ?[]const u8 {
             return agent.session_persistence.session_picker_open.openingId();
         }
 
@@ -1809,21 +1812,37 @@ pub fn Runtime(comptime App: type) type {
             finishPickerOpen(app, agent);
         }
 
-        /// The row says why the open failed, or, once the install closed
-        /// the picker, a notice does.
+        /// The row says why the open failed while it is still the selected
+        /// row. Once the selection moved, a notice that names the session
+        /// says it; once the install closed the picker, a notice does too.
         fn reportPickerOpenFailure(app: *App, agent: *AppAgent, task: *const session_persistence.SessionPickerOpen.Task, err: anyerror) void {
             debug_trace.logf("session", "event=picker_open_failed stage={s} session={s} err={s}", .{ @tagName(task.stage), task.request.session_id, @errorName(err) });
             noteConversionProblem(app, task.store, err);
             const picker = &agent.session_persistence.session_picker;
-            if (picker.active) {
-                picker.selection_failure = session_catalog.classifyResumeFailure(err);
-            } else if (comptime @hasDecl(App, "writeDomainNotice")) {
-                app.writeDomainNotice(.{
-                    .topic = "session",
-                    .tone = .@"error",
-                    .body = config_runtime.sessionConnectionNotice(err) orelse "Unable to resume selected session.",
-                }, true) catch |write_err| debug_trace.logf("session", "event=picker_open_notice_dropped err={s}", .{@errorName(write_err)});
+            const failure = session_catalog.classifyResumeFailure(err);
+            const still_selected = if (picker.selectedId()) |selected| std.mem.eql(u8, selected, task.request.session_id) else false;
+            if (still_selected) {
+                picker.selection_failure = failure;
+                return;
             }
+            if (comptime !@hasDecl(App, "writeDomainNotice")) return;
+            var buffer: [640]u8 = undefined;
+            const body = if (picker.active)
+                movedSelectionFailureNotice(&buffer, picker, task.request.session_id, failure)
+            else
+                config_runtime.sessionConnectionNotice(err) orelse "Unable to resume selected session.";
+            app.writeDomainNotice(.{ .topic = "session", .tone = .@"error", .body = body }, true) catch |write_err|
+                debug_trace.logf("session", "event=picker_open_notice_dropped err={s}", .{@errorName(write_err)});
+        }
+
+        /// The failure of an open whose row is no longer selected, naming
+        /// the session by its title while the picker lists it.
+        fn movedSelectionFailureNotice(buffer: []u8, picker: *const session_persistence.SessionPicker, session_id: []const u8, failure: session_catalog.ResumeFailure) []const u8 {
+            const text = session_catalog.resumeFailureText(failure);
+            const title = for (picker.summaries.items) |summary| {
+                if (std.mem.eql(u8, summary.id, session_id)) break session_catalog.displayTitle(summary);
+            } else session_id;
+            return std.mem.print(buffer, "{s}: {s}", .{ title, text }) catch text;
         }
 
         /// The picker's replay of the opening session's newest cycle into a
@@ -1975,6 +1994,9 @@ pub fn Runtime(comptime App: type) type {
             try app.finishLiveSessionResume();
             try noteStoppedSubagentTasks(app, agent);
             try noteKeptQueuedPrompts(app, agent);
+            // What the conversion said shows in the session it opened, never
+            // the one open before (`SessionOpen.tla` OldKeptUntilInstall).
+            task.showNotices(.{ .context = app, .emit = conversionNotice });
             startPendingResume(app, agent);
             if (startup_pick) {
                 if (comptime @hasDecl(App, "restoreStartupPickerGroup")) app.restoreStartupPickerGroup();
@@ -4051,6 +4073,10 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn finalizePersistence(app: *App, agent: *AppAgent) void {
+            // The picker's open ends before the screen it serves goes, which
+            // `App.deinit` frees next (`tests/tla/session_picker/SessionOpen.tla`
+            // ShellOutlivesWorker).
+            agent.session_persistence.session_picker_open.deinit();
             closeWritableSession(app, agent);
         }
 
@@ -10904,6 +10930,93 @@ test "Esc while a picked session opens keeps the open session, frees the pick, a
     try std.testing.expectEqual(@as(usize, 1), app.live_resume_prepare_count);
     try std.testing.expectEqualStrings(saved_session_id, app.agent().session_persistence.v2.?.id());
     try std.testing.expect(!picker.active);
+}
+
+test "a failed open shows on its row while that row is selected, and in a notice once the selection moved" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    const history = [_]types.HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("saved prompt") },
+        .assistant = @constCast("saved response"),
+    } }};
+    for (0..2) |_| alloc.free(try writeSessionFixture(&app, &history));
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    try Runtime(TestApp).openSessionPicker(&app, (&app).agent());
+    try waitForSessionPickerLoad(&app);
+    const picker = &app.agent().session_persistence.session_picker;
+
+    // Another holder has the selected session open, so opening it fails.
+    const busy_id = try alloc.dupe(u8, picker.selectedId().?);
+    defer alloc.free(busy_id);
+    const store = app.agent().session_persistence.v2_store.?;
+    const holder = try session_adapter.Session.resumeSessionWithoutWaiting(std.heap.c_allocator, store, .{ .id = busy_id }, paths.workspace, .app);
+    defer holder.close();
+
+    try std.testing.expect(try Runtime(TestApp).resumeSelectedSession(&app, (&app).agent()));
+    try std.testing.expect(picker.moveVisibleItems(1, 5));
+    const notices_before = app.notices.items.len;
+    try waitForSessionPickerOpen(&app);
+    try std.testing.expect(picker.active);
+    // The selected row is another session, which did not fail.
+    try std.testing.expectEqual(@as(?session_catalog.ResumeFailure, null), picker.selection_failure);
+    try std.testing.expectEqual(notices_before + 1, app.notices.items.len);
+    try std.testing.expect(std.mem.find(u8, app.notices.items[notices_before], "This session is open in another fx") != null);
+
+    try std.testing.expect(picker.moveVisibleItems(-1, 5));
+    try std.testing.expect(try Runtime(TestApp).resumeSelectedSession(&app, (&app).agent()));
+    try waitForSessionPickerOpen(&app);
+    try std.testing.expectEqual(session_catalog.ResumeFailure.open_elsewhere, picker.selection_failure.?);
+    try std.testing.expectEqual(notices_before + 1, app.notices.items.len);
+}
+
+test "the app's teardown ends the picker's open before the screen the open serves goes" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    const history = [_]types.HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("saved prompt") },
+        .assistant = @constCast("saved response"),
+    } }};
+    alloc.free(try writeSessionFixture(&app, &history));
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    try Runtime(TestApp).openSessionPicker(&app, (&app).agent());
+    try waitForSessionPickerLoad(&app);
+
+    try std.testing.expect(try Runtime(TestApp).resumeSelectedSession(&app, (&app).agent()));
+    // `App.deinit` frees the screen right after this, and only later the
+    // rest of the persistence (`tests/tla/session_picker/SessionOpen.tla`
+    // ShellOutlivesWorker).
+    Runtime(TestApp).finalizePersistence(&app, (&app).agent());
+    try std.testing.expect(!app.agent().session_persistence.session_picker_open.busy());
 }
 
 test "resumeRequestedSession replays persisted model Markdown without parsing generated summaries" {

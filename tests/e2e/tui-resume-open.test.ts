@@ -4,14 +4,16 @@
 // stay responsive (`tests/tla/session_picker/SessionOpen.tla`). The open
 // is held with FX_TEST_SESSION_OPEN_HELD and FX_TEST_SESSION_OPEN_RELEASE
 // (`src/core/app/session_open_test_controls.zig`), once the session is open
-// and its writer lock is taken.
+// and its writer lock is taken, and its finalize with
+// FX_TEST_SESSION_FINALIZE_HELD and FX_TEST_SESSION_FINALIZE_RELEASE.
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import { copyV1Fixture, rootSessionIds } from "./saved-sessions";
-import { FAKE_GATEWAY_MODEL, hasEmptyComposer, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { FAKE_GATEWAY_MODEL, hasEmptyComposer, startFakeGateway, TmuxSession, tmuxAvailable, tmuxRawPasteFlags } from "./tmux-helpers";
 
 const TIMEOUT = 30_000;
 // `tests/fixtures/v1-sessions` "plain": the second is the newer, so it lists
@@ -39,13 +41,32 @@ async function waitForFile(path: string, timeout = TIMEOUT): Promise<void> {
   throw new Error(`Timed out waiting for ${path}`);
 }
 
+async function waitForTrace(tracePath: string, text: string, timeout = TIMEOUT): Promise<string> {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+    if (trace.includes(text)) return trace;
+    await Bun.sleep(10);
+  }
+  throw new Error(`Timed out waiting for trace text ${text}`);
+}
+
+/// The terminal turns light, as a real one reports it: tmux answers fx's
+/// background query from the pane's style, after the theme notification.
+function turnTerminalLight(session: TmuxSession): void {
+  execFileSync("tmux", ["set-option", "-p", "-t", session.name, "window-style", "bg=#ffffff"]);
+  const buffer = `${session.name}-theme-light`;
+  execFileSync("tmux", ["load-buffer", "-b", buffer, "-"], { input: Buffer.from("\x1b[?997;2n"), stdio: ["pipe", "pipe", "pipe"] });
+  execFileSync("tmux", ["paste-buffer", ...tmuxRawPasteFlags(), "-d", "-b", buffer, "-t", session.name]);
+}
+
 function setup() {
   const root = mkdtempSync(join(tmpdir(), "fx-resume-open-"));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(workspace, { recursive: true });
   mkdirSync(home, { recursive: true });
-  copyV1Fixture(home, "plain", 2, workspace);
+  const v1Ids = copyV1Fixture(home, "plain", 2, workspace);
   const held = join(root, "held");
   const release = join(root, "release");
   const stderrPath = join(root, "stderr.log");
@@ -65,7 +86,7 @@ function setup() {
     FX_TRACE_LOG: tracePath,
     FX_TRACE_SCOPES: "frame_commit,session",
   };
-  return { root, home, workspace, held, release, stderrPath, tracePath, gateway, env };
+  return { root, home, workspace, v1Ids, held, release, stderrPath, tracePath, gateway, env };
 }
 
 async function openPicker(fixture: ReturnType<typeof setup>): Promise<TmuxSession> {
@@ -199,6 +220,106 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForPane((pane) => rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
       writeFileSync(`${fixture.release}.2`, "");
       await waitForResumed(active, NEWER);
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-open artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a converting open says what it left out in the session it opens, never in the open one, even after Esc",
+  async () => {
+    const fixture = setup();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      // A conversion leaves out a file that is not a file or folder, and
+      // says so (D56, D62).
+      for (const id of fixture.v1Ids) {
+        const terminal = join(fixture.home, ".fx", "sessions", id, "terminal");
+        mkdirSync(terminal, { recursive: true });
+        symlinkSync("/etc/hosts", join(terminal, "badlink"));
+      }
+      const leftOut = "converted without terminal/badlink";
+      active = await openPicker(fixture);
+      await active.sendKeys("Enter");
+      await waitForFile(`${fixture.held}.1`);
+      await active.waitForPane((pane) => rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
+      await active.sendKeys("Escape");
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return text.includes("enter resume") && !text.includes("Opening");
+      }, TIMEOUT);
+      // The worker converted the session; the open one shows nothing of it.
+      expect(stripAnsi(await active.captureFullScrollback())).not.toContain(leftOut);
+
+      await active.sendKeys("Down");
+      await active.sendKeys("Enter");
+      await waitForFile(`${fixture.held}.2`);
+      await active.waitForPane((pane) => rowOf(pane, OLDER).includes(OPENING), TIMEOUT);
+      writeFileSync(`${fixture.release}.2`, "");
+      await waitForResumed(active, OLDER);
+      const opened = await active.waitForPane((pane) => stripAnsi(pane).includes(leftOut), TIMEOUT);
+      expect(stripAnsi(opened).split(leftOut)).toHaveLength(2);
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-open artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a theme change while the open finalizes waits for the install",
+  async () => {
+    const fixture = setup();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      // The read runs through; the worker's finalize of the replayed
+      // transcript, which reads the theme, is held.
+      writeFileSync(fixture.release, "");
+      const finalizeHeld = join(fixture.root, "finalize-held");
+      const finalizeRelease = join(fixture.root, "finalize-release");
+      Object.assign(fixture.env, {
+        FX_TEST_SESSION_FINALIZE_HELD: finalizeHeld,
+        FX_TEST_SESSION_FINALIZE_RELEASE: finalizeRelease,
+        FX_TRACE_SCOPES: "frame_commit,session,theme",
+      });
+      active = await openPicker(fixture);
+      await active.sendKeys("Enter");
+      await waitForFile(`${finalizeHeld}.1`);
+      await active.waitForPane((pane) => rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
+
+      turnTerminalLight(active);
+      const held = await waitForTrace(fixture.tracePath, "theme_update_held reason=session_picker_open");
+      expect(held).not.toContain("theme_update_settled");
+
+      writeFileSync(finalizeRelease, "");
+      await waitForResumed(active, NEWER);
+      const settled = await waitForTrace(fixture.tracePath, "theme_update_settled light=true");
+      expect(settled.indexOf("event=picker_open_installed")).toBeGreaterThanOrEqual(0);
+      expect(settled.indexOf("event=picker_open_installed")).toBeLessThan(settled.indexOf("theme_update_settled"));
 
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd()).toBe(true);
