@@ -21,23 +21,35 @@ pub fn fromReply(alloc: Allocator, reply: ?[]const u8) Allocator.Error!?[]u8 {
     return encoded.bytes;
 }
 
-/// Whether `served` names a different model than `requested`. The same ID
-/// (ASCII case-insensitive), an empty name, and the requested ID followed by
-/// `-` and more (a dated snapshot such as `gpt-4o-2024-08-06`) are not a
-/// different model.
+/// Whether `served` names a different model than `requested`. Not a different
+/// model: an empty name, the same ID (ASCII case-insensitive), and the
+/// requested ID followed by `-` and then only digits and `-`, such as a dated
+/// snapshot (`gpt-4o-2024-08-06`, `claude-sonnet-4-5-20250929`). Any other
+/// suffix, such as `gpt-4o-mini`, is a different model.
 pub fn differs(requested: []const u8, served: []const u8) bool {
     if (served.len == 0) return false;
     if (std.ascii.eqlIgnoreCase(requested, served)) return false;
-    const snapshot = served.len > requested.len and served[requested.len] == '-';
-    if (snapshot and std.ascii.eqlIgnoreCase(requested, served[0..requested.len])) return false;
+    const prefix_len = requested.len + 1;
+    if (served.len > prefix_len and served[requested.len] == '-' and
+        std.ascii.eqlIgnoreCase(requested, served[0..requested.len]) and
+        onlyDigitsAndHyphens(served[prefix_len..])) return false;
     return true;
 }
 
-/// The notice that a reply named another model. Caller owns the text.
+fn onlyDigitsAndHyphens(text: []const u8) bool {
+    for (text) |byte| {
+        if (!std.ascii.isDigit(byte) and byte != '-') return false;
+    }
+    return true;
+}
+
+/// The notice that a reply named another model. The requested name comes
+/// from the person's own settings or command line, so it is made
+/// terminal-safe too. Caller owns the text.
 pub fn notice(alloc: Allocator, requested: []const u8, served: []const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try out.writer.print("requested model \"{s}\", but the server answered with \"{s}\"", .{ requested, served });
+    try out.writer.print("requested model \"{f}\", but the server answered with \"{s}\"", .{ text_utils.terminalSafe(requested), served });
     return try out.toOwnedSlice();
 }
 
@@ -46,14 +58,22 @@ test "a reply names a different model only when the name is not the requested on
     try std.testing.expect(!differs(requested, "gpt-4o"));
     try std.testing.expect(!differs(requested, "GPT-4O"));
     try std.testing.expect(!differs(requested, "gpt-4o-2024-08-06"));
-    // The rule is literal: any `-` suffix counts as the same family.
-    try std.testing.expect(!differs(requested, "gpt-4o-mini"));
     try std.testing.expect(!differs(requested, ""));
     try std.testing.expect(differs(requested, "llama3"));
     try std.testing.expect(differs(requested, "gpt-4"));
     try std.testing.expect(differs(requested, "gpt-4o."));
     try std.testing.expect(differs(requested, "gpt-4o2024"));
     try std.testing.expect(differs("gpt-4", "gpt-4o"));
+}
+
+test "a suffix that is not a dated snapshot is a different model" {
+    try std.testing.expect(differs("gpt-4o", "gpt-4o-mini"));
+    try std.testing.expect(differs("gpt-4o", "gpt-4o-2024a"));
+    try std.testing.expect(differs("gpt-4o", "gpt-4o-"));
+    try std.testing.expect(!differs("gpt-4o", "gpt-4o-20240806"));
+    try std.testing.expect(!differs("claude-sonnet-4-5", "claude-sonnet-4-5-20250929"));
+    try std.testing.expect(!differs("claude-sonnet-4-5", "CLAUDE-SONNET-4-5-20250929"));
+    try std.testing.expect(differs("claude-sonnet-4-5", "claude-sonnet-4-5-thinking"));
 }
 
 test "the served model name is bounded and made terminal-safe" {
