@@ -38,6 +38,16 @@ SECRET_NAMES = (
     "APPLE_NOTARY_KEY_ID",
     "APPLE_NOTARY_ISSUER_ID",
 )
+LIBFX_PUBLISH_STEP_NAME = "      - name: Publish the verified archive with npm trusted publishing\n"
+
+
+def insert_after_libfx_publish_step(workflow: str, step: str) -> str:
+    """Return the workflow with `step` added as the publish job's last step,
+    right after the npm publish step, which ends that job."""
+    job_start = workflow.index("\n  publish:\n")
+    next_job = re.search(r"\n  [A-Za-z0-9_-]+:\n", workflow[job_start + 1 :])
+    job_end = job_start + 1 + next_job.start() + 1
+    return workflow[:job_end] + step + workflow[job_end:]
 
 
 GOOGLE_CLIENT_SECRET_ONLY = (
@@ -653,13 +663,39 @@ class MacosSigningWorkflowTests(unittest.TestCase):
     def test_libfx_publish_guard_lets_only_stable_publish_a_tag_other_than_dev(
         self,
     ) -> None:
-        publish_libfx = PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.assert_libfx_publish_step_is_guarded(
+            PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
+        )
+
+    def test_libfx_publish_step_check_ignores_a_trailing_unnamed_step(self) -> None:
+        workflow = PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
+        trailing_step = "      - run: echo done\n        env:\n          EXTRA: value\n"
+
+        self.assert_libfx_publish_step_is_guarded(
+            insert_after_libfx_publish_step(workflow, trailing_step)
+        )
+
+    def test_libfx_publish_step_check_rejects_env_moved_into_a_trailing_unnamed_step(
+        self,
+    ) -> None:
+        workflow = PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
+        step_start = workflow.index(LIBFX_PUBLISH_STEP_NAME)
+        env_start = workflow.index("        env:\n", step_start)
+        env_end = workflow.index("        run: |\n", env_start)
+        env_block = workflow[env_start:env_end]
+        without_env = workflow[:env_start] + workflow[env_end:]
+
+        with self.assertRaises(AssertionError):
+            self.assert_libfx_publish_step_is_guarded(
+                insert_after_libfx_publish_step(without_env, "      - run: echo done\n" + env_block)
+            )
+
+    def assert_libfx_publish_step_is_guarded(self, publish_libfx: str) -> None:
         publish_job = re.split(
             r"\n  [A-Za-z0-9_-]+:\n", publish_libfx.split("\n  publish:\n", 1)[1], maxsplit=1
         )[0]
-        publish_step = publish_job.split(
-            "      - name: Publish the verified archive with npm trusted publishing\n", 1
-        )[1].split("\n      - name: ", 1)[0]
+        # A step ends at the next step line, named or not, such as `- run:` or `- uses:`.
+        publish_step = publish_job.split(LIBFX_PUBLISH_STEP_NAME, 1)[1].split("\n      - ", 1)[0]
         _, step_script = publish_step.split("        run: |\n", 1)
 
         # Step keys sit at indent 8 and the run script at indent 10, so this also
