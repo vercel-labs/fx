@@ -77,7 +77,7 @@ pub fn streamModelCompletion(
     const request_alloc = scratch.allocator();
     var result = provider.stream(request_alloc, request) catch |err| {
         if (observed) |call| call.emit(.{ .model_end = .{ .id = call.id, .error_name = @errorName(err), .cancelled = err == error.Cancelled or request.cancel_flag.load(.seq_cst) } });
-        runtime_telemetry.recordGatewayCallMetric(request.model, started_at_ms, 0, 0, 0, 0, request.trace_ctx.turn_id, request.trace_ctx.step_id, request.trace_ctx.subagent_id, @errorName(err), "");
+        runtime_telemetry.recordGatewayCallMetric(request.model, provider.trace_name, started_at_ms, 0, 0, 0, 0, request.trace_ctx.turn_id, request.trace_ctx.step_id, request.trace_ctx.subagent_id, @errorName(err), "");
         return err;
     };
     defer result.deinit(request_alloc);
@@ -90,7 +90,7 @@ pub fn streamModelCompletion(
         .failed => |value| .{ .id = call.id, .error_name = @tagName(value.kind), .cancelled = request.cancel_flag.load(.seq_cst) },
     } });
 
-    recordProviderResultMetric(request.model, started_at_ms, result, request.trace_ctx, request.credential.secret(), request.provider_options.reasoning);
+    recordProviderResultMetric(request.model, provider.trace_name, started_at_ms, result, request.trace_ctx, request.credential.secret(), request.provider_options.reasoning);
     return switch (result) {
         .completed => |value| if (value.ownership == .borrowed) result else try result.dupe(alloc),
         .failed => |value| if (value.ownership == .borrowed) result else try result.dupe(alloc),
@@ -131,6 +131,7 @@ fn checkedText(text: ?[]const u8) []const u8 {
 
 fn recordProviderResultMetric(
     model: []const u8,
+    provider_name: []const u8,
     started_at_ms: i64,
     result: agent_stream_provider.Result,
     trace_ctx: TraceContext,
@@ -167,6 +168,7 @@ fn recordProviderResultMetric(
 
     runtime_telemetry.recordGatewayCallMetricWithDiagnostics(
         model,
+        provider_name,
         started_at_ms,
         if (failure) |value| if (value.http_status) |status| @backingInt(status) else failureMetricCode(value.kind) else 200,
         truncated_bytes,
@@ -199,8 +201,8 @@ test "a reply's generation ID and served-by reach the trace only as valid text" 
         .generation_id = "gen_01JC7P5XQ2M8VZ000000000001",
         .resolved_provider = "bedrock",
     } } };
-    recordProviderResultMetric("test/model", 0, forged, .{}, null, null);
-    recordProviderResultMetric("test/model", 0, valid, .{}, null, null);
+    recordProviderResultMetric("test/model", "", 0, forged, .{}, null, null);
+    recordProviderResultMetric("test/model", "", 0, valid, .{}, null, null);
 
     var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
     const count = diagnostics.snapshotNetworkCalls(&calls);
@@ -327,6 +329,60 @@ test "the trace's error message masks the credential a provider quotes back" {
     const message = calls[0].gatewayErrorMessage();
     try std.testing.expect(std.mem.find(u8, message, "is not valid") != null);
     try std.testing.expect(std.mem.find(u8, message, "fixture-secret-key") == null);
+}
+
+test "the trace names the provider of a finished and a failed call" {
+    const network_metrics = @import("../../workspace/network_metrics.zig");
+    const Fake = struct {
+        fail: bool = false,
+
+        fn stream(raw: ?*anyopaque, _: Allocator, request: agent_stream_provider.ModelRequest) !StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            if (self.fail) return error.ConnectionResetByPeer;
+            return .{ .completed = .{ .completion = .{ .content = "ok" } } };
+        }
+
+        fn emit(_: *anyopaque, _: agent_stream_provider.Event) void {}
+    };
+    network_metrics.resetForTest();
+    defer network_metrics.resetForTest();
+    var turn = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer turn.deinit();
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{};
+    const provider: agent_stream_provider.Provider = .{ .context = &fake, .stream_fn = Fake.stream, .trace_name = "google" };
+    for ([_]bool{ false, true }) |fail| {
+        fake.fail = fail;
+        var delivery = DeliveryCertainty.init();
+        var evidence: AttemptEvidence = .{};
+        const request: agent_stream_provider.ModelRequest = .{
+            .credential = .{ .direct = .{ .secret_bytes = "fixture-key", .source = .gemini_api_key } },
+            .model = "gemini-4-hydrogen",
+            .retry_count = 1,
+            .messages = &.{},
+            .tool_choice = .auto,
+            .provider_options = .{},
+            .trace_ctx = .{},
+            .content_capture_limit = null,
+            .delivery = &delivery,
+            .attempt_evidence = &evidence,
+            .events = .{ .context = &fake, .emit_fn = Fake.emit },
+            .cancel_flag = &cancel,
+            .provider_attempt_owner = .agent,
+        };
+        if (streamModelCompletion(provider, turn.allocator(), request)) |result| {
+            var owned = result;
+            owned.deinit(turn.allocator());
+        } else |err| try std.testing.expectEqual(error.ConnectionResetByPeer, err);
+    }
+    var calls: [2]network_metrics.NetworkCall = undefined;
+    try std.testing.expectEqual(@as(usize, 2), network_metrics.snapshot(&calls));
+    for (calls) |call| {
+        try std.testing.expectEqualStrings("google", call.providerName());
+        try std.testing.expectEqual(network_metrics.NetworkCallKind.gateway, call.kind);
+    }
+    try std.testing.expect(calls[1].isError());
 }
 
 /// The provider's words for `/trace`, clipped the way fx shows them, with

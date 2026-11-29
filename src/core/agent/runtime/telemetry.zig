@@ -7,6 +7,13 @@ const diagnostics = @import("../../workspace/diagnostics.zig");
 const io_mod = @import("../../shared/io.zig");
 
 const runtime_tool_contracts = @import("tool_contracts.zig");
+const network_metrics = @import("../../workspace/network_metrics.zig");
+const configured_provider = @import("../../config/configured_provider.zig");
+
+comptime {
+    // A custom connection's id is never cut in the trace.
+    std.debug.assert(network_metrics.max_provider_len >= configured_provider.max_id_bytes);
+}
 
 const Allocator = std.mem.Allocator;
 const ChatMessage = types.ChatMessage;
@@ -52,12 +59,15 @@ pub const GatewayCallFacts = struct {
     effort: []const u8 = "",
 };
 
-pub fn recordGatewayCallMetric(model: []const u8, started_at_ms: i64, status: u16, response_bytes: u32, input_tokens: u32, output_tokens: u32, turn_id: u64, step_id: u64, subagent_id: u64, error_name: []const u8, terminal_stop_reason: []const u8) void {
-    recordGatewayCallMetricWithDiagnostics(model, started_at_ms, status, response_bytes, input_tokens, output_tokens, turn_id, step_id, subagent_id, error_name, terminal_stop_reason, .{}, .{});
+/// `provider` is the stream provider's `trace_name`; empty leaves it out of
+/// the trace.
+pub fn recordGatewayCallMetric(model: []const u8, provider: []const u8, started_at_ms: i64, status: u16, response_bytes: u32, input_tokens: u32, output_tokens: u32, turn_id: u64, step_id: u64, subagent_id: u64, error_name: []const u8, terminal_stop_reason: []const u8) void {
+    recordGatewayCallMetricWithDiagnostics(model, provider, started_at_ms, status, response_bytes, input_tokens, output_tokens, turn_id, step_id, subagent_id, error_name, terminal_stop_reason, .{}, .{});
 }
 
 pub fn recordGatewayCallMetricWithDiagnostics(
     model: []const u8,
+    provider: []const u8,
     started_at_ms: i64,
     status: u16,
     response_bytes: u32,
@@ -85,6 +95,7 @@ pub fn recordGatewayCallMetricWithDiagnostics(
         .subagent_id = subagent_id,
     };
     call.setModel(model);
+    if (provider.len > 0) call.setProvider(provider);
     if (error_name.len > 0) call.setError(error_name);
     if (terminal_stop_reason.len > 0) call.setTerminalStopReason(terminal_stop_reason);
     if (failure_diagnostics.provider_stop_reason.len > 0) call.setProviderStopReason(failure_diagnostics.provider_stop_reason);
@@ -358,9 +369,9 @@ test "gateway call metrics retain provider terminal stop reason" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
 
-    recordGatewayCallMetric("test/model", 0, 200, 12, 3, 4, 1, 1, 0, "", "stop");
-    recordGatewayCallMetric("test/model", 0, 200, 12, 3, 4, 1, 2, 0, "", "length");
-    recordGatewayCallMetric("test/model", 0, 200, 12, 3, 4, 1, 3, 0, "", "missing_provider_finish");
+    recordGatewayCallMetric("test/model", "", 0, 200, 12, 3, 4, 1, 1, 0, "", "stop");
+    recordGatewayCallMetric("test/model", "", 0, 200, 12, 3, 4, 1, 2, 0, "", "length");
+    recordGatewayCallMetric("test/model", "", 0, 200, 12, 3, 4, 1, 3, 0, "", "missing_provider_finish");
 
     var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
     const count = diagnostics.snapshotNetworkCalls(&calls);

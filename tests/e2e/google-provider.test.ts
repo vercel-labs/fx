@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
+import { TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { waitForNewTraceReport } from "./trace-report";
 
 const TIMEOUT = 30_000;
 const MODEL = "gemini-4-hydrogen";
@@ -472,5 +474,37 @@ describe("Google provider (Gemini API key)", () => {
       expect(req.body?.generation_config?.thinking_level).not.toBe("minimal");
     }
     expect(f.requests[0]!.body.generation_config?.thinking_level).toBeUndefined();
+  }, TIMEOUT);
+
+  test.skipIf(!tmuxAvailable())("TUI trace names google as each call's provider and keeps the gateway kind", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("GOOGLE_TRACE_OK"));
+    const stderrPath = join(f.root, "google-trace-stderr.log");
+    writeFileSync(stderrPath, "");
+    const session = await TmuxSession.create({
+      cmd: FX_BIN,
+      cwd: f.workspace,
+      env: { ...f.env, FX_PROVIDER: "google", TMPDIR: f.root },
+      stderrPath,
+      width: 120,
+      height: 40,
+    });
+    try {
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Say the trace is fine.");
+      await session.waitForReplyAndTurnEnd("GOOGLE_TRACE_OK", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+
+      await session.sendText("/trace");
+      const report = await waitForNewTraceReport(f.root);
+      const calls = report.all("network_call").filter((call) => call.model === MODEL);
+      expect(calls.length).toBeGreaterThan(0);
+      for (const call of calls) expect(call).toMatchObject({ kind: "gateway", provider: "google" });
+
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd()).toBe(true);
+    } finally {
+      await session.kill();
+    }
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
   }, TIMEOUT);
 });
