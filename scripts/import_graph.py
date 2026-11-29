@@ -17,9 +17,12 @@ file. It prints one JSON document:
   crossings  the first crossings: edges from a file libfx reaches through
              engine files only into a CLI-side file
 
-The reader refuses a tree whose src/ holds a symlink, or a .zig file that is
-not a regular file, and exits 2: the compiler follows a symlink, so skipping
-one could hide an edge, and following one could read outside the tree.
+The reader refuses a tree whose src/ is a symlink, holds a symlinked folder,
+or holds a .zig name that is not a regular file (a symlink, pipe, or device),
+and exits 2 and names it, before it reads any file: the compiler follows a
+symlink, so skipping one could hide an edge, and following one could read
+outside the tree. A name that does not end in .zig is never read, so the
+reader lets it be, also when it is a symlink.
 
 The walk stops at the CLI side, so an engine file that libfx reaches only
 through a CLI file is not walked, and cutting a crossing removes everything
