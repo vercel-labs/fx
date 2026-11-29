@@ -123,10 +123,12 @@ class TreeError(Exception):
 
 
 def zig_files(repo_root: pathlib.Path) -> list[str]:
+    # os.walk follows its own top even with followlinks=False, so a symlinked
+    # src is refused before the walk starts.
+    if (repo_root / "src").is_symlink():
+        raise TreeError("not a regular file or folder (a symlink, pipe, or device): src")
     found: list[str] = []
     refused: list[str] = []
-    if (repo_root / "src").is_symlink():
-        refused.append("src")
     for folder, folders, names in os.walk(repo_root / "src"):
         relative = pathlib.Path(folder).relative_to(repo_root).as_posix()
         refused.extend(f"{relative}/{name}" for name in folders if os.path.islink(os.path.join(folder, name)))
