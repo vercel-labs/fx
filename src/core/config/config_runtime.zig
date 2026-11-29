@@ -615,6 +615,7 @@ fn mergeProfileAndModProviders(
 
     return .{
         .definitions = definitions,
+        .warnings = base_reg.warnings,
         .arena = target_arena,
     };
 }
@@ -6310,4 +6311,37 @@ test "merged settings and mod providers stay bounded by max_providers" {
 test "sessionConnectionNotice includes installed mods for removed connections" {
     const notice = sessionConnectionNotice(error.ConfiguredProviderRemoved).?;
     try std.testing.expect(std.mem.find(u8, notice, "settings.json or an installed mod") != null);
+}
+
+test "mergeProfileAndModProviders preserves base registry warnings" {
+    if (comptime build_options.libfx) return;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/mods");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const mods_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/mods");
+    defer alloc.free(mods_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json",
+        \\{"providers":{"google":{"protocol":"openai-chat-completions","base_url":"https://example.com/v1","auth":{"type":"none"}}}}
+    );
+    try installFixtureMod(alloc, &tmp, mods_root, "m1",
+        \\{"name":"m1","version":"1","providers":{"mod-p1":{"protocol":"openai-chat-completions","base_url":"https://example.com/v1","auth":{"type":"none"}}}}
+    );
+
+    const home = try TestHome.install(alloc, home_root);
+    defer home.deinit();
+
+    var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer detailed.deinit(alloc);
+    const reg = detailed.settings.providers.?;
+    try std.testing.expect(reg.get("mod-p1") != null);
+    try std.testing.expectEqual(@as(usize, 1), reg.warnings.len);
+    try std.testing.expect(std.mem.find(u8, reg.warnings[0], "google") != null);
 }
