@@ -2260,13 +2260,14 @@ test "worker errors do not turn ambiguous cancellation into success" {
     );
 }
 
-test "a force stop that lands before its command starts reports it stopped" {
-    if (comptime builtin.target.os.tag == .wasi) return;
-    const alloc = std.testing.allocator;
-    var runtime = Runtime.init(alloc);
-    defer runtime.deinit();
+const gated_execution_id = "cancel-before-start";
+
+/// Admits a shell command, published as a zero-yield run is, whose worker
+/// waits at the closed start gate, in front of its first cancel point, until
+/// the test opens the gate: the order a slow supervisor start gives on macOS.
+fn admitBehindClosedGate(runtime: *Runtime) !*Entry {
     var input = StartCapturedInput{
-        .execution_id = "stop-before-start",
+        .execution_id = gated_execution_id,
         // `trap` keeps it on the shell route, as in
         // `tests/e2e/tui-terminal-tool.test.ts` "force stop settles a
         // stubborn captured command and permits later work".
@@ -2280,35 +2281,61 @@ test "a force stop that lands before its command starts reports it stopped" {
         .yield_time_ms = 0,
     };
     input.authority = testAuthority(input);
-    // Admit without opening the start gate, so the worker reaches its first
-    // cancel point only after the stop is requested: the order a slow
-    // supervisor start gives on macOS.
     const entry = (try runtime.admitCaptured(input)).entry;
     const zio = io_mod.getIo();
     entry.mutex.lockUncancelable(zio);
     entry.published_running = true;
     entry.mutex.unlock(zio);
+    return entry;
+}
 
-    const GateOpener = struct {
-        fn run(gated: *Entry) void {
-            // Opens the gate after at most 5 s even without a stop, so the
-            // test fails on its checks instead of hanging.
-            var polls: u32 = 0;
-            while (!gated.cancel.load(.seq_cst) and polls < 5_000) : (polls += 1) {
-                io_mod.sleep(std.time.ns_per_ms);
-            }
-            gated.start_gate.set(io_mod.getIo());
-        }
-    };
-    const opener = try std.Thread.spawn(.{}, GateOpener.run, .{entry});
-    var stopped = try runtime.stop_with_ceiling(alloc, input.execution_id, true, 5_000);
-    defer stopped.deinit(alloc);
-    opener.join();
-    try runtime.commitDelivery(stopped.snapshot.execution_id, stopped.reservation_id);
+fn expectStopBeforeStartReportsStopped(force: bool) !void {
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+    const entry = try admitBehindClosedGate(&runtime);
 
-    try std.testing.expectEqualStrings("CancelledBeforeExecution", stopped.snapshot.error_name.?);
-    try std.testing.expectEqual(SnapshotState{ .stopped = null }, stopped.snapshot.state);
-    try std.testing.expectEqual(@as(usize, 0), stopped.snapshot.output_delta.len);
+    // A zero settle ceiling requests the stop and returns at once, while the
+    // worker still waits at the gate. That unsettled answer is not under test.
+    var requested = try runtime.stop_with_ceiling(alloc, gated_execution_id, force, 0);
+    defer requested.deinit(alloc);
+    try runtime.commitDelivery(requested.snapshot.execution_id, requested.reservation_id);
+    entry.start_gate.set(io_mod.getIo());
+    var settled = try runtime.wait(alloc, gated_execution_id, 5_000, null);
+    defer settled.deinit(alloc);
+    try runtime.commitDelivery(settled.snapshot.execution_id, settled.reservation_id);
+
+    try std.testing.expectEqualStrings("CancelledBeforeExecution", settled.snapshot.error_name.?);
+    try std.testing.expectEqual(SnapshotState{ .stopped = null }, settled.snapshot.state);
+    try std.testing.expectEqual(@as(usize, 0), settled.snapshot.output_delta.len);
+}
+
+test "a force stop that lands before its command starts reports it stopped" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    try expectStopBeforeStartReportsStopped(true);
+}
+
+test "a cooperative stop that lands before its command starts reports it stopped" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    try expectStopBeforeStartReportsStopped(false);
+}
+
+test "a cancel with no stop before its command starts leaves it lost" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+    _ = try admitBehindClosedGate(&runtime);
+
+    // Shutdown sets `cancel` with no stop request, then opens the gate and
+    // joins the worker.
+    runtime.shutdown();
+    var settled = try runtime.prepareSnapshot(alloc, gated_execution_id);
+    defer settled.deinit(alloc);
+    try runtime.commitDelivery(settled.snapshot.execution_id, settled.reservation_id);
+
+    try std.testing.expectEqualStrings("CancelledBeforeExecution", settled.snapshot.error_name.?);
+    try std.testing.expectEqual(SnapshotState.lost, settled.snapshot.state);
 }
 
 fn stop_wait_expired(started_ms: i64, now_ms: i64, settle_timeout_ms: i64) bool {
