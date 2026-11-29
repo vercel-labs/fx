@@ -1872,12 +1872,14 @@ pub const WorkerRuntime = struct {
     /// Every newly submitted user/parent prompt stays visible from admission
     /// until its turn paints it: as steering while it can join the running
     /// turn, or queued once it must wait for a turn of its own. Subagent
-    /// reports/messages (`author == .child`) and already-presented resume
-    /// prompts are omitted so they are never shown as fresh user input or
-    /// painted twice.
+    /// reports/messages (`author == .child`), already-presented turns, recovery
+    /// checkpoints, resumed requests (`recovery_resume != null`), and continued
+    /// yielded turns (`continues_yielded_turn`) are omitted so internal notes
+    /// and resumed turns are never shown as fresh user input or painted twice.
     fn previewsAsSteering(prompt: QueuedPrompt) bool {
         if (prompt.author == .child) return false;
         if (prompt.user_prompt_already_presented or prompt.recovery_checkpoint != null) return false;
+        if (prompt.recovery_resume != null or prompt.continues_yielded_turn) return false;
         return true;
     }
 
@@ -7288,6 +7290,125 @@ test "steered prompt stays visible through finishProcessing, next-turn claim, an
         try std.testing.expectEqualStrings("after-cancel", ordinary.messages[0]);
     }
     runtime.finishProcessing();
+}
+
+test "snapshotSteeringPresentation hides queued recovery_resume note" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+
+    var prompt = try makePrompt(alloc, session_runtime.resumed_request_prompt, "model");
+    prompt.author = .user;
+    prompt.delivery = .ordinary;
+    prompt.recovery_checkpoint = null;
+    prompt.user_prompt_already_presented = false;
+    prompt.recovery_resume = .{};
+    try runtime.enqueuePrompt(alloc, prompt);
+
+    var snapshot = try runtime.snapshotSteeringPresentation(alloc);
+    defer snapshot.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), snapshot.messages.len);
+    try std.testing.expect(!snapshot.waits_for_boundary);
+    for (snapshot.messages) |message| {
+        try std.testing.expect(std.mem.find(u8, message, "<session_resumed>") == null);
+    }
+}
+
+test "snapshotSteeringPresentation hides queued continues_yielded_turn prompt" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+
+    var prompt = try makePrompt(alloc, "continued-prompt", "model");
+    prompt.author = .user;
+    prompt.delivery = .ordinary;
+    prompt.recovery_checkpoint = null;
+    prompt.user_prompt_already_presented = false;
+    prompt.continues_yielded_turn = true;
+    try runtime.enqueuePrompt(alloc, prompt);
+
+    var snapshot = try runtime.snapshotSteeringPresentation(alloc);
+    defer snapshot.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), snapshot.messages.len);
+    try std.testing.expect(!snapshot.waits_for_boundary);
+}
+
+test "previewsAsSteering and pendingFeedbackText cover all exclusion and skill-binding branches" {
+    const base: QueuedPrompt = .{
+        .prompt = @constCast("hello"),
+        .images = &.{},
+        .model = @constCast("model"),
+        .api_key = @constCast("key"),
+        .permission_mode = .auto,
+        .history = &.{},
+        .grants = &.{},
+    };
+    const checkpoint: session_codec.RecoveryCheckpoint = .{
+        .turn_id = 1,
+        .user = .{ .text = @constCast("recover") },
+        .assistant_source = @constCast(""),
+        .cause = .network_interrupted,
+        .action = .retrying_request,
+        .authority = .{ .provider = .gateway, .model = @constCast("model") },
+        .requested_fast_mode = false,
+        .fast_mode = false,
+        .max_provider_attempts = 10,
+        .consumed_provider_attempts = 1,
+    };
+
+    try std.testing.expect(WorkerRuntime.previewsAsSteering(base));
+    var steering = base;
+    steering.delivery = .{ .active_turn = 1 };
+    try std.testing.expect(WorkerRuntime.previewsAsSteering(steering));
+
+    var child = base;
+    child.author = .child;
+    try std.testing.expect(!WorkerRuntime.previewsAsSteering(child));
+
+    var presented = base;
+    presented.user_prompt_already_presented = true;
+    try std.testing.expect(!WorkerRuntime.previewsAsSteering(presented));
+
+    var with_checkpoint = base;
+    with_checkpoint.recovery_checkpoint = checkpoint;
+    try std.testing.expect(!WorkerRuntime.previewsAsSteering(with_checkpoint));
+
+    var with_resume = base;
+    with_resume.recovery_resume = .{};
+    try std.testing.expect(!WorkerRuntime.previewsAsSteering(with_resume));
+
+    var continued = base;
+    continued.continues_yielded_turn = true;
+    try std.testing.expect(!WorkerRuntime.previewsAsSteering(continued));
+
+    try std.testing.expectEqualStrings(
+        "feedback",
+        WorkerRuntime.pendingFeedbackText(.{ .append_user_feedback = @constCast("feedback") }).?,
+    );
+    try std.testing.expectEqualStrings(
+        "user-turn",
+        WorkerRuntime.pendingFeedbackText(.{ .begin_prompt = .{
+            .text = @constCast("user-turn"),
+            .author = .user,
+        } }).?,
+    );
+    try std.testing.expect(WorkerRuntime.pendingFeedbackText(.{ .begin_prompt = .{
+        .text = @constCast("child-turn"),
+        .author = .child,
+    } }) == null);
+    try std.testing.expectEqualStrings(
+        "skill-user-turn",
+        WorkerRuntime.pendingFeedbackText(.{ .begin_prompt_with_skill_bindings = .{
+            .prompt = .{ .text = @constCast("skill-user-turn"), .author = .user },
+            .skill_bindings = &.{},
+            .skill_display_spans = &.{},
+        } }).?,
+    );
+    try std.testing.expect(WorkerRuntime.pendingFeedbackText(.{ .begin_prompt_with_skill_bindings = .{
+        .prompt = .{ .text = @constCast("skill-child-turn"), .author = .child },
+        .skill_bindings = &.{},
+        .skill_display_spans = &.{},
+    } }) == null);
 }
 
 test "a turn takes in only the messages right behind it, so none passes older work" {
