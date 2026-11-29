@@ -36,8 +36,8 @@ pub fn classify(url: []const u8) Verdict {
 /// Whether the authority starts with `[` and is not an IPv6 literal that only a port follows: no `]`, an empty `[]`, or
 /// after the first `]` anything but a port, which is `:` and then a number that fits 16 bits (`discovery.parseUrl`'s rule). A
 /// no-break space, a second `]` and a `:` with no port are among them. `std.Uri.parse` accepts them; a browser and the
-/// old engine rule do not.
-fn bracketedAuthorityIsBad(url: []const u8) bool {
+/// old engine rule do not. The HTTP client reads its URLs by it too (`io/http.zig` `parseUrl`).
+pub fn bracketedAuthorityIsBad(url: []const u8) bool {
     const separator = std.mem.find(u8, url, "://") orelse return false;
     const after = url[separator + 3 ..];
     const authority = after[0 .. std.mem.findAny(u8, after, "/?#") orelse after.len];
