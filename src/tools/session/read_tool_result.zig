@@ -4,6 +4,7 @@ const command_replay_store = @import("../../core/session/command_replay_store.zi
 const session_child_store = @import("../../core/session/session_child_store.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const json_depth = @import("../../core/shared/json_depth.zig");
+const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
@@ -291,13 +292,14 @@ fn readOutput(ctx: tool_dispatch.DispatchContext, input: *Input) ![]u8 {
 }
 
 fn formatReadFailure(alloc: Allocator, handle: []const u8, err: anyerror) ![]u8 {
+    const safe_handle = model_context_encoding.scalar(handle);
     if (err == error.ResultHandleNotFound) {
         return alloc.print(
-            "read_tool_result failed for handle {s}: ResultHandleNotFound. No exact match exists in the active tool-result store; handles are session-scoped and must be copied exactly from the tool result preview.",
-            .{handle},
+            "read_tool_result failed for handle {f}: ResultHandleNotFound. No exact match exists in the active tool-result store; handles are session-scoped and must be copied exactly from the tool result preview.",
+            .{safe_handle},
         );
     }
-    return alloc.print("read_tool_result failed for handle {s}: {s}", .{ handle, @errorName(err) });
+    return alloc.print("read_tool_result failed for handle {f}: {s}", .{ safe_handle, @errorName(err) });
 }
 
 pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
@@ -982,4 +984,34 @@ test "a reopened tool call record reports what the saved call did, and the model
         defer plain.deinit(alloc);
         try std.testing.expectEqualStrings(plain.success, reported.text);
     }
+}
+
+test "read_tool_result formatReadFailure encodes control bytes and quotes and leaves plain handles unchanged" {
+    const alloc = std.testing.allocator;
+    const raw_handle = "bad\x1b[31m\x07\n\"handle";
+    const encoded_handle = "bad&#x1b;[31m&#x07;&#x0a;&quot;handle";
+
+    const not_found = try formatReadFailure(alloc, raw_handle, error.ResultHandleNotFound);
+    defer alloc.free(not_found);
+    try std.testing.expect(std.mem.startsWith(u8, not_found, "read_tool_result failed for handle "));
+    try std.testing.expect(std.mem.findScalar(u8, not_found, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, not_found, 0x07) == null);
+    try std.testing.expect(std.mem.findScalar(u8, not_found, '\n') == null);
+    try std.testing.expect(std.mem.findScalar(u8, not_found, '"') == null);
+    try std.testing.expect(std.mem.find(u8, not_found, encoded_handle) != null);
+
+    const other_err = try formatReadFailure(alloc, raw_handle, error.InvalidHandle);
+    defer alloc.free(other_err);
+    try std.testing.expectEqualStrings("read_tool_result failed for handle " ++ encoded_handle ++ ": InvalidHandle", other_err);
+
+    const plain_not_found = try formatReadFailure(alloc, "unknown-dogfood-handle", error.ResultHandleNotFound);
+    defer alloc.free(plain_not_found);
+    try std.testing.expectEqualStrings(
+        "read_tool_result failed for handle unknown-dogfood-handle: ResultHandleNotFound. No exact match exists in the active tool-result store; handles are session-scoped and must be copied exactly from the tool result preview.",
+        plain_not_found,
+    );
+
+    const plain_other = try formatReadFailure(alloc, "plain-handle-1", error.InvalidHandle);
+    defer alloc.free(plain_other);
+    try std.testing.expectEqualStrings("read_tool_result failed for handle plain-handle-1: InvalidHandle", plain_other);
 }

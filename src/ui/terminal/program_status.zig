@@ -30,7 +30,8 @@ const base64 = std.base64.standard.Encoder;
 const max_report_bytes = prefix.len +
     "state=blocked:kind=permission:app=".len + app_name.len + ":msg=".len +
     base64.calcSize(max_message_bytes) + terminator.len;
-const cut_marker = "...";
+/// Ends text that was cut to fit.
+pub const cut_marker = "...";
 const protocol_max_title_bytes = 192;
 const protocol_max_id_segment_bytes = 32;
 const subagent_id_prefix = "subagent/";

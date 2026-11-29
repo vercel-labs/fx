@@ -243,6 +243,27 @@ async function createBackend(durability) {
 // so a lease this process took is judged by whether its worker still runs.
 const liveHolders = (globalThis[Symbol.for("libfx.liveHolders")] ??= new Set());
 
+// The steer readers of the turns running in this process, by store and
+// session. A steer stored here waits for each to read the log, so a tool that
+// returns at once still sends its request with the steer in it.
+const runningSteerReaders = (globalThis[Symbol.for("libfx.runningSteerReaders")] ??= new Map());
+
+function registerSteerReader(store, sessionId, read) {
+  const key = JSON.stringify([store, sessionId]);
+  const readers = runningSteerReaders.get(key) ?? new Set();
+  readers.add(read);
+  runningSteerReaders.set(key, readers);
+  return () => {
+    readers.delete(read);
+    if (readers.size === 0 && runningSteerReaders.get(key) === readers) runningSteerReaders.delete(key);
+  };
+}
+
+async function readRunningSteers(store, sessionId) {
+  const readers = runningSteerReaders.get(JSON.stringify([store, sessionId]));
+  if (readers) await Promise.all([...readers].map((read) => read()));
+}
+
 // Times a turn's engine may stop under it before the turn is cancelled, or
 // ends with an error when it never started; and further times it may stop
 // while that cancel runs before the session can run no more turns.
@@ -2455,7 +2476,7 @@ class SessionWorker {
     // message's own input, landing past `since`.
     const applied = new Set(state.inputKeys);
     let since = String(state.maxCursor);
-    let polling = false;
+    let polling = null;
     let again = false;
     let stopped = false;
     // A text steer joins the turn. Any other ends it at its next safe point
@@ -2474,10 +2495,7 @@ class SessionWorker {
       if (!joinable(steer.input)) endTurn();
       else if (!ending) void turn.steer(steer.input, steer.messageId).catch(() => {});
     };
-    const apply = async () => {
-      if (stopped) return;
-      if (polling) { again = true; return; }
-      polling = true;
+    const readLog = async () => {
       try {
         do {
           again = false;
@@ -2491,8 +2509,15 @@ class SessionWorker {
           }
         } while (again && !stopped);
       } catch {} finally {
-        polling = false;
+        polling = null;
       }
+    };
+    // Resolves once a read that began after this call has applied what it found.
+    const apply = () => {
+      if (stopped) return Promise.resolve();
+      if (polling) { again = true; return polling; }
+      polling = Promise.resolve().then(readLog);
+      return polling;
     };
     for (const steer of state.steers) {
       applied.add(steer.key);
@@ -2502,6 +2527,7 @@ class SessionWorker {
     // An open turn whose engine kept stopping is cancelled the way a user
     // would, so the prompts behind it can run.
     if (state.cancelOpen || (state.stuck && state.openTurn?.id === messageId)) turn.cancel();
+    const unregisterReader = registerSteerReader(this.backend.store, this.sessionId, apply);
     const unwatch = log.watch?.(() => { void apply(); });
     const timer = this.backend.pollMs ? setInterval(() => { void apply(); }, this.backend.pollMs) : null;
     void apply();
@@ -2517,6 +2543,7 @@ class SessionWorker {
       result = { stopReason: "error", error: errorSummary(error) };
     } finally {
       stopped = true;
+      unregisterReader();
       unwatch?.();
       if (timer) clearInterval(timer);
     }
@@ -3085,6 +3112,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
             }
           }
           await created.queue.send(queued, { idempotencyKey });
+          if (message.type === "steer") await readRunningSteers(created.store, sessionId);
           seeded = true;
         } finally {
           if (worker) letGo(worker, sessionId);

@@ -517,7 +517,7 @@ function terminalProcessRows(ttyPath: string): TerminalProcessRow[] {
   try {
     output = execFileSync(
       "ps",
-      ["-t", tty, "-o", "pid=,pgid=,tpgid=,stat=,command="],
+      ["-ww", "-t", tty, "-o", "pid=,pgid=,tpgid=,stat=,command="],
       { encoding: "utf8" },
     );
   } catch (error: any) {
@@ -4149,12 +4149,21 @@ async function selectAgent(session: TmuxSession, agent: string) {
   await session.waitForPane((pane) => pane.includes("Agents 1"), 15_000);
 }
 
+// Main's row for its message to subagent `name` once the message is sent:
+// "Started helper" when it made the subagent, "Messaged helper" after.
+function sentRow(name: string): RegExp {
+  return new RegExp(`^\\s*\\S+ (?:Started|Messaged) ${name}\\s*$`, "m");
+}
+
 // The person opens the subagent's own screen and types a task there, so its turn
 // is one the person started. A turn main started is answered by main and its
 // request is never lent; a turn the person typed still lends its approval to
 // main's screen, which is the path these tests keep
-// (`tests/tla/subagent/TuiParentApproval.tla` NoStaleLent).
+// (`tests/tla/subagent/TuiParentApproval.tla` NoStaleLent). Main starts `agent`
+// a moment after the prompt that asks it to, and until then Ctrl+X opens no
+// list: fx drops the key while only one agent is open.
 async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: string, task: string) {
+  await session.waitForPane((pane) => sentRow(agent).test(pane), 30_000);
   await showAgent(session, agent);
   await session.waitForPane((pane) => pane.includes(ready), 30_000);
   await session.sendText(task);

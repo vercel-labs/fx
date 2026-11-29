@@ -769,8 +769,8 @@ const ok_http_answer = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCo
 const unauthorized_http_answer = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 22\r\nConnection: close\r\n\r\n{\"error\":\"bad token!\"}";
 
 test "configured command auth sends helper token as Bearer with helper headers" {
-    command_auth.shutdown();
-    defer command_auth.shutdown();
+    command_auth.resetForTest();
+    defer command_auth.resetForTest();
 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -806,8 +806,8 @@ test "configured command auth sends helper token as Bearer with helper headers" 
 }
 
 test "configured command auth marks 401 for replay and next send reruns helper" {
-    command_auth.shutdown();
-    defer command_auth.shutdown();
+    command_auth.resetForTest();
+    defer command_auth.resetForTest();
 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -852,8 +852,8 @@ test "configured command auth marks 401 for replay and next send reruns helper" 
 }
 
 test "configured command auth keeps settings headers ahead of matching helper headers" {
-    command_auth.shutdown();
-    defer command_auth.shutdown();
+    command_auth.resetForTest();
+    defer command_auth.resetForTest();
 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -891,8 +891,8 @@ test "configured command auth keeps settings headers ahead of matching helper he
 }
 
 test "configured command auth failing helper returns ConfiguredCommandAuthFailed" {
-    command_auth.shutdown();
-    defer command_auth.shutdown();
+    command_auth.resetForTest();
+    defer command_auth.resetForTest();
 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -916,8 +916,8 @@ test "configured command auth failing helper returns ConfiguredCommandAuthFailed
 }
 
 test "configured command auth fetchModelIds sends token and drops cached token on 401" {
-    command_auth.shutdown();
-    defer command_auth.shutdown();
+    command_auth.resetForTest();
+    defer command_auth.resetForTest();
 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -971,8 +971,8 @@ test "configured command auth fetchModelIds sends token and drops cached token o
 }
 
 test "configured command auth masks token and helper header values in error detail" {
-    command_auth.shutdown();
-    defer command_auth.shutdown();
+    command_auth.resetForTest();
+    defer command_auth.resetForTest();
 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

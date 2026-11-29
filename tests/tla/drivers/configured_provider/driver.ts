@@ -54,8 +54,9 @@
 //
 // Exit codes: 0 everything accepted (and every self-check rejected), 1 a run
 // the model cannot produce, 2 a toolchain, build, or harness failure.
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { parseValue } from "../graph.mjs";
 import { binary, targetModule, testEnvironment } from "../lib/context";
 import { REPO_ROOT, TLA_ROOT, outDir, runTlc, tlcToolchain, writeJson } from "../lib/tlc";
@@ -920,6 +921,7 @@ type AuthRun = { results: AuthResult[] } | { failure: string };
 type AuthCase = { requests: string[]; label: string; graph: Graph; walks: Hop[][]; results: AuthResult[] };
 type Mutant = { name: string; target: string; planted: string };
 
+const walkExits = "TRUE";
 const AUTH_CONNS = ["c1", "c2"];
 const AUTH_MAX_GEN = 2;
 const AUTH_CASES = [
@@ -929,7 +931,7 @@ const AUTH_CASES = [
 // Each model action, by its label, and the lab op that replays it. A helper
 // that fails and a helper that times out end a run the same way.
 const AUTH_ACTION_OPS: Record<string, string> = {
-  Begin: "need", Replay: "replay", HelperPrints: "printed", HelperFails: "run_ended", Deadline: "run_ended",
+  Begin: "need", Replay: "replay", HelperPrints: "printed", Collect: "collect", Shutdown: "shutdown", HelperFails: "run_ended", Deadline: "run_ended",
   Accept: "accept", Reject: "reject", Revoke: "revoke", Expire: "expire", Cancel: "cancel",
 };
 const REJECT_PHASES = ["replay", "failed"];
@@ -940,16 +942,18 @@ const AUTH_MUTANTS: Mutant[] = [
   { name: "sends a token it knows has expired", target: "if (state.cached != 0 and !state.cached_expired) return .{ .send = state.cached };", planted: "if (state.cached != 0) return .{ .send = state.cached };" },
   { name: "refused keeps the refused token", target: "if (sent != 0 and state.cached == sent) {", planted: "if (sent != 0 and state.cached == sent and false) {" },
   { name: "keeps a helper nobody waits on", target: "if (state.waiters == 0 and state.running) {", planted: "if (false) {" },
+  { name: "starts a helper after shutdown", target: "if (state.closed) return .{ .fail = .helper };", planted: "if (false) return .{ .fail = .helper };" },
 ];
 
 const connOf = (r: string): string => (r === "r3" ? "c2" : "c1");
+const isClosing = (m: Model): boolean => m.closing === true || m.closing === "TRUE";
 const requestState = (t: Model, r: string): string => JSON.stringify([t.phase[r], t.refreshes[r], t.used[r], t.reason[r]]);
 
 async function loadAuthGraph(out: string, requests: string[], label: string): Promise<Graph | null> {
   const dir = join(out, `auth-graph-${label}`);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "Driver.cfg"), ["INIT Init", "NEXT Next", "CONSTANTS", `    Requests = ${set(requests)}`,
-    `    MaxGen = ${AUTH_MAX_GEN}`, "    Design = \"b\"", "    Bug = \"none\"", "    Nonideal = TRUE", "CHECK_DEADLOCK FALSE", ""].join("\n"));
+    `    MaxGen = ${AUTH_MAX_GEN}`, "    Design = \"b\"", "    Bug = \"none\"", "    Nonideal = TRUE", `    Exits = ${walkExits}`, "CHECK_DEADLOCK FALSE", ""].join("\n"));
   const run = await runTlc(dir, "ConfiguredAuth", "Driver.cfg", ["ConfiguredAuth.tla"], tlaDir, ["-dump", "dot,actionlabels", "graph"]);
   if (run.exitCode !== 0) {
     console.log(`TLC failed on ConfiguredAuth.tla (exit ${run.exitCode}); see ${join(dir, "tlc.log")}`);
@@ -969,7 +973,8 @@ function requestSteps(from: Model, to: Model, requests: string[]): AuthOp[] {
   const steps: AuthOp[] = [];
   for (const r of requests) {
     if (from.phase[r] === "idle" && to.phase[r] !== "idle") steps.push({ op: "need", r });
-    if (from.phase[r] === "replay" && (to.phase[r] === "sending" || to.phase[r] === "waiting")) steps.push({ op: "replay", r });
+    if (from.phase[r] === "replay" && ["sending", "waiting", "failed"].includes(to.phase[r])) steps.push({ op: "replay", r });
+    if (from.phase[r] === "woken" && (to.phase[r] === "sending" || to.phase[r] === "waiting")) steps.push({ op: "collect", r });
     if (from.phase[r] === "sending" && to.phase[r] === "done") steps.push({ op: "accept", r });
     if (from.phase[r] === "sending" && REJECT_PHASES.includes(to.phase[r]) && requestState(from, r) !== requestState(to, r)) {
       steps.push({ op: "reject", r });
@@ -1005,6 +1010,7 @@ function connSteps(from: Model, to: Model, requests: string[]): AuthOp[] {
 // The one lab op that takes `from` to `to`, when the states differ by exactly
 // one step and that step is the one the label names. Otherwise null.
 function authOp(from: Model, to: Model, label: string, requests: string[]): AuthOp | null {
+  if (label === "Shutdown") return !isClosing(from) && isClosing(to) ? { op: "shutdown" } : null;
   const found = [...requestSteps(from, to, requests), ...connSteps(from, to, requests)];
   if (found.length !== 1 || found[0]!.op !== AUTH_ACTION_OPS[label]) return null;
   return found[0]!;
@@ -1031,26 +1037,75 @@ function authExpected(t: Model, requests: string[]): AuthView {
   return { requests: requestViews, conns: connViews };
 }
 
-function runAuthLab(bin: string, walks: Hop[][], graph: Graph, requests: string[], out: string, name: string): AuthRun {
-  const lines: string[] = [];
-  for (const [w, walk] of walks.entries()) {
-    lines.push(JSON.stringify({ op: "walk" }));
-    for (const [i, hop] of walk.entries()) {
-      const op = authOp(graph.states.get(hop.from)!, graph.states.get(hop.to)!, hop.label, requests);
-      if (!op) return { failure: `auth-walk: walk ${w} step ${i} (${hop.label}) has no lab op for the model's step` };
-      lines.push(JSON.stringify(op));
+// The ops for `walks`, one JSON line each, written in chunks: a walk set this
+// size never sits in memory as strings. Returns a failure message or null.
+function writeAuthOps(walks: Hop[][], graph: Graph, requests: string[], path: string): string | null {
+  const fd = openSync(path, "w");
+  let chunk = "";
+  try {
+    for (const [w, walk] of walks.entries()) {
+      chunk += `${JSON.stringify({ op: "walk" })}\n`;
+      for (const [i, hop] of walk.entries()) {
+        const op = authOp(graph.states.get(hop.from)!, graph.states.get(hop.to)!, hop.label, requests);
+        if (!op) return `auth-walk: walk ${w} step ${i} (${hop.label}) has no lab op for the model's step`;
+        chunk += `${JSON.stringify(op)}\n`;
+      }
+      if (chunk.length >= 1 << 20) {
+        writeSync(fd, chunk);
+        chunk = "";
+      }
     }
+    writeSync(fd, chunk);
+    return null;
+  } finally {
+    closeSync(fd);
   }
+}
+
+// The lab's results, one parsed object at a time, read in 1 MiB chunks.
+function* authResultLines(path: string): Generator<AuthResult> {
+  const fd = openSync(path, "r");
+  const decoder = new StringDecoder("utf8");
+  const buffer = Buffer.alloc(1 << 20);
+  let carry = "";
+  try {
+    for (;;) {
+      const n = readSync(fd, buffer, 0, buffer.length, null);
+      if (n === 0) break;
+      const lines = (carry + decoder.write(buffer.subarray(0, n))).split("\n");
+      carry = lines.pop()!;
+      for (const line of lines) if (line) yield JSON.parse(line) as AuthResult;
+    }
+    carry += decoder.end();
+    if (carry) yield JSON.parse(carry) as AuthResult;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// Runs the lab on `walks` and checks each result as it is read. `keep` also
+// returns the results, which only self-check needs, for its first case.
+type AuthCheck = { failure: string } | { mismatches: string[]; results: AuthResult[] | null };
+
+function runAuthLab(bin: string, walks: Hop[][], graph: Graph, requests: string[], out: string, name: string, keep: boolean): AuthCheck {
   const opsPath = join(out, `${name}.ops.jsonl`);
   const resultsPath = join(out, `${name}.results.jsonl`);
-  writeFileSync(opsPath, `${lines.join("\n")}\n`);
+  const failure = writeAuthOps(walks, graph, requests, opsPath);
+  if (failure) return { failure };
   const run = Bun.spawnSync([bin, opsPath, resultsPath], { stdout: "pipe", stderr: "pipe" });
   if (run.exitCode !== 0) {
     return { failure: `${name} exited ${run.exitCode}:\n${new TextDecoder().decode(run.stderr).slice(0, 2000)}` };
   }
-  const results = readFileSync(resultsPath, "utf8").trim().split("\n").map((line) => JSON.parse(line) as AuthResult);
-  if (results.length !== lines.length) return { failure: `${name} wrote ${results.length} results for ${lines.length} ops` };
-  return { results };
+  const kept: AuthResult[] | null = keep ? [] : null;
+  const results = (function* () {
+    for (const result of authResultLines(resultsPath)) {
+      kept?.push(result);
+      yield result;
+    }
+  })();
+  const mismatches = authMismatches(walks, graph, results, requests, false);
+  if (!results.next().done) return { failure: `${name} wrote more results than the walks have steps` };
+  return { mismatches, results: kept };
 }
 
 // Every field the model states, paired with the value the module reported.
@@ -1080,14 +1135,18 @@ function firstAuthMismatch(t: Model, real: AuthResult, requests: string[], tampe
 }
 
 // The first mismatch of each walk. The reset result of each walk is skipped.
-function authMismatches(walks: Hop[][], graph: Graph, results: AuthResult[], requests: string[], tamper: boolean): string[] {
+function authMismatches(walks: Hop[][], graph: Graph, results: Iterator<AuthResult>, requests: string[], tamper: boolean): string[] {
   const found: string[] = [];
-  let r = 0;
+  const next = (): AuthResult => {
+    const step = results.next();
+    if (step.done) throw new Error("auth-walk: the lab wrote fewer results than the walks have steps");
+    return step.value;
+  };
   walks.forEach((walk, w) => {
-    r += 1;
+    next(); // the walk's own reset
     let reported = false;
     walk.forEach((hop, i) => {
-      const real = results[r++]!;
+      const real = next();
       if (reported) return;
       const mismatch = firstAuthMismatch(graph.states.get(hop.to)!, real, requests, tamper);
       if (!mismatch) return;
@@ -1106,16 +1165,16 @@ function authMutantRejected(out: string, source: string, mutant: Mutant, index: 
   const name = `configured_auth_lab_mutant_${index}`;
   const bin = buildLab(authLab, "command_token", copy, out, name);
   if (!bin) return false;
-  const run = runAuthLab(bin, first.walks, first.graph, first.requests, out, name);
+  const run = runAuthLab(bin, first.walks, first.graph, first.requests, out, name, false);
   if ("failure" in run) {
     console.log(run.failure);
     return false;
   }
-  return authMismatches(first.walks, first.graph, run.results, first.requests, false).length > 0;
+  return run.mismatches.length > 0;
 }
 
 function authSelfCheck(out: string, first: AuthCase): number {
-  const tampered = authMismatches(first.walks, first.graph, first.results, first.requests, true).length > 0;
+  const tampered = authMismatches(first.walks, first.graph, first.results[Symbol.iterator](), first.requests, true).length > 0;
   console.log(`self-check: auth-walk, tampered expectation ${tampered ? "rejected" : "NOT rejected"}`);
   const source = readFileSync(authModule, "utf8");
   let caught = tampered;
@@ -1139,25 +1198,29 @@ async function authWalkPart(out: string): Promise<number> {
   }
   const lab = buildLab(authLab, "command_token", authModule, out, "configured_auth_lab");
   if (!lab) return 2;
-  const cases: AuthCase[] = [];
+  // Only self-check reads back anything after a case is checked: the first
+  // case's walks, graph and results, for its tampered and mutant runs. Every
+  // other case is dropped as soon as its mismatches are counted.
+  let first: AuthCase | null = null;
+  const walked = new Set<string>();
   let mismatching = false;
   for (const { requests, label } of AUTH_CASES) {
     const graph = await loadAuthGraph(out, requests, label);
     if (!graph) return 2;
     const walks = walksOf(graph);
-    const run = runAuthLab(lab, walks, graph, requests, out, `configured_auth_lab-${label}`);
+    const keep = options.selfCheck && first === null;
+    const run = runAuthLab(lab, walks, graph, requests, out, `configured_auth_lab-${label}`, keep);
     if ("failure" in run) {
       console.log(run.failure);
       return 2;
     }
-    const mismatches = authMismatches(walks, graph, run.results, requests, false);
     const steps = walks.reduce((sum, walk) => sum + walk.length, 0);
-    console.log(`auth-walk ${label}: ${walks.length} walks, ${steps} steps, ${mismatches.length} mismatching walks`);
-    for (const line of mismatches.slice(0, 3)) console.log(`  ${line}`);
-    mismatching ||= mismatches.length > 0;
-    cases.push({ requests, label, graph, walks, results: run.results });
+    console.log(`auth-walk ${label}: ${walks.length} walks, ${steps} steps, ${run.mismatches.length} mismatching walks`);
+    for (const line of run.mismatches.slice(0, 3)) console.log(`  ${line}`);
+    mismatching ||= run.mismatches.length > 0;
+    for (const walk of walks) for (const hop of walk) walked.add(hop.label);
+    if (keep) first = { requests, label, graph, walks, results: run.results! };
   }
-  const walked = new Set(cases.flatMap((c) => c.walks.flat().map((hop) => hop.label)));
   for (const label of Object.keys(AUTH_ACTION_OPS)) {
     if (!walked.has(label)) {
       console.log(`auth-walk: action ${label} was never walked`);
@@ -1165,7 +1228,7 @@ async function authWalkPart(out: string): Promise<number> {
     }
   }
   if (mismatching) return 1;
-  if (options.selfCheck) return authSelfCheck(out, cases[0]!);
+  if (options.selfCheck) return authSelfCheck(out, first!);
   return 0;
 }
 
@@ -1227,7 +1290,7 @@ function obsValue(obs: AuthObs): string {
 }
 
 function authTraceConstants(bug: string): string[] {
-  return ['Requests = {"r1", "r2"}', "MaxGen = 3", 'Design = "b"', `Bug = ${str(bug)}`, "Nonideal = TRUE"];
+  return ['Requests = {"r1", "r2"}', "MaxGen = 3", 'Design = "b"', `Bug = ${str(bug)}`, "Nonideal = TRUE", "Exits = FALSE"];
 }
 
 function buildAuthObservations(
@@ -1266,7 +1329,9 @@ function buildAuthObservations(
       hasCache = true;
       cacheExpired = false;
       for (const rk of ["r1", "r2"] as const) {
-        if (phase[rk] === "waiting") phase[rk] = "sending";
+        if (phase[rk] !== "waiting") continue;
+        obs.push({ act: "Collect", r: rk, c: "-", gen: 0, reason: "-" });
+        phase[rk] = "sending";
       }
       if (event.gen < scenario.valid_from) {
         obs.push({ act: "Revoke", r: "-", c: "c1", gen: 0, reason: "-" });

@@ -756,15 +756,24 @@ fn refreshForegroundTargetTree(
     descendants: *process_tree.Tracker,
     target_pid: std.posix.pid_t,
 ) !void {
+    return refreshForegroundTargetTreeWithAdditionalRoot(descendants, target_pid, std.c.getpid());
+}
+
+fn refreshForegroundTargetTreeWithAdditionalRoot(
+    descendants: *process_tree.Tracker,
+    target_pid: std.posix.pid_t,
+    additional_root_pid: std.posix.pid_t,
+) !void {
     try descendants.refresh(target_pid);
     if (comptime builtin.target.os.tag == .linux) {
-        try descendants.refreshAdditionalRoot(std.c.getpid());
+        try descendants.refreshAdditionalRoot(additional_root_pid);
     }
     if (comptime builtin.target.os.tag == .macos) {
         if (foregroundSessionTerminationRequest() != .none) {
             try descendants.refreshLineageProcesses();
         }
     }
+    descendants.pruneExited();
 }
 
 fn advanceForegroundTargetTermination(
@@ -7520,4 +7529,54 @@ test "collectSpawnedProcess aborts process group before reporting exit on drain 
     try std.testing.expectEqual(@as(usize, 1), normal.exited_count);
     try std.testing.expect(normal.started_before_exit);
     try std.testing.expect(!normal.exited_while_alive);
+}
+
+test "refreshForegroundTargetTree prunes exited short-lived children while keeping root" {
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+    var parent = try std.process.spawn(io, .{
+        .argv = &.{
+            "sh",
+            "-c",
+            "i=0; while [ \"$i\" -lt 30 ]; do sh -c 'printf C; exec sleep 30' </dev/null & cpid=$!; read ack; kill \"$cpid\" 2>/dev/null || true; wait \"$cpid\" 2>/dev/null || true; printf D; i=$((i+1)); done",
+        },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer {
+        if (parent.stdin) |in_pipe| {
+            in_pipe.close(io);
+            parent.stdin = null;
+        }
+        _ = parent.kill(io);
+    }
+
+    var own_root = try std.process.spawn(io, .{
+        .argv = &.{ "sh", "-c", "exec sleep 30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer _ = own_root.kill(io);
+
+    var descendants = try process_tree.Tracker.init(std.testing.allocator);
+    defer descendants.deinit();
+
+    var byte: [1]u8 = undefined;
+    for (0..30) |_| {
+        try std.testing.expectEqual(@as(usize, 1), try parent.stdout.?.readStreaming(io, &.{&byte}));
+        try std.testing.expectEqual(@as(u8, 'C'), byte[0]);
+        // Pass a dedicated idle root instead of the test runner PID, which holds
+        // process-wide test helper children (e.g. mcp/io/process.zig's reaper).
+        try refreshForegroundTargetTreeWithAdditionalRoot(&descendants, parent.id.?, own_root.id.?);
+        try std.testing.expect(descendants.processes.items.len >= 1);
+        try parent.stdin.?.writeStreamingAll(io, "\n");
+        try std.testing.expectEqual(@as(usize, 1), try parent.stdout.?.readStreaming(io, &.{&byte}));
+        try std.testing.expectEqual(@as(u8, 'D'), byte[0]);
+    }
+    try refreshForegroundTargetTreeWithAdditionalRoot(&descendants, parent.id.?, own_root.id.?);
+    try std.testing.expect(descendants.root != null);
+    try std.testing.expectEqual(parent.id.?, descendants.root.?.pid);
+    try std.testing.expectEqual(@as(usize, 0), descendants.processes.items.len);
 }

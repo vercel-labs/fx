@@ -1,4 +1,5 @@
 const std = @import("std");
+const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const url_policy = @import("url_policy.zig");
 
@@ -28,7 +29,7 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     var it = parsed.value.object.iterator();
     while (it.next()) |entry| {
         if (std.mem.eql(u8, entry.key_ptr.*, "url")) continue;
-        return .{ .failure = try ctx.allocator.print("web_fetch field \"{s}\" is not allowed", .{entry.key_ptr.*}) };
+        return .{ .failure = try ctx.allocator.print("web_fetch field \"{f}\" is not allowed", .{model_context_encoding.scalar(entry.key_ptr.*)}) };
     }
 
     const url_value = parsed.value.object.get("url") orelse {
@@ -112,4 +113,25 @@ fn urlValidationMessage(err: url_policy.Error) []const u8 {
         error.WriteFailed,
         => "web_fetch url is malformed",
     };
+}
+
+test "web_fetch decode encodes control bytes and quotes in disallowed field names" {
+    const alloc = std.testing.allocator;
+    const decoded = try decode(.{ .allocator = alloc }, "{\"url\":\"https://example.com\",\"bad\\u001b[31m\\u0007\\n\\\"key\":1}");
+    switch (decoded) {
+        .failure => |body| {
+            defer alloc.free(body);
+            try std.testing.expect(std.mem.findScalar(u8, body, 0x1b) == null);
+            try std.testing.expect(std.mem.findScalar(u8, body, 0x07) == null);
+            try std.testing.expect(std.mem.findScalar(u8, body, '\n') == null);
+            try std.testing.expectEqualStrings(
+                "web_fetch field \"bad&#x1b;[31m&#x07;&#x0a;&quot;key\" is not allowed",
+                body,
+            );
+        },
+        .input => |input| {
+            defer input.deinit(alloc);
+            return error.TestExpectedEqual;
+        },
+    }
 }

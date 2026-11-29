@@ -5641,7 +5641,9 @@ describe("cli: credits", () => {
           FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
         };
         const ask = async (args: string[], answer: string) => {
-          const result = await runFx(["ask", "--json", "--no-save", ...args, "Which model answers?"], { env, timeoutMs: TIMEOUT });
+          // Runs that save their session save the answer too; a --no-save run
+          // leaves the profile as it was.
+          const result = await runFx(["ask", "--json", ...args, "Which model answers?"], { env, timeoutMs: TIMEOUT });
           expect(result.code, result.stderr).toBe(0);
           expect(result.stdout).toContain(answer);
         };
@@ -5668,6 +5670,59 @@ describe("cli: credits", () => {
       } finally {
         gateway.stop();
         cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask --no-save leaves the profile as it was when the Token Pass check answers",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-no-save-token-pass-"));
+      const home = join(root, "home");
+      mkdirSync(home);
+      let creditsAnswered = 0;
+      const gateway = startFakeGateway([fakeGatewayFinalText("NO_PROFILE_ASK"), fakeGatewayFinalText("PROFILE_ASK")], {
+        usage: (url) => {
+          if (url.pathname !== "/coding-agent/v1/credits") return null;
+          creditsAnswered += 1;
+          return Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } });
+        },
+      });
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-no-save-token-pass-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+          FX_AUTO_UPGRADE: "0",
+        };
+        // With no saved answer the run waits for the check, which answers
+        // that the team has Token Pass, and starts on the Token Pass default.
+        const first = await runFx(["ask", "--json", "--no-save", "Which model answers?"], { env, timeoutMs: TIMEOUT });
+        expect(first.code, first.stderr).toBe(0);
+        expect(first.stdout).toContain("NO_PROFILE_ASK");
+        expect(creditsAnswered).toBe(1);
+        expect(gateway.requests[0]!.headers.get("ai-language-model-id")).toBe("deepseek/deepseek-v4.1-flash");
+        expect(existsSync(join(home, ".fx"))).toBe(false);
+
+        // With a profile, the run leaves every file in it as it was.
+        mkdirSync(join(home, ".fx"), { mode: 0o700 });
+        writeFileSync(join(home, ".fx", "settings.json"), "{}\n", { mode: 0o600 });
+        const before = snapshotTree(home);
+        const second = await runFx(["ask", "--json", "--no-save", "Which model answers?"], { env, timeoutMs: TIMEOUT });
+        expect(second.code, second.stderr).toBe(0);
+        expect(second.stdout).toContain("PROFILE_ASK");
+        expect(creditsAnswered).toBe(2);
+        expect(snapshotTree(home)).toEqual(before);
+      } finally {
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
       }
     },
     TIMEOUT,
@@ -5735,6 +5790,58 @@ describe("cli: credits", () => {
     TIMEOUT,
   );
 
+  test(
+    "fx ask --model does not wait for a slow credits check before sending the first model request",
+    async () => {
+      const home = createIsolatedTestHome();
+      const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+      let startedAt = 0;
+      let firstRequestMs: number | null = null;
+      const gateway = startDynamicFakeGateway(() => {
+        if (firstRequestMs === null) firstRequestMs = performance.now() - startedAt;
+        return fakeGatewayFinalText("FAST_CREDITS_ASK");
+      }, {
+        usage: (url) => {
+          if (url.pathname !== "/coding-agent/v1/credits") return null;
+          return new Promise<Response>((resolve) => {
+            const timer = setTimeout(() => {
+              pendingTimers.delete(timer);
+              resolve(Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } }));
+            }, 1_500);
+            pendingTimers.add(timer);
+          });
+        },
+      });
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-slow-credits-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+        };
+        startedAt = performance.now();
+        const result = await runFx(
+          ["ask", "--json", "--no-save", "--model", FAKE_GATEWAY_MODEL, "Fast start?"],
+          { env, timeoutMs: TIMEOUT },
+        );
+        expect(result.code, result.stderr).toBe(0);
+        expect(result.stdout).toContain("FAST_CREDITS_ASK");
+        expect(firstRequestMs).not.toBeNull();
+        expect(firstRequestMs!).toBeLessThan(200);
+      } finally {
+        for (const timer of pendingTimers) clearTimeout(timer);
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
   test.skipIf(!HAS_API_KEY)(
     "fx credits --json returns credits JSON or exits non-zero",
     async () => {
@@ -5780,6 +5887,17 @@ describe("cli: replay failures", () => {
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx replay --golden --json treats --json as the golden path value and reports text error on stderr",
+    async () => {
+      const res = await runFx(["replay", "--golden", "--json"]);
+      expect(res.code).toBe(2);
+      expect(res.stdout).toBe("");
+      expect(res.stderr).toContain("fx replay: missing tape path");
     },
     TIMEOUT,
   );
@@ -6525,7 +6643,7 @@ describe("cli: ask success", () => {
         expect(jsonResult.code).toBe(1);
         expect(jsonResult.stderr).toBe("");
         expect(jsonResult.stdout).toBe(
-          '{"output":"","final_output":"","exit_code":1,"model":"","resolved_provider":null,"session_id":"","steps":0,"tool_calls":[],"usage":{"input_tokens":null,"output_tokens":null},"error":"PromptResourceLimitExceeded"}\n',
+          '{"output":"","final_output":"","exit_code":1,"model":"","resolved_provider":null,"session_id":"","steps":0,"tool_calls":[],"usage":{"input_tokens":null,"output_tokens":null},"error":"PromptResourceLimitExceeded","notices":[]}\n',
         );
       } finally {
         cleanupIsolatedTestHome(home);
@@ -8900,6 +9018,7 @@ describe("cli: ask stream events", () => {
             steps: 1,
             tool_calls: [{ name: "read_file", status: "success" }],
             usage: { input_tokens: 3, output_tokens: 5 },
+            notices: [],
           }) + "\n",
         );
 

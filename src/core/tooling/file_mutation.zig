@@ -415,6 +415,65 @@ const ApplyResources = struct {
     }
 };
 
+pub fn verifyFreshness(
+    call_alloc: std.mem.Allocator,
+    call: types.ToolCall,
+    authorization: file_mutation_contract.FileExecutionAuthorization,
+) FileMutationApplyError!?ApplyRejection {
+    const prepared = authorization.prepared orelse {
+        return .{ .reason = .binding_mismatch, .created_parent_residue = &.{} };
+    };
+    if (!applyBindingValid(call, authorization.policy_targets, prepared)) {
+        return .{ .reason = .binding_mismatch, .created_parent_residue = &.{} };
+    }
+
+    const residue_storage = try call_alloc.alloc(
+        CreatedParentResidue,
+        prepared.policy_targets.traversal_directories.len,
+    );
+    var created: [file_mutation_contract.max_file_target_components]CreatedParentRecord =
+        undefined;
+    var realized: [file_mutation_contract.max_file_target_components]file_mutation_contract.FileIdentity =
+        undefined;
+    var resources: ApplyResources = .{
+        .policy = prepared.policy_targets,
+        .created = &created,
+        .realized = &realized,
+        .residue_storage = residue_storage,
+    };
+    defer resources.closeParent();
+
+    if (realizeTraversal(&resources)) |reason| return switch (resources.reject(reason)) {
+        .rejected => |rejection| rejection,
+        .committed => unreachable,
+    };
+    const parent = resources.parent.?;
+    const target_name = prepared.policy_targets.component(
+        prepared.policy_targets.anchor.relative_components[
+            prepared.policy_targets.anchor.relative_components.len - 1
+        ],
+    );
+
+    return switch (validatePreimage(
+        parent,
+        target_name,
+        prepared,
+        null,
+        null,
+        null,
+    )) {
+        .valid => null,
+        .stale => switch (resources.reject(.stale_preimage)) {
+            .rejected => |rejection| rejection,
+            .committed => unreachable,
+        },
+        .io_failure => switch (resources.reject(.io_failure)) {
+            .rejected => |rejection| rejection,
+            .committed => unreachable,
+        },
+    };
+}
+
 pub fn apply(
     call_alloc: std.mem.Allocator,
     result_alloc: std.mem.Allocator,
