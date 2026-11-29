@@ -20,6 +20,7 @@ AcpEof mutant-no-check NoWaitAfterEof
 AcpEof mutant-unlocked NoWaitAfterEof
 AcpEof mutant-cancel-latch ClientStillServed
 AcpEof mutant-b-no-loop NoWaitAfterEof
+AcpEof mutant-drop-answered AnsweredResultKept
 AcpEof simulate-ideal simulate $sim
 AcpEof simulate-nonideal simulate $sim
 EOF
