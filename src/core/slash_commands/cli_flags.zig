@@ -8,7 +8,7 @@
 
 const std = @import("std");
 const builtin_commands = @import("../../builtins/commands.zig");
-const command_specs = @import("../slash_commands/command_specs.zig");
+const command_specs = @import("command_specs.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
 const OptionDoc = command_specs.OptionDoc;

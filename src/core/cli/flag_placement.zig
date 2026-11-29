@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const builtin_commands = @import("../../builtins/commands.zig");
-const cli_flags = @import("cli_flags.zig");
+const cli_flags = @import("../slash_commands/cli_flags.zig");
 
 /// After `unknown flag --add-dir`, explains that a launch-wide flag goes
 /// before `command`: `; it goes before the command: fx --add-dir <path> ask`.

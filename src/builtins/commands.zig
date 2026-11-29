@@ -963,7 +963,7 @@ test "built-in statusline help and completion include workspace" {
 }
 
 test "every launch flag appears in fx --help" {
-    const cli_flags = @import("../core/cli/cli_flags.zig");
+    const cli_flags = @import("../core/slash_commands/cli_flags.zig");
     outer: for (launch_options) |doc| {
         const name = cli_flags.flagName(doc);
         if (std.mem.eql(u8, name, "--yolo")) continue;

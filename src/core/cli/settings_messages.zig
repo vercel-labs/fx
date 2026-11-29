@@ -2,7 +2,7 @@
 //! `fx config`.
 
 const std = @import("std");
-const cli_flags = @import("cli_flags.zig");
+const cli_flags = @import("../slash_commands/cli_flags.zig");
 const settings_keys = @import("../config/settings_keys.zig");
 const text_utils = @import("../shared/text_utils.zig");
 

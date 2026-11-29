@@ -31,13 +31,13 @@ A command's `OptionDoc` list drives its help, its flag parsing, and its completi
 
 ## Flags
 
-- Every command and slash command reads its flags through `cli_flags.Parser` in `src/core/cli/cli_flags.zig`, from the same `OptionDoc` list its help renders. The global flags before a command read `launch_options` in prefix mode, which stops at the first argument it doesn't own.
+- Every command and slash command reads its flags through `cli_flags.Parser` in `src/core/slash_commands/cli_flags.zig`, from the same `OptionDoc` list its help renders. The global flags before a command read `launch_options` in prefix mode, which stops at the first argument it doesn't own.
 - To add a flag, add an `OptionDoc` to the command's list and a field to that command's flag enum in its parser. `cli_flags.idTable` fails the build when the list and the enum disagree in either direction, so a flag can't be parsed and missing from help. When subcommands take different flags, give each list its own enum or map names to one enum at compile time, as `src/core/mcp_host/verbs.zig` does. A new global flag also needs a `top_level_flags` row, and a launch-wide one goes in `launch_wide_options`; a test in `commands.zig` checks both directions, and the usage line after a launch-flag mistake is built from `launch_options`.
 - Words typed in a session are plain slices, but the parser reads arguments as the CLI receives them. Copy them with `dupeSentinel` into an arena first, as `parse` in `src/core/mcp_host/verbs.zig` does for `fx mcp` and `/mcp`, rather than comparing flags by hand.
 - A flag that takes a number in a range writes the range in its placeholder, as `--limit <1-100>`, so a bad value gets `--limit takes a whole number from 1 to 100, not abc`. `flagProblem` in `cli_surface.zig` writes the same text for plain and `--json` errors; don't add a separate message for one of them.
 - Don't compare an argument with a flag literal by hand. CI's `python3 -m scripts.check_cli_shape` fails on it anywhere in `src/`, in either argument order or through a named constant, unless `scripts/cli_shape_registry.json` lists the flag in `hand_parsed_flags`, as it does for help and version detection and the fixed resume grammar, or the file in `hand_parsed_files`, as it does for code that reads another program's flags, such as the shell-command checks.
 - The `run_options` check fails when ACP offers or accepts a config option, or libfx's `FxModelOptions` declares a field, that no row names.
-- `--x value` and `--x=value` both come from the shared parser in `src/core/cli/cli_flags.zig`; don't parse either form yourself.
+- `--x value` and `--x=value` both come from the shared parser in `src/core/slash_commands/cli_flags.zig`; don't parse either form yourself.
 - When `--json` is anywhere in the arguments, a usage error goes through `writeUsageOrJsonError` in `cli_surface.zig`, built from `flagProblem`, so the JSON and plain errors carry the same text. `output_contracts.usage_exit_code` is the exit code 2.
 
 ## Settings

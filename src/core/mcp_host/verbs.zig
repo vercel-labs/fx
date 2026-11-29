@@ -29,7 +29,7 @@ const Host = @import("host.zig").Host;
 
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
-const cli_flags = @import("../cli/cli_flags.zig");
+const cli_flags = @import("../slash_commands/cli_flags.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 const OptionDoc = command_specs.OptionDoc;
