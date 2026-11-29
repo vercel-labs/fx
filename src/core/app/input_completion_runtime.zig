@@ -187,10 +187,6 @@ pub fn CompletionRuntime(comptime App: type) type {
             return true;
         }
 
-        pub fn routePlainVertical(app: *App, agent: *AppAgent, direction: visual_layout.Direction, delta: i32) !void {
-            try routeComposerVertical(app, agent, direction, delta, false, false);
-        }
-
         pub fn routeComposerVertical(
             app: *App,
             agent: *AppAgent,

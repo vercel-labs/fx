@@ -156,7 +156,7 @@ pub const State = struct {
         self.model_window_start = 0;
     }
 
-    /// Restores the selection in the unfiltered list when Esc clears the query,
+    /// Restores the selection in the unfiltered list when Ctrl+C clears the query,
     /// so an open detail screen stays on the same model.
     pub fn preserveSelectionAfterQueryClear(self: *State, prev_name: ?[]const u8) void {
         if (!self.active) return;
