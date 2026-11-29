@@ -75,6 +75,8 @@ pub const Settings = struct {
     slash_menu_categories: ?bool = null,
     collapse_tool_calls: ?bool = null,
     auto_upgrade: ?bool = null,
+    /// Whether fx adds its resume command to Rex. Profile-only.
+    rex_resume_rule: ?bool = null,
     update_channel: ?update_target.Channel = null,
     theme: ?[]const u8 = null,
     prompt_history_enabled: ?bool = null,
@@ -584,33 +586,6 @@ pub fn loadProjectMcpChoicesFromHome(
         &result.diagnostics,
     ) catch return error.InvalidSettingsFormat;
     return result;
-}
-
-/// Reads whether the profile trusts the folder; the caller passes its real path.
-pub fn loadWorkspaceTrustFromHome(
-    alloc: Allocator,
-    home: []const u8,
-    workspace_root: []const u8,
-) !bool {
-    var store = try settings_store.Store.initFromHome(alloc, home, .read_only);
-    defer store.deinit(alloc);
-    var primary = try store.loadPrimary(alloc);
-    defer primary.deinit(alloc);
-    const bytes = switch (primary) {
-        .absent => return false,
-        .valid => |value| value,
-        .invalid => return error.InvalidSettingsFormat,
-        .oversized => return error.SettingsPrimaryTooLarge,
-    };
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidSettingsFormat;
-    const workspaces = parsed.value.object.get("workspaces") orelse return false;
-    if (workspaces != .object) return error.InvalidSettingsFormat;
-    const workspace = workspaces.object.get(normalizeWorkspaceRoot(workspace_root)) orelse return false;
-    if (workspace != .object) return false;
-    const trusted = workspace.object.get(settings_keys.workspace_trusted_key) orelse return false;
-    return trusted == .bool and trusted.bool;
 }
 
 pub fn loadMergedSettingsFromHome(alloc: Allocator, home_dir: []const u8, workspace_root: []const u8) !Settings {
@@ -1321,6 +1296,16 @@ pub fn attemptProjectMcpMutation(
     action: project_config.ProjectMcpAction,
 ) CommitAttempt {
     const home = io_mod.homeDir() orelse return .{ .failure = .{ .err = error.HomeNotSet } };
+    return attemptProjectMcpMutationInHome(alloc, home, workspace_root, action);
+}
+
+/// Like attemptProjectMcpMutation, for callers and tests with an explicit home.
+fn attemptProjectMcpMutationInHome(
+    alloc: Allocator,
+    home: []const u8,
+    workspace_root: []const u8,
+    action: project_config.ProjectMcpAction,
+) CommitAttempt {
     var store = settings_store.Store.initFromHome(alloc, home, .writable) catch |err| {
         return .{ .failure = .{ .err = err } };
     };
@@ -1328,25 +1313,6 @@ pub fn attemptProjectMcpMutation(
     const outcome = store.applyProjectMcpMutation(alloc, .{
         .workspace_root = workspace_root,
         .action = action,
-    }) catch |err| return .{ .failure = .{
-        .err = err,
-        .cleanup = store.takeFailureCleanup(),
-    } };
-    return .{ .outcome = outcome };
-}
-
-/// Saves that the profile trusts the folder; the caller passes its real path.
-pub fn attemptWorkspaceTrustInHome(
-    alloc: Allocator,
-    home: []const u8,
-    workspace_root: []const u8,
-) CommitAttempt {
-    var store = settings_store.Store.initFromHome(alloc, home, .writable) catch |err| {
-        return .{ .failure = .{ .err = err } };
-    };
-    defer store.deinit(alloc);
-    const outcome = store.applyWorkspaceTrustMutation(alloc, .{
-        .workspace_root = workspace_root,
     }) catch |err| return .{ .failure = .{
         .err = err,
         .cleanup = store.takeFailureCleanup(),
@@ -2062,6 +2028,11 @@ fn parseProfileOnlyFields(
         settings.auto_upgrade = value.bool;
     }
 
+    if (root.object.get("rex_resume_rule")) |value| {
+        if (value != .bool) return error.InvalidRexResumeRuleType;
+        settings.rex_resume_rule = value.bool;
+    }
+
     if (root.object.get("update_channel")) |update_channel_value| {
         const value = update_channel_value;
         if (value != .string) return error.InvalidUpdateChannelType;
@@ -2339,6 +2310,7 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
     if (incoming.cache_warming) |value| target.cache_warming = value;
     if (incoming.rex_session_rename) |value| target.rex_session_rename = value;
     if (incoming.auto_upgrade) |value| target.auto_upgrade = value;
+    if (incoming.rex_resume_rule) |value| target.rex_resume_rule = value;
     if (incoming.update_channel) |value| target.update_channel = value;
     if (incoming.theme) |value| {
         if (target.theme) |old| alloc.free(old);
@@ -4080,44 +4052,6 @@ test "user effort preference preserves unrelated workspace override keys" {
     try std.testing.expect((try workspaceOverrideObject(&parsed.value, workspace_root)).get("effort") == null);
 }
 
-test "workspace trust counts only a true boolean for the exact folder" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    try tmp.dir.createDirPath(io_mod.getIo(), "empty-home");
-    try writeFixtureFile(
-        tmp.dir,
-        "home/.fx/settings.json",
-        "{\"workspaces\":{\"/r\":{\"trusted\":true},\"/s\":{\"trusted\":\"yes\"},\"/t\":{}}}",
-    );
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const empty_home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "empty-home");
-    defer alloc.free(empty_home);
-
-    try std.testing.expect(try loadWorkspaceTrustFromHome(alloc, home, "/r"));
-    try std.testing.expect(try loadWorkspaceTrustFromHome(alloc, home, "/r/"));
-    try std.testing.expect(!try loadWorkspaceTrustFromHome(alloc, home, "/s"));
-    try std.testing.expect(!try loadWorkspaceTrustFromHome(alloc, home, "/t"));
-    try std.testing.expect(!try loadWorkspaceTrustFromHome(alloc, home, "/u"));
-    try std.testing.expect(!try loadWorkspaceTrustFromHome(alloc, empty_home, "/r"));
-}
-
-test "a saved workspace trust grant is read back" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-
-    var attempt = attemptWorkspaceTrustInHome(alloc, home, "/r");
-    defer attempt.deinit(alloc);
-    try std.testing.expect(attempt == .outcome);
-    try std.testing.expect(try loadWorkspaceTrustFromHome(alloc, home, "/r"));
-}
-
 test "user fast mode preference writes bool and preserves unrelated keys" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4167,12 +4101,12 @@ test "project profile-only settings are ignored and diagnosed by key" {
     try writeFixtureFile(
         tmp.dir,
         "home/.fx/settings.json",
-        "{\"model\":\"profile/model\",\"permission_mode\":\"auto\",\"permission\":{\"bash\":{\"profile *\":\"allow\"}},\"prompt_history\":{\"enabled\":true},\"status_line\":{\"sandbox\":true,\"context\":false},\"first_call_tool_choice\":\"none\",\"review_model\":\"profile/review\",\"auto_upgrade\":false,\"update_channel\":\"dev\",\"fast_mode\":false,\"input_appearance\":\"tint\",\"maxxing_mode\":\"minimal\",\"slash_menu_categories\":false,\"effort\":\"high\",\"output_level\":\"quiet\"}\n",
+        "{\"model\":\"profile/model\",\"permission_mode\":\"auto\",\"permission\":{\"bash\":{\"profile *\":\"allow\"}},\"prompt_history\":{\"enabled\":true},\"status_line\":{\"sandbox\":true,\"context\":false},\"first_call_tool_choice\":\"none\",\"review_model\":\"profile/review\",\"auto_upgrade\":false,\"rex_resume_rule\":false,\"update_channel\":\"dev\",\"fast_mode\":false,\"input_appearance\":\"tint\",\"maxxing_mode\":\"minimal\",\"slash_menu_categories\":false,\"effort\":\"high\",\"output_level\":\"quiet\"}\n",
     );
     try writeFixtureFile(
         tmp.dir,
         "workspace/.fx.json",
-        "{\"model\":\"project/model\",\"permission_mode\":\"ask\",\"permission\":\"deny\",\"prompt_history\":{\"enabled\":false},\"status_line\":{\"sandbox\":false,\"context\":true},\"skill_match_fuzzy\":true,\"first_call_tool_choice\":\"auto\",\"review_model\":\"project/review\",\"auto_upgrade\":true,\"update_channel\":\"stable\",\"fast_mode\":true,\"input_appearance\":\"lines\",\"maxxing_mode\":\"normal\",\"slash_menu_categories\":true,\"effort\":\"low\",\"output_level\":\"normal\",\"max_agent_steps\":17}\n",
+        "{\"model\":\"project/model\",\"permission_mode\":\"ask\",\"permission\":\"deny\",\"prompt_history\":{\"enabled\":false},\"status_line\":{\"sandbox\":false,\"context\":true},\"skill_match_fuzzy\":true,\"first_call_tool_choice\":\"auto\",\"review_model\":\"project/review\",\"auto_upgrade\":true,\"rex_resume_rule\":true,\"update_channel\":\"stable\",\"fast_mode\":true,\"input_appearance\":\"lines\",\"maxxing_mode\":\"normal\",\"slash_menu_categories\":true,\"effort\":\"low\",\"output_level\":\"normal\",\"max_agent_steps\":17}\n",
     );
 
     const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
@@ -4191,6 +4125,7 @@ test "project profile-only settings are ignored and diagnosed by key" {
     try std.testing.expectEqual(types.ToolChoice.none, result.settings.first_call_tool_choice.?);
     try std.testing.expectEqualStrings("profile/review", result.settings.review_model.?);
     try std.testing.expectEqual(false, result.settings.auto_upgrade.?);
+    try std.testing.expectEqual(false, result.settings.rex_resume_rule.?);
     try std.testing.expectEqual(update_target.Channel.dev, result.settings.update_channel.?);
     try std.testing.expectEqual(false, result.settings.fast_mode.?);
     try std.testing.expectEqual(false, result.settings.slash_menu_categories.?);
@@ -4198,7 +4133,7 @@ test "project profile-only settings are ignored and diagnosed by key" {
     try std.testing.expectEqual(@as(usize, 1), result.settings.permission_rules.rules.len);
     try expectPermissionRule(result.settings.permission_rules.rules[0], "bash", "profile *", .allow);
 
-    try std.testing.expectEqual(@as(usize, 13), result.diagnostics.len);
+    try std.testing.expectEqual(@as(usize, 14), result.diagnostics.len);
     inline for (&.{
         "model",
         "permission_mode",
@@ -4209,6 +4144,7 @@ test "project profile-only settings are ignored and diagnosed by key" {
         "first_call_tool_choice",
         "review_model",
         "auto_upgrade",
+        "rex_resume_rule",
         "update_channel",
         "fast_mode",
         "slash_menu_categories",
@@ -4942,6 +4878,23 @@ test "all currently parsed read-only settings survive detailed loading" {
     try std.testing.expectEqual(update_target.Channel.dev, parsed.update_channel.?);
 }
 
+test "rex_resume_rule reads true and false from the profile" {
+    var on = try parseSettingsJson(std.testing.allocator, "{\"rex_resume_rule\":true}");
+    defer on.deinit(std.testing.allocator);
+    try std.testing.expectEqual(true, on.rex_resume_rule.?);
+
+    var off = try parseSettingsJson(std.testing.allocator, "{\"rex_resume_rule\":false}");
+    defer off.deinit(std.testing.allocator);
+    try std.testing.expectEqual(false, off.rex_resume_rule.?);
+}
+
+test "rex_resume_rule rejects a value that is not a bool" {
+    try std.testing.expectError(
+        error.InvalidRexResumeRuleType,
+        parseSettingsJson(std.testing.allocator, "{\"rex_resume_rule\":\"no\"}"),
+    );
+}
+
 test "additional directories load only from the current profile workspace" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -5385,6 +5338,44 @@ test "experimental.workspace_capture is read from the profile only and stays off
     try std.testing.expectEqual(@as(?bool, null), project.experimental_workspace_capture);
     // A value of another type is refused, as for every other switch.
     try std.testing.expectError(error.InvalidExperimentalWorkspaceCaptureType, parseSettingsJson(alloc, "{\"experimental\":{\"workspace_capture\":\"yes\"}}"));
+}
+
+test "attemptProjectMcpMutationInHome approve_all saves enableAllProjectMcpServers for the workspace root" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var rejected = attemptProjectMcpMutationInHome(alloc, home, workspace, .{ .reject = "blocked" });
+    defer rejected.deinit(alloc);
+    try std.testing.expect(rejected == .outcome);
+
+    var approved = attemptProjectMcpMutationInHome(alloc, home, workspace, .approve_all);
+    defer approved.deinit(alloc);
+    try std.testing.expect(approved == .outcome);
+
+    var loaded = try loadProjectMcpChoicesFromHome(alloc, home, workspace);
+    defer loaded.deinit(alloc);
+    try std.testing.expect(loaded.choices.enable_all);
+    try std.testing.expectEqual(@as(usize, 1), loaded.choices.rejected.len);
+    try std.testing.expectEqualStrings("blocked", loaded.choices.rejected[0]);
+
+    const settings_path = try profile_paths.settingsPath(alloc, home);
+    defer alloc.free(settings_path);
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), settings_path, .{});
+    defer file.close(io_mod.getIo());
+    const raw = try io_mod.readFileToEnd(alloc, &file, 64 * 1024);
+    defer alloc.free(raw);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+    defer parsed.deinit();
+    const workspaces = parsed.value.object.get("workspaces").?.object;
+    const entry = workspaces.get(workspace).?.object;
+    try std.testing.expectEqual(true, entry.get(project_config.enable_all_key).?.bool);
 }
 
 test "shortcuts are read from the profile top level only" {

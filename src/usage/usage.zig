@@ -216,9 +216,14 @@ pub const Snapshot = struct {
 
     /// When the numbers on screen were fetched, if any are shown.
     pub fn fetchedAtMs(self: *const Snapshot) ?i64 {
+        return self.fetchedAtMsFor(.today);
+    }
+
+    /// When the numbers shown for `period` were fetched, if today's numbers are included.
+    pub fn fetchedAtMsFor(self: *const Snapshot, period: Period) ?i64 {
         if (self.scope == .codex) return self.codex_at_ms;
         if (self.scope == .grok) return self.grok_at_ms;
-        return self.views[0].fetched_at_ms;
+        return self.of(period).fetched_at_ms;
     }
 
     pub fn deinit(self: *Snapshot) void {
@@ -366,24 +371,42 @@ pub const Dashboard = struct {
         const now = self.host.now_fn(self.host.ctx);
         var merged_partial: ?cache.Owned = null;
         defer if (merged_partial) |*m| m.deinit();
-        var available: view.Availability = .{};
-        const entry: ?cache.Entry = blk: {
+        const PartialState = struct {
+            entry: ?cache.Entry,
+            days_7_entry: ?cache.Entry,
+            month_entry: ?cache.Entry,
+            available: view.Availability,
+        };
+        const state: PartialState = blk: {
             const base: ?cache.Entry = if (self.entry) |e| e.entry else null;
-            const s = self.session orelse break :blk base;
-            const p = self.partial orelse break :blk base;
-            if (!std.mem.eql(u8, &s.identity, &p.identity)) break :blk base;
+            const fallback: PartialState = .{
+                .entry = base,
+                .days_7_entry = base,
+                .month_entry = base,
+                .available = .{},
+            };
+            const s = self.session orelse break :blk fallback;
+            const p = self.partial orelse break :blk fallback;
+            if (!std.mem.eql(u8, &s.identity, &p.identity)) break :blk fallback;
             const today = report.utcDay(now);
             const base_finished_today = if (base) |b| (if (b.finished) |f| f.day == today else false) else false;
+            const base_has_finished = if (base) |b| b.finished != null else false;
             var incoming = p.owned.entry;
             if (base_finished_today and !p.has_month) incoming.finished = null;
-            available = .{
-                .days_7 = base_finished_today or p.has_days_7,
-                .month = base_finished_today or p.has_month,
-            };
             const combined = if (base) |b| cache.merge(b, incoming, now) else incoming;
-            merged_partial = cache.own(gpa, p.identity, combined) catch break :blk base;
-            break :blk merged_partial.?.entry;
+            merged_partial = cache.own(gpa, p.identity, combined) catch break :blk fallback;
+            const merged = merged_partial.?.entry;
+            break :blk .{
+                .entry = merged,
+                .days_7_entry = if (p.has_days_7 or base_finished_today or !base_has_finished) merged else base,
+                .month_entry = if (p.has_month or base_finished_today or !base_has_finished) merged else base,
+                .available = .{
+                    .days_7 = base_has_finished or p.has_days_7,
+                    .month = base_has_finished or p.has_month,
+                },
+            };
         };
+        const entry = state.entry;
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
         const label = try arena.allocator().dupe(u8, if (self.session) |s| s.label else "");
@@ -391,7 +414,12 @@ pub const Dashboard = struct {
         var built: usize = 0;
         errdefer for (views[0..built]) |*v| v.deinit();
         for (Period.all, 0..) |period, i| {
-            views[i] = try view.buildParts(gpa, entry, period, now, available);
+            const period_entry = switch (period) {
+                .today => state.entry,
+                .days_7 => state.days_7_entry,
+                .month => state.month_entry,
+            };
+            views[i] = try view.buildParts(gpa, period_entry, period, now, state.available);
             built += 1;
         }
         const status: Status = if (self.unavailable) |u|
@@ -1098,6 +1126,8 @@ const FakeGateway = struct {
     renewals: usize = 0,
     /// When set, every request fails with this error, as the host's send does.
     fail_with: ?FetchError = null,
+    /// Optional override for `/v1/report` response bodies in tests.
+    gateway_body_fn: ?*const fn ([]const u8) []const u8 = null,
 
     const today_body = "{\"results\":[{\"model\":\"anthropic/claude-opus-5.5\",\"request_count\":10,\"input_tokens\":5,\"total_cost\":2.5}]}";
     const window_body = "{\"results\":[{\"model\":\"anthropic/claude-opus-5.5\",\"request_count\":90,\"total_cost\":40},{\"model\":\"openai/gpt-5.6-luna\",\"request_count\":7,\"total_cost\":0.5}]}";
@@ -1180,6 +1210,8 @@ const FakeGateway = struct {
             codex_body
         else if (request.service == .vercel_api)
             budget_body
+        else if (self.gateway_body_fn) |f|
+            f(request.path)
         else if (std.mem.find(u8, request.path, "start_date=2026-10-11") != null)
             today_body
         else
@@ -2026,4 +2058,217 @@ test "a partial result stays in memory only and is not written to the cache file
         owned.deinit();
         return error.UnexpectedPartialCacheWrite;
     }
+}
+
+fn cachedDaysBody(path: []const u8) []const u8 {
+    if (std.mem.find(u8, path, "start_date=2026-10-10") != null) {
+        return "{\"results\":[{\"model\":\"provider/yday\",\"request_count\":1,\"total_cost\":1}]}";
+    }
+    if (std.mem.find(u8, path, "start_date=2026-10-04") != null) {
+        return "{\"results\":[{\"model\":\"provider/week-cached\",\"request_count\":5,\"total_cost\":10}]}";
+    }
+    if (std.mem.find(u8, path, "start_date=2026-10-11") != null) {
+        return "{\"results\":[{\"model\":\"provider/today\",\"request_count\":2,\"total_cost\":2.5}]}";
+    }
+    if (std.mem.find(u8, path, "start_date=2026-10-05") != null) {
+        return "{\"results\":[{\"model\":\"provider/week-fresh\",\"request_count\":6,\"total_cost\":12.5}]}";
+    }
+    if (std.mem.find(u8, path, "start_date=2026-10-01") != null) {
+        return "{\"results\":[{\"model\":\"provider/month-cached\",\"request_count\":15,\"total_cost\":30}]}";
+    }
+    return FakeGateway.window_body;
+}
+
+test "1874_U1: earlier UTC day cached 7d and month stay visible when today's partial arrives" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    const day_ms = std.time.ms_per_day;
+    const day1_ms = 20736 * day_ms + 3 * std.time.ms_per_hour;
+    const day2_ms = day1_ms + day_ms;
+
+    {
+        var seed_gw: FakeGateway = .{ .now_ms = day1_ms, .gateway_body_fn = cachedDaysBody };
+        var seed = Dashboard.init(testing.allocator, seed_gw.host(home));
+        defer seed.deinit();
+        seed.open(api_key);
+        seed.waitForFetch();
+    }
+
+    var gateway: FakeGateway = .{
+        .now_ms = day2_ms,
+        .gateway_body_fn = cachedDaysBody,
+        .slow_match = "start_date=2026-10-05",
+        .slow_release = .init(false),
+    };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer {
+        gateway.slow_release.store(true, .release);
+        dashboard.deinit();
+    }
+
+    dashboard.open(api_key);
+    while (!gateway.slow_entered.load(.acquire)) std.atomic.spinLoopHint();
+
+    var snap = try dashboard.snapshot(testing.allocator);
+    defer snap.deinit();
+    try testing.expect(snap.status == .fetching);
+    try testing.expect(snap.of(.today).today_current);
+    try testing.expectApproxEqAbs(@as(f64, 2.5), snap.of(.today).totals.total_cost, 1e-9);
+    try testing.expect(!snap.of(.days_7).empty());
+    try testing.expect(!snap.of(.days_7).today_current);
+    try testing.expect(!snap.of(.days_7).finished_current);
+    try testing.expectApproxEqAbs(@as(f64, 10), snap.of(.days_7).totals.total_cost, 1e-9);
+    try testing.expectEqualStrings("provider/week-cached", snap.of(.days_7).models[0].model);
+    try testing.expect(!snap.of(.month).empty());
+    try testing.expect(!snap.of(.month).today_current);
+    try testing.expect(!snap.of(.month).finished_current);
+    try testing.expectApproxEqAbs(@as(f64, 30), snap.of(.month).totals.total_cost, 1e-9);
+    try testing.expectEqualStrings("provider/month-cached", snap.of(.month).models[0].model);
+
+    gateway.slow_release.store(true, .release);
+    dashboard.waitForFetch();
+}
+
+test "1874_U2: earlier UTC day cached 7d and month stay visible when 7d or month fails" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    const day_ms = std.time.ms_per_day;
+    const day1_ms = 20736 * day_ms + 3 * std.time.ms_per_hour;
+    const day2_ms = day1_ms + day_ms;
+
+    {
+        var seed_gw: FakeGateway = .{ .now_ms = day1_ms, .gateway_body_fn = cachedDaysBody };
+        var seed = Dashboard.init(testing.allocator, seed_gw.host(home));
+        defer seed.deinit();
+        seed.open(api_key);
+        seed.waitForFetch();
+    }
+
+    {
+        var fail_week_gw: FakeGateway = .{
+            .now_ms = day2_ms,
+            .gateway_body_fn = cachedDaysBody,
+            .fail_match = "start_date=2026-10-05",
+            .fail_status = 500,
+        };
+        var dashboard = Dashboard.init(testing.allocator, fail_week_gw.host(home));
+        defer dashboard.deinit();
+        dashboard.open(api_key);
+        dashboard.waitForFetch();
+
+        var snap = try dashboard.snapshot(testing.allocator);
+        defer snap.deinit();
+        try testing.expectEqual(Status{ .failed = .server }, snap.status);
+        try testing.expectApproxEqAbs(@as(f64, 2.5), snap.of(.today).totals.total_cost, 1e-9);
+        try testing.expectApproxEqAbs(@as(f64, 10), snap.of(.days_7).totals.total_cost, 1e-9);
+        try testing.expectEqualStrings("provider/week-cached", snap.of(.days_7).models[0].model);
+        try testing.expectApproxEqAbs(@as(f64, 30), snap.of(.month).totals.total_cost, 1e-9);
+        try testing.expectEqualStrings("provider/month-cached", snap.of(.month).models[0].model);
+    }
+
+    {
+        var fail_month_gw: FakeGateway = .{
+            .now_ms = day2_ms,
+            .gateway_body_fn = cachedDaysBody,
+            .fail_match = "start_date=2026-10-01",
+            .fail_status = 500,
+        };
+        var dashboard = Dashboard.init(testing.allocator, fail_month_gw.host(home));
+        defer dashboard.deinit();
+        dashboard.open(api_key);
+        dashboard.waitForFetch();
+
+        var snap = try dashboard.snapshot(testing.allocator);
+        defer snap.deinit();
+        try testing.expectEqual(Status{ .failed = .server }, snap.status);
+        try testing.expect(snap.of(.days_7).finished_current);
+        try testing.expectApproxEqAbs(@as(f64, 15), snap.of(.days_7).totals.total_cost, 1e-9);
+        try testing.expect(!snap.of(.month).finished_current);
+        try testing.expectApproxEqAbs(@as(f64, 30), snap.of(.month).totals.total_cost, 1e-9);
+        try testing.expectEqualStrings("provider/month-cached", snap.of(.month).models[0].model);
+    }
+}
+
+test "1874_U5: OOM in cache.own falls back to base with base availability" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    const day_ms = std.time.ms_per_day;
+    const day1_ms = 20736 * day_ms + 3 * std.time.ms_per_hour;
+    const day2_ms = day1_ms + day_ms;
+
+    {
+        var seed_gw: FakeGateway = .{ .now_ms = day1_ms, .gateway_body_fn = cachedDaysBody };
+        var seed = Dashboard.init(testing.allocator, seed_gw.host(home));
+        defer seed.deinit();
+        seed.open(api_key);
+        seed.waitForFetch();
+    }
+
+    var gateway: FakeGateway = .{
+        .now_ms = day2_ms,
+        .gateway_body_fn = cachedDaysBody,
+        .slow_match = "start_date=2026-10-05",
+        .slow_release = .init(false),
+    };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer {
+        gateway.slow_release.store(true, .release);
+        dashboard.deinit();
+    }
+
+    dashboard.open(api_key);
+    while (!gateway.slow_entered.load(.acquire)) std.atomic.spinLoopHint();
+
+    const FailFirst = struct {
+        backing: Allocator,
+        alloc_calls: usize = 0,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &.{
+                .alloc = allocFn,
+                .resize = resizeFn,
+                .remap = remapFn,
+                .free = freeFn,
+            } };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const index = self.alloc_calls;
+            self.alloc_calls += 1;
+            if (index == 0) return null;
+            return self.backing.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    var fail_first = FailFirst{ .backing = testing.allocator };
+    var snap = try dashboard.snapshot(fail_first.allocator());
+    defer snap.deinit();
+    try testing.expect(snap.of(.today).empty());
+    try testing.expectApproxEqAbs(@as(f64, 10), snap.of(.days_7).totals.total_cost, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 30), snap.of(.month).totals.total_cost, 1e-9);
+
+    gateway.slow_release.store(true, .release);
+    dashboard.waitForFetch();
 }

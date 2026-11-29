@@ -7,7 +7,6 @@ const std = @import("std");
 
 const Allocator = std.mem.Allocator;
 
-pub const workspace_trusted_key = "trusted";
 pub const sandbox_team_key = "sandbox_team";
 pub const sandbox_project_key = "sandbox_project";
 
@@ -174,6 +173,7 @@ pub const keys = [_]Key{
     .{ .name = "provider_strict", .where = .project_safe, .kind = .boolean, .description = "Send AI Gateway requests only to the providers in provider_order" },
     .{ .name = "providers", .where = .profile, .kind = .object, .map = true, .top_level_only = true, .description = "Named custom model connections" },
     .{ .name = "review_model", .where = .profile, .kind = .string, .description = "The AI Gateway model that reviews actions in auto mode" },
+    .{ .name = "rex_resume_rule", .where = .profile, .kind = .boolean, .description = "Add fx's resume command to Rex's config, so Rex reopens sessions after a restart" },
     .{ .name = "rex_session_rename", .where = .profile, .kind = .boolean, .description = "In a Rex tab, name the Rex session after the chat's title when Rex lets agents rename sessions" },
     .{ .name = "sandbox", .where = .retired, .kind = .any, .description = retired_description },
     .{ .name = "sandbox_project", .where = .profile, .kind = .string, .text = .resource_name, .description = "Vercel project name the remote runner copies the repository into; unset uses fx-sandbox" },
@@ -189,7 +189,7 @@ pub const keys = [_]Key{
     .{ .name = "status_line", .where = .profile, .kind = .switches, .children = &status_line_children, .child_descriptions = &status_line_child_descriptions, .description = "What the footer shows" },
     .{ .name = "theme", .where = .profile, .kind = .string, .description = "light, dark, or the name of a theme file in ~/.fx/themes" },
     .{ .name = "tool_placement", .where = .profile, .kind = .string_map, .map = true, .values = &.{ "direct", "toolbox" }, .description = "Where each built-in tool is offered: \"direct\" sends it with the tools, \"toolbox\" lists it in the toolbox menu" },
-    .{ .name = workspace_trusted_key, .where = .profile, .kind = .boolean, .workspace_only = true, .description = "Set when you allow fx to work in this folder; remove it to be asked again" },
+    .{ .name = "trusted", .where = .retired, .kind = .any, .description = retired_description },
     .{ .name = "ultrafast_mode", .where = .profile, .kind = .boolean, .description = "Request the higher-priced Ultrafast tier for an eligible AI Gateway model" },
     .{ .name = "update_channel", .where = .profile, .kind = .string, .values = &.{ "stable", "dev" }, .description = "Release channel for updates" },
     .{ .name = "web_fetch_worker_model", .where = .retired, .kind = .any, .description = retired_description },
@@ -376,6 +376,25 @@ test "unknown keys are found at the top level, in fixed objects, and in workspac
 
     try std.testing.expectEqualStrings("statusLine", unknown[4].name);
     try std.testing.expectEqualStrings("/w", unknown[4].workspace.?);
+}
+
+test "a trusted flag that older dev builds saved in a workspace entry is not reported" {
+    const alloc = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        alloc,
+        \\{"workspaces":{"/w":{"trusted":true,"efort":"low"}}}
+    ,
+        .{},
+    );
+    defer parsed.deinit();
+
+    const unknown = try findUnknown(alloc, parsed.value, .profile);
+    defer alloc.free(unknown);
+    try std.testing.expectEqual(@as(usize, 1), unknown.len);
+    try std.testing.expectEqualStrings("efort", unknown[0].name);
+    try std.testing.expectEqualStrings("/w", unknown[0].workspace.?);
+    try std.testing.expect(unknownPart("trusted") != null);
 }
 
 test "a project file is checked at its top level only" {
