@@ -2640,9 +2640,13 @@ describe("slice 4 break-it: results as files", () => {
 
   test("4a: 50 MB output cuts file to first and last 8 MiB with one cut line, bounded preview, and header", async () => {
     const root = createRoot();
+    // Each bash call waits up to 30 s, so the program has three calls, about 90 s, as the elapsed bound below
+    // allows. A wait_more after the program ended answers "Nothing is running." and the script goes on.
+    const calls = ["b50", "b50w", "b50w2"];
     const gateway = startFakeGateway([
       fakeGatewayToolCall("b50", "bash", { command: "yes | head -c 50000000" }),
       fakeGatewayToolCall("b50w", "bash", { command: "wait_more" }),
+      fakeGatewayToolCall("b50w2", "bash", { command: "wait_more" }),
       fakeGatewayFinalText("Large done.\n"),
     ]);
     gateways.push(gateway);
@@ -2656,11 +2660,20 @@ describe("slice 4 break-it: results as files", () => {
     const elapsedMs = Date.now() - startedAt;
 
     expect(result.code).toBe(0);
+    // The program's result is in the first call that does not report it still running. This runs before the
+    // elapsed check, since three 30 s calls of a program that never ended always pass 90 s.
+    let finalOut: string | undefined;
+    for (const [index, callId] of calls.entries()) {
+      const out = bashResultText(gateway.requests[index + 1]!.body, callId);
+      if (!out.includes("still running")) {
+        finalOut = out;
+        break;
+      }
+    }
+    if (finalOut === undefined) {
+      throw new Error(`yes | head -c 50000000 was still running after all ${calls.length} bash calls (${calls.join(", ")}) of up to 30 s each`);
+    }
     expect(elapsedMs).toBeLessThan(90_000);
-    const firstOut = bashResultText(gateway.requests[1]!.body, "b50");
-    const finalOut = firstOut.includes("still running")
-      ? bashResultText(gateway.requests[2]!.body, "b50w")
-      : firstOut;
     const header = finalOut.split("\n")[0]!;
     expect(header).toBe("[exit 0, 25000000 lines, 47 MB, $FX_OUT/1.txt, the file keeps the first and last 8 MiB]");
     expect(finalOut.length).toBeLessThan(2500);
