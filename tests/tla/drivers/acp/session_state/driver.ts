@@ -71,6 +71,9 @@ function statusOf(response: any): StatusAnswer {
 
 // ------------------------------------------------------------------ runs --
 
+/// How long --model rules waits after session/new for the session's idle state.
+const SETTLE_MS = 3_000;
+
 /// Waits up to `ms` for `done`, and returns whether it held. It never throws, so
 /// a server that never sends the notification is still checked, and rejected.
 async function settle(done: () => boolean, ms: number): Promise<boolean> {
@@ -121,7 +124,6 @@ async function runPlan(plan: Plan, dir: string, rules: boolean) {
     let peer: Acp | null = null;
     for (const step of plan.steps) {
       if (step.op === "new") {
-        const statesBefore = acp.notifications.filter((n) => n.method === STATE_METHOD).length;
         const created = await acp.request("session/new", { cwd: fixture.workspace, mcpServers: [] });
         const sessionId = created.result?.sessionId;
         if (typeof sessionId !== "string") throw new Error(`session/new failed: ${JSON.stringify(created.error)}`);
@@ -129,7 +131,7 @@ async function runPlan(plan: Plan, dir: string, rules: boolean) {
         // sh-fx.md: after session/new, fx sends idle after its response. The rules
         // wait for that notification; today's fx never sends it, so the wait ends at its deadline.
         if (rules) {
-          await settle(() => acp.notifications.filter((n) => n.method === STATE_METHOD).length > statesBefore, 3_000);
+          await settle(() => acp.notifications.some((n) => n.method === STATE_METHOD && n.params?.sessionId === sessionId), SETTLE_MS);
         }
         observations.push(base("open", { s: step.s }));
         sync();
@@ -208,6 +210,16 @@ function argValue(name: string): string | undefined {
   return index === -1 ? undefined : process.argv[index + 1];
 }
 
+/// The plan pattern after --only. A bare --only, or one followed by another
+/// flag, is an error: it must not run every plan.
+function onlyPattern(): string | undefined {
+  const index = process.argv.indexOf("--only");
+  if (index === -1) return undefined;
+  const pattern = process.argv[index + 1];
+  if (!pattern || pattern.startsWith("--")) throw new Error("--only needs a plan pattern, such as --only d3");
+  return pattern;
+}
+
 function git(...args: string[]): string {
   const result = Bun.spawnSync(["git", "-C", worktree, ...args], { stdout: "pipe", stderr: "pipe" });
   return new TextDecoder().decode(result.stdout).trim();
@@ -218,7 +230,7 @@ async function main() {
   const model = argValue("--model") ?? "today";
   if (model !== "today" && model !== "rules") throw new Error(`--model must be today or rules, not ${model}`);
   const rules = model === "rules";
-  const only = argValue("--only");
+  const only = onlyPattern();
 
   const reportDir = outDir(`acp-session-state-${model}`);
   const status = git("status", "--porcelain");
