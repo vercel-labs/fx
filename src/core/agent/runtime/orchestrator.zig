@@ -5276,13 +5276,15 @@ fn publishHeldModelCall(deps: *const AgentRuntimeDeps, owned: types.ModelCallRec
 /// The record of a turn request that returned a result, cancelled when a
 /// stop was asked for while it streamed.
 fn settledCallRecord(
-    provider: []const u8,
+    provider: *const model_provider.ProviderId,
     model: []const u8,
     started_ms: i64,
     result: *const runtime_gateway_step.StreamResult,
     cancel_flag: *const std.atomic.Value(bool),
 ) types.ModelCallRecord {
-    return model_call_record.ofResult(provider, model, .turn, started_ms, io_mod.milliTimestamp(), result, cancel_flag.load(.seq_cst));
+    var record = model_call_record.ofResult(provider.label(), model, .turn, started_ms, io_mod.milliTimestamp(), result, cancel_flag.load(.seq_cst));
+    model_call_record.gateServedModel(&record, std.meta.activeTag(provider.*) == .configured);
+    return record;
 }
 
 /// The turn's model call sink for requests made outside the step loop, such
@@ -5291,8 +5293,13 @@ const TurnModelCalls = struct {
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
 
-    fn sink(self: *TurnModelCalls, provider: []const u8) model_call_record.Sink {
-        return .{ .context = self, .record_fn = record, .provider = provider };
+    fn sink(self: *TurnModelCalls, provider: *const model_provider.ProviderId) model_call_record.Sink {
+        return .{
+            .context = self,
+            .record_fn = record,
+            .provider = provider.label(),
+            .custom_connection = std.meta.activeTag(provider.*) == .configured,
+        };
     }
 
     fn record(context: *anyopaque, value: types.ModelCallRecord) void {
@@ -9548,7 +9555,7 @@ fn processQueuedPromptLoop(
                     var turn_model_calls: TurnModelCalls = .{ .deps = deps, .finalization = finalization };
                     var summary_model: runtime_text_completion.CompactorCaller = .{
                         .observer = deps.observer,
-                        .model_calls = turn_model_calls.sink(job.provider.label()),
+                        .model_calls = turn_model_calls.sink(&job.provider),
                         .stream_provider = deps.agent_stream_provider,
                         .cooperative_transport_pulse = deps.cooperative_transport_pulse,
                         .provider = job.provider,
@@ -10052,7 +10059,7 @@ fn processQueuedPromptLoop(
                 return err;
             };
             stream_result_set = true;
-            noteSettledCall(deps, finalization, &held_live_call, stream_ctx.raw_text.items.len > 0, settledCallRecord(job.provider.label(), gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag));
+            noteSettledCall(deps, finalization, &held_live_call, stream_ctx.raw_text.items.len > 0, settledCallRecord(&job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag));
             const first_failure = streamFailure(stream_result);
             const auth_replay = auth_transition.decideAuthReplay(.{
                 .authentication_rejected = first_failure != null and first_failure.?.kind == .unauthorized,
@@ -10083,7 +10090,7 @@ fn processQueuedPromptLoop(
                     const replay_wait_started_ms = io_mod.milliTimestamp();
                     request_started_ms = replay_wait_started_ms;
                     stream_result = try streamMainCompletion(deps, arena, model_request);
-                    noteSettledCall(deps, finalization, &held_live_call, stream_ctx.raw_text.items.len > 0, settledCallRecord(job.provider.label(), gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag));
+                    noteSettledCall(deps, finalization, &held_live_call, stream_ctx.raw_text.items.len > 0, settledCallRecord(&job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag));
                     debug_trace.eventf(
                         "auth",
                         "authenticated_request_replayed",

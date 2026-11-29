@@ -46,6 +46,7 @@ const agent_run_flags = @import("agent_run_flags.zig");
 const flag_placement = @import("flag_placement.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
+const served_model = @import("../config/served_model.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const token_pass_check = @import("../app/token_pass_check.zig");
@@ -354,6 +355,9 @@ pub const PromptRunResult = struct {
     /// Owned slug of the provider that served the last gateway request;
     /// empty when the provider did not report routing metadata.
     resolved_provider: []u8 = &.{},
+    /// Owned name of the model that answered in place of the requested one;
+    /// empty when the reply named the requested model or none.
+    served_model: []u8 = &.{},
     error_code: ?[]const u8 = null,
     auth_failure: ?auth_runtime.FailureSnapshot = null,
     recovery: ?types.RouteRecoveryStatus = null,
@@ -374,6 +378,7 @@ pub const PromptRunResult = struct {
         if (self.final_source.len > 0) alloc.free(self.final_source);
         if (self.model.len > 0) alloc.free(self.model);
         if (self.resolved_provider.len > 0) alloc.free(self.resolved_provider);
+        if (self.served_model.len > 0) alloc.free(self.served_model);
         if (self.session_id.len > 0) alloc.free(self.session_id);
         freeToolCallRecords(alloc, self.tool_calls);
     }
@@ -701,6 +706,9 @@ const AskContext = struct {
     /// Owned slug of the provider that served the latest gateway request this
     /// run, reported by the gateway's routing metadata.
     resolved_provider: ?[]u8 = null,
+    /// Owned name of the model that answered in place of the requested one,
+    /// from the latest model call that had one.
+    served_model: ?[]u8 = null,
     first_call_tool_choice: types.ToolChoice = .auto,
     permission_mode: PermissionMode = .ask,
     permission_rules: types.PermissionRuleSet = .{},
@@ -876,6 +884,7 @@ const AskContext = struct {
         }
         self.tool_call_records.deinit(self.alloc);
         if (self.resolved_provider) |provider| self.alloc.free(provider);
+        if (self.served_model) |model| self.alloc.free(model);
         self.loaded_skills.deinit(self.alloc);
     }
 
@@ -1061,6 +1070,7 @@ const AskContext = struct {
                 restored.permission_state orelse .{},
             );
             updateStaleShellHandles(self, restored.history);
+            try primeServedModelNotices(self, restored.history);
             if (restored.preferences) |preferences| {
                 self.v2_preferences = preferences;
                 restored.preferences = null;
@@ -2414,6 +2424,11 @@ fn takePromptRunResult(ctx: *AskContext, alloc: Allocator) !PromptRunResult {
     else
         @constCast(&.{});
     errdefer if (resolved_provider.len > 0) alloc.free(resolved_provider);
+    const served_name: []u8 = if (ctx.served_model) |kept|
+        try alloc.dupe(u8, kept)
+    else
+        @constCast(&.{});
+    errdefer if (served_name.len > 0) alloc.free(served_name);
     const session_id = if (ctx.v2) |v2|
         // A session exists once its log is on disk (D90).
         try alloc.dupe(u8, if (v2.saved()) v2.id() else "")
@@ -2436,6 +2451,7 @@ fn takePromptRunResult(ctx: *AskContext, alloc: Allocator) !PromptRunResult {
         .output_reader_gone = ctx.output_reader_gone,
         .model = model,
         .resolved_provider = resolved_provider,
+        .served_model = served_name,
         .session_id = session_id,
         .tool_calls = tool_calls,
         .step_count = ctx.step_count,
@@ -3582,6 +3598,11 @@ fn pushEvent(raw_ctx: *anyopaque, event: WorkerEvent) !void {
             if (ctx.resolved_provider) |old| ctx.alloc.free(old);
             ctx.resolved_provider = try ctx.alloc.dupe(u8, slug);
         },
+        .model_call => |record| if (record.served_model) |served| {
+            noteServedModel(ctx, record.model, served) catch |err| {
+                debug_trace.logf("cli_ask", "served model notice dropped err={s}", .{@errorName(err)});
+            };
+        },
         .turn_phase_update => |update| {
             if (ctx.presenter) |presenter| {
                 presenter.setThinking(update.phase == .thinking) catch |err| {
@@ -4081,6 +4102,41 @@ fn pushSystemNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     try ctx.writeStderr("[notice] ");
     try ctx.writeStderr(text);
     try ctx.writeStderr("\n");
+}
+
+/// Keeps the model that answered in place of the requested one for
+/// `fx ask --json`, and shows the person a notice once per session.
+fn noteServedModel(ctx: *AskContext, requested: []const u8, served: []const u8) !void {
+    const kept = try ctx.alloc.dupe(u8, served);
+    if (ctx.served_model) |old| ctx.alloc.free(old);
+    ctx.served_model = kept;
+    const text = try served_model.notice(ctx.alloc, requested, served);
+    defer ctx.alloc.free(text);
+    try pushSessionNotice(ctx, text);
+}
+
+/// Marks the served-model notices a resumed session already showed, from the
+/// model calls it saved, so the resumed request does not repeat them.
+fn primeServedModelNotices(ctx: *AskContext, history: []const types.HistoryTurn) !void {
+    for (history) |turn| switch (turn) {
+        .assistant => |entry| try primeExecutionCalls(ctx, entry.execution, entry.saved_execution),
+        .interrupted => |entry| try primeExecutionCalls(ctx, entry.execution, entry.saved_execution),
+        .compacted_summary => {},
+    };
+}
+
+fn primeExecutionCalls(ctx: *AskContext, execution: types.ExecutionMemory, saved: ?types.ExecutionMemory) !void {
+    try primeModelCalls(ctx, execution.model_calls);
+    if (saved) |whole| try primeModelCalls(ctx, whole.model_calls);
+}
+
+fn primeModelCalls(ctx: *AskContext, calls: []const types.ModelCallRecord) !void {
+    for (calls) |call| {
+        const served = call.served_model orelse continue;
+        const text = try served_model.notice(ctx.alloc, call.model, served);
+        defer ctx.alloc.free(text);
+        _ = try ctx.session.claimContextNotice(ctx.alloc, text);
+    }
 }
 
 fn pushSessionNotice(raw_ctx: *anyopaque, text: []const u8) !void {
@@ -4832,6 +4888,10 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
     try writer.print(",\"exit_code\":{d}", .{result.exit_code});
     try writer.writeAll(",\"model\":");
     try std.json.Stringify.value(result.model, .{}, writer);
+    if (result.served_model.len > 0) {
+        try writer.writeAll(",\"served_model\":");
+        try std.json.Stringify.value(result.served_model, .{}, writer);
+    }
     try writer.writeAll(",\"resolved_provider\":");
     if (result.resolved_provider.len > 0) {
         try std.json.Stringify.value(result.resolved_provider, .{}, writer);
