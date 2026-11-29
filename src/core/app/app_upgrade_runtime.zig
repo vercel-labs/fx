@@ -2324,7 +2324,7 @@ test "app_upgrade_runtime auto-restart holds while main_agent has pending images
     }.clear);
 }
 
-test "app_upgrade_runtime ctrl+g refuses while main_agent has pending images and a child agent is on screen" {
+test "app_upgrade_runtime ctrl+g waits for idle while main_agent has pending images and a child agent is on screen" {
     const alloc = std.testing.allocator;
     var app = TestApp{ .alloc = alloc };
     defer app.deinit();
@@ -2334,11 +2334,18 @@ test "app_upgrade_runtime ctrl+g refuses while main_agent has pending images and
     try app.child_agents.append(alloc, &child);
     app.screen_owner = &child.agent;
 
+    // Ctrl+G never refuses: the images off screen hold the restart until idle.
     var deps_state = TestDepsState{};
     const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, agents.screenAgentOf(&app), deps_state.deps());
-    try std.testing.expectEqual(ApplyOutcome.unavailable, outcome);
-    try std.testing.expectEqualStrings("submit or clear pending images before updating", app.notices.items);
-    try std.testing.expectEqual(@as(usize, 0), deps_state.path_count);
+    try std.testing.expectEqual(ApplyOutcome.waiting, outcome);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.when_idle, app.upgrader.restart);
+    try std.testing.expectEqualStrings(restart_when_idle_notice, app.notices.items);
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expect(!app.should_exit);
+
+    app.main_agent.pending_images.clearRetainingCapacity();
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expect(app.should_exit);
 }
 
 test "app_upgrade_runtime auto-restart holds while the on-screen agent has pending images" {
