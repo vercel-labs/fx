@@ -14,8 +14,9 @@ on:
     branches: [main]
   pull_request:
   # Dev Release calls CI as the gate for a dev build. With dev_gate, only the
-  # build, the unit tests, the E2E shards, the MCP conformance baseline, and
-  # the SDK WASM, N-API, Node, and Browser jobs run.
+  # build, the unit tests, the checks and models, the model drivers, the E2E
+  # shards, the MCP conformance baseline, and the SDK WASM, N-API, Node, and
+  # Browser jobs run.
   workflow_call:
     inputs:
       dev_gate:

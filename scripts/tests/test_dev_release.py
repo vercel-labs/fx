@@ -25,6 +25,8 @@ OLD_SHA = "2222222222222222222222222222222222222222"
 # checks) still runs on every push to main, but a dev build does not wait.
 DEV_GATE_JOBS = {
     "zig_mode",
+    "checks",
+    "drivers",
     "build",
     "sdk-wasm",
     "sdk-napi",
