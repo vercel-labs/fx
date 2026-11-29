@@ -884,4 +884,141 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
     },
     TIMEOUT * 2,
   );
+
+  test(
+    "2026_E1: /usage keeps uncached in-memory 7d across midnight and when a fetch straddles midnight",
+    async () => {
+      const DAY_MS = 24 * 60 * 60 * 1000;
+      const DAY1_MS = USAGE_NOW_MS - DAY_MS;
+      const DAY1 = utcDate(DAY1_MS);
+      const DAY2 = TODAY;
+      const DAY3_MS = USAGE_NOW_MS + DAY_MS;
+      const root = mkdtempSync(join(tmpdir(), "fx-tui-usage-midnight-straddle-"));
+      const home = join(root, "home");
+      mkdirSync(home);
+      const clock = join(root, "clock");
+      writeUsageClock(clock, DAY1_MS);
+
+      let phase: "day1" | "day2" | "straddle" = "day1";
+      let monthCalls = 0;
+      let releaseDay2Week!: () => void;
+      const day2WeekGate = new Promise<void>((r) => {
+        releaseDay2Week = r;
+      });
+      let day2WeekSeen!: () => void;
+      const day2WeekSeenGate = new Promise<void>((r) => {
+        day2WeekSeen = r;
+      });
+      let releaseStraddleWeek!: () => void;
+      const straddleWeekGate = new Promise<void>((r) => {
+        releaseStraddleWeek = r;
+      });
+      let straddleWeekSeen!: () => void;
+      const straddleWeekSeenGate = new Promise<void>((r) => {
+        straddleWeekSeen = r;
+      });
+
+      const fake = usageFake({
+        report: async (from) => {
+          if (phase === "day1") {
+            if (from === DAY1) {
+              return [{ model: "provider/day1-today", request_count: 1, input_tokens: 10, output_tokens: 5, total_cost: 1.0 }];
+            }
+            if (from === "2026-10-05") {
+              return [{ model: "provider/week-d1", request_count: 4, input_tokens: 40, output_tokens: 10, total_cost: 10.0 }];
+            }
+            if (from === "2026-10-01") monthCalls += 1;
+            return new Response("gateway error", { status: 500 });
+          }
+          if (phase === "day2") {
+            if (from === DAY2) {
+              return [{ model: "provider/day2-today", request_count: 2, input_tokens: 10, output_tokens: 5, total_cost: 0.5 }];
+            }
+            if (from === "2026-10-06") {
+              day2WeekSeen();
+              await day2WeekGate;
+              return [{ model: "provider/week-d2", request_count: 6, input_tokens: 60, output_tokens: 20, total_cost: 22.5 }];
+            }
+            if (from === "2026-10-01") monthCalls += 1;
+            return new Response("gateway error", { status: 500 });
+          }
+          if (from === DAY2) {
+            return [{ model: "provider/day2-today", request_count: 2, input_tokens: 10, output_tokens: 5, total_cost: 0.5 }];
+          }
+          if (from === "2026-10-06") {
+            straddleWeekSeen();
+            await straddleWeekGate;
+            return [{ model: "provider/week-d2", request_count: 6, input_tokens: 60, output_tokens: 20, total_cost: 22.5 }];
+          }
+          if (from === "2026-10-01") monthCalls += 1;
+          return new Response("gateway error", { status: 500 });
+        },
+      });
+      const gateway = startFakeGateway([], { usage: fake.handler });
+      stop = () => {
+        releaseDay2Week();
+        releaseStraddleWeek();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      };
+      const env = {
+        ...usageEnv(gateway.baseUrl, clock),
+        HOME: realpathSync(home),
+        AI_GATEWAY_API_KEY: "e2e-usage-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+      };
+
+      session = await TmuxSession.create({ env });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/usage");
+
+      // Day 1: uncached in-memory 7d arrives while month fails; switch to [7d] tab so model rows show.
+      await session.waitForPane(
+        (pane) => monthCalls >= 1 && pane.includes("AI Gateway error") && /7d\s+\$11\.00/.test(pane),
+        TIMEOUT,
+      );
+      await session.sendKeys("Tab");
+      await session.waitForText("[today]", TIMEOUT);
+      await session.sendKeys("Tab");
+      const day1Pane = await session.waitForText("provider/week-d1", TIMEOUT);
+      expect(day1Pane).toContain("[7d]");
+
+      // Advance past UTC midnight to Day 2: uncached Day 1 7d stays visible while Day 2 7d waits.
+      phase = "day2";
+      writeUsageClock(clock, USAGE_NOW_MS);
+      await session.sendHexBytes(["12"]);
+      await day2WeekSeenGate;
+      const day2Waiting = await session.waitForPane(
+        (pane) => /today\s+\$0\.5000/.test(pane),
+        TIMEOUT,
+      );
+      expect(day2Waiting).toContain("provider/week-d1");
+      expect(day2Waiting).toMatch(/7d\s+\$10\.00/);
+
+      // Release Day 2 7d (month still fails so cache stays uncached in memory).
+      releaseDay2Week();
+      const day2Ready = await session.waitForPane(
+        (pane) => monthCalls >= 2 && pane.includes("provider/week-d2") && pane.includes("AI Gateway error") && !pane.includes("updating"),
+        TIMEOUT,
+      );
+      expect(day2Ready).toMatch(/7d\s+\$23\.00/);
+
+      // Start a Day 2 fetch, advance past UTC midnight to Day 3 while 7d is in flight, then release 7d.
+      phase = "straddle";
+      await session.sendHexBytes(["12"]);
+      await straddleWeekSeenGate;
+      writeUsageClock(clock, DAY3_MS);
+      releaseStraddleWeek();
+
+      const afterStraddle = await session.waitForPane(
+        (pane) => monthCalls >= 3 && pane.includes("AI Gateway error") && !pane.includes("updating"),
+        TIMEOUT,
+      );
+      expect(afterStraddle).toContain("provider/week-d2");
+      expect(afterStraddle).toMatch(/7d\s+\$22\.50/);
+      expect(afterStraddle).not.toContain("press ctrl+r to retry");
+    },
+    TIMEOUT * 2,
+  );
 });
