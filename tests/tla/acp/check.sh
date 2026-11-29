@@ -85,7 +85,7 @@ if [ "$ci" = true ]; then
             status=1
         fi
     done
-    for test in ../drivers/acp/*/*.test.ts; do
+    for test in ../drivers/acp/*.test.ts ../drivers/acp/*/*.test.ts; do
         echo "test ${test#../drivers/acp/}"
         if ! bun test "$test"; then
             echo "FAIL  ${test#../drivers/acp/}"
