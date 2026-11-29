@@ -37,6 +37,7 @@ Usage:
 
 from __future__ import annotations
 
+import bisect
 import json
 import os
 import pathlib
@@ -98,6 +99,12 @@ def module_of(path: str) -> str | None:
 def code_text(line: str) -> str:
     """The line without its `//` comment or `\\\\` multiline string."""
     return LITERAL_OR_COMMENT.sub(r"\1", line)
+
+
+def literal_spans(line: str) -> tuple[list[int], list[int]]:
+    """The starts and the ends of the string and char literals in `line`."""
+    spans = [match.span(1) for match in LITERAL_OR_COMMENT.finditer(line) if match.group(1)]
+    return [start for start, _ in spans], [end for _, end in spans]
 
 
 def line_end(text: str, start: int) -> int:
@@ -173,6 +180,8 @@ def import_calls(text: str) -> Iterator[ImportCall]:
     # A comment, string, or char literal never spans lines in Zig, so only the
     # lines of an @import call need their comments dropped, once for each line.
     first, end, code = 0, -1, ""
+    literal_starts: list[int] = []
+    literal_ends: list[int] = []
     line, counted = 1, 0
     start = text.find("@import")
     while start >= 0:
@@ -180,9 +189,13 @@ def import_calls(text: str) -> Iterator[ImportCall]:
             first = text.rfind("\n", 0, start) + 1
             end = line_end(text, start)
             code = code_text(text[first:end])
+            literal_starts, literal_ends = literal_spans(text[first:end])
             line += text.count("\n", counted, first)
             counted = first
-        if code.startswith("@import", start - first):
+        # An @import inside a string, such as "@import(", is text, not a call.
+        literal = bisect.bisect_right(literal_starts, start - first) - 1
+        in_literal = literal >= 0 and start - first < literal_ends[literal]
+        if not in_literal and code.startswith("@import", start - first):
             call = read_call(text, code, start - first, end)
             path = string_text(call[0]) if call else None
             if path is not None:
