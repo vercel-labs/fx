@@ -130,6 +130,12 @@ type ParsedArgs = {
   listPath?: string;
 };
 
+function parseIntegerFlag(flag: string, raw: string): number {
+  const value = /^\d+$/.test(raw) ? Number(raw) : NaN;
+  if (!Number.isSafeInteger(value)) throw new Error(`invalid ${flag}: ${raw}`);
+  return value;
+}
+
 function parseArgs(args: string[]): ParsedArgs {
   let shardCountRaw: string | undefined;
   let shardIndexRaw: string | undefined;
@@ -168,10 +174,8 @@ function parseArgs(args: string[]): ParsedArgs {
 
   if (shardCountRaw === undefined) throw new Error("missing --shard-count");
   if (shardIndexRaw === undefined) throw new Error("missing --shard-index");
-  const shardCount = Number(shardCountRaw);
-  if (!Number.isSafeInteger(shardCount)) throw new Error(`invalid --shard-count: ${shardCountRaw}`);
-  const shardIndex = Number(shardIndexRaw);
-  if (!Number.isSafeInteger(shardIndex)) throw new Error(`invalid --shard-index: ${shardIndexRaw}`);
+  const shardCount = parseIntegerFlag("--shard-count", shardCountRaw);
+  const shardIndex = parseIntegerFlag("--shard-index", shardIndexRaw);
   return { shardCount, shardIndex, weightsPath, listPath };
 }
 
