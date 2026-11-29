@@ -291,6 +291,34 @@ class ZigImportsTests(unittest.TestCase):
                 self.assertEqual(0, result.returncode, result.stderr)
                 self.assertEqual('src/a.zig:1:@import("std")\n', result.stdout)
 
+    def test_a_folder_it_cannot_read_stops_it_with_exit_2(self) -> None:
+        self.write("src/a.zig", 'const std = @import("std");\n')
+        self.write("src/noaccess/hidden.zig", 'const x = @import("x.zig");\n')
+        noaccess = self.root / "src/noaccess"
+        noaccess.chmod(0)
+        try:
+            self.assert_unreadable_folder_stops_both(noaccess)
+        finally:
+            noaccess.chmod(0o755)
+
+    def assert_unreadable_folder_stops_both(self, noaccess: pathlib.Path) -> None:
+        try:
+            os.listdir(noaccess)
+            self.skipTest("this process reads a folder of mode 000 (root, or CAP_DAC_OVERRIDE)")
+        except PermissionError:
+            pass
+        listed = list_imports(self.root, "src")
+        self.assertEqual(2, listed.returncode, listed.stdout)
+        self.assertEqual("", listed.stdout)
+        self.assertIn("src/noaccess: Permission denied", listed.stderr)
+        graph = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts" / "import_graph.py"), str(self.root)],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(2, graph.returncode, graph.stdout[:200])
+        self.assertEqual("", graph.stdout)
+        self.assertIn("src/noaccess: Permission denied", graph.stderr)
+
     def test_refuses_what_it_cannot_read_or_show(self) -> None:
         self.write("src/outside/real.zig", "")
         self.write("src/quote.zig", 'const q = @import("a\\x22b.zig");\n')
