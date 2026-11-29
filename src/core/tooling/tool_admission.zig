@@ -202,12 +202,52 @@ fn isRunCommandCall(input: Input, arena: Allocator, call: ToolCall) !bool {
     return callUsesCommandAuthority(input.tool_registry, arena, call);
 }
 
-fn permissionNameForCall(input: Input, arena: Allocator, call: ToolCall) ![]const u8 {
+pub fn permissionNameForCallWithRegistry(
+    tool_registry: tool_dispatch.Registry,
+    arena: Allocator,
+    call: ToolCall,
+) ![]const u8 {
     // A toolbox open or search meets the rules of the tool it replaced.
     if (call.toolbox_lookup) |lookup| return lookup.permission;
-    const command_call = try isRunCommandCall(input, arena, call);
+    const command_call = try callUsesCommandAuthority(tool_registry, arena, call);
     if (command_call) return "run_command";
     return if (std.mem.eql(u8, call.name, "shell")) "terminal" else call.name;
+}
+
+pub fn permissionTargetKindForCallWithRegistry(
+    tool_registry: tool_dispatch.Registry,
+    arena: Allocator,
+    call: ToolCall,
+) !permissions.PermissionTargetKind {
+    if (call.toolbox_lookup != null) return .none;
+    return if (try callUsesCommandAuthority(tool_registry, arena, call))
+        .command_cwd
+    else
+        permissionTargetKind(tool_registry, call.name);
+}
+
+pub fn suggestedSessionGrantsForCall(
+    workspace_root: []const u8,
+    tool_registry: tool_dispatch.Registry,
+    arena: Allocator,
+    call: ToolCall,
+    target_path: []const u8,
+    shell_epoch: u64,
+) ![]PermissionGrant {
+    const permission_name = try permissionNameForCallWithRegistry(tool_registry, arena, call);
+    const target_kind = try permissionTargetKindForCallWithRegistry(tool_registry, arena, call);
+    return permissions.suggestedSessionGrants(
+        arena,
+        workspace_root,
+        permission_name,
+        target_path,
+        target_kind,
+        shell_epoch,
+    );
+}
+
+fn permissionNameForCall(input: Input, arena: Allocator, call: ToolCall) ![]const u8 {
+    return permissionNameForCallWithRegistry(input.tool_registry, arena, call);
 }
 
 fn permissionTargetKindForCall(
@@ -215,11 +255,7 @@ fn permissionTargetKindForCall(
     arena: Allocator,
     call: ToolCall,
 ) !permissions.PermissionTargetKind {
-    if (call.toolbox_lookup != null) return .none;
-    return if (try isRunCommandCall(input, arena, call))
-        .command_cwd
-    else
-        permissionTargetKind(input.tool_registry, call.name);
+    return permissionTargetKindForCallWithRegistry(input.tool_registry, arena, call);
 }
 
 fn registeredWebSearchTarget(input: Input, name: []const u8) ?[]const u8 {
@@ -1739,7 +1775,7 @@ fn requestPermissionOutcomeResolved(
     );
 }
 
-fn appendGrants(
+pub fn appendGrants(
     arena: Allocator,
     base: []const PermissionGrant,
     extra: []const PermissionGrant,

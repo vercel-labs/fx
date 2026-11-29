@@ -1097,24 +1097,12 @@ pub fn applyInitialSessionGrants(
     target_path: []const u8,
     shell_epoch: u64,
 ) !void {
-    const command_call = try tooling_tool_admission.callUsesCommandAuthority(
+    const grants = try tooling_tool_admission.suggestedSessionGrantsForCall(
+        workspace_root,
         hooks.tool_registry,
         arena,
         call,
-    );
-    const permission_name = if (command_call) "run_command" else call.name;
-    const target_kind = if (command_call)
-        tool_dispatch.PermissionTargetKind.command_cwd
-    else if (hooks.tool_registry.lookup(call.name)) |tool|
-        tool.permission_target_kind
-    else
-        .none;
-    const grants = try permissions.suggestedSessionGrants(
-        arena,
-        workspace_root,
-        permission_name,
         target_path,
-        target_kind,
         shell_epoch,
     );
     for (grants) |grant| {

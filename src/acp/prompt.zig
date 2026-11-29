@@ -373,6 +373,7 @@ const AcpContext = struct {
     /// card stands. Keys are owned copies of provider call ids so the ID
     /// stays stable from permission review through execution.
     published_tool_calls: std.StringHashMapUnmanaged(ToolCallCard) = .empty,
+    published_tool_calls_mutex: std.Io.Mutex = .init,
     message_id: acp_types.MessageIdBuffer = undefined,
     message_kind: ?AgentMessageKind = null,
     stop_reason: acp_types.StopReason = .end_turn,
@@ -437,9 +438,17 @@ const AcpContext = struct {
     }
 
     fn deinitPublishedToolCalls(self: *AcpContext) void {
+        self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
+        defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
         var keys = self.published_tool_calls.keyIterator();
         while (keys.next()) |key| self.alloc.free(key.*);
         self.published_tool_calls.deinit(self.alloc);
+    }
+
+    fn hasPublishedToolCall(self: *AcpContext, tool_call_id: []const u8) bool {
+        self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
+        defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
+        return self.published_tool_calls.getKey(tool_call_id) != null;
     }
 
     fn sendUpdate(self: *AcpContext, update_json: []const u8) !void {
@@ -532,7 +541,11 @@ const AcpContext = struct {
     }
 
     fn sendToolCallPending(self: *AcpContext, arena: Allocator, call: ToolCall) ![]const u8 {
-        if (self.published_tool_calls.getKey(call.id)) |published| return published;
+        {
+            self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
+            defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
+            if (self.published_tool_calls.getKey(call.id)) |published| return published;
+        }
         const registry = self.toolRegistry();
         // A toolbox run shows as the tool it runs.
         const shown = try tool_call_presentation.shownCall(arena, call);
@@ -568,17 +581,30 @@ const AcpContext = struct {
             break :blk titled.writer.buffered();
         } else presentation.title;
 
-        try self.published_tool_calls.ensureUnusedCapacity(self.alloc, 1);
-        const owned_id = try self.alloc.dupe(u8, call.id);
-        errdefer self.alloc.free(owned_id);
+        const card_state: ToolCallCard = if (tool_presentation.isProviderSearchAlias(call.name))
+            .awaiting_provider_terminal
+        else
+            .open;
+        const owned_id = blk: {
+            self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
+            defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
+            if (self.published_tool_calls.getKey(call.id)) |published| return published;
+            try self.published_tool_calls.ensureUnusedCapacity(self.alloc, 1);
+            const id_copy = try self.alloc.dupe(u8, call.id);
+            self.published_tool_calls.putAssumeCapacity(id_copy, card_state);
+            break :blk id_copy;
+        };
+        errdefer {
+            self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
+            if (self.published_tool_calls.fetchRemove(owned_id)) |removed| {
+                self.alloc.free(removed.key);
+            }
+            self.published_tool_calls_mutex.unlock(io_mod.getIo());
+        }
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
         try acp_types.writeToolCall(&out.writer, owned_id, name, title, kind, .pending, raw_input, presentation.meta);
         try self.sendUpdate(out.writer.buffered());
-        self.published_tool_calls.putAssumeCapacity(
-            owned_id,
-            if (tool_presentation.isProviderSearchAlias(call.name)) .awaiting_provider_terminal else .open,
-        );
         return owned_id;
     }
 
@@ -588,7 +614,11 @@ const AcpContext = struct {
         outcome: types.ToolOutcome,
         result: ?[]const u8,
     ) !void {
-        const card = self.published_tool_calls.get(tool_call_id) orelse return;
+        const card = blk: {
+            self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
+            defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
+            break :blk self.published_tool_calls.get(tool_call_id) orelse return;
+        };
         if (card != .awaiting_provider_terminal) return;
         const status = providerTerminalStatus(outcome.kind) orelse return;
 
@@ -600,12 +630,16 @@ const AcpContext = struct {
         }
     }
 
-    fn finalUpdateSent(self: *const AcpContext, tool_call_id: []const u8) bool {
+    fn finalUpdateSent(self: *AcpContext, tool_call_id: []const u8) bool {
+        self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
+        defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
         const card = self.published_tool_calls.get(tool_call_id) orelse return false;
         return card == .finished;
     }
 
     fn markCardFinished(self: *AcpContext, tool_call_id: []const u8) void {
+        self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
+        defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
         if (self.published_tool_calls.getPtr(tool_call_id)) |card| card.* = .finished;
     }
 
@@ -614,11 +648,23 @@ const AcpContext = struct {
     /// failed or paused turn can end with a provider search still announced,
     /// so the turn's end is the last point where the client can learn that.
     fn finishOpenToolCalls(self: *AcpContext, text: []const u8) void {
-        var cards = self.published_tool_calls.iterator();
-        while (cards.next()) |entry| {
-            if (entry.value_ptr.* == .finished) continue;
-            self.sendToolCallError(entry.key_ptr.*, text) catch |err| {
-                debug_trace.logf("acp", "tool call card left open call_id={s} err={s}", .{ entry.key_ptr.*, @errorName(err) });
+        var open_ids: std.ArrayList([]const u8) = .empty;
+        defer open_ids.deinit(self.alloc);
+        {
+            self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
+            defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
+            var cards = self.published_tool_calls.iterator();
+            while (cards.next()) |entry| {
+                if (entry.value_ptr.* == .finished) continue;
+                open_ids.append(self.alloc, entry.key_ptr.*) catch |err| {
+                    debug_trace.logf("acp", "tool call card finish list truncated call_id={s} err={s}", .{ entry.key_ptr.*, @errorName(err) });
+                    break;
+                };
+            }
+        }
+        for (open_ids.items) |call_id| {
+            self.sendToolCallError(call_id, text) catch |err| {
+                debug_trace.logf("acp", "tool call card left open call_id={s} err={s}", .{ call_id, @errorName(err) });
             };
         }
     }
@@ -733,6 +779,7 @@ const AcpContext = struct {
         defer self.state.subagent_authority_mutex.unlock(io_mod.getIo());
         const sign_in = try self.toolSignInLocked(alloc);
         const session = if (self.state.active_session) |*active| active else unreachable;
+        const grants_copy = try types.dupePermissionGrantSlice(alloc, session.session_grants);
         const route = self.routeView(session);
         const provider_capabilities = self.state.cfg.provider_set.select(route.provider).capabilities;
         // The runtime copies what it is configured with, so a lease, an
@@ -749,13 +796,19 @@ const AcpContext = struct {
                 .gateway_chat_url = self.state.cfg.gateway_chat_url,
             });
         }
-        return self.toolContextWithSignIn(sign_in);
+        return self.toolContextWithSignIn(sign_in, grants_copy);
     }
 
-    /// The tool context a call uses, with a sign-in the caller already owns:
-    /// a subagent's turn passes its own route copy, which lives as long as the
-    /// run and is zeroed when it ends (`ModelRoute.deinit`).
-    fn toolContextWithSignIn(self: *AcpContext, sign_in: ToolSignIn) tool_runtime.Context {
+    /// The tool context a call uses, with a sign-in and grants slice the
+    /// caller already owns: a subagent's turn passes its own route copy and an
+    /// empty grants slice (overwritten by `admission.grants` in
+    /// `subagent_agent_adapter.run`), which lives as long as the run and is
+    /// zeroed when it ends (`ModelRoute.deinit`).
+    fn toolContextWithSignIn(
+        self: *AcpContext,
+        sign_in: ToolSignIn,
+        permission_grants: []const PermissionGrant,
+    ) tool_runtime.Context {
         const session = if (self.state.active_session) |*active| active else unreachable;
         const route = self.routeView(session);
         const provider_capabilities = self.state.cfg.provider_set.select(route.provider).capabilities;
@@ -791,7 +844,7 @@ const AcpContext = struct {
             .effort = route.effort,
             .first_call_tool_choice = session.first_call_tool_choice,
             .permission_mode = self.captured_permission_mode orelse session.permission_mode,
-            .permission_grants = session.session_grants,
+            .permission_grants = permission_grants,
             .permission_rules = session.permission_rules,
             .tool_registry = self.toolRegistry(),
             .host_tool_provider = hostToolProvider(self.state),
@@ -1991,7 +2044,7 @@ pub fn runSubagentChild(
     return subagent_agent_adapter.run(.{
         .toolbox_behind = state.toolbox_behind.slice(),
         .host = subagent_host,
-        .tool_context = ctx.toolContextWithSignIn(subagent_sign_in),
+        .tool_context = ctx.toolContextWithSignIn(subagent_sign_in, &.{}),
         .provider_set = state.cfg.provider_set,
         .system_prompt = state.cfg.prompt_policy.systemPromptFor(state.terminal_ui),
         .model_prompt_overlay = state.cfg.prompt_policy.modelPromptOverlay(admission.model),
@@ -3047,6 +3100,10 @@ fn requestPreparedFileMutationPermissionOutcomeForRuntime(raw_ctx: *anyopaque, a
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     var tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(try ctx.toolContext(arena), advertised_dynamic_tool_names);
     tool_ctx.permission_review_turn = review_turn;
+    const merged_grants = if (live_authority == null)
+        try tool_admission.appendGrants(arena, local_grants, tool_ctx.permission_grants)
+    else
+        local_grants;
     const admission = tool_ctx.admissionInputWithLiveAuthority(live_authority);
     return tool_admission.requestPreparedFileMutationPermissionOutcome(
         admission,
@@ -3054,19 +3111,20 @@ fn requestPreparedFileMutationPermissionOutcomeForRuntime(raw_ctx: *anyopaque, a
         call,
         prepared,
         permission_mode,
-        local_grants,
+        merged_grants,
     );
 }
 
 fn requestToolPermissionOutcome(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, permission_mode: PermissionMode, local_grants: []const PermissionGrant, advertised_dynamic_tool_names: []const []const u8) !command_admission.PermissionOutcome {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(try ctx.toolContext(arena), advertised_dynamic_tool_names);
+    const merged_grants = try tool_admission.appendGrants(arena, local_grants, tool_ctx.permission_grants);
     return tool_admission.requestPermissionOutcome(
         tool_ctx.admissionInput(),
         arena,
         call,
         permission_mode,
-        local_grants,
+        merged_grants,
     );
 }
 
@@ -3075,6 +3133,10 @@ fn requestToolPermissionOutcomeWithRequest(raw_ctx: *anyopaque, arena: Allocator
     var tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(try ctx.toolContext(arena), advertised_dynamic_tool_names);
     tool_ctx.permission_review_turn = review_turn;
     tool_ctx.mcp_review_schema_json = mcp_review_schema_json;
+    const merged_grants = if (live_authority == null)
+        try tool_admission.appendGrants(arena, local_grants, tool_ctx.permission_grants)
+    else
+        local_grants;
     const admission = tool_ctx.admissionInputWithLiveAuthority(live_authority);
     return if (revalidation) |request| switch (request) {
         .action => |action| tool_admission.revalidateLiveActionPermissionOutcome(
@@ -3082,7 +3144,7 @@ fn requestToolPermissionOutcomeWithRequest(raw_ctx: *anyopaque, arena: Allocator
             arena,
             call,
             permission_mode,
-            local_grants,
+            merged_grants,
             action.authority,
             action.human_approval,
         ),
@@ -3091,7 +3153,7 @@ fn requestToolPermissionOutcomeWithRequest(raw_ctx: *anyopaque, arena: Allocator
         arena,
         call,
         permission_mode,
-        local_grants,
+        merged_grants,
     );
 }
 
@@ -3159,7 +3221,7 @@ fn requestAcpPermission(
     // A card the call already has (a shell call's, for `fx mcp call`) is
     // finished by that call's own transport; a card this check creates is
     // finished here, with the answer.
-    const had_card = ctx.published_tool_calls.getKey(call.id) != null;
+    const had_card = ctx.hasPublishedToolCall(call.id);
     const for_subagent = subagentCardAgent(call.id) != null;
     const tool_call_id = try ctx.sendToolCallPending(pending_arena.allocator(), call);
 
@@ -3328,13 +3390,21 @@ fn executeToolCall(
     tool_ctx.on_web_search_progress = onWebSearchProgress;
     tool_ctx.web_fetch_progress_ctx = @ptrCast(&fetch_progress_ctx);
     tool_ctx.on_web_fetch_progress = onWebFetchProgress;
-    tool_ctx.session_grants = request.session_grants;
+    var execution_request = request;
+    if (request.live_authority == null) {
+        execution_request.session_grants = try tool_admission.appendGrants(
+            tool_sign_in.allocator(),
+            request.session_grants,
+            tool_ctx.permission_grants,
+        );
+    }
+    tool_ctx.session_grants = execution_request.session_grants;
     tool_ctx.advertised_dynamic_tool_names = request.advertised_dynamic_tool_names;
     tool_ctx.max_tool_result_bytes = request.max_tool_result_bytes;
     const result = (if (comptime host_target.is_wasm)
-        tool_runtime.executeHostToolCallAuthorized(tool_ctx, request)
+        tool_runtime.executeHostToolCallAuthorized(tool_ctx, execution_request)
     else
-        tool_runtime.executeToolCallAuthorized(tool_ctx, request)) catch |err| {
+        tool_runtime.executeToolCallAuthorized(tool_ctx, execution_request)) catch |err| {
         const err_text = try formatToolExecutionError(
             raw_ctx,
             request.result_allocator,
@@ -3761,10 +3831,7 @@ const AcpUnansweredApprovalCheck = struct {
     fn check(raw: *anyopaque, arena: Allocator, agent: []const u8, call: ToolCall) anyerror!?[]const u8 {
         const self: *AcpUnansweredApprovalCheck = @ptrCast(@alignCast(raw));
         var tool_ctx = try self.ctx.toolContext(arena);
-        const session = if (self.ctx.state.active_session) |*active| active else unreachable;
-        const grants_copy = try copySessionGrants(arena, self.ctx.state, session);
-        tool_ctx.session_grants = grants_copy;
-        tool_ctx.permission_grants = grants_copy;
+        tool_ctx.session_grants = tool_ctx.permission_grants;
         tool_ctx.advertised_dynamic_tool_names = self.advertised_dynamic_tool_names;
         tool_ctx.root_user_intent_context = self.root_user_intent_context;
         return tool_runtime.checkSubagentApprovalCall(tool_ctx, arena, agent, call);
@@ -5850,7 +5917,7 @@ test "a subagent's tool context borrows the sign-in its run already owns" {
     };
     // Nothing is allocated here, so `std.testing.allocator` would report a
     // leak if this path copied the sign-in into memory nobody frees.
-    const tool_ctx = ctx.toolContextWithSignIn(sign_in);
+    const tool_ctx = ctx.toolContextWithSignIn(sign_in, &.{});
     try std.testing.expectEqualStrings("route-key", tool_ctx.api_key);
     try std.testing.expect(tool_ctx.api_key.ptr == sign_in.api_key.ptr);
 }
@@ -6363,7 +6430,7 @@ test "ACP propagateGrant stores deduped runtime session grants" {
     const arena = sign_in_arena.allocator();
     const tool_ctx = try ctx.toolContext(arena);
     try std.testing.expectEqual(session.session_grants.len, tool_ctx.permission_grants.len);
-    try std.testing.expect(tool_ctx.permission_grants.ptr == session.session_grants.ptr);
+    try std.testing.expect(tool_ctx.permission_grants.ptr != session.session_grants.ptr);
 }
 
 test "a subagent's model route is its own copy, which a switch of the session leaves as it was" {
@@ -7637,4 +7704,89 @@ test "ACP unanswered approval, approve path, direct call, and nested toolbox kee
         try Runner.expectEqualGrants(direct_grants, unanswered_grants);
         try Runner.expectEqualGrants(direct_grants, toolbox_grants);
     }
+}
+
+test "2019_T1: toolContext copies session grants without aliasing and published_tool_calls syncs parallel updates" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-2019-t1.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    state.writer = .{ .stdout = capture };
+    var ctx = AcpContext{
+        .alloc = alloc,
+        .state = &state,
+        .session_id = "session_1",
+    };
+    defer ctx.deinitPublishedToolCalls();
+
+    try retainAcpGrant(&ctx, "run_command", "git status*", 0);
+    const session = &state.active_session.?;
+    {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const tool_ctx = try ctx.toolContext(arena_state.allocator());
+        try std.testing.expectEqual(session.session_grants.len, tool_ctx.permission_grants.len);
+        try std.testing.expect(tool_ctx.permission_grants.ptr != session.session_grants.ptr);
+    }
+
+    const Retainer = struct {
+        fn run(context: *AcpContext, failures: *std.atomic.Value(usize)) void {
+            var buf: [64]u8 = undefined;
+            for (0..40) |idx| {
+                const pat = std.mem.print(&buf, "echo parallel_{d}*", .{idx}) catch {
+                    _ = failures.fetchAdd(1, .monotonic);
+                    continue;
+                };
+                retainAcpGrant(context, "run_command", pat, 0) catch {
+                    _ = failures.fetchAdd(1, .monotonic);
+                };
+            }
+        }
+    };
+    const Reader = struct {
+        fn run(context: *AcpContext, a: Allocator, failures: *std.atomic.Value(usize)) void {
+            var id_buf: [64]u8 = undefined;
+            for (0..40) |idx| {
+                var arena_state = std.heap.ArenaAllocator.init(a);
+                defer arena_state.deinit();
+                const arena = arena_state.allocator();
+                const tool_ctx = context.toolContext(arena) catch {
+                    _ = failures.fetchAdd(1, .monotonic);
+                    continue;
+                };
+                for (tool_ctx.permission_grants) |grant| {
+                    if (grant.tool_name.len == 0) _ = failures.fetchAdd(1, .monotonic);
+                }
+                const call_id = std.mem.print(&id_buf, "t1_call_{d}", .{idx}) catch {
+                    _ = failures.fetchAdd(1, .monotonic);
+                    continue;
+                };
+                const published = context.sendToolCallPending(arena, .{
+                    .id = call_id,
+                    .name = "read_file",
+                    .arguments_json = "{\"path\":\"README.md\"}",
+                }) catch {
+                    _ = failures.fetchAdd(1, .monotonic);
+                    continue;
+                };
+                context.markCardFinished(published);
+                if (!context.finalUpdateSent(published)) _ = failures.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+
+    var failures = std.atomic.Value(usize).init(0);
+    {
+        const t1 = try std.Thread.spawn(.{}, Retainer.run, .{ &ctx, &failures });
+        defer t1.join();
+        const t2 = try std.Thread.spawn(.{}, Reader.run, .{ &ctx, alloc, &failures });
+        defer t2.join();
+        const t3 = try std.Thread.spawn(.{}, Reader.run, .{ &ctx, alloc, &failures });
+        defer t3.join();
+    }
+    try std.testing.expectEqual(@as(usize, 0), failures.load(.monotonic));
 }

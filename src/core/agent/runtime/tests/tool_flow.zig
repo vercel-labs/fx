@@ -10517,3 +10517,42 @@ test "1795_O1: orchestrator external no-op write under read ask answered once su
     try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
     try std.testing.expectEqual(@as(usize, 0), hooks.propagated_grants.items.len);
 }
+
+test "2019_T3: applyInitialSessionGrants stores terminal grant for shell interact and stop" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    const shell_tools = [_]tool_dispatch.Tool{builtin_tools.shell};
+    hooks.tool_registry = .{ .tools = &shell_tools };
+    const deps = hooks.deps();
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var local_grants: std.ArrayList(PermissionGrant) = .empty;
+    defer local_grants.deinit(arena);
+
+    try runtime_tool_admission.applyInitialSessionGrants(
+        &deps,
+        arena,
+        &local_grants,
+        workspace,
+        .{
+            .id = "int-1",
+            .name = "shell",
+            .arguments_json = "{\"action\":\"interact\",\"session_id\":\"sh-1\",\"chars\":\"hi\\n\"}",
+        },
+        workspace,
+        0,
+    );
+    try std.testing.expectEqual(@as(usize, 1), local_grants.items.len);
+    try std.testing.expectEqualStrings("terminal", local_grants.items[0].tool_name);
+    try std.testing.expectEqual(@as(usize, 1), hooks.propagated_grants.items.len);
+    try std.testing.expectEqualStrings("terminal", hooks.propagated_grants.items[0].tool_name);
+}

@@ -13484,6 +13484,223 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "2019_T1: parallel subagent approve with allow_always completes cleanly without race or crash",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-parallel-approve-2019-");
+      const w2Path = join(root.workspace, "w2.txt");
+      const w3Path = join(root.external, "w3.txt");
+      writeAcpProfile(root.workspace, "w1", { description: "Sheller", tools: ["shell"], permission_mode: "ask" });
+      writeAcpProfile(root.workspace, "w2", { description: "Writer 2", tools: ["write_file"], permission_mode: "ask" });
+      writeAcpProfile(root.workspace, "w3", { description: "Writer 3", tools: ["write_file"], permission_mode: "ask" });
+
+      let round = 0;
+      const steps: Record<string, number> = { w1: 0, w2: 0, w3: 0 };
+      let notesSeen = 0;
+      let parallelApproved = false;
+
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes('"name":"subagent"')) {
+          if (body.includes("TASK_W1_")) {
+            steps.w1++;
+            const r = round;
+            if (steps.w1 === r) return fakeGatewayToolCall(`w1_sh_${r}`, "shell", { action: "run", command: `printf uaf_${r}` });
+            return finalText("W1_DONE");
+          }
+          if (body.includes("TASK_W2_")) {
+            steps.w2++;
+            const r = round;
+            if (steps.w2 === r) return fakeGatewayToolCall(`w2_wr_${r}`, "write_file", { path: w2Path, content: `w2_${r}\n` });
+            return finalText("W2_DONE");
+          }
+          steps.w3++;
+          const r = round;
+          if (steps.w3 === r) return fakeGatewayToolCall(`w3_wr_${r}`, "write_file", { path: w3Path, content: `w3_${r}\n` });
+          return finalText("W3_DONE");
+        }
+        if (body.includes("SEED_SHELL") && !body.includes("ROUND_")) {
+          if (body.includes("seed_sh")) return finalText("SEEDED");
+          return fakeGatewayToolCall("seed_sh", "shell", { action: "run", command: "printf seed_grant" });
+        }
+        if (acpLatestUserIsReport(body)) return finalText("REPORT_OK");
+        const latest = acpContentText(acpGatewayRequest(body).prompt.filter((m) => m.role === "user").at(-1)?.content);
+        if (latest.includes("I wait for your approval")) {
+          notesSeen++;
+          if (notesSeen >= 3 && !parallelApproved) {
+            parallelApproved = true;
+            return fakeGatewaySse([
+              { type: "tool-call", toolCallId: `app_w1_${round}`, toolName: "subagent", input: { request: { action: "approve", agent: "w1" } } },
+              { type: "tool-call", toolCallId: `app_w2_${round}`, toolName: "subagent", input: { request: { action: "approve", agent: "w2" } } },
+              { type: "tool-call", toolCallId: `app_w3_${round}`, toolName: "subagent", input: { request: { action: "approve", agent: "w3" } } },
+              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+            ]);
+          }
+          return finalText("WAITING_FOR_ALL_THREE");
+        }
+        if (body.includes(`spawn_${round}_w1`)) return finalText("SPAWNED");
+        return fakeGatewaySse([
+          { type: "tool-call", toolCallId: `spawn_${round}_w1`, toolName: "subagent", input: { request: { action: "message", agent: "w1", message: `TASK_W1_${round}` } } },
+          { type: "tool-call", toolCallId: `spawn_${round}_w2`, toolName: "subagent", input: { request: { action: "message", agent: "w2", message: `TASK_W2_${round}` } } },
+          { type: "tool-call", toolCallId: `spawn_${round}_w3`, toolName: "subagent", input: { request: { action: "message", agent: "w3", message: `TASK_W3_${round}` } } },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      });
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        client.setPermissionOption("allow_always");
+
+        const seed = await runPrompt(client, "SEED_SHELL", 10_000);
+        expect(seed.promptResult.result.stopReason).toBe("end_turn");
+
+        for (let r = 1; r <= 2; r++) {
+          round = r;
+          notesSeen = 0;
+          parallelApproved = false;
+          const res = await runPrompt(client, `ROUND_${r}`, 15_000);
+          expect(res.promptResult.result.stopReason).toBe("end_turn");
+        }
+        expect(client.stderr).not.toContain("ThreadSanitizer");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "2019_T2: same-turn subagent approve allow_always satisfies main shell call without second prompt",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-same-turn-approve-2019-");
+      writeAcpProfile(root.workspace, "runner", { description: "Runs shell", tools: ["shell"], permission_mode: "ask" });
+      let childStep = 0;
+      let approvedChild = false;
+      let mainCalledShell = false;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes('"name":"subagent"')) {
+          childStep++;
+          if (childStep === 1) return fakeGatewayToolCall("sh_child", "shell", { action: "run", command: "printf same-turn-grant" });
+          return finalText("CHILD_DONE");
+        }
+        if (acpLatestUserIsReport(body)) return finalText("PARENT_REPORT_DONE");
+        if (body.includes("I wait for your approval to run")) {
+          if (!approvedChild) {
+            approvedChild = true;
+            return fakeGatewayToolCall("app_1", "subagent", { request: { action: "approve", agent: "runner" } });
+          }
+          if (!mainCalledShell) {
+            mainCalledShell = true;
+            return fakeGatewayToolCall("sh_main_same_turn", "shell", { action: "run", command: "printf same-turn-grant" });
+          }
+          return finalText("MAIN_SAME_TURN_DONE");
+        }
+        if (body.includes("m_sh")) return finalText("SENT");
+        return fakeGatewayToolCall("m_sh", "subagent", {
+          request: { action: "message", agent: "runner", message: "Run shell." },
+        });
+      });
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        client.setPermissionOption("allow_always");
+
+        const run = await runPrompt(client, "Delegate and run same shell in same turn.", 12_000);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const permissions = run.messages.filter((m: any) => m.method === "session/request_permission");
+        expect(permissions.map((p: any) => p.params.toolCall.toolCallId)).toEqual(["subagent:runner:sh_child"]);
+        expect(mainCalledShell).toBe(true);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "2019_T3: allow_always on subagent shell interact lets next interact and stop run without prompt",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-shell-interact-2019-");
+      writeAcpProfile(root.workspace, "term", { description: "Uses tty shell", tools: ["shell"], permission_mode: "ask" });
+      let childStep = 0;
+      let capturedSessionId = "";
+      let client: AcpClient | undefined;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes('"name":"subagent"')) {
+          childStep++;
+          if (childStep === 1) {
+            return fakeGatewayToolCall("tty_run", "shell", {
+              action: "run",
+              command: "cat",
+              tty: true,
+              yield_time_ms: 200,
+            });
+          }
+          const m = body.match(/session_id[^\w-]*([A-Za-z0-9_-]+)/);
+          if (m && !capturedSessionId) capturedSessionId = m[1]!;
+          const sid = capturedSessionId || "missing";
+          if (childStep === 2) {
+            client?.setPermissionOption("allow_always");
+            return fakeGatewayToolCall("tty_int1", "shell", {
+              action: "interact",
+              session_id: sid,
+              chars: "hi1\n",
+              yield_time_ms: 200,
+            });
+          }
+          if (childStep === 3) {
+            return fakeGatewayToolCall("tty_int2", "shell", {
+              action: "interact",
+              session_id: sid,
+              chars: "hi2\n",
+              yield_time_ms: 200,
+            });
+          }
+          if (childStep === 4) {
+            return fakeGatewayToolCall("tty_stop", "shell", { action: "stop", session_id: sid, force: true });
+          }
+          return finalText("CHILD_TTY_DONE");
+        }
+        if (acpLatestUserIsReport(body)) return finalText("PARENT_DONE");
+        if (body.includes("I wait for your approval")) return finalText("LEFT_UNANSWERED");
+        if (body.includes("m_tty")) return finalText("SENT");
+        return fakeGatewayToolCall("m_tty", "subagent", {
+          request: { action: "message", agent: "term", message: "Start cat tty and interact twice." },
+        });
+      });
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        client.setPermissionOption("allow_once");
+
+        const run = await runPrompt(client, "Delegate tty interact.", 15_000);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const permissions = run.messages.filter((m: any) => m.method === "session/request_permission");
+        expect(permissions.map((p: any) => p.params.toolCall.toolCallId)).toEqual([
+          "subagent:term:tty_run",
+          "subagent:term:tty_int1",
+        ]);
+        expect(childStep).toBe(5);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "ACP gives a resumed subagent the prompt of its session's workspace, though fx acp started elsewhere",
     async () => {
       const root = createIsolatedRoot("fx-acp-session-profile-resume-");
