@@ -2238,6 +2238,8 @@ describe("acp: model-independent", () => {
     "ACP answers initialize, session/list, and requests it rejects before the model catalog arrives, and session/new waits for it",
     async () => {
       const root = createIsolatedRoot("fx-acp-catalog-late-");
+      const tracePath = join(root.root, "trace.log");
+      const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
       let releaseCatalog = () => {};
       const catalogReleased = new Promise<void>((resolve) => { releaseCatalog = resolve; });
       const gateway = startDynamicFakeGateway(_raw => finalText("ACP_LATE_CATALOG_OK"), {
@@ -2250,7 +2252,10 @@ describe("acp: model-independent", () => {
         }]),
       });
       try {
-        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway" },
+        });
         // The catalog is held, so a reply that waits for it times out here.
         await client.request("initialize", { protocolVersion: 1 }, 1, 1_000);
         await waitForCondition("the catalog request", () => gateway.modelRequests.length === 1);
@@ -2261,12 +2266,12 @@ describe("acp: model-independent", () => {
         expect(badNew.error.message).toBe("systemPromptMode requires systemPrompt");
         const badLoad = await client.request("session/load", { sessionId: "missing-session", cwd: root.workspace, mcpServers: [] }, 5, 1_000) as any;
         expect(badLoad.error).toBeDefined();
+        expect(trace()).not.toContain("model catalog first load wait started");
 
         let repliedAt = 0;
         const created = (client.request("session/new", { mcpServers: [] }, 3) as Promise<any>)
           .then((reply) => { repliedAt = Date.now(); return reply; });
-        // Paces the release: a reply that does not wait comes well within it.
-        await Bun.sleep(200);
+        await waitForCondition("session/new to wait for the catalog", () => trace().includes("model catalog first load wait started"));
         const releasedAt = Date.now();
         releaseCatalog();
         const reply = await created;
@@ -2334,12 +2339,11 @@ describe("acp: model-independent", () => {
       try {
         client = await AcpClient.create({
           cwd: root.workspace,
-          env: { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "token_pass" },
+          env: { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "token_pass,gateway" },
         });
         await client.request("initialize", { protocolVersion: 1 }, 1, 1_000);
         const created = client.request("session/new", { mcpServers: [] }, 2) as Promise<any>;
-        // Paces the release, so session/new is read before the catalog lands.
-        await Bun.sleep(100);
+        await waitForCondition("session/new to wait for the catalog", () => trace().includes("model catalog first load wait started"));
         const releasedAt = Date.now();
         releaseCatalog();
         const model = (await created).result.configOptions.find((option: any) => option.id === "model");
@@ -2366,8 +2370,12 @@ describe("acp: model-independent", () => {
     "ACP checks --effort against the model catalog, which arrives after initialize starts",
     async () => {
       const root = createIsolatedRoot("fx-acp-catalog-effort-flag-");
+      const tracePath = join(root.root, "trace.log");
+      const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      let releaseCatalog = () => {};
+      const catalogReleased = new Promise<void>((resolve) => { releaseCatalog = resolve; });
       const gateway = startDynamicFakeGateway(_raw => finalText("ACP_EFFORT_FLAG_OK"), {
-        models: () => Bun.sleep(150).then(() => [{
+        models: () => catalogReleased.then(() => [{
           id: FAKE_GATEWAY_MODEL,
           type: "language",
           tags: ["tool-use"],
@@ -2375,12 +2383,22 @@ describe("acp: model-independent", () => {
         }]),
       });
       try {
-        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway), args: ["acp", "--effort", "xhigh"] });
-        const reply = await client.request("initialize", { protocolVersion: 1 }, 1) as any;
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway" },
+          args: ["acp", "--effort", "xhigh"],
+        });
+        const replied = client.request("initialize", { protocolVersion: 1 }, 1) as Promise<any>;
+        // The effort is checked against the model, so `initialize` waits for
+        // the catalog's first load.
+        await waitForCondition("--effort to wait for the catalog", () => trace().includes("model catalog first load wait started"));
+        releaseCatalog();
+        const reply = await replied;
         expect(reply.error.message).toBe(`Reasoning effort "xhigh" is not available for model "${FAKE_GATEWAY_MODEL}" (available: low, high)`);
         expect(gateway.modelRequests.length).toBe(1);
         expect(client.stderr).toBe("");
       } finally {
+        releaseCatalog();
         await client?.close();
         client = undefined;
         gateway.stop();

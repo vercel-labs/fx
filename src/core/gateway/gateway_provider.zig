@@ -382,6 +382,7 @@ pub const CapabilityResolver = struct {
             self.pending_load = started;
             break :started started;
         };
+        if (!load.finished.load(.acquire)) debug_trace.logf("gateway", "model catalog {s} wait started", .{kind});
         while (!load.finished.load(.acquire)) {
             if (input.cancel_flag) |flag| {
                 if (flag.load(.seq_cst)) return error.Cancelled;
