@@ -1764,7 +1764,8 @@ fn loadProfileSettingsFromPaths(alloc: Allocator, paths: Paths) !Settings {
 
         try mergeProfileSettingsFromValue(&settings, alloc, parsed.value, paths.workspace_root);
     }
-    try resolve_provider_selection(&settings);
+    // Callers read only the sandbox keys, so the provider is left unbound: binding
+    // it needs the mods' connections, and a failed bind must not refuse remote runs.
     return settings;
 }
 
@@ -3738,6 +3739,26 @@ test "loadProfileSettings ignores malformed .fx.json and merges profile workspac
     try std.testing.expectEqual(true, from_fx_home.experimental_sandbox_execution.?);
     try std.testing.expectEqualStrings("ws-team", from_fx_home.sandbox_team.?);
     try std.testing.expectEqualStrings("top-project", from_fx_home.sandbox_project.?);
+}
+
+test "loadProfileSettings reads the sandbox keys when the profile's provider comes from a mod" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    // `my-connection` has no definition in settings.json, as when a mod installs it.
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"provider\":\"my-connection\",\"sandbox_team\":\"acme\"}");
+
+    const fx_home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx");
+    defer alloc.free(fx_home);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+
+    var settings = try loadProfileSettingsFromFxHome(alloc, fx_home, workspace_root);
+    defer settings.deinit(alloc);
+    try std.testing.expectEqualStrings("acme", settings.sandbox_team.?);
 }
 
 test "old renamed groups are not read; status_line and sound are" {
