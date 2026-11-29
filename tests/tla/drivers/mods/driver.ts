@@ -73,7 +73,7 @@ const options = {
 
 const REQUIRED_STORE_ACTIONS = ["Start", "TakeLock", "CopyStart", "CopyDone", "Switch", "Collect", "Crash", "Load"];
 const REQUIRED_USE_ACTIONS = ["Install", "Remove", "Cleanup", "Start", "Resolve", "Lock", "Check", "StartUse", "EndUse", "Reload", "Exit"];
-const REQUIRED_SERVE_ACTIONS = ["Install", "Remove", "Cleanup", "Start", "Reload", "StartServer", "StopServer", "RetireDone", "Exit", "Crash", "DyingDone"];
+const REQUIRED_SERVE_ACTIONS = ["Install", "Remove", "Cleanup", "OrphanSweep", "Start", "Reload", "StartServer", "StopServer", "RetireDone", "Exit", "Crash", "DyingDone"];
 
 const STORE_MUTANTS: Mutant[] = [
   {
@@ -153,6 +153,39 @@ const SERVE_MUTANTS: Mutant[] = [
       file: "runtime",
       target: "                if (hv.slots > 0) hv.slots -= 1;",
       planted: "                hv.slots = 0;",
+    }],
+  },
+  {
+    name: "skips cleanup when a retired slot drains",
+    patches: [{
+      file: "runtime",
+      target:
+        "            if (pt.findHeld(st.mod_name, &st.token)) |hv| {\n" +
+        "                if (hv.slots > 0) hv.slots -= 1;\n" +
+        "            }\n" +
+        "            pt.sweepUnused(gpa, true);",
+      planted:
+        "            if (pt.findHeld(st.mod_name, &st.token)) |hv| {\n" +
+        "                if (hv.slots > 0) hv.slots -= 1;\n" +
+        "            }\n" +
+        "            pt.sweepUnused(gpa, false);",
+    }],
+  },
+  {
+    name: "does not sweep uninstalled mods during orphan cleanup",
+    patches: [{
+      file: "store",
+      target:
+        "    for (candidates.items) |mod_name| {\n" +
+        "        // Best-effort sweep: a concurrent reader or lock holder keeps the folder.\n" +
+        "        _ = collect(store, mod_name) catch {};\n" +
+        "    }",
+      planted:
+        "    if (false) {\n" +
+        "        for (candidates.items) |mod_name| {\n" +
+        "            _ = collect(store, mod_name) catch {};\n" +
+        "        }\n" +
+        "    }",
     }],
   },
 ];
@@ -1180,7 +1213,9 @@ type CuratedServeScenario =
   | "release_on_first_exit"
   | "mixed_v1_v2"
   | "crash_then_cleanup"
-  | "unused_versions_go";
+  | "unused_versions_go"
+  | "remove_while_serving"
+  | "orphan_sweep_after_crash";
 
 function readServeEvents(logPath: string): ServeServerEvent[] {
   if (!existsSync(logPath)) return [];
@@ -1300,17 +1335,22 @@ function buildServeLab(
   copyFileSync(labServeSource, join(stageSrc, "lab_serve_root.zig"));
 
   if (patches.length > 0) {
-    const rtPath = join(stageSrc, "core", "mcp_host", "runtime.zig");
-    let rtSrc = readFileSync(rtPath, "utf8");
     for (const patch of patches) {
-      if (patch.file !== "runtime") continue;
-      if (!rtSrc.includes(patch.target)) {
-        console.log(`self-check: target missing in runtime.zig for "${name}": ${patch.target}`);
+      const rel = patch.file === "runtime"
+        ? join("core", "mcp_host", "runtime.zig")
+        : patch.file === "store"
+          ? join("core", "mods", "store.zig")
+          : null;
+      if (!rel) continue;
+      const targetPath = join(stageSrc, rel);
+      let fileSrc = readFileSync(targetPath, "utf8");
+      if (!fileSrc.includes(patch.target)) {
+        console.log(`self-check: target missing in ${rel} for "${name}": ${patch.target}`);
         return null;
       }
-      rtSrc = rtSrc.replaceAll(patch.target, patch.planted);
+      fileSrc = fileSrc.replaceAll(patch.target, patch.planted);
+      writeFileSync(targetPath, fileSrc);
     }
-    writeFileSync(rtPath, rtSrc);
   }
 
   const targetsJson = JSON.parse(readFileSync(join(REPO_ROOT, "tests", "fuzz", "targets.json"), "utf8")) as {
@@ -1655,6 +1695,9 @@ async function runOneServeWalk(
           if (err) return `serve walk ${walkIndex} ${where}: ${err}`;
           break;
         }
+        case "OrphanSweep": {
+          break;
+        }
         case "Start": {
           const r = changedServeReader(from, to, (i) => !from.up[i] && to.up[i]);
           const proc = new LineProc([labBin, "reader", root, "m", "--no-cleanup"], labEnv);
@@ -1820,6 +1863,8 @@ function curateServeScenarios(): CuratedServeScenario[] {
     "mixed_v1_v2",
     "crash_then_cleanup",
     "unused_versions_go",
+    "remove_while_serving",
+    "orphan_sweep_after_crash",
   ];
 }
 
@@ -1841,6 +1886,33 @@ async function runCuratedServeScenario(
   const changer = new LineProc([labBin, "changer", root, "m"], labEnv);
   const readers: LineProc[] = [];
 
+  try {
+    return await runCuratedServeScenarioInner(labBin, scenario, scratchBase, root, sourcesDir, controlDir, logPath, sources, twoServerV1, twoServerV2, labEnv, changer, readers);
+  } catch (err) {
+    return `${scenario}: ${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    await changer.killAndWait();
+    for (const r of readers) await r.killAndWait();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function runCuratedServeScenarioInner(
+  labBin: string,
+  scenario: CuratedServeScenario,
+  scratchBase: string,
+  root: string,
+  sourcesDir: string,
+  controlDir: string,
+  logPath: string,
+  sources: string[],
+  twoServerV1: string,
+  twoServerV2: string,
+  labEnv: Record<string, string>,
+  changer: LineProc,
+  readers: LineProc[],
+): Promise<string | null> {
+  void scratchBase;
   const probePinBusy = async (v: number): Promise<boolean> => {
     const res = await runChangerCmdRaw(changer, `probe-pin ${tokenOf(v)}`);
     if (res === "pin busy") return true;
@@ -1848,14 +1920,14 @@ async function runCuratedServeScenario(
     throw new Error(`unexpected probe-pin response: ${JSON.stringify(res)}`);
   };
 
-  try {
+  {
     if ((await changer.readLine()) !== "ready") return `${scenario}: changer did not print ready`;
     const isTwoServer = scenario === "release_on_first_exit" || scenario === "mixed_v1_v2";
     const installSrc = isTwoServer ? twoServerV1 : sources[0];
     const err1 = await runChangerCmd(changer, `install ${installSrc} ${tokenOf(1)}`);
     if (err1) return `${scenario}: init install failed: ${err1}`;
 
-    const cleanupFlag = scenario === "unused_versions_go" ? "--cleanup" : "--no-cleanup";
+    const cleanupFlag = (scenario === "unused_versions_go" || scenario === "remove_while_serving") ? "--cleanup" : "--no-cleanup";
     const reader = new LineProc([labBin, "reader", root, "m", cleanupFlag], labEnv);
     readers.push(reader);
     if ((await reader.readLine(10_000)) !== "ready") return `${scenario}: reader not ready`;
@@ -1937,10 +2009,34 @@ async function runCuratedServeScenario(
     const v1Start = await waitForServeCondition("srv-v1 call_start", () =>
       readServeEvents(logPath).find((e) => e.ev === "call_start" && e.name === "srv-v1"), 5_000);
 
-    const err2 = await runChangerCmd(changer, `install ${sources[1]} ${tokenOf(2)}`);
-    if (err2) return `${scenario}: install v2 failed: ${err2}`;
-    reader.sendText("reload\n");
-    if ((await reader.readLine(10_000)) !== `reloaded ${tokenOf(2)}`) return `${scenario}: reload v2 failed`;
+    if (scenario === "remove_while_serving" || scenario === "orphan_sweep_after_crash") {
+      const rmErr = await runChangerCmd(changer, "remove");
+      if (rmErr) return `${scenario}: remove failed: ${rmErr}`;
+      if (!inspectDisk(root).present.includes(1)) return `${scenario}: v1 deleted while server still runs`;
+      if (!(await probePinBusy(1))) return `${scenario}: pin v1 dropped on remove while server still runs`;
+
+      if (scenario === "orphan_sweep_after_crash") {
+        await reader.killAndWait();
+        if (await probePinBusy(1)) return `${scenario}: pin v1 stayed held after reader SIGKILL`;
+        const sweepErr = await runChangerCmd(changer, "collect-uninstalled");
+        if (sweepErr) return `${scenario}: collect-uninstalled failed: ${sweepErr}`;
+        if (inspectDisk(root).present.includes(1)) return `${scenario}: v1 remained after collect-uninstalled`;
+        const pinsDir = join(root, ".locks", "pins");
+        if (existsSync(pinsDir) && readdirSync(pinsDir).some((name) => name === `m-${tokenOf(1)}`)) {
+          return `${scenario}: pin file m-${tokenOf(1)} stayed after collect-uninstalled`;
+        }
+        await waitForServeCondition("dying srv-v1 killed by helper", () => !pidAlive(v1Start.pid), 4_500);
+        return null;
+      }
+
+      reader.sendText("reload\n");
+      if ((await reader.readLine(10_000)) !== "reloaded none") return `${scenario}: reload none failed`;
+    } else {
+      const err2 = await runChangerCmd(changer, `install ${sources[1]} ${tokenOf(2)}`);
+      if (err2) return `${scenario}: install v2 failed: ${err2}`;
+      reader.sendText("reload\n");
+      if ((await reader.readLine(10_000)) !== `reloaded ${tokenOf(2)}`) return `${scenario}: reload v2 failed`;
+    }
 
     if (scenario === "crash_then_cleanup") {
       // Crash path: SIGKILL drops reader pins in the OS kernel; process.zig helper kills dying server within 2 s.
@@ -1973,8 +2069,9 @@ async function runCuratedServeScenario(
     if ((await reader.readLine(10_000)) !== "swept") return `${scenario}: final sweep failed`;
     await waitForServeCondition("pin v1 release", async () => !(await probePinBusy(1)), 2_000);
 
-    if (scenario === "unused_versions_go") {
-      await waitForServeCondition("detached cleanup removes v1", () => !inspectDisk(root).present.includes(1), 5_000);
+    if (scenario === "unused_versions_go" || scenario === "remove_while_serving") {
+      const pinFile = join(root, ".locks", "pins", `m-${tokenOf(1)}`);
+      await waitForServeCondition("detached cleanup removes v1", () => !inspectDisk(root).present.includes(1) && !existsSync(pinFile), 5_000);
     } else {
       const cleanupDone = await runChangerCmd(changer, `cleanup-version ${tokenOf(1)}`);
       if (cleanupDone) return `${scenario}: cleanup failed: ${cleanupDone}`;
@@ -1984,10 +2081,6 @@ async function runCuratedServeScenario(
     const exitCode = await reader.proc.exited;
     if (exitCode !== 0) return `${scenario}: reader exited ${exitCode}`;
     return null;
-  } finally {
-    await changer.killAndWait();
-    for (const r of readers) await r.killAndWait();
-    rmSync(root, { recursive: true, force: true });
   }
 }
 

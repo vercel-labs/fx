@@ -50,7 +50,10 @@ ModUse mods-use-mutant-no-check UseFindsFiles
 ModUse mods-use-mutant-keeps-old-pin temporal
 ModUse mods-use-mutant-no-reload temporal
 ModServe mods-serve -
+ModServe mods-serve-current temporal
 ModServe mods-serve-crash-window DyingFindsFiles
+ModServe mods-serve-mutant-no-collect-on-remove temporal
+ModServe mods-serve-mutant-no-orphan-sweep temporal
 ModServe mods-serve-mutant-release-on-reload ServersFindFiles
 ModServe mods-serve-mutant-release-on-first-exit ServersFindFiles
 ModServe mods-serve-mutant-outlives-reader ServersFindFiles

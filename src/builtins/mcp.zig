@@ -262,7 +262,36 @@ pub fn loadHost(
     defer inherited.deinit();
     try composeHostConfigs(alloc, &loaded, &.{}, &inherited);
     // A host with no servers still carries the notes saying why.
-    if (loaded.configs.items.len == 0 and loaded.diagnostics.items.len == 0) return null;
+    if (loaded.configs.items.len == 0 and loaded.diagnostics.items.len == 0) {
+        if (extras.reuse) |h| {
+            // Drop a replaced host's mod-version pins with normal cleanup before
+            // `replaceHost(null)` destroys it (`tests/tla/mods/ModServe.tla` RemovedVersionsGo).
+            var cloned_pins: if (build_options.libfx) struct {} else ?mods_mod.ModPins = if (build_options.libfx) .{} else null;
+            defer if (comptime !build_options.libfx) if (cloned_pins) |*p| p.deinit(h.gpa);
+            const copied_ok = if (comptime !build_options.libfx) blk: {
+                if (loaded.mod_pins) |*p| cloned_pins = p.clone(h.gpa, mods_mod.realModPinsOps()) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        debug_trace.logf("mcp", "MCP host empty reload skipped err={s} reason=mod pins not copied", .{@errorName(err)});
+                        break :blk false;
+                    },
+                };
+                break :blk true;
+            } else true;
+            if (copied_ok) {
+                h.reloadWithPins(
+                    &.{},
+                    &inherited,
+                    &.{},
+                    if (build_options.libfx) .{} else if (cloned_pins != null) &cloned_pins.? else null,
+                    if (build_options.libfx) .{} else loaded.mods_root,
+                ) catch |err| {
+                    debug_trace.logf("mcp", "MCP host empty reload skipped err={s}", .{@errorName(err)});
+                };
+            }
+        }
+        return null;
+    }
     if (extras.reuse) |h| reuse: {
         // Only the servers whose config changed restart. The host owns the
         // notes either way.
@@ -1606,4 +1635,78 @@ test "a broken mod MCP manifest in the store skips only that mod and keeps profi
     try std.testing.expectEqual(@as(usize, 2), loaded.configs.items.len);
     try std.testing.expectEqualStrings("prof_srv", loaded.configs.items[0].name);
     try std.testing.expectEqualStrings("goodsrv", loaded.configs.items[1].name);
+}
+
+test "loadHost reuse when last mod server is removed clears pins so host stop collects the version" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "home/.fx/mods");
+    try tmp.dir.createDirPath(io, "workspace");
+    try tmp.dir.createDirPath(io, "src-alpha");
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const mods_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/mods");
+    defer alloc.free(mods_dir);
+    const alpha_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-alpha");
+    defer alloc.free(alpha_src);
+
+    var home_guard = try TestHome.install(alloc, home);
+    defer home_guard.deinit();
+
+    const server_body = "const rl = require('readline').createInterface({ input: process.stdin });\n" ++
+        "rl.on('line', (line) => { const m = JSON.parse(line); if (m.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-11-25', capabilities: { tools: {} }, serverInfo: { name: 'a', version: '1' } } }) + '\\n'); else if (m.method === 'tools/list') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { tools: [] } }) + '\\n'); });\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "src-alpha/srv.js", .data = server_body });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src-alpha/mod.json",
+        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"modsrv\":{\"command\":[\"node\",\"srv.js\"]}}}",
+    });
+
+    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "alpha", alpha_src));
+
+    const store_path = try std.Io.Dir.path.join(alloc, &.{ mods_dir, ".store" });
+    defer alloc.free(store_path);
+    const pins_path = try std.Io.Dir.path.join(alloc, &.{ mods_dir, ".locks", "pins" });
+    defer alloc.free(pins_path);
+
+    const h = (try loadHost(alloc, workspace, @import("tools.zig").registry, .{})) orelse return error.TestExpectedNonNull;
+    // Start the stdio server so its slot holds a pin on v1.
+    var tools_arena = std.heap.ArenaAllocator.init(alloc);
+    defer tools_arena.deinit();
+    _ = try h.runtime.tools(tools_arena.allocator(), "modsrv", null);
+
+    // Remove the mod while its server is running.
+    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.remove(alloc, mods_dir, "alpha"));
+
+    // Reloading with `reuse = h` returns null, retiring the slot and dropping `in_list`
+    // so destroying `h` releases the pin and triggers detached collection.
+    const next = try loadHost(alloc, workspace, @import("tools.zig").registry, .{ .reuse = h });
+    try std.testing.expect(next == null);
+    h.destroy();
+
+    var store_dir = try std.Io.Dir.cwd().openDir(io, store_path, .{ .iterate = true });
+    defer store_dir.close(io);
+    var pins_dir = try std.Io.Dir.cwd().openDir(io, pins_path, .{ .iterate = true });
+    defer pins_dir.close(io);
+
+    var collected = false;
+    for (0..100) |_| {
+        var store_count: usize = 0;
+        var sit = store_dir.iterate();
+        while (try sit.next(io)) |_| store_count += 1;
+        var pin_count: usize = 0;
+        var pit = pins_dir.iterate();
+        while (try pit.next(io)) |_| pin_count += 1;
+        if (store_count == 0 and pin_count == 0) {
+            collected = true;
+            break;
+        }
+        io_mod.sleep(20 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(collected);
 }

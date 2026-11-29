@@ -396,10 +396,15 @@ fn freeNames(alloc: std.mem.Allocator, names: *std.ArrayList([]u8)) void {
 }
 
 /// The second half of `releaseAndCollect`: a best-effort store cleanup of each
-/// named mod. It can wait on another fx's store lock, up to the lock deadline
-/// in `ops`, so a loader on the input or render path runs it on another thread.
-pub fn collectNames(root_path: []const u8, ops: ModPins.Ops, names: []const []u8) void {
+/// named mod plus any unpinned versions of uninstalled mods. It can wait on
+/// another fx's store lock, up to the lock deadline in `ops`, so a loader on the
+/// input or render path runs it on another thread.
+pub fn collectNames(alloc: std.mem.Allocator, root_path: []const u8, ops: ModPins.Ops, names: []const []u8) void {
     collectEach(root_path, ops, names);
+    var sweep_ops = ops.store_ops;
+    sweep_ops.lock_deadline_ms = 0;
+    // A version that is still pinned or locked stays, and the next sweep collects it.
+    store.collectUninstalled(alloc, .{ .root_path = root_path, .ops = sweep_ops }) catch {};
 }
 
 /// Frees the names `releaseForCleanup` returned.
@@ -444,7 +449,7 @@ const CleanupJob = struct {
     }
 
     fn run(job: *CleanupJob) void {
-        collectNames(job.root, job.ops, job.names);
+        collectNames(job.alloc, job.root, job.ops, job.names);
         job.release();
     }
 };
@@ -855,7 +860,49 @@ test "ModPins releaseForCleanup releases at once and leaves the cleanup to colle
     try std.testing.expectEqual(@as(usize, 2), try countEntries(store_sub));
 
     // The cleanup, run elsewhere, deletes the version nothing pins any more.
-    collectNames(root, ops, names);
+    collectNames(alloc, root, ops, names);
+    try std.testing.expectEqual(@as(usize, 1), try countEntries(store_sub));
+}
+
+test "collectNames also sweeps unpinned versions of removed mods" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "mods");
+    const root = try tmp.dir.realPathFileAlloc(io, "mods", alloc);
+    defer alloc.free(root);
+
+    const src_alpha = try writeTestMod(alloc, &tmp, "src_alpha", "alpha", "1.0.0", &.{});
+    defer alloc.free(src_alpha);
+    const src_beta = try writeTestMod(alloc, &tmp, "src_beta", "beta", "1.0.0", &.{});
+    defer alloc.free(src_beta);
+
+    var lock_state: TestLockState = .{};
+    const s = testStore(root, &lock_state);
+    const ops: ModPins.Ops = .{
+        .store_ops = s.ops,
+        .pin_ops = .{ .io = io, .lock_deadline_ms = 20 },
+    };
+    try std.testing.expectEqual(store.Outcome.ok, try store.add(alloc, s, "alpha", src_alpha, null));
+    try std.testing.expectEqual(store.Outcome.ok, try store.add(alloc, s, "beta", src_beta, null));
+
+    var set = try ModPins.load(alloc, root, ops);
+    defer set.deinit(alloc);
+    try std.testing.expectEqual(store.Outcome.ok, try store.remove(alloc, s, "alpha"));
+
+    const store_sub = try std.Io.Dir.path.join(alloc, &.{ root, ".store" });
+    defer alloc.free(store_sub);
+    try std.testing.expectEqual(@as(usize, 2), try countEntries(store_sub));
+
+    // Release pins cleanly, then run `collectNames` naming only `beta` — `alpha` is still swept.
+    var beta_only = [_][]u8{try alloc.dupe(u8, "beta")};
+    defer alloc.free(beta_only[0]);
+    set.deinit(alloc);
+    set = .{ .io = io };
+
+    collectNames(alloc, root, ops, &beta_only);
     try std.testing.expectEqual(@as(usize, 1), try countEntries(store_sub));
 }
 

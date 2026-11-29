@@ -85,15 +85,16 @@ fn probePin(io: std.Io, root_path: []const u8, mod_name: []const u8, token: [pin
 
     var folder_buf: [mods.manifest.max_name_bytes + 1 + pins.token_hex_bytes]u8 = undefined;
     const folder_name = pins.formatVersionFolder(&folder_buf, mod_name, &token);
-    switch (try pins.tryAcquireExclusive(io, pins_dir, folder_name)) {
-        .busy => return true,
-        .acquired => |lf| {
-            var file = lf;
-            file.unlock(io);
-            file.close(io);
-            return false;
-        },
+    var file = pins_dir.openFile(io, folder_name, .{ .mode = .read_write, .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    defer file.close(io);
+    if (try file.tryLock(io, .exclusive)) {
+        file.unlock(io);
+        return false;
     }
+    return true;
 }
 
 fn runChanger(alloc: std.mem.Allocator, io: std.Io, root_path: []const u8, mod_name: []const u8) !void {
@@ -145,6 +146,10 @@ fn runChanger(alloc: std.mem.Allocator, io: std.Io, root_path: []const u8, mod_n
         } else if (std.mem.eql(u8, cmd, "collect")) {
             const s = makeStore(&ctx, io, root_path);
             outcome = try store.collect(s, mod_name);
+        } else if (std.mem.eql(u8, cmd, "collect-uninstalled")) {
+            const s = makeStore(&ctx, io, root_path);
+            try store.collectUninstalled(alloc, s);
+            outcome = .ok;
         } else if (std.mem.eql(u8, cmd, "quit")) {
             break;
         } else {

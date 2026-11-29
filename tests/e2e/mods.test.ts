@@ -1629,6 +1629,60 @@ describe("mod MCP servers", () => {
       f.close();
     }
   }, 90000);
+
+  test.skipIf(!tmuxAvailable())("removing a mod while its server runs collects its version and pin once the server stops", async () => {
+    let phase = 0;
+    const f = fixture(body => {
+      const messages = Array.isArray(body.messages) ? body.messages : [];
+      const toolCount = messages.filter((m: any) => m.role === "tool").length;
+      if (phase === 0) {
+        if (toolCount === 0) return toolCompletion(body.model, "toolbox", { open: "mcp_modsrv_echo" }, "open_1");
+        if (toolCount === 1) return toolCompletion(body.model, "toolbox", { run: "mcp_modsrv_echo", arguments: { text: "go1" } }, "call_1");
+        phase = 1;
+        const lastTool = messages.findLast((m: any) => m.role === "tool")?.content ?? "";
+        return completion(body.model, `GOT1:${lastTool}`);
+      }
+      return completion(body.model, "AFTER_RM");
+    });
+    let session: TmuxSession | null = null;
+    try {
+      f.settings.permission_mode = "full-access";
+      f.save();
+
+      const folder = makeModFolder(
+        f,
+        "alpha",
+        {
+          name: "alpha",
+          version: "1.0.0",
+          mcp: { modsrv: { command: [process.execPath, "bin/server.mjs"] } },
+        },
+        { "bin/server.mjs": modServerFile("V1_MOD_SERVER") },
+      );
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+      const v1Dir = realpathSync(join(modsDir(f), "alpha"));
+      const v1FolderName = v1Dir.split("/").pop()!;
+      const pinFile = join(modsDir(f), ".locks", "pins", v1FolderName);
+
+      session = await openTui(f);
+      await session.waitForComposer(TIMEOUT_MS);
+      await session.sendText("first turn");
+      await session.waitForText("V1_MOD_SERVER", TIMEOUT_MS);
+
+      expect((await fxMod(f, ["rm", "alpha"])).code).toBe(0);
+      expect(existsSync(v1Dir)).toBe(true);
+      expect(existsSync(pinFile)).toBe(true);
+
+      await session.sendText("second turn");
+      await session.waitForText("AFTER_RM", TIMEOUT_MS);
+      await waitForCondition(() => !existsSync(v1Dir) && !existsSync(pinFile), 10_000);
+      expect(existsSync(v1Dir)).toBe(false);
+      expect(existsSync(pinFile)).toBe(false);
+    } finally {
+      if (session) await session.kill();
+      f.close();
+    }
+  }, 90000);
 });
 
 describe("mod MCP servers in the install screen and update question", () => {

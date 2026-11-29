@@ -246,6 +246,83 @@ pub fn collect(store: Store, name: []const u8) !Outcome {
     return .ok;
 }
 
+/// Best-effort cleanup of unpinned version folders and pin files belonging to
+/// mods that have neither an enabled nor a disabled link (`ModServe.tla`
+/// `OrphanSweep`). Each candidate is collected under its own mod lock so a
+/// concurrent `add` of that mod is never touched.
+pub fn collectUninstalled(alloc: std.mem.Allocator, store: Store) !void {
+    const io = store.ops.io;
+    var root_dir = std.Io.Dir.cwd().openDir(io, store.root_path, .{
+        .iterate = false,
+        .follow_symlinks = true,
+    }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+
+    var candidates: std.ArrayList([]u8) = .empty;
+    defer {
+        for (candidates.items) |name| alloc.free(name);
+        candidates.deinit(alloc);
+    }
+
+    {
+        defer root_dir.close(io);
+        var maybe_store: ?std.Io.Dir = root_dir.openDir(io, store_dir_name, .{
+            .iterate = true,
+            .follow_symlinks = false,
+        }) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        defer if (maybe_store) |*s| s.close(io);
+
+        if (maybe_store) |store_dir| {
+            var it = store_dir.iterate();
+            while (try it.next(io)) |entry| {
+                try appendUninstalledCandidate(alloc, root_dir, io, &candidates, entry.name);
+            }
+        }
+    }
+
+    for (candidates.items) |mod_name| {
+        // Best-effort sweep: a concurrent reader or lock holder keeps the folder.
+        _ = collect(store, mod_name) catch {};
+    }
+}
+
+fn appendUninstalledCandidate(
+    alloc: std.mem.Allocator,
+    root_dir: std.Io.Dir,
+    io: std.Io,
+    candidates: *std.ArrayList([]u8),
+    entry_name: []const u8,
+) !void {
+    const mod_name = parseVersionFolderModName(entry_name) orelse return;
+    for (candidates.items) |existing| {
+        if (std.mem.eql(u8, existing, mod_name)) return;
+    }
+    var off_buf: [manifest.max_name_bytes + off_suffix.len]u8 = undefined;
+    const off_name = formatOffName(&off_buf, mod_name);
+    if ((try entryKindNoFollow(root_dir, io, mod_name)) != null) return;
+    if ((try entryKindNoFollow(root_dir, io, off_name)) != null) return;
+    const duped = try alloc.dupe(u8, mod_name);
+    candidates.append(alloc, duped) catch |err| {
+        alloc.free(duped);
+        return err;
+    };
+}
+
+fn parseVersionFolderModName(entry_name: []const u8) ?[]const u8 {
+    if (entry_name.len <= 1 + token_hex_bytes) return null;
+    const sep = entry_name.len - 1 - token_hex_bytes;
+    if (entry_name[sep] != '-') return null;
+    if (!isLowerHex(entry_name[sep + 1 ..])) return null;
+    const mod_name = entry_name[0..sep];
+    if (!manifest.validName(mod_name)) return null;
+    return mod_name;
+}
+
 /// Cleans up one specific unlinked version `<name>-<token_hex>` under the mod's
 /// lock (`ModUse.tla` `Cleanup(v)`).
 pub fn collectVersion(store: Store, name: []const u8, token_hex: *const [token_hex_bytes]u8) !Outcome {
@@ -539,6 +616,26 @@ pub fn list(alloc: std.mem.Allocator, store: Store) !Listing {
 }
 
 fn runChange(
+    alloc: std.mem.Allocator,
+    store: Store,
+    kind: ChangeKind,
+    name: []const u8,
+    source_dir: []const u8,
+    record: ?[]const u8,
+) !Outcome {
+    const outcome = try runChangeLocked(alloc, store, kind, name, source_dir, record);
+    if (outcome == .ok and store.ops.collect_after_switch) {
+        // Sweep unpinned leftovers of removed mods after releasing `name`'s lock
+        // so two mod locks are never held at once.
+        var sweep_store = store;
+        sweep_store.ops.lock_deadline_ms = 0;
+        // The change is done; leftovers a failed sweep leaves go with the next one.
+        collectUninstalled(alloc, sweep_store) catch {};
+    }
+    return outcome;
+}
+
+fn runChangeLocked(
     alloc: std.mem.Allocator,
     store: Store,
     kind: ChangeKind,
@@ -2015,4 +2112,62 @@ test "treeDigest hashes regular files in sorted path order, ignores .git and sou
     // A symlink inside the tree returns null.
     try src_dir.symLink(io, "mod.json", "link.json", .{});
     try std.testing.expect(treeDigest(alloc, io, src) == null);
+}
+
+test "collectUninstalled sweeps unpinned versions of removed mods and keeps live or pinned versions" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try makeTempDirPath(alloc, &tmp, "mods");
+    defer alloc.free(root);
+    const src_alpha = try writeModSource(alloc, &tmp, "alpha", "alpha", "1.0.0");
+    defer alloc.free(src_alpha);
+    const src_beta = try writeModSource(alloc, &tmp, "beta", "beta", "1.0.0");
+    defer alloc.free(src_beta);
+    const src_gamma = try writeModSource(alloc, &tmp, "gamma", "gamma", "1.0.0");
+    defer alloc.free(src_gamma);
+
+    var state: TestLockState = .{};
+    defer state.steps.deinit(alloc);
+    const s = testStore(root, &state);
+
+    try std.testing.expectEqual(Outcome.ok, try add(alloc, s, "alpha", src_alpha, null));
+    try std.testing.expectEqual(Outcome.ok, try add(alloc, s, "beta", src_beta, null));
+    try std.testing.expectEqual(Outcome.ok, try add(alloc, s, "gamma", src_gamma, null));
+
+    // Pin `alpha` while removing it so its version folder and pin file remain.
+    const pin_ops: pins.Ops = .{ .io = io };
+    var alpha_pin = switch (try pins.pin(alloc, root, "alpha", pin_ops)) {
+        .pinned => |p| p,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(Outcome.ok, try remove(alloc, s, "alpha"));
+
+    // Plant an unpinned stray version of a removed mod `delta`.
+    var root_dir = try std.Io.Dir.cwd().openDir(io, root, .{});
+    defer root_dir.close(io);
+    try root_dir.createDirPath(io, ".store/delta-0123456789abcdef");
+
+    // While `alpha` is pinned, `collectUninstalled` deletes `delta` but keeps `alpha`, `beta`, and `gamma`.
+    try collectUninstalled(alloc, s);
+    var store_sub = try root_dir.openDir(io, ".store", .{});
+    defer store_sub.close(io);
+    try std.testing.expect(!try versionFolderExists(store_sub, io, "delta-0123456789abcdef"));
+    const store_path = try std.Io.Dir.path.join(alloc, &.{ root, ".store" });
+    defer alloc.free(store_path);
+    try std.testing.expectEqual(@as(usize, 3), try countEntriesInDir(store_path));
+
+    // Once `alpha`'s pin releases, an unrelated change (`setOn("gamma", false)`) sweeps `alpha` too.
+    alpha_pin.release(alloc, io);
+    try std.testing.expectEqual(Outcome.ok, try setOn(alloc, s, "gamma", false));
+    var alpha_loaded = try load(alloc, s, "alpha");
+    defer alpha_loaded.deinit(alloc);
+    try std.testing.expect(alpha_loaded == .none);
+
+    try std.testing.expectEqual(@as(usize, 2), try countEntriesInDir(store_path));
+    const pins_path = try std.Io.Dir.path.join(alloc, &.{ root, ".locks", "pins" });
+    defer alloc.free(pins_path);
+    try std.testing.expectEqual(@as(usize, 0), try countEntriesInDir(pins_path));
 }
