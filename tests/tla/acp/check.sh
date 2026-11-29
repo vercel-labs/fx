@@ -27,9 +27,10 @@
 #   bun ../drivers/acp/shared_session/check-spec.ts
 #
 # With --ci it also runs every ../drivers/acp/*/driver.ts against
-# zig-out/bin/fx, and every ../drivers/acp/*/*.test.ts with bun test, as CI
-# does; the planted bugs stay local, since they measure the checks, not the
-# code. Name configs to check only those.
+# zig-out/bin/fx, and every ../drivers/acp/*.test.ts and
+# ../drivers/acp/*/*.test.ts with bun test, as CI does; the planted bugs stay
+# local, since they measure the checks, not the code. Name configs to check
+# only those.
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes, and Bun and a
 # built fx for --ci.

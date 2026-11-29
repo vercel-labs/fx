@@ -119,6 +119,24 @@ function onlyFlag(): string | null {
   }
 }
 
+const SURFACES: readonly Surface[] = ["ask", "tui", "catalog", "acp"];
+
+function isSurface(name: string): name is Surface {
+  return (SURFACES as readonly string[]).includes(name);
+}
+
+/// The surfaces --only names, or every surface when --only is absent. A name that is no surface exits before main creates the output folder.
+function onlySurfaces(value: string | null): Surface[] {
+  if (value === null) return [...SURFACES];
+  const names = value.split(",");
+  const unknown = names.filter((name) => !isSurface(name));
+  if (unknown.length > 0) {
+    console.error(`--only ${value} names no surface: ${unknown.join(", ")}. The surfaces are ${SURFACES.join(", ")}.`);
+    process.exit(2);
+  }
+  return names.filter(isSurface);
+}
+
 const options = {
   selfCheck: process.argv.includes("--self-check"),
   base: process.argv.includes("--base"),
@@ -127,7 +145,7 @@ const options = {
   seed: option("--seed", 1),
   jobs: option("--jobs", 4),
   replay: stringOption("--replay"),
-  only: (onlyFlag() ?? "ask,tui,catalog,acp").split(",") as Surface[],
+  only: onlySurfaces(onlyFlag()),
 };
 
 // mulberry32: a small seeded generator, so a failing random schedule replays.

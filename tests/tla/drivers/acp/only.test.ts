@@ -71,6 +71,11 @@ test("--only=<pattern> is refused, even with an empty pattern", () => {
   expect(() => names(["--only="])).toThrow("is not supported");
 });
 
+test("--only and --only=<pattern> together are refused, in either order", () => {
+  expect(() => names(["--only", "d1", "--only=d3"])).toThrow("is not supported");
+  expect(() => names(["--only=d1", "--only", "d3"])).toThrow("is not supported");
+});
+
 test("a second --only is refused, whatever its pattern", () => {
   expect(() => names(["--only", "d1", "--only", "d3"])).toThrow("--only may be given only once");
   expect(() => names(["--only", "d3", "--only", "no-such"])).toThrow("--only may be given only once");

@@ -9,7 +9,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runRefusal } from "../acp/refusal";
+import { runRefusal } from "../lib/refusal";
 
 const driver = join(import.meta.dir, "driver.ts");
 const NEEDS = "--only needs a fixture name";
@@ -40,6 +40,31 @@ for (const [name, args, message] of REFUSALS) {
       expect(run.exit).not.toBe(0);
       expect(run.output).toContain(message);
       expect(reports(out)).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 120_000);
+}
+
+const NEXT_REFUSALS: ReadonlyArray<readonly [string, string]> = [
+  ["an --only that matches no fixture", "nope"],
+  ["an --only that is a regular expression", "("],
+  ["an --only that starts with a dash", "-x"],
+];
+
+for (const [name, only] of NEXT_REFUSALS) {
+  test(`driver.ts --next refuses ${name} before it writes a report or starts fx`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "fx-runner-driver-"));
+    try {
+      const started = join(root, "started.log");
+      const stub = join(root, "fx");
+      writeFileSync(stub, `#!/bin/sh\necho started >> '${started}'\n`, { mode: 0o755 });
+      const out = join(root, "out");
+      const run = await runRefusal(driver, ["--next", "--only", only], { FX_BIN: stub, FX_TLA_OUT: out }, join(root, "driver.log"));
+      expect(run.exit).toBe(2);
+      expect(run.output).toContain(`no fixtures match ${only}`);
+      expect(reports(out)).toEqual([]);
+      expect(existsSync(started)).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
