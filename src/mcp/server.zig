@@ -102,6 +102,8 @@ pub const Options = struct {
     /// Listen for tool list changes once a 2026 server is ready, so the
     /// catalog hears of them. fx turns it on.
     listen_tools: bool = false,
+    /// The host's reading of each listed tool (`tools.Store.judge`).
+    judge: ?tools.Judge = null,
     subscription: subscription.Config = .{},
     timeouts: request.Timeouts = .{},
     /// 2025: how long a new session's requests wait for its listening
@@ -330,7 +332,7 @@ pub const Server = struct {
     table_slots: [64]request.Slot = undefined,
     detector: era.Detector,
     catalog: catalog.Catalog,
-    /// Its `check_headers` is set for each page from the session's era.
+    /// Its `check_headers` is set for each page from the session's era, and its `judge` from `Options.judge`.
     store: tools.Store = .{},
     logicals: [32]Logical = undefined,
     next_handle: Handle = 1,
@@ -423,6 +425,7 @@ pub const Server = struct {
             .client = undefined,
             .proc = undefined,
             .stdio = options.link == .stdio,
+            .store = .{ .judge = options.judge },
             .table = undefined,
             .detector = .init(options.era),
             .catalog = .init(options.catalog),
@@ -476,6 +479,11 @@ pub const Server = struct {
     /// for a server that listed none. A refused newer list leaves it as it was, like the list it describes.
     pub fn droppedTools(r: *const Server) tools.Dropped {
         return r.dropped;
+    }
+
+    /// Whether the first tool list of the server's process is on its way: it is listing, and has no list to serve yet.
+    pub fn listingFirstTools(r: *const Server) bool {
+        return r.catalog.listing and r.catalog.cache == .none;
     }
 
     /// Why fx refused the last list the server answered, in the words of `tools.Refusal` (with the HTTP status
@@ -3001,6 +3009,21 @@ test "what a listing leaves out is counted over every page, and a listing that i
     r.publishStore();
     try std.testing.expectEqual(@as(usize, 1), r.toolList().len());
     try std.testing.expectEqual(@as(u32, 0), r.droppedTools().total());
+}
+
+test "the first tool list is on its way only while the server lists with no list to serve" {
+    var r: Server = undefined;
+    try pageTestServer(&r);
+    defer r.deinit();
+    try std.testing.expect(!r.listingFirstTools());
+    r.catalog.listing = true;
+    try std.testing.expect(r.listingFirstTools());
+    // A later listing serves the list it has meanwhile.
+    r.catalog.cache = .stale;
+    try std.testing.expect(!r.listingFirstTools());
+    r.catalog.cache = .fresh;
+    r.catalog.listing = false;
+    try std.testing.expect(!r.listingFirstTools());
 }
 
 test "a listing that fails drops what its pages left out, and the published count stays" {

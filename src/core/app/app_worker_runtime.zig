@@ -9,6 +9,7 @@ const app_permission_runtime = @import("app_permission_runtime.zig");
 const token_pass_check = @import("token_pass_check.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
+const app_commands = @import("app_commands.zig");
 const personal_shortcut_runtime = @import("personal_shortcut_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const diff_mod = @import("../output/diff.zig");
@@ -27,11 +28,13 @@ const ui_render = @import("../../ui/render.zig");
 const activity_runtime = @import("../output/activity_runtime.zig");
 const worker_status = @import("../output/worker_status.zig");
 const core_input_runtime = @import("../input/runtime.zig");
+const pasted_blocks = @import("../input/pasted_blocks.zig");
 const render_input = @import("../../ui/footer/render_input.zig");
 const interaction_state = @import("../../ui/footer/interaction_state.zig");
 const render_request = @import("../../ui/render_request.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const program_status = @import("../../ui/terminal/program_status.zig");
+const approval_ui = @import("../../ui/footer/approval_ui.zig");
 
 const WorkerEvent = worker_runtime.WorkerEvent;
 const HeadSegmentScan = worker_runtime.HeadSegmentScan;
@@ -66,6 +69,7 @@ fn discardCodeBlock(_: *anyopaque, block: assistant_presentation.CodeBlockPayloa
 }
 
 fn discardThematicRule(_: *anyopaque) !void {}
+fn discardPicker(_: *anyopaque) !void {}
 fn discardAssistantTail(_: *anyopaque, events: []assistant_presentation.Event) !void {
     assistant_presentation.freeEventSlice(std.heap.c_allocator, events);
 }
@@ -96,6 +100,7 @@ pub const WorkerEventHandlers = struct {
     /// false when nothing is pending and the line is written now.
     hold_model_call: *const fn (*anyopaque, types.ModelCallRecord) anyerror!bool = holdNoModelCall,
     open_model_picker: *const fn (*anyopaque) anyerror!void,
+    open_google_api_key_picker: *const fn (*anyopaque) anyerror!void = discardPicker,
     semantic_notice: *const fn (*anyopaque, types.SemanticNotice) anyerror!void,
     credential_refreshed: *const fn (*anyopaque, credentials.Credential) anyerror!void = discardCredentialRefresh,
     command_output: *const fn (*anyopaque, ?types.ToolLifecycleId, command_output_content.Stream, []const u8) anyerror!void,
@@ -424,6 +429,7 @@ pub fn Runtime(comptime App: type) type {
             return switch (event) {
                 .assistant_presentation,
                 .open_model_picker,
+                .open_google_api_key_picker,
                 .semantic_notice,
                 .command_output,
                 .turn_token_update,
@@ -1027,13 +1033,11 @@ pub fn Runtime(comptime App: type) type {
         fn reportProgramStatus(app: *App, agent: *AppAgent, busy: bool, compaction: compaction_activity.Snapshot) void {
             if (offScreen(app, agent)) return;
             app.program_status.noteCompaction(compaction);
+            var message: program_status.MessageBuilder = .{};
             const activity: program_status.Activity = if (agent.approval_prompt.isActive())
-                .{ .blocked = .{
-                    .kind = .permission,
-                    .message = if (agent.approval_prompt.request) |*request| request.view().label else "",
-                } }
+                .{ .blocked = .{ .kind = .permission, .message = permissionMessage(agent, &message) } }
             else if (agent.question_prompt.isActive())
-                .{ .blocked = .{ .kind = .question, .message = activeQuestionText(app, agent) } }
+                .{ .blocked = .{ .kind = .question, .message = questionMessage(agent, &message) } }
             else if (busy or screenSubagentsWorking(app))
                 .working
             else
@@ -1046,10 +1050,20 @@ pub fn Runtime(comptime App: type) type {
             app.writeProgramStatus(report);
         }
 
-        fn activeQuestionText(_: *const App, agent: *const AppAgent) []const u8 {
+        /// The action that waits for approval, with the prompt's choices.
+        fn permissionMessage(agent: *const AppAgent, message: *program_status.MessageBuilder) []const u8 {
+            const owned = if (agent.approval_prompt.request) |*request| request else return "";
+            const request = owned.view();
+            approval_ui.addProgramStatusChoices(request, message);
+            return message.finish(null, request.label);
+        }
+
+        /// The question on screen, with its place in the batch and its choices.
+        fn questionMessage(agent: *const AppAgent, message: *program_status.MessageBuilder) []const u8 {
             const projection = agent.question_prompt.projection() orelse return "";
             const entry = projection.current_entry orelse return "";
-            return entry.question;
+            for (entry.options) |option| message.addChoice(option.label, option.is_freeform_slot);
+            return message.finish(.{ .number = projection.current_index + 1, .count = projection.entry_count }, entry.question);
         }
 
         /// A turn began with `author`'s prompt.
@@ -1096,12 +1110,22 @@ pub fn Runtime(comptime App: type) type {
             syncState(app, agent, event_handlers.tool_lifecycle);
 
             const now_ms = io_mod.milliTimestamp();
-            _ = advanceVisibleAnimation(
+            const advanced = advanceVisibleAnimation(
                 app,
                 agent,
                 event_handlers.tool_lifecycle,
                 now_ms,
             );
+            if (!advanced) _ = advanceLoadingMarkerBlink(app, now_ms);
+        }
+
+        /// Keeps frames coming while the footer shows a loading marker, such
+        /// as a server that connects in `/mcp`, so the marker blinks with or
+        /// without a turn.
+        fn advanceLoadingMarkerBlink(app: *App, now_ms: i64) bool {
+            if (comptime !@hasField(@TypeOf(app.shell), "loading_marker_active")) return false;
+            if (!app.shell.loading_marker_active) return false;
+            return app.shell.render_requests.requestAnimationDue(now_ms);
         }
 
         fn advanceVisibleAnimation(
@@ -1485,6 +1509,15 @@ pub fn Runtime(comptime App: type) type {
                         try handlers.open_model_picker(handlers.ctx);
                         app.shell.render_requests.request(.modal);
                     },
+                    .open_google_api_key_picker => {
+                        if (!try requireAssistantTextDrain(handlers)) {
+                            try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
+                            drain_owns_current = false;
+                            break :events;
+                        }
+                        try handlers.open_google_api_key_picker(handlers.ctx);
+                        app.shell.render_requests.request(.modal);
+                    },
                     .semantic_notice => |notice| {
                         if (!try requireAssistantTextDrain(handlers)) {
                             try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
@@ -1658,34 +1691,79 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                         try handlers.error_text(handlers.ctx, notice);
                     },
-                    .restore_failed_prompt => |prompt| {
-                        // An open `/effort` menu holds only its query in the
-                        // composer; it closes first and gives back the draft
-                        // it set aside, so the rule below sees the real draft.
-                        if (comptime @hasDecl(@TypeOf(app.input_runtime), "cancelEffortMenu")) {
-                            if (app.input_runtime.cancelEffortMenu(app.alloc, "failed_prompt_restored")) {
-                                app.shell.render_requests.request(.footer);
-                            }
-                        }
-                        // Never clobber a draft the user typed while the doomed
-                        // turn was still retrying; only an empty composer gets
-                        // the failed prompt back.
-                        if (app.input_runtime.edit_state.input.items.len == 0) {
-                            try app.input_runtime.textReplacementState().replace(app.alloc, prompt);
-                            app.shell.render_requests.request(.footer);
-                        } else {
-                            debug_trace.logf(
-                                "worker",
-                                "event=restore_failed_prompt_skipped reason=composer_occupied",
-                                .{},
-                            );
-                        }
-                    },
+                    .restore_failed_prompt => |prompt| try restoreFailedPrompt(app, prompt),
                 }
             }
 
             lifecycle_cleanup_attempted = true;
             try handlers.tool_lifecycle.finish_batch(app.alloc);
+        }
+
+        /// Puts a failed prompt back into an empty composer. A draft typed
+        /// while the turn retried stays, and the prompt is not restored.
+        fn restoreFailedPrompt(app: *App, prompt: []const u8) !void {
+            if (giveBackBorrowedComposer(app)) app.shell.render_requests.request(.footer);
+            if (app.input_runtime.edit_state.input.items.len > 0) {
+                debug_trace.logf("worker", "event=restore_failed_prompt_skipped reason=composer_occupied", .{});
+                return;
+            }
+            try app.input_runtime.textReplacementState().replace(app.alloc, prompt);
+            app.shell.render_requests.request(.footer);
+        }
+
+        /// Closes every menu that holds the composer as its query, as Esc
+        /// would, and gives back the draft that `/effort` or the model picker
+        /// set aside, so a failed prompt meets the person's real draft and
+        /// never lands in a menu's query. True when one closed.
+        fn giveBackBorrowedComposer(app: *App) bool {
+            if (comptime !@hasDecl(@TypeOf(app.input_runtime), "cancelEffortMenu")) return false;
+            var closed = app.input_runtime.cancelEffortMenu(app.alloc, "failed_prompt_restored");
+            if (comptime @hasField(@TypeOf(app.input_runtime), "usage_menu")) {
+                if (app.input_runtime.usage_menu.active) closed = true;
+                app_commands.Handlers(App).closeUsageMenu(app, "failed_prompt_restored");
+            }
+            var query_menu: ?[]const u8 = null;
+            if (app.input_runtime.help_menu.active) {
+                app.input_runtime.help_menu.close();
+                query_menu = "help";
+            }
+            if (app.input_runtime.settings_menu.active) {
+                app.input_runtime.settings_menu.close();
+                query_menu = "settings";
+            }
+            if (comptime @hasField(App, "model_cache")) {
+                if (app.model_cache.menu.active) {
+                    app.model_cache.closeMenu();
+                    query_menu = "model";
+                }
+            }
+            if (comptime @hasDecl(App, "mcpHostMenuKey")) {
+                if (app.mcp.hostMenuActive()) {
+                    app.mcp.closeHostMenu();
+                    query_menu = "mcp";
+                }
+            }
+            if (comptime @hasField(App, "skills")) {
+                if (app.skills.menu.active and !app.skills.menu.origin.isMention()) {
+                    app.skills.closeMenu();
+                    query_menu = "skills";
+                }
+            }
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                const agent = agents.screenAgentOf(app);
+                if (agent.session_persistence.session_picker.active) {
+                    app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, agent);
+                    query_menu = "sessions";
+                }
+            }
+            if (query_menu) |menu| {
+                debug_trace.logf("input", "menu closed and its query cleared reason=failed_prompt_restored menu={s} query_bytes={d}", .{ menu, app.input_runtime.edit_state.input.items.len });
+                app.input_runtime.inputResetState().clearCurrent(app.alloc);
+                pasted_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
+                closed = true;
+            }
+            if (app.input_runtime.restoreShortcutModelPickerDraft(app.alloc)) closed = true;
+            return closed;
         }
 
         /// Replaces what the TUI showed of an answer attempt that restarts:
@@ -2212,16 +2290,30 @@ const FakeApprovalPrompt = struct {
     }
 };
 
+const question_prompt = @import("../agent/question_prompt.zig");
+
 const FakeQuestionPrompt = struct {
     active: bool = false,
     activate_on_sync: bool = true,
     sync_count: usize = 0,
     clear_count: usize = 0,
     question: []const u8 = "",
+    options: []const question_prompt.OwnedQuestionOption = &.{},
+    entry_count: usize = 1,
 
-    fn projection(self: *const FakeQuestionPrompt) ?struct { current_entry: ?struct { question: []const u8 } } {
+    fn projection(self: *const FakeQuestionPrompt) ?question_prompt.Projection {
         if (!self.active) return null;
-        return .{ .current_entry = .{ .question = self.question } };
+        return .{
+            .current_entry = .{
+                .question = self.question,
+                .options = self.options,
+                .choice_index = 0,
+                .freeform_buffer = "",
+                .freeform_cursor = 0,
+            },
+            .current_index = 0,
+            .entry_count = self.entry_count,
+        };
     }
 
     fn syncFrom(self: *FakeQuestionPrompt, alloc: std.mem.Allocator, entries: anytype) !void {
@@ -2254,6 +2346,7 @@ const FakeCommandOutputDisplay = struct {
 const FakeShell = struct {
     command_output_display: FakeCommandOutputDisplay = .{},
     shimmer_active: bool = false,
+    loading_marker_active: bool = false,
     native_history_active: bool = false,
     render_requests: render_request.RenderRequestState = .{},
     lifecycle: transcript_runtime.TranscriptRuntime = .{
@@ -2595,15 +2688,22 @@ test "core.app_worker_runtime program status follows decision prompts to the tur
     try tickNoop(&app);
     try expectProgramStatusReports(
         &app,
-        "\x1b]7501;state=blocked:kind=permission:app=fx:msg=c2hlbGwucnVuIGdpdCBwdXNo\x1b\\",
+        // shell.run git push [1] Yes [2] Yes, and don't ask again for this exact command [3] No
+        "\x1b]7501;state=blocked:kind=permission:app=fx:msg=c2hlbGwucnVuIGdpdCBwdXNoIFsxXSBZZXMgWzJdIFllcywgYW5kIGRvbid0IGFzayBhZ2FpbiBmb3IgdGhpcyBleGFjdCBjb21tYW5kIFszXSBObw==\x1b\\",
     );
 
     app.agent().worker.pending_permission_request = null;
     app.agent().worker.pending_question = true;
     app.agent().question_prompt.question = "Which branch?";
+    app.agent().question_prompt.options = &.{
+        .{ .label = "main" },
+        .{ .label = question_prompt.freeform_option_label, .is_freeform_slot = true },
+    };
+    app.agent().question_prompt.entry_count = 2;
     try app.agent().worker.pushEvent(std.heap.c_allocator, .question_requested);
     try tickNoop(&app);
-    try expectProgramStatusReports(&app, "\x1b]7501;state=blocked:kind=question:app=fx:msg=V2hpY2ggYnJhbmNoPw==\x1b\\");
+    // Q1 of 2: Which branch? [1] main [2] Other (free text)
+    try expectProgramStatusReports(&app, "\x1b]7501;state=blocked:kind=question:app=fx:msg=UTEgb2YgMjogV2hpY2ggYnJhbmNoPyBbMV0gbWFpbiBbMl0gT3RoZXIgKGZyZWUgdGV4dCk=\x1b\\");
 
     app.agent().worker.pending_question = false;
     try tickNoop(&app);
@@ -2660,7 +2760,7 @@ test "core.app_worker_runtime program status follows decision prompts to the tur
     try tickNoop(&app);
     try expectProgramStatusReports(
         &app,
-        "\x1b]7501;state=blocked:kind=permission:app=fx:msg=UmVtZW1iZXIgYWxsb3cgZm9yIHRoaXMgc2F2ZWQgc2Vzc2lvbg==\x1b\\" ++
+        "\x1b]7501;state=blocked:kind=permission:app=fx:msg=UmVtZW1iZXIgYWxsb3cgZm9yIHRoaXMgc2F2ZWQgc2Vzc2lvbiBbMV0gWWVzIFsyXSBZZXMsIGFuZCBkb24ndCBhc2sgYWdhaW4gZm9yIHRoaXMgcmVxdWVzdCBbM10gTm8=\x1b\\" ++
             "\x1b]7501;state=idle:app=fx\x1b\\",
     );
 }
@@ -3093,6 +3193,49 @@ test "core.app_worker_runtime assistant chunk trace is metadata only" {
     try std.testing.expect(std.mem.find(u8, trace, secret) == null);
 }
 
+test "core.app_worker_runtime a failed prompt that closes the /effort menu over a draft redraws the footer and keeps the draft" {
+    const alloc = std.testing.allocator;
+    var app = FakeApp.init(alloc);
+    defer app.deinit();
+    try app.input_runtime.textReplacementState().replace(alloc, "my draft");
+    const levels = [_]types.ReasoningEffort{types.ReasoningEffort.literal("low")};
+    try app.input_runtime.openEffortMenu(alloc, "test/model", .{ .reasoning_efforts = .fromSlice(&levels) }, .auto);
+    try app.input_runtime.textReplacementState().replace(alloc, "l");
+    app.shell.render_requests = .{};
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("failed prompt") });
+
+    try tickNoop(&app);
+
+    try std.testing.expect(!app.input_runtime.effort_menu.active);
+    try std.testing.expectEqualStrings("my draft", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+}
+
+test "core.app_worker_runtime a failed prompt closes the help and settings menus instead of filling their query" {
+    const alloc = std.testing.allocator;
+    const Menu = enum { help, settings };
+    for ([_]Menu{ .help, .settings }) |menu| {
+        for ([_][]const u8{ "", "mod" }) |query| {
+            var app = FakeApp.init(alloc);
+            defer app.deinit();
+            switch (menu) {
+                .help => app.input_runtime.help_menu.open(),
+                .settings => app.input_runtime.settings_menu.open(),
+            }
+            try app.input_runtime.textReplacementState().replace(alloc, query);
+            app.shell.render_requests = .{};
+            try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("failed prompt") });
+
+            try tickNoop(&app);
+
+            try std.testing.expect(!app.input_runtime.help_menu.active);
+            try std.testing.expect(!app.input_runtime.settings_menu.active);
+            try std.testing.expectEqualStrings("failed prompt", app.input_runtime.edit_state.input.items);
+            try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+        }
+    }
+}
+
 test "core.app_worker_runtime applies turn token input as absolute set" {
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
@@ -3269,6 +3412,24 @@ test "core.app_worker_runtime ticks animation for completed assistant presentati
     app.agent().question_prompt.active = false;
     app.agent().approval_prompt.force_active = true;
     app.shell.render_requests.animation_next_deadline_ms = 1;
+    try tickNoop(&app);
+    try std.testing.expect(!app.shell.render_requests.hasReason(.animation));
+}
+
+test "core.app_worker_runtime keeps frames coming for a footer loading marker while idle, and stops when it goes" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+
+    // A server loads in `/mcp`: no turn, no activity row, only the marker.
+    app.shell.loading_marker_active = true;
+    app.shell.render_requests.animation_visible = true;
+    app.shell.render_requests.animation_next_deadline_ms = 1;
+    try tickNoop(&app);
+    try std.testing.expect(app.shell.render_requests.hasReason(.animation));
+
+    // Everything loaded: the next frame showed no marker, so no more frames.
+    app.shell.loading_marker_active = false;
+    app.shell.render_requests = .{ .animation_visible = true, .animation_next_deadline_ms = 1 };
     try tickNoop(&app);
     try std.testing.expect(!app.shell.render_requests.hasReason(.animation));
 }
@@ -6513,4 +6674,68 @@ test "a flush that fails is logged once, keeps the finished turn, and is not tri
     defer alloc.free(trace);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "commit gate flush failed err=BrokenPipe"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "commit gate flushes the pacer behind a prompt for held mail"));
+}
+
+test "B1828 U3: restore_failed_prompt closes /usage with empty search and restores prompt" {
+    const alloc = std.testing.allocator;
+    var app = FakeApp.init(alloc);
+    defer app.deinit();
+
+    app.input_runtime.usage_menu.active = true;
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("fix the bug") });
+    try tickNoop(&app);
+
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expectEqualStrings("fix the bug", app.input_runtime.edit_state.input.items);
+}
+
+test "B1828 U4: restore_failed_prompt closes /usage with typed search and restores prompt" {
+    const alloc = std.testing.allocator;
+    var app = FakeApp.init(alloc);
+    defer app.deinit();
+
+    app.input_runtime.usage_menu.active = true;
+    try app.input_runtime.textReplacementState().replace(alloc, "op");
+
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("fix the bug") });
+    try tickNoop(&app);
+
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expectEqualStrings("fix the bug", app.input_runtime.edit_state.input.items);
+}
+
+test "B1828 U5: restore_failed_prompt restores stashed draft over /usage and traces composer_occupied" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "restore-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "worker,input");
+
+    var app = FakeApp.init(alloc);
+    defer app.deinit();
+
+    try app.input_runtime.textReplacementState().replace(alloc, "keep draft");
+    app.input_runtime.stashUsageDraft();
+    app.input_runtime.usage_menu.active = true;
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("fix the bug") });
+    try tickNoop(&app);
+
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expectEqualStrings("keep draft", app.input_runtime.edit_state.input.items);
+
+    debug_trace.shutdown();
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &file, 1024 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "event=restore_failed_prompt_skipped reason=composer_occupied") != null);
 }

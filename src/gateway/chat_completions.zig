@@ -28,7 +28,7 @@ pub fn bundle(definition: *const definitions.Definition) provider_set.Bundle {
     return .{
         // The image fallback asks the connection's own vision model, so it
         // is on only when the settings name one.
-        .capabilities = .{ .vision_fallback = definition.vision_model != null, .vision_model = definition.vision_model },
+        .capabilities = .{ .vision_fallback = definition.vision_model != null, .vision_model = definition.vision_model, .declares_effort_levels = true },
         .title_model = definition.title_model,
         .agent_stream = .{ .context = context, .stream_fn = stream, .build_request_fn = build, .project_replay_fn = replay_projection(definition.protocol) },
         .model_catalog = model_catalog_provider(definition),
@@ -43,6 +43,14 @@ pub fn bundle(definition: *const definitions.Definition) provider_set.Bundle {
 pub fn model_catalog_provider(definition: *const definitions.Definition) catalog.Provider {
     const context: *anyopaque = @ptrCast(@constCast(definition));
     return .{ .context = context, .fetch_fn = fetch_catalog, .lookup_capabilities_fn = lookup_capabilities, .provider_id = bound_identity(definition) };
+}
+
+/// The models the definition declares, with no request of its own: for a
+/// host that owns the network and refuses `fetch_models`. Borrows the
+/// definition, which must outlive the provider.
+pub fn declared_model_catalog_provider(definition: *const definitions.Definition) catalog.Provider {
+    const context: *anyopaque = @ptrCast(@constCast(definition));
+    return .{ .context = context, .fetch_fn = fetch_declared_catalog, .lookup_capabilities_fn = lookup_capabilities, .provider_id = bound_identity(definition) };
 }
 
 fn definition_at(raw: ?*anyopaque) *const definitions.Definition {
@@ -242,6 +250,11 @@ fn fetch_catalog(raw: ?*anyopaque, alloc: Allocator, input: catalog.FetchInput) 
     return .{ .catalog = loaded.entries };
 }
 
+fn fetch_declared_catalog(raw: ?*anyopaque, alloc: Allocator, input: catalog.FetchInput) Allocator.Error!catalog.ProviderResult {
+    if (input.cancel_flag) |flag| if (flag.load(.seq_cst)) return .{ .failure = .{ .category = .cancellation } };
+    return .{ .catalog = try declared_entries(definition_at(raw), alloc) };
+}
+
 const LoadedModels = struct {
     /// Owned entries: the declared models in the settings' order, then
     /// the ones only the server lists, in its order.
@@ -250,16 +263,22 @@ const LoadedModels = struct {
     failure: ?transport.ModelsFailure = null,
 };
 
-/// The declared models, with the server's after them when the settings turn
-/// `fetch_models` on. A model only the server lists takes `model_defaults`.
-/// A failed request leaves the declared models
-/// (`tests/tla/configured_provider/ConfiguredCatalog.tla` FallbackIsDeclared).
-fn load_models(definition: *const definitions.Definition, alloc: Allocator, cancel_flag: ?*std.atomic.Value(bool)) Allocator.Error!LoadedModels {
+fn declared_entries(definition: *const definitions.Definition, alloc: Allocator) Allocator.Error!std.ArrayList(catalog.ModelCatalogEntry) {
     var entries: std.ArrayList(catalog.ModelCatalogEntry) = .empty;
     errdefer catalog.freeModelCatalog(alloc, &entries);
     for (definition.model_metadata) |declared| {
         try append_entry(alloc, &entries, definition.metadata_for(declared.id).?);
     }
+    return entries;
+}
+
+/// The declared models, with the server's after them when the settings turn
+/// `fetch_models` on. A model only the server lists takes `model_defaults`.
+/// A failed request leaves the declared models
+/// (`tests/tla/configured_provider/ConfiguredCatalog.tla` FallbackIsDeclared).
+fn load_models(definition: *const definitions.Definition, alloc: Allocator, cancel_flag: ?*std.atomic.Value(bool)) Allocator.Error!LoadedModels {
+    var entries = try declared_entries(definition, alloc);
+    errdefer catalog.freeModelCatalog(alloc, &entries);
     if (!definition.fetch_models) return .{ .entries = entries };
     var served = try transport.fetchModelIds(alloc, definition, cancel_flag);
     switch (served) {
@@ -314,6 +333,29 @@ test "configured capability lookup matches catalog projection and preserves unkn
     try std.testing.expect(provider.lookupCapabilities("partial").?.context_window == null);
     try std.testing.expect(provider.lookupCapabilities("unknown").?.max_output_tokens == null);
     try model_capabilities.expectCapabilitiesEqualForTest(.{}, provider.lookupCapabilities("missing-fast").?);
+}
+
+test "a declared-only model catalog lists the declared models in order and stops on cancel" {
+    const alloc = std.testing.allocator;
+    var registry = try definitions.Registry.parse_json(alloc,
+        \\{"local":{"protocol":"openai-chat-completions","base_url":"https://models.example/v1","auth":{"type":"none"},"model_metadata":{"first":{"context_window":8192},"second":{"context_window":32768}}}}
+    );
+    defer registry.deinit(alloc);
+    const provider = declared_model_catalog_provider(registry.get("local").?);
+    var listed = try provider.fetch(alloc, .{ .endpoint = "unused" });
+    defer catalog.freeModelCatalog(alloc, &listed.catalog);
+    try std.testing.expectEqual(@as(usize, 2), listed.catalog.items.len);
+    try std.testing.expectEqualStrings("first", listed.catalog.items[0].id);
+    try std.testing.expectEqualStrings("second", listed.catalog.items[1].id);
+
+    var cancel_flag = std.atomic.Value(bool).init(true);
+    var cancelled = try provider.fetch(alloc, .{ .endpoint = "unused", .cancel_flag = &cancel_flag });
+    defer switch (cancelled) {
+        .catalog => |*entries| catalog.freeModelCatalog(alloc, entries),
+        .failure => {},
+    };
+    try std.testing.expect(cancelled == .failure);
+    try std.testing.expectEqual(catalog.FailureCategory.cancellation, cancelled.failure.category);
 }
 
 fn fetch_cli_catalog(raw: ?*anyopaque, alloc: Allocator, input: gateway_provider.CliModelCatalogInput) gateway_provider.CliModelCatalogResult {

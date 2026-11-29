@@ -27,10 +27,26 @@ const login_providers = [_]command_specs.SubcommandDoc{
     .{ .usage = "vercel", .description = "Vercel AI Gateway (the default)", .options = &login_options },
     .{ .usage = "codex", .description = "ChatGPT subscription" },
     .{ .usage = "grok", .description = "Grok subscription" },
+    .{ .usage = "google", .description = "Sign in with Google (AI Pro or Ultra), or paste a Gemini API key with --api-key", .options = &google_login_options },
 };
 
 pub const login_options = [_]command_specs.OptionDoc{
-    .{ .flag = "--api-key", .description = "Paste a Vercel AI Gateway API key instead of signing in through the browser" },
+    .{ .flag = "--api-key", .description = "Paste an AI Gateway or Gemini API key instead of signing in through the browser" },
+};
+
+const google_login_options = [_]command_specs.OptionDoc{
+    .{ .flag = "--api-key", .description = "Paste a Gemini API key" },
+};
+
+pub const google_logout_options = [_]command_specs.OptionDoc{
+    .{ .flag = "--disconnect", .description = "Also disconnect your Google Account from fx" },
+};
+
+const logout_providers = [_]command_specs.SubcommandDoc{
+    .{ .usage = "vercel", .description = "Vercel AI Gateway (the default)" },
+    .{ .usage = "codex", .description = "ChatGPT subscription" },
+    .{ .usage = "grok", .description = "Grok subscription" },
+    .{ .usage = "google", .description = "Google AI Pro or Ultra plan, or Gemini API key", .options = &google_logout_options },
 };
 
 pub const sessions_options = [_]command_specs.OptionDoc{
@@ -103,7 +119,7 @@ const config_options = [_]command_specs.OptionDoc{
 
 const session_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "last", .description = "Inspect the current workspace session" },
-    .{ .usage = "resume [last|<id>]", .description = "Resume the latest workspace session or a session by id" },
+    .{ .usage = "resume [last|<id>|<folder>]", .description = "Resume the latest workspace session or a session by id" },
     .{ .usage = "fork <last|id>", .description = "Copy a saved or live session into a new session", .options = &session_fork_options },
     .{ .usage = "recover <id>", .description = "Copy a recoverable corrupt session into a new session" },
 };
@@ -196,7 +212,7 @@ pub const mcp_approve_options = [_]command_specs.OptionDoc{
 
 const permission_modes = [_][]const u8{ "ask", "auto", "full-access" };
 /// The built-in providers. A configured connection's name is also accepted.
-const builtin_providers = [_][]const u8{ "gateway", "codex", "grok" };
+const builtin_providers = [_][]const u8{ "gateway", "codex", "grok", "google" };
 
 /// Whether a command takes the gateway provider-order flags.
 const ProviderOrder = enum { with_provider_order, without_provider_order };
@@ -213,7 +229,7 @@ fn agentRunOptions(comptime scope: []const u8, comptime provider_order: Provider
         .{ .flag = "--auto", .description = "Automatically review unresolved permission requests" },
         .{ .flag = "--full-access", .description = "Disable fx permission checks" },
         .{ .flag = "--yolo", .description = "Alias for --full-access" },
-        .{ .flag = "--provider <name>", .description = "Override the model provider for " ++ scope ++ " (gateway, codex, grok, or a configured name)", .values = &builtin_providers },
+        .{ .flag = "--provider <name>", .description = "Override the model provider for " ++ scope ++ " (gateway, codex, grok, google, or a configured name)", .values = &builtin_providers },
         .{ .flag = "--model <id>", .description = "Override the model for " ++ scope },
         .{ .flag = "--effort <level>", .description = "Override the reasoning effort for " ++ scope },
         .{ .flag = "--fast", .description = "Enable Fast mode for " ++ scope ++ " when the model supports it" },
@@ -242,7 +258,7 @@ pub const ask_options = agentRunOptions("this request", .with_provider_order) ++
     .{ .flag = "--config <key=value>", .description = "Override a setting for this request, with the keys fx config set takes; repeatable" },
     .{ .flag = "--no-save", .description = "Do not save the session; incompatible with --resume" },
     .{ .flag = "--no-color", .description = "Render TTY output without colors or hyperlinks; NO_COLOR or TERM=dumb also turns color off" },
-    .{ .flag = "--resume <last|<id>>", .description = "Continue the last session or a session by id" },
+    .{ .flag = "--resume <last|<id>|<folder>>", .description = "Continue the last session, a session by id, or a session's folder" },
     .{ .flag = "--resume-id <id>", .description = "Continue a session by exact id", .replacement = "use --resume <id>" },
     .{ .flag = "--", .description = "Treat every following argument as prompt text" },
 };
@@ -258,13 +274,13 @@ pub const top_level_specs = [_]TopLevelSpec{
     .{
         .kind = .ask,
         .token = "ask",
-        .usage = "ask " ++ agent_run_usage ++ " [--image PATH] [--system TEXT] [--json] [--stream-events] [--quiet] [--prompt-permissions] [--timeout <seconds>] [--config <key=value>] [--no-save] [--no-color] [--resume <last|<id>>] [--] <prompt>",
+        .usage = "ask " ++ agent_run_usage ++ " [--image PATH] [--system TEXT] [--json] [--stream-events] [--quiet] [--prompt-permissions] [--timeout <seconds>] [--config <key=value>] [--no-save] [--no-color] [--resume <last|<id>|<folder>>] [--] <prompt>",
         .summary = "Run one noninteractive request",
         .options = &ask_options,
         .details = &.{
             "The prompt may be passed as arguments or piped on stdin when no prompt args are given.",
             "TTY stdout uses the Minimal transcript presentation; redirected stdout emits raw assistant Markdown.",
-            "Operational progress and diagnostics are written to stderr. JSON `output` keeps accumulated assistant Markdown; `final_output` contains only the completed final response, or an empty string when absent.",
+            "Operational progress and diagnostics are written to stderr. JSON `output` keeps accumulated assistant Markdown; `final_output` contains only the completed final response, or an empty string when absent. When a failed run produced partial text with no completed final response, `partial` is `true`.",
             "JSON usage sums reported main-agent input_tokens and output_tokens, including with --no-save; unreported counts are null. cache_read_tokens and cache_write_tokens appear only when the provider reports them. Subagent usage and dollar spend are excluded.",
             "JSON subagents appears only when a subagent did work in this request. It lists each one in the order it first ran, with its name, id, and usage in the same shape, counted for this request alone. fx session <session_id>/<name> reads one and prints the same id.",
             "--system replaces only the built-in base prompt for this request; tool, skill, project, and runtime context still apply.",
@@ -298,7 +314,7 @@ pub const top_level_specs = [_]TopLevelSpec{
     .{
         .kind = .login,
         .token = "login",
-        .usage = "login [vercel|codex|grok] [--api-key]",
+        .usage = "login [vercel|codex|grok|google] [--api-key]",
         .summary = "Sign in to Vercel or a selected provider",
         .subcommands = &login_providers,
         .options = &login_options,
@@ -306,9 +322,14 @@ pub const top_level_specs = [_]TopLevelSpec{
     .{
         .kind = .logout,
         .token = "logout",
-        .usage = "logout [vercel|codex|grok]",
+        .usage = "logout [vercel|codex|grok|google] [--disconnect]",
         .summary = "Sign out of Vercel or a selected provider session",
-        .subcommands = &login_providers,
+        .subcommands = &logout_providers,
+        .options = &google_logout_options,
+        .details = &.{
+            "With google, fx logout google signs out on this device only; pass --disconnect to also disconnect your Google Account from fx.",
+            "Disconnecting a Google Account and deleting local fx data are separate.",
+        },
     },
     .{
         .kind = .status,
@@ -371,7 +392,7 @@ pub const top_level_specs = [_]TopLevelSpec{
     .{
         .kind = .session,
         .token = "session",
-        .usage = "session <last|id|id/agent>|--id <id> [--tail <1-1000>] [--json] | session resume [last|<id>] | session fork <last|id>|--id <id> [--json] | session recover <id>|--id <id> [--json]",
+        .usage = "session <last|id|id/agent>|--id <id> [--tail <1-1000>] [--json] | session resume [last|<id>|<folder>] | session fork <last|id>|--id <id> [--json] | session recover <id>|--id <id> [--json]",
         .summary = "Inspect, resume, fork, or recover saved sessions",
         .subcommands = &session_subcommands,
         .options = &session_options,
@@ -397,12 +418,13 @@ pub const top_level_specs = [_]TopLevelSpec{
         .aliases = &.{ "--resume", "--continue", "-c", "-r" },
         .help_title = "--resume",
         .hidden_from_top_level_help = true,
-        .usage = "session resume [last|<id>] | -r, --resume [last|<id>] | --continue | -c",
+        .usage = "session resume [last|<id>|<folder>] | -r, --resume [last|<id>|<folder>] | --continue | -c",
         .summary = "Continue a saved interactive session",
         .options = &.{
             .{ .flag = "-r", .description = "Short for --resume; with no value, choose a session from a picker" },
             .{ .flag = "last", .description = "Resume the most recent session" },
             .{ .flag = "<id>", .description = "Resume a session by id" },
+            .{ .flag = "<folder>", .description = "Resume a session by its folder" },
         },
     },
     .{
@@ -501,13 +523,13 @@ pub const top_level_help_groups = [_]TopLevelHelpGroup{
     .{ .entries = &.{
         .{ .kind = .sessions, .usage = "sessions" },
         .{ .kind = .session, .usage = "session <last|id>" },
-        .{ .usage = "session resume [last|id]", .summary = "Resume the latest workspace session or a session by id" },
+        .{ .usage = "session resume [last|id|folder]", .summary = "Resume the latest workspace session or a session by id" },
         .{ .usage = "session fork <last|id>", .summary = "Copy a saved or live session into a new session" },
         .{ .usage = "session recover <id>", .summary = "Copy a recoverable corrupt session" },
     } },
     .{ .entries = &.{
-        .{ .kind = .login, .usage = "login [vercel|codex|grok] [--api-key]", .summary = "Sign in to a model provider" },
-        .{ .kind = .logout, .usage = "logout [vercel|codex|grok]", .summary = "Sign out of a model provider" },
+        .{ .kind = .login, .usage = "login [provider] [--api-key]", .summary = "Sign in to a model provider" },
+        .{ .kind = .logout, .usage = "logout [provider] [--disconnect]", .summary = "Sign out of a model provider" },
         .{ .kind = .provider, .usage = "provider <name>", .summary = "Choose the active model provider" },
         .{ .kind = .models, .usage = "models" },
     } },
@@ -605,7 +627,7 @@ pub const top_level_flags = [_]TopLevelFlag{
     },
     .{
         .usage = "--provider <name>",
-        .description = "Override the model provider for an interactive session (gateway, codex, grok, or a configured name)",
+        .description = "Override the model provider for an interactive session (gateway, codex, grok, google, or a configured name)",
     },
     .{
         .usage = "--provider-order <a,b,...>",
@@ -652,8 +674,8 @@ pub const top_level_flags = [_]TopLevelFlag{
         .description = "Resume the remembered workspace session",
     },
     .{
-        .usage = "-r, --resume [last|<id>]",
-        .description = "Pick a saved session, or resume the latest or an exact ID",
+        .usage = "-r, --resume [last|<id>|<folder>]",
+        .description = "Pick a saved session, or resume the latest or an exact ID. A session's folder works too.",
     },
     .{
         .usage = "-h, --help",
@@ -731,7 +753,7 @@ pub const slash_specs = [_]SlashSpec{
     .{ .kind = .rename_session, .command = "/rename", .help_entry = "/rename <title>", .completion_description = "rename the current session", .presentation_category = .session, .has_args = true, .requires_args = true, .accepts_payload = true },
     .{ .kind = .fork_session, .command = "/fork", .help_entry = "/fork", .completion_description = "fork the session before a prompt", .presentation_category = .session },
     .{ .kind = .login, .command = "/login", .help_entry = "/login", .completion_description = "choose the model provider and how it signs in", .presentation_category = .account, .has_args = true },
-    .{ .kind = .logout, .command = "/logout", .help_entry = "/logout [vercel|codex|grok]", .completion_description = "sign out of a provider session", .presentation_category = .account, .has_args = true, .accepts_payload = true },
+    .{ .kind = .logout, .command = "/logout", .help_entry = "/logout [vercel|codex|grok|google] [--disconnect]", .completion_description = "sign out of a provider session", .presentation_category = .account, .has_args = true, .accepts_payload = true },
     .{ .kind = .provider, .command = "/provider", .help_entry = "/provider", .completion_description = "choose the model provider and how it signs in", .presentation_category = .account, .has_args = true },
     .{ .kind = .stats, .command = "/stats", .help_entry = "/stats", .completion_description = "show terminal rendering counters", .presentation_category = .account },
     .{ .kind = .usage, .command = "/usage", .aliases = &.{}, .help_entry = "/usage", .completion_description = "show your provider's usage and spend", .presentation_category = .account },
@@ -758,6 +780,8 @@ pub const slash_specs = [_]SlashSpec{
     .{ .kind = .notifications, .command = "/sound", .help_entry = "/sound [on|off|max]", .completion_description = "toggle sounds and terminal bells", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
     .{ .kind = .workspace, .command = "/workspace", .help_entry = "/workspace [list|add PATH|remove PATH|clear]", .completion_description = "manage additional workspace directories", .presentation_category = .workspace, .show_in_welcome = true, .has_args = true, .accepts_payload = true },
     .{ .kind = .shell, .command = "/shell", .help_entry = "/shell reload", .completion_description = "reload shell startup files for commands", .presentation_category = .workspace, .has_args = true, .requires_args = true, .accepts_payload = true },
+    .{ .kind = .sandbox, .command = "/sandbox", .help_entry = "/sandbox setup", .completion_description = "choose the Vercel team and project for remote commands", .presentation_category = .workspace, .has_args = true, .accepts_payload = true },
+    .{ .kind = .trust, .command = "/trust", .help_entry = "/trust", .completion_description = "trust this folder's .mcp.json servers, including ones added later", .presentation_category = .extensions },
     .{ .kind = .version, .command = "/version", .help_entry = "/version", .completion_description = "show the fx version", .presentation_category = .general },
     .{ .kind = .quit, .command = "/quit", .aliases = &.{"/exit"}, .help_entry = "/quit", .completion_description = "exit the interactive shell", .presentation_category = .general, .show_in_welcome = true },
 };
@@ -871,6 +895,8 @@ test "built-in slash commands register exact active order" {
         "/sound",
         "/workspace",
         "/shell",
+        "/sandbox",
+        "/trust",
         "/version",
         "/quit",
     };
@@ -887,6 +913,9 @@ test "built-in slash registry resolves primary commands and aliases" {
 
     const usage = slash_registry.lookup("/usage") orelse return error.TestExpectedEqual;
     try std.testing.expectEqual(SlashKind.usage, usage.kind);
+
+    const trust = slash_registry.lookup("/trust") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(SlashKind.trust, trust.kind);
 
     const quit = slash_registry.matchExact("/exit\t") orelse return error.TestExpectedEqual;
     try std.testing.expectEqual(SlashKind.quit, quit.command.kind);

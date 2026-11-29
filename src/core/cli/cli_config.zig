@@ -136,6 +136,10 @@ const Writable = enum {
     max_tool_result_bytes,
     @"prompt_history.enabled",
     provider_strict,
+    rex_resume_rule,
+    rex_session_rename,
+    sandbox_project,
+    sandbox_team,
     session_titles,
     slash_menu_categories,
     @"sound.attention_required",
@@ -197,6 +201,16 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
             patch.update_channel = update_target.Channel.parse(raw) orelse return invalid(problem, "stable or dev");
             return .{ .patch = patch, .value = .{ .string = patch.update_channel.?.label() } };
         },
+        .sandbox_team => {
+            if (!settings_keys.fitsText(.resource_name, raw)) return invalid(problem, resource_name_values);
+            patch.sandbox_team = raw;
+            return .{ .patch = patch, .value = .{ .string = raw } };
+        },
+        .sandbox_project => {
+            if (!settings_keys.fitsText(.resource_name, raw)) return invalid(problem, resource_name_values);
+            patch.sandbox_project = raw;
+            return .{ .patch = patch, .value = .{ .string = raw } };
+        },
         .theme => {
             const saved: []const u8 = switch (theme.classifyValue(raw) orelse return invalid(problem, profile_paths.displayText(theme_values))) {
                 .pin_light => "light",
@@ -239,6 +253,8 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
         .fast_mode => patch.fast_mode = enabled,
         .@"prompt_history.enabled" => patch.prompt_history_enabled = enabled,
         .provider_strict => patch.provider_strict = enabled,
+        .rex_resume_rule => patch.rex_resume_rule = enabled,
+        .rex_session_rename => patch.rex_session_rename = enabled,
         .session_titles => patch.session_titles = enabled,
         .slash_menu_categories => patch.slash_menu_categories = enabled,
         .@"sound.attention_required" => patch.notification_attention_required = enabled,
@@ -248,12 +264,13 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
         .@"status_line.session" => patch.statusline_item = .{ .item = .session, .enabled = enabled },
         .@"status_line.workspace" => patch.statusline_item = .{ .item = .workspace, .enabled = enabled },
         .ultrafast_mode => patch.ultrafast_mode = enabled,
-        .effort, .update_channel, .theme, .max_agent_steps, .max_tool_result_bytes, .auto_compact_percent => unreachable,
+        .effort, .update_channel, .theme, .max_agent_steps, .max_tool_result_bytes, .auto_compact_percent, .sandbox_team, .sandbox_project => unreachable,
     }
     return .{ .patch = patch, .value = .{ .bool = enabled } };
 }
 
 const theme_values = "light, dark, or the name of a theme file in ~/.fx/themes";
+const resource_name_values = "1 to 100 letters, digits, -, _, or .";
 
 fn invalid(problem: *WriteProblem, expected: []const u8) error{InvalidConfigValue} {
     problem.* = .{ .invalid_value = expected };
@@ -372,7 +389,7 @@ fn ownerHint(key: []const u8) []const u8 {
         .{ .keys = &.{"credential_source"}, .hint = "use fx login" },
         .{ .keys = &.{"review_model"}, .hint = profile_paths.displayText("edit ~/.fx/settings.json, or set FX_REVIEW_MODEL for one run") },
         .{ .keys = &.{ "workspaces", "additional_directories" }, .hint = "use fx workspace" },
-        .{ .keys = &.{ "enabledMcpjsonServers", "disabledMcpjsonServers", "enableAllProjectMcpServers" }, .hint = "use fx mcp approve or reject" },
+        .{ .keys = &.{ "enabledMcpjsonServers", "disabledMcpjsonServers", "enableAllProjectMcpServers" }, .hint = "use /trust, or fx mcp approve or reject" },
         .{ .keys = &.{"context_limits"}, .hint = profile_paths.displayText("use --context-limit for one run, or edit ~/.fx/settings.json") },
         .{ .keys = &.{"provider_order"}, .hint = profile_paths.displayText("use --provider-order for one run, or edit ~/.fx/settings.json") },
         .{ .keys = &.{ "yolo_acknowledged", "fast_mode_model_bound", "skill_match_fuzzy" }, .hint = "fx manages it" },
@@ -381,7 +398,6 @@ fn ownerHint(key: []const u8) []const u8 {
         .{ .keys = &.{"prompt_history"}, .hint = "set prompt_history.enabled" },
         .{ .keys = &.{"tool_placement"}, .hint = "set tool_placement.<tool> to toolbox or direct, for one of " ++ config_runtime.tool_placement.movable_list },
         .{ .keys = &.{"shortcuts"}, .hint = "set shortcuts.<chord> to a command such as /fast or a model preset, or unset it" },
-        .{ .keys = &.{"trusted"}, .hint = profile_paths.displayText("fx sets it when you allow a folder; remove it from the folder's entry in ~/.fx/settings.json to be asked again") },
     };
     for (hints) |entry| {
         for (entry.keys) |name| {
@@ -563,10 +579,11 @@ pub const resolved_keys = [_][]const u8{
     "first_call_tool_choice",         "max_agent_steps",                "max_tool_result_bytes",
     "permission_mode",                "prompt_history.enabled",         "provider",
     "provider_order",                 "provider_strict",                "review_model",
-    "session_titles",                 "slash_menu_categories",          "sound.attention_required",
-    "sound.max",                      "sound.turn_end",                 "status_line.context",
-    "status_line.session",            "status_line.workspace",          "theme",
-    "ultrafast_mode",                 "update_channel",
+    "rex_resume_rule",                "rex_session_rename",             "sandbox_project",
+    "sandbox_team",                   "session_titles",                 "slash_menu_categories",
+    "sound.attention_required",       "sound.max",                      "sound.turn_end",
+    "status_line.context",            "status_line.session",            "status_line.workspace",
+    "theme",                          "ultrafast_mode",                 "update_channel",
 };
 
 /// Keys `fx config` shows as the files set them: objects fx checks with its
@@ -577,8 +594,8 @@ const files_only_keys = [_][]const u8{
     "enableAllProjectMcpServers", "enabledMcpjsonServers",  "fast_mode_model_bound",
     "grok_model",                 "model",                  "models",
     "permission",                 "providers",              "shortcuts",
-    "skill_symlink_authorities",  "tool_placement",         "trusted",
-    "workspaces",                 "yolo_acknowledged",
+    "skill_symlink_authorities",  "tool_placement",         "workspaces",
+    "yolo_acknowledged",
 };
 
 /// The value a run uses for `key`, read from a state that
@@ -613,8 +630,10 @@ pub fn effectiveValue(
     }
     if (eql(u8, key, "provider_strict")) return boolean(state.provider_strict);
     if (eql(u8, key, "review_model")) return if (state.review_model.len == 0) .none else string(state.review_model);
+    if (eql(u8, key, "rex_resume_rule")) return boolean(state.rex_resume_rule);
     if (eql(u8, key, "session_titles")) return boolean(state.session_title_generation);
     if (eql(u8, key, "cache_warming")) return boolean(state.cache_warming);
+    if (eql(u8, key, "rex_session_rename")) return boolean(state.rex_session_rename);
     if (eql(u8, key, "slash_menu_categories")) return boolean(state.slash_menu_categories);
     if (eql(u8, key, "sound.attention_required")) return boolean(state.notification_attention_required);
     if (eql(u8, key, "sound.max")) return boolean(state.notification_max);
@@ -950,6 +969,23 @@ test "config set turns each value into the patch the save path writes" {
     try std.testing.expect(removed.value == null);
 }
 
+test "rex_resume_rule set writes the profile and get reads the value in use" {
+    var problem: WriteProblem = .none;
+    const off = try changeForTest(&.{ "set", "rex_resume_rule", "false" }, &problem);
+    try std.testing.expectEqual(false, off.patch.rex_resume_rule.?);
+    try std.testing.expectEqual(false, off.value.?.bool);
+
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var state = app_lifecycle.StartupState{ .agent_step_limit = 25 };
+    state.rex_resume_rule = false;
+    const effective = try effectiveValue(arena_state.allocator(), &state, .gateway, "rex_resume_rule");
+    switch (effective) {
+        .value => |value| try std.testing.expectEqual(false, value.bool),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
 test "experimental.sandbox_execution resolves from settings.json as the boolean it holds" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1166,6 +1202,78 @@ test "fx config set writes each key with the type the settings list gives it" {
         };
         try std.testing.expectEqual(want, std.meta.activeTag(planned.value.?));
     }
+}
+
+test "sandbox names set, unset, and read as plain strings" {
+    var problem: WriteProblem = .none;
+    const team = try changeForTest(&.{ "set", "sandbox_team", "acme" }, &problem);
+    try std.testing.expectEqualStrings("acme", team.patch.sandbox_team.?);
+    try std.testing.expectEqualStrings("acme", team.value.?.string);
+    const project = try changeForTest(&.{ "set", "sandbox_project", "fx.sandbox-2_b" }, &problem);
+    try std.testing.expectEqualStrings("fx.sandbox-2_b", project.patch.sandbox_project.?);
+    const removed = try changeForTest(&.{ "unset", "sandbox_team" }, &problem);
+    try std.testing.expectEqualStrings("sandbox_team", removed.patch.remove.?);
+    try std.testing.expect(removed.value == null);
+}
+
+test "a sandbox name that is not a Vercel name is refused with the rule" {
+    const alloc = std.testing.allocator;
+    const too_long = text_utils.repeat("a", 101);
+    for ([_][]const u8{ "", "acme corp", "acme/corp", "acme;rm", too_long }) |value| {
+        var problem: WriteProblem = .none;
+        try std.testing.expectError(error.InvalidConfigValue, change(.{ .action = .set, .key = "sandbox_project", .value = value }, &problem));
+    }
+    var problem: WriteProblem = .none;
+    try std.testing.expectError(error.InvalidConfigValue, change(.{ .action = .set, .key = "sandbox_team", .value = "acme corp" }, &problem));
+    const message = try formatWriteProblem(alloc, "sandbox_team", "acme corp", problem, "fx config");
+    defer alloc.free(message);
+    try std.testing.expectEqualStrings("invalid value for sandbox_team: acme corp (use 1 to 100 letters, digits, -, _, or .)", message);
+}
+
+fn saveForTest(alloc: Allocator, store: *settings_store.Store, planned: Change) !void {
+    var outcome = try store.applyUserPatch(alloc, planned.patch);
+    defer outcome.deinit(alloc);
+    try std.testing.expect(outcome == .committed);
+}
+
+fn loadGlobalForTest(alloc: Allocator, paths: config_runtime.Paths) !Loaded {
+    var failed: ?[]const u8 = null;
+    return load(alloc, paths, "/w", .global, &failed);
+}
+
+test "sandbox names round trip through settings.json: set, list, get, unset" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = "{}\n" });
+    const io_mod = @import("../shared/io.zig");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const settings_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/settings.json");
+    defer alloc.free(settings_path);
+    var paths: config_runtime.Paths = .{
+        .user_settings = try alloc.dupe(u8, settings_path),
+        .workspace_settings = try alloc.dupe(u8, "/nonexistent/.fx.json"),
+        .workspace_root = try alloc.dupe(u8, "/w"),
+    };
+    defer paths.deinit(alloc);
+    var store = try settings_store.Store.initFromHome(alloc, home, .writable);
+    defer store.deinit(alloc);
+    var problem: WriteProblem = .none;
+
+    try saveForTest(alloc, &store, try change(.{ .action = .set, .key = "sandbox_team", .value = "acme" }, &problem));
+    var saved = try loadGlobalForTest(alloc, paths);
+    defer saved.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), saved.entries.items.len);
+    try std.testing.expectEqualStrings("sandbox_team", saved.entries.items[0].key);
+    try std.testing.expectEqualStrings("acme", saved.entries.items[0].value.string);
+
+    try saveForTest(alloc, &store, try change(.{ .action = .unset, .key = "sandbox_team" }, &problem));
+    var removed = try loadGlobalForTest(alloc, paths);
+    defer removed.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), removed.entries.items.len);
 }
 
 test "fx config schema takes only --project" {

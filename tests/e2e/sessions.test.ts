@@ -42,7 +42,7 @@ import {
   hasEmptyComposer,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
-import { childLines, childWork, committedRootTurns, compactionRecordPath, holdChildAnswer, type LogLine, logLines, onlySessionId, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, waitForRootTurnCommitted } from "./saved-sessions";
+import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, holdChildAnswer, type LogLine, logLines, onlySessionId, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, waitForRootTurnCommitted } from "./saved-sessions";
 
 // The session store: every `fx ask` entry and exit, the files it writes, and the faults a real disk and a real
 // crash produce: kills mid-stream and mid-tool, a torn tail, a flipped
@@ -664,10 +664,10 @@ test("fx ask finishes and leaves a FIFO alone when one sits at its start capture
   // block fx for good.
   const held = join(fixture.root, "start-capture-held");
   const release = join(fixture.root, "start-capture-release");
-  const mkfifo = Bun.spawnSync(["mkfifo", held]);
-  expect(mkfifo.exitCode).toBe(0);
   const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("FIFO_LEFT_ALONE"));
   try {
+    const mkfifo = Bun.spawnSync(["mkfifo", held]);
+    expect(mkfifo.exitCode).toBe(0);
     const result = await runFx(["ask", "--json", "--auto", "Say done."], {
       cwd: fixture.workspace,
       env: { ...env(fixture, gateway), FX_TEST_WORKSPACE_CAPTURE_START_HELD: held, FX_TEST_WORKSPACE_CAPTURE_START_RELEASE: release },
@@ -2018,6 +2018,191 @@ test.skipIf(!tmuxAvailable())("the picker shows a session open in another fx as 
   }
 }, TIMEOUT * 4);
 
+const DAY_MS = 86_400_000;
+
+/// The rows of the `fx -r` picker on screen, top to bottom, as title and age.
+function pickerRows(pane: string, titles: readonly string[]): { title: string; age: string }[] {
+  const rows: { title: string; age: string }[] = [];
+  for (const line of pane.split("\n")) {
+    const title = titles.find((candidate) => new RegExp(`(^|\\s)${candidate}\\s`).test(line));
+    const age = / · (now|\d+[mhd]) · /.exec(line)?.[1];
+    if (title && age) rows.push({ title, age });
+  }
+  return rows;
+}
+
+test.skipIf(!tmuxAvailable())("opening a session from the picker and quitting without a turn keeps its age and place (D104)", async () => {
+  const fixture = createFixture("fx-v2-picker-activity-");
+  const gateway = replyToLatest([]);
+  let picker: TmuxSession | null = null;
+  try {
+    // Three sessions an older fx saved weeks ago, converted with their own
+    // times, and a newer one it saved that stays in the old format.
+    copyV1Fixture(fixture.home, "plain", 3, fixture.workspace);
+    expect((await command(fixture, gateway, ["sessions", "convert", "--json"])).code).toBe(0);
+    copyV1Fixture(fixture.home, "remembered", 1, fixture.workspace);
+    const titles = ["CONV_FIRST remembered", "CONV_FIRST 3", "CONV_FIRST 2", "CONV_FIRST 1"];
+    const listed = async () => {
+      const result = await command(fixture, gateway, ["sessions", "--json"]);
+      expect(result.code).toBe(0);
+      return JSON.parse(result.stdout).sessions.map((entry: any) => ({ title: entry.title, updated: entry.updated_at_ms }));
+    };
+    const before = await listed();
+    expect(before.map((entry: any) => entry.title)).toEqual(titles);
+    const ages = before.map((entry: any) => ({ title: entry.title, age: `${Math.floor((Date.now() - entry.updated) / DAY_MS)}d` }));
+    const showsTheList = (pane: string) => JSON.stringify(pickerRows(pane, titles)) === JSON.stringify(ages);
+
+    const stderrPath = join(fixture.root, "picker-stderr.log");
+    const openPicker = async () => {
+      writeFileSync(stderrPath, "");
+      picker = await TmuxSession.create({
+        cmd: `${FX_BIN} -r`,
+        cwd: fixture.workspace,
+        env: { ...env(fixture, gateway), NO_COLOR: "1" },
+        stderrPath,
+        width: 120,
+        height: 30,
+      });
+      return picker;
+    };
+
+    // The oldest, converted one, then the one still in the old format.
+    for (const title of ["CONV_FIRST 1", "CONV_FIRST remembered"]) {
+      const session = await openPicker();
+      await session.waitForPane(showsTheList, TIMEOUT);
+      await session.sendLiteralText(title);
+      await session.waitForPane((pane) => pickerRows(pane, titles).map((row) => row.title).join() === title, TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForComposer(TIMEOUT);
+      await session.sendKeys("C-c");
+      await session.waitForText("press ctrl+c again to exit", TIMEOUT);
+      await session.sendKeys("C-c");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      await session.kill();
+      picker = null;
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    }
+
+    // Each keeps the age of its last turn and its place below newer ones.
+    const again = await openPicker();
+    await again.waitForPane(showsTheList, TIMEOUT);
+    const after = await listed();
+    expect(after.map((entry: any) => entry.title)).toEqual(titles);
+    for (const [index, entry] of after.entries()) expect(Date.now() - entry.updated).toBeGreaterThan(DAY_MS * Number.parseInt(ages[index]!.age));
+    expect(after.find((entry: any) => entry.title === "CONV_FIRST 1").updated).toBe(before.find((entry: any) => entry.title === "CONV_FIRST 1").updated);
+    expect(gateway.requests).toHaveLength(0);
+  } finally {
+    if (picker) await (picker as TmuxSession).kill();
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 6);
+
+test("a converted session that never had a turn keeps its old time and place (D104)", async () => {
+  const fixture = createFixture("fx-v2-convert-empty-");
+  const gateway = replyToLatest([]);
+  try {
+    copyV1Fixture(fixture.home, "plain", 1, fixture.workspace);
+    const [empty] = copyV1Fixture(fixture.home, "empty", 1, fixture.workspace);
+    // Saved before the other one, with no turn.
+    const old = 1_790_000_000_000;
+    const metadata = join(fixture.home, ".fx", "sessions", empty!, "session.json");
+    writeFileSync(metadata, JSON.stringify({ ...JSON.parse(readFileSync(metadata, "utf8")), created_at_ms: old, updated_at_ms: old }));
+    utimesSync(join(fixture.home, ".fx", "sessions", empty!, "events.jsonl"), old / 1000, old / 1000);
+    const listed = async () => {
+      const result = await command(fixture, gateway, ["sessions", "--json"]);
+      expect(result.code).toBe(0);
+      return JSON.parse(result.stdout).sessions.map((entry: any) => ({ id: entry.id, updated: entry.updated_at_ms }));
+    };
+    const before = await listed();
+    expect(before.at(-1)).toEqual({ id: empty, updated: old });
+
+    const converted = await command(fixture, gateway, ["sessions", "convert", "--json"]);
+    expect(converted.code).toBe(0);
+    expect(JSON.parse(converted.stdout).converted).toBe(2);
+    expect((await listed()).map((entry: any) => entry.id)).toEqual(before.map((entry: any) => entry.id));
+    expect((await listed()).at(-1)).toEqual({ id: empty, updated: old });
+    expect(gateway.requests).toHaveLength(0);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
+test.skipIf(!tmuxAvailable())("-c stays on the session the app worked in after it opens a newer fx ask session without a turn (D104)", async () => {
+  const fixture = createFixture("fx-v2-continue-worked-");
+  const gateway = replyToLatest([["Work in the app.", "APP_WORKED"], ["Work in ask.", "ASK_WORKED"]]);
+  try {
+    const app = await startApp(fixture, gateway, []);
+    await app.session.sendText("Work in the app.");
+    await app.session.waitForReplyAndTurnEnd("APP_WORKED", TIMEOUT);
+    await quitApp(app);
+    const asked = await ask(fixture, gateway, ["Work in ask."]);
+    expect(asked.code).toBe(0);
+    const askId = JSON.parse(asked.stdout).session_id;
+
+    const expectContinueOpensTheAppSession = async () => {
+      const continued = await startApp(fixture, gateway, ["-c"]);
+      const scrollback = await scrollbackContains(continued.session, "APP_WORKED");
+      expect(scrollback).not.toContain("ASK_WORKED");
+      await quitApp(continued);
+    };
+    await expectContinueOpensTheAppSession();
+    // Open the newer ask session in the app, and quit with no turn.
+    const opened = await startApp(fixture, gateway, ["--resume", askId]);
+    expect(await scrollbackContains(opened.session, "ASK_WORKED")).toContain("ASK_WORKED");
+    await quitApp(opened);
+    await expectContinueOpensTheAppSession();
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 6);
+
+test.skipIf(!tmuxAvailable())("-c follows a window killed in its second turn after another window worked in between (D104)", async () => {
+  const fixture = createFixture("fx-v2-continue-two-windows-");
+  let held = false;
+  let heldSeen: () => void = () => {};
+  const secondTurnHeld = new Promise<void>((resolve) => { heldSeen = resolve; });
+  // Window A's second prompt is held the first time, so fx dies mid-turn.
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (body.includes("Window A second.")) {
+      if (held) return fakeGatewayFinalText("A_SECOND");
+      held = true;
+      heldSeen();
+      return new Promise<Response>(() => {});
+    }
+    if (body.includes("Window B first.")) return fakeGatewayFinalText("B_FIRST");
+    if (body.includes("Window A first.")) return fakeGatewayFinalText("A_FIRST");
+    return fakeGatewayFinalText("UNEXPECTED_REQUEST");
+  });
+  let windowA: { session: TmuxSession; stderrPath: string } | null = null;
+  try {
+    windowA = await startApp(fixture, gateway, []);
+    await windowA.session.sendText("Window A first.");
+    await windowA.session.waitForReplyAndTurnEnd("A_FIRST", TIMEOUT);
+    const windowB = await startApp(fixture, gateway, []);
+    await windowB.session.sendText("Window B first.");
+    await windowB.session.waitForReplyAndTurnEnd("B_FIRST", TIMEOUT);
+    await quitApp(windowB);
+
+    await windowA.session.sendText("Window A second.");
+    await secondTurnHeld;
+    Bun.spawnSync(["kill", "-9", String(windowA.session.processPid())]);
+    await windowA.session.kill();
+    windowA = null;
+
+    const continued = await startApp(fixture, gateway, ["-c"]);
+    const scrollback = await scrollbackContains(continued.session, "A_FIRST");
+    expect(scrollback).not.toContain("B_FIRST");
+    await continued.session.kill();
+  } finally {
+    await windowA?.session.kill();
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 6);
+
 /// The env that traces one launch's session wiring to `trace`.
 function wiringTrace(trace: string) {
   return { FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "wiring" };
@@ -2071,11 +2256,86 @@ async function forkMenuRows(session: TmuxSession) {
   const plain = lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, ""));
   const composer = plain.findLastIndex(isComposerLine);
   return plain
-    .map((text, index) => ({ text: text.trim(), selected: lines[index]!.includes("\x1b[1m") }))
+    .map((text, index) => ({
+      text: text.trim().replace(/^\d+\s+/, ""),
+      selected: lines[index]!.includes("\x1b[1m"),
+    }))
     .slice(composer + 1)
     .filter((row) => row.text.startsWith("Fork prompt"));
 }
 
+/// The rows between the two rules around the open inline menu, and the hint row below them.
+function inlineMenu(grid: string[]) {
+  const rules = grid.flatMap((line, index) => (/^─{10,}$/.test(line) ? [index] : []));
+  const top = rules.at(-2)!;
+  const bottom = rules.at(-1)!;
+  return { rows: grid.slice(top + 1, bottom), hint: grid[bottom + 1] ?? "" };
+}
+
+const forkLayoutTest = "/fork shows a counted header and numbered prompts split by one blank row, holds Shift+Tab, and keeps fork in a narrow hint";
+test.skipIf(!tmuxAvailable())(forkLayoutTest, async () => {
+  const fixture = createFixture("fx-v2-app-fork-layout-");
+  const longPrompt = "Fork layout two is a long prompt that wraps past the end of one row in an eighty column window";
+  const gateway = replyToLatest([
+    ["Fork layout one.", "LAYOUT_ONE"],
+    [longPrompt, "LAYOUT_TWO"],
+    ["Fork layout four after blanks", "LAYOUT_THREE"],
+  ]);
+  try {
+    const app = await startApp(fixture, gateway, [], true, { FX_PERMISSION_MODE: "auto" });
+    await app.session.resizeWindow(80, 24);
+    await app.session.sendText("Fork layout one.");
+    await app.session.waitForPane((pane) => pane.includes("LAYOUT_ONE") && turnSettled(pane), TIMEOUT);
+    await app.session.sendText(longPrompt);
+    await app.session.waitForPane((pane) => pane.includes("LAYOUT_TWO") && turnSettled(pane), TIMEOUT);
+    await app.session.pasteText("Fork layout three\n\n\nFork layout four after blanks");
+    await app.session.sendKeys("Enter");
+    await app.session.waitForPane((pane) => pane.includes("LAYOUT_THREE") && turnSettled(pane), TIMEOUT);
+    await app.session.waitForStableComposer();
+
+    await app.session.sendText("/fork");
+    await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+    const wide = inlineMenu(await app.session.capturePaneGrid());
+    expect(wide.rows[0]).toBe("Fork 3  Select a prompt to fork before");
+    expect(wide.rows[1]).toBe("");
+    expect(wide.rows).toContain("  1  Fork layout one.");
+    expect(wide.rows.some((row) => row.startsWith("  2  Fork layout two is a long prompt"))).toBe(true);
+    expect(wide.rows.some((row) => /^ {5}\S/.test(row) && !row.includes("Fork layout four"))).toBe(true);
+    expect(wide.rows).toContain("  3  Fork layout three");
+    expect(wide.rows).toContain("     Fork layout four after blanks");
+    // Exactly one blank row between prompts, none inside a prompt, and no lone "…".
+    const body = wide.rows.slice(2);
+    expect(body.filter((row) => row.trim() === "…")).toEqual([]);
+    const blanks = body.flatMap((row, index) => (row.trim() === "" ? [index] : []));
+    expect(blanks.length).toBe(2);
+    for (const [gap, number] of blanks.map((index, n) => [index, n + 2] as const)) {
+      expect(body[gap - 1]!.trim()).not.toBe("");
+      expect(body[gap + 1]!.startsWith(`  ${number}  `)).toBe(true);
+    }
+    expect(wide.hint).toBe("↑↓ navigate     enter fork     esc close");
+
+    // Shift+Tab with the menu open must not switch the permission mode behind it.
+    await app.session.sendKeys("BTab");
+    await app.session.sendKeys("Escape");
+    // Wait for the footer row too: a repaint can show an empty pane for a moment.
+    const closed = await app.session.waitForPane((pane) => !pane.includes("enter fork") && /^\S[^\n]* · /m.test(pane), TIMEOUT);
+    expect(closed).toMatch(/^auto · /m);
+    expect(closed).not.toContain("Full access enabled");
+
+    await app.session.resizeWindow(32, 18);
+    await app.session.sendText("/fork");
+    await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+    const narrow = inlineMenu(await app.session.capturePaneGrid());
+    expect(narrow.rows[0]).toBe("Fork 3");
+    expect(narrow.hint).toBe("↑↓ move  enter fork  esc");
+    await app.session.sendKeys("Escape");
+    await app.session.waitForPane((pane) => !pane.includes("enter fork"), TIMEOUT);
+    await quitApp(app);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
 
 
 const forkTest = "/fork starts a session before a chosen prompt and leaves the source as it was";
@@ -2451,7 +2711,9 @@ async function forkMenuSelected(session: TmuxSession) {
   const plain = lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, ""));
   const composer = plain.findLastIndex(isComposerLine);
   for (let index = composer + 1; index < lines.length; index += 1) {
-    if (lines[index]!.includes("\x1b[1m")) return plain[index]!.trim();
+    const trimmed = plain[index]!.trim();
+    if (!lines[index]!.includes("\x1b[1m") || /^Fork(\s|$)/.test(trimmed)) continue;
+    return trimmed.replace(/^\d+\s+/, "");
   }
   return "";
 }
