@@ -13439,7 +13439,7 @@ test "the picker lists saved root sessions newest first, without the open one" {
     try testing.expectError(error.Cancelled, listSummaries(&t.store, testing.allocator, null, &cancel));
 }
 
-test "-c resumes the session this host last opened" {
+test "-c resumes the session this host last worked in" {
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -15476,7 +15476,7 @@ test "a leftover v1 folder goes on a later open only while it is what was conver
 test "-c opens the session v1 remembers while v2 has none, and --resume last the newest of both (D56, D61)" {
     const alloc = testing.allocator;
     // The v1 app last opened the first; the second is newer. Each half in
-    // its own home: opening a session makes it the newest.
+    // its own home, so the first half's conversion never reaches the second.
     for ([_]enum { remembered, newest }{ .remembered, .newest }) |half| {
         var t: TestHome = undefined;
         try t.init();

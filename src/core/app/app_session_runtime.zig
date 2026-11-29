@@ -1508,7 +1508,8 @@ pub fn Runtime(comptime App: type) type {
             const v2_target: session_adapter.Target = switch (target) {
                 .pick => return openSessionPicker(app, agent),
                 .last => .last,
-                // The manager records the session each host last opened.
+                // The manager records the session each host last worked in
+                // (D104).
                 .remembered => .last_opened,
                 .id => |session_id| .{ .id = session_id },
             };
