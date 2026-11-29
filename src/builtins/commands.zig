@@ -24,7 +24,7 @@ const json_option = command_specs.OptionDoc{ .flag = "--json", .description = "E
 pub const json_only_options = [_]command_specs.OptionDoc{json_option};
 
 const login_providers = [_]command_specs.SubcommandDoc{
-    .{ .usage = "vercel", .description = "Vercel AI Gateway (the default)", .options = &login_options },
+    .{ .usage = "vercel", .description = "Vercel AI Gateway (the default when fx can't ask in a terminal)", .options = &login_options },
     .{ .usage = "codex", .description = "ChatGPT subscription" },
     .{ .usage = "grok", .description = "Grok subscription" },
     .{ .usage = "google", .description = "Sign in with Google (AI Pro or Ultra), or paste a Gemini API key with --api-key", .options = &google_login_options },
