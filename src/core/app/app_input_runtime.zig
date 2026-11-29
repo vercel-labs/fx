@@ -570,10 +570,10 @@ pub fn Runtime(comptime App: type) type {
                     }
                 },
                 .yank => {
-                    // A killed image yanked into a menu's query would outlive
-                    // the query, as a pasted one would (`modelPickerBorrowsComposer`).
+                    // A killed image yanked into a borrowed query would outlive
+                    // it, as a pasted one would (`composerBorrowedAsQuery`).
                     const killed_images = app.input_runtime.kill_ring.images.items.len;
-                    if (killed_images > 0 and paste_rt.modelPickerBorrowsComposer(app)) {
+                    if (killed_images > 0 and paste_rt.composerBorrowedAsQuery(app)) {
                         debug_trace.logf("input", "yank skipped reason=menu_borrows_composer images={d}", .{killed_images});
                         return;
                     }
@@ -1652,25 +1652,19 @@ pub fn Runtime(comptime App: type) type {
                 },
                 ' ' => {
                     dismissMentionSkillsMenuForSpace(app);
-                    // Under the open `/effort` or `/usage` menu the composer is
-                    // only its query, so a typed `/model <id> ` or `/provider `
-                    // switches nothing.
-                    const effort_menu_open = app.input_runtime.effort_menu.active;
-                    const usage_menu_open = usageMenuActive(app);
+                    // Under a catalog menu the composer is only its query, so
+                    // a typed `/model <id> ` switches nothing.
+                    const menu_owns_query = paste_rt.catalogMenuOwnsComposer(app);
                     if (app.input_runtime.edit_state.selectionRange() == null and
-                        !effort_menu_open and
-                        !usage_menu_open and
-                        !commandSkillsMenuActive(app) and
+                        !menu_owns_query and
                         completion_rt.hasModelQuery(app))
                     {
                         if (try completion_rt.advanceModelPickerOnSpace(app, agent)) {
                             app.shell.render_requests.request(.footer);
                         }
                     } else if (app.input_runtime.edit_state.selectionRange() == null and
-                        !effort_menu_open and
-                        !usage_menu_open and
+                        !menu_owns_query and
                         !agent.stream.active and
-                        !commandSkillsMenuActive(app) and
                         provider_picker_rt.hasQuery(app) and
                         try provider_picker_rt.advanceOnSpace(app))
                     {
@@ -1692,8 +1686,8 @@ pub fn Runtime(comptime App: type) type {
                     }
                 },
                 22 => {
-                    if (paste_rt.modelPickerBorrowsComposer(app)) {
-                        debug_trace.logf("input", "image attach skipped reason=model_picker_borrows_composer", .{});
+                    if (paste_rt.composerBorrowedAsQuery(app)) {
+                        debug_trace.logf("input", "image attach skipped reason=menu_borrows_composer", .{});
                         return;
                     }
                     switch (try image_commands.Commands(App).attachClipboardImage(app)) {
@@ -1779,7 +1773,7 @@ pub fn Runtime(comptime App: type) type {
                             selection.start
                         else
                             app.input_runtime.edit_state.cursor;
-                        if (byte == '$' and !file_picker_path.contains_position(app.input_runtime.edit_state.input.items, insertion_start) and !helpMenuActive(app) and !commandSkillsMenuActive(app) and !modelMenuActive(app) and !usageMenuActive(app) and !app.input_runtime.effort_menu.active) {
+                        if (byte == '$' and !file_picker_path.contains_position(app.input_runtime.edit_state.input.items, insertion_start) and !usageMenuActive(app) and !paste_rt.composerBorrowedAsQuery(app)) {
                             if ((try insertComposerSliceBounded(app, agent, &.{byte}, max_input_len, false)) == .limit_exceeded) {
                                 try input_limit_feedback.report(App, app, .composer, 1);
                                 return;
@@ -1811,17 +1805,20 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// While the picker borrows the composer, destructive global gestures
-        /// back out of the picker and restore the draft instead of acting on
-        /// the empty borrowed composer (clearing draft state would free the
-        /// stashed draft's pending image payloads; exiting would hand off an
-        /// empty composer). The restore also covers the inline effort and
-        /// fast stages, which borrow the composer after the menu closes.
+        /// While the model picker borrows the composer, Ctrl+C and Ctrl+D back
+        /// out of it and give the draft back, instead of freeing that draft's
+        /// pending images or quitting. This covers a Ctrl+P flow, including
+        /// its inline stages, and a card's "Change model", whose card comes
+        /// back once the query is gone (`settleModelChoiceTarget`).
         fn exitModelPickerShortcutIfActive(app: *App) bool {
             if (comptime !@hasField(App, "model_cache")) return false;
-            if (app.input_runtime.model_picker_draft == null) return false;
-            _ = closeModelMenu(app, true);
-            restoreModelPickerDraft(app);
+            if (app.input_runtime.model_picker_draft != null) {
+                _ = closeModelMenu(app, true);
+                restoreModelPickerDraft(app);
+            } else if (app.input_runtime.card_model_picker_draft != null) {
+                app.input_runtime.inputResetState().clearCurrent(app.alloc);
+                _ = app.input_runtime.restoreModelPickerDraft(app.alloc);
+            } else return false;
             app.shell.render_requests.request(.footer);
             return true;
         }
@@ -2592,12 +2589,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn restoreModelPickerDraft(app: *App) void {
-            if (app.input_runtime.model_picker_draft) |*draft| {
-                // The flow's picker stage and query belong to the borrowed
-                // composer, not to the draft coming back.
-                app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                draft.restore(app.alloc, app.input_runtime.composerStashView());
-                app.input_runtime.model_picker_draft = null;
+            if (app.input_runtime.restoreShortcutModelPickerDraft(app.alloc)) {
                 app.shell.render_requests.request(.footer);
             }
         }
@@ -9106,7 +9098,7 @@ test "U7: commandShowUsage while /usage is active preserves active menu and stas
     try std.testing.expectEqualStrings("keep draft", app.input_runtime.usage_draft.?.edit.input.items);
 }
 
-test "U8: modelPickerBorrowsComposer is true under /usage and pasted $demo does not open skills menu" {
+test "U8: composerBorrowedAsQuery is true under /usage and pasted $demo does not open skills menu" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -9119,7 +9111,7 @@ test "U8: modelPickerBorrowsComposer is true under /usage and pasted $demo does 
     app.skills.items = @constCast(&skills);
     app.input_runtime.usage_menu.active = true;
 
-    try std.testing.expect(input_paste_runtime.PasteEditRuntime(RoutingFakeApp).modelPickerBorrowsComposer(&app));
+    try std.testing.expect(input_paste_runtime.PasteEditRuntime(RoutingFakeApp).composerBorrowedAsQuery(&app));
     try input_paste_runtime.PasteEditRuntime(RoutingFakeApp).handlePastedBytes(&app, (&app).agent(), "$demo", 4096);
     try std.testing.expect(!app.skills.menu.active);
     try std.testing.expectEqualStrings("$demo", app.input_runtime.edit_state.input.items);
@@ -10323,6 +10315,93 @@ test "app_input_runtime ctrl+d while the picker borrows the composer closes inst
     try std.testing.expect(!app.should_exit);
 }
 
+test "app_input_runtime ctrl+c and ctrl+d over a card's model picker give the draft and its image back" {
+    const alloc = std.testing.allocator;
+    for ([_]u8{ 3, 4 }) |byte| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        defer app.clearPendingImages(app.agent());
+        try app.agent().pending_images.append(alloc, .{
+            .id = 1,
+            .path = try alloc.dupe(u8, "/tmp/image.png"),
+            .media_type = try alloc.dupe(u8, "image/png"),
+        });
+        try app.input_runtime.textReplacementState().replace(alloc, "draft [Image #1]");
+        // A card's "Change model" sets the draft aside and borrows the composer.
+        app.input_runtime.stashModelPickerDraft();
+        try app.input_runtime.textReplacementState().replace(alloc, "/model ");
+
+        try Runtime(RoutingFakeApp).handleByte(&app, byte, 4096, 100);
+
+        try std.testing.expectEqualStrings("draft [Image #1]", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
+        try std.testing.expect(app.input_runtime.card_model_picker_draft == null);
+        try std.testing.expect(!app.should_exit);
+        try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
+    }
+}
+
+test "app_input_runtime image input stays out of every menu that holds the composer as its query" {
+    const alloc = std.testing.allocator;
+    const Menu = enum { help, settings, effort };
+    for ([_]Menu{ .help, .settings, .effort }) |menu| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        switch (menu) {
+            .help => app.input_runtime.help_menu.open(),
+            .settings => app.input_runtime.settings_menu.open(),
+            .effort => try app.input_runtime.openEffortMenu(alloc, "test/model", .{ .reasoning_efforts = .fromSlice(&routing_cycle_efforts) }, .auto),
+        }
+        // Ctrl+V, then an empty bracketed paste, which some terminals send
+        // for an image-only clipboard.
+        try feedRoutingBytes(&app, "\x16");
+        try feedRoutingBytes(&app, "\x1b[200~\x1b[201~");
+        try std.testing.expectEqual(@as(usize, 0), app.clipboard_image_reads);
+        try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
+    }
+}
+
+test "app_input_runtime ctrl+y keeps a killed image out of the model picker and yanks plain text into the /effort query" {
+    const alloc = std.testing.allocator;
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        defer app.clearPendingImages(app.agent());
+        try app.agent().pending_images.append(alloc, .{
+            .id = 1,
+            .path = try alloc.dupe(u8, "/tmp/image.png"),
+            .media_type = try alloc.dupe(u8, "image/png"),
+        });
+        try app.input_runtime.textReplacementState().replace(alloc, "[Image #1]");
+        try app.input_runtime.entities.image_tokens.append(alloc, .{
+            .id = 1,
+            .span = .{ .raw_start = 0, .raw_end = "[Image #1]".len },
+        });
+        try feedRoutingBytes(&app, "\x15");
+        try std.testing.expectEqual(@as(usize, 1), app.input_runtime.kill_ring.images.items.len);
+        try feedRoutingBytes(&app, "\x10");
+        try std.testing.expect(app.model_cache.menu.active);
+
+        try feedRoutingBytes(&app, "\x19");
+
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try app.input_runtime.textReplacementState().replace(alloc, "abc");
+        try feedRoutingBytes(&app, "\x15");
+        try app.input_runtime.openEffortMenu(alloc, "test/model", .{ .reasoning_efforts = .fromSlice(&routing_cycle_efforts) }, .auto);
+
+        try feedRoutingBytes(&app, "\x19");
+
+        try std.testing.expect(app.input_runtime.effort_menu.active);
+        try std.testing.expectEqualStrings("abc", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.effort_menu.levels().len);
+    }
+}
+
 test "app_input_runtime ctrl+p catalog enter failure still closes and restores the draft" {
     var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
     const alloc = failing.allocator();
@@ -11303,7 +11382,7 @@ test "app_input_runtime empty composer paste skips the clipboard while the model
 
     const trace = try readTraceFileForTest(alloc, trace_path);
     defer alloc.free(trace);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "composer paste empty action=none reason=model_picker_borrows_composer"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "composer paste empty action=none reason=menu_borrows_composer"));
 }
 
 test "app_input_runtime ctrl+v paste of only control bytes traces the dropped bytes" {
@@ -11505,7 +11584,7 @@ test "app_input_runtime control-only paste under the model picker traces its dro
 
     try feedRoutingBytes(&app, "\x1b[200~\x01\x02\x1b[201~");
 
-    try std.testing.expect(input_paste_runtime.PasteEditRuntime(RoutingFakeApp).modelPickerBorrowsComposer(&app));
+    try std.testing.expect(input_paste_runtime.PasteEditRuntime(RoutingFakeApp).composerBorrowedAsQuery(&app));
     try std.testing.expectEqual(@as(usize, 0), app.clipboard_image_reads);
     try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
     try std.testing.expectEqualStrings(
