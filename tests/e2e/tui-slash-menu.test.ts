@@ -1155,6 +1155,38 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "sandbox setup keeps 256-byte team_slug and 256-byte project_name in Last destination used",
+    async () => {
+      const fxBin = realpathSync(FX_BIN);
+      const longTeam = "t".repeat(256);
+      const longProject = "p".repeat(256);
+      gateway = startFakeGateway([fakeGatewayFinalText("SANDBOX_SETUP_LONG_DEST_OK")]);
+      const stderrPath = await launchSandboxSession(true, {
+        lastDestination: { teamSlug: longTeam, projectName: longProject },
+      });
+
+      await session!.sendText("/sandbox setup");
+      await session!.waitForReplyAndTurnEnd("SANDBOX_SETUP_LONG_DEST_OK", 10_000);
+
+      expect(gateway.requests).toHaveLength(1);
+      const prompt = gatewayPromptText(gateway.requests[0]!.body);
+      expect(prompt).toContain(`- Last destination used: ${longTeam} / ${longProject}`);
+      expect(prompt).toContain(
+        sandboxSetupPrompt({
+          fxBin,
+          lastDestination: { teamSlug: longTeam, projectName: longProject },
+        }),
+      );
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await session!.sendText("/quit");
+      expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "sandbox setup with remote commands off names the setting and sends no turn",
     async () => {
       gateway = startFakeGateway([]);
