@@ -1568,6 +1568,36 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
       );
     });
   }, TIMEOUT * 3);
+
+  test("Vercel CLI currentTeam of . or .. is refused without calling /v2/teams/. or running", async () => {
+    for (const badTeam of [".", ".."]) {
+      await withSetup(
+        {
+          teams: [teamWithSandbox(fakeTeam)],
+          user: { ...fakeUser, defaultTeamId: null },
+        },
+        async (setup) => {
+          await withSandboxFixture(
+            shellCall({ command: "echo should-not-run", runner: "remote" }),
+            async (fixture) => {
+              writeCliLoginAndTeam(fixture.home, { currentTeam: badTeam });
+              const run = await acpRun(fixture, ["Run it."], answerCopy("Yes"), {
+                env: { VERCEL_TOKEN: undefined, XDG_DATA_HOME: undefined },
+              });
+              expect(run.elicitations).toEqual([]);
+              expect(setup.api.log.filter((entry) => entry.path.startsWith("/v2/teams/."))).toEqual([]);
+              expect(setup.api.log.map((entry) => entry.route)).toEqual(["user"]);
+              expect(toolTexts(fixture.gateway)).toContain("fx did not run this command:");
+              expect(execEvents(fixture)).toEqual([]);
+            },
+            NO_REMOTE,
+            true,
+            setup,
+          );
+        },
+      );
+    }
+  }, TIMEOUT * 3);
 });
 
 describe("remote setup without a channel, and the login refusals (AC-7, AC-18, AC-30, E10)", () => {
