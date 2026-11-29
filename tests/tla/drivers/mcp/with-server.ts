@@ -10,6 +10,8 @@
 // listens on the fixed `--port`; the last two are polled until they accept
 // connections. Client arguments may contain `{port}`.
 
+import { Utf8Stream } from "../../../e2e/utf8-stream";
+
 function freePort(): number {
   const server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
   const port = server.port;
@@ -60,11 +62,12 @@ async function main(): Promise<number> {
       }
     } else {
       const reader = server.stdout.getReader();
+      const utf8 = new Utf8Stream();
       let text = "";
       while (port === 0) {
         const { value, done } = await reader.read();
         if (done) throw new Error("server exited before listening");
-        text += new TextDecoder().decode(value);
+        text += utf8.push(value);
         const match = text.match(/\{"listening":(\d+)\}/);
         if (match) port = Number(match[1]);
       }

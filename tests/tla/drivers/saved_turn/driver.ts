@@ -36,6 +36,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "nod
 import { join } from "node:path";
 import { binary, targetHelpers, testEnvironment } from "../lib/context";
 import { TLA_ROOT, outDir, tlcToolchain, writeJson } from "../lib/tlc";
+import { Utf8Stream } from "../../../e2e/utf8-stream";
 
 type Kind = "tool" | "tool_silent" | "empty" | "blank" | "final";
 type Reply = { kind: Kind; switchBranch?: boolean };
@@ -280,9 +281,10 @@ async function runAcpTwice(ws: Workspace, env: Record<string, string>, afterFirs
   const lines: string[] = [];
   const waiters: Array<(line: string) => void> = [];
   (async () => {
+    const utf8 = new Utf8Stream();
     let buffer = "";
     for await (const chunk of child.stdout) {
-      buffer += new TextDecoder().decode(chunk);
+      buffer += utf8.push(chunk);
       const pieces = buffer.split("\n");
       buffer = pieces.pop() ?? "";
       for (const line of pieces) {

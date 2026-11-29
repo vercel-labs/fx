@@ -4,6 +4,7 @@
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { TraceRecord } from "./trace";
+import { Utf8Stream } from "../../../e2e/utf8-stream";
 
 export const FIXTURE = join(import.meta.dirname, "fixtures", "stdio-server.ts");
 /** The engine models' fake Streamable HTTP server with fake OAuth, used read-only. */
@@ -81,12 +82,13 @@ export async function startFake(f: Fixture, server: Record<string, unknown> = {}
   writeFileSync(auth, JSON.stringify({ servers: [server], challengeScope: "mcp:read", ...gate }));
   const child = Bun.spawn([BUN, HTTP_FAKE, "--script", rules, "--log", log, "--auth", auth], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   const reader = child.stdout.getReader();
+  const utf8 = new Utf8Stream();
   let text = "";
   const deadline = Date.now() + 10_000;
   while (!text.includes("\n") && Date.now() < deadline) {
     const { value, done } = await reader.read();
     if (done) break;
-    text += new TextDecoder().decode(value);
+    text += utf8.push(value);
   }
   const port = JSON.parse(text.split("\n")[0]!).listening as number;
   const entries = () => (existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []) as FakeEntry[];
@@ -117,8 +119,16 @@ export function checkAnswers(entries: FakeEntry[]): { token: string; t: number; 
 export async function cliLogin(binary: string, f: Fixture) {
   const child = Bun.spawn([binary, "mcp", "login", "--no-browser", "web"], { cwd: f.workspace, env: fxEnv(f), stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   let out = "", err = "";
-  void (async () => { for await (const c of child.stdout) out += new TextDecoder().decode(c); })();
-  void (async () => { for await (const c of child.stderr) err += new TextDecoder().decode(c); })();
+  void (async () => {
+    const utf8 = new Utf8Stream();
+    for await (const c of child.stdout) out += utf8.push(c);
+    out += utf8.end();
+  })();
+  void (async () => {
+    const utf8 = new Utf8Stream();
+    for await (const c of child.stderr) err += utf8.push(c);
+    err += utf8.end();
+  })();
   const killer = setTimeout(() => child.kill("SIGKILL"), 60_000);
   return {
     child, out: () => out, err: () => err,

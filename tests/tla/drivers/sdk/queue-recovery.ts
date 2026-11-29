@@ -24,6 +24,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TLA_ROOT, outDir, runTlc, writeJson } from "../lib/tlc";
+import { Utf8Stream } from "../../../e2e/utf8-stream";
 
 type Plan = {
   first?: boolean;
@@ -133,10 +134,11 @@ async function runProcess(plan: Plan & Record<string, unknown>, log: string): Pr
   const proc = Bun.spawn([node as string, child, planFile], { env, stdout: "pipe", stderr: Bun.file(log) });
   const events: Event[] = [];
   let buffered = "";
+  const utf8 = new Utf8Stream();
   const timer = setTimeout(() => proc.kill(9), 180_000);
   try {
     for await (const chunk of proc.stdout as unknown as AsyncIterable<Uint8Array>) {
-      buffered += new TextDecoder().decode(chunk);
+      buffered += utf8.push(chunk);
       for (let index = buffered.indexOf("\n"); index >= 0; index = buffered.indexOf("\n")) {
         const event = JSON.parse(buffered.slice(0, index)) as Event;
         buffered = buffered.slice(index + 1);
