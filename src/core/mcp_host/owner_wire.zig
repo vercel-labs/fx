@@ -795,8 +795,12 @@ test "what the owner's engine left out of a list crosses with it, by reason, and
     var dropped: mcp.tools.Dropped = .{};
     dropped.add(.repeated_field, 2);
     dropped.add(.over_limit, 1);
+    dropped.add(.escaped_name, 4);
     const sent = try expectOwner(a, .{ .tools = .{ .key = key, .ok = true, .fresh = true, .needs_auth = false, .dropped = dropped } });
     try testing.expectEqual(dropped, sent.tools.dropped);
+    // Each reason is its own field, so a session that has no field for a reason skips it: no wire code knows `escaped_name`.
+    const frame_with_escaped = try encode(a, @as(OwnerMessage, .{ .tools = .{ .key = key, .ok = true, .fresh = true, .needs_auth = false, .dropped = dropped } }));
+    try testing.expect(std.mem.find(u8, frame_with_escaped, "\"dropped_escaped_name\":4") != null);
     // Only the reasons that left tools out are written, so a frame that left none out is the frame an older owner sends.
     const frame = try encode(a, @as(OwnerMessage, .{ .tools = .{ .key = key, .ok = true, .fresh = true, .needs_auth = false } }));
     try testing.expect(std.mem.find(u8, frame, "dropped_") == null);

@@ -342,15 +342,16 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.sendHexBytes(["12"]);
       await session.waitForPane(() => fake.reportRanges().length > beforeReload, TIMEOUT);
 
-      // Esc 1: clear query while staying in detail
+      // Esc 1: leave the detail for the table, which keeps the query.
       await session.sendKeys("Escape");
-      await session.waitForText("3 of 14", TIMEOUT);
-      // Esc 2: leave detail back to table
+      const back = await session.waitForPane(
+        (pane) => pane.includes("Usage 4  today  7d  [month]") && !pane.includes("model 3 of 4"),
+        TIMEOUT,
+      );
+      expect(back).toContain("┃ op");
+      // Esc 2: close /usage and clear the query.
       await session.sendKeys("Escape");
-      await session.waitForText("Usage 14  today  7d  [month]", TIMEOUT);
-      // Esc 3: close /usage
-      await session.sendKeys("Escape");
-      await session.waitForPane((pane) => !pane.includes("Usage 14"), TIMEOUT);
+      await session.waitForPane((pane) => !pane.includes("Usage 4") && !pane.includes("┃ op"), TIMEOUT);
     },
     TIMEOUT * 2,
   );
@@ -445,6 +446,38 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
   );
 
   test(
+    "FXC-1930: one Esc closes /usage with a typed query and gives back the draft it set aside",
+    async () => {
+      const { home, env } = start("fx-tui-usage-one-esc-", { report: (from) => rows(from) });
+      const fxDir = join(home, ".fx");
+      mkdirSync(fxDir, { recursive: true });
+      writeFileSync(
+        join(fxDir, "settings.json"),
+        JSON.stringify({ session_titles: false, shortcuts: { "ctrl+f": "/usage" } }),
+      );
+      session = await TmuxSession.create({
+        env: { ...env, AI_GATEWAY_API_KEY: "e2e-usage-key" },
+      });
+      await session.waitForComposer(TIMEOUT);
+
+      const draft = "please fix the login bug";
+      await session.sendLiteralText(draft);
+      await session.waitForText(draft, TIMEOUT);
+      await session.sendHexBytes(["06"]);
+      await session.waitForText("tab period", TIMEOUT);
+      await session.sendLiteralText("prov");
+      await session.waitForText("┃ prov", TIMEOUT);
+
+      await session.sendKeys("Escape");
+      const closed = await session.waitForPane((pane) => !pane.includes("tab period"), 5_000);
+      const composer = closed.split("\n").find((line) => line.includes("┃")) ?? "";
+      expect(composer).toContain(draft);
+      expect(composer).not.toContain("prov");
+    },
+    TIMEOUT,
+  );
+
+  test(
     "E1: Right arrow on /provider codex under /usage keeps /usage open and leaves query unchanged",
     async () => {
       const { env } = start("fx-tui-usage-right-", { report: (from) => rows(from) });
@@ -518,9 +551,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       expect(during).not.toContain("[Image 1]");
 
       await session.sendKeys("Escape");
-      await session.waitForPane((pane) => !pane.includes("tiny.png"), 5_000);
-      await session.sendKeys("Escape");
-      await session.waitForPane((pane) => !pane.includes("tab period"), 5_000);
+      await session.waitForPane((pane) => !pane.includes("tiny.png") && !pane.includes("tab period"), 5_000);
       await session.sendLiteralText("after");
       const after = await session.waitForText("┃ after", 5_000);
       expect(after).not.toContain("[Image 1]");

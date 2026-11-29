@@ -11,7 +11,6 @@ const app_permission_runtime = @import("app_permission_runtime.zig");
 const personal_shortcut_runtime = @import("personal_shortcut_runtime.zig");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
-const app_trust_runtime = @import("app_trust_runtime.zig");
 const app_workspace_runtime = @import("app_workspace_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const project_config = @import("../mcp/project_config.zig");
@@ -223,7 +222,6 @@ pub fn Runtime(comptime App: type) type {
 
         const routeSlashCompletionMove = completion_rt.routeSlashCompletionMove;
         const advanceModelPickerOnSpace = completion_rt.advanceModelPickerOnSpace;
-        const routeModifiedHistory = completion_rt.routeModifiedHistory;
         const routePlainVertical = completion_rt.routePlainVertical;
         const routeVisiblePickerMove = completion_rt.routeVisiblePickerMove;
         const navigateModelPicker = completion_rt.navigateModelPicker;
@@ -669,15 +667,12 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        /// True when no surface sits above the composer: trust, paste, approval,
+        /// True when no surface sits above the composer: paste, approval,
         /// question, transcript, agents, pickers, menus, and an open model
         /// picker all keep their own keys.
         fn composerOwnsKeyboard(app: *App, agent: *AppAgent) bool {
             if (comptime @hasField(AppAgent, "wait_card_prompt")) {
                 if (agent.wait_card_prompt.isActive()) return false;
-            }
-            if (comptime @hasField(App, "trust")) {
-                if (app.trust.asking()) return false;
             }
             if (terminalPasteActive(app)) return false;
             if (agent.question_prompt.isActive() or approvalOwnsCurrentSurface(app, agent)) return false;
@@ -715,9 +710,6 @@ pub fn Runtime(comptime App: type) type {
                     .action => |decoded| decoded.action != .ignore,
                 };
                 if (user_key) app_upgrade_runtime.Runtime(App).noteUserInput(app, io_mod.milliTimestamp());
-            }
-            if (comptime @hasField(App, "trust")) {
-                if (try app_trust_runtime.Runtime(App).routeIngress(app, ingress)) return null;
             }
             if (terminalIngressCancelsPendingFullTranscriptOpen(ingress)) {
                 _ = full_transcript_rt.cancelPendingOpenForInput(app);
@@ -1203,12 +1195,12 @@ pub fn Runtime(comptime App: type) type {
                 const card = &agents.screenAgentOf(app).wait_card_prompt;
                 if (card.isActive() and !agentsMenuActive(app)) {
                     switch (resolved) {
-                        .history_up, .cursor_up => {
+                        .cursor_up => {
                             card.moveChoice(-1);
                             app.shell.render_requests.request(.modal);
                             return .done;
                         },
-                        .history_down, .cursor_down => {
+                        .cursor_down => {
                             card.moveChoice(1);
                             app.shell.render_requests.request(.modal);
                             return .done;
@@ -1224,14 +1216,6 @@ pub fn Runtime(comptime App: type) type {
             }
 
             switch (resolved) {
-                .history_up => {
-                    try completion_rt.routeModifiedHistory(app, agents.screenAgentOf(app), .up, -1);
-                    app.shell.render_requests.request(.footer);
-                },
-                .history_down => {
-                    try completion_rt.routeModifiedHistory(app, agents.screenAgentOf(app), .down, 1);
-                    app.shell.render_requests.request(.footer);
-                },
                 .cursor_up => {
                     try completion_rt.routePlainVertical(app, agents.screenAgentOf(app), .up, -1);
                     app.shell.render_requests.request(.footer);
@@ -2160,8 +2144,8 @@ pub fn Runtime(comptime App: type) type {
                     else => if (raw.byte >= 0x80) return false,
                 },
                 .action => |decoded| switch (decoded.action) {
-                    .cursor_up, .history_up => _ = try completion_rt.routeAgentsMenuMove(app, agent, -1),
-                    .cursor_down, .history_down => _ = try completion_rt.routeAgentsMenuMove(app, agent, 1),
+                    .cursor_up => _ = try completion_rt.routeAgentsMenuMove(app, agent, -1),
+                    .cursor_down => _ = try completion_rt.routeAgentsMenuMove(app, agent, 1),
                     .delete_next => if (agentsMenuSearching(app)) {
                         noteAgentsMenuSearchEdit(app, .delete);
                         return false;
@@ -3573,17 +3557,11 @@ pub fn Runtime(comptime App: type) type {
             return false;
         }
 
+        /// A detail screen goes back to the table and keeps the query. The
+        /// table closes on one press, clears the query, and gives back the
+        /// draft `/usage` set aside, as help, settings, and `/model` do.
         fn cancelUsageMenu(app: *App, reason: []const u8) bool {
             if (!usageMenuActive(app)) return false;
-            const query = app.input_runtime.edit_state.input.items;
-            if (query.len > 0) {
-                const prev_name = app.input_runtime.usage_menu.selectedModelName(query);
-                debug_trace.logf("input", "usage search cleared bytes={d} reason={s}", .{ query.len, reason });
-                app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-                app.input_runtime.usage_menu.preserveSelectionAfterQueryClear(prev_name);
-                return true;
-            }
             if (app.input_runtime.usage_menu.closeDetail()) return true;
             app_commands.Handlers(App).closeUsageMenu(app, reason);
             return true;
@@ -4782,12 +4760,12 @@ test "app_input_runtime one-row session picker keeps reverse scrolling sticky" {
 
     var down: usize = 0;
     while (down < 5) : (down += 1) {
-        try Runtime(RoutingFakeApp).routeModifiedHistory(&app, (&app).agent(), .down, 1);
+        try Runtime(RoutingFakeApp).routePlainVertical(&app, (&app).agent(), .down, 1);
     }
     try std.testing.expectEqual(@as(usize, 5), picker.selected);
     try std.testing.expectEqual(@as(usize, 5), picker.window_start);
 
-    try Runtime(RoutingFakeApp).routeModifiedHistory(&app, (&app).agent(), .up, -1);
+    try Runtime(RoutingFakeApp).routePlainVertical(&app, (&app).agent(), .up, -1);
     try std.testing.expectEqual(@as(usize, 4), picker.selected);
     try std.testing.expectEqual(@as(usize, 4), picker.window_start);
 }
@@ -4810,13 +4788,13 @@ test "app_input_runtime roomy session picker scrolls after twenty inline rows" {
 
     var down: usize = 0;
     while (down < 20) : (down += 1) {
-        try Runtime(RoutingFakeApp).routeModifiedHistory(&app, (&app).agent(), .down, 1);
+        try Runtime(RoutingFakeApp).routePlainVertical(&app, (&app).agent(), .down, 1);
     }
 
     try std.testing.expectEqual(@as(usize, 20), picker.selected);
     try std.testing.expectEqual(@as(usize, 1), picker.window_start);
 
-    try Runtime(RoutingFakeApp).routeModifiedHistory(&app, (&app).agent(), .up, -1);
+    try Runtime(RoutingFakeApp).routePlainVertical(&app, (&app).agent(), .up, -1);
     try std.testing.expectEqual(@as(usize, 19), picker.selected);
     try std.testing.expectEqual(@as(usize, 1), picker.window_start);
 }
@@ -4827,7 +4805,7 @@ test "app_input_runtime help menu navigation skips headings and Enter executes s
     defer app.deinit();
     app.input_runtime.help_menu.open();
 
-    try Runtime(RoutingFakeApp).routeModifiedHistory(&app, (&app).agent(), .down, 1);
+    try Runtime(RoutingFakeApp).routePlainVertical(&app, (&app).agent(), .down, 1);
     try std.testing.expectEqual(@as(usize, 1), app.input_runtime.help_menu.selected_index);
 
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
@@ -4901,7 +4879,7 @@ test "app_input_runtime session picker uses the expanded responsive window befor
 
     var down: usize = 0;
     while (down < 6) : (down += 1) {
-        try Runtime(RoutingFakeApp).routeModifiedHistory(&app, (&app).agent(), .down, 1);
+        try Runtime(RoutingFakeApp).routePlainVertical(&app, (&app).agent(), .down, 1);
     }
 
     try std.testing.expectEqual(@as(usize, 6), picker.selected);
@@ -4929,13 +4907,13 @@ test "app_input_runtime session picker navigation keeps the inline window stable
 
     var down: usize = 0;
     while (down < 4) : (down += 1) {
-        try Runtime(RoutingFakeApp).routeModifiedHistory(&app, (&app).agent(), .down, 1);
+        try Runtime(RoutingFakeApp).routePlainVertical(&app, (&app).agent(), .down, 1);
     }
 
     try std.testing.expectEqual(@as(usize, 4), picker.selected);
     try std.testing.expectEqual(@as(usize, 0), picker.window_start);
 
-    try Runtime(RoutingFakeApp).routeModifiedHistory(&app, (&app).agent(), .down, 1);
+    try Runtime(RoutingFakeApp).routePlainVertical(&app, (&app).agent(), .down, 1);
 
     try std.testing.expectEqual(@as(usize, 5), picker.selected);
     try std.testing.expectEqual(@as(usize, 0), picker.window_start);
@@ -4948,7 +4926,7 @@ test "app_input_runtime routes auth picker navigation before composer history" {
     app.auth.source_inventory = auth_runtime.SourceSet.initMany(&.{ .ai_gateway_api_key, .fx_login });
     app.auth.openPicker(alloc);
 
-    try Runtime(RoutingFakeApp).routeModifiedHistory(&app, (&app).agent(), .down, 1);
+    try Runtime(RoutingFakeApp).routePlainVertical(&app, (&app).agent(), .down, 1);
 
     try std.testing.expect((auth_runtime.Choice{ .action = .switch_provider }).eql(app.auth.pickerView().selected_choice.?));
     try std.testing.expectEqual(@as(?usize, null), app.input_runtime.composer_history.activeIndex());
@@ -5396,12 +5374,12 @@ test "app_input_runtime skills menu navigation clamps before prompt history" {
     app.skills.items = @constCast(&skills);
     app.skills.openMenu();
 
-    try Runtime(RoutingFakeApp).routeModifiedHistory(&app, (&app).agent(), .down, 1);
+    try Runtime(RoutingFakeApp).routePlainVertical(&app, (&app).agent(), .down, 1);
     try std.testing.expectEqual(@as(usize, 1), app.skills.menu.selected_index);
 
     // At the last skill, down clamps (stays on the last) and does not fall
     // through to prompt history.
-    try Runtime(RoutingFakeApp).routeModifiedHistory(&app, (&app).agent(), .down, 1);
+    try Runtime(RoutingFakeApp).routePlainVertical(&app, (&app).agent(), .down, 1);
     try std.testing.expectEqual(@as(usize, 1), app.skills.menu.selected_index);
 }
 
@@ -5444,7 +5422,7 @@ test "app_input_runtime skills menu navigation remains interactive while streami
     app.skills.openMenu();
     app.agent().stream.active = true;
 
-    try Runtime(RoutingFakeApp).routeModifiedHistory(&app, (&app).agent(), .down, 1);
+    try Runtime(RoutingFakeApp).routePlainVertical(&app, (&app).agent(), .down, 1);
 
     try std.testing.expectEqual(@as(usize, 1), app.skills.menu.selected_index);
 }
@@ -5472,7 +5450,7 @@ test "app_input_runtime command skills navigation uses the inline composer windo
     try app.input_runtime.textReplacementState().replace(alloc, "one\ntwo\nthree\nfour\nfive\nsix\nseven");
     app.skills.openMenuWithQuery(.command, null, "");
 
-    try Runtime(RoutingFakeApp).routeModifiedHistory(&app, (&app).agent(), .down, 1);
+    try Runtime(RoutingFakeApp).routePlainVertical(&app, (&app).agent(), .down, 1);
 
     try std.testing.expectEqual(@as(usize, 1), app.skills.menu.selected_index);
     try std.testing.expectEqual(@as(usize, 1), app.skills.menu.window_start);
@@ -6503,7 +6481,7 @@ test "app_input_runtime hidden zero-match dollar menu yields navigation to the c
     try std.testing.expect(!app.skills.menuVisible());
     try std.testing.expectEqual("$missing".len, app.input_runtime.edit_state.cursor);
 
-    try Runtime(RoutingFakeApp).routeModifiedHistory(&app, (&app).agent(), .up, 1);
+    try Runtime(RoutingFakeApp).routePlainVertical(&app, (&app).agent(), .up, -1);
 
     try std.testing.expectEqualStrings("$missing", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.cursor);
@@ -6583,7 +6561,7 @@ test "app_input_runtime model catalog owns search navigation and provider tabs" 
     try std.testing.expect(app.model_cache.menu.active);
     try std.testing.expectEqualStrings("", app.model_cache.menu.query());
 
-    try Runtime(RoutingFakeApp).routeModifiedHistory(&app, (&app).agent(), .down, 1);
+    try Runtime(RoutingFakeApp).routePlainVertical(&app, (&app).agent(), .down, 1);
     try std.testing.expectEqual(@as(usize, 1), app.model_cache.menu.selected_index);
 
     try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 102);
@@ -6705,12 +6683,12 @@ test "app_input_runtime session picker navigation clamps before prompt history" 
     picker.load_state = .ready;
     for (0..2) |index| try appendRoutingSessionPickerSummary(alloc, picker, index);
 
-    try Runtime(RoutingFakeApp).routeModifiedHistory(&app, (&app).agent(), .down, 1);
+    try Runtime(RoutingFakeApp).routePlainVertical(&app, (&app).agent(), .down, 1);
     try std.testing.expectEqual(@as(usize, 1), picker.selected);
 
     // At the last session, down clamps (stays on the last) and does not fall
     // through to prompt history.
-    try Runtime(RoutingFakeApp).routeModifiedHistory(&app, (&app).agent(), .down, 1);
+    try Runtime(RoutingFakeApp).routePlainVertical(&app, (&app).agent(), .down, 1);
     try std.testing.expectEqual(@as(usize, 1), picker.selected);
 }
 
@@ -6811,7 +6789,7 @@ test "app_input_runtime approval escape arrows move choices directly" {
     try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{ .label = "shell.run npm test" }));
 
     app.agent().approval_prompt.decision.choice_index = 1;
-    try Runtime(RoutingFakeApp).routeApprovalEscapeAction(&app, (&app).agent(), .history_up, null);
+    try Runtime(RoutingFakeApp).routeApprovalEscapeAction(&app, (&app).agent(), .cursor_up, null);
     try std.testing.expectEqual(@as(u8, 0), app.agent().approval_prompt.decision.choice_index);
     try std.testing.expectEqual(@as(usize, 0), app.approval_screen.document_scroll_rows);
     try std.testing.expect(app.shell.render_requests.hasReason(.modal));
@@ -6824,7 +6802,7 @@ test "app_input_runtime approval escape arrows move choices directly" {
 
     app.shell.render_requests.clearReason(.modal);
     app.agent().approval_prompt.decision.choice_index = 1;
-    try Runtime(RoutingFakeApp).routeApprovalEscapeAction(&app, (&app).agent(), .history_down, null);
+    try Runtime(RoutingFakeApp).routeApprovalEscapeAction(&app, (&app).agent(), .cursor_down, null);
     try std.testing.expectEqual(@as(u8, 2), app.agent().approval_prompt.decision.choice_index);
     try std.testing.expectEqual(@as(usize, 0), app.approval_screen.document_scroll_rows);
     try std.testing.expect(app.shell.render_requests.hasReason(.modal));
@@ -7961,7 +7939,7 @@ test "app_input_runtime file picker navigation respects completion cap" {
     presentRoutingFilePicker(&app);
     app.input_runtime.picker.file_completion_index = file_picker_completion_cap - 1;
 
-    try Runtime(RoutingFakeApp).routeModifiedHistory(&app, (&app).agent(), .down, 1);
+    try Runtime(RoutingFakeApp).routePlainVertical(&app, (&app).agent(), .down, 1);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.file_completion_index);
 }
 
@@ -7987,12 +7965,12 @@ test "app_input_runtime file picker window moves up before reverse scrolling" {
     presentRoutingFilePicker(&app);
     var down: usize = 0;
     while (down < 6) : (down += 1) {
-        try Runtime(RoutingFakeApp).routeModifiedHistory(&app, (&app).agent(), .down, 1);
+        try Runtime(RoutingFakeApp).routePlainVertical(&app, (&app).agent(), .down, 1);
     }
     try std.testing.expectEqual(@as(usize, 6), app.input_runtime.picker.file_completion_index);
     try std.testing.expectEqual(@as(usize, 1), app.input_runtime.picker.file_completion_window_start);
 
-    try Runtime(RoutingFakeApp).routeModifiedHistory(&app, (&app).agent(), .up, -1);
+    try Runtime(RoutingFakeApp).routePlainVertical(&app, (&app).agent(), .up, -1);
     try std.testing.expectEqual(@as(usize, 5), app.input_runtime.picker.file_completion_index);
     try std.testing.expectEqual(@as(usize, 1), app.input_runtime.picker.file_completion_window_start);
 }
@@ -8239,13 +8217,13 @@ test "app_input_runtime question escape arrows preserve modal contracts" {
     try app.agent().question_prompt.syncFrom(alloc, &entries);
 
     app.agent().question_prompt.entries.items[0].choice_index = 1;
-    try Runtime(RoutingFakeApp).routeQuestionEscapeAction(&app, (&app).agent(), .history_up, null);
+    try Runtime(RoutingFakeApp).routeQuestionEscapeAction(&app, (&app).agent(), .cursor_up, null);
     try std.testing.expectEqual(@as(u8, 0), currentQuestionChoiceForRoutingTest(&app.agent().question_prompt));
     try std.testing.expect(app.shell.render_requests.hasReason(.modal));
 
     app.shell.render_requests.clearReason(.modal);
     app.agent().question_prompt.entries.items[0].choice_index = 1;
-    try Runtime(RoutingFakeApp).routeQuestionEscapeAction(&app, (&app).agent(), .history_down, null);
+    try Runtime(RoutingFakeApp).routeQuestionEscapeAction(&app, (&app).agent(), .cursor_down, null);
     try std.testing.expectEqual(@as(u8, 2), currentQuestionChoiceForRoutingTest(&app.agent().question_prompt));
     try std.testing.expect(app.shell.render_requests.hasReason(.modal));
 
@@ -8415,10 +8393,6 @@ test "app_input_runtime plain question arrows stay within multiline freeform ans
 
     try Runtime(RoutingFakeApp).routeQuestionEscapeAction(&app, (&app).agent(), .cursor_down, null);
     try std.testing.expectEqual(@as(usize, 8), app.agent().question_prompt.entries.items[0].freeform_cursor);
-
-    try Runtime(RoutingFakeApp).routeQuestionEscapeAction(&app, (&app).agent(), .history_up, null);
-    try std.testing.expect(!app.agent().question_prompt.isFreeformSelected());
-    try std.testing.expectEqual(@as(?usize, null), app.agent().question_prompt.entries.items[0].freeform_preferred_column);
 }
 
 test "app_input_runtime question modal ignores non-modal text" {
@@ -8747,7 +8721,7 @@ test "app_input_runtime Ghostty Escape release leaves the usage dashboard open" 
     try std.testing.expect(app.input_runtime.usage_menu.active);
 }
 
-test "app_input_runtime usage dashboard accepts search typing, refreshes on ctrl+r, and clears query before detail on Esc" {
+test "app_input_runtime usage dashboard accepts search typing, refreshes on ctrl+r, and on Esc leaves detail before it closes and clears the query" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -8768,16 +8742,57 @@ test "app_input_runtime usage dashboard accepts search typing, refreshes on ctrl
     try std.testing.expect(!app.agent().session_persistence.session_picker.active);
 
     try feedRoutingBytes(&app, "\x1b[27;1:1u");
-    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
-    try std.testing.expect(app.input_runtime.usage_menu.active);
-    try std.testing.expect(app.input_runtime.usage_menu.detail);
-
-    try feedRoutingBytes(&app, "\x1b[27;1:1u");
+    try std.testing.expectEqualStrings("rop", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.input_runtime.usage_menu.active);
     try std.testing.expect(!app.input_runtime.usage_menu.detail);
 
     try feedRoutingBytes(&app, "\x1b[27;1:1u");
     try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+}
+
+test "FXC-1930: one Esc closes /usage with a typed query, clears the query, and gives back the stashed draft" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+
+    try feedRoutingBytes(&app, "keep my prompt");
+    app.input_runtime.stashUsageDraft();
+    app.input_runtime.usage_menu.active = true;
+    try feedRoutingBytes(&app, "op");
+    try std.testing.expectEqualStrings("op", app.input_runtime.edit_state.input.items);
+
+    try feedRoutingBytes(&app, "\x1b[27;1:1u");
+
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expectEqualStrings("keep my prompt", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.input_runtime.usage_draft == null);
+}
+
+test "FXC-1930: Esc on a /usage detail with a query goes back to the filtered table, and the next Esc closes" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+
+    app.input_runtime.usage_menu.open(
+        try makeUsageTestSnapshot(alloc, &.{ "anthropic/claude-opus-4-6", "openai/gpt-5" }),
+        1,
+    );
+    try feedRoutingBytes(&app, "gpt");
+    try std.testing.expect(app.input_runtime.usage_menu.openDetail(app.input_runtime.edit_state.input.items));
+
+    try feedRoutingBytes(&app, "\x1b[27;1:1u");
+    try std.testing.expect(app.input_runtime.usage_menu.active);
+    try std.testing.expect(!app.input_runtime.usage_menu.detail);
+    try std.testing.expectEqualStrings("gpt", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings(
+        "openai/gpt-5",
+        app.input_runtime.usage_menu.selectedModelName(app.input_runtime.edit_state.input.items).?,
+    );
+
+    try feedRoutingBytes(&app, "\x1b[27;1:1u");
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 }
 
 fn makeUsageTestSnapshot(alloc: std.mem.Allocator, names: []const []const u8) !usage.Snapshot {
@@ -11083,15 +11098,7 @@ test "app_input_runtime active multiline history moves vertically before advanci
     try std.testing.expectEqual(app.input_runtime.edit_state.input.items.len, app.input_runtime.edit_state.cursor);
 
     try input_completion_runtime.CompletionRuntime(RoutingFakeApp).navigatePromptHistory(&app, (&app).agent(), -1);
-    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(
-        &app,
-        .history_up,
-        null,
-        null,
-        null,
-        false,
-        4096,
-    );
+    try input_completion_runtime.CompletionRuntime(RoutingFakeApp).navigatePromptHistory(&app, (&app).agent(), -1);
     try std.testing.expectEqualStrings("older", app.input_runtime.edit_state.input.items);
 
     try openRoutingAuthPicker(&app);
@@ -13456,7 +13463,7 @@ test "app_input_runtime tiny footer keeps wrapped slash picker visible" {
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.slash_completion_index);
 }
 
-test "app_input_runtime plain vertical edge history resets preferred column exactly" {
+test "app_input_runtime plain vertical moves to the draft edge keep the preferred column" {
     const alloc = std.testing.allocator;
     var top = FakeApprovalCancelApp{ .alloc = alloc };
     defer top.deinit();
@@ -13466,11 +13473,6 @@ test "app_input_runtime plain vertical edge history resets preferred column exac
     try Runtime(FakeApprovalCancelApp).routePlainVertical(&top, (&top).agent(), .up, -1);
     try std.testing.expectEqual(@as(usize, 0), top.input_runtime.edit_state.cursor);
     try std.testing.expectEqual(@as(?usize, 6), top.input_runtime.vertical_navigation.preferredColumn());
-    try Runtime(FakeApprovalCancelApp).routeModifiedHistory(&top, (&top).agent(), .up, -1);
-    try std.testing.expectEqual(@as(usize, 0), top.input_runtime.edit_state.cursor);
-    try std.testing.expect(top.input_runtime.vertical_navigation.preferredColumn() == null);
-    try Runtime(FakeApprovalCancelApp).routePlainVertical(&top, (&top).agent(), .down, 1);
-    try std.testing.expectEqual(@as(usize, 1), top.input_runtime.edit_state.cursor);
 
     var bottom = FakeApprovalCancelApp{ .alloc = alloc };
     defer bottom.deinit();
@@ -13480,11 +13482,6 @@ test "app_input_runtime plain vertical edge history resets preferred column exac
     try Runtime(FakeApprovalCancelApp).routePlainVertical(&bottom, (&bottom).agent(), .down, 1);
     try std.testing.expectEqual(bottom.input_runtime.edit_state.input.items.len, bottom.input_runtime.edit_state.cursor);
     try std.testing.expectEqual(@as(?usize, 6), bottom.input_runtime.vertical_navigation.preferredColumn());
-    try Runtime(FakeApprovalCancelApp).routeModifiedHistory(&bottom, (&bottom).agent(), .down, 1);
-    try std.testing.expectEqual(bottom.input_runtime.edit_state.input.items.len, bottom.input_runtime.edit_state.cursor);
-    try std.testing.expect(bottom.input_runtime.vertical_navigation.preferredColumn() == null);
-    try Runtime(FakeApprovalCancelApp).routePlainVertical(&bottom, (&bottom).agent(), .up, -1);
-    try std.testing.expectEqual(@as(usize, 0), bottom.input_runtime.edit_state.cursor);
 }
 
 test "approval cancellation uses one worker-owned terminal transition" {
