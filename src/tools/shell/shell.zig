@@ -720,10 +720,17 @@ pub const BridgeTty = struct {
 
 /// Whether `session_id` is a tty session of this agent that still runs. Its
 /// state is read from the terminal first, so a program that just exited reads
-/// as ended. A state that cannot be read reads as not running.
+/// as ended. A running program's output is not read here, since a flood makes
+/// that read take seconds; an ended one is refreshed with its output. A state
+/// that cannot be read reads as not running.
 pub fn ttySessionRunning(ctx: tool_dispatch.DispatchContext, session_id: []const u8) bool {
     const runtime = ctx.managed_executions orelse return false;
     if (runtime.backendFor(session_id) != .tty) return false;
+    if (runtime.stateFor(session_id)) |recorded| if (recorded == .running) {
+        const observer = ttyObserverContext(ctx, runtime) orelse return false;
+        // An unreadable state falls through to the refresh, which logs it and marks a lost session.
+        if (terminal_managed_observer.isRunning(observer, session_id) catch false) return true;
+    };
     refreshTtyExecution(ctx, runtime, session_id, "") catch |err| {
         debug_trace.logf("shell", "tty session state unreadable session_id={s} err={s}", .{ session_id, @errorName(err) });
         return false;
@@ -1612,11 +1619,12 @@ fn callTtyRun(
             .failure => |failure| return failure,
         }
     }
-    var observed = terminal_managed_observer.observe(
+    var observed = observeTty(
         ttyObserverContext(ctx, runtime) orelse return unavailable(ctx),
         started.session.session_id,
         initial_state,
         null,
+        bridged != null,
     ) catch |err| return runtimeFailure(ctx, err);
     defer observed.deinit(ctx.allocator);
     if (bridged) |out| fillBridge(ctx, runtime, started.session.session_id, observed, out) catch |err|
@@ -1747,11 +1755,12 @@ fn callTtyInteract(
             .failure => |failure| return failure,
         }
     }
-    var observed = terminal_managed_observer.observe(
+    var observed = observeTty(
         ttyObserverContext(ctx, runtime) orelse return unavailable(ctx),
         session_id,
         state,
         runtime.ttyCursorFor(session_id),
+        bridged != null,
     ) catch |err|
         return runtimeFailure(ctx, err);
     defer observed.deinit(ctx.allocator);
@@ -2287,6 +2296,20 @@ fn ttyObserverContext(
         .max_output_bytes = ctx.max_command_output_bytes,
         .cancel_flag = ctx.cancel_flag,
     };
+}
+
+/// Observes tty session `session_id` after a start or send. The shell tool's
+/// reply is the output since `cursor`; a bridged reply is a running session's
+/// screen, so its observation skips that output (`observeScreen`).
+fn observeTty(
+    observer: terminal_managed_observer.Context,
+    session_id: []const u8,
+    state: managed_execution.SnapshotState,
+    cursor: ?managed_execution.TtyCursor,
+    bridged: bool,
+) !terminal_managed_observer.Observation {
+    if (bridged) return terminal_managed_observer.observeScreen(observer, session_id, state, cursor);
+    return terminal_managed_observer.observe(observer, session_id, state, cursor);
 }
 
 /// Fills the reply of a bridged start or send. A running session reports its
@@ -5213,4 +5236,48 @@ test "a tty send to a session another call holds is refused busy, and types noth
     const sent = try interactForTest(&t, session_id, "Zq9Kw\\n");
     defer t.alloc.free(sent);
     try std.testing.expect(std.mem.find(u8, sent, "Zq9Kw") != null);
+}
+
+/// Sends `chars`, given as a JSON string body, to tty session `session_id` as
+/// a bridged `fx tool tty send` does, and returns the session it reports. The
+/// caller frees its `session_id` and `screen`.
+fn bridgedSendForTest(t: *TtySteeringCancelTest, session_id: []const u8, chars: []const u8) !BridgeTty {
+    var arena_state = std.heap.ArenaAllocator.init(t.alloc);
+    defer arena_state.deinit();
+    const arguments = try arena_state.allocator().print(
+        "{{\"action\":\"interact\",\"session_id\":\"{s}\",\"chars\":\"{s}\"}}",
+        .{ session_id, chars },
+    );
+    var ctx = t.context();
+    ctx.tool_call_id = "bridged-send-for-test";
+    const input = try decodeOrFail(ctx, arguments);
+    defer input.deinit(ctx.allocator);
+    var session: BridgeTty = .{};
+    const result = try callBridgedTty(ctx, input, &session);
+    defer result.deinit(ctx.allocator);
+    return session;
+}
+
+test "a bridged tty send shows a running session's screen, and its reply once the program ends starts after that screen" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    var t: TtySteeringCancelTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const session_id = try t.run("read a; printf Qa7Before$a; read b; printf Qa7After$b", 8);
+    defer t.alloc.free(session_id);
+
+    // The output of a running session is skipped, not read (`observeScreen`); the screen shows it.
+    const first = try bridgedSendForTest(&t, session_id, "1\\n");
+    defer t.alloc.free(first.session_id);
+    defer t.alloc.free(first.screen);
+    try std.testing.expect(first.running);
+    try std.testing.expect(std.mem.find(u8, first.screen, "Qa7Before1") != null);
+
+    // An ended session has no screen, so its reply is its output since the cursor, which the skip moved past the first screen.
+    const last = try bridgedSendForTest(&t, session_id, "2\\n");
+    defer t.alloc.free(last.session_id);
+    defer t.alloc.free(last.screen);
+    try std.testing.expect(!last.running);
+    try std.testing.expect(std.mem.find(u8, last.screen, "Qa7After2") != null);
+    try std.testing.expect(std.mem.find(u8, last.screen, "Qa7Before1") == null);
 }

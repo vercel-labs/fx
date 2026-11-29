@@ -2647,6 +2647,56 @@ describe("TUI bash tty", () => {
     },
     60_000,
   );
+
+  test("fx tool tty start and send on a program that never stops writing return near the 5 s settle ceiling and say it runs", async () => {
+    // An fx ask test in this file because macOS CI runs this file (macos-platform-tests.json): reading the
+    // flood's output made a start or send take 12 to 15 s on macOS, but only about 6 s on Linux.
+    const fixture = createFixture("fx-bash-tty-flood-", { experimental: { bash_tool: true } });
+    // Each bash call's time: from the reply that hands it out to the request that brings back its result.
+    const handedOutAt = new Map<string, number>();
+    const answeredAt = new Map<string, number>();
+    const handOut = (id: string, command: string) => {
+      handedOutAt.set(id, Date.now());
+      return fakeGatewayToolCall(id, "bash", { command });
+    };
+    const fx = JSON.stringify(FX_BIN);
+    const gateway = startDynamicFakeGateway((body) => {
+      for (const id of ["flood_start", "flood_read", "flood_stop"]) {
+        if (!answeredAt.has(id) && body.includes(`"toolCallId":"${id}"`)) answeredAt.set(id, Date.now());
+      }
+      if (body.includes('"toolCallId":"flood_stop"')) return fakeGatewayFinalText("FLOOD_STOPPED");
+      if (body.includes('"toolCallId":"flood_read"')) {
+        return handOut("flood_stop", `${fx} tool tty stop ${ttyIdFrom(body, "flood_start")}; echo "exit=$?"`);
+      }
+      if (body.includes('"toolCallId":"flood_start"')) {
+        return handOut("flood_read", `${fx} tool tty send ${ttyIdFrom(body, "flood_start")} ""; echo "exit=$?"`);
+      }
+      return handOut("flood_start", `${fx} tool tty start 'yes'; echo "exit=$?"`);
+    });
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "Start yes, read it, and stop it."], {
+      cwd: fixture.workspace,
+      env: askEnv(fixture, gateway),
+      timeoutMs: 60_000,
+    });
+
+    expect(result.code).toBe(0);
+    const callMs = (id: string) => answeredAt.get(id)! - handedOutAt.get(id)!;
+    // The settle gives up after 5 s (tty_settle_ceiling_ms in src/tools/shell/shell.zig); 3 s more covers the bash call and the screen read.
+    expect(callMs("flood_start")).toBeLessThan(8_000);
+    expect(callMs("flood_read")).toBeLessThan(8_000);
+    const bodyWith = (marker: string) => gateway.requests.find((item) => item.body.includes(marker))!.body;
+    const started = toolResultText(bodyWith('"toolCallId":"flood_read"'), "flood_start");
+    expect(started).toMatch(/shell-[A-Za-z0-9_-]+ is running/);
+    expect(started).toContain("exit=0");
+    const read = toolResultText(bodyWith('"toolCallId":"flood_stop"'), "flood_read");
+    expect(read).toMatch(/shell-[A-Za-z0-9_-]+ is running/);
+    expect(read).toContain("exit=0");
+    const stopped = toolResultText(bodyWith('"toolCallId":"flood_stop"'), "flood_stop");
+    expect(stopped).toContain("stopped shell-");
+    expect(stopped).toContain("exit=0");
+  }, 60_000);
 });
 
 describe("TUI bash tty in ask mode", () => {
