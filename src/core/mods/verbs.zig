@@ -44,8 +44,8 @@ pub const Surface = enum {
 pub const Verb = enum { list, show, add, update, enable, disable, remove };
 
 const verb_names = [_][]const u8{ "list", "show", "add", "update", "enable", "disable", "remove" };
-const shell_apply_note = " Skills and agent profiles apply now. Model connections and themes apply the next time fx starts.";
-const cli_apply_note = " Running fx sessions pick up skills and agent profiles on their next message. Model connections and themes apply when fx starts.";
+const shell_apply_note = " Skills, agent profiles, and MCP servers apply now. Model connections and themes apply the next time fx starts.";
+const cli_apply_note = " Running fx sessions pick up skills, agent profiles, and MCP servers on their next message. Model connections and themes apply when fx starts.";
 const max_scanned_assets: usize = 256;
 
 pub const Command = union(enum) {
@@ -1462,7 +1462,7 @@ test "mods verbs exercise cli and shell add preview, list, show, on/off, update,
     try std.testing.expectEqual(@as(u8, 0), try runTestVerbs(alloc, .shell, home, &.{ "add", src, "--yes" }, &prompt, &out, &err));
     try std.testing.expect(std.mem.find(u8, out.items, "Mod: glm (1.0.0)") != null);
     try std.testing.expect(std.mem.find(u8, out.items, "Installed glm (1.0.0).") != null);
-    try std.testing.expect(std.mem.find(u8, out.items, "Skills and agent profiles apply now. Model connections and themes apply the next time fx starts.") != null);
+    try std.testing.expect(std.mem.find(u8, out.items, "Skills, agent profiles, and MCP servers apply now. Model connections and themes apply the next time fx starts.") != null);
 
     // CLI list --json and show --json.
     out.clearRetainingCapacity();
@@ -1483,7 +1483,7 @@ test "mods verbs exercise cli and shell add preview, list, show, on/off, update,
     err.clearRetainingCapacity();
     try std.testing.expectEqual(@as(u8, 0), try runTestVerbs(alloc, .cli, home, &.{ "off", "glm" }, &prompt, &out, &err));
     try std.testing.expect(std.mem.find(u8, out.items, "Disabled glm.") != null);
-    try std.testing.expect(std.mem.find(u8, out.items, "Running fx sessions pick up skills and agent profiles on their next message.") != null);
+    try std.testing.expect(std.mem.find(u8, out.items, "Running fx sessions pick up skills, agent profiles, and MCP servers on their next message.") != null);
     try std.testing.expect(std.mem.find(u8, out.items, "next time fx starts") == null);
 
     out.clearRetainingCapacity();
@@ -1493,7 +1493,7 @@ test "mods verbs exercise cli and shell add preview, list, show, on/off, update,
     out.clearRetainingCapacity();
     try std.testing.expectEqual(@as(u8, 0), try runTestVerbs(alloc, .cli, home, &.{"update"}, &prompt, &out, &err));
     try std.testing.expect(std.mem.find(u8, out.items, "glm: updated from folder") != null);
-    try std.testing.expect(std.mem.find(u8, out.items, "Running fx sessions pick up skills and agent profiles on their next message.") != null);
+    try std.testing.expect(std.mem.find(u8, out.items, "Running fx sessions pick up skills, agent profiles, and MCP servers on their next message.") != null);
 
     out.clearRetainingCapacity();
     try std.testing.expectEqual(@as(u8, 0), try runTestVerbs(alloc, .cli, home, &.{ "rm", "glm" }, &prompt, &out, &err));
