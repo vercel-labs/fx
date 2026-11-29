@@ -108,6 +108,8 @@ fn may_request_language_switch(prompt: []const u8) bool {
         "marathi",
         "nepali",
         "thai",
+        "用中文",
+        "中文回答",
     };
     for (signals) |signal| {
         if (contains_ignore_case(prompt, signal)) return true;
@@ -154,6 +156,13 @@ fn has_english_authority_signal(text: []const u8) bool {
         }
     }
     return false;
+}
+
+test "response language expectation honors a short Chinese instruction before English prose" {
+    const passage = text_utils.repeat("The migration is mostly complete, but some older sessions still reference the legacy table. ", 8);
+    try std.testing.expectEqual(Script.latin, infer_expectation("Summarize this passage.\n" ++ passage).?);
+    try std.testing.expectEqual(@as(?Script, null), infer_expectation("帮我用中文总结一下下面这段话，不要调用工具。\n" ++ passage));
+    try std.testing.expectEqual(@as(?Script, null), infer_expectation("请以中文回答。\n" ++ passage));
 }
 
 test "response language evidence distinguishes clear scripts" {

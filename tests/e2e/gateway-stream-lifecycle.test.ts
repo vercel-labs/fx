@@ -5430,6 +5430,26 @@ describe("gateway stream lifecycle", () => {
     }
   });
 
+  test("ask accepts a Chinese summary of pasted English prose on the first reply", async () => {
+    const root = createFixtureRoot("response-language-chinese");
+    const answer = "旧会话仍在使用旧表，需要先补全架构版本。";
+    const passage = "The migration is mostly complete, but some older sessions still reference the legacy table. ".repeat(8);
+    const gateway = startGateway(() => fakeGatewayFinalText(answer));
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--no-save", "帮我用中文总结一下下面这段话，不要调用工具。\n" + passage],
+        { cwd: root.workspace, env: fixtureEnv(root, gateway, join(root.root, "trace.log")), timeoutMs: 15_000 },
+      );
+      expect(result.code).toBe(0);
+      expect(result.stderr).toBe("");
+      expect(parseAskJson(result.stdout).output).toContain(answer);
+      expect(gateway.requestCount()).toBe(1);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
   test("saved ask retries a clear response language mismatch without persisting it", async () => {
     const root = createFixtureRoot("response-language-retry");
     const firstTracePath = join(root.root, "first-trace.log");
