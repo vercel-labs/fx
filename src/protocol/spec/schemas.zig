@@ -434,9 +434,12 @@ test "sh-fx.md calls the list-changed hint a notification" {
 test "the List changes section says rewinds and forks are left out of its model" {
     const list_changes = std.mem.find(u8, fx_spec.bytes, "#### List changes") orelse return error.TestUnexpectedResult;
     const rest = fx_spec.bytes[list_changes..];
-    const at = std.mem.find(u8, rest, "The model leaves out these parts of this section:") orelse return error.TestUnexpectedResult;
-    const end = std.mem.find(u8, rest[at..], "\n\n") orelse rest.len - at;
-    try std.testing.expect(std.mem.find(u8, rest[at .. at + end], "rewinds and forks") != null);
+    const next_h3 = std.mem.find(u8, rest, "\n### ") orelse rest.len;
+    const next_h4 = std.mem.find(u8, rest, "\n#### ") orelse rest.len;
+    const list_changes_text = rest[0..@min(next_h3, next_h4)];
+    const at = std.mem.find(u8, list_changes_text, "The model leaves out these parts of this section:") orelse return error.TestUnexpectedResult;
+    const end = std.mem.find(u8, list_changes_text[at..], "\n\n") orelse list_changes_text.len - at;
+    try std.testing.expect(std.mem.find(u8, list_changes_text[at .. at + end], "rewinds and forks") != null);
 }
 
 test "sh-fx.md says the history_replaced message is a notification with no id and no reply" {
@@ -460,6 +463,14 @@ test "the Fork and rewind section says a fork sends list_changed for the new ses
     const intro = fx_spec.bytes[start..end];
     const hint = std.mem.find(u8, intro, "fx sends `_sh.fx/session/list_changed` for the folder of the new session") orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.find(u8, intro[0..hint], "A fork saves its new session when it is made") != null);
+}
+
+test "the Fork and rewind model summary says TLC checks a stale client cannot rewind before it loads again" {
+    const start = std.mem.find(u8, fx_spec.bytes, "`tests/tla/acp/AcpForkRewind.tla` models these rules") orelse return error.TestUnexpectedResult;
+    const rest = fx_spec.bytes[start..];
+    const summary = rest[0 .. std.mem.find(u8, rest, "\n\n") orelse rest.len];
+    try std.testing.expect(std.mem.find(u8, summary, "`NoStaleRewinder`") != null);
+    try std.testing.expect(std.mem.find(u8, summary, "a stale client cannot rewind before it loads again") != null);
 }
 
 /// Returns the text of the `## ` section of `doc` titled `title`, up to the next `## ` heading.
