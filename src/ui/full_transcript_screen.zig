@@ -8313,6 +8313,7 @@ test "full projection keeps reading line across command completion when header s
         .available => |value| value,
         .unavailable => return error.TestExpectedAvailableReplay,
     };
+    // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
     defer capability.delete(.command_artifacts, descriptor.handle) catch {};
 
     const command_suffix = "zsh -lc 'echo 1234567890123456789012345678901234567890123456789012345678'";
