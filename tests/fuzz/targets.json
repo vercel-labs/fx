@@ -141,6 +141,8 @@
     {"name": "command_environment_evidence", "module": "fx", "test": "command environment evidence keeps its lines on fuzzed shells", "iterations": 30000},
     {"name": "linux_proc_parse", "module": "fx", "test": "Linux /proc stat and io write_bytes parsers stay bounded and valid on fuzzed bytes", "iterations": 1500000},
     {"name": "paste_framing", "module": "fx", "test": "paste_framing keeps its laws on fuzzed bytes", "iterations": 15000},
-    {"name": "command_auth_output", "module": "fx", "test": "command helper output decodes or is refused on fuzzed bytes", "iterations": 1000000}
+    {"name": "command_auth_output", "module": "fx", "test": "command helper output decodes or is refused on fuzzed bytes", "iterations": 1000000},
+    {"name": "mod_json", "module": "fx", "test": "mod.json decodes or is refused on fuzzed bytes", "iterations": 1000000},
+    {"name": "mod_source_record", "module": "fx", "test": "a source record decodes or is refused on fuzzed bytes, and its fields obey their limits", "iterations": 1000000}
   ]
 }
