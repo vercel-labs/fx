@@ -2299,8 +2299,13 @@ pub fn trimFinishedCommandOutputBlock(shell: anytype, alloc: Allocator, index: u
         if (!res.found_existing) res.value_ptr.* = entry_idx;
     }
 
-    for (block.lines.items[keep_end..], keep_end..) |line, line_index| {
-        const entry_id = commandOutputLineEntryId(block.*, line_index);
+    const tail_entry_ids = try alloc.alloc(?u32, block.lines.items.len - keep_end);
+    defer alloc.free(tail_entry_ids);
+    for (keep_end..block.lines.items.len, 0..) |line_index, offset| {
+        tail_entry_ids[offset] = commandOutputLineEntryId(block.*, line_index);
+    }
+
+    for (block.lines.items[keep_end..], tail_entry_ids) |line, entry_id| {
         std.debug.assert(block.retained_text_bytes >= line.text.len);
         block.retained_text_bytes -= line.text.len;
         alloc.free(line.text);
@@ -2399,4 +2404,83 @@ fn syncCommandOutputEntry(
     alloc.free(raw.bytes);
     raw.bytes = replacement;
     return true;
+}
+
+test "trimFinishedCommandOutputBlock trims all tail entries when line.entry_id is null" {
+    const alloc = std.testing.allocator;
+    const MockShell = struct {
+        notebook: struct {
+            entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
+            command_output_blocks: std.ArrayList(CommandOutputBlock) = .empty,
+            folded_command_blocks: std.ArrayList(FoldedCommandBlock) = .empty,
+            tool_details: std.ArrayList(transcript_blocks.ToolDetailRecord) = .empty,
+            command_output_display: transcript_blocks.CommandOutputDisplayState = .{},
+            dirty_from_entry_id: ?u32 = null,
+        } = .{},
+        layout: struct { cols: u16 = 80 } = .{},
+        command_output_render: CommandOutputRenderPolicy = .{ .styles = .{} },
+        transcript_band_dirty: bool = false,
+        rebuilt: usize = 0,
+        painted: usize = 0,
+
+        fn deinit(self: *@This()) void {
+            for (self.notebook.entries.items) |*entry| entry.deinit(alloc);
+            self.notebook.entries.deinit(alloc);
+            for (self.notebook.command_output_blocks.items) |*b| b.deinit(alloc);
+            self.notebook.command_output_blocks.deinit(alloc);
+            self.notebook.folded_command_blocks.deinit(alloc);
+            self.notebook.tool_details.deinit(alloc);
+        }
+
+        pub fn rebuildTranscriptCacheFromEntries(self: *@This(), _: Allocator, _: []const u8) !void {
+            self.rebuilt += 1;
+        }
+
+        pub fn recomputeCursorFromTranscript(_: *@This()) void {}
+
+        pub fn requestTranscriptPaint(self: *@This(), _: ?u32) void {
+            self.painted += 1;
+        }
+    };
+
+    var shell = MockShell{};
+    defer shell.deinit();
+
+    var block: CommandOutputBlock = .{ .total_lines = 8 };
+    for (0..8) |i| {
+        const entry_id: u32 = @intCast(i + 1);
+        const text = try alloc.print("line-{d}\n", .{i});
+        block.retained_text_bytes += text.len;
+        try block.lines.append(alloc, .{
+            .stream = .stdout,
+            .text = text,
+            .record_ordinal = i,
+            .entry_id = null,
+            .terminated = true,
+            .visible = true,
+        });
+        try block.source_entry_ids.append(alloc, entry_id);
+        try block.live_entry_ids.append(alloc, entry_id);
+        try shell.notebook.entries.append(alloc, .{ .raw_bytes = .{
+            .id = entry_id,
+            .bytes = try alloc.dupe(u8, "hidden"),
+            .class = .command_output,
+        } });
+    }
+    try shell.notebook.command_output_blocks.append(alloc, block);
+
+    try std.testing.expect(try trimFinishedCommandOutputBlock(&shell, alloc, 0));
+    const trimmed = &shell.notebook.command_output_blocks.items[0];
+    try std.testing.expectEqual(@as(usize, compact_output_row_limit), trimmed.lines.items.len);
+    try std.testing.expectEqual(@as(usize, compact_output_row_limit), trimmed.live_entry_ids.items.len);
+    try std.testing.expectEqual(@as(usize, compact_output_row_limit), trimmed.source_entry_ids.items.len);
+
+    for (0..compact_output_row_limit) |i| {
+        try std.testing.expect(!shell.notebook.entries.items[i].raw_bytes.tail_trimmed);
+    }
+    for (compact_output_row_limit..8) |i| {
+        const raw = shell.notebook.entries.items[i].raw_bytes;
+        try std.testing.expect(raw.tail_trimmed);
+        try std.testing.expectEqual(@as(usize, 0), raw.bytes.len);
+    }
 }

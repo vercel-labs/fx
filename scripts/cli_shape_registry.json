@@ -29,6 +29,10 @@
       "job": "diagnostics",
       "stability": "stable"
     },
+    "FX_DEBUG_REVIEW_RECORD": {
+      "job": "diagnostics",
+      "stability": "stable"
+    },
     "FX_DISABLE_KEYCHAIN": {
       "job": "credentials",
       "stability": "stable"
@@ -285,6 +289,14 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_SESSION_FINALIZE_HELD": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_SESSION_FINALIZE_RELEASE": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_SESSION_OPEN_HELD": {
       "job": "test",
       "stability": "internal"
@@ -326,10 +338,6 @@
       "stability": "internal"
     },
     "FX_TEST_SKIP_ONBOARDING": {
-      "job": "test",
-      "stability": "internal"
-    },
-    "FX_TEST_SKIP_WORKSPACE_TRUST": {
       "job": "test",
       "stability": "internal"
     },

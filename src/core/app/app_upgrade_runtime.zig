@@ -12,7 +12,6 @@ const composer_stash = @import("../input/composer_stash.zig");
 const core_input_runtime = @import("../input/runtime.zig");
 const ui_input_runtime = @import("../../ui/input/runtime.zig");
 const paste_framing = @import("../input/paste_framing.zig");
-const workspace_trust = @import("../workspace_trust/workspace_trust.zig");
 
 pub const ApplyOutcome = enum {
     not_ready,
@@ -745,7 +744,6 @@ const TestApp = struct {
     } = .{},
     input_runtime: core_input_runtime.Runtime = .{},
     terminal_input_runtime: TestTerminalInputRuntime = .{},
-    trust: struct { prompt: ?workspace_trust.prompt.Prompt = null } = .{},
     model_cache: struct { menu: struct { active: bool = false } = .{} } = .{},
     skills: struct {
         active: bool = false,
@@ -1892,6 +1890,18 @@ fn captureStashText(alloc: std.mem.Allocator, text: []const u8) !composer_stash.
     return composer_stash.State.capture(temp.composerStashView());
 }
 
+/// A stash whose composer is empty while history browsing keeps `text` set
+/// aside, which Down would bring back.
+fn captureStashBrowsedDraft(alloc: std.mem.Allocator, text: []const u8) !composer_stash.State {
+    var temp = core_input_runtime.Runtime{};
+    defer temp.deinit(alloc);
+    try temp.composer_history.installTextEntries(alloc, &.{"history entry"});
+    temp.composer_history.index = 0;
+    temp.composer_history.draft = .{};
+    try temp.composer_history.draft.?.text.appendSlice(alloc, text);
+    return composer_stash.State.capture(temp.composerStashView());
+}
+
 test "app_upgrade_runtime auto-restart holds while any menu, picker, or catalog is active" {
     const cases = [_]struct {
         open: *const fn (*TestApp) void,
@@ -2065,18 +2075,6 @@ test "app_upgrade_runtime auto-restart holds while any menu, picker, or catalog 
                 }
             }.f,
         },
-        .{
-            .open = struct {
-                fn f(a: *TestApp) void {
-                    a.trust.prompt = .{ .folder = "/tmp/workspace", .cover = .this_folder };
-                }
-            }.f,
-            .close = struct {
-                fn f(a: *TestApp) void {
-                    a.trust.prompt = null;
-                }
-            }.f,
-        },
     };
     for (cases) |case| {
         var app = TestApp{ .alloc = std.testing.allocator };
@@ -2207,6 +2205,36 @@ test "app_upgrade_runtime ctrl+g refuses while input_runtime keeps a stashed dra
     defer app.deinit();
     app.upgrader.state = .ready;
     app.input_runtime.usage_draft = try captureStashText(alloc, "usage stashed draft");
+
+    var deps_state = TestDepsState{};
+    const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, agents.screenAgentOf(&app), deps_state.deps());
+    try std.testing.expectEqual(ApplyOutcome.unavailable, outcome);
+    try std.testing.expectEqualStrings("submit or clear the prompt on another screen before updating", app.notices.items);
+    try std.testing.expectEqual(@as(usize, 0), deps_state.path_count);
+}
+
+test "app_upgrade_runtime ctrl+g refuses while another instance keeps a draft its history browsing set aside" {
+    const alloc = std.testing.allocator;
+    var app = TestApp{ .alloc = alloc };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    var child = TestChild{};
+    child.screen.draft = try captureStashBrowsedDraft(alloc, "browsed-away draft");
+    try app.child_agents.append(alloc, &child);
+
+    var deps_state = TestDepsState{};
+    const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, agents.screenAgentOf(&app), deps_state.deps());
+    try std.testing.expectEqual(ApplyOutcome.unavailable, outcome);
+    try std.testing.expectEqualStrings("submit or clear the prompt on another screen before updating", app.notices.items);
+    try std.testing.expectEqual(@as(usize, 0), deps_state.path_count);
+}
+
+test "app_upgrade_runtime ctrl+g refuses while input_runtime keeps a stashed draft its history browsing set aside" {
+    const alloc = std.testing.allocator;
+    var app = TestApp{ .alloc = alloc };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    app.input_runtime.card_model_picker_draft = try captureStashBrowsedDraft(alloc, "browsed-away draft");
 
     var deps_state = TestDepsState{};
     const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, agents.screenAgentOf(&app), deps_state.deps());

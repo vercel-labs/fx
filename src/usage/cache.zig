@@ -113,7 +113,7 @@ pub fn merge(stored: Entry, fetched: Entry, now_ms: i64) Entry {
     };
 }
 
-fn finishedBy(part: ?Finished, now_ms: i64) ?Finished {
+pub fn finishedBy(part: ?Finished, now_ms: i64) ?Finished {
     const f = part orelse return null;
     return if (f.day > report.utcDay(now_ms)) null else f;
 }

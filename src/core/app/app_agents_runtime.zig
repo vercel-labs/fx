@@ -8,8 +8,10 @@ const std = @import("std");
 const builtin = @import("builtin");
 const agents = @import("../agents/agents.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
+const approval_prompt = @import("../permissions/approval_prompt.zig");
 const wait_card = @import("../agent/wait_card.zig");
 const composer_stash = @import("../input/composer_stash.zig");
+const image_attachments = @import("../images/image_attachments.zig");
 const input_action = @import("../input/input_action.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const assistant_pacer = @import("../../ui/assistant/pacer.zig");
@@ -18,6 +20,8 @@ const app_session_runtime = @import("app_session_runtime.zig");
 const app_agent_runtime = @import("app_agent_runtime.zig");
 const ui_render = @import("../../ui/render.zig");
 const render_input = @import("../../ui/footer/render_input.zig");
+const approval_ui = @import("../../ui/footer/approval_ui.zig");
+const program_status = @import("../../ui/terminal/program_status.zig");
 const agents_menu_presentation = @import("../../ui/footer/agents_menu_presentation.zig");
 const session_mod = @import("../session/session.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
@@ -117,6 +121,11 @@ pub const ChildAgent = struct {
     /// How its last turn ended, which its row and its footer name once none
     /// is going (`LastEnd`). Main loop only.
     last_end: LastEnd = .done,
+    /// Its own record in the terminal's program status. Main loop only.
+    status_record: program_status.SubagentRecord = .{},
+    /// Whether it may hold that record on this pass
+    /// (`reportSubagentStatus`). Main loop only.
+    status_slot: bool = false,
     /// Backs `footerLabel`.
     label_buf: [160]u8 = undefined,
 
@@ -2217,17 +2226,123 @@ pub fn Runtime(comptime App: type) type {
                 (turnInFlight(&child.agent) or resultPending(app, child));
         }
 
-        /// Whether the agent on screen waits on its subagents: one works or
-        /// holds an unapplied result, its host stays busy until the report is
-        /// posted, or the report is not handed over yet. Main loop only.
+        /// Whether work started from the agent on screen still goes: a
+        /// subagent below it, its own or one of theirs at any depth, works or
+        /// holds an unapplied result, or a host in that tree stays busy until
+        /// its report is posted or handed over. The terminal's program status
+        /// and the turn-end sound wait for all of it. Main loop only.
         pub fn screenSubagentsWorking(app: *App) bool {
             const screen = agents.screenAgentOf(app);
+            if (hostBusy(app, app_session_runtime.Runtime(App).ownSubagentHost(screen))) return true;
             for (app.child_agents.items) |child| {
-                if (ownSubagentWorking(app, screen, child)) return true;
+                // The cheap checks go first: the tree walk runs only for busy ones.
+                const busy = turnInFlight(&child.agent) or resultPending(app, child) or
+                    hostBusy(app, app_session_runtime.Runtime(App).ownSubagentHost(&child.agent));
+                if (busy and subagentBelow(app, screen, child)) return true;
             }
-            const host: ?*subagent_tool_host.Runtime = if (comptime agents.hasAgentField(App, "session_persistence")) screen.session_persistence.subagent_host else null;
-            const own_host = host orelse return false;
-            return !own_host.quiet() or deliveriesPending(app, own_host);
+            return false;
+        }
+
+        /// Reports each subagent in its own record of the terminal's program
+        /// status, beside the root record that follows the agent on screen:
+        /// working while a turn of its goes, blocked while it waits on the
+        /// person, with the question or approval even when another agent's
+        /// screen borrows it, and cleared once it does neither. Run after
+        /// every agent's tick and after prompts are lent. Main loop only.
+        /// At most `program_status.max_subagent_records` subagents have a
+        /// record at once: those that wait on the person first, so a question
+        /// still reaches the terminal when records run short, then working
+        /// ones in list order. The rest have none until a record frees up.
+        pub fn reportSubagentStatus(app: *App) void {
+            if (comptime !@hasDecl(App, "writeProgramStatus")) return;
+            var slots: usize = program_status.max_subagent_records;
+            for (app.child_agents.items) |child| {
+                child.status_slot = child.agent.role == .subagent and slots > 0 and subagentWaits(app, child);
+                if (child.status_slot) slots -= 1;
+            }
+            for (app.child_agents.items) |child| {
+                if (child.agent.role != .subagent or child.status_slot or slots == 0 or !subagentWorking(app, child)) continue;
+                child.status_slot = true;
+                slots -= 1;
+            }
+            var buffer: program_status.SubagentReportBuffer = undefined;
+            // Clears go first, so the terminal never holds more than the cap.
+            for (app.child_agents.items) |child| {
+                if (child.agent.role != .subagent or child.status_slot) continue;
+                const report = child.status_record.clear(&buffer, child.id) orelse continue;
+                debug_trace.logf("program_status", "subagent report agent={s} activity=cleared", .{child.id});
+                app.writeProgramStatus(report);
+            }
+            for (app.child_agents.items) |child| {
+                if (!child.status_slot) continue;
+                var message: program_status.MessageBuilder = .{};
+                const activity = subagentActivity(app, child, &message);
+                const report = child.status_record.update(&buffer, child.id, child.displayName(), activity) orelse continue;
+                debug_trace.logf("program_status", "subagent report agent={s} activity={s}", .{ child.id, @tagName(activity) });
+                app.writeProgramStatus(report);
+            }
+        }
+
+        /// The terminal dropped every record, as when fx suspends, so each
+        /// subagent's record is reported again.
+        pub fn invalidateSubagentStatus(app: *App) void {
+            for (app.child_agents.items) |child| child.status_record.invalidate();
+        }
+
+        fn subagentActivity(app: *App, child: *ChildAgent, message: *program_status.MessageBuilder) program_status.Activity {
+            if (subagentWaitsOnApproval(app, child)) {
+                const request = subagentApproval(app, child).request.?.view();
+                return .{ .blocked = .{ .kind = .permission, .message = approval_ui.programStatusMessage(request, message) } };
+            }
+            if (subagentQuestion(app, child).projection()) |projection| {
+                return .{ .blocked = .{ .kind = .question, .message = program_status.questionMessage(projection, message) } };
+            }
+            return if (subagentWorking(app, child)) .working else .settled;
+        }
+
+        fn subagentWaits(app: *App, child: *ChildAgent) bool {
+            return subagentWaitsOnApproval(app, child) or subagentQuestion(app, child).isActive();
+        }
+
+        /// An approval on a run its parent started is the parent's to answer,
+        /// so the subagent still works rather than waiting on the person
+        /// (`tests/tla/subagent/TuiParentApproval.tla` NoPersonPromptForParentRouted).
+        fn subagentWaitsOnApproval(app: *App, child: *ChildAgent) bool {
+            return subagentApproval(app, child).isActive() and !parentRoutedApproval(child);
+        }
+
+        fn subagentWorking(app: *App, child: *ChildAgent) bool {
+            return child.workGoing() or resultPending(app, child);
+        }
+
+        // A lent prompt sits in the borrowing instance's prompt until it goes
+        // back (`lendApproval`, `lendQuestion`).
+        fn subagentApproval(app: *App, child: *ChildAgent) *approval_prompt.ApprovalPrompt {
+            return if (app.approval_lender == child) &rootInstance(app, child).approval_prompt else &child.agent.approval_prompt;
+        }
+
+        fn subagentQuestion(app: *App, child: *ChildAgent) *question_prompt.QuestionPrompt {
+            return if (app.question_lender == child) &rootInstance(app, child).question_prompt else &child.agent.question_prompt;
+        }
+
+        fn hostBusy(app: *App, host: ?*subagent_tool_host.Runtime) bool {
+            const own = host orelse return false;
+            return !own.quiet() or deliveriesPending(app, own);
+        }
+
+        /// Whether `child` is a subagent that `owner` started, or one that a
+        /// subagent below `owner` started.
+        fn subagentBelow(app: *App, owner: *const AppAgent, child: *ChildAgent) bool {
+            var current = child;
+            // Each step goes one parent up; more steps than agents would be a
+            // loop in the hosts, which a parent never forms.
+            for (0..app.child_agents.items.len) |_| {
+                if (current.agent.role != .subagent) return false;
+                const parent = ownerOf(app, hostOf(app, current)) orelse return false;
+                if (parent == owner) return true;
+                current = hostedOf(app, parent) orelse return false;
+            }
+            return false;
         }
 
         /// Main loop only.
@@ -2294,16 +2409,16 @@ pub fn Runtime(comptime App: type) type {
         pub fn anyStashedDraft(app: *const App) bool {
             if (comptime @hasField(App, "instances")) {
                 if (app.instances.agents_menu.draft) |*draft| {
-                    if (draft.hasDraft()) return true;
+                    if (draft.holdsInput()) return true;
                 }
             }
             if (comptime @hasField(App, "main_screen")) {
-                if (app.main_screen.draft.hasDraft()) return true;
+                if (app.main_screen.draft.holdsInput()) return true;
             }
             if (comptime @hasField(App, "child_agents")) {
                 for (app.child_agents.items) |child| {
                     if (comptime @hasField(@TypeOf(child.*), "screen")) {
-                        if (child.screen.draft.hasDraft()) return true;
+                        if (child.screen.draft.holdsInput()) return true;
                     }
                 }
             }
@@ -3125,6 +3240,20 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
+        /// The draft `agent` keeps while another agent is on screen, or null
+        /// for the agent on screen, whose draft is the live composer.
+        pub fn hiddenDraftOf(app: *App, agent: *agents.Agent) ?*composer_stash.State {
+            // `agent_on_screen`, not `screenAgentOf`: a visit puts a hidden
+            // agent's transcript on the screen while it is handled.
+            const on_screen: *agents.Agent = if (app.agent_on_screen) |child| &child.agent else &app.main_agent;
+            if (agent == on_screen) return null;
+            if (agent == &app.main_agent) return &app.main_screen.draft;
+            for (app.child_agents.items) |child| {
+                if (&child.agent == agent) return &child.screen.draft;
+            }
+            return null;
+        }
+
         fn screenOf(app: *App, child: ?*ChildAgent) *ScreenSlot {
             return if (child) |value| &value.screen else &app.main_screen;
         }
@@ -3919,6 +4048,10 @@ pub fn Runtime(comptime App: type) type {
                 app_session_runtime.Runtime(App).recordShutdownFailure(firstInstance(app) orelse &app.main_agent, err);
             };
             if (!released) noteKept(child, "drop");
+            if (comptime @hasDecl(App, "writeProgramStatus")) {
+                var buffer: program_status.SubagentReportBuffer = undefined;
+                if (child.status_record.clear(&buffer, child.id)) |report| app.writeProgramStatus(report);
+            }
             {
                 app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
                 defer app.permission_state.authority_mutex.unlock(io_mod.getIo());
@@ -4259,7 +4392,11 @@ pub fn Runtime(comptime App: type) type {
         fn freeInContext(_: void, app: *App, agent: *agents.Agent) anyerror!void {
             agent.managed_executions.deinit();
             agent.worker.deinit(std.heap.c_allocator);
-            app.clearPendingImages(agent);
+            // Only `agent`'s own images. The composer's image tokens are the
+            // draft of the agent on screen, never this one's: a close shows
+            // another agent first. `app.clearPendingImages` would clear them.
+            image_attachments.discardImageSnapshots(app.alloc, agent.pending_images.items);
+            for (agent.pending_images.items) |image| types.freeImageAttachment(app.alloc, image);
             agent.pending_images.deinit(app.alloc);
             agent.session_title.deinit(app.alloc);
             app_session_runtime.Runtime(App).deinitPersistence(app, agent);

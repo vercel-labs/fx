@@ -83,6 +83,21 @@ pub fn execute(input: Input) Error!ToolExecutionResult {
 
     const prepared = authorization.prepared.?;
     if (file_mutation_contract.preparedMutationIsNoop(prepared)) {
+        if (file_mutation.verifyFreshness(
+            input.call_allocator,
+            input.call,
+            authorization,
+        ) catch |err| return mapFileMutationApplyError(
+            input.result_allocator,
+            err,
+        )) |rejection| {
+            return fileMutationRejectionResult(
+                input.result_allocator,
+                authorization.policy_targets,
+                input.call,
+                rejection,
+            );
+        }
         return .{
             .status = .success,
             .model_output = try input.result_allocator.print(
@@ -633,4 +648,92 @@ test "file executor kinds semantic failures preflight and missing authority deni
     });
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, no_authority.status);
     try std.testing.expectEqual(tool_contracts.ToolFailureKind.denied, no_authority.failure_kind);
+}
+
+test "1998_U3: prepared no-op rejects stale file bytes changed on disk after preview" {
+    const io_mod = @import("../shared/io.zig");
+    const permissions = @import("../permissions/permissions.zig");
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "workspace/noop.txt",
+        .data = "same\n",
+    });
+
+    var call_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer call_arena_state.deinit();
+    var result_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer result_arena_state.deinit();
+    const call_alloc = call_arena_state.allocator();
+    const result_alloc = result_arena_state.allocator();
+
+    const call: ToolCall = .{
+        .id = "1998-u3",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\"noop.txt\",\"content\":\"same\\n\"}",
+    };
+    const mutation_input: file_mutation_contract.FileMutationInput = .{ .write = .{
+        .path = try call_alloc.dupe(u8, "noop.txt"),
+        .content = try call_alloc.dupe(u8, "same\n"),
+    } };
+    var allow_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("edit"),
+        .pattern = @constCast("**"),
+        .action = .allow,
+    }};
+    const policy_targets = switch (try permissions.evaluateFileMutationTargets(
+        call_alloc,
+        workspace,
+        mutation_input,
+        .auto,
+        .{ .rules = &allow_rules },
+        &.{},
+        &.{},
+    )) {
+        .evaluated => |value| value,
+        .target_resolution_failure, .policy_denied => return error.TestExpectedAllowed,
+    };
+    const prepared = switch (try file_mutation.prepare(
+        call_alloc,
+        call,
+        mutation_input,
+        policy_targets,
+        .plain,
+    )) {
+        .prepared => |value| value,
+        .semantic_failure => return error.TestExpectedPrepared,
+    };
+    try std.testing.expect(file_mutation_contract.preparedMutationIsNoop(prepared));
+
+    // Disk changes after preview: no-op must reject rather than falsely claiming "No changes".
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "workspace/noop.txt",
+        .data = "changed-on-disk\n",
+    });
+
+    const result = try execute(.{
+        .call_allocator = call_alloc,
+        .result_allocator = result_alloc,
+        .call = call,
+        .authorization = .{
+            .input = mutation_input,
+            .policy_targets = policy_targets,
+            .prepared = prepared,
+        },
+    });
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, result.status);
+    try std.testing.expectEqual(tool_contracts.ToolFailureKind.apply, result.failure_kind);
+    try std.testing.expect(std.mem.find(u8, result.model_output, "changed after preview") != null);
+    try std.testing.expect(std.mem.find(u8, result.model_output, "No changes") == null);
+
+    var file = try tmp.dir.openFile(io_mod.getIo(), "workspace/noop.txt", .{});
+    defer file.close(io_mod.getIo());
+    const after = try io_mod.readFileToEnd(alloc, &file, 4096);
+    defer alloc.free(after);
+    try std.testing.expectEqualStrings("changed-on-disk\n", after);
 }

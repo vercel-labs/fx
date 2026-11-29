@@ -5351,6 +5351,15 @@ fn discardCompletionProse(
     completed.completion.provider_state_json = if (selected) |value| value.parts_json else null;
 }
 
+/// What a route's stream says binds, as the compactor asks it.
+const RouteBinds = struct {
+    provider: agent_stream_provider.Provider,
+
+    pub fn modelBindsReasoning(self: RouteBinds, model: []const u8) bool {
+        return self.provider.bindsReasoning(model);
+    }
+};
+
 fn projectEmptyHistoryReplay(
     arena: Allocator,
     provider: agent_stream_provider.Provider,
@@ -8639,6 +8648,11 @@ fn processQueuedPromptLoop(
     // so its size can be checked against the room compaction had.
     var trace_count_after_compaction = false;
     var compaction_history = job.history;
+    // A session saved with raw turns after fx's own summary whose reasoning
+    // the route binds compacts them all before its first request
+    // (`tests/tla/compaction/ProviderCompaction.tla` Refold).
+    var refold_kept = try compactor.keptReasoningToRefold(arena, compaction_history, RouteBinds{ .provider = deps.agent_stream_provider });
+    if (refold_kept) |model| compactor.traceLog(false, "kept turns after fx's summary hold reasoning that model={s} binds; the turn compacts them first", .{model});
     var compacted_suffix_len: usize = 0;
     // Where the named skills' note sits in `within_turn_suffix` (D95).
     var explicit_note_index = skills.explicit_note_index;
@@ -9494,7 +9508,7 @@ fn processQueuedPromptLoop(
                 if (just_rebuilt_request) compactor.traceLog(false, "request after compaction estimated_tokens={d} fixed_tokens={any} usable_tokens={any} after_tokens={d}", .{ request_cost.estimated_input_tokens, size.fixed_tokens, size.usable_tokens, size.afterTokens() });
                 const usable_tokens = size.usable_tokens;
                 const compact_at_tokens = size.compact_at_tokens;
-                const wants_compaction = has_new_compactable_context and (overflow_pending or size.due() or agent.compaction_requested);
+                const wants_compaction = has_new_compactable_context and (overflow_pending or size.due() or agent.compaction_requested or refold_kept != null);
                 compactor.traceEventIf(
                     wants_compaction,
                     step_ctx,
@@ -9565,8 +9579,9 @@ fn processQueuedPromptLoop(
                         .capabilities_fn = deps.available_model_capabilities,
                         // The request just built starts like the one sent
                         // before it, so the provider has most of it cached.
-                        // After an overflow it no longer fits.
-                        .conversation = if (overflow_pending) null else request_data,
+                        // After an overflow it no longer fits, and before a
+                        // refold it holds the reasoning the provider refuses.
+                        .conversation = if (overflow_pending or refold_kept != null) null else request_data,
                         .renewal_deps = deps,
                     };
                     defer summary_model.deinit();
@@ -9595,8 +9610,10 @@ fn processQueuedPromptLoop(
                             else
                                 &.{},
                             .toolbox_menu = try agent.compactionToolboxMenu(arena, compaction_history),
+                            .fold_every_turn = refold_kept != null,
                         },
                     });
+                    refold_kept = null;
                     // The turn's duration leaves out the compaction, as its
                     // live clock does.
                     summary_accumulator.addCompaction(compaction_started_ms, io_mod.milliTimestamp());
@@ -10054,16 +10071,17 @@ fn processQueuedPromptLoop(
             stream_result_set = true;
             noteSettledCall(deps, finalization, &held_live_call, stream_ctx.raw_text.items.len > 0, settledCallRecord(job.provider.label(), gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag));
             const first_failure = streamFailure(stream_result);
+            const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
             const auth_replay = auth_transition.decideAuthReplay(.{
                 .authentication_rejected = first_failure != null and first_failure.?.kind == .unauthorized,
-                .refreshable = if (job.credential_source) |source| credentials.sourceRefreshable(source) else false,
+                .refreshable = renews_on_replay or (if (job.credential_source) |source| credentials.sourceRefreshable(source) else false),
                 .delivery_safe = stream_ctx.interruption_source_or("").len == 0 and
                     !stream_ctx.saw_tool_start and
                     streamCompletion(stream_result).tool_calls.len == 0,
                 .already_replayed = auth_retry_used,
             });
             if (auth_replay == .refresh_and_replay) {
-                if (try renewRejectedCredentialForJob(
+                const renewed = renews_on_replay or try renewRejectedCredentialForJob(
                     deps,
                     std.heap.c_allocator,
                     &job,
@@ -10072,7 +10090,8 @@ fn processQueuedPromptLoop(
                     &owned_refreshed_api_key,
                     &google_sign_in_required,
                     step_ctx,
-                )) {
+                );
+                if (renewed) {
                     auth_retry_used = true;
                     var replay_delivery = runtime_gateway_step.DeliveryCertainty.init();
                     var replay_evidence: runtime_gateway_step.AttemptEvidence = .{};
@@ -13715,19 +13734,18 @@ fn processQueuedPromptLoop(
             else
                 local_grants.items;
             if (decision == .once and execution_authority == .file_mutation) {
-                if (execution_authority.file_mutation.grant_offer) |offer| {
-                    try one_time_execution_grants.appendSlice(
-                        arena,
-                        execution_grants,
-                    );
-                    try runtime_tool_admission.appendFrozenFileMutationGrants(
-                        arena,
-                        &one_time_execution_grants,
-                        offer.grants,
-                    );
-                    if (one_time_execution_grants.items.len > execution_grants.len) {
-                        execution_grants = one_time_execution_grants.items;
-                    }
+                try one_time_execution_grants.appendSlice(
+                    arena,
+                    execution_grants,
+                );
+                try runtime_tool_admission.appendOnceFileMutationExecutionGrants(
+                    arena,
+                    &one_time_execution_grants,
+                    execution_authority.file_mutation,
+                    permission_outcome.human_approval.shell_epoch,
+                );
+                if (one_time_execution_grants.items.len > execution_grants.len) {
+                    execution_grants = one_time_execution_grants.items;
                 }
             }
 

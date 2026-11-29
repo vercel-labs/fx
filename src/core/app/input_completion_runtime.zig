@@ -187,39 +187,6 @@ pub fn CompletionRuntime(comptime App: type) type {
             return true;
         }
 
-        pub fn routeModifiedHistory(app: *App, agent: *AppAgent, direction: visual_layout.Direction, delta: i32) !void {
-            app.input_runtime.vertical_navigation.reset();
-            if (try routeNonSlashPickerMove(app, agent, delta)) {
-                return;
-            } else if (!routeSlashCompletionMove(app, agent, delta)) {
-                if (app.input_runtime.composer_history.activeIndex() != null) {
-                    try navigatePromptHistory(app, agent, delta);
-                } else if (direction == .up and app.input_runtime.edit_state.cursor > 0) {
-                    _ = horizontal_navigation.move(
-                        .draft_start,
-                        &app.input_runtime.edit_state,
-                        &app.input_runtime.entities,
-                        &app.input_runtime.vertical_navigation,
-                    );
-                } else if (direction == .up) {
-                    try navigatePromptHistory(app, agent, -1);
-                } else if (app.input_runtime.edit_state.cursor < app.input_runtime.edit_state.input.items.len) {
-                    _ = horizontal_navigation.move(
-                        .draft_end,
-                        &app.input_runtime.edit_state,
-                        &app.input_runtime.entities,
-                        &app.input_runtime.vertical_navigation,
-                    );
-                } else {
-                    try navigatePromptHistory(app, agent, 1);
-                }
-            }
-        }
-
-        pub fn routePlainVertical(app: *App, agent: *AppAgent, direction: visual_layout.Direction, delta: i32) !void {
-            try routeComposerVertical(app, agent, direction, delta, false, false);
-        }
-
         pub fn routeComposerVertical(
             app: *App,
             agent: *AppAgent,
@@ -812,6 +779,11 @@ pub fn CompletionRuntime(comptime App: type) type {
             }
             if (comptime @hasField(App, "model_cache")) {
                 if (app.model_cache.menu.active) return true;
+            }
+            if (comptime @hasField(App, "mcp")) {
+                if (comptime @hasDecl(@TypeOf(app.mcp), "hostMenuActive")) {
+                    if (app.mcp.hostMenuActive()) return true;
+                }
             }
             if (app.input_runtime.effort_menu.active) return true;
             if (comptime @hasField(@TypeOf(app.input_runtime), "usage_menu")) {
@@ -2412,4 +2384,40 @@ test "file picker loading Tab preserves pending request and Enter never queues a
     try std.testing.expectEqual(edit_contract.InsertResult.inactive, (try rt.submitFilePickerOnEnter(&app, (&app).agent(), 4096)).?);
     rt.navigateFilePicker(&app, (&app).agent(), 1);
     try std.testing.expectEqual(edit_contract.InsertResult.inserted, (try rt.submitFilePickerOnEnter(&app, (&app).agent(), 4096)).?);
+}
+
+test "FXC-2023 T5: catalogMenuOwnsSurface treats active /mcp menu as owning composer surface" {
+    const alloc = std.testing.allocator;
+    const McpSurfaceTestApp = struct {
+        alloc: std.mem.Allocator,
+        input_runtime: core_input_runtime.Runtime = .{},
+        main_agent: struct {
+            pending_images: std.ArrayList(types.ImageAttachment) = .empty,
+            stream: types.StreamState = .{},
+        } = .{},
+        mcp: struct {
+            host_menu_active: bool = false,
+
+            pub fn hostMenuActive(self: *const @This()) bool {
+                return self.host_menu_active;
+            }
+        } = .{},
+
+        pub fn mcpHostMenuKey(_: *@This(), _: anytype) !void {}
+        pub fn slashRegistry(_: *const @This()) command_specs.SlashRegistry {
+            return .{};
+        }
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
+    };
+
+    var app: McpSurfaceTestApp = .{ .alloc = alloc };
+    defer app.input_runtime.deinit(alloc);
+    app.mcp.host_menu_active = true;
+
+    const rt = CompletionRuntime(McpSurfaceTestApp);
+    try std.testing.expect(rt.catalogMenuOwnsSurface(&app, app.agent()));
+    try std.testing.expect(!rt.inlineCompletionSurfaceAvailable(&app, app.agent()));
+    try std.testing.expect(!rt.filePickerEligible(&app, app.agent()));
 }

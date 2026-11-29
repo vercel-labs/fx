@@ -29,6 +29,8 @@ const input_completion_runtime = @import("input_completion_runtime.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const core_input_runtime = @import("../input/runtime.zig");
 const io_mod = @import("../shared/io.zig");
+const profile_paths = @import("../shared/profile_paths.zig");
+const self_exe = @import("../shared/self_exe.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
 const list_window = @import("../shared/list_window.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -1508,9 +1510,12 @@ pub fn Runtime(comptime App: type) type {
             const v2_target: session_adapter.Target = switch (target) {
                 .pick => return openSessionPicker(app, agent),
                 .last => .last,
-                // The manager records the session each host last opened.
+                // The manager records the session each host last worked in
+                // (D104).
                 .remembered => .last_opened,
                 .id => |session_id| .{ .id = session_id },
+                // The launch turns a folder into its ID before the app starts.
+                .folder => return error.ResumeFolderUnresolved,
             };
             // A refusal's reason is the launch's exit message
             // (`conversionRefusal`).
@@ -1566,6 +1571,7 @@ pub fn Runtime(comptime App: type) type {
             const session_id = switch (target) {
                 .pick => unreachable,
                 .id => |id| id,
+                .folder => return error.ResumeFolderUnresolved,
                 .remembered, .last => latest: {
                     const entries = agent.session_persistence.js_host_store.list(app.alloc) catch |err| {
                         traceJsHostRestoreFailure("list", null, err);
@@ -1726,7 +1732,10 @@ pub fn Runtime(comptime App: type) type {
             const selected_id = picker.selectedId() orelse return false;
             const v2_store = agent.session_persistence.v2_store orelse return false;
             const open = &agent.session_persistence.session_picker_open;
-            if (open.openingId() != null) return true;
+            if (open.openingId() != null) {
+                debug_trace.logf("session", "event=picker_open_ignored reason=open_in_flight session={s}", .{selected_id});
+                return true;
+            }
             picker.selection_failure = null;
             const request = try session_persistence.SessionPickerOpen.Request.init(selected_id, app.workspace_root);
             _ = try open.enter(v2_store, request);
@@ -1735,7 +1744,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// The session the picker shows as opening, for its row.
-        pub fn openingSessionId(agent: *const AppAgent) ?[]const u8 {
+        fn openingSessionId(agent: *const AppAgent) ?[]const u8 {
             return agent.session_persistence.session_picker_open.openingId();
         }
 
@@ -1809,21 +1818,37 @@ pub fn Runtime(comptime App: type) type {
             finishPickerOpen(app, agent);
         }
 
-        /// The row says why the open failed, or, once the install closed
-        /// the picker, a notice does.
+        /// The row says why the open failed while it is still the selected
+        /// row. Once the selection moved, a notice that names the session
+        /// says it; once the install closed the picker, a notice does too.
         fn reportPickerOpenFailure(app: *App, agent: *AppAgent, task: *const session_persistence.SessionPickerOpen.Task, err: anyerror) void {
             debug_trace.logf("session", "event=picker_open_failed stage={s} session={s} err={s}", .{ @tagName(task.stage), task.request.session_id, @errorName(err) });
             noteConversionProblem(app, task.store, err);
             const picker = &agent.session_persistence.session_picker;
-            if (picker.active) {
-                picker.selection_failure = session_catalog.classifyResumeFailure(err);
-            } else if (comptime @hasDecl(App, "writeDomainNotice")) {
-                app.writeDomainNotice(.{
-                    .topic = "session",
-                    .tone = .@"error",
-                    .body = config_runtime.sessionConnectionNotice(err) orelse "Unable to resume selected session.",
-                }, true) catch |write_err| debug_trace.logf("session", "event=picker_open_notice_dropped err={s}", .{@errorName(write_err)});
+            const failure = session_catalog.classifyResumeFailure(err);
+            const still_selected = if (picker.selectedId()) |selected| std.mem.eql(u8, selected, task.request.session_id) else false;
+            if (still_selected) {
+                picker.selection_failure = failure;
+                return;
             }
+            if (comptime !@hasDecl(App, "writeDomainNotice")) return;
+            var buffer: [640]u8 = undefined;
+            const body = if (picker.active)
+                movedSelectionFailureNotice(&buffer, picker, task.request.session_id, failure)
+            else
+                config_runtime.sessionConnectionNotice(err) orelse "Unable to resume selected session.";
+            app.writeDomainNotice(.{ .topic = "session", .tone = .@"error", .body = body }, true) catch |write_err|
+                debug_trace.logf("session", "event=picker_open_notice_dropped err={s}", .{@errorName(write_err)});
+        }
+
+        /// The failure of an open whose row is no longer selected, naming
+        /// the session by its title while the picker lists it.
+        fn movedSelectionFailureNotice(buffer: []u8, picker: *const session_persistence.SessionPicker, session_id: []const u8, failure: session_catalog.ResumeFailure) []const u8 {
+            const text = session_catalog.resumeFailureText(failure);
+            const title = for (picker.summaries.items) |summary| {
+                if (std.mem.eql(u8, summary.id, session_id)) break session_catalog.displayTitle(summary);
+            } else session_id;
+            return std.mem.print(buffer, "{s}: {s}", .{ title, text }) catch text;
         }
 
         /// The picker's replay of the opening session's newest cycle into a
@@ -1900,6 +1925,11 @@ pub fn Runtime(comptime App: type) type {
             const slice_started_ns = io_mod.nanoTimestamp();
             if (!replay.notice_written) {
                 try writeResumeNotice(app, &sink, &replay.display, .session);
+                // What the conversion said goes out with the install, in
+                // the one history write: a notice appended after it would
+                // write a large session's history again.
+                for (task.notices.items) |text| try sink.appendNotice(.{ .topic = "session", .tone = .information, .body = text });
+                task.clearNotices();
                 replay.notice_written = true;
             }
             const turns = task.cycle.items;
@@ -1942,6 +1972,7 @@ pub fn Runtime(comptime App: type) type {
                 const held = replay.?;
                 if (held.display.present) try setCachedSessionTitle(app, agent, held.display.title);
                 try app.installResumeProjection(agent, &held.projection, task.holds_previous_cycle);
+                setResumedArchiveBoundary(app, agent, task.holds_previous_cycle);
                 debug_trace.logf("session", "event=picker_open_installed session={s} turns={d} read_us={d} replay_us={d} longest_slice_us={d} finalize_us={d} total_us={d}", .{
                     v2.id(),
                     task.cycle.items.len,
@@ -1975,6 +2006,10 @@ pub fn Runtime(comptime App: type) type {
             try app.finishLiveSessionResume();
             try noteStoppedSubagentTasks(app, agent);
             try noteKeptQueuedPrompts(app, agent);
+            // What the conversion said shows in the session it opened, never
+            // the one open before (`SessionOpen.tla` OldKeptUntilInstall). A
+            // replay into a detached transcript has written it already.
+            task.showNotices(.{ .context = app, .emit = conversionNotice });
             startPendingResume(app, agent);
             if (startup_pick) {
                 if (comptime @hasDecl(App, "restoreStartupPickerGroup")) app.restoreStartupPickerGroup();
@@ -3634,25 +3669,133 @@ pub fn Runtime(comptime App: type) type {
         /// when the main chat's saved session changes. It runs only when the
         /// terminal gave fx a token. The main chat, not a subagent on screen, is
         /// what a restart brings back.
+        /// A resume report that names the session folder also starts the Rex
+        /// resume rule, once per process.
         pub fn reportProgramResume(app: *App) void {
             if (comptime (!@hasField(App, "program_resume") or !@hasDecl(App, "programResumeToken"))) return;
             const token = App.programResumeToken() orelse return;
             const session_id = savedSessionId(&app.main_agent) orelse return;
             if (!app.program_resume.changed(session_id)) return;
+            const folder = sessionFolderRealPath(app.alloc, &app.main_agent) catch |err| blk: {
+                debug_trace.logf("program_resume", "reason=folder_unavailable err={s}", .{@errorName(err)});
+                break :blk null;
+            };
+            defer if (folder) |path| app.alloc.free(path);
+            const report = programResumeBytes(app, token, session_id, folder) orelse return;
+            const resumed = app.program_resume.reported;
+            const kind: []const u8 = if (resumed) "resume" else "clear";
+            debug_trace.logf("program_resume", "report kind={s} bytes={d}", .{ kind, report.bytes.len });
+            app.writeProgramResume(report.bytes);
+            if (resumed and report.names_folder) {
+                if (folder) |path| startRexRule(app, path);
+            }
+        }
+
+        /// Shows one notice when the Rex resume rule was added. Every other
+        /// outcome is only traced.
+        pub fn noticeRexRule(app: *App) void {
+            if (comptime !@hasField(App, "rex_rule")) return;
+            const outcome = app.rex_rule.takeOutcome() orelse return;
+            if (outcome != .added) {
+                debug_trace.logf("rex_rule", "outcome={s}", .{@tagName(outcome)});
+                return;
+            }
+            app_worker_runtime.Runtime(App).pushSemanticNotice(app, &app.main_agent, .{
+                .topic = "rex",
+                .tone = .information,
+                .body = "fx added its Rex resume rule",
+            }) catch |err| debug_trace.logf("rex_rule", "notice dropped err={s}", .{@errorName(err)});
+        }
+
+        const ProgramResumeReport = struct {
+            bytes: []const u8,
+            /// True when the report names the session folder, not the session ID.
+            names_folder: bool,
+        };
+
+        /// The report for the main chat's session. It names `folder` when the
+        /// folder is known and fits, and the session ID otherwise. The caller
+        /// keeps ownership of `folder`.
+        fn programResumeBytes(app: *App, token: []const u8, session_id: []const u8, folder: ?[]const u8) ?ProgramResumeReport {
+            const Reporter = @TypeOf(app.program_resume);
             // pathForPeerReexec allocates two copies of the path, so twice the path size fits any path fx can hold.
             var path_buffer: [2 * std.Io.Dir.max_path_bytes]u8 = undefined;
             const executable: []const u8 = App.programResumeExecutable(&path_buffer) orelse "fx";
-            const pid: u32 = @intCast(std.c.getpid());
-            const time_s = @divFloor(io_mod.milliTimestamp(), std.time.ms_per_s);
-            const bytes = app.program_resume.update(token, .{
-                .pid = pid,
-                .time_s = time_s,
+            const process = Reporter.Process{
+                .pid = @intCast(std.c.getpid()),
+                .time_s = @divFloor(io_mod.milliTimestamp(), std.time.ms_per_s),
                 .executable = executable,
                 .cwd = app.workspace_root,
-            }, session_id) orelse return;
-            const kind: []const u8 = if (app.program_resume.reported) "resume" else "clear";
-            debug_trace.logf("program_resume", "report kind={s} bytes={d}", .{ kind, bytes.len });
-            app.writeProgramResume(bytes);
+            };
+            if (folder) |path| {
+                // `update` records the session before it encodes, so a folder that does not fit is checked here, not by a second call.
+                if (Reporter.resumeValueFits(token, process, path)) {
+                    const bytes = app.program_resume.update(token, process, session_id, path) orelse return null;
+                    return .{ .bytes = bytes, .names_folder = true };
+                }
+                debug_trace.logf("program_resume", "reason=folder_does_not_fit", .{});
+            }
+            const bytes = app.program_resume.update(token, process, session_id, session_id) orelse return null;
+            return .{ .bytes = bytes, .names_folder = false };
+        }
+
+        /// Starts the Rex resume rule for the session folder that a resume report
+        /// named. The Installer runs it once per process and ignores later calls,
+        /// and it copies what it keeps, so the arguments live in a scratch arena.
+        fn startRexRule(app: *App, session_folder: []const u8) void {
+            if (comptime !@hasField(App, "rex_rule")) return;
+            const sessions_dir = std.Io.Dir.path.dirname(session_folder) orelse return;
+            var scratch = std.heap.ArenaAllocator.init(app.alloc);
+            defer scratch.deinit();
+            const alloc = scratch.allocator();
+            const state_dir = rexStateDir(alloc, &app.main_agent) catch |err| {
+                debug_trace.logf("rex_rule", "state dir unavailable err={s}", .{@errorName(err)});
+                return;
+            };
+            app.rex_rule.start(app.alloc, .{
+                .env = .{
+                    .rex_bin_dir = io_mod.getenv("REX_BIN_DIR"),
+                    .rex_block = io_mod.getenv("REX_BLOCK"),
+                    .rex_server = io_mod.getenv("REX_SERVER"),
+                    .xdg_config_home = io_mod.getenv("XDG_CONFIG_HOME"),
+                    .home = io_mod.getenv("HOME"),
+                    .token_ok = true,
+                },
+                .workspace_root = app.workspace_root,
+                .state_dir = state_dir,
+                .sessions_dir = sessions_dir,
+                .exe_path = ownExePath(alloc),
+                .setting_on = app.rex_resume_rule_enabled,
+                .pid = @intCast(std.c.getpid()),
+            });
+        }
+
+        /// fx's own absolute path for the Rex rule. The Linux fallback is
+        /// `/proc/<pid>/exe`, which names one process, so a rule written with it
+        /// would never match again; that path counts as unknown.
+        fn ownExePath(alloc: Allocator) ?[]const u8 {
+            const path = self_exe.pathForPeerReexec(alloc) catch return null;
+            if (std.mem.startsWith(u8, path, "/proc/")) {
+                alloc.free(path);
+                return null;
+            }
+            return path;
+        }
+
+        const rex_state_dir_name = "rex";
+
+        /// `<profile root>/rex`, the folder the Rex resume rule keeps its state in.
+        fn rexStateDir(alloc: Allocator, agent: *AppAgent) ![]u8 {
+            const v2 = agent.session_persistence.v2 orelse return error.NoActiveSession;
+            return profile_paths.rootPath(alloc, v2.store.home, &.{rex_state_dir_name});
+        }
+
+        /// The real path of the main chat's saved session folder. Caller owns it.
+        fn sessionFolderRealPath(alloc: Allocator, agent: *AppAgent) ![]u8 {
+            const v2 = agent.session_persistence.v2 orelse return error.NoActiveSession;
+            const folder = try v2.folderPath(alloc);
+            defer alloc.free(folder);
+            return io_mod.realpathAlloc(alloc, folder);
         }
 
         /// Writes the report that removes this terminal's resume record, when fx
@@ -4051,6 +4194,10 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn finalizePersistence(app: *App, agent: *AppAgent) void {
+            // The picker's open ends before the screen it serves goes, which
+            // `App.deinit` frees next (`tests/tla/session_picker/SessionOpen.tla`
+            // ShellOutlivesWorker).
+            agent.session_persistence.session_picker_open.deinit();
             closeWritableSession(app, agent);
         }
 
@@ -6980,11 +7127,12 @@ const TestResumeTarget = union(enum) {
     pick,
     last,
     id: []u8,
+    folder: []u8,
 
     fn deinit(self: *TestResumeTarget, alloc: Allocator) void {
         switch (self.*) {
             .remembered, .pick, .last => {},
-            .id => |id| alloc.free(id),
+            .id, .folder => |id| alloc.free(id),
         }
         self.* = .last;
     }
@@ -10904,6 +11052,93 @@ test "Esc while a picked session opens keeps the open session, frees the pick, a
     try std.testing.expectEqual(@as(usize, 1), app.live_resume_prepare_count);
     try std.testing.expectEqualStrings(saved_session_id, app.agent().session_persistence.v2.?.id());
     try std.testing.expect(!picker.active);
+}
+
+test "a failed open shows on its row while that row is selected, and in a notice once the selection moved" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    const history = [_]types.HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("saved prompt") },
+        .assistant = @constCast("saved response"),
+    } }};
+    for (0..2) |_| alloc.free(try writeSessionFixture(&app, &history));
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    try Runtime(TestApp).openSessionPicker(&app, (&app).agent());
+    try waitForSessionPickerLoad(&app);
+    const picker = &app.agent().session_persistence.session_picker;
+
+    // Another holder has the selected session open, so opening it fails.
+    const busy_id = try alloc.dupe(u8, picker.selectedId().?);
+    defer alloc.free(busy_id);
+    const store = app.agent().session_persistence.v2_store.?;
+    const holder = try session_adapter.Session.resumeSessionWithoutWaiting(std.heap.c_allocator, store, .{ .id = busy_id }, paths.workspace, .app);
+    defer holder.close();
+
+    try std.testing.expect(try Runtime(TestApp).resumeSelectedSession(&app, (&app).agent()));
+    try std.testing.expect(picker.moveVisibleItems(1, 5));
+    const notices_before = app.notices.items.len;
+    try waitForSessionPickerOpen(&app);
+    try std.testing.expect(picker.active);
+    // The selected row is another session, which did not fail.
+    try std.testing.expectEqual(@as(?session_catalog.ResumeFailure, null), picker.selection_failure);
+    try std.testing.expectEqual(notices_before + 1, app.notices.items.len);
+    try std.testing.expect(std.mem.find(u8, app.notices.items[notices_before], "This session is open in another fx") != null);
+
+    try std.testing.expect(picker.moveVisibleItems(-1, 5));
+    try std.testing.expect(try Runtime(TestApp).resumeSelectedSession(&app, (&app).agent()));
+    try waitForSessionPickerOpen(&app);
+    try std.testing.expectEqual(session_catalog.ResumeFailure.open_elsewhere, picker.selection_failure.?);
+    try std.testing.expectEqual(notices_before + 1, app.notices.items.len);
+}
+
+test "the app's teardown ends the picker's open before the screen the open serves goes" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    const history = [_]types.HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("saved prompt") },
+        .assistant = @constCast("saved response"),
+    } }};
+    alloc.free(try writeSessionFixture(&app, &history));
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    try Runtime(TestApp).openSessionPicker(&app, (&app).agent());
+    try waitForSessionPickerLoad(&app);
+
+    try std.testing.expect(try Runtime(TestApp).resumeSelectedSession(&app, (&app).agent()));
+    // `App.deinit` frees the screen right after this, and only later the
+    // rest of the persistence (`tests/tla/session_picker/SessionOpen.tla`
+    // ShellOutlivesWorker).
+    Runtime(TestApp).finalizePersistence(&app, (&app).agent());
+    try std.testing.expect(!app.agent().session_persistence.session_picker_open.busy());
 }
 
 test "resumeRequestedSession replays persisted model Markdown without parsing generated summaries" {

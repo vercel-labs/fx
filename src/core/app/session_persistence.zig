@@ -745,6 +745,10 @@ pub const SessionPickerOpen = struct {
         /// relative path names a file here.
         ran_only_here: bool = false,
         replay: ?Replay = null,
+        /// What the session's conversion said, such as a file it left out,
+        /// which the install shows in the opened session. The worker
+        /// appends; the UI thread reads only once the task is done.
+        notices: std.ArrayList([]u8) = .empty,
         failure: ?anyerror = null,
         started_ns: i128,
         read_ns: i128 = 0,
@@ -767,6 +771,7 @@ pub const SessionPickerOpen = struct {
                     };
                 },
                 .finalize => {
+                    session_open_test_controls.holdFinalize(&self.cancel_requested);
                     const started = io_mod.nanoTimestamp();
                     defer self.finalize_ns = io_mod.nanoTimestamp() - started;
                     const replay = self.replay orelse {
@@ -785,8 +790,11 @@ pub const SessionPickerOpen = struct {
             if (self.cancelled()) return error.Cancelled;
             const id = self.request.session_id;
             const workspace = self.request.workspace_root;
-            // A session open in another fx shows as busy at once (D38).
-            self.session = try session_adapter.Session.resumeSessionWithoutWaiting(alloc, self.store, .{ .id = id }, workspace, .app);
+            // A session open in another fx shows as busy at once (D38). A
+            // conversion tells this task, never the store's hook, which
+            // writes to the screen the UI thread draws.
+            const notice: session_adapter.Store.Notice = .{ .context = self, .emit = keepNotice };
+            self.session = try session_adapter.Session.resumeSessionOffThread(alloc, self.store, .{ .id = id }, workspace, .app, notice);
             const session = self.session.?;
             self.resumed = try session.durableState(alloc, workspace);
             self.ran_only_here = try session.ranOnlyIn(workspace);
@@ -805,6 +813,34 @@ pub const SessionPickerOpen = struct {
             self.holds_previous_cycle = try session.visitHistorySinceCompaction(alloc, &visitor);
         }
 
+        /// Keeps a line the conversion says for the install. The line that
+        /// the open is slow is not kept: the row shows the open meanwhile.
+        fn keepNotice(context: ?*anyopaque, text: []const u8) void {
+            const self: *Task = @ptrCast(@alignCast(context.?));
+            if (std.mem.eql(u8, text, session_adapter.slow_conversion_text)) return;
+            const owned = alloc.dupe(u8, text) catch {
+                debug_trace.logf("session", "event=picker_open_notice_dropped reason=out_of_memory bytes={d}", .{text.len});
+                return;
+            };
+            self.notices.append(alloc, owned) catch {
+                alloc.free(owned);
+                debug_trace.logf("session", "event=picker_open_notice_dropped reason=out_of_memory bytes={d}", .{text.len});
+            };
+        }
+
+        /// Shows `notice` each line the conversion said, on the UI thread at
+        /// the install, and frees them.
+        pub fn showNotices(self: *Task, notice: session_adapter.Store.Notice) void {
+            for (self.notices.items) |text| notice.emit(notice.context, text);
+            self.clearNotices();
+        }
+
+        /// Frees the lines the conversion said, once they are shown.
+        pub fn clearNotices(self: *Task) void {
+            for (self.notices.items) |text| alloc.free(text);
+            self.notices.clearAndFree(alloc);
+        }
+
         /// Takes the session; the caller closes it.
         pub fn takeSession(self: *Task) *session_adapter.Session {
             const session = self.session.?;
@@ -816,6 +852,11 @@ pub const SessionPickerOpen = struct {
         /// its writer lock back (R3.9).
         pub fn destroy(self: *Task) void {
             std.debug.assert(self.future == null);
+            if (self.notices.items.len > 0) {
+                debug_trace.logf("session", "event=picker_open_notices_dropped reason=not_installed count={d} session={s}", .{ self.notices.items.len, self.request.session_id });
+            }
+            for (self.notices.items) |text| alloc.free(text);
+            self.notices.deinit(alloc);
             if (self.replay) |replay| replay.deinit_fn(replay.state);
             for (self.cycle.items) |turn| types.freeHistoryTurn(alloc, turn);
             self.cycle.deinit(alloc);
@@ -847,7 +888,7 @@ pub const SessionPickerOpen = struct {
     };
 
     /// What Enter does to the open in flight. Pure, for the planning tests.
-    pub const EnterPlan = enum { start, queue, ignore };
+    const EnterPlan = enum { start, queue, ignore };
 
     /// What the UI does with a task its worker finished. Pure.
     pub const DonePlan = enum { drop, fail, replay, install };
@@ -858,7 +899,7 @@ pub const SessionPickerOpen = struct {
     /// at once (R3.6).
     pending: ?Request = null,
 
-    pub fn planEnter(task_running: bool, task_abandoned: bool, pending: bool) EnterPlan {
+    fn planEnter(task_running: bool, task_abandoned: bool, pending: bool) EnterPlan {
         if (pending) return .ignore;
         if (!task_running) return .start;
         return if (task_abandoned) .queue else .ignore;
@@ -883,6 +924,16 @@ pub const SessionPickerOpen = struct {
 
     pub fn busy(self: *const SessionPickerOpen) bool {
         return self.task != null or self.pending != null;
+    }
+
+    /// Whether a theme change waits: the UI replays, or the worker
+    /// finalizes, a transcript in the current theme, and the finalize
+    /// reads the theme (`tests/tla/session_picker/SessionOpen.tla`
+    /// NoWorkerReadsAppState). An abandoned finalize holds it until the
+    /// poll frees it.
+    pub fn holdsTheme(self: *const SessionPickerOpen) bool {
+        const task = self.task orelse return false;
+        return task.stage != .read;
     }
 
     /// Starts opening `request`, or queues it behind an abandoned open.
@@ -1780,7 +1831,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 41) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 42) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -2236,6 +2287,129 @@ test "an open of a session that is gone fails with its reason and holds nothing"
     try std.testing.expect(task.session == null);
     try open.finish();
     try std.testing.expect(!open.busy());
+}
+
+/// Copies the first "plain" session of `tests/fixtures/v1-sessions` into the
+/// home's `~/.fx/sessions`, unconverted, with a symlink in its `terminal/`
+/// folder that a conversion leaves out and tells about. Caller owns the id.
+fn addV1SessionWithLeftOutFile(home: *OpenTestHome) ![]u8 {
+    const io = io_mod.getIo();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fixtures_path = try std.Io.Dir.path.join(a, &.{ @import("test_paths").source_root, "..", "tests", "fixtures", "v1-sessions" });
+    var fixtures = try std.Io.Dir.cwd().openDir(io, fixtures_path, .{});
+    defer fixtures.close(io);
+    const manifest = try fixtures.readFileAlloc(io, "manifest.json", a, .limited(1 << 16));
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, manifest, .{});
+    const id = parsed.object.get("kinds").?.object.get("plain").?.array.items[0].string;
+
+    var source = try fixtures.openDir(io, try std.Io.Dir.path.join(a, &.{ "plain", "sessions", id }), .{ .iterate = true });
+    defer source.close(io);
+    var fx_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(home.tmp.dir, ".fx");
+    defer fx_dir.close();
+    var sessions = try io_mod.openOrCreateVerifiedPrivateDir(&fx_dir, "sessions");
+    defer sessions.close();
+    var target = try io_mod.openOrCreateVerifiedPrivateDir(&sessions, id);
+    defer target.close();
+    var walker = try source.walk(a);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| switch (entry.kind) {
+        .directory => try target.dir.createDir(io, entry.path, .fromMode(0o700)),
+        .file => try target.dir.writeFile(io, .{
+            .sub_path = entry.path,
+            .data = try source.readFileAlloc(io, entry.path, a, .limited(1 << 24)),
+            .flags = .{ .permissions = .fromMode(0o600) },
+        }),
+        else => return error.UnexpectedFixtureEntry,
+    };
+    target.dir.createDir(io, "terminal", .fromMode(0o700)) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    try target.dir.symLink(io, "/etc/hosts", "terminal/badlink", .{});
+    return std.testing.allocator.dupe(u8, id);
+}
+
+test "a converting open keeps what it left out for the install, and never tells the store's hook, which writes to the screen the UI thread draws" {
+    var home: OpenTestHome = undefined;
+    try home.init(0);
+    defer home.deinit();
+    const id = try addV1SessionWithLeftOutFile(&home);
+    defer std.testing.allocator.free(id);
+    var hooked = std.atomic.Value(usize).init(0);
+    home.store.notice = .{ .context = &hooked, .emit = struct {
+        fn emit(context: ?*anyopaque, text: []const u8) void {
+            _ = text;
+            const count: *std.atomic.Value(usize) = @ptrCast(@alignCast(context.?));
+            _ = count.fetchAdd(1, .seq_cst);
+        }
+    }.emit };
+    var open: SessionPickerOpen = .{};
+    defer open.deinit();
+
+    try std.testing.expect(try open.enter(&home.store, try SessionPickerOpen.Request.init(id, "/w")));
+    const task = try waitForOpenStage(&open);
+    try std.testing.expectEqual(@as(?anyerror, null), task.failure);
+    try std.testing.expectEqual(@as(usize, 0), hooked.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 1), task.notices.items.len);
+    try std.testing.expect(std.mem.find(u8, task.notices.items[0], "converted without terminal/badlink") != null);
+
+    var shown: std.ArrayList(u8) = .empty;
+    defer shown.deinit(std.testing.allocator);
+    task.showNotices(.{
+        .context = &shown,
+        .emit = struct {
+            fn emit(context: ?*anyopaque, text: []const u8) void {
+                const out: *std.ArrayList(u8) = @ptrCast(@alignCast(context.?));
+                // A line lost here fails the check that follows.
+                out.appendSlice(std.testing.allocator, text) catch {};
+            }
+        }.emit,
+    });
+    try std.testing.expect(std.mem.find(u8, shown.items, "converted without terminal/badlink") != null);
+    try std.testing.expectEqual(@as(usize, 0), task.notices.items.len);
+    try open.finish();
+}
+
+test "a theme change waits while the UI replays or the worker finalizes an open, even an abandoned one" {
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    var open: SessionPickerOpen = .{};
+    defer open.deinit();
+    try std.testing.expect(!open.holdsTheme());
+
+    try std.testing.expect(try open.enter(&home.store, try home.request()));
+    // The read touches no theme.
+    try std.testing.expect(!open.holdsTheme());
+    _ = try waitForOpenStage(&open);
+    try std.testing.expect(!open.holdsTheme());
+
+    const HeldReplay = struct {
+        release: std.atomic.Value(bool) = .init(false),
+
+        fn finalize(state: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(state));
+            while (!self.release.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+        }
+
+        fn free(_: *anyopaque) void {}
+    };
+    var held: HeldReplay = .{};
+    open.beginReplay().replay = .{ .state = &held, .finalize_fn = HeldReplay.finalize, .deinit_fn = HeldReplay.free };
+    try std.testing.expect(open.holdsTheme());
+    try open.startFinalize();
+    try std.testing.expect(open.holdsTheme());
+    // Esc gives the finalize up, but its worker still reads the theme
+    // until it ends and the poll frees it.
+    open.cancel("test");
+    try std.testing.expect(open.holdsTheme());
+    held.release.store(true, .release);
+    _ = try waitForOpenStage(&open);
+    try std.testing.expect(open.holdsTheme());
+    try open.finish();
+    try std.testing.expect(!open.holdsTheme());
 }
 
 test "a listing's first part shows from the cache but is never fresh, and the whole listing replaces it" {

@@ -183,6 +183,9 @@ pub const Agent = struct {
         self.toolbox_menu = .{};
         if (self.compaction_requested) debug_trace.logf("agent", "dropping the requested compaction: the conversation was cleared", .{});
         self.compaction_requested = false;
+        // The new conversation's instructions and tools can differ, so its
+        // first request measures its own fixed part.
+        self.request_fixed_tokens = null;
     }
 
     /// Frees every saved turn so a compaction can put its checkpoint in their
@@ -325,6 +328,16 @@ pub const Agent = struct {
         // Replaced history no longer resembles the calibrated request.
         self.request_token_calibration = null;
         self.request_byte_limit = null;
+        // The replaced conversation's last request measured this; the next
+        // request of `history` measures its own.
+        self.request_fixed_tokens = null;
+        // A `/compact` asked for the replaced conversation, not this one.
+        if (self.compaction_requested) debug_trace.logf("agent", "dropping the requested compaction: the history was replaced turns={d}", .{history.len});
+        self.compaction_requested = false;
+        // The menu belonged to the history replaced here; the next request
+        // restores the one `history` saved, or renders one
+        // (`tests/tla/toolbox/Toolbox.tla` Resume).
+        self.toolbox_menu = .{};
         self.fresh = false;
     }
 };
@@ -412,6 +425,88 @@ fn menuTurn(execution: types.ExecutionMemory) types.HistoryTurn {
 
 fn checkpointTurn(summary: []const u8, compaction_count: usize) types.HistoryTurn {
     return .{ .compacted_summary = .{ .summary = @constCast(summary), .removed_turn_count = 1, .compaction_count = compaction_count } };
+}
+
+test "an Agent that kept one history's menu sends the menu of the history restored into it, never the old one" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+    agent.toolbox_menu.keep("", "- menu of A", 7);
+    agent.toolbox_menu.noted_hash = 11;
+
+    const saved_b = [_]types.HistoryTurn{menuTurn(.{ .toolbox_menu = .{ .text = @constCast("- menu of B"), .entries_hash = 9 } })};
+    try agent.restoreHistory(alloc, &saved_b);
+    try agent.restoreToolboxMenu(arena, agent.history.items, null);
+    try std.testing.expectEqualStrings("- menu of B", agent.toolbox_menu.get().?);
+    try std.testing.expectEqual(@as(u64, 9), agent.toolbox_menu.entries_hash);
+    try std.testing.expectEqual(@as(u64, 9), agent.toolbox_menu.noted_hash);
+
+    // A history that saved no menu leaves the next request to render one.
+    agent.toolbox_menu.keep("", "- menu of A", 7);
+    const unsaved = [_]types.HistoryTurn{menuTurn(.{})};
+    try agent.restoreHistory(alloc, &unsaved);
+    try agent.restoreToolboxMenu(arena, agent.history.items, null);
+    try std.testing.expectEqual(@as(?[]const u8, null), agent.toolbox_menu.get());
+}
+
+test "a restored history compacts only when it is due and measures its own fixed request part" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ root, "trace.log" });
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+
+    agent.compaction_requested = true;
+    agent.request_fixed_tokens = 1200;
+    const saved = [_]types.HistoryTurn{menuTurn(.{})};
+    try agent.restoreHistory(alloc, &saved);
+    try std.testing.expect(!agent.compaction_requested);
+    try std.testing.expectEqual(@as(?usize, null), agent.request_fixed_tokens);
+
+    // An empty history drops the request too, and says so.
+    agent.compaction_requested = true;
+    try agent.restoreHistory(alloc, &.{});
+    try std.testing.expect(!agent.compaction_requested);
+
+    // With no request pending, nothing is dropped and nothing is traced.
+    agent.request_fixed_tokens = 1200;
+    try agent.restoreHistory(alloc, &saved);
+    try agent.restoreHistory(alloc, &.{});
+    try std.testing.expectEqual(@as(?usize, null), agent.request_fixed_tokens);
+
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", arena, .limited(1 << 16));
+    const line = "[agent] dropping the requested compaction: the history was replaced turns=";
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, line));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, line ++ "1\n"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, line ++ "0\n"));
+}
+
+test "a cleared conversation measures its own fixed request part, and a compaction keeps it" {
+    const alloc = std.testing.allocator;
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+    agent.request_fixed_tokens = 1200;
+
+    // A compaction goes on with the same instructions and tools.
+    agent.dropHistory(alloc);
+    try std.testing.expectEqual(@as(?usize, 1200), agent.request_fixed_tokens);
+
+    // `/clear`, `/new`, and loading another session start a conversation
+    // whose instructions and tools can differ.
+    agent.clearHistory(alloc);
+    try std.testing.expectEqual(@as(?usize, null), agent.request_fixed_tokens);
 }
 
 test "a resumed conversation sends the menu its history saved, and the newest change note counts as told (D103)" {
@@ -583,6 +678,8 @@ test "Agent history restore is transactional" {
         .user = .{ .text = @constCast("new") },
         .assistant = @constCast("response"),
     } }};
+    agent.compaction_requested = true;
+    agent.request_fixed_tokens = 1200;
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
     try std.testing.expectError(
         error.OutOfMemory,
@@ -590,9 +687,15 @@ test "Agent history restore is transactional" {
     );
     try std.testing.expectEqual(@as(usize, 1), agent.history.items.len);
     try std.testing.expectEqualStrings("old", agent.history.items[0].assistant.user.text);
+    // The old conversation goes on, so its pending `/compact` and its
+    // measured fixed part stay.
+    try std.testing.expect(agent.compaction_requested);
+    try std.testing.expectEqual(@as(?usize, 1200), agent.request_fixed_tokens);
 
     try agent.restoreHistory(alloc, &replacement);
     try std.testing.expectEqualStrings("new", agent.history.items[0].assistant.user.text);
+    try std.testing.expect(!agent.compaction_requested);
+    try std.testing.expectEqual(@as(?usize, null), agent.request_fixed_tokens);
 }
 
 test "Agent checkpoint restores only into a fresh owner" {

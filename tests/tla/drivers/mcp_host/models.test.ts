@@ -24,10 +24,10 @@ test("TLC: every model's smoke and stress pass, every planted bug is caught, sta
   expect(results.filter((r) => r.verdict === "FAIL").map((r) => r.label)).toEqual([]);
   const count = (kind: string, verdict: string) => results.filter((r) => r.kind === kind && r.verdict === verdict).length;
   // SharedLogins, SubagentAccess, UrlRetry, MixedBuilds, StoreLockBudget,
-  // RefreshLease, ErrorData, ConfigEdit, McpRules, Connect, SharedServers and OwnerWake
-  // joined the four.
-  expect(count("smoke", "PASS")).toBe(expected(16, SIGNIN.smoke));
-  expect(count("stress", "PASS")).toBe(expected(16, SIGNIN.stress));
+  // RefreshLease, ErrorData, ConfigEdit, McpRules, Connect, SharedServers, OwnerWake
+  // and HostSwap joined the four.
+  expect(count("smoke", "PASS")).toBe(expected(17, SIGNIN.smoke));
+  expect(count("stress", "PASS")).toBe(expected(17, SIGNIN.stress));
   expect(count("mutant", "CAUGHT")).toBe(results.filter((r) => r.kind === "mutant").length);
   // Credentials' two findings and its repair witness became the code.
   // HostLifecycle's OneProcessPerServer did too: it
@@ -245,6 +245,20 @@ const controls: { name: string; module: string; constants: Record<string, never>
       { event: "bridge", data: { scope: ["b"], mode: "full", server: "a", n: 1, answer: "ran" } },
     ],
     badAt: 2,
+  },
+  {
+    name: "host swap", module: "HostSwap",
+    constants: { ObsOps: [1], ObsMaxSwaps: 4 },
+    good: [
+      { event: "swap", data: { to: "host" } }, { event: "start" }, { event: "acquire", data: { op: 1 } }, { event: "swap", data: { to: "none" } },
+      { event: "release", data: { op: 1 } }, { event: "exit" },
+    ],
+    // The old host's server exits while a call still holds the host it leased: no stop is owed until the release.
+    bad: [
+      { event: "swap", data: { to: "host" } }, { event: "start" }, { event: "acquire", data: { op: 1 } }, { event: "swap", data: { to: "none" } },
+      { event: "exit" },
+    ],
+    badAt: 4,
   },
 ];
 

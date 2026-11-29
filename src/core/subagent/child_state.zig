@@ -11,6 +11,7 @@ const session_child_store = @import("../session/session_child_store.zig");
 const session_store = @import("../session/session_store.zig");
 const types = @import("../shared/types.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const json_decode = @import("../shared/json_decode.zig");
 
 const Allocator = std.mem.Allocator;
@@ -932,9 +933,10 @@ fn withMembers(arena: Allocator, json: []const u8, members: []const u8) ![]const
     return std.mem.concat(arena, u8, &.{ json[0 .. json.len - 1], ",", members[1 .. members.len - 1], "}" });
 }
 
-fn stringifyOmittingNulls(arena: Allocator, value: anytype) ![]const u8 {
+fn stringifyOmittingNulls(arena: Allocator, value: anytype) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
-    try std.json.Stringify.value(value, .{ .emit_null_optional_fields = false }, &out.writer);
+    // An allocating writer fails only when it cannot grow.
+    std.json.Stringify.value(value, .{ .emit_null_optional_fields = false }, &out.writer) catch return error.OutOfMemory;
     return out.written();
 }
 
@@ -1205,7 +1207,8 @@ pub fn forkCopy(arena: Allocator, entry: session_adapter.Child) !session_adapter
         failure = finish.failure;
     };
     var data: std.Io.Writer.Allocating = .init(arena);
-    try std.json.Stringify.value(FinishData{ .failure = failure, .report = false }, .{ .emit_null_optional_fields = false }, &data.writer);
+    // An allocating writer fails only when it cannot grow.
+    std.json.Stringify.value(FinishData{ .failure = failure, .report = false }, .{ .emit_null_optional_fields = false }, &data.writer) catch return error.OutOfMemory;
     return .{
         .id = entry.id,
         .work_id = entry.work_id,
@@ -1217,10 +1220,11 @@ pub fn forkCopy(arena: Allocator, entry: session_adapter.Child) !session_adapter
 
 /// The data for a finish with `failure` and `report_owed`, or null when it
 /// has neither, so a finish that owes nothing is written as before.
-fn finishData(arena: Allocator, failure: ?[]const u8, report_owed: bool, end: EndFacts) !?[]const u8 {
+fn finishData(arena: Allocator, failure: ?[]const u8, report_owed: bool, end: EndFacts) Allocator.Error!?[]const u8 {
     if (failure == null and !report_owed) return null;
     var out: std.Io.Writer.Allocating = .init(arena);
-    try std.json.Stringify.value(
+    // An allocating writer fails only when it cannot grow.
+    std.json.Stringify.value(
         FinishData{
             .failure = failure,
             .report = if (report_owed) true else null,
@@ -1229,7 +1233,7 @@ fn finishData(arena: Allocator, failure: ?[]const u8, report_owed: bool, end: En
         },
         .{ .emit_null_optional_fields = false },
         &out.writer,
-    );
+    ) catch return error.OutOfMemory;
     return out.written();
 }
 
@@ -1788,9 +1792,10 @@ fn activeId(child: Child) ?[]const u8 {
     return if (child.active) |active| active.id else null;
 }
 
-fn stringifyAlloc(arena: Allocator, value: anytype) ![]const u8 {
+fn stringifyAlloc(arena: Allocator, value: anytype) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
-    try std.json.Stringify.value(value, .{}, &out.writer);
+    // An allocating writer fails only when it cannot grow.
+    std.json.Stringify.value(value, .{}, &out.writer) catch return error.OutOfMemory;
     return out.written();
 }
 
@@ -2958,4 +2963,42 @@ test "a v2 child keeps the profile it started in after a reopen" {
     defer registry.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), registry.children.len);
     try std.testing.expectEqualStrings("reviewer", registry.children[0].profile.?);
+}
+
+test "FXC-1882: child_state JSON writers return OutOfMemory instead of WriteFailed on writer OOM" {
+    const alloc = testing_allocator.no_resize;
+    const folded: session_adapter.Child = .{
+        .id = @constCast("01J00000000000000000000001"),
+        .work_id = @constCast("work-1"),
+        .open = false,
+        .outcome = .failed,
+        .spawn_data = null,
+        .finish_data = @constCast("{\"failure\":\"boom\"}"),
+        .seq = 1,
+    };
+    const cases = [_]enum { omitting_nulls, stringify_alloc, finish_data, fork_copy }{
+        .omitting_nulls,
+        .stringify_alloc,
+        .finish_data,
+        .fork_copy,
+    };
+    for (cases) |kind| {
+        var saw_oom = false;
+        var fail_index: usize = 0;
+        while (fail_index < 16) : (fail_index += 1) {
+            var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+            var arena_state = std.heap.ArenaAllocator.init(failing.allocator());
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            const err: anyerror = switch (kind) {
+                .omitting_nulls => if (stringifyOmittingNulls(arena, .{ .agent = "alpha", .replaces = "work-0" })) |_| break else |e| e,
+                .stringify_alloc => if (stringifyAlloc(arena, .{ .agent = "alpha", .purpose = "work" })) |_| break else |e| e,
+                .finish_data => if (finishData(arena, "boom", true, .{ .started_by = .user, .cause = .fx_quit })) |_| break else |e| e,
+                .fork_copy => if (forkCopy(arena, folded)) |_| break else |e| e,
+            };
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+        }
+        try std.testing.expect(saw_oom);
+    }
 }

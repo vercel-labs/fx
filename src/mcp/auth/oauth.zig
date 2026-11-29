@@ -297,7 +297,7 @@ pub fn parseToken(a: Allocator, raw: []const u8) error{ OutOfMemory, Malformed }
     var f: [5]?[]const u8 = undefined;
     wire.objectFields(raw, &.{ "access_token", "token_type", "refresh_token", "expires_in", "scope" }, &f) catch return error.Malformed;
     const access = (try wire.decodeString(a, f[0] orelse return error.Malformed)) orelse return error.Malformed;
-    const kind = wire.plainString(f[1] orelse return error.Malformed) orelse return error.Malformed;
+    const kind = (try wire.decodeString(a, f[1] orelse return error.Malformed)) orelse return error.Malformed;
     if (!validToken(access) or unsendable(kind)) return error.Malformed;
     var t: Token = .{ .access = access };
     if (f[2]) |v| t.refresh = try wire.decodeString(a, v);
@@ -320,8 +320,8 @@ pub fn tokenFailure(a: Allocator, status: u16, raw: []const u8) Allocator.Error!
     };
     if (status != 200) return a.print("its token endpoint answered HTTP {d}", .{status});
     if (!json) return a.dupe(u8, "its token endpoint's answer isn't a JSON object");
-    const kind = wire.plainString(f[2] orelse return a.dupe(u8, "its token response has no token_type")) orelse
-        return a.dupe(u8, "its token response has no token_type");
+    const raw_kind = f[2] orelse return a.dupe(u8, "its token response has no token_type");
+    const kind = (try wire.decodeString(a, raw_kind)) orelse return a.dupe(u8, "its token_type isn't a string");
     if (unsendable(kind)) return a.print("its token is of type {s}, which can't be sent as a Bearer token", .{kind});
     if (f[3]) |v| if (try wire.decodeString(a, v)) |access| if (access.len != 0 and !validToken(access))
         return a.dupe(u8, "its token has characters OAuth doesn't allow");
@@ -540,6 +540,61 @@ test "token responses: Bearer only, refresh and expiry optional" {
         try testing.expectError(error.Malformed, parseToken(a, raw));
     }
     try testing.expectEqualStrings("a b~", (try parseToken(a, "{\"access_token\":\"a b~\",\"token_type\":\"Bearer\"}")).access);
+}
+
+test "token_type written with a JSON escape is the string it spells" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "Be\\u0061rer", "\\u0062EARER", "\\u0075ser", "bearer" }) |kind| {
+        const raw = try a.print("{{\"access_token\":\"at\",\"token_type\":\"{s}\"}}", .{kind});
+        try testing.expectEqualStrings("at", (try parseToken(a, raw)).access);
+    }
+    // Spelled with an escape, a type that can't be sent is still refused, and named.
+    try testing.expectError(error.Malformed, parseToken(a, "{\"access_token\":\"at\",\"token_type\":\"DP\\u006fP\"}"));
+    try testing.expectEqualStrings(
+        "its token is of type DPoP, which can't be sent as a Bearer token",
+        try tokenFailure(a, 200, "{\"access_token\":\"at\",\"token_type\":\"DP\\u006fP\"}"),
+    );
+}
+
+test "a token_type that is not a string refuses the token, and the words say how" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const missing = "its token response has no token_type";
+    const not_string = "its token_type isn't a string";
+    const cases = [_]struct { kind: ?[]const u8, words: []const u8 }{
+        .{ .kind = null, .words = missing },
+        .{ .kind = "7", .words = not_string },
+        .{ .kind = "null", .words = not_string },
+        .{ .kind = "true", .words = not_string },
+        .{ .kind = "[\"Bearer\"]", .words = not_string },
+        .{ .kind = "{}", .words = not_string },
+    };
+    for (cases) |c| {
+        const raw = if (c.kind) |k|
+            try a.print("{{\"access_token\":\"at\",\"token_type\":{s}}}", .{k})
+        else
+            try a.dupe(u8, "{\"access_token\":\"at\"}");
+        try testing.expectError(error.Malformed, parseToken(a, raw));
+        try testing.expectEqualStrings(c.words, try tokenFailure(a, 200, raw));
+    }
+    // An escape that isn't JSON spoils the whole answer, which is said instead.
+    for ([_][]const u8{ "\\q", "\\ud800" }) |bad| {
+        const raw = try a.print("{{\"access_token\":\"at\",\"token_type\":\"{s}\"}}", .{bad});
+        try testing.expectError(error.Malformed, parseToken(a, raw));
+        try testing.expectEqualStrings("its token endpoint's answer isn't a JSON object", try tokenFailure(a, 200, raw));
+    }
+    // An unsendable type keeps its own words, and a good one with no token has none about the type.
+    try testing.expectEqualStrings(
+        "its token is of type N_A, which can't be sent as a Bearer token",
+        try tokenFailure(a, 200, "{\"access_token\":\"at\",\"token_type\":\"N_A\"}"),
+    );
+    try testing.expectEqualStrings(
+        "its token response has no access_token",
+        try tokenFailure(a, 200, "{\"token_type\":\"Be\\u0061rer\"}"),
+    );
 }
 
 test "a refresh answer refuses it only for a grant, client or token the server won't take, at 200 or a 4xx other than 429" {
