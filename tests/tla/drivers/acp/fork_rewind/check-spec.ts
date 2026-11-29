@@ -34,6 +34,20 @@ const MUTANTS: Mutant[] = [
     expect: "RewindIsPrefix",
   },
   {
+    id: "rewind-keeps-named-turn",
+    note: "a rewind before a prompt keeps the turn of that prompt too",
+    from: `            /\\ LET kept == SubSeq(log, 1, i - 1) IN`,
+    to: `            /\\ LET kept == SubSeq(log, 1, i) IN`,
+    expect: "RewindLeavesPrefix",
+  },
+  {
+    id: "rewind-removes-nothing",
+    note: "a rewind removes no turn: the log stays as it was",
+    from: `            /\\ LET kept == SubSeq(log, 1, i - 1) IN`,
+    to: `            /\\ LET kept == log IN`,
+    expect: "RewindLeavesPrefix",
+  },
+  {
     id: "rewind-without-notice",
     note: "a rewind doesn't tell the other clients",
     from: `               /\\ chan' = [d \\in Conns |-> IF open[d] /\\ d # c THEN Append(chan[d], Replaced) ELSE chan[d]]`,
@@ -92,7 +106,7 @@ const MUTANTS: Mutant[] = [
 ];
 
 const SPEC_FILES = ["AcpForkRewind.tla", "MCAcpForkRewind.tla", "MCAcpForkRewind.cfg"];
-const ACTION_PROPERTIES = new Set(["ForkLeavesSource", "NotWhileRunning"]);
+const ACTION_PROPERTIES = new Set(["ForkLeavesSource", "NotWhileRunning", "RewindLeavesPrefix"]);
 
 /// Checks a mutant against its target property alone, so a kill shows that
 /// property catches the mistake whichever one TLC would check first.
