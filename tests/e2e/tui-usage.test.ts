@@ -1064,4 +1064,123 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
     },
     TIMEOUT * 2,
   );
+
+  test(
+    "2065_E1: /usage keeps Day 1 7d when clock steps back from Day 2 to Day 1 mid-fetch and recovers forward",
+    async () => {
+      const DAY_MS = 24 * 60 * 60 * 1000;
+      const DAY1_MS = USAGE_NOW_MS - DAY_MS;
+      const DAY1 = utcDate(DAY1_MS);
+      const DAY2 = TODAY;
+      const root = mkdtempSync(join(tmpdir(), "fx-tui-usage-backjump-"));
+      const home = join(root, "home");
+      mkdirSync(home);
+      const clock = join(root, "clock");
+      writeUsageClock(clock, DAY1_MS);
+
+      let phase: "day1" | "day2-back" | "day2-forward" = "day1";
+      let monthCalls = 0;
+      let releaseDay2Week!: () => void;
+      const day2WeekGate = new Promise<void>((r) => {
+        releaseDay2Week = r;
+      });
+      let day2WeekSeen!: () => void;
+      const day2WeekSeenGate = new Promise<void>((r) => {
+        day2WeekSeen = r;
+      });
+
+      const fake = usageFake({
+        report: async (from) => {
+          if (phase === "day1") {
+            if (from === DAY1) {
+              return [{ model: "provider/day1-today", request_count: 1, input_tokens: 10, output_tokens: 5, total_cost: 1.0 }];
+            }
+            if (from === "2026-10-05") {
+              return [{ model: "provider/week-d1", request_count: 4, input_tokens: 40, output_tokens: 10, total_cost: 10.0 }];
+            }
+            if (from === "2026-10-01") monthCalls += 1;
+            return new Response("gateway error", { status: 500 });
+          }
+          if (phase === "day2-back") {
+            if (from === DAY2) {
+              return [{ model: "provider/day2-today", request_count: 2, input_tokens: 10, output_tokens: 5, total_cost: 0.5 }];
+            }
+            if (from === "2026-10-06") {
+              day2WeekSeen();
+              await day2WeekGate;
+              return [{ model: "provider/week-d2", request_count: 6, input_tokens: 60, output_tokens: 20, total_cost: 22.5 }];
+            }
+            if (from === "2026-10-01") monthCalls += 1;
+            return new Response("gateway error", { status: 500 });
+          }
+          if (from === DAY2) {
+            return [{ model: "provider/day2-today", request_count: 2, input_tokens: 10, output_tokens: 5, total_cost: 0.5 }];
+          }
+          if (from === "2026-10-06") {
+            return [{ model: "provider/week-d2", request_count: 6, input_tokens: 60, output_tokens: 20, total_cost: 22.5 }];
+          }
+          if (from === "2026-10-01") {
+            monthCalls += 1;
+            return [{ model: "provider/month-d2", request_count: 15, input_tokens: 150, output_tokens: 60, total_cost: 40.0 }];
+          }
+          return [];
+        },
+      });
+      const gateway = startFakeGateway([], { usage: fake.handler });
+      stop = () => {
+        releaseDay2Week();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      };
+      const env = {
+        ...usageEnv(gateway.baseUrl, clock),
+        HOME: realpathSync(home),
+        AI_GATEWAY_API_KEY: "e2e-usage-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+      };
+
+      session = await TmuxSession.create({ env });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/usage");
+
+      await session.waitForPane(
+        (pane) => monthCalls >= 1 && pane.includes("AI Gateway error") && /7d\s+\$11\.00/.test(pane),
+        TIMEOUT,
+      );
+      await session.sendKeys("Tab");
+      await session.waitForText("[today]", TIMEOUT);
+      await session.sendKeys("Tab");
+      const day1Pane = await session.waitForText("provider/week-d1", TIMEOUT);
+      expect(day1Pane).toContain("[7d]");
+
+      // Start Day 2 fetch, step clock back to Day 1 while Day 2 7d is in flight, then release Day 2 7d.
+      phase = "day2-back";
+      writeUsageClock(clock, USAGE_NOW_MS);
+      await session.sendHexBytes(["12"]);
+      await day2WeekSeenGate;
+      writeUsageClock(clock, DAY1_MS);
+      releaseDay2Week();
+
+      const afterBackJump = await session.waitForPane(
+        (pane) => monthCalls >= 2 && pane.includes("AI Gateway error") && !pane.includes("updating"),
+        TIMEOUT,
+      );
+      expect(afterBackJump).toContain("provider/week-d1");
+      expect(afterBackJump).not.toContain("provider/week-d2");
+      expect(afterBackJump).not.toContain("$22.50");
+
+      // Step clock forward to Day 2 and refresh: Day 2 7d and month now appear.
+      phase = "day2-forward";
+      writeUsageClock(clock, USAGE_NOW_MS);
+      await session.sendHexBytes(["12"]);
+      const recovered = await session.waitForPane(
+        (pane) => monthCalls >= 3 && pane.includes("provider/week-d2") && !pane.includes("updating"),
+        TIMEOUT,
+      );
+      expect(recovered).toMatch(/7d\s+\$23\.00/);
+      expect(recovered).toMatch(/month\s+\$40\.50/);
+    },
+    TIMEOUT * 2,
+  );
 });
