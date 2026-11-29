@@ -27,18 +27,38 @@ sys.stdin.read()
 args = sys.argv[1:]
 if args[:2] != ["release", "download"]:
     raise SystemExit(f"unexpected gh arguments: {args}")
+if args[2] == os.environ.get("FAKE_GH_MISSING_VERSION"):
+    raise SystemExit(1)
 folder = pathlib.Path(args[args.index("--dir") + 1])
 for platform in os.environ["PLATFORMS"].split():
     (folder / f"fx-{platform}.tar.gz").write_text(args[2])
     (folder / f"fx-{platform}.tar.gz.sha256").write_text(args[2])
 '''
 
+# mktemp as GNU coreutils makes it, the one Linux runners have: -d makes a
+# tmp.XXXXXXXXXX folder in $TMPDIR, or in /tmp. macOS mktemp ignores TMPDIR
+# there, so without this the tests that set TMPDIR would pass on a Mac either way.
+FAKE_MKTEMP = r'''#!/usr/bin/env python3
+import os
+import sys
+import tempfile
+
+if sys.argv[1:] != ["-d"]:
+    raise SystemExit(f"unexpected mktemp arguments: {sys.argv[1:]}")
+print(tempfile.mkdtemp(prefix="tmp.", dir=os.environ.get("TMPDIR") or "/tmp"))
+'''
+
 FAKE_CURL = r'''#!/usr/bin/env python3
 import os
 import pathlib
+import signal
 import sys
 
 sys.stdin.read()
+if os.environ.get("FAKE_CURL_CANCEL"):
+    # A cancelled run: the runner sends SIGTERM to the step's shell.
+    os.kill(os.getppid(), signal.SIGTERM)
+    raise SystemExit(1)
 args = sys.argv[1:]
 url = args[args.index("-X") + 2]
 with pathlib.Path(os.environ["FAKE_CURL_LOG"]).open("a") as log:
@@ -67,7 +87,7 @@ class BackfillLoopTests(unittest.TestCase):
     def run_backfill(self, root: pathlib.Path, **env: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         tools = root / "tools"
         tools.mkdir()
-        for name, body in (("gh", FAKE_GH), ("curl", FAKE_CURL)):
+        for name, body in (("gh", FAKE_GH), ("curl", FAKE_CURL), ("mktemp", FAKE_MKTEMP)):
             (tools / name).write_text(body, encoding="utf-8")
             (tools / name).chmod(0o755)
         log = root / "curl.log"
@@ -113,6 +133,41 @@ class BackfillLoopTests(unittest.TestCase):
             self.assert_every_version_uploaded(result, uploaded)
             self.assertTrue(tmp.is_dir(), "the step removed the caller's TMPDIR")
             self.assertEqual(list(tmp.iterdir()), [], "the step left a version folder behind")
+
+    def test_cleanup_removes_only_the_version_folder(self) -> None:
+        # The last version has no assets, so the run ends in the skip branch.
+        # A cleanup that split the folder's path at a space would remove the
+        # sibling "sp" of TMPDIR "sp ace", which the step does not own.
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            tmp = root / "sp ace"
+            tmp.mkdir()
+            sibling = root / "sp"
+            sibling.mkdir()
+            (sibling / "keep").write_text("keep")
+            result, uploaded = self.run_backfill(root, TMPDIR=str(tmp), FAKE_GH_MISSING_VERSION=VERSIONS[-1])
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Skipped:  1", result.stdout)
+            self.assertEqual(len(uploaded), (len(VERSIONS) - 1) * len(PLATFORMS) * 2)
+            self.assertTrue((sibling / "keep").exists(), "the cleanup removed a folder the step does not own")
+            self.assertEqual(list(tmp.iterdir()), [], "the step left a version folder behind")
+
+    def test_cancel_removes_only_the_version_folder(self) -> None:
+        # A run cancelled in the middle of a version runs the EXIT trap. A trap
+        # that split the folder's path at a space would remove the sibling "sp"
+        # of TMPDIR "sp ace", which the step does not own.
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            tmp = root / "sp ace"
+            tmp.mkdir()
+            sibling = root / "sp"
+            sibling.mkdir()
+            (sibling / "keep").write_text("keep")
+            result, _ = self.run_backfill(root, TMPDIR=str(tmp), FAKE_CURL_CANCEL="1")
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotIn("--- Summary ---", result.stdout, "the step was not cancelled")
+            self.assertTrue((sibling / "keep").exists(), "the cleanup removed a folder the step does not own")
+            self.assertEqual(list(tmp.iterdir()), [], "the cancelled step left its version folder behind")
 
     def test_ci_runs_this_test(self) -> None:
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
