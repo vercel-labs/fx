@@ -635,7 +635,9 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         publish_libfx = PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
 
         release_job = release.split("  release:\n", 1)[1]
-        npm_publish_job = publish_libfx.split("  publish:\n", 1)[1]
+        npm_publish_job = re.split(
+            r"\n  [A-Za-z0-9_-]+:\n", publish_libfx.split("\n  publish:\n", 1)[1], maxsplit=1
+        )[0]
 
         self.assertIn("environment: release", release_job)
         self.assertIn(
@@ -658,23 +660,26 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         publish_step = publish_job.split(
             "      - name: Publish the verified archive with npm trusted publishing\n", 1
         )[1].split("\n      - name: ", 1)[0]
-        step_header, step_script = publish_step.split("        run: |\n", 1)
+        _, step_script = publish_step.split("        run: |\n", 1)
 
-        header_lines = step_header.splitlines()
+        # Step keys sit at indent 8 and the run script at indent 10, so this also
+        # finds a second env: after run: |.
+        step_lines = publish_step.splitlines()
         key_pattern = re.compile(r"""^( *)(["']?)([A-Za-z_][A-Za-z0-9_]*)\2\s*:\s*(.*?)\s*$""")
         step_keys = [
-            match.group(3)
-            for match in map(key_pattern.match, header_lines)
+            (i, match.group(3), match.group(4))
+            for i, match in enumerate(map(key_pattern.match, step_lines))
             if match and len(match.group(1)) == 8
         ]
-        self.assertEqual(1, step_keys.count("env"), step_keys)
-        env_start = next(
-            i
-            for i, line in enumerate(header_lines)
-            if (match := key_pattern.match(line)) and len(match.group(1)) == 8 and match.group(3) == "env"
+        env_entries = [(i, rest) for i, key, rest in step_keys if key == "env"]
+        self.assertEqual(1, len(env_entries), step_keys)
+        env_start, env_rest = env_entries[0]
+        self.assertTrue(
+            env_rest == "" or env_rest.startswith("#"),
+            f"the publish step's env: line is not a plain mapping: {env_rest!r}",
         )
         env_block = []
-        for line in header_lines[env_start + 1 :]:
+        for line in step_lines[env_start + 1 :]:
             if not line.strip() or line.strip().startswith("#"):
                 continue
             if len(line) - len(line.lstrip()) <= 8:
