@@ -3113,13 +3113,14 @@ describe("effect-aware command permissions", () => {
   test.skipIf(!tmuxAvailable())(
     "TUI trace keeps the time to first output of a call the user cancels",
     async () => {
+      const HOLD_MS = 300;
       const root = createIsolatedRoot();
       const stderrPath = join(root.root, "trace-cancel-stderr.log");
       writeFileSync(stderrPath, "");
       const gateway = startDynamicFakeGateway(
         (body) => body.includes("Start and wait.")
-          // The first words, then a reply that never ends.
-          ? heldSse(Promise.resolve(), [{ type: "text-delta", id: "answer_1", delta: "FIRST_WORDS_ARRIVED" }])
+          // The first words after a wait, then a reply that never ends.
+          ? heldSse(Bun.sleep(HOLD_MS), [{ type: "text-delta", id: "answer_1", delta: "FIRST_WORDS_ARRIVED" }])
           : sse([{ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 3 }, outputTokens: { total: 1 } } }]),
         { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] },
       );
@@ -3150,7 +3151,7 @@ describe("effect-aware command permissions", () => {
 
       const cancelled = report.all("network_call").filter((call) => call.model === MODEL && call.error === "Cancelled");
       expect(cancelled).toHaveLength(1);
-      expect(cancelled[0]!.first_output_ms).toBeGreaterThanOrEqual(0);
+      expect(cancelled[0]!.first_output_ms).toBeGreaterThanOrEqual(HOLD_MS);
       expect(cancelled[0]!.first_output_ms).toBeLessThanOrEqual(cancelled[0]!.duration_ms);
 
       await activeSession.sendText("/quit");
