@@ -595,7 +595,7 @@ fn firstImportOtherThanStd(source: []const u8) ?[]const u8 {
                 continue;
             },
             '"', '\'' => {
-                at = literalEnd(source, at);
+                at = literalEnd(source, at).at;
                 continue;
             },
             '@' => if (std.mem.startsWith(u8, source[at..], builtin_name)) {
@@ -604,9 +604,13 @@ fn firstImportOtherThanStd(source: []const u8) ?[]const u8 {
                 if (open == source.len or source[open] != '(') continue;
                 const quote = skipSpace(source, open + 1);
                 if (quote == source.len or source[quote] != '"') continue;
-                at = literalEnd(source, quote);
+                const path = literalEnd(source, quote);
+                at = path.at;
+                // A path with no closing quote does not compile, and
+                // scripts/zig_imports.py lists no import for it.
+                if (!path.closed) continue;
                 const literal = source[quote..at];
-                if (!decodesToStd(literal)) return std.mem.trimEnd(u8, literal[1..], "\"");
+                if (!decodesToStd(literal)) return literal[1 .. literal.len - 1];
                 continue;
             },
             else => {},
@@ -616,18 +620,23 @@ fn firstImportOtherThanStd(source: []const u8) ?[]const u8 {
     return null;
 }
 
-/// The index just past the string or char literal that starts at `start`, or
-/// of the new line that ends it when it has no closing quote, as Zig's
-/// tokenizer ends it.
-fn literalEnd(source: []const u8, start: usize) usize {
+const LiteralEnd = struct {
+    at: usize,
+    closed: bool,
+};
+
+/// Where the string or char literal that starts at `start` ends: just past its
+/// closing quote, or at the new line or the end of `source` that ends it when
+/// it has no closing quote, as Zig's tokenizer ends it.
+fn literalEnd(source: []const u8, start: usize) LiteralEnd {
     const quote = source[start];
     var at = start + 1;
     while (at < source.len) : (at += 1) {
-        if (source[at] == '\n') return at;
-        if (source[at] == quote) return at + 1;
+        if (source[at] == '\n') return .{ .at = at, .closed = false };
+        if (source[at] == quote) return .{ .at = at + 1, .closed = true };
         if (source[at] == '\\' and at + 1 < source.len and source[at + 1] != '\n') at += 1;
     }
-    return source.len;
+    return .{ .at = source.len, .closed = false };
 }
 
 /// The index of the first byte at or after `start` that is neither space nor
@@ -647,7 +656,8 @@ fn skipSpace(source: []const u8, start: usize) usize {
     return at;
 }
 
-/// Whether the string literal `literal`, with its quotes, decodes to `std`.
+/// Whether the closed string literal `literal`, with its quotes, decodes to
+/// `std`.
 fn decodesToStd(literal: []const u8) bool {
     var decoded: [3]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&decoded);
