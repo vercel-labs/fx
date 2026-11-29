@@ -2,6 +2,7 @@ const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const ctrl_r_byte: u8 = 18;
+const ctrl_v_byte: u8 = 22;
 const file_picker_path = @import("../input/file_picker_path.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
 const wait_card = @import("../agent/wait_card.zig");
@@ -2315,7 +2316,8 @@ pub fn Runtime(comptime App: type) type {
                 _ = try submitForkMenuSelection(app, agent, yes, forkPromptLimit());
                 return true;
             }
-            if (byte < 0x20) return false;
+            // Ctrl+V would read the clipboard into the composer the question covers.
+            if (byte != ctrl_v_byte and byte < 0x20) return false;
             if (byte >= 0x80) input_reset.resetPendingTextScalarWithTrace(&app.input_runtime.text_scalar, "fork_question");
             debug_trace.logf("input", "fork question ignored byte=0x{x} reason=not_an_answer", .{byte});
             return true;
@@ -10602,6 +10604,14 @@ test "app_input_runtime blocks shift+tab, ctrl+r, and stray edits while fork men
         .seq = 2,
     };
     app.agent().session_persistence.fork_menu.question = children;
+
+    // Ctrl+V must not read the clipboard into the composer behind the fork question.
+    app.clipboard_text = "pasted behind the question";
+    try Runtime(RoutingFakeApp).handleByte(&app, 22, 4096, 100);
+    try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
+    try std.testing.expectEqual(@as(usize, 0), app.clipboard_image_reads);
+    try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 
     // Ctrl+U (.delete_to_line_start)
     try feedRoutingBytes(&app, "\x15");
