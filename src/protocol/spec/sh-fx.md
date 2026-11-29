@@ -414,7 +414,7 @@ fx supports ACP's unstable [`session/fork`](https://agentclientprotocol.com/rfds
 
 #### Fork before a prompt
 
-fx's `/fork` copies a session up to just before a prompt. ACP's proposal now forks at a session cursor instead: `session/fork` takes an optional `cursorId`, which the proposal's revisions of 2026-11-14 and 2026-11-16 add, and the vendored ACP schema does not have it yet. Until FXC-1924 is settled, sh.fx names the prompt by `messageId`. A client that lists `sh.fx/fork` sends `sh.fx/forkBefore` in the `_meta` of `session/fork`, with the `messageId` of a prompt, which the session's updates give and which stays the same on every load, since a replayed message's id comes from its place in the session's log. The fork then holds only the turns before that prompt's turn. A `messageId` that names no prompt of the session gets `-32602`.
+fx's `/fork` copies a session up to just before a prompt. ACP's proposal now forks at a session cursor instead: `session/fork` takes an optional `cursorId`, which the proposal's revisions of 2026-11-14 and 2026-11-16 add, and the vendored ACP schema does not have it yet. Until the vendored schema has `cursorId`, sh.fx names the prompt by `messageId`. A client that lists `sh.fx/fork` sends `sh.fx/forkBefore` in the `_meta` of `session/fork`, with the `messageId` of a prompt, which the session's updates give and which stays the same on every load, since a replayed message's id comes from its place in the session's log. The fork then holds only the turns before that prompt's turn. A `messageId` that names no prompt of the session gets `-32602`.
 
 ```json
 {
