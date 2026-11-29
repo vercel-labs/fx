@@ -1612,6 +1612,23 @@ pub const ModProviderSend = struct {
     header: []const u8,
 };
 
+pub const ModProfileView = struct {
+    name: []const u8,
+    permission_mode_ignored: bool = false,
+};
+
+pub const ModAssetsView = struct {
+    skills: []const []const u8 = &.{},
+    /// Valid skills past the listed ones; the list holds at most the scanner's cap.
+    skills_more: usize = 0,
+    profiles: []const ModProfileView = &.{},
+    profiles_more: usize = 0,
+    themes: []const []const u8 = &.{},
+    themes_more: usize = 0,
+};
+
+pub const max_mod_preview_assets: usize = 32;
+
 pub const ModEntrySnapshot = struct {
     name: []const u8,
     version: ?[]const u8 = null,
@@ -1733,6 +1750,7 @@ pub const ModShowSnapshot = struct {
     path: ?[]const u8 = null,
     err: ?[]const u8 = null,
     providers: []const ModProviderView = &.{},
+    assets: ModAssetsView = .{},
 
     pub fn render(self: ModShowSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
         return switch (format) {
@@ -1758,6 +1776,7 @@ pub const ModShowSnapshot = struct {
         if (self.path) |p| try out.writer.print("  path         {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, p, 1024)).bytes});
         if (self.err) |e| try out.writer.print("  error        {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, e, 256)).bytes});
         try writeModProvidersText(&out.writer, arena, self.providers);
+        try writeModAssetsText(&out.writer, arena, self.assets);
         return try out.toOwnedSlice();
     }
 
@@ -1790,32 +1809,8 @@ pub const ModShowSnapshot = struct {
         try jw.write(self.path);
         try jw.objectField("error");
         try jw.write(self.err);
-        try jw.objectField("providers");
-        try jw.beginArray();
-        for (self.providers) |p| {
-            try jw.beginObject();
-            try jw.objectField("name");
-            try jw.write(p.name);
-            try jw.objectField("protocol");
-            try jw.write(p.protocol);
-            try jw.objectField("base_url");
-            try jw.write(p.base_url);
-            try jw.objectField("command");
-            try jw.write(p.command);
-            try jw.objectField("sends");
-            try jw.beginArray();
-            for (p.sends) |send| {
-                try jw.beginObject();
-                try jw.objectField("env");
-                try jw.write(send.env);
-                try jw.objectField("header");
-                try jw.write(send.header);
-                try jw.endObject();
-            }
-            try jw.endArray();
-            try jw.endObject();
-        }
-        try jw.endArray();
+        try writeModProvidersJson(&jw, self.providers);
+        try writeModAssetsJson(&jw, self.assets);
         try jw.endObject();
         return try out.toOwnedSlice();
     }
@@ -1828,6 +1823,14 @@ pub const ModInstallPreviewSnapshot = struct {
     source: []const u8,
     commit: ?[]const u8 = null,
     providers: []const ModProviderView = &.{},
+    assets: ModAssetsView = .{},
+
+    pub fn render(self: ModInstallPreviewSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
+        return switch (format) {
+            .text => self.renderText(alloc),
+            .json => self.renderJson(alloc),
+        };
+    }
 
     pub fn renderText(self: ModInstallPreviewSnapshot, alloc: Allocator) ![]u8 {
         var out: std.Io.Writer.Allocating = .init(alloc);
@@ -1848,6 +1851,30 @@ pub const ModInstallPreviewSnapshot = struct {
             try out.writer.print("  description  {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, self.description, 512)).bytes});
         }
         try writeModProvidersText(&out.writer, arena, self.providers);
+        try writeModAssetsText(&out.writer, arena, self.assets);
+        return try out.toOwnedSlice();
+    }
+
+    pub fn renderJson(self: ModInstallPreviewSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var jw: std.json.Stringify = .{ .writer = &out.writer };
+        try jw.beginObject();
+        try jw.objectField("kind");
+        try jw.write("mod_preview");
+        try jw.objectField("name");
+        try jw.write(self.name);
+        try jw.objectField("version");
+        try jw.write(self.version);
+        try jw.objectField("description");
+        try jw.write(self.description);
+        try jw.objectField("source");
+        try jw.write(self.source);
+        try jw.objectField("commit");
+        try jw.write(self.commit);
+        try writeModProvidersJson(&jw, self.providers);
+        try writeModAssetsJson(&jw, self.assets);
+        try jw.endObject();
         return try out.toOwnedSlice();
     }
 };
@@ -1883,6 +1910,90 @@ fn writeModProvidersText(w: *std.Io.Writer, arena: Allocator, providers: []const
             });
         }
     }
+}
+
+fn writeModProvidersJson(jw: *std.json.Stringify, providers: []const ModProviderView) !void {
+    try jw.objectField("providers");
+    try jw.beginArray();
+    for (providers) |p| {
+        try jw.beginObject();
+        try jw.objectField("name");
+        try jw.write(p.name);
+        try jw.objectField("protocol");
+        try jw.write(p.protocol);
+        try jw.objectField("base_url");
+        try jw.write(p.base_url);
+        try jw.objectField("command");
+        try jw.write(p.command);
+        try jw.objectField("sends");
+        try jw.beginArray();
+        for (p.sends) |send| {
+            try jw.beginObject();
+            try jw.objectField("env");
+            try jw.write(send.env);
+            try jw.objectField("header");
+            try jw.write(send.header);
+            try jw.endObject();
+        }
+        try jw.endArray();
+        try jw.endObject();
+    }
+    try jw.endArray();
+}
+
+fn writeModAssetsText(w: *std.Io.Writer, arena: Allocator, assets: ModAssetsView) !void {
+    try writeModAssetNameList(w, arena, "  skills       ", assets.skills, assets.skills_more);
+    const profile_total = assets.profiles.len + assets.profiles_more;
+    if (profile_total > 0) {
+        try w.print("  profiles     {d}\n", .{profile_total});
+        const shown = @min(assets.profiles.len, max_mod_preview_assets);
+        for (assets.profiles[0..shown]) |profile| {
+            try w.print("    {s}", .{(try text_utils.encodeTerminalSafeInline(arena, profile.name, 128)).bytes});
+            if (profile.permission_mode_ignored) try w.writeAll("  (fx ignores its permission_mode)");
+            try w.writeByte('\n');
+        }
+        if (profile_total > shown) try w.print("    and {d} more\n", .{profile_total - shown});
+    }
+    try writeModAssetNameList(w, arena, "  themes       ", assets.themes, assets.themes_more);
+}
+
+/// Writes the header with every valid entry counted, the first listed entries,
+/// and "and N more" for the rest, listed or not.
+fn writeModAssetNameList(w: *std.Io.Writer, arena: Allocator, label: []const u8, items: []const []const u8, more: usize) !void {
+    const total = items.len + more;
+    if (total == 0) return;
+    try w.print("{s}{d}\n", .{ label, total });
+    const shown = @min(items.len, max_mod_preview_assets);
+    for (items[0..shown]) |item| {
+        try w.print("    {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, item, 128)).bytes});
+    }
+    if (total > shown) try w.print("    and {d} more\n", .{total - shown});
+}
+
+/// Each list holds the first listed entries; `<list>_more_count` counts the
+/// valid entries past them, so a list's full size is its length plus that count.
+fn writeModAssetsJson(jw: *std.json.Stringify, assets: ModAssetsView) !void {
+    try jw.objectField("skills");
+    try jw.write(assets.skills);
+    try jw.objectField("skills_more_count");
+    try jw.write(assets.skills_more);
+    try jw.objectField("profiles");
+    try jw.beginArray();
+    for (assets.profiles) |profile| {
+        try jw.beginObject();
+        try jw.objectField("name");
+        try jw.write(profile.name);
+        try jw.objectField("permission_mode_ignored");
+        try jw.write(profile.permission_mode_ignored);
+        try jw.endObject();
+    }
+    try jw.endArray();
+    try jw.objectField("profiles_more_count");
+    try jw.write(assets.profiles_more);
+    try jw.objectField("themes");
+    try jw.write(assets.themes);
+    try jw.objectField("themes_more_count");
+    try jw.write(assets.themes_more);
 }
 
 pub const StatusSnapshot = struct {
@@ -6590,9 +6701,61 @@ test "ModListSnapshot, ModShowSnapshot, and ModInstallPreviewSnapshot render ter
         .source = "/tmp/glm",
         .path = "/tmp/.fx/mods/glm",
         .providers = &providers,
+        .assets = .{
+            .skills = &.{"review"},
+            .profiles = &.{.{ .name = "helper", .permission_mode_ignored = true }},
+            .themes = &.{"nord"},
+        },
     }).render(alloc, .json);
     defer alloc.free(show_json);
     try std.testing.expect(std.mem.find(u8, show_json, "\"kind\":\"mod_show\"") != null);
     try std.testing.expect(std.mem.find(u8, show_json, "\"providers\":[{") != null);
     try std.testing.expect(std.mem.find(u8, show_json, "\"sends\":[{\"env\":\"GLM_TEAM\",\"header\":\"X-Team\"}]") != null);
+    try std.testing.expect(std.mem.find(u8, show_json, "\"skills\":[\"review\"]") != null);
+    try std.testing.expect(std.mem.find(u8, show_json, "\"profiles\":[{\"name\":\"helper\",\"permission_mode_ignored\":true}]") != null);
+    try std.testing.expect(std.mem.find(u8, show_json, "\"themes\":[\"nord\"]") != null);
+
+    var many_skills: [max_mod_preview_assets + 2][]const u8 = undefined;
+    for (&many_skills) |*slot| slot.* = "skill";
+    const bounded_preview = try (ModInstallPreviewSnapshot{
+        .name = "glm",
+        .version = "1.0.0",
+        .source = "/tmp/glm",
+        .assets = .{
+            .skills = &many_skills,
+            .profiles = &.{.{ .name = "helper", .permission_mode_ignored = true }},
+            .themes = &.{"nord"},
+        },
+    }).renderText(alloc);
+    defer alloc.free(bounded_preview);
+    try std.testing.expect(std.mem.find(u8, bounded_preview, "skills       34\n") != null);
+    try std.testing.expect(std.mem.find(u8, bounded_preview, "and 2 more\n") != null);
+    try std.testing.expect(std.mem.find(u8, bounded_preview, "helper  (fx ignores its permission_mode)\n") != null);
+    try std.testing.expect(std.mem.find(u8, bounded_preview, "themes       1\n") != null);
+}
+
+test "ModAssetsView counts the entries past the listed ones in text and json" {
+    const alloc = std.testing.allocator;
+    var many_skills: [max_mod_preview_assets + 2][]const u8 = undefined;
+    for (&many_skills) |*slot| slot.* = "skill";
+    const preview = try (ModInstallPreviewSnapshot{
+        .name = "glm",
+        .version = "1.0.0",
+        .source = "/tmp/glm",
+        .assets = .{ .skills = &many_skills, .skills_more = 3 },
+    }).renderText(alloc);
+    defer alloc.free(preview);
+    try std.testing.expect(std.mem.find(u8, preview, "  skills       37\n") != null);
+    try std.testing.expect(std.mem.find(u8, preview, "    and 5 more\n") != null);
+
+    const json = try (ModShowSnapshot{
+        .name = "glm",
+        .status = "on",
+        .on = true,
+        .assets = .{ .skills = &many_skills, .skills_more = 3, .profiles_more = 0, .themes_more = 2 },
+    }).render(alloc, .json);
+    defer alloc.free(json);
+    try std.testing.expect(std.mem.find(u8, json, "\"skills_more_count\":3") != null);
+    try std.testing.expect(std.mem.find(u8, json, "\"profiles_more_count\":0") != null);
+    try std.testing.expect(std.mem.find(u8, json, "\"themes_more_count\":2") != null);
 }

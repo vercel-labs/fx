@@ -41,6 +41,7 @@ const worker_runtime = @import("../agent/worker_runtime.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const io_mod = @import("../shared/io.zig");
 const testing_event = @import("../shared/testing_event.zig");
+const testing_threads = @import("../shared/testing_threads.zig");
 const activity_status = @import("../output/activity_status.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const shared_theme = @import("../shared/theme.zig");
@@ -4498,7 +4499,9 @@ test "a hand-off whose cancel is already set is never queued for the main loop" 
     try std.testing.expectEqual(@as(usize, 0), handoffs.posts.capacity);
 }
 
-test "the cancel a run's wait repeats ends the question that run waits on" {
+/// Runs a question beside the cancel of the run that waits on it; `starter`
+/// starts the asker and the waiter.
+fn cancelBesideQuestion(starter: *testing_threads.Starter) !void {
     const alloc = std.testing.allocator;
     var worker = worker_runtime.WorkerRuntime{};
     defer worker.deinit(alloc);
@@ -4553,9 +4556,12 @@ test "the cancel a run's wait repeats ends the question that run waits on" {
     // Both threads join once when this block ends, so a failing assertion below
     // cannot join one twice.
     {
-        const asker = try std.Thread.spawn(.{}, Side.ask, .{ &worker, &entries, &answered, &returned });
+        const asker = try starter.spawn(Side.ask, .{ &worker, &entries, &answered, &returned });
         defer asker.join();
-        const waiter = try std.Thread.spawn(.{}, Side.wait, .{ &completion, &cancel, &worker, &outcome });
+        // The asker waits until an answer or a stop, so a failed waiter start
+        // must stop it before its join.
+        errdefer worker.requestStop();
+        const waiter = try starter.spawn(Side.wait, .{ &completion, &cancel, &worker, &outcome });
         defer waiter.join();
         opened = Side.questionOpens(&worker);
         cancel.store(true, .seq_cst);
@@ -4568,6 +4574,18 @@ test "the cancel a run's wait repeats ends the question that run waits on" {
     try std.testing.expect(ended);
     try std.testing.expect(!answered.load(.acquire));
     try std.testing.expectEqual(agents.ChildRunCompletion.Outcome.cancelled, outcome);
+}
+
+test "the cancel a run's wait repeats ends the question that run waits on" {
+    var starter: testing_threads.Starter = .{};
+    try cancelBesideQuestion(&starter);
+}
+
+test "a waiter that cannot start still ends the asker's question" {
+    // The asker blocks until an answer or a stop, so the failed waiter start
+    // must stop it, or the asker's join never returns.
+    var starter: testing_threads.Starter = .{ .fail_at = 1 };
+    try std.testing.expectError(error.SystemResources, cancelBesideQuestion(&starter));
 }
 
 test "the switch list follows the registry's start order, with an unlisted agent kept after it" {
