@@ -5790,6 +5790,58 @@ describe("cli: credits", () => {
     TIMEOUT,
   );
 
+  test(
+    "fx ask --model does not wait for a slow credits check before sending the first model request",
+    async () => {
+      const home = createIsolatedTestHome();
+      const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+      let startedAt = 0;
+      let firstRequestMs: number | null = null;
+      const gateway = startDynamicFakeGateway(() => {
+        if (firstRequestMs === null) firstRequestMs = performance.now() - startedAt;
+        return fakeGatewayFinalText("FAST_CREDITS_ASK");
+      }, {
+        usage: (url) => {
+          if (url.pathname !== "/coding-agent/v1/credits") return null;
+          return new Promise<Response>((resolve) => {
+            const timer = setTimeout(() => {
+              pendingTimers.delete(timer);
+              resolve(Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } }));
+            }, 1_500);
+            pendingTimers.add(timer);
+          });
+        },
+      });
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-slow-credits-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+        };
+        startedAt = performance.now();
+        const result = await runFx(
+          ["ask", "--json", "--no-save", "--model", FAKE_GATEWAY_MODEL, "Fast start?"],
+          { env, timeoutMs: TIMEOUT },
+        );
+        expect(result.code, result.stderr).toBe(0);
+        expect(result.stdout).toContain("FAST_CREDITS_ASK");
+        expect(firstRequestMs).not.toBeNull();
+        expect(firstRequestMs!).toBeLessThan(200);
+      } finally {
+        for (const timer of pendingTimers) clearTimeout(timer);
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
   test.skipIf(!HAS_API_KEY)(
     "fx credits --json returns credits JSON or exits non-zero",
     async () => {
