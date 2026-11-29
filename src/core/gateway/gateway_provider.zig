@@ -1091,6 +1091,10 @@ test "a first catalog load that never connects answers from the fallback after i
     const alloc = std.testing.allocator;
     var gated: GatedCatalog = .{};
     var resolver: CapabilityResolver = .{};
+    // Frees the resolver, and joins its load, when a check fails before the
+    // test frees it below. `deinit` may run only once.
+    var resolver_freed = false;
+    errdefer if (!resolver_freed) resolver.deinit(alloc);
     const input = model_catalog.FetchInput{
         .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team_123"),
         .endpoint = "/v1/models",
@@ -1110,6 +1114,7 @@ test "a first catalog load that never connects answers from the fallback after i
     try std.testing.expect(resolver.catalogEntries() == null);
 
     resolver.deinit(alloc);
+    resolver_freed = true;
     try std.testing.expectEqual(@as(usize, 1), gated.calls.load(.seq_cst));
     try std.testing.expect(gated.saw_credential.load(.seq_cst));
     try std.testing.expect(gated.saw_cancel.load(.seq_cst));
@@ -1318,6 +1323,10 @@ test "a due catalog refresh that never connects keeps the catalog after its wait
     const alloc = std.testing.allocator;
     var gated: GatedCatalog = .{};
     var resolver: CapabilityResolver = .{};
+    // Frees the resolver, and joins its load, when a check fails before the
+    // test frees it below. `deinit` may run only once.
+    var resolver_freed = false;
+    errdefer if (!resolver_freed) resolver.deinit(alloc);
     const provider = try loadRefreshableCatalogForTest(alloc, &resolver, &gated);
     gated.connects = false;
 
@@ -1329,6 +1338,7 @@ test "a due catalog refresh that never connects keeps the catalog after its wait
     // The refresh given up on counts as this interval's attempt.
     try resolver.refreshWithin(alloc, provider, .{ .endpoint = "/v1/models" }, 60_000);
     resolver.deinit(alloc);
+    resolver_freed = true;
     try std.testing.expectEqual(@as(usize, 2), gated.calls.load(.seq_cst));
     try std.testing.expect(gated.saw_cancel.load(.seq_cst));
 }
