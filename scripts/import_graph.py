@@ -82,6 +82,10 @@ def code_part(line: str) -> str:
 
 def import_targets(text: str) -> Iterator[str]:
     for line in text.splitlines():
+        # code_part reads a line one character at a time, so skip the lines
+        # that cannot hold an import.
+        if "@import(" not in line:
+            continue
         for match in IMPORT_PATTERN.finditer(code_part(line)):
             yield match.group(1)
 
