@@ -157,8 +157,10 @@
 //!   it), and `effort` (the reasoning effort the request sent). The first two
 //!   are cut to 256 bytes and `effort` to 64; each is left out when unknown or
 //!   unsent. A call whose reply reported prompt cache use has
-//!   `cache_read_tokens` and `cache_write_tokens`, and a call that streamed
-//!   output has `first_output_ms`, the time from its start to that output.
+//!   `cache_read_tokens` and `cache_write_tokens`, and a gateway call that
+//!   streamed reasoning, text, or a tool call's start has `first_output_ms`,
+//!   the time from its start to that output, even when it then failed or was
+//!   cancelled. Web search calls have none of the three.
 //!   The `network` record also has `kept_failures`, the failed calls kept
 //!   apart from the ring, at most 32, which later successful calls never
 //!   push out (0 when none failed); `session.errors` counts every failed

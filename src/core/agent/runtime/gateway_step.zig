@@ -80,7 +80,11 @@ pub fn streamModelCompletion(
     const request_alloc = scratch.allocator();
     var result = provider.stream(request_alloc, request) catch |err| {
         if (observed) |call| call.emit(.{ .model_end = .{ .id = call.id, .error_name = @errorName(err), .cancelled = err == error.Cancelled or request.cancel_flag.load(.seq_cst) } });
-        runtime_telemetry.recordGatewayCallMetric(request.model, started_at_ms, 0, 0, 0, 0, request.trace_ctx.turn_id, request.trace_ctx.step_id, request.trace_ctx.subagent_id, @errorName(err), "");
+        // A call cancelled or timed out after it streamed output keeps when
+        // that output arrived.
+        runtime_telemetry.recordGatewayCallMetricWithDiagnostics(request.model, started_at_ms, 0, 0, 0, 0, request.trace_ctx.turn_id, request.trace_ctx.step_id, request.trace_ctx.subagent_id, @errorName(err), "", .{}, .{
+            .first_output_ms = firstOutputMs(started_at_ms, observed_events.first_output_at_ms),
+        });
         return err;
     };
     defer result.deinit(request_alloc);
@@ -202,10 +206,17 @@ fn recordProviderResultMetric(
         },
         facts: {
             var facts = gatewayCallFacts(completion, &sent_effort);
-            if (first_output_at_ms) |at_ms| facts.first_output_ms = @intCast(std.math.clamp(at_ms - started_at_ms, 0, std.math.maxInt(u32)));
+            facts.first_output_ms = firstOutputMs(started_at_ms, first_output_at_ms);
             break :facts facts;
         },
     );
+}
+
+/// Milliseconds from a call's start to its first output, or null when none
+/// arrived.
+fn firstOutputMs(started_at_ms: i64, first_output_at_ms: ?i64) ?u32 {
+    const at_ms = first_output_at_ms orelse return null;
+    return @intCast(std.math.clamp(at_ms - started_at_ms, 0, std.math.maxInt(u32)));
 }
 
 test "a reply's generation ID and served-by reach the trace only as valid text" {
