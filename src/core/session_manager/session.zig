@@ -3080,11 +3080,17 @@ const session_tests = struct {
         _ = try s.append(&.{.turn_started});
         var workers: [8]Worker = undefined;
         var threads: [8]std.Thread = undefined;
-        for (&workers, &threads, 0..) |*w, *thread, i| {
-            w.* = .{ .session = s, .count = 50, .durable = i % 2 == 0 };
-            thread.* = try std.Thread.spawn(.{}, Worker.run, .{w});
+        // Every worker joins once when this block ends, so a failing assertion
+        // below cannot join one twice.
+        {
+            var started: usize = 0;
+            defer for (threads[0..started]) |thread| thread.join();
+            for (&workers, &threads, 0..) |*w, *thread, i| {
+                w.* = .{ .session = s, .count = 50, .durable = i % 2 == 0 };
+                thread.* = try std.Thread.spawn(.{}, Worker.run, .{w});
+                started += 1;
+            }
         }
-        for (threads) |thread| thread.join();
         for (workers) |w| try testing.expect(!w.failed);
         _ = try s.append(&.{.turn_committed});
         const id = try gpa.dupe(u8, s.id());
@@ -4700,8 +4706,16 @@ const session_model_tests = struct {
             .{ .session = s, .label = "t2", .value = value, .count = 3 },
         };
         var threads: [2]std.Thread = undefined;
-        for (&workers, &threads) |*w, *thread| thread.* = try std.Thread.spawn(.{}, LockWorker.run, .{w});
-        for (threads) |thread| thread.join();
+        // Both workers join once when this block ends, so a failing assertion
+        // below cannot join one twice.
+        {
+            var started: usize = 0;
+            defer for (threads[0..started]) |thread| thread.join();
+            for (&workers, &threads) |*w, *thread| {
+                thread.* = try std.Thread.spawn(.{}, LockWorker.run, .{w});
+                started += 1;
+            }
+        }
         for (workers) |w| try testing.expect(!w.failed);
     }
 

@@ -6829,6 +6829,66 @@ describe("a subagent's wait shows in the view the person is on", () => {
   );
 
   test(
+    "S2d: Ctrl+X right after the out-of-credits picker's Switch to another model gives way to the picker, and the draft comes back",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      const childWaits = held();
+      let childCalls = 0;
+      const mainBodies: string[] = [];
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return childWaits.promise.then(outOfCredits);
+            return text("child_again", "WAIT_S2D_CHILD_DONE");
+          }
+          mainBodies.push(body);
+          if (!body.includes('"main_s2d"')) {
+            return toolCall("main_s2d", "subagent", { request: { action: "message", agent: "payer", message: "WAIT_S2D_CHILD" } });
+          }
+          return text("main_s2d_done", "WAIT_S2D_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S2D_TASK");
+          await session.waitForText("WAIT_S2D_MAIN_DONE", 30_000);
+          await session.sendLiteral("SWITCH_USER WAIT_S2D_DRAFT");
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S2D_DRAFT"), 10_000);
+          childWaits.release();
+          const picker = await session.waitForPane(
+            (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
+            30_000,
+          );
+          // The choice and Ctrl+X reach fx in one read, so the agent list opens
+          // before the subagent's worker asks for the model picker.
+          await session.sendKeys(`${cardDigit(picker, "Switch to another model")} C-x`);
+          // The picker the choice asked for closes the list, and its query box
+          // starts empty rather than in the list's search.
+          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !pane.includes(LIST_HINT), 15_000);
+          // Esc leaves the picker without a choice: the wait's card comes back.
+          await session.sendKeys("Escape");
+          await session.waitForPane((pane) => !pane.includes(secondModel) && pane.includes("payer: Out of credits"), 15_000);
+          // Esc on the card ends the subagent's wait, and main's draft is back.
+          await session.sendKeys("Escape");
+          const after = await session.waitForPane((pane) => !pane.includes("Out of credits") && composerContains(pane, "SWITCH_USER WAIT_S2D_DRAFT"), 15_000);
+          expect(after).not.toContain(LIST_HINT);
+          expect(mainBodies.some((body) => latestUserText(body).includes("WAIT_S2D_DRAFT"))).toBe(false);
+        },
+        undefined,
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      expect(childCalls).toBe(1);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "S2b: the card's Change model for a refused request changes the subagent's model",
     async () => {
       const secondModel = "openai/gpt-5-mini";
@@ -7136,6 +7196,41 @@ describe("a subagent's wait shows in the view the person is on", () => {
   );
 
   test(
+    "S5c: Ctrl+V while a subagent's card holds the keys reads no clipboard and keeps the card",
+    async () => {
+      const childWaits = held();
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            await childWaits.promise;
+            return refused();
+          }
+          if (!body.includes('"main_s5c"')) {
+            return toolCall("main_s5c", "subagent", { request: { action: "message", agent: "paster", message: "WAIT_S5C_CHILD" } });
+          }
+          return text("main_s5c_done", "WAIT_S5C_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S5C_TASK");
+          await session.waitForText("WAIT_S5C_MAIN_DONE", 30_000);
+          childWaits.release();
+          await session.waitForPane((pane) => pane.includes("paster: The provider rejected this request") && pane.includes("Stop paster"), 30_000);
+          const mark = traceText().length;
+          await session.sendKeys("C-v");
+          await until("the dropped Ctrl+V", () => traceText().slice(mark).includes("wait card dropped key reason=card_holds_keys"), 10_000);
+          expect(traceText().slice(mark)).not.toContain("ctrl+v clipboard");
+          const card = await session.capturePane();
+          expect(card).toContain("Stop paster");
+          expect(card).not.toContain("clipboard");
+          await session.sendKeys(cardDigit(card, "Stop paster"));
+          await session.waitForPane((pane) => !pane.includes("Stop paster"), 20_000);
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
     "S5b: Stop on the card keeps the image in main's draft after its Change model picker closes, and the draft sends it",
     async () => {
       let childCalls = 0;
@@ -7357,6 +7452,171 @@ describe("a subagent's wait shows in the view the person is on", () => {
       expect(draftSubmits).toBe(0);
     },
     TIMEOUT,
+  );
+
+  test(
+    "B1881 E2: failed prompt closes card model picker, restores draft, and lets a later model choice reach the subagent",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      let childCalls = 0;
+      let childModel = "";
+      const childWaits = held();
+      const mainFails = held();
+      let mainFailAttempts = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) {
+              await childWaits.promise;
+              return refused();
+            }
+            return text("child_again", "WAIT_B1881_CHILD_DONE");
+          }
+          if (latestUserText(body).includes("first question")) {
+            mainFailAttempts += 1;
+            if (mainFailAttempts === 1) {
+              await mainFails.promise;
+              return new Response("", { headers: { "content-type": "text/event-stream" } });
+            }
+            return new Response(`data: ${"[".repeat(300)}${"]".repeat(300)}\n\n`, {
+              headers: { "content-type": "text/event-stream" },
+            });
+          }
+          if (!body.includes('"main_b1881_e2"')) {
+            return toolCall("main_b1881_e2", "subagent", {
+              request: { action: "message", agent: "refuser", message: "WAIT_B1881_E2_CHILD" },
+            });
+          }
+          return text("main_b1881_e2_done", "WAIT_B1881_E2_MAIN_DONE");
+        },
+        async (session, context) => {
+          await session.sendText("SWITCH_USER WAIT_B1881_E2_TASK");
+          await session.waitForText("WAIT_B1881_E2_MAIN_DONE", 30_000);
+
+          // Start a prompt that will retry and fail, and type a draft before the card takes the keys.
+          await session.sendText("first question");
+          await session.waitForText("Thinking", 10_000);
+          await session.sendLiteral("keep draft");
+          await session.waitForPane((pane) => composerContains(pane, "keep draft"), 10_000);
+
+          childWaits.release();
+          const card = await session.waitForPane(
+            (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Change model"),
+            30_000,
+          );
+          await session.sendKeys(cardDigit(card, "Change model"));
+          await session.waitForPane((pane) => /^┃ \/model *$/m.test(pane), 15_000);
+          await session.sendLiteral("mini");
+          await session.waitForPane((pane) => pane.includes("/model mini"), 10_000);
+
+          // The failed prompt closes the borrowed picker and returns the card; the draft waits behind the card.
+          mainFails.release();
+          const returnedCard = await session.waitForPane(
+            (pane) => !pane.includes("/model mini") && pane.includes("Change model") && pane.includes("Request failed"),
+            20_000,
+          );
+
+          // A later Change model from the returned card picks secondModel for refuser and gives back "keep draft".
+          await session.sendKeys(cardDigit(returnedCard, "Change model"));
+          await session.waitForPane((pane) => pane.includes("/model"), 15_000);
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane(
+            (pane) => pane.includes(`refuser continues with ${secondModel} (effort: default, speed: normal)`),
+            25_000,
+          );
+
+          const childRequests = () =>
+            context.requests.filter((request) => request.body.includes("WAIT_B1881_E2_CHILD") && !isMainRequest(request.body));
+          await until("the subagent's second request", () => childRequests().length >= 2, 30_000);
+          childModel = childRequests().at(-1)?.headers.get("ai-language-model-id") ?? "";
+          expect(childModel).toBe(secondModel);
+          await session.waitForPane((pane) => !pane.includes("Change model") && composerContains(pane, "keep draft"), 20_000);
+        },
+        undefined,
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      expect(mainFailAttempts).toBe(2);
+      expect(childModel).toBe(secondModel);
+
+      // Empty-draft variant: when no draft was set aside before Change model,
+      // the failed prompt stays in the composer instead of being wiped by
+      // settleModelChoiceTarget restoring the empty stash.
+      const emptyChildWaits = held();
+      const emptyMainFails = held();
+      let emptyFailAttempts = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            await emptyChildWaits.promise;
+            return refused();
+          }
+          if (latestUserText(body).includes("first question")) {
+            emptyFailAttempts += 1;
+            if (emptyFailAttempts === 1) {
+              await emptyMainFails.promise;
+              return new Response("", { headers: { "content-type": "text/event-stream" } });
+            }
+            return new Response(`data: ${"[".repeat(300)}${"]".repeat(300)}\n\n`, {
+              headers: { "content-type": "text/event-stream" },
+            });
+          }
+          if (!body.includes('"main_b1881_e2_empty"')) {
+            return toolCall("main_b1881_e2_empty", "subagent", {
+              request: { action: "message", agent: "refuser", message: "WAIT_B1881_EMPTY_CHILD" },
+            });
+          }
+          return text("main_b1881_e2_empty_done", "WAIT_B1881_EMPTY_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_B1881_EMPTY_TASK");
+          await session.waitForText("WAIT_B1881_EMPTY_DONE", 30_000);
+
+          await session.sendText("first question");
+          await session.waitForText("Thinking", 10_000);
+
+          emptyChildWaits.release();
+          const card = await session.waitForPane(
+            (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Stop refuser"),
+            30_000,
+          );
+          await session.sendKeys(cardDigit(card, "Change model"));
+          await session.waitForPane((pane) => /^┃ \/model *$/m.test(pane), 15_000);
+          await session.sendLiteral("mini");
+          await session.waitForPane((pane) => pane.includes("/model mini"), 10_000);
+
+          emptyMainFails.release();
+          const returnedCard = await session.waitForPane(
+            (pane) => !pane.includes("/model mini") && pane.includes("Stop refuser") && pane.includes("Request failed"),
+            20_000,
+          );
+          await session.sendKeys(cardDigit(returnedCard, "Stop refuser"));
+          await session.waitForPane(
+            (pane) => !pane.includes("Stop refuser") && composerContains(pane, "first question"),
+            15_000,
+          );
+        },
+        undefined,
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      expect(emptyFailAttempts).toBe(2);
+    },
+    TIMEOUT * 2,
   );
 });
 

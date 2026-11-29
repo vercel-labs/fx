@@ -14,6 +14,7 @@ const secret = @import("secret.zig");
 const session_presence = @import("session_presence.zig");
 const sign_in_trace = @import("sign_in_trace.zig");
 const types = @import("../shared/types.zig");
+const url_authority = @import("../shared/url_authority.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -704,6 +705,7 @@ fn selectIssuerUrl(override: ?[]const u8) ![]const u8 {
 }
 
 fn isLoopbackHttpUrl(url: []const u8, require_origin: bool) bool {
+    if (url_authority.bracketedAuthorityIsBad(url)) return false;
     const uri = std.Uri.parse(url) catch return false;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") or
         uri.user != null or
@@ -1983,6 +1985,18 @@ test "oauth E2E issuer override accepts loopback HTTP only" {
     try std.testing.expectError(
         error.InvalidE2EOAuthEndpoint,
         validateE2EEndpoint("http://127.0.0.1:43123", "https://example.com/oauth/token"),
+    );
+}
+
+test "oauth E2E issuer override refuses a bracketed host with text after it" {
+    try std.testing.expectEqualStrings("http://[::1]:43123", try selectIssuerUrl("http://[::1]:43123"));
+    for ([_][]const u8{ "http://[::1]evil.test:43123", "http://[::1]x:43123", "http://[]:43123" }) |url| {
+        try std.testing.expectError(error.InvalidE2EOAuthIssuer, selectIssuerUrl(url));
+    }
+    try validateE2EEndpoint("http://127.0.0.1:43123", "http://[::1]:43123/oauth/token");
+    try std.testing.expectError(
+        error.InvalidE2EOAuthEndpoint,
+        validateE2EEndpoint("http://127.0.0.1:43123", "http://[::1]evil.test:43123/oauth/token"),
     );
 }
 
