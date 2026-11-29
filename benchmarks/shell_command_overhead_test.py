@@ -325,7 +325,7 @@ class ShellBenchmarkFilterIsolationTests(unittest.TestCase):
             hostile.write_text("[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = false\n", encoding="utf-8")
             outer = root / "outer"
             outer.mkdir()
-            subprocess.run(["git", "init", "-q", str(outer)], check=True, capture_output=True)
+            subprocess.run(["git", "init", "-q", str(outer)], check=True, capture_output=True, env=isolated_env())
             config = outer / ".git" / "config"
             before = config.read_text(encoding="utf-8")
             env = {
