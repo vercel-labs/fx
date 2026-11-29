@@ -65,7 +65,7 @@ Only files that end in `.test.ts` at the root of `tests/e2e/` are E2E tests. CI 
 
 Every root `tests/e2e/*.test.ts` file needs these entries in the same change, and removing a file means removing them:
 
-1. A positive integer weight in `tests/e2e/ci-shard-weights.json`. CI splits the files into four shards by weight.
+1. A positive integer weight in `tests/e2e/ci-shard-weights.json`: the file's run time on CI in seconds, rounded. CI splits the files into eight shards by weight.
 2. Exactly one classification in `scripts/pgso/corpus.json`: a training scenario, a verification scenario, or an intentional exclusion with its reason. The repository `AGENTS.md` explains how to choose.
 3. An entry in `tests/e2e/macos-platform-tests.json` when the file branches on `process.platform` or `platform()` being `darwin` or `linux`.
 
