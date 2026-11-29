@@ -194,14 +194,7 @@ fn appendConfigDiagnosticChecks(
     for (diagnostics) |diagnostic| {
         if (diagnostic.cause == .mod_provider_problem) {
             const detail = try alloc.dupe(u8, diagnostic.message orelse "mod provider problem");
-            try appendCheckOwnedFix(
-                checks,
-                alloc,
-                "config",
-                .warn,
-                detail,
-                try alloc.dupe(u8, "fix, disable, or remove that mod, then run fx doctor again"),
-            );
+            try appendCheckOwnedStaticFix(checks, alloc, "config", .warn, detail, "fix, disable, or remove that mod, then run fx doctor again");
             continue;
         }
         const file = switch (diagnostic.layer) {
@@ -218,9 +211,13 @@ fn appendConfigDiagnosticChecks(
         try config_runtime.writeDiagnosticMetadata(&detail_writer.writer, diagnostic);
         const detail = try detail_writer.toOwnedSlice();
         if (rejected) {
-            try appendCheckOwnedFix(checks, alloc, "config", .fail, detail, try alloc.print("fix or remove {s}, then run fx doctor again", .{file}));
+            try appendCheckPrintedFix(checks, alloc, "config", .fail, detail, "fix or remove {s}, then run fx doctor again", .{file});
         } else {
-            try appendCheckOwnedFix(checks, alloc, "config", .warn, detail, try configWarningFix(alloc, diagnostic, file));
+            const fix = blk: {
+                errdefer alloc.free(detail);
+                break :blk try configWarningFix(alloc, diagnostic, file);
+            };
+            try appendCheckOwnedFix(checks, alloc, "config", .warn, detail, fix);
         }
     }
 }
@@ -270,7 +267,7 @@ fn appendUnknownSettingChecksFor(
     const unknown = try settings_keys.findUnknown(alloc, parsed.value, file);
     defer alloc.free(unknown);
     for (unknown) |key| {
-        try appendCheckOwnedFix(checks, alloc, "config", .warn, try settings_messages.formatUnknownSetting(alloc, key, display_path), try alloc.print("rename or remove that key in {s}", .{display_path}));
+        try appendCheckPrintedFix(checks, alloc, "config", .warn, try settings_messages.formatUnknownSetting(alloc, key, display_path), "rename or remove that key in {s}", .{display_path});
     }
     if (parsed.value != .object) return;
     try appendOldYolo(checks, alloc, parsed.value.object, null, display_path);
@@ -288,7 +285,7 @@ fn appendUnknownSettingChecksFor(
 fn appendOldYolo(checks: *std.ArrayList(Check), alloc: Allocator, object: std.json.ObjectMap, workspace: ?[]const u8, display_path: []const u8) !void {
     const mode = object.get("permission_mode") orelse return;
     if (mode != .string or !std.mem.eql(u8, mode.string, "yolo")) return;
-    try appendCheckOwnedFix(checks, alloc, "config", .warn, try settings_messages.formatOldYolo(alloc, workspace, display_path), try alloc.print("set permission_mode to full-access in {s}", .{display_path}));
+    try appendCheckPrintedFix(checks, alloc, "config", .warn, try settings_messages.formatOldYolo(alloc, workspace, display_path), "set permission_mode to full-access in {s}", .{display_path});
 }
 
 fn appendConfigCheck(
@@ -425,11 +422,10 @@ fn appendConfiguredAuthCheck(
                 try appendCheckOwned(checks, alloc, "auth", .ok, detail);
             } else {
                 const detail = try alloc.print("connection {s} uses auth type command ({f}, not found or not executable)", .{ definition.id, text_utils.terminalSafe(safe_program) });
-                const fix = try alloc.print("check providers.{s}.auth.command in {s} or PATH", .{
+                try appendCheckPrintedFix(checks, alloc, "auth", .fail, detail, "check providers.{s}.auth.command in {s} or PATH", .{
                     definition.id,
                     profile_paths.displayText("~/.fx/settings.json"),
                 });
-                try appendCheckOwnedFix(checks, alloc, "auth", .fail, detail, fix);
             }
         },
     }
@@ -544,10 +540,7 @@ pub fn appendStateChecks(checks: *std.ArrayList(Check), alloc: Allocator, option
     };
     defer report.deinit(alloc);
     try appendCheck(checks, alloc, "state", .ok, "sessions ready");
-    for (report.damaged.items) |id| {
-        const detail = try alloc.print("session {s} has a damaged log; `fx session recover {s}` copies its good turns", .{ id, id });
-        try appendCheckOwnedFix(checks, alloc, "session", .warn, detail, try alloc.print("fx session recover {s}", .{id}));
-    }
+    for (report.damaged.items) |id| try appendDamagedSessionCheck(checks, alloc, id);
     for (report.stuck.items) |stuck| try appendStuckCheck(checks, alloc, stuck);
     for (report.kept_children) |kept| {
         const detail = try alloc.print("session {s}, a subagent an older fx saved, is kept as it is: {s}", .{ kept.id, kept.reason });
@@ -569,10 +562,7 @@ pub fn appendStateChecks(checks: *std.ArrayList(Check), alloc: Allocator, option
     }
     // The limit covers v1's unconverted sessions too (D73).
     if (report.checked + report.unfinished < report.sessions + report.unconverted) try appendSessionDiagnosticsTruncatedCheck(checks, alloc, report.checked + report.unfinished);
-    if (report.removable > 0) {
-        const detail = try alloc.print("{d} old terminal or side folder(s) whose session is gone can be removed", .{report.removable});
-        try appendCheckOwnedFix(checks, alloc, "session", .warn, detail, try alloc.dupe(u8, "fx doctor --fix"));
-    }
+    if (report.removable > 0) try appendRemovableFoldersCheck(checks, alloc, report.removable);
     if (report.removed > 0) {
         const detail = try alloc.print("removed {d} terminal or side folder(s) whose session is gone", .{report.removed});
         try appendCheckOwned(checks, alloc, "session", .ok, detail);
@@ -591,6 +581,16 @@ pub fn appendStateChecks(checks: *std.ArrayList(Check), alloc: Allocator, option
         try appendCheckOwned(checks, alloc, "sessions", .ok, detail);
     }
     try appendSessionsCountCheck(checks, alloc, report.sessions, report.latest orelse "", report.unconverted > 0);
+}
+
+fn appendDamagedSessionCheck(checks: *std.ArrayList(Check), alloc: Allocator, id: []const u8) !void {
+    const detail = try alloc.print("session {s} has a damaged log; `fx session recover {s}` copies its good turns", .{ id, id });
+    try appendCheckPrintedFix(checks, alloc, "session", .warn, detail, "fx session recover {s}", .{id});
+}
+
+fn appendRemovableFoldersCheck(checks: *std.ArrayList(Check), alloc: Allocator, removable: usize) !void {
+    const detail = try alloc.print("{d} old terminal or side folder(s) whose session is gone can be removed", .{removable});
+    try appendCheckOwnedStaticFix(checks, alloc, "session", .warn, detail, "fx doctor --fix");
 }
 
 /// The sessions could not be inspected at all.
@@ -625,7 +625,7 @@ fn appendStuckCheck(checks: *std.ArrayList(Check), alloc: Allocator, stuck: sess
         ),
         .nothing => unreachable,
     };
-    try appendCheckOwnedFix(checks, alloc, "session", .warn, detail, try alloc.print("fx session recover {s}", .{stuck.id}));
+    try appendCheckPrintedFix(checks, alloc, "session", .warn, detail, "fx session recover {s}", .{stuck.id});
 }
 
 fn appendSessionDiagnosticsTruncatedCheck(
@@ -725,15 +725,19 @@ fn appendInstallCheck(checks: *std.ArrayList(Check), alloc: Allocator, version: 
             continue;
         }
         try seen.append(alloc, real);
-        try appendCheckOwnedFix(
-            checks,
-            alloc,
-            "install",
-            .warn,
-            try alloc.print("another fx at {s} is on PATH; a shell may run it instead of this one", .{candidate}),
-            try alloc.dupe(u8, "remove the copy you do not use, so one fx is on PATH"),
-        );
+        try appendOtherFxCheck(checks, alloc, candidate);
     }
+}
+
+fn appendOtherFxCheck(checks: *std.ArrayList(Check), alloc: Allocator, candidate: []const u8) !void {
+    try appendCheckOwnedStaticFix(
+        checks,
+        alloc,
+        "install",
+        .warn,
+        try alloc.print("another fx at {s} is on PATH; a shell may run it instead of this one", .{candidate}),
+        "remove the copy you do not use, so one fx is on PATH",
+    );
 }
 
 /// FX_ values that startup cannot read and replaces silently.
@@ -746,7 +750,7 @@ fn appendEnvChecks(
 ) !void {
     if (io_mod.getenv("FX_PERMISSION_MODE")) |raw| if (config_runtime.parsePermissionMode(raw) == null) {
         const used = permissionModeLabel(configured_mode orelse config_runtime.default_permission_mode);
-        try appendCheckOwnedFix(checks, alloc, "env", .warn, try alloc.print("FX_PERMISSION_MODE={s} is not a mode; fx uses {s}", .{ raw, used }), try alloc.dupe(u8, "set it to ask, auto, or full-access, or unset it"));
+        try appendCheckOwnedStaticFix(checks, alloc, "env", .warn, try alloc.print("FX_PERMISSION_MODE={s} is not a mode; fx uses {s}", .{ raw, used }), "set it to ask, auto, or full-access, or unset it");
     };
     if (io_mod.getenv("FX_MAX_AGENT_STEPS")) |raw| if (agent_steps.parseMaxAgentSteps(raw) == null) {
         const used = agent_steps.resolveMaxAgentSteps(configured_steps, default_steps);
@@ -754,7 +758,7 @@ fn appendEnvChecks(
             try alloc.print("FX_MAX_AGENT_STEPS={s} is not a whole number; fx uses no step limit", .{raw})
         else
             try alloc.print("FX_MAX_AGENT_STEPS={s} is not a whole number; fx uses {d}", .{ raw, used });
-        try appendCheckOwnedFix(checks, alloc, "env", .warn, detail, try alloc.dupe(u8, "set it to a whole number, or unset it"));
+        try appendCheckOwnedStaticFix(checks, alloc, "env", .warn, detail, "set it to a whole number, or unset it");
     };
 }
 
@@ -885,9 +889,18 @@ pub fn appendCheckOwnedFix(checks: *std.ArrayList(Check), alloc: Allocator, name
 }
 
 /// Like `appendCheckOwnedFix`, for a fix that is not allocated.
-fn appendCheckOwnedStaticFix(checks: *std.ArrayList(Check), alloc: Allocator, name: []const u8, status: CheckStatus, detail: []u8, fix: []const u8) !void {
+pub fn appendCheckOwnedStaticFix(checks: *std.ArrayList(Check), alloc: Allocator, name: []const u8, status: CheckStatus, detail: []u8, fix: []const u8) !void {
     errdefer alloc.free(detail);
     try checks.append(alloc, .{ .name = name, .status = status, .detail = detail, .owned_detail = detail, .fix = fix });
+}
+
+/// Like `appendCheckOwnedFix`, for a fix written from `fmt`. `detail` is freed when the fix can't be allocated either.
+fn appendCheckPrintedFix(checks: *std.ArrayList(Check), alloc: Allocator, name: []const u8, status: CheckStatus, detail: []u8, comptime fmt: []const u8, args: anytype) !void {
+    const fix = alloc.print(fmt, args) catch |err| {
+        alloc.free(detail);
+        return err;
+    };
+    try appendCheckOwnedFix(checks, alloc, name, status, detail, fix);
 }
 
 fn appendCheckOwned(checks: *std.ArrayList(Check), alloc: Allocator, name: []const u8, status: CheckStatus, detail: []u8) !void {
@@ -1341,6 +1354,166 @@ test "each MCP config issue is a failure with a fix" {
         try std.testing.expectEqualStrings(issue.message, check.detail);
         try std.testing.expectEqualStrings("fix .mcp.json, then run fx doctor again", check.fix.?);
     }
+}
+
+fn releaseChecks(alloc: Allocator, checks: *std.ArrayList(Check)) void {
+    for (checks.items) |*entry| entry.deinit(alloc);
+    checks.deinit(alloc);
+}
+
+/// Every check below is built under an allocator that fails at each allocation in turn, which a leak in any of
+/// them shows as a leak of the test allocator. Each one runs to the end when nothing fails.
+const checks_oom_allocator = @import("../shared/testing_allocator.zig").no_resize;
+
+/// A message written through a writer that can't grow reports `WriteFailed`; it is the allocation that failed.
+fn outOfMemory(err: anyerror) anyerror {
+    return if (err == error.WriteFailed) error.OutOfMemory else err;
+}
+
+fn checkEveryConfigDiagnostic(alloc: Allocator) !void {
+    var recovery = "/tmp/settings backup.json".*;
+    var message = "a mod provider problem".*;
+    var key = "some_setting".*;
+    for ([_]config_runtime.ConfigLayer{ .user, .project }) |layer| {
+        inline for (std.enums.values(config_runtime.ConfigDiagnosticCause)) |cause| {
+            var checks: std.ArrayList(Check) = .empty;
+            defer releaseChecks(alloc, &checks);
+            const diagnostic: config_runtime.ConfigDiagnostic = .{ .layer = layer, .cause = cause, .setting_key = &key, .recovery_path = &recovery, .message = &message };
+            appendConfigDiagnosticChecks(&checks, alloc, &.{diagnostic}) catch |err| return outOfMemory(err);
+            // Without a recovery path, a backup that can't be named gets the general fix.
+            var without: std.ArrayList(Check) = .empty;
+            defer releaseChecks(alloc, &without);
+            appendConfigDiagnosticChecks(&without, alloc, &.{.{ .layer = layer, .cause = cause }}) catch |err| return outOfMemory(err);
+        }
+    }
+}
+
+test "a config check that runs out of memory at any allocation leaks nothing, whatever the diagnostic" {
+    try std.testing.checkAllAllocationFailures(checks_oom_allocator, checkEveryConfigDiagnostic, .{});
+}
+
+fn checkUnknownSettings(alloc: Allocator, path: []const u8) !void {
+    var checks: std.ArrayList(Check) = .empty;
+    defer releaseChecks(alloc, &checks);
+    appendUnknownSettingChecksFor(&checks, alloc, path, "~/.fx/settings.json", .profile) catch |err| return outOfMemory(err);
+    try std.testing.expectEqual(@as(usize, 3), checks.items.len);
+    try std.testing.expectEqualStrings("rename or remove that key in ~/.fx/settings.json", checks.items[0].fix.?);
+    try std.testing.expectEqualStrings("set permission_mode to full-access in ~/.fx/settings.json", checks.items[1].fix.?);
+}
+
+test "unknown and old settings checks that run out of memory at any allocation leak nothing" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "settings.json",
+        .data = "{\"not_a_setting\":1,\"permission_mode\":\"yolo\",\"workspaces\":{\"/work\":{\"permission_mode\":\"yolo\"}}}",
+    });
+    const path = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "settings.json");
+    defer std.testing.allocator.free(path);
+    try std.testing.checkAllAllocationFailures(checks_oom_allocator, checkUnknownSettings, .{path});
+}
+
+fn checkOldYolo(alloc: Allocator, object: std.json.ObjectMap) !void {
+    var checks: std.ArrayList(Check) = .empty;
+    defer releaseChecks(alloc, &checks);
+    appendOldYolo(&checks, alloc, object, null, "~/.fx/settings.json") catch |err| return outOfMemory(err);
+    appendOldYolo(&checks, alloc, object, "/work", "~/.fx/settings.json") catch |err| return outOfMemory(err);
+    try std.testing.expectEqual(@as(usize, 2), checks.items.len);
+}
+
+test "an old yolo check that runs out of memory at any allocation leaks nothing" {
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"permission_mode\":\"yolo\"}", .{});
+    defer parsed.deinit();
+    try std.testing.checkAllAllocationFailures(checks_oom_allocator, checkOldYolo, .{parsed.value.object});
+}
+
+fn checkMissingAuthCommand(alloc: Allocator, registry: *const configured_provider.Registry) !void {
+    var checks: std.ArrayList(Check) = .empty;
+    defer releaseChecks(alloc, &checks);
+    const provider = try model_provider.parse("missing").?.bind(registry.*);
+    try appendAuthCheck(&checks, alloc, .{ .active_source = .configured }, provider, registry);
+    try std.testing.expectEqual(CheckStatus.fail, checks.items[0].status);
+    try std.testing.expect(std.mem.find(u8, checks.items[0].fix.?, "providers.missing.auth.command") != null);
+}
+
+test "an auth check of a command that is not found, run out of memory at any allocation, leaks nothing" {
+    const json = "{\"missing\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"command\",\"command\":[\"/no/such/dir/helper\"]}}}";
+    var registry = try configured_provider.Registry.parse_json(std.testing.allocator, json);
+    defer registry.deinit(std.testing.allocator);
+    try std.testing.checkAllAllocationFailures(checks_oom_allocator, checkMissingAuthCommand, .{&registry});
+}
+
+fn checkSessionChecks(alloc: Allocator) !void {
+    var checks: std.ArrayList(Check) = .empty;
+    defer releaseChecks(alloc, &checks);
+    try appendDamagedSessionCheck(&checks, alloc, "abc123");
+    try appendRemovableFoldersCheck(&checks, alloc, 3);
+    var id = "old123".*;
+    var reason = "its log is damaged".*;
+    for ([_]@FieldType(session_adapter.Doctor.Stuck, "recover"){ .without_rules, .good_turns, .nothing }) |recover| {
+        try appendStuckCheck(&checks, alloc, .{ .id = &id, .reason = &reason, .recover = recover });
+    }
+    try std.testing.expectEqualStrings("fx session recover abc123", checks.items[0].fix.?);
+    try std.testing.expectEqualStrings("fx doctor --fix", checks.items[1].fix.?);
+    try std.testing.expectEqualStrings("fx session recover old123", checks.items[2].fix.?);
+    try std.testing.expect(checks.items[4].fix == null);
+}
+
+test "the session checks that run out of memory at any allocation leak nothing" {
+    try std.testing.checkAllAllocationFailures(checks_oom_allocator, checkSessionChecks, .{});
+}
+
+fn checkOtherFxCheck(alloc: Allocator) !void {
+    var checks: std.ArrayList(Check) = .empty;
+    defer releaseChecks(alloc, &checks);
+    try appendOtherFxCheck(&checks, alloc, "/opt/other/fx");
+    try std.testing.expectEqualStrings("remove the copy you do not use, so one fx is on PATH", checks.items[0].fix.?);
+}
+
+test "the check of another fx on PATH that runs out of memory at any allocation leaks nothing" {
+    try std.testing.checkAllAllocationFailures(checks_oom_allocator, checkOtherFxCheck, .{});
+}
+
+test "the install check names another fx on PATH, with the fix" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "bin");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bin/fx", .data = "#!/bin/sh\n", .flags = .{ .permissions = .executable_file } });
+    const bin_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "bin");
+    defer alloc.free(bin_dir);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("PATH", bin_dir);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    var checks: std.ArrayList(Check) = .empty;
+    defer releaseChecks(alloc, &checks);
+    try appendInstallCheck(&checks, alloc, "1.2.3", "stable");
+    try std.testing.expectEqual(@as(usize, 2), checks.items.len);
+    try std.testing.expectEqualStrings("remove the copy you do not use, so one fx is on PATH", checks.items[1].fix.?);
+}
+
+fn checkBadEnv(alloc: Allocator, default_steps: usize) !void {
+    var checks: std.ArrayList(Check) = .empty;
+    defer releaseChecks(alloc, &checks);
+    try appendEnvChecks(&checks, alloc, null, null, default_steps);
+    try std.testing.expectEqual(@as(usize, 2), checks.items.len);
+    try std.testing.expectEqualStrings("set it to ask, auto, or full-access, or unset it", checks.items[0].fix.?);
+    try std.testing.expectEqualStrings("set it to a whole number, or unset it", checks.items[1].fix.?);
+}
+
+test "the env checks that run out of memory at any allocation leak nothing" {
+    const alloc = std.testing.allocator;
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("FX_PERMISSION_MODE", "nonsense");
+    try env.put("FX_MAX_AGENT_STEPS", "many");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    // Both words for the step limit: a limit of 0 is no limit.
+    try std.testing.checkAllAllocationFailures(checks_oom_allocator, checkBadEnv, .{@as(usize, 40)});
+    try std.testing.checkAllAllocationFailures(checks_oom_allocator, checkBadEnv, .{@as(usize, 0)});
 }
 
 test "doctor reports command auth program resolution without running it" {
