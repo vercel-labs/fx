@@ -3675,14 +3675,21 @@ test "a manual compaction summarizes the one turn fx's summary kept with reasoni
     for (job.history) |turn| try app.agent().session.appendHistoryEntry(alloc, turn);
 
     const Worker = struct {
-        returned: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        /// Set under the worker's mutex, as the events it pushes are.
+        returned: bool = false,
         failure: ?anyerror = null,
 
         fn run(self: *@This(), target: *FakeApp, task: worker_runtime.ContextCompactionTask) void {
             Runtime(FakeApp).processContextCompaction(target, target.agent(), task, 1, null) catch |err| {
                 self.failure = err;
             };
-            self.returned.store(true, .release);
+            // A compaction with nothing to compact pushes no event: this
+            // wakes the wait for one.
+            const runtime = &target.agent().worker;
+            runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+            defer runtime.worker_mutex.unlock(io_mod.getIo());
+            self.returned = true;
+            runtime.worker_cond.broadcast(io_mod.getIo());
         }
 
         fn commit(raw: *anyopaque, event: worker_runtime.ContextCompaction) !void {
@@ -3700,14 +3707,20 @@ test "a manual compaction summarizes the one turn fx's summary kept with reasoni
     var events: std.ArrayList(worker_runtime.WorkerEvent) = .empty;
     defer events.deinit(std.heap.c_allocator);
     defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
-    const deadline = io_mod.milliTimestamp() + 5_000;
-    while (events.items.len == 0 and !worker.returned.load(.acquire)) {
-        var batch = app.agent().worker.takeEvents();
-        defer batch.deinit(std.heap.c_allocator);
-        try events.appendSlice(std.heap.c_allocator, batch.items);
-        if (io_mod.milliTimestamp() >= deadline) return error.TestExpectedCompactionEvent;
-        if (events.items.len == 0) io_mod.sleep(std.time.ns_per_ms);
+    // The worker broadcasts its condition when it pushes an event
+    // (`pushOwnedEvent`) and when it returns without one.
+    {
+        const runtime = &app.agent().worker;
+        const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake } };
+        runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer runtime.worker_mutex.unlock(io_mod.getIo());
+        while (runtime.worker_events.items.len == 0 and !worker.returned) {
+            runtime.worker_cond.waitTimeout(io_mod.getIo(), &runtime.worker_mutex, timeout) catch return error.TestExpectedCompactionEvent;
+        }
     }
+    var batch = app.agent().worker.takeEvents();
+    defer batch.deinit(std.heap.c_allocator);
+    try events.appendSlice(std.heap.c_allocator, batch.items);
     // Without the repair the window finds nothing to compact.
     if (events.items.len == 0) if (worker.failure) |err| return err;
     try std.testing.expect(events.items.len > 0 and events.items[0] == .context_compaction);
