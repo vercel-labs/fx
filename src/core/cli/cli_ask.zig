@@ -4946,12 +4946,17 @@ fn readPromptFromFile(alloc: Allocator, file: std.Io.File, resource_byte_limit: 
     const zio = io_mod.getIo();
     var read_buf: [8192]u8 = undefined;
     var r = file.reader(zio, &read_buf);
-    return readPromptFromReader(alloc, &r.interface, resource_byte_limit) catch |err| {
+    const input = readPromptFromReader(alloc, &r.interface, resource_byte_limit) catch |err| {
         if (err == error.PromptInputReadFailed and ui_terminal.lineReadGone(file.handle, error.ReadFailed, r.err)) {
             return error.TerminalHungUp;
         }
         return err;
     };
+    if (input.len == 0 and ui_terminal.terminalInputGone(file.handle)) {
+        alloc.free(input);
+        return error.TerminalHungUp;
+    }
+    return input;
 }
 
 fn readPromptFromReader(
