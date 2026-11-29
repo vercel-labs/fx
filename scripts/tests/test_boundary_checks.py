@@ -1,5 +1,5 @@
-"""The five scripts/check-*-boundary.sh scripts on small trees, and the import
-list that they read from scripts/zig_imports.py."""
+"""The scripts/check-*-boundary.sh scripts on small trees, and the import list
+that they read from scripts/zig_imports.py."""
 
 from __future__ import annotations
 
@@ -78,9 +78,12 @@ class Tree:
         target.write_text(text, encoding="utf-8")
 
     def check(self, module: str) -> subprocess.CompletedProcess[str]:
-        script = REPO_ROOT / "scripts" / MODULES[module][0]
+        return self.run(MODULES[module][0])
+
+    def run(self, script: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            ["bash", str(script)], cwd=self.root, env=self.env, capture_output=True, text=True, timeout=60, check=False
+            ["bash", str(REPO_ROOT / "scripts" / script)],
+            cwd=self.root, env=self.env, capture_output=True, text=True, timeout=60, check=False,
         )
 
 
@@ -227,6 +230,62 @@ class BoundaryCheckTests(unittest.TestCase):
             "An agent reaches no screen through the files it imports",
             "src/core/agents/plant.zig imports src/core/screen_holder.zig, which imports src/ui or main.zig",
         )
+
+
+SESSION_MANAGER_CHECK = "check-session-manager-boundary.sh"
+ADAPTER = "src/core/session/session_adapter.zig"
+
+
+class SessionManagerBoundaryTests(unittest.TestCase):
+    """Only the session adapter imports the session manager module."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="fx-session-manager-")
+        self.tree = Tree(pathlib.Path(self._tmp.name))
+        self.tree.write("src/core/session_manager/api.zig", 'const storage = @import("storage.zig");\n')
+        self.tree.write("src/core/session_manager/storage.zig", 'const std = @import("std");\n')
+        self.tree.write(ADAPTER, 'const sm = @import("session_manager");\n')
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_only_the_adapter_imports_the_session_manager(self) -> None:
+        result = self.tree.run(SESSION_MANAGER_CHECK)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual("", result.stderr)
+
+    def test_an_import_of_the_session_manager_from_another_file_is_refused(self) -> None:
+        cases = {
+            "over several lines": over_lines("session_manager"),
+            "with an escaped name": 'const sm = @import("session\\x5fmanager");\n',
+            "by a path to its root file": 'const sm = @import("../session_manager/api.zig");\n',
+            "by a path to another of its files": 'const storage = @import("../session_manager/storage.zig");\n',
+        }
+        for case, text in cases.items():
+            with self.subTest(case):
+                self.tree.write("src/core/app/plant.zig", text)
+                result = self.tree.run(SESSION_MANAGER_CHECK)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(f"Only {ADAPTER} may import the session manager", result.stderr)
+                self.assertIn("src/core/app/plant.zig:1:", result.stderr)
+
+    def test_an_import_text_in_a_comment_or_a_string_is_not_an_import(self) -> None:
+        cases = {
+            "a comment": '// const sm = @import("session_manager");\n',
+            "a multiline string": 'const help =\n    \\\\@import("session_manager")\n;\n',
+            "a string": 'const text = "@import(\\"session_manager\\")";\n',
+        }
+        for case, text in cases.items():
+            with self.subTest(case):
+                self.tree.write("src/core/app/plant.zig", text)
+                result = self.tree.run(SESSION_MANAGER_CHECK)
+                self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_the_check_stops_with_exit_2_when_the_import_list_fails(self) -> None:
+        os.symlink(self.tree.root / "src/ui/render.zig", self.tree.root / "src/core/app/link.zig")
+        result = self.tree.run(SESSION_MANAGER_CHECK)
+        self.assertEqual(2, result.returncode, result.stdout + result.stderr)
+        self.assertIn("not a regular file or folder (a symlink, pipe, or device): src/core/app/link.zig", result.stderr)
 
 
 def list_imports(cwd: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
