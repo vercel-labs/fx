@@ -7411,10 +7411,41 @@ function gridComposerText(pane: string): string {
     .join("\n");
 }
 
+test("a prompt counts as accepted and not delivered only from a log line that ends in a newline", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-pending-prompt-"));
+  try {
+    const log = join(dir, "log.jsonl");
+    const prompt = "Grid token T309.";
+    const whole = '{"v":1,"seq":41,"ts":1,"kind":"input_accepted","id":41,"text":"Grid token T309.","crc":"00000000"}';
+    const delivered = '{"v":1,"seq":42,"ts":2,"kind":"input_delivered","id":41,"crc":"00000000"}';
+    const earlier = '{"v":1,"seq":40,"ts":0,"kind":"turn_committed","turn":3,"crc":"00000000"}\n';
+    // The record is on disk with its newline: the app restores it.
+    writeFileSync(log, `${earlier}${whole}\n`);
+    expect(hasPendingAcceptedPromptInLog(log, prompt)).toBe(true);
+    // Every byte but the newline: the app cuts it, so nothing is pending.
+    writeFileSync(log, `${earlier}${whole}`);
+    expect(hasPendingAcceptedPromptInLog(log, prompt)).toBe(false);
+    // Delivered, or another prompt: nothing is pending either.
+    writeFileSync(log, `${earlier}${whole}\n${delivered}\n`);
+    expect(hasPendingAcceptedPromptInLog(log, prompt)).toBe(false);
+    writeFileSync(log, `${earlier}${whole}\n`);
+    expect(hasPendingAcceptedPromptInLog(log, "Grid token T310.")).toBe(false);
+    expect(hasPendingAcceptedPromptInLog(join(dir, "none.jsonl"), prompt)).toBe(false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/// Whether the app will find `promptText` accepted and not delivered in the log. It reads what the app reads: a
+/// line counts once its newline is written, and bytes after the last newline are a torn tail that the app cuts when it
+/// opens the log (`Scanner` in log.zig). A full disk can stop a write one byte short, leaving the whole record
+/// without its newline.
 function hasPendingAcceptedPromptInLog(logPath: string, promptText: string): boolean {
   let lines: LogLine[];
   try {
-    lines = readFileSync(logPath, "utf8")
+    const text = readFileSync(logPath, "utf8");
+    lines = text
+      .slice(0, text.lastIndexOf("\n") + 1)
       .split("\n")
       .filter((line) => line.length > 0)
       .flatMap((line) => {
