@@ -6,9 +6,12 @@ import { createConfiguredProviderFixture, completion as configuredCompletion, to
 import { execFileSync, spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import {
   chmodSync,
+  closeSync,
+  constants,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   readdirSync,
   realpathSync,
@@ -1331,6 +1334,7 @@ test("ACP shell output after a yielded call keeps the run card completed", async
     return configuredCompletion(body.model, "done");
   });
   const gate = join(fixture.workspace, "release.fifo");
+  let gateCreated = false;
   let released = false;
   const release = () => {
     if (released) return;
@@ -1340,6 +1344,7 @@ test("ACP shell output after a yielded call keeps the run card completed", async
   let client: AcpClient | undefined;
   try {
     execFileSync("mkfifo", [gate]);
+    gateCreated = true;
     client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
     await client.request("initialize", { protocolVersion: 1 }, 1);
     const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }, 2) as any;
@@ -1361,7 +1366,13 @@ test("ACP shell output after a yielded call keeps the run card completed", async
     expect(JSON.stringify(collected.content)).toContain("LATE_STDOUT");
     expect(client.stderr).toBe("");
   } finally {
-    release();
+    if (gateCreated && !released) {
+      try {
+        closeSync(openSync(gate, constants.O_WRONLY | constants.O_NONBLOCK));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENXIO") throw error;
+      }
+    }
     await client?.close();
     fixture.close();
   }
