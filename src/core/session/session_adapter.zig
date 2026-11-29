@@ -1629,7 +1629,7 @@ pub const Target = union(enum) {
     id: []const u8,
     /// The newest updated root session in the workspace.
     last,
-    /// The session this host last opened in the workspace (`fx -c`).
+    /// The session this host last worked in, in the workspace (`fx -c`, D104).
     last_opened,
 };
 
@@ -4545,7 +4545,9 @@ pub const Session = struct {
         prompt: []u8,
     };
 
-    /// Every turn's prompt in the log, oldest first, for `fork` (D58).
+    /// Every prompt in the log, oldest first, for `fork` (D58): the turns the
+    /// user or a parent agent opened. A turn a subagent's report or message
+    /// opened is no prompt to fork before (D103).
     /// Caller owns the slice and each prompt; free with `freeForkPoints`.
     pub fn forkPoints(self: *Session, alloc: Allocator) ![]ForkPoint {
         const Sink = struct {
@@ -4559,6 +4561,7 @@ pub const Session = struct {
                     .interrupted => |entry| entry.user,
                     .compacted_summary => return,
                 };
+                if (user.author == .child) return;
                 const prompt = try sink.alloc.dupe(u8, user.text);
                 errdefer sink.alloc.free(prompt);
                 try sink.points.append(sink.alloc, .{ .turn = number orelse return error.InvalidConversationFrame, .prompt = prompt });
@@ -5310,7 +5313,8 @@ pub const LeftOut = struct {
 const Conversion = struct {
     store: *Store,
     alloc: Allocator,
-    /// The host the publish stamps as having opened it (`publishImport`).
+    /// The host the converted session records as its creator. An import is
+    /// no host's work, so its publish stamps no host's open time (D104).
     host: Host,
     started: i128,
     noticed: bool = false,
@@ -7227,6 +7231,24 @@ pub fn listSummaries(
     active_id: ?[]const u8,
     cancel: *const std.atomic.Value(bool),
 ) !std.ArrayList(session_store.SessionSummary) {
+    return listSummariesWith(store, alloc, active_id, cancel, NoFirstListing{});
+}
+
+const NoFirstListing = struct {
+    pub fn v2Listed(_: NoFirstListing, _: []const session_store.SessionSummary) void {}
+};
+
+/// As `listSummaries`, and first tells `first` (its `v2Listed`) v2's
+/// sessions alone, newest first, from one read of the index, before v1's
+/// folders are read, which takes longer with many of them. The slice is
+/// borrowed for the call.
+pub fn listSummariesWith(
+    store: *Store,
+    alloc: Allocator,
+    active_id: ?[]const u8,
+    cancel: *const std.atomic.Value(bool),
+    first: anytype,
+) !std.ArrayList(session_store.SessionSummary) {
     var list: std.ArrayList(session_store.SessionSummary) = .empty;
     errdefer {
         for (list.items) |*summary| summary.deinit(alloc);
@@ -7246,6 +7268,8 @@ pub fn listSummaries(
             list.appendAssumeCapacity(try summaryOf(alloc, scratch.allocator(), item));
         }
     }
+    session_summary_codec.sortSummariesNewestFirst(list.items);
+    first.v2Listed(list.items);
     // And v1's roots not converted yet (D59), which v2 wins on an id.
     if (cancel.load(.acquire)) return error.Cancelled;
     var v1_roots = try v1_conversion.listRoots(alloc, store.home, active_id);
@@ -11486,6 +11510,39 @@ test "fork points list every turn's prompt, an interrupted one included (D58)" {
     try testing.expect(points[0].turn < points[1].turn and points[1].turn < points[2].turn);
 }
 
+test "fork points leave out turns a subagent's report or message opened, also after a resume (D103)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try commitPrompt(s, "first");
+    const report: types.UserTurn = .{ .text = @constCast(agent_frame.report_header ++ "{\"agent\":\"reviewer\"}\n"), .author = .child };
+    try s.commitTurn(.{ .assistant = .{ .user = report, .assistant = @constCast("noted") } }, types.ConversationLanguage.default());
+    const message: types.UserTurn = .{ .text = @constCast(agent_frame.message_header ++ "{\"agent\":\"reviewer\"}\n"), .author = .child };
+    try s.commitTurn(.{ .interrupted = .{ .user = message, .terminal_reason = .cancelled } }, types.ConversationLanguage.default());
+    try commitPrompt(s, "second");
+
+    const live = try s.forkPoints(testing.allocator);
+    defer Session.freeForkPoints(testing.allocator, live);
+    try testing.expectEqual(@as(usize, 2), live.len);
+    try testing.expectEqualStrings("first", live[0].prompt);
+    try testing.expectEqualStrings("second", live[1].prompt);
+    // "second" keeps its own turn, so a fork before it still holds the report's turns.
+    try testing.expect(live[1].turn > live[0].turn + 2);
+
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    const resumed = try r.forkPoints(testing.allocator);
+    defer Session.freeForkPoints(testing.allocator, resumed);
+    try testing.expectEqual(@as(usize, 2), resumed.len);
+    try testing.expectEqual(live[0].turn, resumed[0].turn);
+    try testing.expectEqual(live[1].turn, resumed[1].turn);
+}
+
 test "a fork holds the turns before its prompt under a new id and leaves the source as it was (D58)" {
     var t: TestHome = undefined;
     try t.init();
@@ -15590,6 +15647,49 @@ test "the picker's listing orders v2 sessions and v1's unconverted ones newest f
     try testing.expectEqual(@as(usize, 2), list.items.len);
     try testing.expectEqualStrings(newer, list.items[0].id);
     try testing.expectEqualStrings("v2-older", list.items[1].id);
+}
+
+test "the picker's listing tells v2's sessions first, before v1's folders, and the whole list after" {
+    const alloc = testing.allocator;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var v1 = try V1Home.init(&t);
+    defer v1.deinit();
+    const v1_id = (try v1.fixture("plain", 1))[0];
+    for ([_][]const u8{ "v2-old", "v2-new" }, [_]u64{ 5000, 6000 }) |id, at| {
+        const s = try t.store.manager.openImport(.{ .id = id, .workspace = v1.workspace, .host = .ask, .created_ms = 1000 });
+        defer s.release();
+        _ = try s.appendAt(&.{ .turn_started, .turn_committed }, at);
+        try s.publishImport();
+    }
+    const First = struct {
+        calls: usize = 0,
+        ids: [4][]const u8 = undefined,
+        len: usize = 0,
+
+        pub fn v2Listed(self: *@This(), listed: []const session_store.SessionSummary) void {
+            self.calls += 1;
+            self.len = @min(listed.len, self.ids.len);
+            for (listed[0..self.len], 0..) |summary, index| self.ids[index] = summary.id;
+        }
+    };
+    var first: First = .{};
+    var cancel = std.atomic.Value(bool).init(false);
+    var list = try listSummariesWith(&t.store, alloc, null, &cancel, &first);
+    defer {
+        for (list.items) |*summary| summary.deinit(alloc);
+        list.deinit(alloc);
+    }
+    try testing.expectEqual(@as(usize, 1), first.calls);
+    // v2's alone, newest first; the borrowed ids still live in `list`.
+    try testing.expectEqual(@as(usize, 2), first.len);
+    try testing.expectEqualStrings("v2-new", first.ids[0]);
+    try testing.expectEqualStrings("v2-old", first.ids[1]);
+    try testing.expectEqual(@as(usize, 3), list.items.len);
+    var has_v1 = false;
+    for (list.items) |summary| has_v1 = has_v1 or std.mem.eql(u8, summary.id, v1_id);
+    try testing.expect(has_v1);
 }
 
 test "-c says the remembered session cannot be read when v1's bookmark is not a file (D86)" {

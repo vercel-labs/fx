@@ -121,6 +121,19 @@ def add_package(path: pathlib.Path, name: str) -> None:
         archive.addfile(info, io.BytesIO(manifest))
 
 
+class PublishQueueTests(unittest.TestCase):
+    def test_every_waiting_publish_keeps_its_place(self) -> None:
+        # CI runs on main can end out of order, so with one waiting run a
+        # newer commit's dev publish could be replaced by an older one's, and
+        # the forward-only check would then hold the dev tag until the next
+        # run.
+        workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+        block = re.search(r"^concurrency:\n((?:  .*\n)+)", workflow, re.MULTILINE)
+        self.assertIsNotNone(block)
+        self.assertIn("cancel-in-progress: false", block.group(1))
+        self.assertRegex(block.group(1), r"(?m)^  queue: max$")
+
+
 class WaitForPublishedPackagesTests(unittest.TestCase):
     def setUp(self) -> None:
         self.job = verify_job()

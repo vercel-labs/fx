@@ -749,8 +749,8 @@ pub const Tracker = struct {
 
     /// Tracks each live process of `session` that this tracker does not track
     /// yet, except the session's leader and this process. Returns how many it
-    /// added. A member whose identity cannot be read is never signalled, and
-    /// `summary` says it is incomplete.
+    /// added. A process whose session or identity cannot be read is never
+    /// signalled, and `summary` says it is incomplete.
     fn trackSessionWith(
         self: *Tracker,
         session: std.posix.pid_t,
@@ -764,7 +764,7 @@ pub const Tracker = struct {
         var added: usize = 0;
         next: for (pids.items) |pid| {
             if (pid <= 1 or pid == own or pid == session) continue;
-            if (!inSessionWith(pid, session, Effects)) continue;
+            if (!inSessionWith(pid, session, summary, Effects)) continue;
             const snapshot = Effects.capture(self.alloc, pid) catch |err| {
                 if (err == error.OutOfMemory) return err;
                 if (err != error.ProcessNotFound) summary.incomplete = true;
@@ -773,7 +773,7 @@ pub const Tracker = struct {
             // Read after the identity: a process that is alive from this read
             // until its signal is the one this read described, never a later
             // owner of the pid.
-            if (!inSessionWith(pid, session, Effects)) continue;
+            if (!inSessionWith(pid, session, summary, Effects)) continue;
             for (self.processes.items) |*process| {
                 if (process.pid != pid) continue;
                 if (process.identity.eql(snapshot.identity)) continue :next;
@@ -895,9 +895,9 @@ const session_end_passes: usize = 16;
 /// The caller must own `session`: this process leads it, or holds its
 /// leader's identity, since the session id only names the session while a
 /// member lives, and a leader that is gone leaves nothing to check it by.
-/// A session this process belongs to without leading is refused. A member
-/// whose identity cannot be read is not signalled, and the summary says it is
-/// incomplete.
+/// A session this process belongs to without leading is refused. A process
+/// whose session or identity cannot be read is not signalled, and the summary
+/// says it is incomplete.
 pub fn endSession(alloc: Allocator, session: std.posix.pid_t) !DeliverySummary {
     return endSessionWith(alloc, session, SystemSignalEffects);
 }
@@ -979,15 +979,23 @@ fn sessionHasLiveMemberWith(
     return false;
 }
 
+/// Whether `pid` is in `session`. A process whose session cannot be read is
+/// not counted in it, since it is never signalled unread, and `summary` says
+/// it is incomplete. A process that ended is simply not in it.
 fn inSessionWith(
     pid: std.posix.pid_t,
     session: std.posix.pid_t,
+    summary: *DeliverySummary,
     comptime Effects: type,
 ) bool {
-    return switch (Effects.session(pid)) {
-        .found => |value| value == session,
-        .vanished, .unavailable => false,
-    };
+    switch (Effects.session(pid)) {
+        .found => |value| return value == session,
+        .vanished => return false,
+        .unavailable => {
+            summary.incomplete = true;
+            return false;
+        },
+    }
 }
 
 fn identityHasMacOSUniqueId(identity: Identity, unique_id: u64) bool {
@@ -1843,6 +1851,11 @@ const FakeSessionTable = struct {
     var swapped_reads: usize = 0;
     /// The session of this pid cannot be read.
     var unreadable_pid: ?std.posix.pid_t = null;
+    /// This pid ended after the list: reading its session finds it gone.
+    var vanished_pid: ?std.posix.pid_t = null;
+    /// The session of this pid reads once, and cannot be read from then on.
+    var unreadable_later_pid: ?std.posix.pid_t = null;
+    var unreadable_later_reads: usize = 0;
     /// The identity of this pid cannot be read: `capture` fails with `capture_error`.
     var unidentifiable_pid: ?std.posix.pid_t = null;
     var capture_error: anyerror = error.AccessDenied;
@@ -1867,6 +1880,9 @@ const FakeSessionTable = struct {
         swapped_pid = null;
         swapped_reads = 0;
         unreadable_pid = null;
+        vanished_pid = null;
+        unreadable_later_pid = null;
+        unreadable_later_reads = 0;
         unidentifiable_pid = null;
         capture_error = error.AccessDenied;
         late_member_after_list = 0;
@@ -1905,6 +1921,11 @@ const FakeSessionTable = struct {
         if (pid == own_pid) return own_session;
         const index = find(pid) orelse return .vanished;
         if (unreadable_pid == pid) return .unavailable;
+        if (vanished_pid == pid) return .vanished;
+        if (unreadable_later_pid == pid) {
+            unreadable_later_reads += 1;
+            if (unreadable_later_reads > 1) return .unavailable;
+        }
         if (reused_pid == pid and reused_reads > 1) return .{ .found = 999 };
         if (swapped_pid == pid) {
             swapped_reads += 1;
@@ -2044,6 +2065,60 @@ test "ending a session does not say incomplete for a member that vanished" {
     const summary = try endSessionWith(std.testing.allocator, 200, table);
     try table.expectKilled(&.{201});
     try std.testing.expect(!summary.incomplete);
+}
+
+test "ending a session says incomplete for a process whose session cannot be read" {
+    const table = FakeSessionTable;
+    table.reset();
+    table.add(200, 200, false);
+    table.add(201, 200, false);
+    table.add(202, 200, false);
+    table.unreadable_pid = 202;
+
+    // The readable member is killed. The other may be a member, but its
+    // session is unknown, so it is never signalled, and the result says that
+    // it may still run.
+    const with_sibling = try endSessionWith(std.testing.allocator, 200, table);
+    try table.expectKilled(&.{201});
+    try std.testing.expect(with_sibling.incomplete);
+
+    // The same when it is the only process left.
+    table.reset();
+    table.add(200, 200, false);
+    table.add(202, 200, false);
+    table.unreadable_pid = 202;
+    const alone = try endSessionWith(std.testing.allocator, 200, table);
+    try std.testing.expectEqual(@as(usize, 0), table.killed_count);
+    try std.testing.expectEqual(@as(usize, 0), alone.delivered);
+    try std.testing.expect(alone.incomplete);
+}
+
+test "ending a session does not say incomplete for a process whose session read finds it gone" {
+    const table = FakeSessionTable;
+    table.reset();
+    table.add(200, 200, false);
+    table.add(201, 200, false);
+    table.add(202, 200, false);
+    // 202 ends between the list and the read of its session.
+    table.vanished_pid = 202;
+
+    const summary = try endSessionWith(std.testing.allocator, 200, table);
+    try table.expectKilled(&.{201});
+    try std.testing.expect(!summary.incomplete);
+}
+
+test "ending a session says incomplete when the session of a process cannot be read a second time" {
+    const table = FakeSessionTable;
+    table.reset();
+    table.add(200, 200, false);
+    table.add(202, 200, false);
+    // The read after the identity fails for 202, so it is not signalled.
+    // Nothing else is killed, so no second pass reads its session again.
+    table.unreadable_later_pid = 202;
+
+    const summary = try endSessionWith(std.testing.allocator, 200, table);
+    try std.testing.expectEqual(@as(usize, 0), table.killed_count);
+    try std.testing.expect(summary.incomplete);
 }
 
 test "ending a session refuses the session this process belongs to unless it leads it" {
