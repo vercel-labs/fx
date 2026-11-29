@@ -4471,9 +4471,13 @@ test "trace transcript masks a secret that a line break splits" {
     const api_head = "sk-ant-api03-" ++ text_utils.repeat("A", 40);
     const api_tail = text_utils.repeat("B", 30) ++ "LEAKTAIL123";
     var typed = ("Here is the key " ++ api_head ++ "\n" ++ api_tail ++ " thanks").*;
+    // The same secrets on a line of their own, after a line that ends in a word.
+    var own_line = ("Here is my key\n" ++ api_head ++ "\n" ++ api_tail ++ " thanks").*;
     var entries = [_]TestTranscriptEntry{
         .{ .user_turn = .{ .id = 1, .turn = .{ .text = &typed } } },
         .{ .raw_bytes = .{ .id = 2, .bytes = "Authorization: Bearer HEADPART1234567890\nLEAKBEARERTAIL987 done" } },
+        .{ .user_turn = .{ .id = 3, .turn = .{ .text = &own_line } } },
+        .{ .raw_bytes = .{ .id = 4, .bytes = "Use this header\nBearer HEADPART1234567890\nLEAKBEARERTAIL987 done" } },
     };
     const w = try TestWriter.create();
     defer w.destroy();
@@ -4492,6 +4496,13 @@ test "trace transcript masks a secret that a line break splits" {
     try std.testing.expect(std.mem.find(u8, raw, "LEAK") == null);
     try std.testing.expect(std.mem.find(u8, raw, "HEADPART") == null);
     try std.testing.expect(std.mem.find(u8, raw, " done") != null);
+    for ([_]usize{ 2, 3 }) |index| {
+        const own = try testString(try trace.nth("transcript_entry", index), "text");
+        try std.testing.expect(std.mem.find(u8, own, "LEAK") == null);
+        try std.testing.expect(std.mem.find(u8, own, "BBBB") == null);
+        try std.testing.expect(std.mem.find(u8, own, "HEADPART") == null);
+    }
+    try std.testing.expect(std.mem.find(u8, try testString(try trace.nth("transcript_entry", 2), "text"), "Here is my key") != null);
 }
 
 test "trace transcript strips escapes, drops banner lines, masks secrets, and counts empty entries" {

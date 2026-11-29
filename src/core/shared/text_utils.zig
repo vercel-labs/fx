@@ -1300,36 +1300,69 @@ fn suffixStartStep(value: []const u8, start: usize) usize {
     return begin;
 }
 
-/// `text` with each line break taken out whose neighbors are both bytes a
-/// secret can hold, so a key or token that a typed line break splits reads
-/// whole again. It is for collecting secret values, not for display: two lines
-/// that end and start with words join too, which only adds a value when the
-/// joined text reads as a secret. Returns `text` when it takes nothing out;
-/// otherwise the result is allocated in `arena`.
+/// `text` with each line break taken out that splits a secret: one where a
+/// secret that masking finds in the line ends at the line's end and the next
+/// line starts with a byte a secret can hold. A key or token that a typed or
+/// pasted line break splits then reads whole again, and a break before a key
+/// that starts its own line stays, so the key is still found. It is for
+/// collecting secret values, not for display. A secret whose part before the
+/// break is too short to be found is not joined. Returns `text` when it takes
+/// nothing out; otherwise the result is allocated in `arena`.
 pub fn joinLinesInsideSecrets(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
+    var line_start: usize = 0;
     var copied: usize = 0;
+    var joined = false;
     for (text, 0..) |byte, at| {
         if (byte != '\n') continue;
         const line_end = if (at > 0 and text[at - 1] == '\r') at - 1 else at;
-        if (line_end == 0 or at + 1 >= text.len) continue;
-        if (!inSecretRun(text[line_end - 1]) or !inSecretRun(text[at + 1])) continue;
         try out.appendSlice(arena, text[copied..line_end]);
-        copied = at + 1;
+        copied = line_end;
+        if (at + 1 < text.len and inSecretRun(text[at + 1]) and secretEndsLine(out.items[line_start..])) {
+            copied = at + 1;
+            joined = true;
+            continue;
+        }
+        line_start = out.items.len + (at + 1 - line_end);
     }
-    if (copied == 0) return text;
+    if (!joined) return text;
     try out.appendSlice(arena, text[copied..]);
     return out.items;
+}
+
+/// Whether the last secret that masking finds in `line` ends at its end.
+fn secretEndsLine(line: []const u8) bool {
+    var spans: SecretSpans = .{ .text = line };
+    var last_end: ?usize = null;
+    while (spans.next()) |span| last_end = span.prefix_end + span.value_len;
+    return last_end == line.len;
 }
 
 test "joinLinesInsideSecrets rebuilds a secret that a line break splits" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try std.testing.expectEqualStrings("key sk-ant-AAAABBBB done", try joinLinesInsideSecrets(arena, "key sk-ant-AAAA\nBBBB done"));
-    try std.testing.expectEqualStrings("key sk-ant-AAAABBBB", try joinLinesInsideSecrets(arena, "key sk-ant-AAAA\r\nBBBB"));
-    // A break next to a space or a quote is not inside a secret.
-    const kept = "one line \nnext line\n\"quoted\"";
+    const head = "sk-ant-api03-" ++ repeat("A", 40);
+    try std.testing.expectEqualStrings(
+        "Here is my key " ++ head ++ "BBBB thanks",
+        try joinLinesInsideSecrets(arena, "Here is my key " ++ head ++ "\nBBBB thanks"),
+    );
+    // A key on its own line keeps the break before it, so it is still found.
+    try std.testing.expectEqualStrings(
+        "Here is my key\n" ++ head ++ "BBBB thanks",
+        try joinLinesInsideSecrets(arena, "Here is my key\n" ++ head ++ "\r\nBBBB thanks"),
+    );
+    // A key split over three lines joins whole.
+    try std.testing.expectEqualStrings(
+        head ++ "BBBBCCCC done",
+        try joinLinesInsideSecrets(arena, head ++ "\nBBBB\nCCCC done"),
+    );
+    try std.testing.expectEqualStrings(
+        "Use this header\nBearer HEADPART1234567890TAIL done",
+        try joinLinesInsideSecrets(arena, "Use this header\nBearer HEADPART1234567890\nTAIL done"),
+    );
+    // Lines that hold no secret stay as they are.
+    const kept = "one line\nnext line\nthe key is\nhere";
     try std.testing.expectEqual(kept.ptr, (try joinLinesInsideSecrets(arena, kept)).ptr);
 }
 
