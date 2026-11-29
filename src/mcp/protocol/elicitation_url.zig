@@ -13,8 +13,8 @@ pub const Verdict = enum {
     /// A URL fx read and will not open: `http` to any other host (other `127.x`, `*.localhost` and a host written with
     /// percent escapes too), `ftp`, and every other scheme that has a host. fx declines the question and says why.
     unsafe,
-    /// A string fx cannot read as a URL: no parse, userinfo, no host, whitespace around it, or something other than a port
-    /// after an IPv6 literal. A scheme with no host, such as `javascript:`, is one. The question is refused, with no notice.
+    /// A string fx cannot read as a URL: no parse, userinfo, no host, whitespace around it, or an authority that starts with
+    /// `[` and is not an IPv6 literal with at most a port after it. A scheme with no host, such as `javascript:`, is one. The question is refused, with no notice.
     unreadable,
 };
 
@@ -24,7 +24,7 @@ const edge_whitespace = " \t\r\n";
 pub fn classify(url: []const u8) Verdict {
     if (url.len == 0) return .unreadable;
     if (!std.mem.eql(u8, url, std.mem.trim(u8, url, edge_whitespace))) return .unreadable;
-    if (bracketedHostHasJunk(url)) return .unreadable;
+    if (bracketedAuthorityIsBad(url)) return .unreadable;
     const uri = std.Uri.parse(url) catch return .unreadable;
     if (uri.user != null or uri.password != null) return .unreadable;
     var buffer: [std.Io.net.HostName.max_len]u8 = undefined;
@@ -33,16 +33,26 @@ pub fn classify(url: []const u8) Verdict {
     return if (isLoopbackHttp(uri)) .ok else .unsafe;
 }
 
-/// Whether the authority starts with an IPv6 literal that something other than a port follows, such as `[::1]` and a
-/// no-break space. `std.Uri.parse` accepts it; a browser and the old engine rule do not.
-fn bracketedHostHasJunk(url: []const u8) bool {
+/// Whether the authority starts with `[` and is not an IPv6 literal that only a port follows: no `]`, an empty `[]`, or
+/// after the first `]` anything but a port, which is `:` and then a number that fits 16 bits (`discovery.parseUrl`'s rule). A
+/// no-break space, a second `]` and a `:` with no port are among them. `std.Uri.parse` accepts them; a browser and the
+/// old engine rule do not.
+fn bracketedAuthorityIsBad(url: []const u8) bool {
     const separator = std.mem.find(u8, url, "://") orelse return false;
     const after = url[separator + 3 ..];
     const authority = after[0 .. std.mem.findAny(u8, after, "/?#") orelse after.len];
     if (authority.len == 0 or authority[0] != '[') return false;
-    const close = std.mem.findScalar(u8, authority, ']') orelse return false;
+    const close = std.mem.findScalar(u8, authority, ']') orelse return true;
+    if (close == 1) return true;
     const tail = authority[close + 1 ..];
-    return tail.len > 0 and tail[0] != ':';
+    if (tail.len == 0) return false;
+    return tail[0] != ':' or !isPort(tail[1..]);
+}
+
+/// A port as `discovery.parseUrl` reads one, so the two never differ: what `std.fmt.parseInt` takes as a `u16`.
+fn isPort(digits: []const u8) bool {
+    _ = std.fmt.parseInt(u16, digits, 10) catch return false;
+    return true;
 }
 
 /// The host of `url` as it is shown to the person, null when `url` has none. For a URL `classify` calls `ok`. The
@@ -120,6 +130,35 @@ test "the verdict of every class of URL" {
             return err;
         };
     }
+}
+
+test "an authority that starts with [ is unreadable unless it is an IPv6 literal and at most a port" {
+    const unreadable = [_][]const u8{
+        "https://[]/x",          "https://[]:443/x",            "https://[]:0/x",     "https://[]?a=1",       "https://[]#a",
+        "https://[]",            "https://[]:]",                "https://[::1]:foo]", "https://[::1]:80]",    "https://[::1]:80]/x",
+        "http://[]/x",           "http://[::1]:80]/x",          "http://[]",          "https://[::1]:/x",     "http://[::1]:/x",
+        "https://[::1]:65536/x", "https://[::1]:99999999999/x", "https://[::1]:-1/x", "https://[::1]:0x50/x", "https://[::1]:\xd9\xa8/x",
+        "https://[::1]]/x",      "https://[::1]]:80/x",         "https://[[::1]]/x",  "https://[",            "https://[/x",
+        "https://[::1",          "https://[::1:80/x",           "https://[::1]x/x",   "https://[::1]:80x/x",  "https://[::1]:80:80/x",
+        "https://[]]/x",
+    };
+    for (unreadable) |url| {
+        std.testing.expectEqual(Verdict.unreadable, classify(url)) catch |err| {
+            std.debug.print("url {s}\n", .{url});
+            return err;
+        };
+    }
+    const ok = [_][]const u8{
+        "https://[::1]/x",   "https://[::1]:443/x", "https://[::1]:0/x", "https://[::1]:65535/x", "https://[::1]",
+        "https://[::1]?a=1", "https://[::1]#a",     "http://[::1]:80/x", "https://[fe80::1]:1/x", "https://[::2]/x",
+    };
+    for (ok) |url| {
+        std.testing.expectEqual(Verdict.ok, classify(url)) catch |err| {
+            std.debug.print("url {s}\n", .{url});
+            return err;
+        };
+    }
+    try std.testing.expectEqual(Verdict.unsafe, classify("http://[::2]:80/x"));
 }
 
 test "an empty string, whitespace alone and a missing host are unreadable, and every edge whitespace byte makes a URL so" {
