@@ -1090,6 +1090,13 @@ fn executeOAuthRequest(
         .alloc = alloc,
         .request = request,
     };
+    if (request.send_gate) |gate| return gateway_client.runBoundedSendGatedOperation(
+        oauth_transport.Response,
+        alloc,
+        gate,
+        deadline,
+        &operation,
+    );
     return gateway_client.runBoundedHttpOperation(
         oauth_transport.Response,
         alloc,
@@ -1115,7 +1122,7 @@ const OAuthHttpOperation = struct {
             break :blk extra_headers_buf[0..1];
         } else &.{};
 
-        var result = gateway_client.fetchOnOpenJobWithResponseHeaders(self.alloc, .{
+        var result = gateway_client.fetchOnOpenJobWithResponseHeaders(self.alloc, self.request.send_gate, .{
             .location = .{ .url = self.request.url },
             .method = switch (self.request.method) {
                 .get => .GET,
