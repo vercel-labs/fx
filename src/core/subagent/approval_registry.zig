@@ -194,6 +194,47 @@ pub const Registry = struct {
         return try dupePendingRequestLocked(alloc, &self.bindings.items[index]);
     }
 
+    /// Snapshots the request ids of every currently noted request waiting on
+    /// `root_id`, so a caller can ask only approvals left unanswered by the
+    /// ended turn without stealing newly posted requests (`AskClient`).
+    pub fn notedRequestIds(
+        self: *Registry,
+        alloc: Allocator,
+        root_id: []const u8,
+    ) Error![][]u8 {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (self.closed) return error.RegistryClosed;
+        var ids: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (ids.items) |id| alloc.free(id);
+            ids.deinit(alloc);
+        }
+        for (self.bindings.items) |*binding| {
+            if (!binding.noted) continue;
+            if (!std.mem.eql(u8, binding.root_id, root_id)) continue;
+            try ids.append(alloc, try alloc.dupe(u8, binding.request_id));
+        }
+        return try ids.toOwnedSlice(alloc);
+    }
+
+    /// Returns a copy of the noted request `request_id` if it is still waiting
+    /// on `root_id`. The caller frees it.
+    pub fn pendingNotedById(
+        self: *Registry,
+        alloc: Allocator,
+        root_id: []const u8,
+        request_id: []const u8,
+    ) Error!?PendingRequest {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (self.closed) return error.RegistryClosed;
+        const index = self.find(request_id) orelse return null;
+        const binding = &self.bindings.items[index];
+        if (!binding.noted or !std.mem.eql(u8, binding.root_id, root_id)) return null;
+        return try dupePendingRequestLocked(alloc, binding);
+    }
+
     /// The first request waiting on `child_id`, as `firstPendingRequest`
     /// takes a caller's first by `root_id`. The caller frees it.
     pub fn firstPendingForChild(

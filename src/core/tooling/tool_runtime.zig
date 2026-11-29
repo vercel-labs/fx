@@ -1131,7 +1131,12 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mc
         .current_turn_untrusted_messages = ctx.current_turn_messages,
     };
     const outcome = try tool_admission.requestPermissionOutcome(check.admissionInput(), arena, call, ctx.permission_mode, ctx.session_grants);
-    if (!outcome.decision.isDenied() and outcome.tool_failure == null) return .{ .allow = check };
+    if (!outcome.decision.isDenied() and outcome.tool_failure == null) {
+        if (outcome.decision == .always) {
+            try retainNestedAlwaysGrants(check, arena, call, outcome);
+        }
+        return .{ .allow = check };
+    }
     if (outcome.tool_failure orelse outcome.feedback) |message| return .{ .deny = message };
     // Say why, as a direct call would: a held review's reason and advice tell
     // the calling command what to change, such as an action too large to
@@ -1144,6 +1149,64 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mc
         if (outcome.auto_review_result) |result| result.rationale else null,
         outcome.auto_review_failure,
     ) };
+}
+
+fn retainNestedAlwaysGrants(
+    ctx: Context,
+    arena: Allocator,
+    call: ToolCall,
+    outcome: command_admission.PermissionOutcome,
+) !void {
+    const prompter = ctx.permission_prompter orelse return;
+    if (prompter.retain_grant_fn == null) return;
+    const shell_epoch = outcome.human_approval.shell_epoch;
+    if (outcome.execution_authority) |authority| switch (authority) {
+        .file_mutation => |file_auth| {
+            const offer = file_auth.grant_offer orelse return;
+            for (offer.grants) |grant| {
+                _ = try prompter.retainGrant(grant.tool_name, grant.target_path, shell_epoch);
+            }
+            return;
+        },
+        .vision_paths => |vision| {
+            for (vision.targets) |target| {
+                try retainSuggestedNestedGrants(ctx, arena, prompter, call, target.canonical_path, shell_epoch);
+            }
+            return;
+        },
+        .run_command, .ordinary => {},
+    };
+    const target_path = try tool_admission.permissionTargetForCall(ctx.admissionInput(), arena, call);
+    try retainSuggestedNestedGrants(ctx, arena, prompter, call, target_path, shell_epoch);
+}
+
+fn retainSuggestedNestedGrants(
+    ctx: Context,
+    arena: Allocator,
+    prompter: permission_prompter.Prompter,
+    call: ToolCall,
+    target_path: []const u8,
+    shell_epoch: u64,
+) !void {
+    const command_call = try tool_admission.callUsesCommandAuthority(ctx.tool_registry, arena, call);
+    const permission_name = if (command_call) "run_command" else call.name;
+    const target_kind: tool_dispatch.PermissionTargetKind = if (command_call)
+        .command_cwd
+    else if (ctx.tool_registry.lookup(call.name)) |tool|
+        tool.permission_target_kind
+    else
+        .none;
+    const grants = try permissions.suggestedSessionGrants(
+        arena,
+        ctx.workspace_root,
+        permission_name,
+        target_path,
+        target_kind,
+        shell_epoch,
+    );
+    for (grants) |grant| {
+        _ = try prompter.retainGrant(grant.tool_name, grant.target_path, shell_epoch);
+    }
 }
 
 /// Lends this tool call's permission check and execution to `toolbox {run}`

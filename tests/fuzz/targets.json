@@ -7,6 +7,7 @@
     {"name": "google_http_date", "module": "fx", "test": "HTTP-date parser handles fuzzed bytes and round-trips formatted dates", "iterations": 1000000},
     {"name": "google_oauth_callback", "module": "fx", "test": "Google OAuth callback parsers handle fuzzed URLs and targets cleanly", "iterations": 1000000},
     {"name": "acp_mcp_servers", "module": "fx", "test": "ACP MCP parser handles fuzzed request bytes", "iterations": 1500000},
+    {"name": "oauth_reply_secrets", "module": "fx", "test": "an OAuth reply gives back no block that still holds its secrets on fuzzed replies", "iterations": 60000},
     {"name": "vision_json", "module": "fx", "test": "Vision JSON parsers tolerate arbitrary bounded bytes", "iterations": 1200000},
     {"name": "doctor_child_status", "module": "fx", "test": "doctor child status parser tolerates arbitrary bytes", "iterations": 1500000},
     {"name": "rex_rename_answers", "module": "fx", "test": "Rex answer readers tolerate arbitrary bytes", "iterations": 1000000},
@@ -144,6 +145,7 @@
     {"name": "rex_rule_records", "module": "fx", "test": "rex_rule records decoder never fails", "iterations": 1000000},
     {"name": "command_environment_evidence", "module": "fx", "test": "command environment evidence keeps its lines on fuzzed shells", "iterations": 30000},
     {"name": "linux_proc_parse", "module": "fx", "test": "Linux /proc stat and io write_bytes parsers stay bounded and valid on fuzzed bytes", "iterations": 1500000},
-    {"name": "paste_framing", "module": "fx", "test": "paste_framing keeps its laws on fuzzed bytes", "iterations": 15000}
+    {"name": "paste_framing", "module": "fx", "test": "paste_framing keeps its laws on fuzzed bytes", "iterations": 15000},
+    {"name": "command_auth_output", "module": "fx", "test": "command helper output decodes or is refused on fuzzed bytes", "iterations": 1000000}
   ]
 }

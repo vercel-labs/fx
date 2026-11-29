@@ -1548,7 +1548,7 @@ fn activateProviderSelectionFallible(
                 .grok => "Grok credential is unavailable",
                 .google => "configure a Google credential first: run fx login google --api-key, or set GEMINI_API_KEY",
                 .gateway => "configure a Gateway credential first",
-                .configured => "configure the provider auth environment variable first",
+                .configured => "configure the connection's auth in ~/.fx/settings.json first",
             },
         );
         return false;
@@ -1955,7 +1955,7 @@ fn runNonInteractiveWithDeps(
                 .codex => try writeStdout(deps, "Signed in with Codex.\n"),
                 .grok => try writeStdout(deps, "Signed in with Grok.\n"),
                 .google => unreachable,
-                .configured => try writeStdout(deps, "Configured providers use settings.json authentication.\n"),
+                .configured => try writeStdout(deps, "Custom connections configure auth in ~/.fx/settings.json.\n"),
             }
             return .handled_success;
         },
