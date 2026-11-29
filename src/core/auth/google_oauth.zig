@@ -1842,8 +1842,10 @@ fn waitSignInTransition(
     alloc: Allocator,
     runtime: *login_flow.SignInRuntime,
 ) error{TimedOutWaitingForSignInTransition}!login_flow.SignInTransition {
-    return runtime.waitTransitionForTest(alloc, 5_000) catch
+    return runtime.waitTransitionForTest(alloc, 5_000) catch {
+        std.debug.print("timed out after 5000 ms waiting for a Google sign-in transition\n", .{});
         return error.TimedOutWaitingForSignInTransition;
+    };
 }
 
 fn buildTestIdToken(
