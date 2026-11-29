@@ -16,6 +16,7 @@ export type ModernHttpMode =
   | "invalid_header_schema"
   | "server_authoritative_schema"
   | "structured_duplicate"
+  | "structured_duplicate_error"
   | "cache_subscription"
   | "cache_server_cancel"
   | "cache_partial_ack"
@@ -65,6 +66,22 @@ export type ToolPageResponse = {
   cursor: string | undefined;
   sentAtMs: number;
 };
+
+/**
+ * What a `structured_duplicate` mode answers to a tools/call: its structuredContent, and the same
+ * JSON as text, as the MCP spec asks a server to send. The text has other spacing and key order,
+ * so a reader can tell the two apart. Null for the other modes.
+ */
+export function structuredDuplicateResult(mode: ModernHttpMode, echo: string) {
+  if (mode !== "structured_duplicate" && mode !== "structured_duplicate_error") {
+    return null;
+  }
+  return {
+    content: [{ type: "text", text: `{ "ok": true, "echo": "${echo}" }` }],
+    structuredContent: { echo, ok: true },
+    ...(mode === "structured_duplicate_error" ? { isError: true } : {}),
+  };
+}
 
 export function startModernMcpHttpFixture(
   mode: ModernHttpMode = "json",
@@ -722,6 +739,11 @@ export function startModernMcpHttpFixture(
           },
         };
       }
+      const echo = `${MODERN_HTTP_TOOL_RESULT}:${message.params?.arguments?.text ?? ""}`;
+      const duplicate = structuredDuplicateResult(mode, echo);
+      if (duplicate) {
+        return { jsonrpc: "2.0", id: message.id, result: { resultType: "complete", ...duplicate } };
+      }
       return {
         jsonrpc: "2.0",
         id: message.id,
@@ -729,26 +751,9 @@ export function startModernMcpHttpFixture(
           resultType: "complete",
           content: [{
             type: "text",
-            text: mode === "mrtr_form"
-              ? "HTTP continued after elicitation"
-              : mode === "structured_duplicate"
-              ? `{ "ok": true, "echo": "${MODERN_HTTP_TOOL_RESULT}:${message.params?.arguments?.text ?? ""}" }`
-              : `${MODERN_HTTP_TOOL_RESULT}:${message.params?.arguments?.text ?? ""}`,
+            text: mode === "mrtr_form" ? "HTTP continued after elicitation" : echo,
           }],
-          ...(mode === "server_authoritative_schema"
-            ? {
-                structuredContent: {
-                  echo: `${MODERN_HTTP_TOOL_RESULT}:${message.params?.arguments?.text ?? ""}`,
-                },
-              }
-            : mode === "structured_duplicate"
-            ? {
-                structuredContent: {
-                  echo: `${MODERN_HTTP_TOOL_RESULT}:${message.params?.arguments?.text ?? ""}`,
-                  ok: true,
-                },
-              }
-            : {}),
+          ...(mode === "server_authoritative_schema" ? { structuredContent: { echo } } : {}),
         },
       };
     }

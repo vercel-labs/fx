@@ -59,7 +59,8 @@ pub fn extract(alloc: Allocator, options: ExtractOptions) !tool_mcp_runtime.Call
                 .{ .parse_numbers = false },
             ) catch return error.McpInvalidJson;
             defer parsed.deinit();
-            try drop_duplicate_structured_text(parsed.arena.allocator(), &parsed.value);
+            // Nothing is dropped from an error result: its text is how the server says what went wrong.
+            if (!complete.is_error) try drop_duplicate_structured_text(parsed.arena.allocator(), &parsed.value);
             var images: []types.ToolImage = &.{};
             errdefer types.freeToolImages(alloc, images);
             if (parsed.value.object.getPtr("content")) |content| {
@@ -677,7 +678,7 @@ test "an image stays and a duplicate text goes when structured content is presen
     try std.testing.expectEqualStrings("x", body.get("structuredContent").?.object.get("a").?.string);
 }
 
-test "isError stays on a result whose structured content is repeated as text" {
+test "an error result keeps the text that repeats its structured content" {
     const alloc = std.testing.allocator;
     var result = try extract_legacy(alloc,
         \\{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"a\":\"x\"}"}],"structuredContent":{"a":"x"},"isError":true}}
@@ -686,7 +687,7 @@ test "isError stays on a result whose structured content is repeated as text" {
 
     try std.testing.expectEqual(tool_mcp_runtime.CallStatus.tool_failure, result.status);
     try std.testing.expectEqualStrings(
-        "{\"server\":\"server\",\"tool\":\"mcp__server__tool\",\"result\":{\"content\":[],\"structuredContent\":{\"a\":\"x\"},\"isError\":true}}",
+        "{\"server\":\"server\",\"tool\":\"mcp__server__tool\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"a\\\":\\\"x\\\"}\"}],\"structuredContent\":{\"a\":\"x\"},\"isError\":true}}",
         result.model_output,
     );
 }

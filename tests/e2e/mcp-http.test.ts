@@ -20,6 +20,7 @@ import {
   MODERN_HTTP_TOOL_RESULT,
   MODERN_MCP_VERSION,
   startModernMcpHttpFixture,
+  structuredDuplicateResult,
   type ModernHttpMode,
 } from "./fixtures/mcp-modern-http";
 import {
@@ -955,6 +956,30 @@ describe("modern MCP Streamable HTTP", () => {
       `{"server":"fixture","tool":"${TOOL_NAME}","result":{"content":[],"structuredContent":{"echo":"${MODERN_HTTP_TOOL_RESULT}:hello","ok":true},"isError":false}}`,
     );
     expect(modelResult.split(`${MODERN_HTTP_TOOL_RESULT}:hello`)).toHaveLength(2);
+    assertModernWire(fixture);
+  }, 30_000);
+
+  test("fresh fx ask gives the model an error result whole when its text repeats its structured content", async () => {
+    fixture = startModernMcpHttpFixture("structured_duplicate_error");
+    const root = createRoot("structured-duplicate-error", fixture, 5_000, true);
+    gateway = startToolGateway("Structured error complete.");
+
+    const result = await runFx(
+      ["ask", "--json", "--auto", "--no-save", "Call the duplicate fixture."],
+      {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway),
+        timeoutMs: 20_000,
+      },
+    );
+
+    preserveHttpFailure("structured-duplicate-error", root, result, fixture, gateway);
+    expect(JSON.parse(result.stdout).output).toContain("Structured error complete.");
+    const sent = structuredDuplicateResult("structured_duplicate_error", `${MODERN_HTTP_TOOL_RESULT}:hello`)!;
+    // Nothing is dropped from an error result: the model gets its content as the server sent it.
+    expect(toolResultText(gateway.requests[2]!.body, "call_mcp", "error-text")).toBe(
+      JSON.stringify({ server: "fixture", tool: TOOL_NAME, result: sent }),
+    );
     assertModernWire(fixture);
   }, 30_000);
 
