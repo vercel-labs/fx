@@ -6541,3 +6541,12 @@ test "eb03: $/cancel_request traces unqueued steering cancellation" {
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "event=cancel_steering_not_queued") != null);
 }
+
+test "a session-targeted request that names a session not open is a mismatch" {
+    const named_unknown = std.json.Value{ .string = "never-opened" };
+    try std.testing.expectEqual(SessionTargetDecision.mismatch, decideSessionTarget(null, named_unknown));
+    try std.testing.expectEqual(SessionTargetDecision.mismatch, decideSessionTarget("s1", named_unknown));
+    try std.testing.expectEqual(SessionTargetDecision.exact, decideSessionTarget("s1", std.json.Value{ .string = "s1" }));
+    try std.testing.expectEqual(SessionTargetDecision.missing, decideSessionTarget("s1", null));
+    try std.testing.expectEqual(SessionTargetDecision.inactive, decideSessionTarget(null, null));
+}
