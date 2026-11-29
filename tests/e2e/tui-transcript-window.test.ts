@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { onlySessionId, sessionDir } from "./saved-sessions";
@@ -564,6 +564,23 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
                   { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
                 ]);
               }
+              if (step === 3) {
+                return fakeGatewaySse([
+                  { type: "text-delta", id: "t3", delta: `${tag}_STEP3\n` },
+                  {
+                    type: "tool-call",
+                    toolCallId: "call_silent_ok",
+                    toolName: "shell",
+                    input: {
+                      request: {
+                        action: "run",
+                        command: "python3 -c 'import sys; sys.exit(0)'",
+                      },
+                    },
+                  },
+                  { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+                ]);
+              }
               return fakeGatewayFinalText(`${tag}_ONCE_DONE`);
             }
             return fakeGatewayFinalText("UNEXPECTED");
@@ -618,6 +635,7 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
         } finally {
           await session.kill();
           gateway.stop();
+          rmSync(root, { recursive: true, force: true });
         }
       }
     },
