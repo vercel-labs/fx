@@ -506,13 +506,7 @@ fn composeSelectionFailureRow(
     const indent_width: usize = if (width > 4) 2 else 0;
     if (indent_width > 0) try row.appendSlice(alloc, "  ");
     try row.appendSlice(alloc, ui_render.red_style);
-    const message = switch (failure) {
-        .open_elsewhere => "This session is open in another fx. Close it there, then press enter to retry.",
-        .being_updated => "This session is being updated. Wait a moment, then press enter to retry.",
-        .connection_changed => "This session's custom connection changed in settings. Change it back, or start a new session.",
-        .connection_removed => "This session's custom connection is no longer in settings. Add it back, or start a new session.",
-        .unavailable => "Unable to resume this session.",
-    };
+    const message = session_catalog.resumeFailureText(failure);
     try row_text.appendSingleLineEllipsized(
         alloc,
         &row,

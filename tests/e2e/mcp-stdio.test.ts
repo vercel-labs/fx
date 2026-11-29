@@ -4911,6 +4911,8 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     { url: "https://example.test/x ", kind: "unreadable" },
     { url: "https://[::1]\u00a0", kind: "unreadable" },
     { url: "https://u@example.test/x", kind: "unreadable" },
+    { url: "https://[]/x", kind: "unreadable" },
+    { url: "https://[::1]:foo]", kind: "unreadable" },
   ] as const;
   for (const row of urlRuleRows) {
     test.skipIf(!tmuxAvailable())(

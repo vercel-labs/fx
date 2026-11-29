@@ -14,6 +14,7 @@
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 static int armed(void) {
@@ -39,6 +40,30 @@ ssize_t read(int fd, void *buf, size_t count) {
         return -1;
     }
     return real_read(fd, buf, count);
+}
+
+// Zig's file reader asks for a positional read first; a terminal refuses it
+// with ESPIPE, and the reader then reads with readv.
+ssize_t preadv64(int fd, const struct iovec *iov, int count, off64_t offset) {
+    static ssize_t (*real_preadv64)(int, const struct iovec *, int, off64_t);
+    if (real_preadv64 == NULL) real_preadv64 = (ssize_t (*)(int, const struct iovec *, int, off64_t))dlsym(RTLD_NEXT, "preadv64");
+    if (fd == STDIN_FILENO && armed()) {
+        record("preadv64-espipe");
+        errno = ESPIPE;
+        return -1;
+    }
+    return real_preadv64(fd, iov, count, offset);
+}
+
+ssize_t readv(int fd, const struct iovec *iov, int count) {
+    static ssize_t (*real_readv)(int, const struct iovec *, int);
+    if (real_readv == NULL) real_readv = (ssize_t (*)(int, const struct iovec *, int))dlsym(RTLD_NEXT, "readv");
+    if (fd == STDIN_FILENO && armed()) {
+        record("readv-eio");
+        errno = EIO;
+        return -1;
+    }
+    return real_readv(fd, iov, count);
 }
 
 int isatty(int fd) {

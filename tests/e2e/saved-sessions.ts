@@ -62,6 +62,39 @@ export function logLines(home: string, id: string): LogLine[] {
   return lines;
 }
 
+const crcTable = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0x82f63b78 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+/// CRC32C, the checksum every log line ends with.
+function crc32c(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (const byte of bytes) crc = crcTable[(crc ^ byte) & 0xff]! ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/// Writes session `id`'s log again with `edit` applied to each line's text
+/// before its checksum, each line sealed with its CRC32C again. `edit` must
+/// keep each line's length: snapshots record byte offsets into the log.
+export function rewriteLogLines(home: string, id: string, edit: (head: string) => string) {
+  const path = join(sessionDir(home, id), "log.jsonl");
+  const marker = ',"crc":"';
+  const lines = readFileSync(path, "utf8").split("\n").filter(Boolean);
+  const sealed = lines.map((text) => {
+    const before = text.slice(0, text.lastIndexOf(marker));
+    const head = edit(before);
+    expect(Buffer.byteLength(head)).toBe(Buffer.byteLength(before));
+    return `${head}${marker}${crc32c(Buffer.from(head)).toString(16).padStart(8, "0")}"}\n`;
+  });
+  writeFileSync(path, sealed.join(""));
+}
+
 /// Every saved session's id, children included.
 export function savedSessionIds(home: string): string[] {
   return readdirSync(storeRoot(home)).filter((name) => !name.startsWith(".") && !name.startsWith("index"));

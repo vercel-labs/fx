@@ -6,6 +6,7 @@ const stream_provider = @import("../core/agent/stream_provider.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const versions = @import("../core/gateway/provider_versions.zig");
 const responses_protocol = @import("responses_protocol.zig");
+const vercel_model_policy = @import("vercel_model_policy.zig");
 const gateway_client = @import("client.zig");
 const host_stream = @import("host_stream_provider.zig");
 const host_model_catalog = @import("host_model_catalog.zig");
@@ -25,6 +26,7 @@ pub fn provider(context: *Context) stream_provider.Provider {
         .stream_fn = stream,
         .build_request_fn = buildRequest,
         .project_replay_fn = responses_protocol.selectReplayParts,
+        .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
     };
 }
 
@@ -123,6 +125,17 @@ const reply_sse =
     "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\"}}\n\n" ++
     "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"libfx ok\"}\n\n" ++
     "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":23,\"output_tokens\":7}}}\n\n";
+
+test "host Codex replies bind their reasoning as native Codex replies do" {
+    var fake = FakeTransport{ .responses = &.{} };
+    defer fake.deinit();
+    var context = Context{ .transport = fake.transport() };
+    const adapter = provider(&context);
+    for ([_][]const u8{ "gpt-6.1-sol", "gpt-5.4-mini" }) |model| {
+        try std.testing.expectEqual(openai_codex.agent_stream_provider.bindsReasoning(model), adapter.bindsReasoning(model));
+    }
+    try std.testing.expect(adapter.bindsReasoning("gpt-6.1-sol"));
+}
 
 test "host Codex stream sends the CLI's request without credentials and parses the reply" {
     var fake = FakeTransport{ .responses = &.{.{ .status = 200, .body = reply_sse }} };

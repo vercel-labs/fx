@@ -541,12 +541,21 @@ pub const Completed = struct {
 pub const Failure = struct {
     kind: FailureKind,
     daily_limit: bool = false,
+    /// No request on this credential can work until the person changes the
+    /// account or credential, as `detail` says, such as a plan the account
+    /// lacks. A wait to resend cannot help and would block the `/provider`
+    /// switch that fixes it, so the turn ends on the provider's message.
+    needs_account_change: bool = false,
     detail: ?[]u8 = null,
     interactive_detail: ?[]u8 = null,
     diagnostics: FailureDiagnostics = .{},
     retry_after_seconds: ?u64 = null,
     /// The response's own status, so messages name the code it sent.
     http_status: ?std.http.Status = null,
+    /// The connection gets a new credential on its next send (a custom
+    /// connection whose token comes from its command helper), so a 401 replay
+    /// needs no stored-credential renewal.
+    renews_credential_on_replay: bool = false,
     ownership: ResultOwnership = .borrowed,
 };
 
