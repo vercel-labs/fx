@@ -10,6 +10,7 @@ import * as responsesFake from "./fixtures/responses";
 import { holdChildAnswer, logLines, rootSessionIds } from "./saved-sessions";
 import { TmuxSession, reviewedActionEvidence, tmuxAvailable } from "./tmux-helpers";
 import { collectFiles, installCommandHelper, waitForCondition } from "./fixtures/shared-helpers";
+import { waitForNewTraceReport } from "./trace-report";
 
 async function withReasoning(response: Response, ...deltas: Record<string, unknown>[]) {
   const prefix = deltas.map(delta => `data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}\n\n`).join("");
@@ -1637,6 +1638,39 @@ describe("automatic permission review on a custom connection", () => {
       expect(review?.body.max_tokens).toBe(limit);
     } finally { f.close(); }
   }, 35000);
+
+  test.skipIf(!tmuxAvailable())("the trace names the connection for the review call and the turn's calls", async () => {
+    const f = fixture(body => {
+      if (body.tools?.some((tool: any) => tool.function?.name === "permission_decision")) return toolCompletion(body.model, "permission_decision", { decision: "clear", rationale: "fixture review" });
+      if (body.messages.some((message: any) => message.role === "tool")) return completion(body.model, "REVIEW_TRACE_DONE");
+      return toolCompletion(body.model, "shell", { request: { action: "run", command: "python3 -c 'print(42)'" } });
+    });
+    const stderrPath = join(f.home, "review-trace-stderr.log");
+    writeFileSync(stderrPath, "");
+    let tui: TmuxSession | null = null;
+    try {
+      f.settings.permission_mode = "auto";
+      connection(f).reviewer_model = "review-model";
+      f.save();
+      tui = await TmuxSession.create({ cmd: FX_BIN, cwd: f.workspace, env: { ...f.env, TMPDIR: f.home }, stderrPath, width: 120, height: 40 });
+      await tui.waitForComposer(30000);
+      await tui.sendText("Run the Python snippet");
+      await tui.waitForReplyAndTurnEnd("REVIEW_TRACE_DONE", 30000);
+      await tui.waitForComposer(30000);
+      await tui.sendText("/trace");
+      const report = await waitForNewTraceReport(f.home);
+      const calls = report.all("network_call");
+      expect(calls.some(call => call.model === "review-model")).toBe(true);
+      expect(calls.some(call => call.model === "local-model")).toBe(true);
+      for (const call of calls) expect(call).toMatchObject({ kind: "gateway", provider: "local" });
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd()).toBe(true);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      await tui?.kill();
+      f.close();
+    }
+  }, 45000);
 });
 
 // What a person reads when a custom connection's settings are wrong: the file,

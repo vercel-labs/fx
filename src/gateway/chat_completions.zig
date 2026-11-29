@@ -459,7 +459,11 @@ fn send_review(raw: *anyopaque, alloc: Allocator, model: []const u8, payload: []
     var delivery: streams.DeliveryCertainty = .init();
     var evidence: streams.AttemptEvidence = .{};
     var event_context: u8 = 0;
-    var result = gateway_step.streamModelCompletion(bundle(state.definition).agent_stream.?, alloc, .{
+    // This stream does not come from `provider_set.Set.select`, so it names
+    // the connection for the trace itself, as `select` does.
+    var review_stream = bundle(state.definition).agent_stream.?;
+    review_stream.trace_name = state.definition.id;
+    var result = gateway_step.streamModelCompletion(review_stream, alloc, .{
         .credential = .{ .direct = .{ .secret_bytes = state.input.credential, .source = state.input.credential_source } },
         .model = model,
         .retry_count = 1,
