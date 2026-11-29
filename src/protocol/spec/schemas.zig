@@ -1306,7 +1306,7 @@ const SchemaFailure = struct {
 
 /// Checks the Schema section of sh-fx.md: each row whose first cell is a type name must name a `$defs`
 /// entry of sh-fx.schema.json, once, and every type must be listed. Returns how many rows it lists. It
-/// prints nothing: `checkSchemaSection` says why a check failed.
+/// prints nothing: the Schema section test says why a check failed.
 fn scanSchemaSection(
     table: []const u8,
     defs: std.json.Value,
@@ -1406,6 +1406,11 @@ test "scanSchemaSection fails with DefsNotObject when $defs is not an object, wi
     var failure: SchemaFailure = .{};
     try std.testing.expectError(error.DefsNotObject, scanSchemaSection("", defs, &listed, &failure));
     try std.testing.expectError(error.DefsNotObject, scanSchemaSection("| `Alpha` | Meaning |\n", defs, &listed, &failure));
+
+    const text = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"$defs\": \"x\"}", .{});
+    defer text.deinit();
+    const text_defs = field(text.value, "$defs") orelse return error.TestUnexpectedResult;
+    try std.testing.expectError(error.DefsNotObject, scanSchemaSection("| `Alpha` | Meaning |\n", text_defs, &listed, &failure));
 }
 
 test "scanSchemaSection fails with UnknownType on a name that $defs does not define, and names it" {
