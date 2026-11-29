@@ -531,10 +531,8 @@ tmuxTest(
     await session.waitForComposer(TIMEOUT);
 
     await session.sendText("/provider");
-    await session.waitForPane(
-      (pane) => pane.includes("google · Google (AI Pro or Ultra plan, or Gemini API key)"),
-      TIMEOUT,
-    );
+    const providerList = await session.waitForPane((pane) => /^\s*google\s*$/m.test(pane), TIMEOUT);
+    expect(providerList).not.toContain("Gemini API key");
     await session.sendKeys("Down");
     await session.sendKeys("Down");
     await session.sendKeys("Down");
