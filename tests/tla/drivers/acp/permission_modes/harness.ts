@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fxChildEnv } from "../../../../evals/eval-helpers";
+import { Utf8Stream } from "../../../../e2e/utf8-stream";
 
 // ------------------------------------------------------------ observation --
 
@@ -90,6 +91,8 @@ export class Acp {
   stderr = "";
   permissionRequests = 0;
   readonly exited: Promise<number>;
+  /// Resolves once fx's stderr has ended and stderr holds all of it.
+  readonly stderrEnded: Promise<void>;
 
   constructor(readonly proc: ReturnType<typeof Bun.spawn>, private readonly log: (entry: object) => void) {
     this.exited = (async () => {
@@ -99,9 +102,9 @@ export class Acp {
       return code;
     })();
     (async () => {
-      const decoder = new TextDecoder();
+      const utf8 = new Utf8Stream();
       for await (const chunk of proc.stdout as ReadableStream<Uint8Array>) {
-        this.buffer += decoder.decode(chunk, { stream: true });
+        this.buffer += utf8.push(chunk);
         const parts = this.buffer.split("\n");
         this.buffer = parts.pop() ?? "";
         for (const line of parts) {
@@ -111,12 +114,11 @@ export class Acp {
           else this.lines.push(line);
         }
       }
-      this.buffer += decoder.decode();
     })();
-    (async () => {
-      const decoder = new TextDecoder();
-      for await (const chunk of proc.stderr as ReadableStream<Uint8Array>) this.stderr += decoder.decode(chunk, { stream: true });
-      this.stderr += decoder.decode();
+    this.stderrEnded = (async () => {
+      const utf8 = new Utf8Stream();
+      for await (const chunk of proc.stderr as ReadableStream<Uint8Array>) this.stderr += utf8.push(chunk);
+      this.stderr += utf8.end();
     })();
   }
 

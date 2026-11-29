@@ -4,6 +4,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, sym
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FX_BIN, fxChildEnv } from '../evals/eval-helpers';
+import { Utf8Stream } from './utf8-stream';
 
 const cleanup: (() => void)[] = [];
 afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); });
@@ -53,7 +54,11 @@ function fixture() {
     const proc = Bun.spawn([FX_BIN, 'slack', action, '--json'], { env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
     cleanup.push(() => { try { proc.kill(); } catch {} });
     let stderr = '';
-    const reading = (async () => { for await (const chunk of proc.stderr) stderr += new TextDecoder().decode(chunk); })();
+    const reading = (async () => {
+      const utf8 = new Utf8Stream();
+      for await (const chunk of proc.stderr) stderr += utf8.push(chunk);
+      stderr += utf8.end();
+    })();
     const stdout = new Response(proc.stdout).text();
     return { proc, get stderr() { return stderr; }, async result() { const code = await proc.exited; await reading; return { code, stdout: await stdout, stderr }; } };
   }

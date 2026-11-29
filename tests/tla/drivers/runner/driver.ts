@@ -36,6 +36,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { binary, targetHelpers, testEnvironment, worktree } from "../lib/context";
 import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
+import { Utf8Stream } from "../../../e2e/utf8-stream";
 
 const SPEC_DIR = join(TLA_ROOT, "runner");
 const FIXTURES = join(import.meta.dirname, "fixtures");
@@ -831,15 +832,18 @@ class Acp {
   stderr = "";
   constructor(private proc: ReturnType<typeof Bun.spawn>) {
     void (async () => {
+      const utf8 = new Utf8Stream();
       for await (const chunk of proc.stdout as ReadableStream<Uint8Array>) {
-        this.buffer += new TextDecoder().decode(chunk);
+        this.buffer += utf8.push(chunk);
         const parts = this.buffer.split("\n");
         this.buffer = parts.pop() ?? "";
         for (const line of parts) if (line.trim()) this.push(line);
       }
     })();
     void (async () => {
-      for await (const chunk of proc.stderr as ReadableStream<Uint8Array>) this.stderr += new TextDecoder().decode(chunk);
+      const utf8 = new Utf8Stream();
+      for await (const chunk of proc.stderr as ReadableStream<Uint8Array>) this.stderr += utf8.push(chunk);
+      this.stderr += utf8.end();
     })();
   }
   private push(line: string) {

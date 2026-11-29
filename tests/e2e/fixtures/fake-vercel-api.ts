@@ -45,6 +45,7 @@ import { constants as osConstants, tmpdir } from "node:os";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
+import { Utf8Stream } from "../utf8-stream";
 
 // The sandbox's scripts need GNU find, xargs, dirname and realpath, and bash 4 or later, as the Linux sandbox has them.
 // On a Mac the fake puts Homebrew's copies first, for its own commands only, when Homebrew has them.
@@ -1342,12 +1343,14 @@ async function selfTest(): Promise<number> {
       const killStarted = Date.now();
       const killed = await post(`/v2/sandboxes/sessions/${session}/cmd/${first.command.id}/kill`, { signal: 15 });
       const killMs = Date.now() - killStarted;
+      const utf8 = new Utf8Stream();
       let rest = "";
       for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
-        rest += new TextDecoder().decode(value);
+        rest += utf8.push(value);
       }
+      rest += utf8.end();
       const last = JSON.parse(rest.trim().split("\n").at(-1)!);
       const view = api.commands().find((command) => command.id === first.command.id)!;
       check(`kill 15${slow ? " (slow)" : ""} ends the command as killed`,
