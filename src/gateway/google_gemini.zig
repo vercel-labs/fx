@@ -5,6 +5,7 @@ const secret = @import("../core/auth/secret.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const provider_set = @import("../core/gateway/provider_set.zig");
 const io_mod = @import("../core/shared/io.zig");
+const testing_event = @import("../core/shared/testing_event.zig");
 const testing_listener = @import("../core/shared/testing_listener.zig");
 const types = @import("../core/shared/types.zig");
 const gateway_client = @import("client.zig");
@@ -761,6 +762,8 @@ const TestResponseFixture = struct {
     server_open: bool = true,
     stopping: std.atomic.Value(bool) = .init(false),
     reached_stage: std.atomic.Value(bool) = .init(false),
+    stage_reached_event: std.Io.Event = .unset,
+    stop_event: std.Io.Event = .unset,
     failure: ?anyerror = null,
     captured: CapturedRequest = .{},
 
@@ -781,6 +784,7 @@ const TestResponseFixture = struct {
     fn stop(self: *@This()) void {
         if (!self.server_open) return;
         self.stopping.store(true, .seq_cst);
+        self.stop_event.set(io_mod.getIo());
         if (self.thread) |thread| {
             thread.join();
             self.thread = null;
@@ -829,6 +833,7 @@ const TestResponseFixture = struct {
                 try writer.interface.writeAll(sse_payload);
                 try writer.interface.flush();
                 self.reached_stage.store(true, .seq_cst);
+                self.stage_reached_event.set(io_mod.getIo());
                 return;
             },
             .stalled_sse => {
@@ -849,6 +854,7 @@ const TestResponseFixture = struct {
                 try writer.interface.writeAll(resp.body);
                 try writer.interface.flush();
                 self.reached_stage.store(true, .seq_cst);
+                self.stage_reached_event.set(io_mod.getIo());
                 return;
             },
             .error_body_splat => |body_bytes| {
@@ -859,14 +865,20 @@ const TestResponseFixture = struct {
                 try writer.interface.splatByteAll('e', body_bytes);
                 try writer.interface.flush();
                 self.reached_stage.store(true, .seq_cst);
+                self.stage_reached_event.set(io_mod.getIo());
                 return;
             },
         }
         self.reached_stage.store(true, .seq_cst);
+        self.stage_reached_event.set(io_mod.getIo());
         while (!self.stopping.load(.seq_cst)) {
-            var sleep_io: std.Io.Threaded = .init_single_threaded;
-            // A failed sleep only polls once more (FXC-1302).
-            sleep_io.io().sleep(.fromMilliseconds(5), .real) catch {};
+            self.stop_event.waitTimeout(io_mod.getIo(), .{ .duration = .{
+                .clock = .awake,
+                .raw = .fromSeconds(5),
+            } }) catch |err| switch (err) {
+                error.Timeout => break,
+                error.Canceled => break,
+            };
         }
     }
 };
@@ -1427,25 +1439,26 @@ test "Google Gemini cancel stops an open stream fast" {
 
     const Canceller = struct {
         flag: *std.atomic.Value(bool),
-        reached: *std.atomic.Value(bool),
+        event: *std.Io.Event,
+        reached: bool = false,
         fn run(self: *@This()) void {
-            while (!self.reached.load(.seq_cst)) {
-                var sleep_io: std.Io.Threaded = .init_single_threaded;
-                // A failed sleep only polls once more (FXC-1302).
-                sleep_io.io().sleep(.fromMilliseconds(2), .real) catch {};
-            }
+            self.reached = testing_event.setInTime(self.event);
             self.flag.store(true, .seq_cst);
         }
     };
-    var canceller: Canceller = .{ .flag = &server.state.cancelled, .reached = &server.fixture.reached_stage };
+    var canceller: Canceller = .{ .flag = &server.state.cancelled, .event = &server.fixture.stage_reached_event };
     const cancel_thread = try std.Thread.spawn(.{}, Canceller.run, .{&canceller});
-    defer cancel_thread.join();
+    var cancel_joined = false;
+    defer if (!cancel_joined) cancel_thread.join();
 
     const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
     const result = agent_stream_provider.stream(alloc, request);
     const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake)).raw.toMilliseconds();
     server.fixture.stop();
+    cancel_thread.join();
+    cancel_joined = true;
 
+    try std.testing.expect(canceller.reached);
     try std.testing.expectError(error.Cancelled, result);
     if (server.fixture.failure) |err| return err;
     try std.testing.expect(elapsed_ms < 2_000);

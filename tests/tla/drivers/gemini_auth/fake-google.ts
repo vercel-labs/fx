@@ -495,9 +495,12 @@ export type FakeGoogleWorld = ReturnType<typeof startFakeGoogleWorld>;
 export type SpawnedFx = {
   label: string;
   pid: number;
+  tracePath: string;
   kill: (signal?: NodeJS.Signals) => void;
   done: Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>;
 };
+
+let traceSeq = 0;
 
 export function spawnGoogleAsk(
   world: FakeGoogleWorld,
@@ -506,7 +509,14 @@ export function spawnGoogleAsk(
   extraEnv: Record<string, string> = {},
 ): SpawnedFx {
   if (!existsSync(bin)) throw new Error(`fx binary not found at ${bin}; run zig build first`);
-  const env = world.envFor(label, extraEnv);
+  traceSeq += 1;
+  const tracePath = extraEnv.FX_TRACE_LOG ?? join(world.home, `trace-${label}-${traceSeq}.log`);
+  if (!existsSync(tracePath)) writeFileSync(tracePath, "", { mode: 0o600 });
+  const env = world.envFor(label, {
+    FX_TRACE_LOG: tracePath,
+    FX_TRACE_SCOPES: "auth",
+    ...extraEnv,
+  });
   const child = spawn(
     bin,
     ["ask", "--provider", "google", "--model", MODEL, "--json", "--no-save", `GEMINI_AUTH_ASK_${label}`],
@@ -537,6 +547,7 @@ export function spawnGoogleAsk(
   return {
     label,
     pid: child.pid,
+    tracePath,
     kill: (signal = "SIGKILL") => {
       process.kill(child.pid!, signal);
     },
@@ -547,7 +558,14 @@ export function spawnGoogleAsk(
 export function spawnGoogleLogout(world: FakeGoogleWorld, bin: string, extraEnv: Record<string, string> = {}): SpawnedFx {
   if (!existsSync(bin)) throw new Error(`fx binary not found at ${bin}; run zig build first`);
   world.setLogoutPending(true);
-  const env = world.envFor("logout", extraEnv);
+  traceSeq += 1;
+  const tracePath = extraEnv.FX_TRACE_LOG ?? join(world.home, `trace-logout-${traceSeq}.log`);
+  if (!existsSync(tracePath)) writeFileSync(tracePath, "", { mode: 0o600 });
+  const env = world.envFor("logout", {
+    FX_TRACE_LOG: tracePath,
+    FX_TRACE_SCOPES: "auth",
+    ...extraEnv,
+  });
   const child = spawn(bin, ["logout", "google"], {
     env,
     cwd: worktree,
@@ -575,6 +593,7 @@ export function spawnGoogleLogout(world: FakeGoogleWorld, bin: string, extraEnv:
   return {
     label: "logout",
     pid: child.pid,
+    tracePath,
     kill: (signal = "SIGKILL") => {
       process.kill(child.pid!, signal);
     },
@@ -603,14 +622,6 @@ export function deferred<T = void>() {
     reject = rej;
   });
   return { promise, resolve, reject };
-}
-
-export async function waitUntil(what: string, condition: () => boolean, timeoutMs = 30_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!condition()) {
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
-    await Bun.sleep(10);
-  }
 }
 
 export function cleanupHome(home: string): void {

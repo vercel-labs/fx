@@ -8,8 +8,12 @@
 //! start (`tests/tla/mcp_host/StoreLockBudget.tla`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("io.zig");
 const debug_trace = @import("debug_trace.zig");
+
+/// Test-only signal set on `LockBusy` before sleeping in `acquire`.
+pub var test_busy_event: std.atomic.Value(?*std.Io.Event) = .init(null);
 
 /// How much longer than a step's bound a waiter gives the holder.
 pub const slack_ms: i64 = 2_000;
@@ -28,6 +32,7 @@ pub fn acquire(
     scope: []const u8,
     label: []const u8,
 ) !Taken {
+    var waited = false;
     while (true) {
         if (io_mod.acquireTimedAdvisoryLockWithOps(dir, name, 0, ops)) |advisory| {
             const now = io_mod.awakeMilliTimestamp();
@@ -35,11 +40,18 @@ pub fn acquire(
             debug_trace.logf(scope, "{s} lock taken stamp={d} started={d}", .{ label, now, started });
             return .{ .lock = advisory, .stamp_ms = now };
         } else |err| if (err != error.LockBusy) return err;
+        if (!waited) {
+            waited = true;
+            debug_trace.logf(scope, "{s} lock waiting started={d}", .{ label, started });
+        }
         const stamp = readStamp(dir, name);
         const now = io_mod.awakeMilliTimestamp();
         if (expired(stamp, started, now, wait_ms)) {
             debug_trace.logf(scope, "{s} lock given up stamp={?d} started={d} at={d}", .{ label, stamp, started, now });
             return error.LockBusy;
+        }
+        if (comptime builtin.is_test) {
+            if (test_busy_event.load(.acquire)) |ev| ev.set(io_mod.getIo());
         }
         io_mod.sleep(10 * std.time.ns_per_ms);
     }

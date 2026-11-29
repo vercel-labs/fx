@@ -1094,7 +1094,15 @@ test "Google session lock is held during reads and writes and serializes handles
             }
             const stamp = leased_lock.readStamp(&dir, lock_file_name) orelse return;
             self.stamps.append(testing.allocator, stamp) catch return;
-            io_mod.sleep(3 * std.time.ns_per_ms);
+            // Advance past `stamp`'s millisecond so the next restamp records a strictly greater value.
+            const deadline = std.Io.Clock.Timestamp.fromNow(testing.io, .{
+                .clock = .awake,
+                .raw = .fromMilliseconds(100),
+            });
+            while (io_mod.awakeMilliTimestamp() <= stamp) {
+                if (std.Io.Clock.Timestamp.now(testing.io, .awake).durationTo(deadline).raw.nanoseconds <= 0) break;
+                std.Thread.yield() catch {};
+            }
         }
 
         fn probeLoad(raw: ?*anyopaque, a: Allocator) KeychainError!?[]u8 {

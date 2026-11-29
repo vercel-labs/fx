@@ -337,6 +337,7 @@ pub const SignInRuntime = struct {
     const Self = @This();
 
     mutex: std.Io.Mutex = .init,
+    state_changed: std.Io.Condition = .init,
     thread: ?std.Thread = null,
     cancel_requested: std.atomic.Value(bool) = .init(false),
     state: SignInState = .idle,
@@ -456,7 +457,10 @@ pub const SignInRuntime = struct {
         self.cancel_requested.store(true, .seq_cst);
         self.mutex.lockUncancelable(io_mod.getIo());
         const cancelled = self.state == .polling;
-        if (cancelled) self.state = .cancelled;
+        if (cancelled) {
+            self.state = .cancelled;
+            self.state_changed.broadcast(io_mod.getIo());
+        }
         const thread = self.thread;
         self.thread = null;
         self.mutex.unlock(io_mod.getIo());
@@ -544,6 +548,30 @@ pub const SignInRuntime = struct {
             .cancelled => .cancelled,
             .idle, .polling => .none,
         };
+    }
+
+    pub fn waitTransitionForTest(self: *Self, alloc: Allocator, timeout_ms: u32) !SignInTransition {
+        const io = io_mod.getIo();
+        const deadline = std.Io.Clock.Timestamp.fromNow(io, .{
+            .clock = .awake,
+            .raw = .fromMilliseconds(timeout_ms),
+        });
+        while (true) {
+            const next = self.pollTransition(alloc);
+            if (next != .none) return next;
+            self.mutex.lockUncancelable(io);
+            const wait_err: ?anyerror = while (self.state == .polling) {
+                const now = std.Io.Clock.Timestamp.now(io, .awake);
+                const remaining = now.durationTo(deadline);
+                if (remaining.raw.nanoseconds <= 0) break error.TimedOut;
+                self.state_changed.waitTimeout(io, &self.mutex, .{ .duration = remaining }) catch |err| switch (err) {
+                    error.Timeout => break error.TimedOut,
+                    error.Canceled => break error.TimedOut,
+                };
+            } else null;
+            self.mutex.unlock(io);
+            if (wait_err) |err| return err;
+        }
     }
 
     /// Requests the device code for a flow started without one, through a
@@ -658,11 +686,13 @@ pub const SignInRuntime = struct {
             debug_trace.logf("auth", "sign-in session save failed err={s}", .{@errorName(err)});
             self.failure = signInPersistenceError(err);
             self.state = .failed;
+            self.state_changed.broadcast(io_mod.getIo());
             return;
         };
         if (completionAccessToken(&completion)) |access_token| self.saved_token_digest = tokenDigest(access_token);
         self.completion = completion.take();
         self.state = .succeeded;
+        self.state_changed.broadcast(io_mod.getIo());
     }
 
     fn publishFailure(self: *Self, err: anyerror) void {
@@ -678,10 +708,12 @@ pub const SignInRuntime = struct {
         }
         if (err == error.Cancelled) {
             self.state = .cancelled;
+            self.state_changed.broadcast(io_mod.getIo());
             return;
         }
         self.failure = err;
         self.state = .failed;
+        self.state_changed.broadcast(io_mod.getIo());
     }
 
     fn clearFlow(self: *Self, alloc: Allocator) void {
