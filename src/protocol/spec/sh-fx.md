@@ -410,7 +410,7 @@ The model leaves out these parts of this section: several clients, which `AcpSha
 
 ### Fork and rewind
 
-fx supports ACP's unstable [`session/fork`](https://agentclientprotocol.com/rfds/session-fork), and lists `sessionCapabilities.fork` in its `initialize` response. As ACP says, the request takes the options of `session/load`, its response gives the new session's id, and the new session is open on the calling connection. A fork copies the saved turns of the source session, and the source doesn't change. Neither a fork nor a rewind changes any file.
+fx supports ACP's unstable [`session/fork`](https://agentclientprotocol.com/rfds/session-fork), and lists `sessionCapabilities.fork` in its `initialize` response. As ACP says, the request takes the options of `session/load`, its response gives the new session's id, and the new session is open on the calling connection. A fork copies the saved turns of the source session, and the source's turns don't change. A fork or a rewind changes no workspace file. A fork can add a `closed` line to the source's session log: TUI `/fork` closes the source when it switches to the fork, as it does today.
 
 #### Fork before a prompt
 
@@ -449,11 +449,11 @@ After a rewind:
 - fx doesn't know a position that it gave before the rewind, so a catch-up from one replays the whole session, as "Catching up" says for a position fx doesn't know.
 - The session's list changes, so fx sends the hint that "List changes" defines.
 
-While a turn runs in the session, `session/fork` and `_sh.fx/session/rewind` both get `-32600`, and the client stops the turn first.
+While a turn runs in the session, `session/fork` and `_sh.fx/session/rewind` both get `-32600`, and the client stops the turn first. This differs from TUI `/fork`, which refuses with a notice until the current turn finishes, and from `fx session fork`, which copies the saved turns and has no check for a running turn.
 
 `tests/tla/acp/AcpForkRewind.tla` models these rules, and TLC checks that a fork holds exactly the source's turns before the prompt and leaves the source as it was, that a rewind leaves exactly those turns in place, and that a client of the session holds a history that was replaced only while the notice is on its way. Its `Today` configs show where fx breaks them now.
 
-The model leaves out these parts of this section: capability gating for `sh.fx/fork`, `sh.fx/rewind`, and `sh.fx/logPosition`, so every other client with the session open gets the notice; `sessionCapabilities.fork`; the `-32602` answer to a `messageId` that names no prompt, since the model names a prompt by its place; the `session/load` options of a fork, and the new session that is open on the calling connection; the list-change hint; and files, which neither a fork nor a rewind changes.
+The model leaves out these parts of this section: capability gating for `sh.fx/fork`, `sh.fx/rewind`, and `sh.fx/logPosition`, so every other client with the session open gets the notice; `sessionCapabilities.fork`; the `-32602` answer to a `messageId` that names no prompt, since the model names a prompt by its place; the `session/load` options of a fork, and the new session that is open on the calling connection; the list-change hint; and files: neither a fork nor a rewind changes a workspace file, and the `closed` line that a fork can add to the source's session log is not modeled.
 
 ## Names in use today
 
