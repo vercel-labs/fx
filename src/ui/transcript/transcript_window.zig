@@ -580,12 +580,136 @@ test "resume holds the log's last cycle and reprints it" {
     try testing.expect(!state.ctrlo.open and !state.turn_open and state.live.len == 0);
 }
 
+/// The path of the first `@import` call in `source` that does not import
+/// std, as written. Calls are read as scripts/zig_imports.py reads them: also
+/// one over several lines or with comments between its tokens, with its path
+/// decoded, and never an `@import` in a `//` comment, a `\\` line, or a
+/// string or char literal.
+fn firstImportOtherThanStd(source: []const u8) ?[]const u8 {
+    const builtin_name = "@import";
+    var at: usize = 0;
+    while (at < source.len) {
+        switch (source[at]) {
+            '/', '\\' => if (at + 1 < source.len and source[at + 1] == source[at]) {
+                at = std.mem.findScalarPos(u8, source, at, '\n') orelse source.len;
+                continue;
+            },
+            '"', '\'' => {
+                at = literalEnd(source, at).at;
+                continue;
+            },
+            '@' => if (std.mem.startsWith(u8, source[at..], builtin_name)) {
+                at += builtin_name.len;
+                const open = skipSpace(source, at);
+                if (open == source.len or source[open] != '(') continue;
+                const quote = skipSpace(source, open + 1);
+                if (quote == source.len or source[quote] != '"') continue;
+                const path = literalEnd(source, quote);
+                at = path.at;
+                // A path with no closing quote does not compile, and
+                // scripts/zig_imports.py lists no import for it.
+                if (!path.closed) continue;
+                const literal = source[quote..at];
+                if (!decodesToStd(literal)) return literal[1 .. literal.len - 1];
+                continue;
+            },
+            else => {},
+        }
+        at += 1;
+    }
+    return null;
+}
+
+const LiteralEnd = struct {
+    at: usize,
+    closed: bool,
+};
+
+/// Where the string or char literal that starts at `start` ends: just past its
+/// closing quote, or at the new line or the end of `source` that ends it when
+/// it has no closing quote, as Zig's tokenizer ends it.
+fn literalEnd(source: []const u8, start: usize) LiteralEnd {
+    const quote = source[start];
+    var at = start + 1;
+    while (at < source.len) : (at += 1) {
+        if (source[at] == '\n') return .{ .at = at, .closed = false };
+        if (source[at] == quote) return .{ .at = at + 1, .closed = true };
+        if (source[at] == '\\' and at + 1 < source.len and source[at + 1] != '\n') at += 1;
+    }
+    return .{ .at = source.len, .closed = false };
+}
+
+/// The index of the first byte at or after `start` that is neither space nor
+/// in a `//` comment, or `source.len`.
+fn skipSpace(source: []const u8, start: usize) usize {
+    var at = start;
+    while (at < source.len) {
+        switch (source[at]) {
+            ' ', '\t', '\r', '\n' => at += 1,
+            '/' => {
+                if (at + 1 == source.len or source[at + 1] != '/') return at;
+                at = std.mem.findScalarPos(u8, source, at, '\n') orelse source.len;
+            },
+            else => return at,
+        }
+    }
+    return at;
+}
+
+/// Whether the closed string literal `literal`, with its quotes, decodes to
+/// `std`.
+fn decodesToStd(literal: []const u8) bool {
+    var decoded: [3]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&decoded);
+    const result = std.zig.string_literal.parseWrite(&writer, literal) catch return false;
+    return result == .success and std.mem.eql(u8, writer.buffered(), "std");
+}
+
 test "the core imports only std" {
-    const source = @embedFile("transcript_window.zig");
-    var lines = std.mem.splitScalar(u8, source, '\n');
-    while (lines.next()) |line| {
-        const at = std.mem.find(u8, line, "@import(\"") orelse continue;
-        if (std.mem.find(u8, line, "@embedFile") != null) continue;
-        try testing.expect(std.mem.startsWith(u8, line[at..], "@import(\"std\")"));
+    try testing.expectEqual(@as(?[]const u8, null), firstImportOtherThanStd(@embedFile("transcript_window.zig")));
+}
+
+test "the import check reads a call over several lines and an escaped std" {
+    const over_lines = firstImportOtherThanStd("const other = @import(\n    \"other.zig\",\n);") orelse
+        return error.TestExpectedImport;
+    try testing.expectEqualStrings("other.zig", over_lines);
+    try testing.expectEqual(@as(?[]const u8, null), firstImportOtherThanStd("const also = @import(\"\\x73td\");"));
+}
+
+test "the import check skips an import text in a comment, a string, or a multiline string" {
+    const texts = [_][]const u8{
+        "// const other = @import(\"other.zig\");",
+        "const same = std.mem.eql(u8, \"@import(\", \"other.zig\");",
+        "const help =\n    \\\\@import(\"other.zig\")\n;",
+        "const quote = '\"'; const text = \"@import(\";",
+    };
+    for (texts) |text| {
+        try testing.expectEqual(@as(?[]const u8, null), firstImportOtherThanStd(text));
+    }
+}
+
+test "the import check reads an import path with no closing quote as no import, as scripts/zig_imports.py does" {
+    const texts = [_][]const u8{
+        "const other = @import(\"other.zig",
+        "const also = @import(\"std",
+        "const other = @import(\"other.zig\n);",
+        "const other = @import(\"a\\\"\nconst b = 1;",
+    };
+    for (texts) |text| {
+        try testing.expectEqual(@as(?[]const u8, null), firstImportOtherThanStd(text));
+    }
+    const next_line = firstImportOtherThanStd("const open = @import(\"open\nconst other = @import(\"other.zig\");") orelse
+        return error.TestExpectedImport;
+    try testing.expectEqualStrings("other.zig", next_line);
+}
+
+test "the import check ends a literal with no closing quote at its new line" {
+    const texts = [_][]const u8{
+        "const open = \"text\nconst other = @import(\"other.zig\");",
+        "const open = 'text\nconst other = @import(\"other.zig\");",
+    };
+    for (texts) |text| {
+        const next_line = firstImportOtherThanStd(text) orelse return error.TestExpectedImport;
+        try testing.expectEqualStrings("other.zig", next_line);
     }
 }

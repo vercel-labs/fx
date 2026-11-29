@@ -166,6 +166,31 @@ class BoundaryCheckTests(unittest.TestCase):
                 decoded = FORBIDDEN_ESCAPED[module].replace("\\x75", "u").replace("\\x2e", ".")
                 self.assert_refused(tree.check(module), message, f'src/core/{module}/plant.zig:1:@import("{decoded}")')
 
+    def test_an_agent_import_of_a_file_outside_src_is_read_on_its_own(self) -> None:
+        cases = {
+            "screen": ('const render = @import("../src/ui/render.zig");\n', 1),
+            "std": ('const std = @import("std");\n', 0),
+        }
+        for name, (holder, code) in cases.items():
+            with self.subTest(holder=name):
+                tree = self.tree(f"outside-src-{name}")
+                tree.write("tools/holder.zig", holder)
+                tree.write("src/core/agents/plant.zig", 'const holder = @import("../../../tools/holder.zig");\n')
+                result = tree.check("agents")
+                self.assertEqual(code, result.returncode, result.stderr)
+                if code:
+                    self.assertIn(
+                        "src/core/agents/plant.zig imports tools/holder.zig, which imports src/ui or main.zig", result.stderr
+                    )
+
+    def test_an_agent_import_of_a_file_outside_the_repository_stops_the_check(self) -> None:
+        tree = self.tree("outside-repository")
+        (self.root / "outside.zig").write_text('const std = @import("std");\n', encoding="utf-8")
+        tree.write("src/core/agents/plant.zig", 'const outside = @import("../../../../outside.zig");\n')
+        result = tree.check("agents")
+        self.assertEqual(2, result.returncode, result.stderr)
+        self.assertIn("outside.zig: names a file or folder outside the tree", result.stderr)
+
     def test_the_agents_check_reads_the_import_list_once(self) -> None:
         tree = self.tree("once")
         names = ("one", "two", "three")
@@ -276,6 +301,8 @@ class ZigImportsTests(unittest.TestCase):
             "../outside/sub/secret.zig": "../outside/sub/secret.zig: names a file or folder outside the tree",
             outside_file: f"{outside_file}: names a file or folder outside the tree",
             "src/a.zig/..": "src/a.zig/..: src/a.zig is not a folder",
+            "src/a.zig/": "src/a.zig/: src/a.zig is not a folder",
+            "src/a.zig/.": "src/a.zig/.: src/a.zig is not a folder",
             ".": ".: names no file or folder in the tree",
         }
         for path, message in cases.items():
@@ -290,6 +317,34 @@ class ZigImportsTests(unittest.TestCase):
                 result = list_imports(work, path)
                 self.assertEqual(0, result.returncode, result.stderr)
                 self.assertEqual('src/a.zig:1:@import("std")\n', result.stdout)
+
+    def test_a_folder_it_cannot_read_stops_it_with_exit_2(self) -> None:
+        self.write("src/a.zig", 'const std = @import("std");\n')
+        self.write("src/noaccess/hidden.zig", 'const x = @import("x.zig");\n')
+        noaccess = self.root / "src/noaccess"
+        noaccess.chmod(0)
+        try:
+            self.assert_unreadable_folder_stops_both(noaccess)
+        finally:
+            noaccess.chmod(0o755)
+
+    def assert_unreadable_folder_stops_both(self, noaccess: pathlib.Path) -> None:
+        try:
+            os.listdir(noaccess)
+            self.skipTest("this process reads a folder of mode 000 (root, or CAP_DAC_OVERRIDE)")
+        except PermissionError:
+            pass
+        listed = list_imports(self.root, "src")
+        self.assertEqual(2, listed.returncode, listed.stdout)
+        self.assertEqual("", listed.stdout)
+        self.assertIn("src/noaccess: Permission denied", listed.stderr)
+        graph = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts" / "import_graph.py"), str(self.root)],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(2, graph.returncode, graph.stdout[:200])
+        self.assertEqual("", graph.stdout)
+        self.assertIn("src/noaccess: Permission denied", graph.stderr)
 
     def test_refuses_what_it_cannot_read_or_show(self) -> None:
         self.write("src/outside/real.zig", "")

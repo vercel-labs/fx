@@ -26,13 +26,13 @@
 // Settings: FX_TRANSCRIPT_WINDOW_SEED (default 20261030),
 // FX_TRANSCRIPT_WINDOW_TRACES (random traces per session kind, default 200),
 // FX_TLA_OUT (where the report goes).
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { REPO_ROOT, outDir, writeJson } from "../lib/tlc.ts";
 import { binaryToSpec } from "./binary-to-spec.ts";
 import { codeToSpec } from "./code-to-spec.ts";
 import { CORE_SOURCE, PINNED_TLC_VERSION, buildHarness, checkTlc, configConstants, pinnedToolchain, specFiles, type Config } from "./lib.ts";
 import { coreMutations, specMutations } from "./mutations.ts";
+import { impurities } from "./purity.ts";
 import { specToCode } from "./spec-to-code.ts";
 import { checkTraceability } from "./traceability.ts";
 
@@ -49,9 +49,6 @@ function stage(name: string, ok: boolean, summary: string) {
   console.log(`${ok ? "PASS" : "FAIL"} ${name}: ${summary}`);
   if (!ok) failures.push(name);
 }
-
-/// Everything the core may not do, by the text that would do it.
-const IMPURE = [/@import\("(?!std")/, /std\.time/, /std\.Io/, /std\.fs/, /std\.process/, /std\.posix/, /std\.os/, /std\.Thread/, /@cImport/, /std\.crypto\.random/, /^var /m];
 
 function sweepConfig(cfg: string): { config: Config; none: number } {
   const constants = configConstants(specFiles()[`${cfg}.cfg`]!);
@@ -85,9 +82,7 @@ try {
   }
   console.log(`  model and graphs: ${elapsed(at)}`);
 
-  const core = readFileSync(CORE_SOURCE, "utf8");
-  const code = core.slice(0, core.indexOf("// Tests"));
-  const impure = IMPURE.filter((pattern) => pattern.test(code)).map(String);
+  const impure = impurities(CORE_SOURCE);
   stage("pure-core-imports", impure.length === 0, impure.length ? `found ${impure.join(", ")}` : "imports only std; no clock, I/O, threads, or globals");
 
   const tests = Bun.spawnSync(["zig", "test", CORE_SOURCE, "--cache-dir", join(REPO_ROOT, ".zig-cache")], { cwd: REPO_ROOT, stdout: "pipe", stderr: "pipe" });

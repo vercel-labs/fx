@@ -24,9 +24,9 @@ Each path is relative to the current folder and stays in it, and each of its
 components is checked before anything under it is read. The list exits 2 and
 names the path when a path is empty, does not exist, leaves the current
 folder, has a symlink in it, or is not a regular file or folder, when a folder
-holds a symlink or a .zig name that is not a regular file, or when a file
-holds an import path with a quote, a backslash, or a control character, which
-a line cannot show.
+holds a symlink, a .zig name that is not a regular file, or a folder it cannot
+read, or when a file holds an import path with a quote, a backslash, or a
+control character, which a line cannot show.
 
 Usage:
   python3 scripts/zig_imports.py [--edges] <path>...

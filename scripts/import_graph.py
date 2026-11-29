@@ -260,13 +260,18 @@ def checked_path(repo_root: pathlib.Path, path: str) -> tuple[str, int]:
             raise TreeError(f"{path}: {prefix} is not a folder")
     if not kept:
         raise TreeError(f"{path}: names no file or folder in the tree")
+    # A trailing / or /. names a folder, so a file there is refused, as POSIX
+    # refuses it with ENOTDIR.
+    if path.split("/")[-1] in ("", ".") and not stat.S_ISDIR(mode):
+        raise TreeError(f"{path}: {'/'.join(kept)} is not a folder")
     return "/".join(kept), mode
 
 
 def zig_files(repo_root: pathlib.Path, top: str = "src") -> list[str]:
     """Every .zig file in the folder `top` of `repo_root`, by its path from
     `repo_root`. Raises TreeError for a symlink, or a .zig name that is not a
-    regular file, in it or on the way to it."""
+    regular file, in it or on the way to it, and for a folder in it that it
+    cannot read."""
     # os.walk follows its own top even with followlinks=False, so every
     # component of top is checked before the walk starts.
     top, mode = checked_path(repo_root, top)
@@ -274,7 +279,12 @@ def zig_files(repo_root: pathlib.Path, top: str = "src") -> list[str]:
         raise TreeError(f"{top}: not a folder")
     found: list[str] = []
     refused: list[str] = []
-    for folder, folders, names in os.walk(repo_root / top):
+
+    def unreadable(error: OSError) -> None:
+        name = os.path.relpath(error.filename, repo_root) if error.filename else top
+        raise TreeError(f"{name}: {error.strerror}")
+
+    for folder, folders, names in os.walk(repo_root / top, onerror=unreadable):
         relative = pathlib.Path(folder).relative_to(repo_root).as_posix()
         refused.extend(f"{relative}/{name}" for name in folders if os.path.islink(os.path.join(folder, name)))
         for name in names:
