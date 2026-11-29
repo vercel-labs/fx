@@ -124,9 +124,9 @@ export async function runTlc(
 /// progress line during the run too, and a count of a thousand or more has
 /// commas, so the last match is read with its commas removed.
 export function distinctStatesOf(output: string): number | null {
-  const counts = [...output.matchAll(/([\d,]+) distinct states found/g)];
+  const counts = [...output.matchAll(/(\d+(?:,\d+)*) distinct states found/g)];
   const last = counts.at(-1)?.[1];
-  return last ? Number(last.replaceAll(",", "")) : null;
+  return last === undefined ? null : Number(last.replaceAll(",", ""));
 }
 
 export function writeJson(path: string, value: unknown) {
