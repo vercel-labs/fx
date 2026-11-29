@@ -2466,10 +2466,16 @@ const Session = struct {
         if (failSignalStageForTest("outside_group")) {
             descendants_delivery.incomplete = true;
         }
+        // A process the scan could not read is never signalled. Only the trace
+        // says so: it does not change the result of the signal.
         debug_trace.logf(
             "terminal_host",
             "session signal reached outside-group descendants id={s} count={d} incomplete={any}",
-            .{ self.id, descendants_delivery.delivered, descendants_delivery.incomplete },
+            .{
+                self.id,
+                descendants_delivery.delivered,
+                descendants_delivery.incomplete or descendants.scan_incomplete,
+            },
         );
         return terminalSignalCompleted(
             descendants_delivery,
@@ -3679,6 +3685,16 @@ test "terminal signaling accepts a process group that exited during descendant d
         .{ .delivered = 1, .incomplete = true },
         .missing,
     ));
+}
+
+test "a terminal signal whose scan skipped an unreadable process still completes" {
+    var tracker = try process_tree.Tracker.init(std.testing.allocator);
+    defer tracker.deinit();
+    tracker.scan_incomplete = true;
+
+    const delivery = tracker.signalOutsideProcessGroupChecked(std.posix.SIG.TERM, 1);
+
+    try std.testing.expect(terminalSignalCompleted(delivery, .delivered));
 }
 
 /// Whether `raw`, the value of `FX_TEST_TERMINAL_FAIL_CANCELLATION_OPEN`,
