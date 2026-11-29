@@ -1292,6 +1292,30 @@ fn fail(arena: Allocator, failure: *?[]const u8, comptime fmt: []const u8, args:
 }
 
 const testing = std.testing;
+const testing_deadline = @import("../shared/testing_deadline.zig");
+
+test "a pipe named profile.json is found without being opened, so it cannot block a scan" {
+    const fifo_c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "agents/pipe-prof");
+    const agents = try io_mod.dirRealpathAlloc(arena, tmp.dir, "agents");
+    const pipe = try std.Io.Dir.path.join(arena, &.{ agents, "pipe-prof", settings_file_name });
+    const pipe_z = try arena.allocSentinel(u8, pipe.len, 0);
+    @memcpy(pipe_z, pipe);
+    try testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(pipe_z, 0o600));
+
+    // Opening the pipe would wait for a writer that never comes. The deadline
+    // turns that hang into a failure.
+    const found = (try testing_deadline.callWithin(anyerror!bool, hasProfileSettings, .{ arena, agents, "pipe-prof" })) orelse
+        return error.ScanBlockedOnPipe;
+    try testing.expect(try found);
+}
 
 fn testParse(arena: Allocator, source: Source, json: []const u8, prompt: []const u8) !Profile {
     var failure: ?[]const u8 = null;
