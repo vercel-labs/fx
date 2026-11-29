@@ -128,6 +128,8 @@ createFxAgent({ durability: local({ dir: ".fx/sessions" }) });
 createFxAgent({ durability: memory() }); // nothing outlives the process
 ```
 
+`local()` keeps each line of a session's stream in a file of its own. An open `session.stream()` reader checks all of them every 100 ms, and each prompt reads them once, so a session with tens of thousands of lines costs CPU while it sits idle and takes longer to accept a prompt. For long sessions, such as one session per chat in a chat app, keep sessions in a database-backed World with `world()`, as [Your own store](#your-own-store) describes.
+
 On `local()`, `vercel()` and `world()`, a session id is a Workflow run id, `wrun_` followed by letters and digits. Take it from `turn.accepted` or `await agent.newSessionId()` instead of making one up. On `memory()`, any 1 to 128 letters, digits, `.`, `_` or `-` work.
 
 The `maxDurationMs`, `pollMs` and `leaseMs` options take at most 2147483647 milliseconds, the longest a JavaScript timer waits, which is about 24.8 days. Earlier versions accepted a longer value, which now throws a `TypeError`. To run without a time limit, leave `maxDurationMs` out.
@@ -464,7 +466,7 @@ const agent = createFxAgent({
 
 MCP events include the configured server, original remote tool name, and owning fx call ID. `mcp.request.data.requestIdKind` distinguishes a native JSON-RPC ID, an MCP engine handle, and an explicitly propagated host correlation token. Hooks don't change remote MCP requests by default: the host adapter emits `mcp.start` and `mcp.end` without adding metadata or emitting a request ID. Opt in with `createMcpAdapter(client, { propagateCorrelation: true })` to send an opaque UUID as `_meta["libfx/correlationId"]` and record it in `mcp.request`. It contains no internal execution/call IDs and doesn't request progress notifications. Give the adapter a `serverName` for a stable local identity; otherwise it uses the client's reported server name when available. Native resource/prompt operations also report their server and action.
 
-`mcp.end.status` uses `success`, `failure`, `cancelled`, `input_required`, `unavailable`, or `unknown`. Native tool/protocol failures map to `failure`; `unavailable` means no operation result was available, and `unknown` means observation couldn't classify a returned host result.
+`mcp.end.status` uses `success`, `failure`, `cancelled`, `input_required`, `unavailable`, or `unknown`. `input_required` is deprecated: fx no longer sends it, because its engine answers an `input_required` round itself, and the value stays in the type only so that existing checks still compile. Native tool/protocol failures map to `failure`; `unavailable` means no operation result was available, and `unknown` means observation couldn't classify a returned host result.
 
 Host tools receive `context.observation` when hooks are enabled. Wrap host-owned approvals or questions with `observation.wait(request, effect)`; the effect still owns the decision, response, cancellation, and error. For a host-created child engine, pass `hooks: context.observation.childHooks()` to retain the parent tool relationship. These helpers are optional, and neither requires a tracing library. Native review, vision, title, and compaction calls use the model event family with an explicit purpose; tool-owned model calls include `parentCallId`.
 

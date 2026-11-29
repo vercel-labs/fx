@@ -17,6 +17,8 @@ pub const mrtr = @import("protocol/mrtr.zig");
 /// Subscriptions: the listen request and what comes back on it.
 pub const subscriptions = @import("protocol/subscriptions.zig");
 pub const elicitation = @import("protocol/elicitation.zig");
+/// The one rule for the URL of an elicitation, which the host shares (`protocol/elicitation_url.zig`).
+pub const elicitation_url = @import("protocol/elicitation_url.zig");
 
 /// OAuth: discovery and the authorization code flow (pure), and the
 /// client `server` uses for one HTTP server.
@@ -76,6 +78,7 @@ test {
     _ = mrtr;
     _ = subscriptions;
     _ = elicitation;
+    _ = elicitation_url;
     _ = auth.discovery;
     _ = auth.oauth;
     _ = auth.client;

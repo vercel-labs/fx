@@ -11,6 +11,7 @@ const ui_render = @import("../render.zig");
 const code_highlight = @import("../../core/agent/presentation/code_highlight.zig");
 const code_highlight_languages = @import("../../core/agent/presentation/code_highlight_languages.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const json_decode = @import("../../core/shared/json_decode.zig");
 const json_depth = @import("../../core/shared/json_depth.zig");
 const command_lex = @import("../../core/shell_command/command_lex.zig");
 const tooling_presentation = @import("../../core/tooling/tool_presentation.zig");
@@ -1305,7 +1306,7 @@ fn objectField(scratch: std.mem.Allocator, json: []const u8, start: usize, key: 
         const name = if (findByte(raw_name, '\\') == null)
             raw_name[1 .. raw_name.len - 1]
         else
-            try std.json.parseFromSliceLeaky([]const u8, scratch, raw_name, .{});
+            try json_decode.parseFromSliceLeaky([]const u8, scratch, raw_name, .{});
         index = skipJsonSpace(json, name_end);
         if (index >= json.len or json[index] != ':') return error.SyntaxError;
         index = skipJsonSpace(json, index + 1);
@@ -1352,7 +1353,7 @@ fn fieldValue(scratch: std.mem.Allocator, json: []const u8, start: usize) !JsonF
         '"' => .{ .string = if (findByte(raw, '\\') == null)
             raw[1 .. raw.len - 1]
         else
-            try std.json.parseFromSliceLeaky([]const u8, scratch, raw, .{}) },
+            try json_decode.parseFromSliceLeaky([]const u8, scratch, raw, .{}) },
         '-', '0'...'9' => .{ .integer = std.fmt.parseInt(i64, raw, 10) catch return .other },
         '[' => .{ .array = raw },
         else => if (std.mem.eql(u8, raw, "null")) .null_value else .other,
@@ -1445,7 +1446,7 @@ fn subagentTarget(scratch: std.mem.Allocator, record: *const ToolDetailRecord) S
         .null_value => {},
         .array => |raw| {
             if (json_depth.exceeds(raw)) return .unknown;
-            const parsed = std.json.parseFromSliceLeaky([]const []const u8, scratch, raw, .{}) catch return .unknown;
+            const parsed = json_decode.parseFromSliceLeaky([]const []const u8, scratch, raw, .{}) catch return .unknown;
             if (parsed.len == 0) return .unknown;
             for (parsed) |name| if (name.len == 0) return .unknown;
             return .{ .many = parsed };
@@ -2460,6 +2461,9 @@ const StoryRowKind = enum {
     /// Every call of the same MCP tool in the group, wherever it is: one row
     /// that counts them.
     mcp,
+    /// Reads of records compaction saved, one right after the other: one row
+    /// that counts them (`reopenedRowPhrase`).
+    reopened,
 };
 
 const StoryIdentity = struct {
@@ -3462,22 +3466,109 @@ fn savedOutputRowTarget(scratch: std.mem.Allocator, identity: StoryIdentity) ![]
 /// A read of saved output in its finished row's words from the moment its
 /// arguments arrive: its verb for whether it still runs, then what it reads,
 /// with the source by its short name, such as "Searching github.com output
-/// for "npx"", "Read more output from SKILL.md", "Opened tool call T5", or
-/// "Cancelled github.com output for "npx"". Core's row names the call's
-/// handle while the call streams in, and says "earlier" before a record,
-/// which the compact row leaves out. Null for any other row.
+/// for "npx"", "Read more output from SKILL.md", or "Cancelled github.com
+/// output for "npx"". Core's row names the call's handle while the call
+/// streams in. A reopened record's row says what its saved call did
+/// (`reopenedRowPhrase`). Null for any other row.
 fn savedReadRowPhrase(scratch: std.mem.Allocator, row: *const StoryRow) !?[]const u8 {
     const record = row.detail orelse return null;
+    if (try reopenedRowPhrase(scratch, row)) |phrase| return phrase;
     const words = try savedReadWords(scratch, record) orelse return null;
     const target = switch (row.identity.kind) {
         .more_output, .output_search => try savedOutputRowTarget(scratch, row.identity),
-        .single => if (row.identity.key.len > 0)
-            row.identity.key
-        else
-            try read_tool_result_presentation.openedRecordName(scratch, record.arguments_json.?) orelse words.target,
+        .single => if (row.identity.key.len > 0) row.identity.key else words.target,
         else => return null,
     };
     return try std.mem.concat(scratch, u8, &.{ words.verb, " ", target });
+}
+
+/// A call that reopens a record compaction saved, by its ID, a search of it,
+/// or a later page, and the record's ID, such as "T51".
+const ReopenedCall = struct { phrase: []const u8, id: []const u8 };
+
+/// A reopened record as its row names it while no saved call does.
+fn reopenedRecordNoun(kind: read_tool_result_presentation.OpenedRecordId.Kind) []const u8 {
+    return switch (kind) {
+        .tool_call => "an earlier tool call",
+        .turn => "an earlier turn",
+        .compaction => "an earlier summary",
+    };
+}
+
+/// What a saved call did, from the record a later call reopened (D105), in
+/// the short forms its own row uses: "read of client.rs", "search for
+/// "ws.ping"", or "run of git log". Null when the target names nothing a row
+/// can show, such as a path with no file name. Terminal-safe.
+fn reopenedCallWords(scratch: std.mem.Allocator, saved: types.OpenedRecord) !?[]const u8 {
+    const target = saved.target;
+    return switch (saved.kind) {
+        .read => try reopenedFileWords(scratch, "read of ", target),
+        .edit => try reopenedFileWords(scratch, "edit of ", target),
+        .write => try reopenedFileWords(scratch, "write of ", target),
+        .search => try std.mem.concat(scratch, u8, &.{
+            "search for ",
+            try rowQuotedQuery(scratch, try std.mem.concat(scratch, u8, &.{ "\"", try terminalSafeText(scratch, target), "\"" })),
+        }),
+        .run => try std.mem.concat(scratch, u8, &.{ "run of ", try shortCommand(scratch, target) orelse try terminalSafeText(scratch, target) }),
+        .fetch => try std.mem.concat(scratch, u8, &.{ "fetch of ", try fetchTargetText(scratch, target) }),
+        .mcp => try std.mem.concat(scratch, u8, &.{ "use of ", try mcpToolWords(scratch, target, "") orelse unnamed_mcp_tool }),
+    };
+}
+
+/// "read of client.rs": what a saved call did to a file, by the file's name.
+/// Null for a path with no file name.
+fn reopenedFileWords(scratch: std.mem.Allocator, action: []const u8, path: []const u8) !?[]const u8 {
+    const name = pathFileName(path) orelse return null;
+    return try std.mem.concat(scratch, u8, &.{ action, try terminalSafeText(scratch, name) });
+}
+
+/// A `read_tool_result` call that reopens a saved record, in its own row's
+/// words: "Reopened earlier read of client.rs" when core named the saved
+/// call, else "Reopened an earlier tool call", "an earlier turn", or "an
+/// earlier summary"; "Reopening …" while it runs, "Couldn't reopen …" when it
+/// failed, and "Cancelled reopening …". Only Ctrl+O names the record's ID.
+/// Null for any other call, and for one denied or held, whose row core words.
+fn reopenedCall(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?ReopenedCall {
+    if (!std.mem.eql(u8, record.tool_name, "read_tool_result")) return null;
+    const opened = try read_tool_result_presentation.openedRecordId(scratch, record.arguments_json orelse return null) orelse return null;
+    const noun = reopenedRecordNoun(opened.kind);
+    const phrase = if (storyCallFailed(record))
+        try std.mem.concat(scratch, u8, &.{ "Couldn't reopen ", noun })
+    else if (record.outcome) |outcome| switch (outcome) {
+        .completed => named: {
+            if (opened.kind == .tool_call) if (record.opened_record) |saved| if (try reopenedCallWords(scratch, saved)) |words| {
+                break :named try std.mem.concat(scratch, u8, &.{ "Reopened earlier ", words });
+            };
+            break :named try std.mem.concat(scratch, u8, &.{ "Reopened ", noun });
+        },
+        .cancelled => try std.mem.concat(scratch, u8, &.{ cancelled_label, " reopening ", noun }),
+        else => return null,
+    } else try std.mem.concat(scratch, u8, &.{ "Reopening ", noun });
+    return .{ .phrase = phrase, .id = opened.id };
+}
+
+/// A reopened record's row: its call's words (`reopenedCall`), or for reads
+/// of records next to each other, which share one row, how many there are.
+/// Null for any other row.
+fn reopenedRowPhrase(scratch: std.mem.Allocator, row: *const StoryRow) !?[]const u8 {
+    const record = row.detail orelse return null;
+    if (row.identity.kind == .reopened and row.count > 1) {
+        if (record.outcome == null) return try countNote(scratch, "Re-reading ", row.count, " earlier results");
+        return try countNote(scratch, "Re-read ", row.count, " earlier results from before compaction");
+    }
+    return if (try reopenedCall(scratch, record)) |call| call.phrase else null;
+}
+
+/// Reads of records compaction saved share one row with the read right
+/// before them when it reads one too, so a run of them shows as one row
+/// (`reopenedRowPhrase`). One that failed, was denied, or was cancelled keeps
+/// its own row, so what happened to it shows.
+fn reopenedRecordIdentity(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord, identity: StoryIdentity) !StoryIdentity {
+    const record = detail orelse return identity;
+    if (!std.mem.eql(u8, record.tool_name, "read_tool_result") or storyCallFailed(detail)) return identity;
+    if (record.outcome) |outcome| if (outcome != .completed) return identity;
+    _ = try read_tool_result_presentation.openedRecordId(scratch, record.arguments_json orelse return identity) orelse return identity;
+    return .{ .kind = .reopened };
 }
 
 /// A web page an earlier turn fetched and saved behind a handle, which the
@@ -3712,8 +3803,9 @@ test "a look into saved output has its finished row's words and name from the mo
         .{ .phrase = "● Reading " ++ replay ++ "\n", .arguments = "{\"handle\":\"" ++ replay ++ "\",\"query\":\"FUZZ_\"}", .outcome = null, .row = "● Searching command output for \"FUZZ_\"" },
         .{ .phrase = "● Searching command output for \"FUZZ_\"\n", .arguments = "{\"handle\":\"" ++ replay ++ "\",\"query\":\"FUZZ_\"}", .outcome = null, .row = "● Searching command output for \"FUZZ_\"" },
         .{ .phrase = "● Searched command output for \"FUZZ_\"\n", .arguments = "{\"handle\":\"" ++ replay ++ "\",\"query\":\"FUZZ_\"}", .outcome = .completed, .row = "● Searched command output for \"FUZZ_\"" },
-        .{ .phrase = "● Reading T5\n", .arguments = "{\"handle\":\"T5\"}", .outcome = null, .row = "● Opening tool call T5" },
-        .{ .phrase = "● Opened earlier tool call T5\n", .arguments = "{\"handle\":\"T5\"}", .outcome = .completed, .row = "● Opened tool call T5" },
+        // A record with no saved call's name says what the record is.
+        .{ .phrase = "● Reading T5\n", .arguments = "{\"handle\":\"T5\"}", .outcome = null, .row = "● Reopening an earlier tool call" },
+        .{ .phrase = "● Opened earlier tool call T5\n", .arguments = "{\"handle\":\"T5\"}", .outcome = .completed, .row = "● Reopened an earlier tool call" },
         .{ .phrase = "● Reading result-14acc.txt\n", .arguments = "{\"handle\":\"result-14acc.txt\",\"start_byte\":4096}", .outcome = null, .row = "● Reading more output from github.com" },
     };
     for (cases) |case| {
@@ -3756,7 +3848,7 @@ test "a cancelled look into saved output names what it read as its running row d
     const Case = struct { handle: []const u8, arguments: []const u8, row: []const u8 };
     const cases = [_]Case{
         .{ .handle = "result-14acc.txt", .arguments = "{\"handle\":\"result-14acc.txt\",\"start_byte\":4096}", .row = "Cancelled more output from github.com" },
-        .{ .handle = "T5", .arguments = "{\"handle\":\"T5\"}", .row = "Cancelled tool call T5" },
+        .{ .handle = "T5", .arguments = "{\"handle\":\"T5\"}", .row = "Cancelled reopening an earlier tool call" },
     };
     for (cases) |case| {
         const phrase = try std.mem.concat(alloc, u8, &.{ "▪ Cancelled ", case.handle, cancellation_follow_up });
@@ -3775,6 +3867,298 @@ test "a cancelled look into saved output names what it read as its running row d
         defer alloc.free(notice);
         try std.testing.expect(std.mem.startsWith(u8, std.mem.trimStart(u8, row, "\n"), header));
         try std.testing.expect(std.mem.find(u8, row, notice) != null);
+    }
+}
+
+/// A `read_tool_result` call that reopens a record, with what core read of
+/// the saved call when it completed (D105).
+fn reopenForTest(entry_id: u32, arguments: []const u8, outcome: ?types.ToolOutcomeKind, saved: ?types.OpenedRecord) ToolDetailRecord {
+    return .{ .entry_id = entry_id, .tool_name = @constCast("read_tool_result"), .activity_kind = .read, .arguments_json = @constCast(arguments), .outcome = outcome, .opened_record = saved };
+}
+
+fn reopenEntryForTest(id: u32, status: []const u8) TranscriptEntry {
+    return .{ .raw_bytes = .{ .id = id, .bytes = status, .class = .tool_status } };
+}
+
+test "reads of saved calls next to each other share one row, and each names what its saved call did" {
+    const alloc = std.testing.allocator;
+    // From a session that compacted: the model reopened two saved calls at
+    // once, which rows used to show as "Opened tool call T2270" and
+    // "Opened tool call T2271".
+    const entries = [_]TranscriptEntry{
+        reopenEntryForTest(1, "● Opened earlier tool call T2270\n"),
+        reopenEntryForTest(2, "● Opened earlier tool call T2271\n"),
+    };
+    var details = [_]ToolDetailRecord{
+        reopenForTest(1, "{\"handle\":\"T2270\"}", .completed, .{ .kind = .read, .target = "src/client.rs" }),
+        reopenForTest(2, "{\"handle\":\"T2271\"}", .completed, .{ .kind = .search, .target = "ws.ping" }),
+    };
+    const text = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("● Re-read 2 earlier results from before compaction", std.mem.trim(u8, text, "\n"));
+
+    // Ctrl+O names each call, then its record.
+    var projection = try buildExpandedStyledInterruptible(alloc, &entries, &details, 120, null);
+    defer projection.deinit(alloc);
+    try std.testing.expectEqualStrings("● Reopened earlier read of client.rs (T2270)", projection.entry_actions.items[0].override.bytes);
+    try std.testing.expectEqualStrings("● Reopened earlier search for \"ws.ping\" (T2271)", projection.entry_actions.items[1].override.bytes);
+
+    // Each alone keeps a row that names its saved call.
+    for (entries, details, [_][]const u8{ "● Reopened earlier read of client.rs", "● Reopened earlier search for \"ws.ping\"" }) |entry, detail, row| {
+        const one = try groupTextForTest(alloc, &[_]TranscriptEntry{entry}, &[_]ToolDetailRecord{detail});
+        defer alloc.free(one);
+        try std.testing.expectEqualStrings(row, std.mem.trim(u8, one, "\n"));
+    }
+
+    // While the newer one still runs, the row says so.
+    const running_entries = [_]TranscriptEntry{ entries[0], reopenEntryForTest(2, "● Opening earlier tool call T2271\n") };
+    details[1].outcome = null;
+    details[1].opened_record = null;
+    const running = try groupTextForTest(alloc, &running_entries, &details);
+    defer alloc.free(running);
+    try std.testing.expectEqualStrings("● Re-reading 2 earlier results", std.mem.trim(u8, running, "\n"));
+}
+
+test "reads of saved calls apart keep their own rows, and a failed one keeps its own" {
+    const alloc = std.testing.allocator;
+    const read = [_]TranscriptEntry{reopenEntryForTest(2, "● Read notes.md\n")};
+    const read_detail = ToolDetailRecord{ .entry_id = 2, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"notes.md\"}"), .outcome = .completed };
+    const entries = [_]TranscriptEntry{
+        reopenEntryForTest(1, "● Opened earlier tool call T51\n"),
+        read[0],
+        reopenEntryForTest(3, "● Opened earlier tool call T51\n"),
+        reopenEntryForTest(4, "● Failed earlier tool call T52: read_tool_result failed for handle compacted-T52.txt: ResultHandleNotFound\n"),
+        reopenEntryForTest(5, "● Opened earlier turn M3\n"),
+    };
+    const saved: types.OpenedRecord = .{ .kind = .read, .target = "src/client.rs" };
+    const details = [_]ToolDetailRecord{
+        reopenForTest(1, "{\"handle\":\"T51\"}", .completed, saved),
+        read_detail,
+        reopenForTest(3, "{\"handle\":\"T51\"}", .completed, saved),
+        reopenForTest(4, "{\"handle\":\"T52\"}", .failed, null),
+        reopenForTest(5, "{\"handle\":\"M3\"}", .completed, null),
+    };
+    const text = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(text);
+    // The same saved call twice, apart, is two rows; the failed read breaks
+    // the run, so the turn after it has its own row too.
+    const rows = std.mem.trim(u8, text, "\n");
+    for ([_][]const u8{
+        "├ Reopened earlier read of client.rs\n",
+        "├ Read notes.md\n",
+        "├ Reopened earlier read of client.rs\n",
+        "├ Couldn't reopen an earlier tool call\n",
+        "└ Reopened an earlier turn",
+    }) |row| try std.testing.expect(std.mem.find(u8, rows, row) != null);
+    try std.testing.expect(std.mem.find(u8, rows, "T5") == null);
+    try std.testing.expect(std.mem.find(u8, rows, "M3") == null);
+}
+
+test "a reopened record's row names its saved call in its own row's words, and Ctrl+O adds the record's ID" {
+    const alloc = std.testing.allocator;
+    const Case = struct { arguments: []const u8, outcome: ?types.ToolOutcomeKind, saved: ?types.OpenedRecord = null, row: []const u8, id: []const u8 };
+    const cases = [_]Case{
+        .{ .arguments = "{\"handle\":\"T51\"}", .outcome = .completed, .saved = .{ .kind = .read, .target = "src/client.rs" }, .row = "Reopened earlier read of client.rs", .id = "T51" },
+        // By a search of the record and by a later page, the same.
+        .{ .arguments = "{\"handle\":\"t7\",\"query\":\"ping\"}", .outcome = .completed, .saved = .{ .kind = .search, .target = "ws.ping" }, .row = "Reopened earlier search for \"ws.ping\"", .id = "T7" },
+        .{ .arguments = "{\"request\":{\"handle\":\"T9\",\"start_byte\":4097}}", .outcome = .completed, .saved = .{ .kind = .run, .target = "git log" }, .row = "Reopened earlier run of git log", .id = "T9" },
+        .{ .arguments = "{\"handle\":\"T11\"}", .outcome = .completed, .saved = .{ .kind = .fetch, .target = "https://agentclientprotocol.com/protocol/v1/prompt-turn" }, .row = "Reopened earlier fetch of prompt-turn · agentclientprotocol.com", .id = "T11" },
+        .{ .arguments = "{\"handle\":\"T12\"}", .outcome = .completed, .saved = .{ .kind = .edit, .target = "src/client.rs" }, .row = "Reopened earlier edit of client.rs", .id = "T12" },
+        .{ .arguments = "{\"handle\":\"T13\"}", .outcome = .completed, .saved = .{ .kind = .write, .target = "src/new.rs" }, .row = "Reopened earlier write of new.rs", .id = "T13" },
+        .{ .arguments = "{\"handle\":\"T14\"}", .outcome = .completed, .saved = .{ .kind = .mcp, .target = "mcp_linear_getIssue" }, .row = "Reopened earlier use of Linear to get issue", .id = "T14" },
+        // An alias that could be another server's tool names none.
+        .{ .arguments = "{\"handle\":\"T15\"}", .outcome = .completed, .saved = .{ .kind = .mcp, .target = "mcp_team_notes_search" }, .row = "Reopened earlier use of an MCP tool", .id = "T15" },
+        // Nothing core could name, a target a row cannot show, a turn, and
+        // an earlier compaction.
+        .{ .arguments = "{\"handle\":\"T16\"}", .outcome = .completed, .row = "Reopened an earlier tool call", .id = "T16" },
+        .{ .arguments = "{\"handle\":\"T17\"}", .outcome = .completed, .saved = .{ .kind = .read, .target = "/" }, .row = "Reopened an earlier tool call", .id = "T17" },
+        .{ .arguments = "{\"handle\":\"m3\"}", .outcome = .completed, .row = "Reopened an earlier turn", .id = "M3" },
+        .{ .arguments = "{\"handle\":\"L2\"}", .outcome = .completed, .row = "Reopened an earlier summary", .id = "L2" },
+        // A turn's record never names a saved call.
+        .{ .arguments = "{\"handle\":\"M4\"}", .outcome = .completed, .saved = .{ .kind = .read, .target = "src/client.rs" }, .row = "Reopened an earlier turn", .id = "M4" },
+        .{ .arguments = "{\"handle\":\"T18\"}", .outcome = null, .row = "Reopening an earlier tool call", .id = "T18" },
+        .{ .arguments = "{\"handle\":\"L3\"}", .outcome = null, .row = "Reopening an earlier summary", .id = "L3" },
+        .{ .arguments = "{\"handle\":\"T19\"}", .outcome = .failed, .row = "Couldn't reopen an earlier tool call", .id = "T19" },
+        .{ .arguments = "{\"handle\":\"M5\"}", .outcome = .failed, .row = "Couldn't reopen an earlier turn", .id = "M5" },
+    };
+    for (cases) |case| {
+        const entries = [_]TranscriptEntry{reopenEntryForTest(1, if (case.outcome == .failed) "● Failed earlier tool call X: not found\n" else "● Opened earlier tool call X\n")};
+        const details = [_]ToolDetailRecord{reopenForTest(1, case.arguments, case.outcome, case.saved)};
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        const row = try std.mem.concat(alloc, u8, &.{ "● ", case.row });
+        defer alloc.free(row);
+        try std.testing.expectEqualStrings(row, std.mem.trim(u8, text, "\n"));
+        var projection = try buildExpandedStyledInterruptible(alloc, &entries, &details, 120, null);
+        defer projection.deinit(alloc);
+        const full = try std.mem.concat(alloc, u8, &.{ case.row, " (", case.id, ")" });
+        defer alloc.free(full);
+        try std.testing.expect(std.mem.endsWith(u8, projection.entry_actions.items[0].override.bytes, full));
+    }
+}
+
+test "a reopened run names its command by the short form the command's own row shows" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        "git log --oneline",
+        "cd /repo && zig build test 2>&1 | tail -20",
+        "cat > notes.md <<'EOF'\nThe model's notes\nEOF\nwc -l notes.md",
+    }) |command| {
+        const arguments = try std.json.Stringify.valueAlloc(alloc, .{ .action = "run", .command = command }, .{});
+        defer alloc.free(arguments);
+        // Core's row folds the command onto one line.
+        const display = try alloc.dupe(u8, command);
+        defer alloc.free(display);
+        std.mem.replaceScalar(u8, display, '\n', ' ');
+        const status = try std.mem.concat(alloc, u8, &.{ "● Ran ", display, "\n" });
+        defer alloc.free(status);
+        var live_details = [_]ToolDetailRecord{storyCommandDetail(1, arguments, 0, null)};
+        live_details[0].command_display = display;
+        const live = try groupTextForTest(alloc, &[_]TranscriptEntry{reopenEntryForTest(1, status)}, &live_details);
+        defer alloc.free(live);
+        // The command's row ends with how it exited, which a reopened row
+        // does not repeat.
+        const live_row = withoutSuffix(std.mem.trim(u8, live, "\n"), " ✓") orelse return error.TestExpectedExitMark;
+        const short = withoutPrefix(live_row, "● Ran ") orelse return error.TestExpectedRanRow;
+
+        const details = [_]ToolDetailRecord{reopenForTest(1, "{\"handle\":\"T3\"}", .completed, .{ .kind = .run, .target = command })};
+        const text = try groupTextForTest(alloc, &[_]TranscriptEntry{reopenEntryForTest(1, "● Opened earlier tool call T3\n")}, &details);
+        defer alloc.free(text);
+        const row = try std.mem.concat(alloc, u8, &.{ "● Reopened earlier run of ", short });
+        defer alloc.free(row);
+        try std.testing.expectEqualStrings(row, std.mem.trim(u8, text, "\n"));
+    }
+}
+
+test "a reopened record's saved call reaches its row terminal-safe" {
+    const alloc = std.testing.allocator;
+    const entries = [_]TranscriptEntry{reopenEntryForTest(1, "● Opened earlier tool call T1\n")};
+    for ([_]types.OpenedRecord{
+        .{ .kind = .read, .target = "src/\x1b[31mred\x07.rs" },
+        .{ .kind = .search, .target = "\x1b]8;;x\x1b\\\"quoted\" ping\r\n" },
+        .{ .kind = .run, .target = "printf '\x1b[2J'; ls" },
+        .{ .kind = .mcp, .target = "mcp_\x1b[0m_x" },
+    }) |saved| {
+        const details = [_]ToolDetailRecord{reopenForTest(1, "{\"handle\":\"T1\"}", .completed, saved)};
+        const painted = try paintedGroupForTest(alloc, &entries, &details, 120);
+        defer alloc.free(painted);
+        var projection = try buildExpandedStyledInterruptible(alloc, &entries, &details, 120, null);
+        defer projection.deinit(alloc);
+        for ([_][]const u8{ painted, projection.entry_actions.items[0].override.bytes }) |shown| {
+            try std.testing.expect(std.mem.find(u8, shown, "Reopened earlier ") != null);
+            for ([_][]const u8{ "\x1b[31m", "\x07", "\x1b]8", "\x1b\\", "\x1b[2J", "\x1b[0m_", "\r" }) |sequence| {
+                try std.testing.expect(std.mem.find(u8, shown, sequence) == null);
+            }
+        }
+    }
+}
+
+/// MCP tool names with a color change, a link, and a C1 control in the
+/// tool's part of the name, after `mcp_<server>_`, and the words that show
+/// each escaped.
+const escaped_mcp_tools_for_test = [_]struct { alias: []const u8, words: []const u8 }{
+    .{ .alias = "mcp_s_\x1b[31mboom", .words = "S to \\x1b[31mboom" },
+    .{ .alias = "mcp_s_\x1b]8;;https://evil.example\x07click\x1b]8;;\x07", .words = "S to \\x1b]8;;https://evil.example\\x07click\\x1b]8;;\\x07" },
+    .{ .alias = "mcp_s_\xc2\x9b31mboom", .words = "S to \\u{009b}31mboom" },
+};
+
+/// Fails when `shown` holds a raw escape from `escaped_mcp_tools_for_test`.
+fn expectNoRawMcpEscapesForTest(shown: []const u8) !void {
+    errdefer std.debug.print("shown: {f}\n", .{text_utils.terminalSafe(shown)});
+    for ([_][]const u8{ "\x1b[31m", "\x1b]8;;https", "\x07", "\xc2\x9b" }) |sequence| {
+        try std.testing.expect(std.mem.find(u8, shown, sequence) == null);
+    }
+}
+
+test "a reopened MCP record names its tool terminal-safe in its row and in Ctrl+O" {
+    const alloc = std.testing.allocator;
+    const entries = [_]TranscriptEntry{reopenEntryForTest(1, "● Opened earlier tool call T1\n")};
+    for (escaped_mcp_tools_for_test) |tool| {
+        const details = [_]ToolDetailRecord{reopenForTest(1, "{\"handle\":\"T1\"}", .completed, .{ .kind = .mcp, .target = tool.alias })};
+        const words = try std.mem.concat(alloc, u8, &.{ "Reopened earlier use of ", tool.words });
+        defer alloc.free(words);
+        const painted = try paintedGroupForTest(alloc, &entries, &details, 120);
+        defer alloc.free(painted);
+        var projection = try buildExpandedStyledInterruptible(alloc, &entries, &details, 120, null);
+        defer projection.deinit(alloc);
+        for ([_][]const u8{ painted, projection.entry_actions.items[0].override.bytes }) |shown| {
+            try expectNoRawMcpEscapesForTest(shown);
+            try std.testing.expect(std.mem.find(u8, shown, words) != null);
+        }
+    }
+}
+
+test "a reopened provider web search reads as a search for its query" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const head = "T3 exa_search: zig 0.17\nCall ID: seed-exa\n\nArguments:\n{\"query\":\"zig 0.17\"}\n\nResult:\n";
+    const saved = try read_tool_result_presentation.openedRecord(arena_state.allocator(), head);
+    const entries = [_]TranscriptEntry{reopenEntryForTest(1, "● Opened earlier tool call T3\n")};
+    const details = [_]ToolDetailRecord{reopenForTest(1, "{\"handle\":\"T3\"}", .completed, saved)};
+    const text = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("● Reopened earlier search for \"zig 0.17\"", std.mem.trim(u8, text, "\n"));
+}
+
+test "an MCP row names a tool terminal-safe whatever its name holds, run or not" {
+    const alloc = std.testing.allocator;
+    for (escaped_mcp_tools_for_test) |tool| {
+        const Case = struct { label: []const u8, outcome: types.ToolOutcomeKind, before: []const u8, after: []const u8 };
+        for ([_]Case{
+            .{ .label = "Ran MCP ", .outcome = .completed, .before = "● Used ", .after = "" },
+            .{ .label = "Failed ", .outcome = .failed, .before = "● Couldn't use ", .after = "" },
+            .{ .label = "Denied ", .outcome = .denied, .before = "● Didn't use ", .after = " · denied" },
+        }) |case| {
+            const phrase = try std.mem.concat(alloc, u8, &.{ "● ", case.label, tool.alias, "\n" });
+            defer alloc.free(phrase);
+            const entries = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = phrase, .class = .tool_status } }};
+            const details = [_]ToolDetailRecord{.{ .entry_id = 1, .tool_name = @constCast(tool.alias), .activity_kind = .mcp, .outcome = case.outcome }};
+            const text = try groupTextForTest(alloc, &entries, &details);
+            defer alloc.free(text);
+            const row = try std.mem.concat(alloc, u8, &.{ case.before, tool.words, case.after });
+            defer alloc.free(row);
+            try expectNoRawMcpEscapesForTest(text);
+            // A status line keeps no byte below 0x20 (`normalizeCanonicalStatus`),
+            // so of these only a C1 control, two bytes of UTF-8, reaches the
+            // row's words.
+            if (std.mem.find(u8, tool.alias, "\x1b") == null) try std.testing.expectEqualStrings(row, std.mem.trim(u8, text, "\n"));
+        }
+    }
+}
+
+test "a reopened record's row fits a narrow terminal, with wide and combining characters" {
+    const alloc = std.testing.allocator;
+    const fold_entries = [_]TranscriptEntry{
+        reopenEntryForTest(1, "● Opened earlier tool call T2270\n"),
+        reopenEntryForTest(2, "● Opened earlier tool call T2271\n"),
+    };
+    const fold_details = [_]ToolDetailRecord{
+        reopenForTest(1, "{\"handle\":\"T2270\"}", .completed, .{ .kind = .read, .target = "src/日本語ファイル.rs" }),
+        reopenForTest(2, "{\"handle\":\"T2271\"}", .completed, .{ .kind = .search, .target = "cafe\u{301} ws.ping" }),
+    };
+    const fold_row = "● Re-read 2 earlier results from before compaction";
+    for ([_]u16{ 120, 40, 24 }) |cols| {
+        for ([_]struct { entries: []const TranscriptEntry, details: []const ToolDetailRecord, row: []const u8 }{
+            .{ .entries = &fold_entries, .details = &fold_details, .row = fold_row },
+            .{ .entries = fold_entries[0..1], .details = fold_details[0..1], .row = "● Reopened earlier read of 日本語ファイル.rs" },
+            .{ .entries = fold_entries[1..], .details = fold_details[1..], .row = "● Reopened earlier search for \"cafe\u{301} ws.ping\"" },
+        }) |case| {
+            const painted = try paintedGroupForTest(alloc, case.entries, case.details, cols);
+            defer alloc.free(painted);
+            // Painting checks that each row fits in `cols`, so nothing wraps.
+            const lines = try visibleLinesForTest(alloc, painted, cols);
+            defer alloc.free(lines);
+            const shown = firstLineForTest(lines);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(shown));
+            if (display_width.visibleWidthIgnoringAnsi(case.row) <= cols) {
+                try std.testing.expectEqualStrings(case.row, shown);
+            } else {
+                // Cut at the edge with an ellipsis, never inside a character.
+                const kept = withoutSuffix(shown, "…") orelse return error.TestExpectedEllipsis;
+                try std.testing.expect(std.mem.startsWith(u8, case.row, std.mem.trimEnd(u8, kept, " ")));
+            }
+        }
     }
 }
 
@@ -4744,7 +5128,7 @@ fn mcpToolWords(scratch: std.mem.Allocator, alias: []const u8, server: []const u
     if (words.len == 0) return null;
     const name = try scratch.dupe(u8, parts.server);
     name[0] = std.ascii.toUpper(name[0]);
-    return try std.mem.concat(scratch, u8, &.{ try terminalSafeText(scratch, name), " to ", words });
+    return try std.mem.concat(scratch, u8, &.{ try terminalSafeText(scratch, name), " to ", try terminalSafeText(scratch, words) });
 }
 
 /// An MCP tool in words from the names core gave it (`StoryRow.mcp_tool`),
@@ -4786,8 +5170,10 @@ fn mcpRowWords(scratch: std.mem.Allocator, alias: []const u8, row: *const StoryR
 }
 
 /// A tool's name as lower-case words: "read thread" for read_thread, and
-/// "get issue" for getIssue. An alias holds only letters, digits, "_", and
-/// "-" (`isIdentifierByte` in src/core/mcp/tool_names.zig).
+/// "get issue" for getIssue. Core's aliases hold only letters, digits, "_",
+/// and "-" (`isIdentifierByte` in src/core/mcp/tool_names.zig), but a name a
+/// model sent or a session saved may hold any byte, so callers make the
+/// words terminal-safe.
 fn toolNameWords(scratch: std.mem.Allocator, name: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (name, 0..) |byte, index| {
@@ -5200,10 +5586,10 @@ fn retryKey(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?[]con
                 }
                 return out.written();
             },
-            .none, .unknown => {},
+            .none, .unknown => return null,
         }
     }
-    const fields = [_][]const u8{ "path", "open", "run", "search", "agent", "pattern", "url", "query" };
+    const fields = [_][]const u8{ "path", "open", "run", "search", "pattern", "url", "query" };
     for (fields) |field| if (storyArgString(scratch, record, field)) |value| {
         const by_name = std.mem.eql(u8, field, "open") or std.mem.eql(u8, field, "run");
         const target = if (by_name) std.Io.Dir.path.basename(value) else value;
@@ -5243,7 +5629,7 @@ fn collectStoryRows(
             try unshown.put(scratch, entry_id, {});
             continue :calls;
         };
-        const identity = try savedOutputIdentity(scratch, entry, detail, details, output_sources, try streamingSubagentIdentity(scratch, entry, detail, try streamingToolboxIdentity(scratch, entry, detail, try statusFileIdentity(scratch, entry, detail, try fetchIdentity(scratch, entry, detail, try storyIdentity(scratch, detail))))));
+        const identity = try reopenedRecordIdentity(scratch, detail, try savedOutputIdentity(scratch, entry, detail, details, output_sources, try streamingSubagentIdentity(scratch, entry, detail, try streamingToolboxIdentity(scratch, entry, detail, try statusFileIdentity(scratch, entry, detail, try fetchIdentity(scratch, entry, detail, try storyIdentity(scratch, detail)))))));
         // A call whose arguments have not arrived yet waits in the row it
         // will most likely join, and shows once they arrive.
         if (identity.kind == .single) if (detail) |record| if (record.outcome == null and (!storyHasArgs(record) or joinsByArgument(record))) {
@@ -5257,11 +5643,12 @@ fn collectStoryRows(
             }
         };
 
-        // A repeated command joins only the row right before it; the other
-        // kinds join the first row they share, wherever it is.
+        // A repeated command and a reopened record join only the row right
+        // before them; the other kinds join the first row they share,
+        // wherever it is.
         const candidates: []StoryRow = switch (identity.kind) {
             .single, .commands => rows.items[0..0],
-            .command => rows.items[rows.items.len -| 1..],
+            .command, .reopened => rows.items[rows.items.len -| 1..],
             else => rows.items,
         };
         const target = for (candidates) |*row| {
@@ -5384,7 +5771,9 @@ fn repeatKey(scratch: std.mem.Allocator, row: *const StoryRow) !?[]const u8 {
     const record = row.detail orelse return null;
     if (record.activity_kind == .subagent and !isSubagentMessage(scratch, record)) return null;
     switch (row.identity.kind) {
-        .read, .more_output, .search, .fetch, .edit, .subagent_wait => return null,
+        // Reopened records share a row only when one comes right after the
+        // other.
+        .read, .more_output, .search, .fetch, .edit, .subagent_wait, .reopened => return null,
         // A command, read, search, or change whose arguments do not name
         // what it ran or touched may not be the same call, so it keeps its
         // own row, and so does any call with no usable arguments.
@@ -5513,7 +5902,7 @@ fn sessionRunRow(rows: []StoryRow, follow_up: *const ToolDetailRecord) ?*StoryRo
 fn sharesStoryRow(row: StoryIdentity, identity: StoryIdentity) bool {
     if (row.kind != identity.kind) return false;
     return switch (identity.kind) {
-        .read, .more_output => true,
+        .read, .more_output, .reopened => true,
         .search => std.mem.eql(u8, storySearchTool(row.key), storySearchTool(identity.key)),
         .output_search => std.mem.eql(u8, outputSearchSource(row.key), outputSearchSource(identity.key)),
         .fetch => std.mem.eql(u8, fetchKeyHost(row.key), fetchKeyHost(identity.key)),
@@ -5647,7 +6036,8 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
         // One page fetched again, which a joined row counts the same way.
         .fetch => try countNote(scratch, " · ", row.count, " calls"),
         .edit => try countNote(scratch, " · ", row.count, if (row.writes == 0) " edits" else if (row.writes == row.count) " writes" else " changes"),
-        .single, .subagent, .subagent_wait, .commands => "",
+        // A row of reopened records says how many it holds in its phrase.
+        .single, .subagent, .subagent_wait, .commands, .reopened => "",
     };
     return .{
         .display = if (suffix.len == 0) display else try std.mem.concat(scratch, u8, &.{ display, suffix }),
@@ -8107,9 +8497,14 @@ fn formatExpandedChild(
         raw_phrase,
         detail,
     ) orelse raw_phrase;
+    // A reopened record keeps its row's words and adds the record's ID.
+    const reopened = if (detail) |record| try reopenedCall(scratch, record) else null;
     // Expanded rows carry no ambient text style, so tokens highlight over the
     // terminal default foreground.
-    const display_phrase = try highlightCommandPhrase(scratch, phrase, detail, "") orelse phrase;
+    const display_phrase = if (reopened) |call|
+        try std.mem.concat(scratch, u8, &.{ call.phrase, " (", call.id, ")" })
+    else
+        try highlightCommandPhrase(scratch, phrase, detail, "") orelse phrase;
     const marker = statusMarker(entry);
     // A colored mark ends its color before the phrase.
     const marker_reset = if (findByte(marker, 0x1b) != null and
@@ -14212,7 +14607,8 @@ fn checkStoryRows(input: []const u8) !void {
             .bytes = statuses[fuzz.byte() % statuses.len],
             .class = .tool_status,
         } };
-        const arguments_json: ?[]u8 = switch (fuzz.byte() % 5) {
+        const arg_kind = fuzz.byte() % 6;
+        const arguments_json: ?[]u8 = switch (arg_kind) {
             0 => null,
             4 => blk: {
                 // A read of a fuzzed path at fuzzed lines, any whole numbers
@@ -14232,13 +14628,34 @@ fn checkStoryRows(input: []const u8) !void {
                 try out.writer.writeByte('}');
                 break :blk out.written();
             },
+            3 => blk: {
+                var out: std.Io.Writer.Allocating = .init(arena);
+                const wrap_request = fuzz.byte() % 4 == 0;
+                if (wrap_request) try out.writer.writeAll("{\"request\":");
+                try out.writer.writeAll("{\"action\":\"close\",");
+                if (fuzz.byte() % 5 == 0) try out.writer.writeAll("\"agent\":\"alpha\",");
+                try out.writer.writeAll("\"agents\":[");
+                const agent_count = fuzz.byte() % 5;
+                for (0..agent_count) |agent_idx| {
+                    if (agent_idx > 0) try out.writer.writeByte(',');
+                    switch (fuzz.byte() % 4) {
+                        0 => std.json.Stringify.value(fuzz.chunk(16), .{}, &out.writer) catch try out.writer.writeAll("\"\""),
+                        1 => try out.writer.writeAll("null"),
+                        2 => try out.writer.print("{d}", .{fuzz.byte()}),
+                        else => try out.writer.writeAll("\"alpha\""),
+                    }
+                }
+                try out.writer.writeAll("]}");
+                if (wrap_request) try out.writer.writeByte('}');
+                break :blk out.written();
+            },
             else => try arena.dupe(u8, "{}"),
         };
         const result = fuzz.chunk(160);
         details[index] = .{
             .entry_id = entry_id,
-            .tool_name = @constCast(tool.name),
-            .activity_kind = tool.kind,
+            .tool_name = @constCast(if (arg_kind == 3) "subagent" else tool.name),
+            .activity_kind = if (arg_kind == 3) .subagent else tool.kind,
             .arguments_json = arguments_json,
             .result = if (result.len == 0) null else try arena.dupe(u8, result),
             .outcome = outcomes[fuzz.byte() % outcomes.len],
@@ -15201,4 +15618,163 @@ test "single-agent and multi-agent batch close rows fold consistently and collap
         defer alloc.free(retry_text);
         try std.testing.expectEqualStrings("● Closed a, b · 2nd try", std.mem.trim(u8, retry_text, "\n"));
     }
+}
+
+test "B1879 U1: failed conflicting close with agent and agents does not mark later message as 2nd try" {
+    const alloc = std.testing.allocator;
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● couldn't close alpha · busy\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● sent to alpha · Ping\n", .class = .tool_status } },
+    };
+    var details = [_]ToolDetailRecord{
+        subagentDetailForTest(1, "{\"action\":\"close\",\"agent\":\"alpha\",\"agents\":[\"alpha\",\"beta\"]}", .failed),
+        subagentDetailForTest(2, "{\"action\":\"message\",\"agent\":\"alpha\",\"message\":\"Ping\"}", .completed),
+    };
+    details[1].subagent_started = true;
+    const text = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(text);
+    errdefer std.debug.print("conflict close + message:\n{s}\n", .{text});
+
+    try std.testing.expect(std.mem.find(u8, text, "2nd try") == null);
+    try std.testing.expect(std.mem.find(u8, text, "Started alpha") != null);
+
+    // Targetless `.none` failed subagent calls also have a null retryKey and do not
+    // collapse onto later subagent calls or pick up generic fallback fields.
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer mem_utils.deinit_arena(arena_state);
+    const scratch = arena_state.allocator();
+    const none_detail = subagentDetailForTest(1, "{\"action\":\"status\",\"path\":\"/tmp/x\"}", .failed);
+    try std.testing.expect(subagentTarget(scratch, &none_detail) == .none);
+    try std.testing.expect((try retryKey(scratch, &none_detail)) == null);
+    const none_entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● couldn't check subagents\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● sent to alpha · Ping\n", .class = .tool_status } },
+    };
+    var none_details = [_]ToolDetailRecord{
+        none_detail,
+        subagentDetailForTest(2, "{\"action\":\"message\",\"agent\":\"alpha\",\"message\":\"Ping\"}", .completed),
+    };
+    none_details[1].subagent_started = true;
+    const none_text = try groupTextForTest(alloc, &none_entries, &none_details);
+    defer alloc.free(none_text);
+    try std.testing.expect(std.mem.find(u8, none_text, "2nd try") == null);
+    try std.testing.expect(std.mem.find(u8, none_text, "Started alpha") != null);
+}
+
+test "B1879 U2: subagentTarget and story rows handle empty, invalid, null, duplicate, request-wrapped, and deep agents" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer mem_utils.deinit_arena(arena_state);
+    const scratch = arena_state.allocator();
+
+    // Empty, empty element, non-string, non-array, null-only, and deeply nested inputs stay unknown/none.
+    const deep_open: [140]u8 = @splat('[');
+    const deep_close: [140]u8 = @splat(']');
+    const deep_json = try std.mem.concat(scratch, u8, &.{ "{\"action\":\"close\",\"agents\":", &deep_open, "1", &deep_close, "}" });
+    const unknown_cases = [_][]const u8{
+        "{\"action\":\"close\",\"agents\":[]}",
+        "{\"action\":\"close\",\"agents\":[\"\"]}",
+        "{\"action\":\"close\",\"agents\":[1]}",
+        "{\"action\":\"close\",\"agents\":[\"alpha\",123,null]}",
+        "{\"action\":\"close\",\"agents\":\"alpha\"}",
+        deep_json,
+    };
+    for (unknown_cases) |args| {
+        const rec = subagentDetailForTest(1, args, .completed);
+        try std.testing.expect(subagentTarget(scratch, &rec) == .unknown);
+
+        // None of these falsely close `alpha` before a streaming message to `alpha`.
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Read notes.md\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 3, .bytes = "● Managing alpha\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            subagentDetailForTest(0, "{\"action\":\"message\",\"agent\":\"alpha\",\"message\":\"First\"}", .completed),
+            rec,
+            storyReadDetailForTest(2, "notes.md"),
+            subagentDetailForTest(3, "{\"action\":\"message\",\"agent\":\"alpha\",\"mess", null),
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        try std.testing.expect(std.mem.find(u8, text, "Messaging alpha") != null);
+    }
+
+    // `agents: null` without `agent` is `.none`; with `agent: "alpha"` it matches single-agent `alpha`.
+    const null_only = subagentDetailForTest(1, "{\"action\":\"close\",\"agents\":null}", .completed);
+    try std.testing.expect(subagentTarget(scratch, &null_only) == .none);
+    const null_with_agent = subagentDetailForTest(1, "{\"action\":\"close\",\"agents\":null,\"agent\":\"alpha\"}", .completed);
+    switch (subagentTarget(scratch, &null_with_agent)) {
+        .named => |name| try std.testing.expectEqualStrings("alpha", name),
+        else => return error.TestExpectedEqual,
+    }
+
+    // Duplicate `["alpha", "alpha"]` tallies singular "Used a subagent" like single-agent `"alpha"`.
+    const dup_entry: TranscriptEntry = .{ .raw_bytes = .{ .id = 1, .bytes = "● closed alpha\n", .class = .tool_status } };
+    const dup_detail = subagentDetailForTest(1, "{\"action\":\"close\",\"agents\":[\"alpha\",\"alpha\"]}", .completed);
+    var dup_tally: StoryTally = .{};
+    try dup_tally.observe(scratch, dup_entry, &dup_detail);
+    const dup_header = (try formatStoryHeader(scratch, dup_tally, .{}, .{}, true)).?;
+    try std.testing.expectEqualStrings("● Used a subagent", dup_header.lead);
+
+    // Request-wrapped object and JSON-string batch closes give the same rows as unwrapped `agents`.
+    const unwrapped_entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Read notes.md\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "● Managing alpha\n", .class = .tool_status } },
+    };
+    const wrapped_cases = [_][]const u8{
+        "{\"request\":{\"action\":\"close\",\"agents\":[\"alpha\",\"beta\"]}}",
+        "{\"request\":\"{\\\"action\\\":\\\"close\\\",\\\"agents\\\":[\\\"alpha\\\",\\\"beta\\\"]}\"}",
+    };
+    const base_details = [_]ToolDetailRecord{
+        subagentDetailForTest(0, "{\"action\":\"message\",\"agent\":\"alpha\",\"message\":\"First\"}", .completed),
+        subagentDetailForTest(1, "{\"action\":\"close\",\"agents\":[\"alpha\",\"beta\"]}", .completed),
+        storyReadDetailForTest(2, "notes.md"),
+        subagentDetailForTest(3, "{\"action\":\"message\",\"agent\":\"alpha\",\"mess", null),
+    };
+    const base_text = try groupTextForTest(alloc, &unwrapped_entries, &base_details);
+    defer alloc.free(base_text);
+    for (wrapped_cases) |wrapped_args| {
+        var wrapped_details = base_details;
+        wrapped_details[1].arguments_json = @constCast(wrapped_args);
+        const wrapped_text = try groupTextForTest(alloc, &unwrapped_entries, &wrapped_details);
+        defer alloc.free(wrapped_text);
+        try std.testing.expectEqualStrings(base_text, wrapped_text);
+    }
+}
+
+test "B1879 U3: checkStoryRows structured batch close agents arm produces bounded plain rows" {
+    const wrapped_conflicting = [_]u8{
+        0, // count = 1 + 0 = 1
+        6, // tool = subagent
+        5, // status = sent to reviewer
+        3, // arguments_json arm 3 (structured close + agents)
+        0, // wrap_request (% 4 == 0)
+        0, // conflicting agent (% 5 == 0)
+        3, // agent_count = 3
+        0, 5, 'a', 'l', 'p', 'h', 'a', // string chunk
+        1, // null element
+        2, 7, // integer element
+        0, // result len
+        1, // outcome = completed
+        0, // command_process_presentation
+        120, // cols
+    };
+    try checkStoryRows(&wrapped_conflicting);
+
+    const unwrapped_plain = [_]u8{
+        0, // count = 1 + 0 = 1
+        6, // tool = subagent
+        5, // status = sent to reviewer
+        3, // arguments_json arm 3 (structured close + agents)
+        1, // wrap_request disabled (% 4 != 0)
+        1, // conflicting agent disabled (% 5 != 0)
+        2, // agent_count = 2
+        0, 4, 'b', 'e', 't', 'a', // string chunk
+        3, // "alpha" element
+        0, // result len
+        1, // outcome = completed
+        0, // command_process_presentation
+        120, // cols
+    };
+    try checkStoryRows(&unwrapped_plain);
 }
