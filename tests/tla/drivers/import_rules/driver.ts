@@ -361,6 +361,13 @@ function plants(tree: string, graph: Graph): Plant[] {
       edge: NEW_CROSSING,
       plant: addNewCrossingOverLines,
     },
+    {
+      name: "a new crossing whose path is written with escapes",
+      verdict: "REJECTED",
+      property: "NoNewCrossing",
+      edge: NEW_CROSSING,
+      plant: (copy) => appendFileSync(join(copy, NEW_CROSSING[0]), PLANT_LINE("\\x2e\\x2e/../ui/render.zig")),
+    },
     { name: "a trace TLC cannot read (cut in half)", verdict: "NO VERDICT", damage: (trace) => trace.slice(0, trace.length / 2) },
   ];
   for (const [module, door] of Object.entries(graph.doors)) {
@@ -404,8 +411,11 @@ function plants(tree: string, graph: Graph): Plant[] {
     verdict: "ACCEPTED",
     count: "same",
     plant: (copy) => {
+      const path = join(copy, NEW_CROSSING[0]);
+      const before = readFileSync(path);
       addNewCrossingOverLines(copy);
       removeImport(copy, NEW_CROSSING);
+      if (!readFileSync(path).equals(before)) throw new ToolError(`removeImport did not give back ${NEW_CROSSING[0]} byte for byte`);
     },
   });
   return list;

@@ -2,8 +2,9 @@
 
 Reads every relative `@import("....zig")` under `src/`, outside comments and
 multiline strings, also one that zig fmt writes over several lines or with a
-trailing comma, resolves it against the importing file's folder, and keeps
-the edges whose target exists. A named import of a module that build.zig
+trailing comma, decodes the string escapes in its path as Zig does, resolves
+it against the importing file's folder, and keeps the edges whose target
+exists. A named import of a module that build.zig
 defines, such as @import("session_manager"), is an edge to the module's root
 file. It prints one JSON document:
 
@@ -16,9 +17,12 @@ file. It prints one JSON document:
   crossings  the first crossings: edges from a file libfx reaches through
              engine files only into a CLI-side file
 
-The reader refuses a tree whose src/ holds a symlink, or a .zig file that is
-not a regular file, and exits 2: the compiler follows a symlink, so skipping
-one could hide an edge, and following one could read outside the tree.
+The reader refuses a tree whose src/ is a symlink, holds a symlinked folder,
+or holds a .zig name that is not a regular file (a symlink, pipe, or device),
+and exits 2 and names it, before it reads any file: the compiler follows a
+symlink, so skipping one could hide an edge, and following one could read
+outside the tree. A name that does not end in .zig is never read, so the
+reader lets it be, also when it is a symlink.
 
 The walk stops at the CLI side, so an engine file that libfx reaches only
 through a CLI file is not walked, and cutting a crossing removes everything
@@ -65,9 +69,12 @@ BUILD_MODULES = {
 # The named imports whose module build.zig generates (build options, fuzz
 # inputs, test paths) or translates from C, so no file in src/ is their root.
 GENERATED_MODULES = ("build_options", "fuzz_corpus", "node_api", "test_paths")
-IMPORT_PATTERN = re.compile(r'@import\s*\(\s*"([^"\\\n]+)"\s*,?\s*\)')
+IMPORT_PATTERN = re.compile(r'@import\s*\(\s*"((?:[^"\\\n]|\\.)+)"\s*,?\s*\)')
 # The start of an @import call whose end is on a later line.
-IMPORT_PREFIX = re.compile(r'@import\s*(?:\(\s*(?:"[^"\\\n]*(?:"\s*(?:,\s*)?)?)?)?')
+IMPORT_PREFIX = re.compile(r'@import\s*(?:\(\s*(?:"(?:[^"\\\n]|\\.)*(?:"\s*(?:,\s*)?)?)?)?')
+# The escapes a Zig string literal allows; any other is a compile error.
+STRING_ESCAPE = re.compile(r'\\(?:x([0-9a-fA-F]{2})|u\{([0-9a-fA-F]+)\}|([nrt\\\'"]))')
+SIMPLE_ESCAPES = {"n": b"\n", "r": b"\r", "t": b"\t", "\\": b"\\", "'": b"'", '"': b'"'}
 # A string or char literal, which is kept so that a // or \\ in it starts no
 # comment, or a // comment or a \\ multiline string line, which is dropped.
 LITERAL_OR_COMMENT = re.compile(r'("(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\')|//[^\n]*|\\\\[^\n]*')
@@ -96,25 +103,76 @@ def line_end(text: str, start: int) -> int:
     return len(text) if end < 0 else end
 
 
+def string_text(body: str) -> str | None:
+    """The text of a Zig string literal whose body, between its quotes, is
+    `body`, with its escapes decoded as std.zig.string_literal does, or None
+    when an escape is one that Zig rejects."""
+    text = bytearray()
+    at = 0
+    while (slash := body.find("\\", at)) >= 0:
+        text += body[at:slash].encode("utf-8")
+        escape = STRING_ESCAPE.match(body, slash)
+        if not escape:
+            return None
+        byte, code_point, simple = escape.groups()
+        if byte:
+            text.append(int(byte, 16))
+        elif code_point:
+            value = int(code_point, 16)
+            if value > 0x10FFFF or 0xD800 <= value <= 0xDFFF:
+                return None
+            text += chr(value).encode("utf-8")
+        else:
+            text += SIMPLE_ESCAPES[simple]
+        at = escape.end()
+    text += body[at:].encode("utf-8")
+    # os.walk names a file that is not UTF-8 with the same surrogates.
+    return text.decode("utf-8", "surrogateescape")
+
+
+def call_target(text: str, code: str, at: int, end: int) -> str | None:
+    """The path of the @import call at `at` in `code`, the code of the line
+    that ends at `end` in `text`, with its escapes decoded, or None when it
+    is not a whole call."""
+    match = IMPORT_PATTERN.match(code, at)
+    if match:
+        return string_text(match.group(1))
+    if not IMPORT_PREFIX.fullmatch(code, at):
+        return None
+    # The call goes on, as zig fmt writes a long one. Each next line that
+    # holds code adds a token, and a call has only a few, so the call is read
+    # again only a few times. A blank line only adds space between tokens,
+    # or ends an open string, which the next line with code ends as well.
+    call = code[at:]
+    while end < len(text):
+        next_end = line_end(text, end + 1)
+        more = code_text(text[end + 1 : next_end])
+        end = next_end
+        if not more.strip():
+            continue
+        call += "\n" + more
+        match = IMPORT_PATTERN.match(call)
+        if match:
+            return string_text(match.group(1))
+        if not IMPORT_PREFIX.fullmatch(call):
+            return None
+    return None
+
+
 def import_targets(text: str) -> Iterator[str]:
     # A comment, string, or char literal never spans lines in Zig, so only the
-    # lines of an @import call need their comments dropped. A call that goes
-    # on, as zig fmt writes a long one, takes its next lines one at a time
-    # until it either matches or can no longer match.
+    # lines of an @import call need their comments dropped, once for each line.
+    first, end, code = 0, -1, ""
     start = text.find("@import")
     while start >= 0:
-        first = text.rfind("\n", 0, start) + 1
-        end = line_end(text, start)
-        code = code_text(text[first:end])
+        if start > end:
+            first = text.rfind("\n", 0, start) + 1
+            end = line_end(text, start)
+            code = code_text(text[first:end])
         if code.startswith("@import", start - first):
-            call = code[start - first :]
-            while not IMPORT_PATTERN.match(call) and end < len(text) and IMPORT_PREFIX.fullmatch(call):
-                next_end = line_end(text, end + 1)
-                call += "\n" + code_text(text[end + 1 : next_end])
-                end = next_end
-            match = IMPORT_PATTERN.match(call)
-            if match and (match.group(1).endswith(".zig") or match.group(1) in BUILD_MODULES):
-                yield match.group(1)
+            target = call_target(text, code, start - first, end)
+            if target and (target.endswith(".zig") or target in BUILD_MODULES):
+                yield target
         start = text.find("@import", start + 1)
 
 
@@ -123,10 +181,12 @@ class TreeError(Exception):
 
 
 def zig_files(repo_root: pathlib.Path) -> list[str]:
+    # os.walk follows its own top even with followlinks=False, so a symlinked
+    # src is refused before the walk starts.
+    if (repo_root / "src").is_symlink():
+        raise TreeError("not a regular file or folder (a symlink, pipe, or device): src")
     found: list[str] = []
     refused: list[str] = []
-    if (repo_root / "src").is_symlink():
-        refused.append("src")
     for folder, folders, names in os.walk(repo_root / "src"):
         relative = pathlib.Path(folder).relative_to(repo_root).as_posix()
         refused.extend(f"{relative}/{name}" for name in folders if os.path.islink(os.path.join(folder, name)))

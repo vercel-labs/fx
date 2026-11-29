@@ -4,11 +4,15 @@ import json
 import os
 import pathlib
 import posixpath
+import random
 import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from collections import Counter
+from unittest import mock
 
 from scripts import import_graph as reader
 from scripts.import_graph import graph, import_edges, import_targets, is_cli, module_of
@@ -38,6 +42,29 @@ def write_tree(root: pathlib.Path, files: dict[str, str]) -> None:
 
 def imports(*targets: str) -> str:
     return "".join(f'const _ = @import("{target}");\n' for target in targets)
+
+
+def build_zig_roots(build: str) -> dict[str, list[str | None]]:
+    """For each name that build.zig gives a module with addImport, the root
+    file of the module at each of those calls: a b.createModule with a
+    b.path root, also one that a build function returns. None when the
+    module has no such root or this reading cannot follow it."""
+    functions = dict(re.findall(r"^(?:pub )?fn (\w+)\((.*?)^\}", build, re.M | re.S))
+
+    def root(function: str, variable: str) -> str | None:
+        body = functions[function]
+        created = re.search(rf'const {variable} = b\.createModule\(\.\{{\s*\.root_source_file = b\.path\("([^"]+)"\)', body)
+        if created:
+            return created.group(1)
+        called = re.search(rf"const {variable} = (\w+)\(", body)
+        returned = called and called.group(1) in functions and re.search(r"return (\w+);", functions[called.group(1)])
+        return root(called.group(1), returned.group(1)) if returned else None
+
+    roots: dict[str, list[str | None]] = {}
+    for function, body in functions.items():
+        for name, module in re.findall(r'\.addImport\(\s*"(\w+)",\s*(\w+(?:\.\w+\(\))?),?\s*\)', body):
+            roots.setdefault(name, []).append(root(function, module) if module.isidentifier() else None)
+    return roots
 
 
 def run_reader(*args: str, timeout: float = 30) -> subprocess.CompletedProcess[str]:
@@ -113,6 +140,78 @@ class ImportGraphTests(unittest.TestCase):
         )
         self.assertEqual(["b.zig", "d.zig", "f.zig", "i.zig"], list(import_targets(text)))
 
+    def test_a_long_open_call_or_a_line_of_many_calls_reads_fast(self) -> None:
+        # A linear read takes well under 0.1 s for each; reading the call again
+        # for each new line took 35 s for the 100,000 blank lines.
+        cases = {
+            "an open call and 100,000 blank lines": ("const a = @import(\n" + "\n" * 100_000, []),
+            "an open call and 100,000 comment lines": ("const a = @import(\n" + "    // a comment\n" * 100_000, []),
+            "a call closed after 100,000 blank lines": ("const a = @import(\n" + "\n" * 100_000 + '"a.zig")\n', ["a.zig"]),
+            "an open string and 100,000 blank lines": ('const a = @import("' + "a" * 10_000 + "\n" * 100_000, []),
+            "1,000 calls on one line": ('const a = @import("a.zig");' * 1_000 + "\n", ["a.zig"] * 1_000),
+            "1,000 open calls on one line": ("@import(" * 1_000 + "\n", []),
+        }
+        for name, (text, targets) in cases.items():
+            with self.subTest(name):
+                start = time.perf_counter()
+                self.assertEqual(targets, list(import_targets(text)))
+                self.assertLess(time.perf_counter() - start, 0.5)
+
+    def test_string_escapes_in_an_import_path_are_decoded(self) -> None:
+        text = "\n".join(
+            [
+                r'const a = @import("\x61.zig");',
+                r'const b = @import("\x2e\x2e/../ui/render.zig");',
+                r'const c = @import("\u{63}.zig");',
+                r'const d = @import(',
+                r'    "d\x2Ezig",',
+                r');',
+                r'const e = @import("\x73ession_manager");',
+                r'const f = @import("f\\g.zig");',
+                r'const h = @import("h\".zig");',
+                r'const i = @import("\xc3\xa9.zig");',
+                r'const j = @import("\q.zig");',
+                r'const k = @import("\x6.zig");',
+                r'const l = @import("\u{d800}.zig");',
+            ]
+        )
+        self.assertEqual(
+            ["a.zig", "../../ui/render.zig", "c.zig", "d.zig", "session_manager", "f\\g.zig", 'h".zig', "\u00e9.zig"],
+            list(import_targets(text)),
+        )
+
+    def test_seeded_random_calls_are_read_as_zig_reads_them(self) -> None:
+        rng = random.Random(2809)
+        gaps = ["", " ", "\n", "\n    ", "  // a comment\n    ", "\n\n", '\n    // @import("no.zig")\n    ']
+        no_imports = ['// const n = @import("no.zig");', '    \\\\@import("no.zig")', 'const s = "@import(\\"no.zig\\")";', "const t = '\"';", ""]
+
+        def escaped(char: str) -> str:
+            return rng.choice([char, char, f"\\x{ord(char):02x}", f"\\u{{{ord(char):x}}}"])
+
+        for case in range(300):
+            expected, lines = [], []
+            for _ in range(rng.randint(1, 6)):
+                target = rng.choice(["a", "b/c", "../d", "e_f"]) + ".zig"
+                path = "".join(escaped(char) for char in target)
+                gap = [rng.choice(gaps) for _ in range(5)]
+                comma = rng.choice(["", ","])
+                lines.append(f'const m = @import{gap[0]}({gap[1]}"{path}"{gap[2]}{comma}{gap[3]});{gap[4]}')
+                lines.append(rng.choice(no_imports))
+                expected.append(target)
+            with self.subTest(case=case):
+                self.assertEqual(expected, list(import_targets("\n".join(lines))))
+
+    def test_an_import_path_written_with_escapes_is_a_crossing(self) -> None:
+        write_tree(
+            self.root,
+            {
+                "src/napi_core_main.zig": imports("core/agent/worker_runtime.zig"),
+                "src/core/agent/worker_runtime.zig": r'const render = @import("\x2e\x2e/../ui/render.zig");' + "\n",
+                "src/ui/render.zig": "",
+            },
+        )
+        self.assertEqual([["src/core/agent/worker_runtime.zig", "src/ui/render.zig"]], graph(self.root)["crossings"])
+
     def test_the_real_imports_over_several_lines_are_edges(self) -> None:
         target = "src/core/execution/process_provider.zig"
         importers = ["src/core/terminal/client.zig", "src/core/terminal/native_session.zig", "src/core/terminal/store.zig"]
@@ -139,12 +238,17 @@ class ImportGraphTests(unittest.TestCase):
 
     def test_named_build_modules_match_build_zig(self) -> None:
         build = (REPO_ROOT / "build.zig").read_text(encoding="utf-8")
-        named = set(re.findall(r'addImport\(\s*"([A-Za-z0-9_]+)"', build))
-        self.assertEqual(named, set(reader.BUILD_MODULES) | set(reader.GENERATED_MODULES))
+        roots = build_zig_roots(build)
+        every_call = Counter(re.findall(r'addImport\(\s*"([A-Za-z0-9_]+)"', build))
+        self.assertEqual(every_call, Counter({name: len(found) for name, found in roots.items()}))
+        self.assertEqual(set(roots), set(reader.BUILD_MODULES) | set(reader.GENERATED_MODULES))
         self.assertFalse(set(reader.BUILD_MODULES) & set(reader.GENERATED_MODULES))
         for name, root in reader.BUILD_MODULES.items():
             with self.subTest(module=name):
-                self.assertIn(f'b.path("{root}")', build)
+                self.assertEqual({root}, set(roots[name]))
+        for name in reader.GENERATED_MODULES:
+            with self.subTest(module=name):
+                self.assertEqual([], [found for found in roots[name] if found and found.startswith("src/")])
 
     def test_cli_side_and_modules(self) -> None:
         for path in (
@@ -290,6 +394,31 @@ class ImportGraphTests(unittest.TestCase):
         write_tree(self.root, {"outside/secret.txt": imports("../ui/x.zig"), "src/ui/x.zig": ""})
         os.symlink(self.root / "outside/secret.txt", self.root / "src/napi_core_main.zig")
         self.assert_refused("src/napi_core_main.zig")
+
+    def test_a_symlinked_src_is_refused_before_any_walk(self) -> None:
+        outside = self.root / "outside"
+        write_tree(outside, {"leaked.zig": "", "deeper/also.zig": ""})
+        os.symlink(self.root / "nowhere.zig", outside / "broken.zig")
+        repo = self.root / "repo"
+        repo.mkdir()
+        os.symlink(outside, repo / "src")
+        walked = []
+        real_walk = os.walk
+
+        def counting_walk(top, *args, **kwargs):
+            walked.append(top)
+            return real_walk(top, *args, **kwargs)
+
+        with mock.patch.object(reader.os, "walk", counting_walk), self.assertRaises(reader.TreeError) as refused:
+            reader.zig_files(repo)
+        self.assertEqual([], walked)
+        self.assertEqual("not a regular file or folder (a symlink, pipe, or device): src", str(refused.exception))
+        result = run_reader(str(repo), timeout=10)
+        self.assertEqual(2, result.returncode)
+        self.assertEqual("", result.stdout)
+        self.assertTrue(result.stderr.endswith(": not a regular file or folder (a symlink, pipe, or device): src\n"), result.stderr)
+        for name in ("leaked", "deeper", "also", "broken"):
+            self.assertNotIn(name, result.stderr)
 
     def test_a_symlinked_folder_is_refused(self) -> None:
         write_tree(self.root, {"outside/render.zig": "", "src/napi_core_main.zig": imports("linked/render.zig")})
