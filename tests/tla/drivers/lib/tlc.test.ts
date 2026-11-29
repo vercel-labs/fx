@@ -17,3 +17,11 @@ test("the distinct state count is the final summary's, with its commas read", ()
 test("a run that prints no distinct state count gives null", () => {
   expect(distinctStatesOf("Model checking completed. No error has been found.")).toBeNull();
 });
+
+test("a run with no distinct states gives 0", () => {
+  expect(distinctStatesOf("0 states generated, 0 distinct states found, 0 states left on queue.")).toBe(0);
+});
+
+test("a comma with no digits is no count", () => {
+  expect(distinctStatesOf(", distinct states found")).toBeNull();
+});
