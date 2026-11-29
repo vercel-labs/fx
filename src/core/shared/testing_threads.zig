@@ -3,21 +3,22 @@
 
 const std = @import("std");
 
-/// Starts the threads a test owns. `fail_at` makes the start with that index
-/// fail with `error.SystemResources`, after the earlier ones started.
+/// Starts the threads a test owns. `fail_at` makes only the start with that
+/// index fail with `error.SystemResources`; every other start runs.
 pub const Starter = struct {
     fail_at: ?usize = null,
-    started: usize = 0,
+    /// How many starts were asked for, the failed ones included.
+    attempts: usize = 0,
 
     pub fn spawn(
         self: *Starter,
         comptime function: anytype,
         args: anytype,
     ) std.Thread.SpawnError!std.Thread {
-        if (self.fail_at == self.started) return error.SystemResources;
-        const thread = try std.Thread.spawn(.{}, function, args);
-        self.started += 1;
-        return thread;
+        const index = self.attempts;
+        self.attempts += 1;
+        if (self.fail_at == index) return error.SystemResources;
+        return std.Thread.spawn(.{}, function, args);
     }
 };
 
@@ -29,5 +30,7 @@ test "a starter fails only the start it is told to" {
     const first = try starter.spawn(Idle.run, .{});
     defer first.join();
     try std.testing.expectError(error.SystemResources, starter.spawn(Idle.run, .{}));
-    try std.testing.expectEqual(@as(usize, 1), starter.started);
+    const third = try starter.spawn(Idle.run, .{});
+    defer third.join();
+    try std.testing.expectEqual(@as(usize, 3), starter.attempts);
 }
