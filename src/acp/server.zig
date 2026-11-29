@@ -6586,3 +6586,24 @@ test "a session-targeted request that names a session not open is a mismatch" {
     try std.testing.expectEqual(SessionTargetDecision.missing, decideSessionTarget("s1", null));
     try std.testing.expectEqual(SessionTargetDecision.inactive, decideSessionTarget(null, null));
 }
+
+test "the busy check for a session not open reports running out of memory, not the busy answer" {
+    const Sink = struct {
+        frames: usize = 0,
+        fn write(raw: ?*anyopaque, _: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.frames += 1;
+        }
+    };
+    var sink: Sink = .{};
+    var state: ServerState = undefined;
+    state.writer = jsonrpc.Writer.initCallback(&sink, Sink.write);
+    state.active_session = null;
+    const msg: jsonrpc.Message = .{ .id = .{ .integer = 1 }, .params_raw = "{\"sessionId\":\"never-opened\"}" };
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, answerUnknownSessionWhileBusy(&state, failing.allocator(), &msg));
+    try std.testing.expectEqual(@as(usize, 0), sink.frames);
+    // With memory, the same request gets its -32002 answer.
+    try std.testing.expect(try answerUnknownSessionWhileBusy(&state, std.testing.allocator, &msg));
+    try std.testing.expectEqual(@as(usize, 1), sink.frames);
+}
