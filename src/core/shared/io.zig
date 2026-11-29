@@ -1640,9 +1640,6 @@ const FolderRacer = struct {
 /// Runs `makeDirRecursive(path)` on several threads at once. Every thread is
 /// joined before this returns, and the first error any thread got is returned.
 fn makeDirRecursiveRace(path: []const u8) !void {
-    // The first getIo call installs the process vtables, which must happen
-    // before threads start, as main does with setIo.
-    _ = getIo();
     var go = std.atomic.Value(bool).init(false);
     var racers: [folder_race_threads]FolderRacer = undefined;
     var threads: [folder_race_threads]std.Thread = undefined;
