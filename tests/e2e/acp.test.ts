@@ -4774,7 +4774,7 @@ describe("acp: model-independent", () => {
         expect(notice?.severity).toBe("warning");
         // The blocked turn answers as a refused prompt, not as a JSON-RPC error.
         expect(prompt.promptResult.error).toBeUndefined();
-        expect(prompt.promptResult.result).toEqual({ stopReason: "refused", usage: {} });
+        expect(prompt.promptResult.result).toEqual({ stopReason: "refusal", usage: {} });
       } finally {
         await client?.close();
         gateway.stop();
