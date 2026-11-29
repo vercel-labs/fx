@@ -3,7 +3,9 @@
 Reads every relative `@import("....zig")` under `src/`, outside comments and
 multiline strings, also one that zig fmt writes over several lines or with a
 trailing comma, resolves it against the importing file's folder, and keeps
-the edges whose target exists. It prints one JSON document:
+the edges whose target exists. A named import of a module that build.zig
+defines, such as @import("session_manager"), is an edge to the module's root
+file. It prints one JSON document:
 
   files      every .zig file under src/
   edges      every [from, to] import edge between those files
@@ -51,7 +53,19 @@ DOORS = {
     "src/core/session_manager": "src/core/session_manager/api.zig",
     "src/core/workspace_trust": "src/core/workspace_trust/workspace_trust.zig",
 }
-IMPORT_PATTERN = re.compile(r'@import\s*\(\s*"([^"\\\n]+\.zig)"\s*,?\s*\)')
+# The named imports that build.zig defines with addImport, and the root file
+# of each. scripts/tests/test_import_graph.py fails when build.zig names one
+# that neither list holds.
+BUILD_MODULES = {
+    "benchmark_exports": "src/benchmark_exports.zig",
+    "file_index": "src/benchmark_exports.zig",
+    "fuzz_seed": "src/fuzz_seed.zig",
+    "session_manager": "src/core/session_manager/api.zig",
+}
+# The named imports whose module build.zig generates (build options, fuzz
+# inputs, test paths) or translates from C, so no file in src/ is their root.
+GENERATED_MODULES = ("build_options", "fuzz_corpus", "node_api", "test_paths")
+IMPORT_PATTERN = re.compile(r'@import\s*\(\s*"([^"\\\n]+)"\s*,?\s*\)')
 # The start of an @import call whose end is on a later line.
 IMPORT_PREFIX = re.compile(r'@import\s*(?:\(\s*(?:"[^"\\\n]*(?:"\s*(?:,\s*)?)?)?)?')
 # A string or char literal, which is kept so that a // or \\ in it starts no
@@ -99,7 +113,7 @@ def import_targets(text: str) -> Iterator[str]:
                 call += "\n" + code_text(text[end + 1 : next_end])
                 end = next_end
             match = IMPORT_PATTERN.match(call)
-            if match:
+            if match and (match.group(1).endswith(".zig") or match.group(1) in BUILD_MODULES):
                 yield match.group(1)
         start = text.find("@import", start + 1)
 
@@ -134,7 +148,10 @@ def import_edges(repo_root: pathlib.Path, files: Sequence[str]) -> list[Edge]:
     for path in files:
         text = (repo_root / path).read_text(encoding="utf-8", errors="replace")
         for target in import_targets(text):
-            resolved = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
+            if target in BUILD_MODULES:
+                resolved = BUILD_MODULES[target]
+            else:
+                resolved = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
             if resolved in known:
                 edges.add((path, resolved))
     return sorted(edges)
