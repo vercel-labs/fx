@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const builtin_commands = @import("../../builtins/commands.zig");
-const cli_flags = @import("../cli/cli_flags.zig");
+const cli_flags = @import("../slash_commands/cli_flags.zig");
 const settings_messages = @import("../cli/settings_messages.zig");
 const configured_provider = @import("../config/configured_provider.zig");
 const output_contracts = @import("../output/output_contracts.zig");
