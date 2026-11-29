@@ -6,7 +6,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { outDir } from "../../lib/tlc";
-import { SPEC_DIR, runTlc, sha256File, tlcToolchain, utcStamp, writeJson } from "./tlc";
+import { SPEC_DIR, runTlc, sha256File, tlcToolchain, writeJson } from "./tlc";
 
 type Mutant = { id: string; note: string; from: string; to: string; expect: string };
 

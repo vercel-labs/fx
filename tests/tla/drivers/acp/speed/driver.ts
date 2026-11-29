@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fxChildEnv } from "../../../../evals/eval-helpers";
 import { REPO_ROOT, outDir } from "../../lib/tlc";
-import { sha256File, sha256Text, tlcToolchain, utcStamp, writeJson } from "./tlc";
+import { sha256File, sha256Text, tlcToolchain, writeJson } from "./tlc";
 import { Acp, NO_VIEW, type Observation, type View, laneOf, validate, viewOf } from "./trace";
 
 // ---------------------------------------------------------------- catalog --
