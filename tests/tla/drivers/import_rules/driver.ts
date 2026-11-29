@@ -16,7 +16,7 @@
 //
 // --self-check plants changes in copies of the working tree's src/ and
 // requires each verdict: a new crossing is REJECTED by NoNewCrossing, an
-// import past the agents module's door is REJECTED by FrontDoorOnly, a
+// import past each module's front door is REJECTED by FrontDoorOnly, a
 // crossing swapped for a new one, which keeps the count, is REJECTED by
 // NoNewCrossing, and a removed crossing import and an unchanged tree are
 // ACCEPTED. A rejection must be in the head.
@@ -331,14 +331,26 @@ function plants(tree: string, graph: Graph): Plant[] {
   const list: Plant[] = [
     { name: "an unchanged tree", verdict: "ACCEPTED", plant: () => {} },
     { name: "a new crossing", verdict: "REJECTED", property: "NoNewCrossing", edge: NEW_CROSSING, plant: addNewCrossing },
-    {
-      name: "an import past the agents door",
+  ];
+  for (const [module, door] of Object.entries(graph.doors)) {
+    if (!door.files.includes(door.door)) {
+      console.log(`self-check: ${module} has no front door ${door.door} yet`);
+      continue;
+    }
+    // A module whose door is its only file gets a new file to import.
+    const existing = door.files.find((file) => file !== door.door);
+    const inner = existing ?? `${module}/import_rules_plant.zig`;
+    list.push({
+      name: `an import past the ${module} door`,
       verdict: "REJECTED",
       property: "FrontDoorOnly",
-      edge: [appFile, "src/core/agents/agent.zig"],
-      plant: (copy) => appendFileSync(join(copy, appFile), PLANT_LINE("../agents/agent.zig")),
-    },
-  ];
+      edge: [appFile, inner],
+      plant: (copy) => {
+        if (!existing) writeFileSync(join(copy, inner), "");
+        appendFileSync(join(copy, appFile), PLANT_LINE(posix.relative(posix.dirname(appFile), inner)));
+      },
+    });
+  }
   const cut = graph.crossings[0];
   if (cut) {
     list.push({ name: `a removed crossing import (${key(cut)})`, verdict: "ACCEPTED", count: "fewer", plant: (copy) => removeImport(copy, cut) });
