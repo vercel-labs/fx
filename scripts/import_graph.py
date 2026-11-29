@@ -96,25 +96,48 @@ def line_end(text: str, start: int) -> int:
     return len(text) if end < 0 else end
 
 
+def call_target(text: str, code: str, at: int, end: int) -> str | None:
+    """The path of the @import call at `at` in `code`, the code of the line
+    that ends at `end` in `text`, or None when it is not a whole call."""
+    match = IMPORT_PATTERN.match(code, at)
+    if match:
+        return match.group(1)
+    if not IMPORT_PREFIX.fullmatch(code, at):
+        return None
+    # The call goes on, as zig fmt writes a long one. Each next line that
+    # holds code adds a token, and a call has only a few, so the call is read
+    # again only a few times. A blank line only adds space between tokens,
+    # or ends an open string, which the next line with code ends as well.
+    call = code[at:]
+    while end < len(text):
+        next_end = line_end(text, end + 1)
+        more = code_text(text[end + 1 : next_end])
+        end = next_end
+        if not more.strip():
+            continue
+        call += "\n" + more
+        match = IMPORT_PATTERN.match(call)
+        if match:
+            return match.group(1)
+        if not IMPORT_PREFIX.fullmatch(call):
+            return None
+    return None
+
+
 def import_targets(text: str) -> Iterator[str]:
     # A comment, string, or char literal never spans lines in Zig, so only the
-    # lines of an @import call need their comments dropped. A call that goes
-    # on, as zig fmt writes a long one, takes its next lines one at a time
-    # until it either matches or can no longer match.
+    # lines of an @import call need their comments dropped, once for each line.
+    first, end, code = 0, -1, ""
     start = text.find("@import")
     while start >= 0:
-        first = text.rfind("\n", 0, start) + 1
-        end = line_end(text, start)
-        code = code_text(text[first:end])
+        if start > end:
+            first = text.rfind("\n", 0, start) + 1
+            end = line_end(text, start)
+            code = code_text(text[first:end])
         if code.startswith("@import", start - first):
-            call = code[start - first :]
-            while not IMPORT_PATTERN.match(call) and end < len(text) and IMPORT_PREFIX.fullmatch(call):
-                next_end = line_end(text, end + 1)
-                call += "\n" + code_text(text[end + 1 : next_end])
-                end = next_end
-            match = IMPORT_PATTERN.match(call)
-            if match and (match.group(1).endswith(".zig") or match.group(1) in BUILD_MODULES):
-                yield match.group(1)
+            target = call_target(text, code, start - first, end)
+            if target and (target.endswith(".zig") or target in BUILD_MODULES):
+                yield target
         start = text.find("@import", start + 1)
 
 
