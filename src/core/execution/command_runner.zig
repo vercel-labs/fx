@@ -7492,3 +7492,152 @@ test "refreshForegroundTargetTree prunes exited short-lived children while keepi
     try std.testing.expectEqual(parent.id.?, descendants.root.?.pid);
     try std.testing.expectEqual(@as(usize, 0), descendants.processes.items.len);
 }
+
+test "refreshForegroundTargetTree adopts macOS grandchild without witness fd when middle parent exits" {
+    if (builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var witness = try process_tree.DarwinProcessWitness.init();
+    defer witness.deinit();
+
+    const py_script =
+        \\import os, subprocess, sys
+        \\sys.stdout.write(f"M {os.getpid()}\n")
+        \\sys.stdout.flush()
+        \\sys.stdin.readline()
+        \\gc = subprocess.Popen(
+        \\    ["/bin/sleep", "45"],
+        \\    stdin=subprocess.DEVNULL,
+        \\    stdout=subprocess.DEVNULL,
+        \\    stderr=subprocess.DEVNULL,
+        \\    close_fds=True,
+        \\    start_new_session=True,
+        \\)
+        \\sys.stdout.write(f"G {gc.pid}\n")
+        \\sys.stdout.flush()
+        \\os._exit(0)
+    ;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_path);
+    const py_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "mid.py" });
+    defer alloc.free(py_path);
+    {
+        var f = try tmp.dir.createFile(io, "mid.py", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, py_script);
+    }
+
+    var sh_buf: [std.Io.Dir.max_path_bytes + 256]u8 = undefined;
+    const sh_script = try std.mem.print(
+        &sh_buf,
+        "exec 3<&0\n" ++
+            "python3 \"{s}\" <&3 &\n" ++
+            "mpid=$!\n" ++
+            "wait \"$mpid\" 2>/dev/null || true\n" ++
+            "printf \"D\\n\"\n" ++
+            "exec sleep 30\n",
+        .{py_path},
+    );
+
+    var target = try darwin_process_spawn.spawn_inheriting_fd(io, .{
+        .argv = &.{ "/bin/sh", "-c", sh_script },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    }, witness.childFd());
+    witness.closeChildCopy();
+
+    var grandchild_pid: ?std.posix.pid_t = null;
+    defer {
+        if (target.stdin) |in_pipe| {
+            in_pipe.close(io);
+            target.stdin = null;
+        }
+        _ = target.kill(io);
+        if (grandchild_pid) |pid| {
+            // Best-effort cleanup when the test fails before stopAll terminates the grandchild.
+            _ = std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+        }
+    }
+
+    var descendants = try process_tree.Tracker.init(alloc);
+    defer descendants.deinit();
+    descendants.bindProcessWitness(&witness);
+
+    const out_fd = target.stdout.?.handle;
+    var line_buf: [128]u8 = undefined;
+    var line_len: usize = 0;
+    while (line_len < line_buf.len) {
+        var pfd = [_]std.posix.pollfd{.{ .fd = out_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        if ((try std.posix.poll(&pfd, 10_000)) == 0) return error.TestTimedOut;
+        const got = try std.posix.read(out_fd, line_buf[line_len .. line_len + 1]);
+        if (got == 0) return error.TestUnexpectedResult;
+        if (line_buf[line_len] == '\n') break;
+        line_len += 1;
+    }
+    const m_line = line_buf[0..line_len];
+    try std.testing.expect(std.mem.startsWith(u8, m_line, "M "));
+    const middle_pid = try std.fmt.parseInt(std.posix.pid_t, m_line[2..], 10);
+
+    try refreshForegroundTargetTree(&descendants, target.id.?);
+    var saw_middle = false;
+    for (descendants.processes.items) |proc| {
+        if (proc.pid == middle_pid) saw_middle = true;
+    }
+    try std.testing.expect(saw_middle);
+
+    // Let middle spawn a close_fds grandchild and exit; sh reaps middle and emits D.
+    try target.stdin.?.writeStreamingAll(io, "\n");
+    line_len = 0;
+    while (line_len < line_buf.len) {
+        var pfd = [_]std.posix.pollfd{.{ .fd = out_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        if ((try std.posix.poll(&pfd, 10_000)) == 0) return error.TestTimedOut;
+        const got = try std.posix.read(out_fd, line_buf[line_len .. line_len + 1]);
+        if (got == 0) return error.TestUnexpectedResult;
+        if (line_buf[line_len] == '\n') break;
+        line_len += 1;
+    }
+    const g_line = line_buf[0..line_len];
+    try std.testing.expect(std.mem.startsWith(u8, g_line, "G "));
+    const g_pid = try std.fmt.parseInt(std.posix.pid_t, g_line[2..], 10);
+    grandchild_pid = g_pid;
+    line_len = 0;
+    while (line_len < line_buf.len) {
+        var pfd = [_]std.posix.pollfd{.{ .fd = out_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        if ((try std.posix.poll(&pfd, 10_000)) == 0) return error.TestTimedOut;
+        const got = try std.posix.read(out_fd, line_buf[line_len .. line_len + 1]);
+        if (got == 0) return error.TestUnexpectedResult;
+        if (line_buf[line_len] == '\n') break;
+        line_len += 1;
+    }
+    const d_line = line_buf[0..line_len];
+    try std.testing.expectEqualStrings("D", d_line);
+
+    // Refresh + pruneExited must adopt the grandchild before dropping the exited middle parent.
+    try refreshForegroundTargetTree(&descendants, target.id.?);
+    var saw_grandchild = false;
+    var middle_still_present = false;
+    for (descendants.processes.items) |proc| {
+        if (proc.pid == g_pid) saw_grandchild = true;
+        if (proc.pid == middle_pid) middle_still_present = true;
+    }
+    try std.testing.expect(!middle_still_present);
+    try std.testing.expect(saw_grandchild);
+
+    // Forced stop must terminate the adopted grandchild.
+    forceKillForegroundTargetDescendants(&descendants);
+    var killed = false;
+    for (0..100) |_| {
+        if (!try process_tree.processIsAlive(alloc, g_pid)) {
+            killed = true;
+            break;
+        }
+        // Polling interval until the kernel reaps or removes the SIGKILLed grandchild.
+        io.sleep(.{ .nanoseconds = 10 * std.time.ns_per_ms }, .awake) catch {};
+    }
+    try std.testing.expect(killed);
+    grandchild_pid = null;
+}

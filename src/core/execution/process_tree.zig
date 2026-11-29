@@ -4,6 +4,7 @@ const darwin_process_spawn = @import("../shared/darwin_process_spawn.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const process_identity = @import("process_identity.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -872,9 +873,23 @@ pub const Tracker = struct {
 
     /// Drops tracked descendants that have exited or whose PID was reused.
     /// Keeps entries that temporarily cannot be read so cleanup still tries to
-    /// signal them.
+    /// signal them. On macOS, scans process lineage first when at least one
+    /// entry would be dropped so a live grandchild is adopted before its exited
+    /// parent's `macos_unique_id` leaves the list. If the lineage scan fails,
+    /// keeps all entries this round.
     pub fn pruneExited(self: *Tracker) void {
+        if (comptime builtin.target.os.tag == .macos) {
+            if (!self.anyTrackedProcessGone()) return;
+            self.refreshLineageProcesses() catch return;
+        }
         _ = self.compactTrackedProcesses(false);
+    }
+
+    fn anyTrackedProcessGone(self: *const Tracker) bool {
+        for (self.processes.items) |process| {
+            if (checkTrackedProcessAlive(self.alloc, process) == .gone) return true;
+        }
+        return false;
     }
 
     fn compactTrackedProcesses(
@@ -2724,12 +2739,110 @@ fn checkTrackedProcessAlive(
     alloc: Allocator,
     process: TrackedProcess,
 ) TrackedActivityResult {
-    const snapshot = captureSnapshot(alloc, process.pid) catch |err| switch (err) {
+    return checkTrackedProcessAliveWith(alloc, process, SystemSignalEffects);
+}
+
+fn checkTrackedProcessAliveWith(
+    alloc: Allocator,
+    process: TrackedProcess,
+    comptime Effects: type,
+) TrackedActivityResult {
+    const snapshot = Effects.capture(alloc, process.pid) catch |err| switch (err) {
         error.ProcessNotFound => return .gone,
         else => return .keep_on_error,
     };
     if (!process.identity.eql(snapshot.identity) or !snapshotIsAlive(snapshot)) return .gone;
     return .{ .alive = .{} };
+}
+
+test "checkTrackedProcessAlive distinguishes identity mismatch and transient read errors" {
+    const FakeEffects = struct {
+        fn capture(_: Allocator, pid: std.posix.pid_t) !ProcessSnapshot {
+            return switch (pid) {
+                10 => .{
+                    .identity = .{ .linux_start_ticks = 10 },
+                    .parent_pid = 1,
+                    .zombie = false,
+                },
+                11 => .{
+                    .identity = .{ .linux_start_ticks = 999 },
+                    .parent_pid = 1,
+                    .zombie = false,
+                },
+                12 => .{
+                    .identity = .{ .linux_start_ticks = 12 },
+                    .parent_pid = 1,
+                    .zombie = true,
+                },
+                13 => error.ProcessNotFound,
+                14 => error.ProcessIdentityUnavailable,
+                15 => error.PermissionDenied,
+                else => unreachable,
+            };
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const alive_res = checkTrackedProcessAliveWith(alloc, .{
+        .pid = 10,
+        .identity = .{ .linux_start_ticks = 10 },
+    }, FakeEffects);
+    try std.testing.expect(alive_res == .alive);
+
+    const mismatch_res = checkTrackedProcessAliveWith(alloc, .{
+        .pid = 11,
+        .identity = .{ .linux_start_ticks = 11 },
+    }, FakeEffects);
+    try std.testing.expect(mismatch_res == .gone);
+
+    const zombie_res = checkTrackedProcessAliveWith(alloc, .{
+        .pid = 12,
+        .identity = .{ .linux_start_ticks = 12 },
+    }, FakeEffects);
+    try std.testing.expect(zombie_res == .gone);
+
+    const not_found_res = checkTrackedProcessAliveWith(alloc, .{
+        .pid = 13,
+        .identity = .{ .linux_start_ticks = 13 },
+    }, FakeEffects);
+    try std.testing.expect(not_found_res == .gone);
+
+    const unavailable_res = checkTrackedProcessAliveWith(alloc, .{
+        .pid = 14,
+        .identity = .{ .linux_start_ticks = 14 },
+    }, FakeEffects);
+    try std.testing.expect(unavailable_res == .keep_on_error);
+
+    const perm_res = checkTrackedProcessAliveWith(alloc, .{
+        .pid = 15,
+        .identity = .{ .linux_start_ticks = 15 },
+    }, FakeEffects);
+    try std.testing.expect(perm_res == .keep_on_error);
+}
+
+test "pruneExited keeps entries on macOS when refreshLineageProcesses fails" {
+    if (builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+
+    var child = try std.process.spawn(io, .{
+        .argv = &.{"/usr/bin/true"},
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    const dead_pid = child.id.?;
+    _ = try child.wait(io);
+
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 1 });
+    var tracker: Tracker = .{ .alloc = failing.allocator() };
+    defer tracker.deinit();
+
+    try tracker.processes.append(tracker.alloc, .{
+        .pid = dead_pid,
+        .identity = .{ .macos_unique_id = 1 },
+    });
+    tracker.pruneExited();
+    try std.testing.expectEqual(@as(usize, 1), tracker.processes.items.len);
 }
 
 fn sampleTrackedProcessActivity(
