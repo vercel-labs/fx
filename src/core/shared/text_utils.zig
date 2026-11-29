@@ -1300,6 +1300,39 @@ fn suffixStartStep(value: []const u8, start: usize) usize {
     return begin;
 }
 
+/// `text` with each line break taken out whose neighbors are both bytes a
+/// secret can hold, so a key or token that a typed line break splits reads
+/// whole again. It is for collecting secret values, not for display: two lines
+/// that end and start with words join too, which only adds a value when the
+/// joined text reads as a secret. Returns `text` when it takes nothing out;
+/// otherwise the result is allocated in `arena`.
+pub fn joinLinesInsideSecrets(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var copied: usize = 0;
+    for (text, 0..) |byte, at| {
+        if (byte != '\n') continue;
+        const line_end = if (at > 0 and text[at - 1] == '\r') at - 1 else at;
+        if (line_end == 0 or at + 1 >= text.len) continue;
+        if (!inSecretRun(text[line_end - 1]) or !inSecretRun(text[at + 1])) continue;
+        try out.appendSlice(arena, text[copied..line_end]);
+        copied = at + 1;
+    }
+    if (copied == 0) return text;
+    try out.appendSlice(arena, text[copied..]);
+    return out.items;
+}
+
+test "joinLinesInsideSecrets rebuilds a secret that a line break splits" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings("key sk-ant-AAAABBBB done", try joinLinesInsideSecrets(arena, "key sk-ant-AAAA\nBBBB done"));
+    try std.testing.expectEqualStrings("key sk-ant-AAAABBBB", try joinLinesInsideSecrets(arena, "key sk-ant-AAAA\r\nBBBB"));
+    // A break next to a space or a quote is not inside a secret.
+    const kept = "one line \nnext line\n\"quoted\"";
+    try std.testing.expectEqual(kept.ptr, (try joinLinesInsideSecrets(arena, kept)).ptr);
+}
+
 /// How far back from a cut marker `maskSecretsCutShort` looks for the start
 /// of a secret: longer than any key or token `maskSecrets` needs whole.
 const max_cut_short_secret_len = 512;

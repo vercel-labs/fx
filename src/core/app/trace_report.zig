@@ -2913,8 +2913,8 @@ fn writeTranscriptEntry(
         .raw_bytes => |e| if (e.class == .command_output)
             try commandOutputBody(arena, e.id, text, command_lines, secrets, masking)
         else
-            try timelineText(arena, text, secrets, null),
-        else => try timelineText(arena, text, secrets, null),
+            try entryBody(arena, e.id, text, secrets, masking),
+        else => try entryBody(arena, entry.id(), text, secrets, masking),
     };
     if (body.len == 0) return;
 
@@ -3005,6 +3005,38 @@ fn commandOutputBody(
         return "[redacted]";
     };
     return body;
+}
+
+/// The body of an entry that is not command output. A line break in its text
+/// can split a key or token, and masking reads one line at a time, so the
+/// values also come from the text with those breaks taken out, and their
+/// pieces are masked in each line, as `commandOutputBody` masks wrapped rows
+/// (`trace transcript masks a secret that a line break splits`). The entry
+/// reads `[redacted]` when it holds more than `max_values` distinct secrets or
+/// the compare budget runs out while its lines are masked.
+fn entryBody(
+    arena: std.mem.Allocator,
+    id: u32,
+    text: []const u8,
+    secrets: *text_utils.SecretValues,
+    masking: *PieceMasking,
+) ![]const u8 {
+    const stripped = try stripAnsiEscapes(arena, text);
+    const joined = try text_utils.joinLinesInsideSecrets(arena, stripped);
+    if (joined.ptr == stripped.ptr) return timelineText(arena, text, secrets, null);
+    var own: text_utils.SecretValues = .{};
+    try own.collect(arena, joined);
+    if (own.values.items.len == 0) return timelineText(arena, text, secrets, null);
+    try secrets.collect(arena, joined);
+    if (own.overflow) {
+        masking.log(.own_values_overflow, "transcript entry {d} written as [redacted]: it holds more than {d} distinct secret values", .{ id, text_utils.SecretValues.max_values });
+        return "[redacted]";
+    }
+    return timelineText(arena, text, secrets, .{ .values = own.values.items, .masking = masking }) catch |err| {
+        if (err != error.SecretPieceBudgetSpent) return err;
+        masking.log(.budget_spent, "secret piece compare budget spent at transcript entry {d}: it reads [redacted]", .{id});
+        return "[redacted]";
+    };
 }
 
 /// The values that mask the pieces of a command output entry's rows, and the
@@ -4432,6 +4464,34 @@ test "trace transcript keeps semantic table, code block, and thematic rule conte
     const rule_entry = try trace.nth("transcript_entry", 2);
     try std.testing.expectEqualStrings("assistant_thematic_rule", try testString(rule_entry, "kind"));
     try std.testing.expectEqual(@as(usize, 60), std.mem.count(u8, try testString(rule_entry, "text"), "\xe2\x94\x80"));
+}
+
+test "trace transcript masks a secret that a line break splits" {
+    // The person typed a line break inside each secret, so no line holds one whole.
+    const api_head = "sk-ant-api03-" ++ text_utils.repeat("A", 40);
+    const api_tail = text_utils.repeat("B", 30) ++ "LEAKTAIL123";
+    var typed = ("Here is the key " ++ api_head ++ "\n" ++ api_tail ++ " thanks").*;
+    var entries = [_]TestTranscriptEntry{
+        .{ .user_turn = .{ .id = 1, .turn = .{ .text = &typed } } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "Authorization: Bearer HEADPART1234567890\nLEAKBEARERTAIL987 done" } },
+    };
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var command_lines: CommandLines = .empty;
+    var secrets: text_utils.SecretValues = .{};
+    var masking: PieceMasking = .{};
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+    var trace = try w.trace();
+    defer trace.deinit();
+    const user = try testString(try trace.nth("transcript_entry", 0), "text");
+    try std.testing.expect(std.mem.find(u8, user, "LEAK") == null);
+    try std.testing.expect(std.mem.find(u8, user, "BBBB") == null);
+    try std.testing.expect(std.mem.find(u8, user, "Here is the key") != null);
+    try std.testing.expect(std.mem.find(u8, user, " thanks") != null);
+    const raw = try testString(try trace.nth("transcript_entry", 1), "text");
+    try std.testing.expect(std.mem.find(u8, raw, "LEAK") == null);
+    try std.testing.expect(std.mem.find(u8, raw, "HEADPART") == null);
+    try std.testing.expect(std.mem.find(u8, raw, " done") != null);
 }
 
 test "trace transcript strips escapes, drops banner lines, masks secrets, and counts empty entries" {
