@@ -2,8 +2,9 @@
 
 Reads every relative `@import("....zig")` under `src/`, outside comments and
 multiline strings, also one that zig fmt writes over several lines or with a
-trailing comma, resolves it against the importing file's folder, and keeps
-the edges whose target exists. A named import of a module that build.zig
+trailing comma, decodes the string escapes in its path as Zig does, resolves
+it against the importing file's folder, and keeps the edges whose target
+exists. A named import of a module that build.zig
 defines, such as @import("session_manager"), is an edge to the module's root
 file. It prints one JSON document:
 
@@ -65,9 +66,12 @@ BUILD_MODULES = {
 # The named imports whose module build.zig generates (build options, fuzz
 # inputs, test paths) or translates from C, so no file in src/ is their root.
 GENERATED_MODULES = ("build_options", "fuzz_corpus", "node_api", "test_paths")
-IMPORT_PATTERN = re.compile(r'@import\s*\(\s*"([^"\\\n]+)"\s*,?\s*\)')
+IMPORT_PATTERN = re.compile(r'@import\s*\(\s*"((?:[^"\\\n]|\\.)+)"\s*,?\s*\)')
 # The start of an @import call whose end is on a later line.
-IMPORT_PREFIX = re.compile(r'@import\s*(?:\(\s*(?:"[^"\\\n]*(?:"\s*(?:,\s*)?)?)?)?')
+IMPORT_PREFIX = re.compile(r'@import\s*(?:\(\s*(?:"(?:[^"\\\n]|\\.)*(?:"\s*(?:,\s*)?)?)?)?')
+# The escapes a Zig string literal allows; any other is a compile error.
+STRING_ESCAPE = re.compile(r'\\(?:x([0-9a-fA-F]{2})|u\{([0-9a-fA-F]+)\}|([nrt\\\'"]))')
+SIMPLE_ESCAPES = {"n": b"\n", "r": b"\r", "t": b"\t", "\\": b"\\", "'": b"'", '"': b'"'}
 # A string or char literal, which is kept so that a // or \\ in it starts no
 # comment, or a // comment or a \\ multiline string line, which is dropped.
 LITERAL_OR_COMMENT = re.compile(r'("(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\')|//[^\n]*|\\\\[^\n]*')
@@ -96,12 +100,40 @@ def line_end(text: str, start: int) -> int:
     return len(text) if end < 0 else end
 
 
+def string_text(body: str) -> str | None:
+    """The text of a Zig string literal whose body, between its quotes, is
+    `body`, with its escapes decoded as std.zig.string_literal does, or None
+    when an escape is one that Zig rejects."""
+    text = bytearray()
+    at = 0
+    while (slash := body.find("\\", at)) >= 0:
+        text += body[at:slash].encode("utf-8")
+        escape = STRING_ESCAPE.match(body, slash)
+        if not escape:
+            return None
+        byte, code_point, simple = escape.groups()
+        if byte:
+            text.append(int(byte, 16))
+        elif code_point:
+            value = int(code_point, 16)
+            if value > 0x10FFFF or 0xD800 <= value <= 0xDFFF:
+                return None
+            text += chr(value).encode("utf-8")
+        else:
+            text += SIMPLE_ESCAPES[simple]
+        at = escape.end()
+    text += body[at:].encode("utf-8")
+    # os.walk names a file that is not UTF-8 with the same surrogates.
+    return text.decode("utf-8", "surrogateescape")
+
+
 def call_target(text: str, code: str, at: int, end: int) -> str | None:
     """The path of the @import call at `at` in `code`, the code of the line
-    that ends at `end` in `text`, or None when it is not a whole call."""
+    that ends at `end` in `text`, with its escapes decoded, or None when it
+    is not a whole call."""
     match = IMPORT_PATTERN.match(code, at)
     if match:
-        return match.group(1)
+        return string_text(match.group(1))
     if not IMPORT_PREFIX.fullmatch(code, at):
         return None
     # The call goes on, as zig fmt writes a long one. Each next line that
@@ -118,7 +150,7 @@ def call_target(text: str, code: str, at: int, end: int) -> str | None:
         call += "\n" + more
         match = IMPORT_PATTERN.match(call)
         if match:
-            return match.group(1)
+            return string_text(match.group(1))
         if not IMPORT_PREFIX.fullmatch(call):
             return None
     return None
