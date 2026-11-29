@@ -30,11 +30,12 @@ const unexpected_plan = "unexpected plan";
 const request_not_idle = "request is not idle";
 const request_not_sending = "request is not sending";
 const request_not_replay = "request is not replay";
+const request_not_woken = "request is not woken";
 const request_not_cancellable = "request cannot be cancelled from this phase";
 const printed_not_delivered = "printed did not deliver";
 const run_end_not_failed = "run end did not fail waiters";
 
-const Phase = enum { idle, waiting, sending, replay, done, failed, cancelled };
+const Phase = enum { idle, waiting, woken, sending, replay, done, failed, cancelled };
 const Reason = enum { none, helper, rejected, cancelled };
 
 const Request = struct {
@@ -150,17 +151,23 @@ fn replay(lab: *Lab, index: usize) ?[]const u8 {
     return acquire(lab, index);
 }
 
+fn collect(lab: *Lab, index: usize) ?[]const u8 {
+    if (lab.requests[index].phase != .woken) return request_not_woken;
+    return acquire(lab, index);
+}
+
+// A run that printed wakes its waiters; each one takes the token when it runs
+// `collect`, as fx does, so a refusal in between is seen.
 fn printed(lab: *Lab, conn_index: usize) ?[]const u8 {
     const conn = &lab.conns[conn_index];
     var next = conn.*;
-    const delivered = switch (command_token.printed(&next.state)) {
-        .deliver => |gen| gen,
+    switch (command_token.printed(&next.state)) {
+        .deliver => {},
         else => return printed_not_delivered,
-    };
+    }
     for (&lab.requests, 0..) |*request, index| {
         if (request_conns[index] != conn_index or request.phase != .waiting) continue;
-        request.phase = .sending;
-        request.gen = delivered;
+        request.phase = .woken;
     }
     helperEnded(&next);
     conn.* = next;
@@ -222,7 +229,7 @@ fn expire(lab: *Lab, conn_index: usize) void {
 
 fn cancel(lab: *Lab, index: usize) ?[]const u8 {
     const request = &lab.requests[index];
-    if (request.phase != .waiting and request.phase != .sending and request.phase != .replay) {
+    if (request.phase != .waiting and request.phase != .woken and request.phase != .sending and request.phase != .replay) {
         return request_not_cancellable;
     }
     const conn = &lab.conns[request_conns[index]];
@@ -238,9 +245,28 @@ fn cancel(lab: *Lab, index: usize) ?[]const u8 {
     return null;
 }
 
+// fx begins to exit: every run stops, and every request that waits ends with
+// helper. The planner starts nothing afterwards.
+fn shutdownAll(lab: *Lab) void {
+    for (&lab.conns) |*conn| {
+        var next = conn.*;
+        switch (command_token.shutdown(&next.state)) {
+            .stop_run => helperEnded(&next),
+            else => {},
+        }
+        conn.* = next;
+    }
+    for (&lab.requests) |*request| {
+        if (request.phase != .waiting and request.phase != .woken) continue;
+        request.phase = .failed;
+        request.reason = .helper;
+    }
+}
+
 fn requestOp(lab: *Lab, name: []const u8, index: usize) ?[]const u8 {
     if (is(name, "need")) return need(lab, index);
     if (is(name, "replay")) return replay(lab, index);
+    if (is(name, "collect")) return collect(lab, index);
     if (is(name, "accept")) return accept(lab, index);
     if (is(name, "reject")) return reject(lab, index);
     return cancel(lab, index);
@@ -262,7 +288,11 @@ fn run(lab: *Lab, op: Op) ?[]const u8 {
         lab.* = .{};
         return null;
     }
-    if (is(op.op, "need") or is(op.op, "replay") or is(op.op, "accept") or is(op.op, "reject") or is(op.op, "cancel")) {
+    if (is(op.op, "shutdown")) {
+        shutdownAll(lab);
+        return null;
+    }
+    if (is(op.op, "need") or is(op.op, "replay") or is(op.op, "collect") or is(op.op, "accept") or is(op.op, "reject") or is(op.op, "cancel")) {
         const index = indexOf(&request_names, op.r) orelse return unknown_request;
         return requestOp(lab, op.op, index);
     }

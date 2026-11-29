@@ -490,7 +490,7 @@ export function needsProcessSnapshot(
 
 function captureFxProcessState(): string {
   try {
-    return execFileSync("ps", ["-axo", "pid,ppid,stat,etime,command"], {
+    return execFileSync("ps", ["-ww", "-axo", "pid,ppid,stat,etime,command"], {
       encoding: "utf8",
     }).split("\n").filter((line) =>
       line.includes("/zig-out/bin/fx") ||
@@ -553,6 +553,8 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   // `fx mcp call` at that session.
   "FX_DEBUG_RECORD",
   "FX_DEBUG_RECORD_SILENT_BANNER",
+  // A developer's review recording would save every test's safety reviews.
+  "FX_DEBUG_REVIEW_RECORD",
   "FX_RECORD",
   "FX_RECORD_INPUT",
   "FX_MCP_CALL_SOCKET",

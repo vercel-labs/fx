@@ -41,9 +41,13 @@ SECRET_NAMES = (
 LIBFX_PUBLISH_STEP_NAME = "      - name: Publish the verified archive with npm trusted publishing\n"
 
 
-# A step ends at the next step line, named or not (`- run:`, `- uses:`, or a
-# bare `-`), or at the next job header.
-WORKFLOW_STEP_END = re.compile(r"\n      -(?: |\n)|\n  [A-Za-z0-9_-]+:\n")
+# A step ends at the start of the next step line, named or not (`- run:`,
+# `- uses:`, or a bare `-`), the next job header, or a top-level key. Matching at
+# the start of a line keeps the step's last newline, and matches an empty step.
+WORKFLOW_STEP_END = re.compile(
+    r"^(?:      -(?: |$)|  [A-Za-z0-9_-]+:$|[A-Za-z0-9_-]+:(?: |$))", re.MULTILINE
+)
+WORKFLOW_JOB_END = re.compile(r"^(?:  [A-Za-z0-9_-]+:$|[A-Za-z0-9_-]+:(?: |$))", re.MULTILINE)
 
 
 def workflow_step(workflow: str, name_line: str) -> str:
@@ -57,10 +61,13 @@ def workflow_step(workflow: str, name_line: str) -> str:
 def insert_after_libfx_publish_step(workflow: str, step: str) -> str:
     """Return the workflow with `step` added as the publish job's last step,
     right after the npm publish step, which ends that job."""
-    job_start = workflow.index("\n  publish:\n")
-    next_job = re.search(r"\n  [A-Za-z0-9_-]+:\n", workflow[job_start + 1 :])
-    job_end = len(workflow) if next_job is None else job_start + 1 + next_job.start() + 1
-    return workflow[:job_end] + step + workflow[job_end:]
+    body_start = workflow.index("\n  publish:\n") + len("\n  publish:\n")
+    next_job = WORKFLOW_JOB_END.search(workflow, body_start)
+    job_end = len(workflow) if next_job is None else next_job.start()
+    before = workflow[:job_end]
+    if before and not before.endswith("\n"):
+        before += "\n"
+    return before + step + workflow[job_end:]
 
 
 GOOGLE_CLIENT_SECRET_ONLY = (
@@ -565,7 +572,8 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         check_job = release.split("  check-version:\n", 1)[1].split(
             "\n  build-linux-aarch64:", 1
         )[0]
-        check_script = textwrap.dedent(check_job.split("        run: |\n", 1)[1])
+        check_step = workflow_step(check_job, "      - name: Check if release needed\n")
+        check_script = textwrap.dedent(check_step.split("        run: |\n", 1)[1])
         # A push starts a release only when it changes the version; a later
         # push under the same version skips, and a manual run still releases.
         for event, validate, tag_exists, previous, expected_needed, expected_publish in (
@@ -683,29 +691,40 @@ class MacosSigningWorkflowTests(unittest.TestCase):
             "        run: echo two\n"
             "      -\n"
             "        run: echo bare\n"
+            "      - name: Empty\n"
             "      - name: Third\n"
             "        run: echo three\n"
             "  two:\n"
             "    steps:\n"
+            "      - name: Empty last\n"
+            "  three:\n"
+            "    steps:\n"
             "      - name: Last\n"
-            "        run: echo last"
+            "        run: echo last\n"
+            "env:\n"
+            "  GLOBAL: value\n"
         )
         for name, expected in (
-            ("First", "        run: echo one"),
-            ("Second", "        run: echo two"),
-            ("Third", "        run: echo three"),
-            ("Last", "        run: echo last"),
+            ("First", "        run: echo one\n"),
+            ("Second", "        run: echo two\n"),
+            ("Empty", ""),
+            ("Third", "        run: echo three\n"),
+            ("Empty last", ""),
+            ("Last", "        run: echo last\n"),
         ):
             with self.subTest(step=name):
                 self.assertEqual(expected, workflow_step(workflow, f"      - name: {name}\n"))
 
     def test_insert_after_libfx_publish_step_works_when_publish_is_the_last_job(self) -> None:
-        workflow = "jobs:\n  publish:\n    steps:\n      - name: Publish\n        run: echo publish\n"
-
-        self.assertEqual(
-            workflow + "      - run: echo done\n",
-            insert_after_libfx_publish_step(workflow, "      - run: echo done\n"),
-        )
+        job = "jobs:\n  publish:\n    steps:\n      - name: Publish\n        run: echo publish"
+        step = "      - run: echo done\n"
+        for name, workflow, expected in (
+            ("ends with a newline", job + "\n", job + "\n" + step),
+            ("ends without a newline", job, job + "\n" + step),
+            ("a top-level key follows", job + "\nenv:\n  GLOBAL: value\n", job + "\n" + step + "env:\n  GLOBAL: value\n"),
+        ):
+            with self.subTest(workflow=name):
+                self.assertEqual(expected, insert_after_libfx_publish_step(workflow, step))
 
     def test_libfx_publish_guard_lets_only_stable_publish_a_tag_other_than_dev(
         self,
@@ -986,9 +1005,7 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
                 evidence = workflow_step(aggregate, "      - name: Upload evidence\n")
                 self.assertIn("        id: upload\n", evidence)
                 self.assertIn("          path: ${{ runner.temp }}/fx-pgso-aggregate\n", evidence)
-                logs = workflow.split("      - name: Upload unit test logs\n", 1)[1].split(
-                    "\n  seed:\n", 1
-                )[0]
+                logs = workflow_step(workflow, "      - name: Upload unit test logs\n")
                 self.assertIn("if: always()", logs)
                 self.assertIn("path: ${{ runner.temp }}/fx-pgso-unit-tests/logs\n", logs)
                 self.assertNotIn("id: upload", logs)

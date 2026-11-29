@@ -180,8 +180,8 @@ test "chord unregistered command text is unknown and never routed" {
 
 /// What a keystroke means while the wait card holds the keys. The card's own
 /// keys arrive as question actions; every other control byte belongs to its
-/// own handler (Ctrl+O, Ctrl+P, Ctrl+X, Esc), and typed text is ignored so it
-/// never reaches the view's agent.
+/// own handler (Ctrl+O, Ctrl+P, Ctrl+X, Esc), and typed text and Ctrl+V are
+/// ignored so they never reach the view's agent.
 pub const WaitCardKey = union(enum) {
     choose: usize,
     run: void,
@@ -197,7 +197,8 @@ pub fn waitCardKey(byte: u8, action: ?question_prompt.Action) WaitCardKey {
         .select_ordinal => |index| return .{ .choose = index },
         else => {},
     };
-    if (byte < 0x20) return .pass_through;
+    // Ctrl+V would read the clipboard into the composer the card covers.
+    if (byte != ctrl_v_byte and byte < 0x20) return .pass_through;
     return .ignore;
 }
 
@@ -329,7 +330,7 @@ pub fn Runtime(comptime App: type) type {
                             if (!intent.extend_selection and
                                 app.input_runtime.edit_state.selectionRange() == null)
                             {
-                                if (!composerBorrowedForPicker(app) and !agent.stream.active and try provider_picker_rt.stepBack(app)) {
+                                if (!paste_rt.composerBorrowedAsQuery(app) and !agent.stream.active and try provider_picker_rt.stepBack(app)) {
                                     app.shell.render_requests.request(.footer);
                                     return;
                                 }
@@ -347,7 +348,7 @@ pub fn Runtime(comptime App: type) type {
                             // Enter on the highlighted row. Only from the end
                             // of the text, so Right keeps moving the cursor
                             // while editing.
-                            if (!composerBorrowedForPicker(app) and
+                            if (!paste_rt.composerBorrowedAsQuery(app) and
                                 !intent.extend_selection and
                                 app.input_runtime.edit_state.selectionRange() == null and
                                 !agent.stream.active and
@@ -600,7 +601,7 @@ pub fn Runtime(comptime App: type) type {
                     }
                 },
                 .insert_newline => {
-                    if (commandSkillsMenuActive(app) or modelMenuActive(app) or sessionMenuActive(agent) or usageMenuActive(app) or app.input_runtime.effort_menu.active) return;
+                    if (commandSkillsMenuActive(app) or modelMenuActive(app) or sessionMenuActive(agent) or usageMenuActive(app) or app.input_runtime.effort_menu.active or mcpHostMenuActive(app)) return;
                     dismissActiveMenusThenRedraw(app, agent);
                     switch (try insertComposerSliceBounded(app, agent, "\n", max_input_len, false)) {
                         .inserted => app.shell.render_requests.request(.footer),
@@ -678,7 +679,7 @@ pub fn Runtime(comptime App: type) type {
             if (terminalPasteActive(app)) return false;
             if (agent.question_prompt.isActive() or approvalOwnsCurrentSurface(app, agent)) return false;
             if (agentsMenuActive(app) or modelPickerShortcutBlocked(app, agent)) return false;
-            if (modelMenuActive(app) or app.input_runtime.model_picker_draft != null) return false;
+            if (modelMenuActive(app) or modelPickerDraftStashed(app)) return false;
             if (completion_rt.hasModelQuery(app) or app.input_runtime.effort_menu.active or
                 completion_rt.slashCompletionCount(app, agent) > 0) return false;
             return activeCompactCommandMenu(app) == null;
@@ -1276,7 +1277,7 @@ pub fn Runtime(comptime App: type) type {
                         runtime_profile.allows(App, .durable_sessions))
                     {
                         const screen_agent = agents.screenAgentOf(app);
-                        if (settingsMenuActive(app) or helpMenuActive(app) or skillsMenuActive(app) or modelMenuActive(app) or usageMenuActive(app)) return .done;
+                        if (settingsMenuActive(app) or helpMenuActive(app) or skillsMenuActive(app) or modelMenuActive(app) or usageMenuActive(app) or mcpHostMenuActive(app)) return .done;
                         if (forkMenuActive(screen_agent)) {
                             debug_trace.logf("input", "open_all_sessions ignored reason=fork_menu_active", .{});
                             return .done;
@@ -1592,10 +1593,10 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                     } else if (try cycleUsageMenuPeriod(app, 1)) {
                         app.shell.render_requests.request(.footer);
-                    } else if (app.input_runtime.effort_menu.active) {
-                        // The open `/effort` menu owns Tab, as the `/model`
-                        // menu does. It has no tabs, and its query is never a
-                        // command to complete.
+                    } else if (app.input_runtime.effort_menu.active or mcpHostMenuActive(app)) {
+                        // The open `/effort` and `/mcp` menus own Tab, as the
+                        // `/model` menu does. They have no tabs, and their
+                        // queries are never commands to complete.
                     } else if (picker_state.isBareModelCommandAtCursor(&app.input_runtime.edit_state)) {
                         try completion_rt.openCurrentModelPicker(app);
                     } else if (picker_state.isBareEffortCommandAtCursor(&app.input_runtime.edit_state)) {
@@ -1671,7 +1672,7 @@ pub fn Runtime(comptime App: type) type {
                         try reloadUsageMenu(app, app.input_runtime.usage_menu.period);
                     }
                 },
-                22 => {
+                ctrl_v_byte => {
                     if (paste_rt.composerBorrowedAsQuery(app)) {
                         debug_trace.logf("input", "image attach skipped reason=menu_borrows_composer", .{});
                         return;
@@ -1725,7 +1726,7 @@ pub fn Runtime(comptime App: type) type {
                     // A Ctrl+P flow's or a card's borrowed composer holds only
                     // a picker query. Submitting it as a prompt or command
                     // would act on the stashed draft's pending images.
-                    if (app.input_runtime.model_picker_draft != null or app.input_runtime.card_model_picker_draft != null) {
+                    if (modelPickerDraftStashed(app)) {
                         debug_trace.logf("input", "submit skipped reason=model_picker_borrows_composer", .{});
                         app.shell.render_requests.request(.footer);
                         return;
@@ -1991,7 +1992,7 @@ pub fn Runtime(comptime App: type) type {
                 };
             }
             return switch (byte) {
-                ' ', 22 => true,
+                ' ', ctrl_v_byte => true,
                 else => byte >= 32 and byte != 127,
             };
         }
@@ -2368,7 +2369,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// The `/mcp` menu.
         fn mcpHostMenuActive(app: *App) bool {
-            if (comptime !@hasDecl(App, "mcpHostMenuKey")) return false;
+            if (comptime !@hasField(App, "mcp") or !@hasDecl(@TypeOf(app.mcp), "hostMenuActive")) return false;
             return app.mcp.hostMenuActive();
         }
 
@@ -2647,7 +2648,7 @@ pub fn Runtime(comptime App: type) type {
         /// catalog, then the inline effort and fast stages. Once neither owns
         /// it (a model was applied, Esc dismissed a stage, or an edit left the
         /// `/model` query), the stashed draft comes back.
-        fn settleModelPickerDraft(app: *App) void {
+        pub fn settleModelPickerDraft(app: *App) void {
             settleCardModelPickerDraft(app);
             if (app.input_runtime.model_picker_draft == null) return;
             if (modelMenuActive(app) or completion_rt.hasModelQuery(app)) return;
@@ -2682,6 +2683,12 @@ pub fn Runtime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
+        /// A Ctrl+P or a card's model picker still holds the composer until
+        /// its draft comes back, even once its query is gone.
+        fn modelPickerDraftStashed(app: *App) bool {
+            return app.input_runtime.model_picker_draft != null or app.input_runtime.card_model_picker_draft != null;
+        }
+
         /// Surfaces that own the keyboard make Ctrl+P a no-op instead of
         /// borrowing a composer they are already using.
         fn modelPickerShortcutBlocked(app: *App, agent: *AppAgent) bool {
@@ -2703,7 +2710,7 @@ pub fn Runtime(comptime App: type) type {
         fn effortCycleShortcutBlocked(app: *App, agent: *AppAgent) bool {
             const reason: []const u8 = if (modelPickerShortcutBlocked(app, agent))
                 "surface_owns_input"
-            else if (modelMenuActive(app) or app.input_runtime.model_picker_draft != null)
+            else if (modelMenuActive(app) or modelPickerDraftStashed(app))
                 "model_picker_open"
             else if (completion_rt.hasModelQuery(app))
                 "model_query"
@@ -3230,7 +3237,7 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        fn syncCatalogMenus(app: *App, agent: *AppAgent) void {
+        pub fn syncCatalogMenus(app: *App, agent: *AppAgent) void {
             syncAgentsMenu(app);
             syncSettingsMenu(app);
             syncHelpMenu(app);
@@ -3646,17 +3653,6 @@ pub fn Runtime(comptime App: type) type {
             return false;
         }
 
-        // `composerBorrowedAsQuery` omits the Ctrl+X agent list, which also
-        // borrows the composer as its search box (`agents_menu.draft`), so Right
-        // stays on cursor movement while the list is open.
-        fn composerBorrowedForPicker(app: *App) bool {
-            if (paste_rt.composerBorrowedAsQuery(app)) return true;
-            if (comptime @hasField(App, "instances")) {
-                if (app.instances.agents_menu.open) return true;
-            }
-            return false;
-        }
-
         /// A detail screen goes back to the table and keeps the query. The
         /// table closes on one press, clears the query, and gives back the
         /// draft `/usage` set aside, as help, settings, and `/model` do.
@@ -3719,7 +3715,7 @@ pub fn Runtime(comptime App: type) type {
         }
     };
 }
-test "wait card: digits choose, Enter runs, Esc and Ctrl+C cancel, and control keys pass through" {
+test "wait card: digits choose, Enter runs, Esc and Ctrl+C cancel, Ctrl+V is ignored, and control keys pass through" {
     const Key = WaitCardKey;
     const question = question_prompt.Action;
     try std.testing.expectEqual(std.meta.Tag(Key).choose, std.meta.activeTag(waitCardKey('2', .{ .select_ordinal = 1 })));
@@ -3738,6 +3734,8 @@ test "wait card: digits choose, Enter runs, Esc and Ctrl+C cancel, and control k
     try std.testing.expectEqual(std.meta.Tag(Key).pass_through, std.meta.activeTag(waitCardKey(0x0f, null)));
     try std.testing.expectEqual(std.meta.Tag(Key).pass_through, std.meta.activeTag(waitCardKey(0x10, null)));
     try std.testing.expectEqual(std.meta.Tag(Key).pass_through, std.meta.activeTag(waitCardKey(0x18, null)));
+    // Ctrl+V would read the clipboard into the composer the card covers.
+    try std.testing.expectEqual(std.meta.Tag(Key).ignore, std.meta.activeTag(waitCardKey(ctrl_v_byte, null)));
     // Typed text never reaches the view's agent.
     try std.testing.expectEqual(std.meta.Tag(Key).ignore, std.meta.activeTag(waitCardKey('a', null)));
     try std.testing.expectEqual(std.meta.Tag(Key).ignore, std.meta.activeTag(waitCardKey(0xc3, null)));
@@ -9261,6 +9259,57 @@ test "FXC-2023 T4: Right arrow under /mcp menu moves cursor without inserting in
     try std.testing.expect(app.mcp.hostMenuActive());
 }
 
+test "FXC-2079 T1: Tab under /mcp menu keeps filter text without running inline completions" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.mcp.host_menu_active = true;
+
+    try feedRoutingBytes(&app, "/he");
+    try std.testing.expectEqualStrings("/he", app.input_runtime.edit_state.input.items);
+
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try std.testing.expectEqualStrings("/he", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.mcp.hostMenuActive());
+}
+
+test "FXC-2079 T2: insert_newline under /mcp menu stays a no-op like other catalog menus" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.mcp.host_menu_active = true;
+
+    try feedRoutingBytes(&app, "abc");
+    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .insert_newline, .insert_newline, null, null, false, 4096);
+    try std.testing.expectEqualStrings("abc", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.mcp.hostMenuActive());
+}
+
+test "FXC-2079 T3: open_all_sessions under /mcp menu stays a no-op like other catalog menus" {
+    const alloc = std.testing.allocator;
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.mcp.host_menu_active = true;
+
+        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, 4096);
+        try std.testing.expect(!app.agent().session_persistence.session_picker.active);
+        try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
+        try std.testing.expect(app.mcp.hostMenuActive());
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.mcp.host_menu_active = true;
+
+        try feedRoutingBytes(&app, "abc");
+        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, 4096);
+        try std.testing.expect(!app.agent().session_persistence.session_picker.active);
+        try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
+        try std.testing.expect(app.mcp.hostMenuActive());
+    }
+}
+
 test "app_input_runtime usage dashboard preserves a stashed draft across search and clears search on Ctrl+C" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
@@ -10883,6 +10932,22 @@ test "app_input_runtime Enter on a typed /model <id> <effort> in a card's model 
     try std.testing.expectEqualStrings(model, app.selected_model.items);
     try std.testing.expect(app.input_runtime.card_model_picker_draft == null);
     try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
+}
+
+test "app_input_runtime a card's model picker keeps Ctrl+T and bound chords out until its draft comes back" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+    app.input_runtime.stashModelPickerDraft();
+    try app.input_runtime.textReplacementState().replace(alloc, "/model ");
+    // Esc dismissed the picker. A subagent's picker keeps the draft set aside
+    // until the next tick settles its target.
+    app.input_runtime.picker.dismissInlinePicker(.model);
+    try std.testing.expect(!input_completion_runtime.CompletionRuntime(RoutingFakeApp).hasModelQuery(&app));
+
+    try std.testing.expect(Runtime(RoutingFakeApp).effortCycleShortcutBlocked(&app, app.agent()));
+    try std.testing.expect(!Runtime(RoutingFakeApp).composerOwnsKeyboard(&app, app.agent()));
 }
 
 test "app_input_runtime Esc over a card's model picker gives the draft back, so the next Enter submits it" {

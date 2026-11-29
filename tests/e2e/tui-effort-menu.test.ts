@@ -67,6 +67,7 @@ afterEach(async () => {
 /// levels and `PLAIN_MODEL` none, recording every byte to a tape. Returns once
 /// the catalog has been served, so `/effort` sees the levels.
 async function launch(options: {
+  cmd?: string;
   model?: string;
   width?: number;
   height?: number;
@@ -94,7 +95,7 @@ async function launch(options: {
   const trace = join(root, "trace.log");
   const stderrPath = join(root, "stderr.log");
   const session = await TmuxSession.create({
-    cmd: options.args ? `${JSON.stringify(FX_BIN)} ${options.args}` : FX_BIN,
+    cmd: options.cmd ?? (options.args ? `${JSON.stringify(FX_BIN)} ${options.args}` : FX_BIN),
     cwd: workspace,
     stderrPath,
     isolated: true,
@@ -1072,6 +1073,35 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   await quit(current);
 }, TIMEOUT);
 
+test.skipIf(!tmuxAvailable())("B1881 E1: a failed prompt that fx gives back closes the open agents menu and stays in the composer", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let attempts = 0;
+  const current = await launch({
+    cmd: `${FX_BIN} --instances 2`,
+    respond: (body) => {
+      if (!body.includes("first question")) return fakeGatewayFinalText("ANSWER");
+      attempts += 1;
+      // A dropped stream, which fx resends, then a reply no retry can fix.
+      if (attempts === 1) return held.then(() => new Response("", { headers: { "content-type": "text/event-stream" } }));
+      return new Response(`data: ${"[".repeat(300)}${"]".repeat(300)}\n\n`, { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  const { session } = current;
+  await session.sendText("first question");
+  await session.waitForText("Thinking", 10_000);
+  await session.sendHexBytes(["18"]);
+  await session.waitForText("Agents 2", 5_000);
+  await session.sendLiteral("pro");
+  await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ pro$/m.test(pane), 5_000);
+  release();
+  await session.waitForPane((pane) => /^┃ first question$/m.test(pane) && !pane.includes("Agents "), 20_000);
+  expect(attempts).toBe(2);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await session.sendKeys("C-u");
+  await quit(current);
+}, TIMEOUT);
+
 test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the open help menu instead of becoming its query", async () => {
   let release!: () => void;
   const held = new Promise<void>((resolve) => { release = resolve; });
@@ -1341,39 +1371,8 @@ test.skipIf(!tmuxAvailable())("Right on /provider codex opens no picker under /e
     await quit(current);
   }
   {
-    const root = mkdtempSync(join(tmpdir(), "fx-right-agent-list-"));
-    roots.push(root);
-    const home = join(root, "home");
-    const workspace = join(root, "workspace");
-    mkdirSync(home);
-    mkdirSync(workspace);
-    const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("ANSWER"), {
-      models: () => catalog,
-    });
-    const stderrPath = join(root, "stderr.log");
-    const session = await TmuxSession.create({
-      cmd: `${FX_BIN} --instances 2`,
-      cwd: workspace,
-      stderrPath,
-      isolated: true,
-      width: 80,
-      height: 24,
-      env: {
-        HOME: home,
-        AI_GATEWAY_API_KEY: "effort-menu-key",
-        VERCEL_OIDC_TOKEN: undefined,
-        FX_MODEL: MODEL,
-        FX_GATEWAY_BASE_URL: gateway.baseUrl,
-        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
-        FX_SOUND: "0",
-        FX_AUTO_UPGRADE: "0",
-        FX_DISABLE_KEYCHAIN: "1",
-        FX_PERMISSION_MODE: "auto",
-      },
-    });
-    shell = { session, gateway, root, home, tape: join(root, "unused.fxtape"), trace: join(root, "unused.trace"), stderrPath };
-    await session.waitForComposer(10_000);
+    const current = await launch({ args: "--instances 2" });
+    const { session } = current;
     await session.sendHexBytes(["18"]);
     await session.waitForText("Agents 2", 5_000);
     await session.sendLiteral("/provider codex");
@@ -1389,7 +1388,59 @@ test.skipIf(!tmuxAvailable())("Right on /provider codex opens no picker under /e
     await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
     await session.sendKeys("Escape");
     await session.waitForPane((pane) => !pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
-    expect(readFileSync(stderrPath, "utf8")).toBe("");
-    await quit(shell);
+    expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+    await quit(current);
   }
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("/mcp filter stays literal on inline slash text, Tab, and @file queries", async () => {
+  const current = await launch({
+    prepare: (workspace) => {
+      prepareComposerMenus(workspace);
+      writeFileSync(join(workspace, "mcp-filter-note.txt"), "hello\n");
+    },
+  });
+  const { session } = current;
+  const composerLine = (pane: string) => pane.split("\n").find((line) => line.startsWith("┃")) ?? "";
+  await session.sendText("/mcp");
+  await session.waitForPane((pane) => pane.includes("MCP servers"), 10_000);
+  await session.sendLiteral("explain /he");
+  const typed = await session.waitForPane(
+    (pane) => pane.includes("MCP servers") && /^┃ explain \/he$/m.test(pane),
+    5_000,
+  );
+  expect(composerLine(typed)).toBe("┃ explain /he");
+
+  await session.sendKeys("Tab");
+  await session.sendLiteral("!");
+  const afterExplainTab = await session.waitForPane(
+    (pane) => pane.includes("MCP servers") && /^┃ explain \/he!$/m.test(pane),
+    5_000,
+  );
+  expect(composerLine(afterExplainTab)).toBe("┃ explain /he!");
+
+  await session.sendKeys("C-u");
+  await session.waitForPane((pane) => pane.includes("MCP servers") && /^┃ *$/m.test(pane), 5_000);
+  await session.sendLiteral("/he");
+  await session.waitForPane((pane) => pane.includes("MCP servers") && /^┃ \/he$/m.test(pane), 5_000);
+  await session.sendKeys("Tab");
+  await session.sendLiteral("!");
+  const afterSlashTab = await session.waitForPane(
+    (pane) => pane.includes("MCP servers") && /^┃ \/he!$/m.test(pane),
+    5_000,
+  );
+  expect(composerLine(afterSlashTab)).toBe("┃ /he!");
+
+  await session.sendKeys("C-u");
+  await session.waitForPane((pane) => pane.includes("MCP servers") && /^┃ *$/m.test(pane), 5_000);
+  await session.sendLiteral("@mcp-filter");
+  const afterAt = await session.waitForPane(
+    (pane) => pane.includes("MCP servers") && /^┃ @mcp-filter$/m.test(pane),
+    5_000,
+  );
+  expect(afterAt).not.toContain("mcp-filter-note.txt");
+  await session.sendKeys("Escape");
+  await session.waitForPane((pane) => !pane.includes("MCP servers") && /^┃ *$/m.test(pane), 5_000);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
 }, TIMEOUT);

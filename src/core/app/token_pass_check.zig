@@ -19,6 +19,7 @@ const output_contracts = @import("../output/output_contracts.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_memory = @import("../gateway/token_pass_memory.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
+const model_catalog = @import("../gateway/model_catalog.zig");
 const credits_lookup = @import("credits_lookup.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const session_commands = @import("../session/session_commands.zig");
@@ -101,6 +102,9 @@ pub fn answerOf(snapshot: output_contracts.CreditsSnapshot) ?token_pass.Answer {
     return null;
 }
 
+/// Whether a check may save the answer it gets, or only read the saved one.
+pub const SavedAnswerUse = enum { read_and_save, read_only };
+
 /// For `fx ask` and ACP: the answer saved for the team, refreshed by a
 /// credits check that runs while the session works. Without a saved answer,
 /// what depends on it waits for the check with `awaitAnswer`, as the first
@@ -109,6 +113,9 @@ pub const Check = struct {
     lookup: credits_lookup.Lookup = .{},
     named: Named,
     home: ?[]const u8,
+    /// Whether a fresh answer is saved in `home`. A run that must leave no
+    /// durable state, such as `fx ask --no-save`, reads the saved answer only.
+    use: SavedAnswerUse = .read_and_save,
     has_pass: bool = false,
     /// Whether the credits check answered in this run.
     answered: bool = false,
@@ -235,7 +242,7 @@ pub const Check = struct {
             self.has_pass = fresh == .has_pass;
             self.answered = true;
             token_pass_team.publishAnswer(fresh, true);
-            if (self.home) |dir| if (self.named.saved_as) |id| saveAnswer(alloc, dir, &id, fresh);
+            self.keepAnswer(alloc, fresh);
         }
         // Logged once the answer is saved, so a reader of the trace finds
         // the file current.
@@ -255,9 +262,17 @@ pub const Check = struct {
         if (self.has_pass or !token_pass_team.catalogAnswers()) return false;
         self.has_pass = true;
         token_pass_team.publishAnswer(.has_pass, false);
-        if (self.home) |dir| if (self.named.saved_as) |id| saveAnswer(alloc, dir, &id, .has_pass);
+        self.keepAnswer(alloc, .has_pass);
         debug_trace.logf("token_pass", "check answered answer=has_pass source={s}", .{token_pass_team.catalog_source});
         return true;
+    }
+
+    /// Saves `answer` for the team, unless the run saves nothing.
+    fn keepAnswer(self: *const Check, alloc: Allocator, answer: token_pass.Answer) void {
+        if (self.use == .read_only) return;
+        const dir = self.home orelse return;
+        const id = self.named.saved_as orelse return;
+        saveAnswer(alloc, dir, &id, answer);
     }
 
     /// Takes an answer that has arrived, then stops the check. `reason`
@@ -690,6 +705,37 @@ test "token pass check: a request waits only while nothing is known of the team,
     // A check that never started holds nothing.
     check = .{ .named = named, .home = null };
     try std.testing.expectEqual(@as(i64, 0), check.requestWaitMs(true, 1_000));
+}
+
+test "token pass check: a run that saves nothing takes the catalog's marks as the answer but never saves it" {
+    const alloc = std.testing.allocator;
+    defer token_pass_team.clear();
+    token_pass_team.clear();
+    var entries = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("zai/glm-5.3"), .model_type = @constCast("language"), .token_pass = true },
+    };
+    const named = name(alloc, .ai_gateway_api_key, "vck_example", null, null).?;
+    for ([_]SavedAnswerUse{ .read_only, .read_and_save }) |use| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        token_pass_team.publishCatalog(&entries);
+
+        var check: Check = .{ .named = named, .home = home, .use = use };
+        defer check.finish(alloc, "test_finished");
+        try std.testing.expect(check.observeCatalog(alloc));
+        try std.testing.expect(check.hasPass());
+        const saved = token_pass_memory.load(alloc, home, &named.saved_as.?);
+        switch (use) {
+            .read_only => {
+                try std.testing.expect(saved == null);
+                // Not even the profile folder.
+                try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io_mod.getIo(), ".fx", .{}));
+            },
+            .read_and_save => try std.testing.expectEqual(token_pass.Answer.has_pass, saved.?),
+        }
+    }
 }
 
 test "token pass check: the transcript says Token Pass is active only once it is known in this run" {

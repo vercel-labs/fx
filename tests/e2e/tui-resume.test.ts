@@ -9957,9 +9957,14 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("Enter");
       await active.waitForPane((pane) => !pane.includes("enter switch") && pane.includes("keep this draft"), TIMEOUT);
 
-      // Clear the intact draft so /quit runs as a slash command rather than submitting text.
+      // Clear the intact draft, then press Ctrl+G and confirm fx relaunches cleanly.
+      const version = (await runFx(["--version"])).stdout.trim();
       await active.sendKeys(Array.from({ length: "keep this draft".length }, () => "BSpace").join(" "));
       await active.waitForPane((pane) => !pane.includes("keep this draft"), TIMEOUT);
+      await active.sendHexBytes(["07"]);
+      await active.waitForText(`✓ fx has been updated to v${version}`, UPGRADE_TIMEOUT);
+      expect(relaunched()).toBe(true);
+      await active.waitForComposer(TIMEOUT);
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd()).toBe(true);
       await active.kill();
