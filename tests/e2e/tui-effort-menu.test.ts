@@ -1444,3 +1444,38 @@ test.skipIf(!tmuxAvailable())("/mcp filter stays literal on inline slash text, T
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await quit(current);
 }, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("/help and /settings ignore Shift+Enter and Alt+Enter instead of adding newlines to the filter", async () => {
+  const current = await launch();
+  const { session } = current;
+  const toHex = (seq: string) => Array.from(Buffer.from(seq), (b) => b.toString(16).padStart(2, "0"));
+  const shiftEnter = toHex("\x1b[13;2u");
+  const altEnter = toHex("\x1b\r");
+  const composerLines = (pane: string) => pane.split("\n").filter((line) => line.startsWith("┃"));
+
+  for (const { menu, open, shown } of [
+    { menu: "help", open: "/help", shown: (pane: string) => pane.includes("Commands ") },
+    { menu: "settings", open: "/settings", shown: (pane: string) => pane.includes("←→ change") },
+  ]) {
+    await session.sendText(open);
+    await session.waitForPane(shown, 5_000);
+    await session.sendLiteral("abc");
+    await session.waitForPane((pane) => shown(pane) && /^┃ abc$/m.test(pane), 5_000);
+    await session.sendHexBytes(shiftEnter);
+    await session.sendHexBytes(altEnter);
+    await session.sendLiteral("d");
+    const after = await session.waitForPane(
+      (pane) => shown(pane) && /^┃ .*d$/m.test(pane),
+      5_000,
+    );
+    expect(composerLines(after), `menu=${menu}\n${after}`).toEqual(["┃ abcd"]);
+    await session.sendKeys("Escape");
+    await session.waitForPane((pane) => !shown(pane) && /^┃ *$/m.test(pane), 5_000);
+  }
+
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+  const trace = readFileSync(current.trace, "utf8");
+  expect(trace).toContain("insert_newline ignored reason=help_menu_active");
+  expect(trace).toContain("insert_newline ignored reason=settings_menu_active");
+}, TIMEOUT);

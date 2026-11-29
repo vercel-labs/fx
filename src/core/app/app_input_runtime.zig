@@ -601,7 +601,10 @@ pub fn Runtime(comptime App: type) type {
                     }
                 },
                 .insert_newline => {
-                    if (commandSkillsMenuActive(app) or modelMenuActive(app) or sessionMenuActive(agent) or usageMenuActive(app) or app.input_runtime.effort_menu.active or mcpHostMenuActive(app)) return;
+                    if (activeNewlineGuardMenuName(app, agent)) |menu| {
+                        debug_trace.logf("input", "insert_newline ignored reason={s}_menu_active", .{menu});
+                        return;
+                    }
                     dismissActiveMenusThenRedraw(app, agent);
                     switch (try insertComposerSliceBounded(app, agent, "\n", max_input_len, false)) {
                         .inserted => app.shell.render_requests.request(.footer),
@@ -1277,7 +1280,24 @@ pub fn Runtime(comptime App: type) type {
                         runtime_profile.allows(App, .durable_sessions))
                     {
                         const screen_agent = agents.screenAgentOf(app);
-                        if (settingsMenuActive(app) or helpMenuActive(app) or skillsMenuActive(app) or modelMenuActive(app) or usageMenuActive(app) or mcpHostMenuActive(app)) return .done;
+                        const blocked_menu: ?[]const u8 = if (settingsMenuActive(app))
+                            "settings"
+                        else if (helpMenuActive(app))
+                            "help"
+                        else if (skillsMenuActive(app))
+                            "skills"
+                        else if (modelMenuActive(app))
+                            "model"
+                        else if (usageMenuActive(app))
+                            "usage"
+                        else if (mcpHostMenuActive(app))
+                            "mcp"
+                        else
+                            null;
+                        if (blocked_menu) |menu| {
+                            debug_trace.logf("input", "open_all_sessions ignored reason={s}_menu_active", .{menu});
+                            return .done;
+                        }
                         if (forkMenuActive(screen_agent)) {
                             debug_trace.logf("input", "open_all_sessions ignored reason=fork_menu_active", .{});
                             return .done;
@@ -1593,10 +1613,13 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                     } else if (try cycleUsageMenuPeriod(app, 1)) {
                         app.shell.render_requests.request(.footer);
-                    } else if (app.input_runtime.effort_menu.active or mcpHostMenuActive(app)) {
+                    } else if (app.input_runtime.effort_menu.active) {
                         // The open `/effort` and `/mcp` menus own Tab, as the
                         // `/model` menu does. They have no tabs, and their
                         // queries are never commands to complete.
+                        debug_trace.logf("input", "tab ignored reason=effort_menu_active", .{});
+                    } else if (mcpHostMenuActive(app)) {
+                        debug_trace.logf("input", "tab ignored reason=mcp_menu_active", .{});
                     } else if (picker_state.isBareModelCommandAtCursor(&app.input_runtime.edit_state)) {
                         try completion_rt.openCurrentModelPicker(app);
                     } else if (picker_state.isBareEffortCommandAtCursor(&app.input_runtime.edit_state)) {
@@ -1820,7 +1843,7 @@ pub fn Runtime(comptime App: type) type {
         /// screen instead of arming or starting the exit; its filter lives in
         /// the composer, so that goes too, as when Esc closes the list.
         fn exitMcpHostMenuIfActive(app: *App) bool {
-            if (comptime !@hasDecl(App, "mcpHostMenuKey")) return false;
+            if (comptime !@hasField(App, "mcp") or !@hasDecl(@TypeOf(app.mcp), "closeHostMenu")) return false;
             if (!mcpHostMenuActive(app)) return false;
             app.mcp.closeHostMenu();
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
@@ -2371,6 +2394,18 @@ pub fn Runtime(comptime App: type) type {
         fn mcpHostMenuActive(app: *App) bool {
             if (comptime !@hasField(App, "mcp") or !@hasDecl(@TypeOf(app.mcp), "hostMenuActive")) return false;
             return app.mcp.hostMenuActive();
+        }
+
+        fn activeNewlineGuardMenuName(app: *App, agent: *AppAgent) ?[]const u8 {
+            if (commandSkillsMenuActive(app)) return "skills";
+            if (modelMenuActive(app)) return "model";
+            if (sessionMenuActive(agent)) return "session";
+            if (usageMenuActive(app)) return "usage";
+            if (app.input_runtime.effort_menu.active) return "effort";
+            if (mcpHostMenuActive(app)) return "mcp";
+            if (helpMenuActive(app)) return "help";
+            if (settingsMenuActive(app)) return "settings";
+            return null;
         }
 
         fn cancelMcpHostMenu(app: *App) !bool {
@@ -3259,7 +3294,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn syncMcpHostMenu(app: *App) void {
-            if (comptime !@hasDecl(App, "mcpHostMenuKey")) return;
+            if (comptime !@hasField(App, "mcp") or !@hasDecl(@TypeOf(app.mcp), "hostMenuFilterChanged")) return;
             app.mcp.hostMenuFilterChanged(app.input_runtime.edit_state.input.items);
         }
 
@@ -9283,6 +9318,30 @@ test "FXC-2079 T2: insert_newline under /mcp menu stays a no-op like other catal
     _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .insert_newline, .insert_newline, null, null, false, 4096);
     try std.testing.expectEqualStrings("abc", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.mcp.hostMenuActive());
+}
+
+test "FXC-2121: insert_newline under /help and /settings menus leaves filter text unchanged" {
+    const alloc = std.testing.allocator;
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.input_runtime.help_menu.active = true;
+
+        try feedRoutingBytes(&app, "abc");
+        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .insert_newline, .insert_newline, null, null, false, 4096);
+        try std.testing.expectEqualStrings("abc", app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.input_runtime.help_menu.active);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.input_runtime.settings_menu.active = true;
+
+        try feedRoutingBytes(&app, "abc");
+        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .insert_newline, .insert_newline, null, null, false, 4096);
+        try std.testing.expectEqualStrings("abc", app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.input_runtime.settings_menu.active);
+    }
 }
 
 test "FXC-2079 T3: open_all_sessions under /mcp menu stays a no-op like other catalog menus" {

@@ -1752,7 +1752,10 @@ pub fn Runtime(comptime App: type) type {
                     query_menu = "model";
                 }
             }
-            if (comptime @hasDecl(App, "mcpHostMenuKey")) {
+            if (comptime @hasField(App, "mcp") and
+                @hasDecl(@TypeOf(app.mcp), "hostMenuActive") and
+                @hasDecl(@TypeOf(app.mcp), "closeHostMenu"))
+            {
                 if (app.mcp.hostMenuActive()) {
                     app.mcp.closeHostMenu();
                     query_menu = "mcp";
