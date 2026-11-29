@@ -1311,6 +1311,31 @@ jobs:
           printf '  %s\n' "${selected[@]}"
           ./ci-run-files.sh "${selected[@]}"
 
+      - name: Run deterministic eval helper and A/B harness tests
+        if: matrix.shard.index == 0
+        working-directory: tests/evals
+        env:
+          FX_SOUND: "0"
+          FX_AB_BASELINE_BIN: ""
+          FX_AB_CANDIDATE_BIN: ""
+          FX_AB_MODEL: ""
+          FX_CACHE_AB_BASELINE_BIN: ""
+          FX_CACHE_AB_CANDIDATE_BIN: ""
+          FX_CACHE_AB_MODELS: ""
+          FX_TOOLBOX_AB_BASELINE_BIN: ""
+          FX_TOOLBOX_AB_CANDIDATE_BIN: ""
+          FX_TOOLBOX_AB_MODELS: ""
+        run: |
+          bun test \
+            ./agent-quality-ab.test.ts \
+            ./agent-quality-matrix.test.ts \
+            ./auto-permission-reliability.test.ts \
+            ./eval-helpers.test.ts \
+            ./prompt-cache-ab.test.ts \
+            ./shell-path-ab.test.ts \
+            ./tool-schema-ab.test.ts \
+            ./toolbox-ab.test.ts
+
       - name: Save Zig cache
         if: matrix.shard.index == 0
         uses: ./.github/actions/save-zig-cache
