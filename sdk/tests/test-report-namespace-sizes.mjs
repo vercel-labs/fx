@@ -1,0 +1,213 @@
+#!/usr/bin/env node
+// Checks sdk/scripts/report-namespace-sizes.mjs on small WASM and ELF64 files.
+// The valid ones must be reported by namespace, and the malformed ones must be
+// refused with the script's own message, never a raw Node.js error or an
+// <unnamed> row. The fixtures go to a temporary directory and the script runs
+// as a child process, as CI runs it. Each case prints PASS or FAIL, and the
+// process exits 1 when any case fails.
+//
+//   node sdk/tests/test-report-namespace-sizes.mjs
+import { strict as assert } from "node:assert";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const script = fileURLToPath(new URL("../scripts/report-namespace-sizes.mjs", import.meta.url));
+const dir = mkdtempSync(join(tmpdir(), "report-namespace-sizes-"));
+const cases = [];
+
+function test(name, body) {
+  cases.push({ name, body });
+}
+
+function run(bytes, fileName) {
+  const path = join(dir, fileName);
+  writeFileSync(path, bytes);
+  return spawnSync(process.execPath, [script, path], {
+    encoding: "utf8",
+    timeout: 30_000,
+    // An empty value keeps the script from appending to a CI job summary.
+    env: { ...process.env, GITHUB_STEP_SUMMARY: "" },
+  });
+}
+
+function assertReports(result, lines) {
+  assert.equal(result.status, 0, result.stderr);
+  for (const line of lines) assert.ok(result.stdout.includes(line), `missing "${line}" in:\n${result.stdout}`);
+}
+
+function assertRefuses(result, message) {
+  assert.equal(result.status, 1, `exit ${result.status}, stdout: ${result.stdout}`);
+  assert.equal(result.stdout, "", "a refused file prints no report");
+  assert.ok(result.stderr.includes(message), `expected "${message}", got: ${result.stderr}`);
+  assert.ok(!result.stderr.includes("RangeError"), `a raw RangeError: ${result.stderr}`);
+}
+
+// WASM. Each function body is 2 bytes (no locals, end), so each function takes
+// 3 code bytes with its size prefix. Without the name section, the module is
+// stripped.
+const WASM_HEADER = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+
+function uleb(value) {
+  const out = [];
+  let rest = value;
+  do {
+    let byte = rest & 0x7f;
+    rest >>>= 7;
+    if (rest !== 0) byte |= 0x80;
+    out.push(byte);
+  } while (rest !== 0);
+  return out;
+}
+
+function wasmName(text) {
+  const bytes = [...Buffer.from(text, "utf8")];
+  return [...uleb(bytes.length), ...bytes];
+}
+
+function wasmSection(id, payload) {
+  return [id, ...uleb(payload.length), ...payload];
+}
+
+function wasm(names, { nameSection = true } = {}) {
+  const code = [...uleb(names.length), ...names.flatMap(() => [2, 0x00, 0x0b])];
+  const functionNames = [...uleb(names.length), ...names.flatMap((text, index) => [...uleb(index), ...wasmName(text)])];
+  const nameCustom = [...wasmName("name"), 1, ...uleb(functionNames.length), ...functionNames];
+  const sections = [wasmSection(10, code), ...(nameSection ? [wasmSection(0, nameCustom)] : [])];
+  return Buffer.from([...WASM_HEADER, ...sections.flat()]);
+}
+
+// ELF64, little-endian. The section table holds a null entry, an optional
+// .symtab, and a .strtab. `after` bytes follow the string table in the file.
+const ELF_HEADER_BYTES = 64;
+const ELF_SECTION_HEADER_BYTES = 64;
+const ELF_SYMBOL_BYTES = 24;
+const ELF_TYPE_SYMTAB = 2;
+const ELF_TYPE_STRTAB = 3;
+const ELF_TYPE_FUNC = 2;
+
+function elfFunction(nameOffset, address, size) {
+  return { nameOffset, type: ELF_TYPE_FUNC, address, size };
+}
+
+function elf64({ strtab, symbols = null, after = Buffer.alloc(0) }) {
+  const sectionCount = symbols ? 3 : 2;
+  const symbolOffset = ELF_HEADER_BYTES + sectionCount * ELF_SECTION_HEADER_BYTES;
+  const symbolTableBytes = symbols ? symbols.length * ELF_SYMBOL_BYTES : 0;
+  const strtabOffset = symbolOffset + symbolTableBytes;
+  const bytes = Buffer.alloc(strtabOffset + strtab.length);
+  bytes.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1], 0);
+  bytes.writeBigUInt64LE(BigInt(ELF_HEADER_BYTES), 0x28);
+  bytes.writeUInt16LE(ELF_SECTION_HEADER_BYTES, 0x3a);
+  bytes.writeUInt16LE(sectionCount, 0x3c);
+  const strtabIndex = symbols ? 2 : 1;
+  const writeSection = (index, type, offset, size, link) => {
+    const at = ELF_HEADER_BYTES + index * ELF_SECTION_HEADER_BYTES;
+    bytes.writeUInt32LE(type, at + 4);
+    bytes.writeBigUInt64LE(BigInt(offset), at + 24);
+    bytes.writeBigUInt64LE(BigInt(size), at + 32);
+    bytes.writeUInt32LE(link, at + 40);
+  };
+  if (symbols) writeSection(1, ELF_TYPE_SYMTAB, symbolOffset, symbolTableBytes, strtabIndex);
+  writeSection(strtabIndex, ELF_TYPE_STRTAB, strtabOffset, strtab.length, 0);
+  (symbols ?? []).forEach((symbol, index) => {
+    const at = symbolOffset + index * ELF_SYMBOL_BYTES;
+    bytes.writeUInt32LE(symbol.nameOffset, at);
+    bytes[at + 4] = symbol.type;
+    bytes.writeBigUInt64LE(BigInt(symbol.address), at + 8);
+    bytes.writeBigUInt64LE(BigInt(symbol.size), at + 16);
+  });
+  bytes.set(strtab, strtabOffset);
+  return Buffer.concat([bytes, after]);
+}
+
+const STRTAB = Buffer.from("\0core.agent.run\0", "ascii");
+
+test("a valid WASM with a name section reports its namespace", () => {
+  assertReports(run(wasm(["core.agent.run"]), "valid.wasm"), [
+    "Total code: 3 bytes in 1 functions.",
+    "| `core.agent` | 3 | 100.0% | 1 |",
+  ]);
+});
+
+test("a valid ELF64 with .symtab and .strtab reports its namespace", () => {
+  const file = elf64({ strtab: STRTAB, symbols: [elfFunction(1, 0x1000, 16)] });
+  assertReports(run(file, "valid.elf"), [
+    "Total code: 16 bytes in 1 functions.",
+    "| `core.agent` | 16 | 100.0% | 1 |",
+  ]);
+});
+
+test("Zig names with nested generic parentheses group under their namespace", () => {
+  const result = run(wasm(["core.agent.List(foo.bar(baz.qux)).push", "core.agent.Map(a.(b.c)).get"]), "nested.wasm");
+  assertReports(result, ["Total code: 6 bytes in 2 functions.", "| `core.agent` | 6 | 100.0% | 2 |"]);
+  assert.ok(!result.stdout.includes("`core.agent.List"), "a generic argument became a namespace");
+});
+
+test("a stripped WASM is refused with the no-function-names message", () => {
+  assertRefuses(run(wasm(["core.agent.run"], { nameSection: false }), "stripped.wasm"), "has no function names");
+});
+
+test("a stripped ELF64 without .symtab is refused with the no-.symtab message", () => {
+  assertRefuses(run(elf64({ strtab: STRTAB }), "stripped.elf"), "has no .symtab section");
+});
+
+test("an ELF64 .symtab with no named functions is refused with the no-function-names message", () => {
+  const file = elf64({ strtab: STRTAB, symbols: [elfFunction(0, 0x1000, 16)] });
+  assertRefuses(run(file, "unnamed.elf"), "has no function names");
+});
+
+// Two symbols: the first is valid, so an <unnamed> row would show up as a
+// successful report rather than an error.
+test("a symbol name that starts at the end of .strtab is refused, not read as <unnamed>", () => {
+  const file = elf64({
+    strtab: STRTAB,
+    symbols: [elfFunction(1, 0x1000, 16), elfFunction(STRTAB.length, 0x2000, 16)],
+    after: Buffer.from([0]),
+  });
+  assertRefuses(run(file, "boundary.elf"), "a symbol name runs past its string table");
+});
+
+test("a symbol name with no NUL inside .strtab is refused", () => {
+  const strtab = Buffer.from("\0core.agent.run\0abc", "ascii");
+  const file = elf64({
+    strtab,
+    symbols: [elfFunction(1, 0x1000, 16), elfFunction(STRTAB.length, 0x2000, 16)],
+    after: Buffer.from([0]),
+  });
+  assertRefuses(run(file, "unterminated.elf"), "a symbol name runs past its string table");
+});
+
+test("a symbol name at the end of the file with no NUL is refused", () => {
+  const strtab = Buffer.from("\0core.agent.run\0abc", "ascii");
+  const file = elf64({
+    strtab,
+    symbols: [elfFunction(1, 0x1000, 16), elfFunction(STRTAB.length, 0x2000, 16)],
+  });
+  assertRefuses(run(file, "eof.elf"), "a symbol name runs past its string table");
+});
+
+test("an ELF64 section header entry smaller than 64 bytes is refused", () => {
+  const file = Buffer.alloc(72);
+  file.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1], 0);
+  file.writeBigUInt64LE(BigInt(ELF_HEADER_BYTES), 0x28);
+  file.writeUInt16LE(8, 0x3a);
+  file.writeUInt16LE(1, 0x3c);
+  assertRefuses(run(file, "short-entry.elf"), "an ELF section header is smaller than 64 bytes");
+});
+
+let failed = 0;
+for (const { name, body } of cases) {
+  try {
+    body();
+    console.log(`PASS ${name}`);
+  } catch (error) {
+    failed += 1;
+    console.log(`FAIL ${name}: ${error.message.split("\n")[0]}`);
+  }
+}
+rmSync(dir, { recursive: true, force: true });
+console.log(failed === 0 ? `all ${cases.length} cases passed` : `${failed} of ${cases.length} cases failed`);
+process.exitCode = failed === 0 ? 0 : 1;
