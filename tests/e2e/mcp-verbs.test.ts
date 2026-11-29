@@ -1765,7 +1765,6 @@ describe("fx ask", () => {
 // A test named "guard: ..." holds on the code before the change.
 describe("fx mcp add and remove refuse what fx would skip", () => {
   const PLAIN_HTTP = "fx uses plain http only for localhost, 127.0.0.1 and [::1]; use https";
-  const NEEDS_PORT = "a plain http address needs a port, such as http://localhost:8080/mcp";
   const AUTHORIZATION = 'fx won\'t send its Authorization header; put the token in "bearer_token_env", or sign in with login';
   const fixFor = (key: string, real: string) =>
     `the key "${key}" looks like a misspelling of "${real}", so fx doesn't read it. Move its servers into "${real}", then delete "${key}", and run the command again`;
@@ -1816,11 +1815,19 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     expect(await loaded(root)).toEqual(["old"]);
   }, 120_000);
 
-  test("add refuses plain http to localhost without a port, and says a port is needed", async () => {
+  test("add takes plain http to localhost, 127.0.0.1 and [::1] without a port, as port 80, and lists each", async () => {
     const root = fresh({ mcpServers: { old: { command: "true" } } });
-    await refused(root, ["--no-login", "web", "http://localhost/mcp"], NEEDS_PORT);
-    await refused(root, ["--no-login", "web", "http://127.0.0.1/mcp"], NEEDS_PORT);
-    await refused(root, ["--no-login", "web", "http://[::1]/mcp"], NEEDS_PORT);
+    const adds: [string, string][] = [
+      ["local1", "http://localhost/mcp"],
+      ["local2", "http://127.0.0.1/mcp"],
+      ["local3", "http://[::1]/mcp"],
+    ];
+    for (const [name, url] of adds) {
+      const added = await mcp(root, "add", "--no-login", name, url);
+      expect(added.stderr).toBe("");
+      expect(added.code).toBe(0);
+    }
+    expect((await loaded(root)).sort()).toEqual(["local1", "local2", "local3", "old"]);
   }, 120_000);
 
   test("add refuses an address with a user name or password, a #fragment, or no host, each for its own reason", async () => {
@@ -2101,7 +2108,6 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     const cases: [string, string][] = [
       ["http://example.com/mcp", PLAIN_HTTP],
       ["http://localhost.:8080/mcp", PLAIN_HTTP],
-      ["http://localhost/mcp", NEEDS_PORT],
       ["https://user:secret@x.example/mcp", 'its "url" has a user name or password in it; remove it'],
       ["https://x.example/mcp#part", 'its "url" has a #fragment; remove it'],
       ["https:///mcp", 'its "url" has no host name'],
