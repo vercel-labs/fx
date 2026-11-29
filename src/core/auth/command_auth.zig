@@ -60,6 +60,9 @@ const Entry = struct {
     /// Owned; allocated with `std.heap.c_allocator`.
     task_cwd: ?[]u8 = null,
     task: ?std.Io.Future(void) = null,
+    /// Starts that are awaiting the task an earlier run left. `shutdown` waits
+    /// for them, so none is still in the await when shutdown returns.
+    awaiting_old_task: u32 = 0,
     run_cancel: std.atomic.Value(bool) = .init(false),
     changed: std.Io.Condition = .init,
     completions: u64 = 0,
@@ -186,7 +189,9 @@ pub fn lastFailure(alloc: std.mem.Allocator, identity: [32]u8) std.mem.Allocator
 }
 
 /// Signals every running helper to stop and awaits every stored task so no
-/// helper process outlives fx (`RULES.md` R3.9).
+/// helper process outlives fx (`RULES.md` R3.9). It returns only after every
+/// start that was awaiting an earlier task has left that await, and no start
+/// after this one spawns a helper.
 pub fn shutdown() void {
     const io = io_mod.getIo();
     var tasks: [configured_provider.max_providers]?std.Io.Future(void) = @splat(null);
@@ -195,12 +200,22 @@ pub fn shutdown() void {
         defer mutex.unlock(io);
         closing = true;
         for (&entries, 0..) |*entry, i| {
-            if (command_token.shutdown(&entry.state) == .stop_run) {
-                entry.run_cancel.store(true, .release);
-            }
+            _ = command_token.shutdown(&entry.state);
+            entry.run_cancel.store(true, .release);
             entry.changed.broadcast(io);
             tasks[i] = entry.task;
             entry.task = null;
+        }
+        for (&entries) |*entry| {
+            while (entry.awaiting_old_task > 0) {
+                // The condition is only a poll: each pass rechecks the count
+                // under `mutex`, so a timeout or a cancel just loops again.
+                entry.changed.waitTimeout(io, &mutex, .{
+                    .duration = .{ .raw = .fromMilliseconds(wait_poll_ms), .clock = .awake },
+                }) catch |err| switch (err) {
+                    error.Timeout, error.Canceled => {},
+                };
+            }
         }
     }
     for (&tasks) |*maybe_task| {
@@ -277,13 +292,18 @@ fn startRunLocked(
     deadline: ?std.Io.Clock.Timestamp,
 ) TokenError!void {
     // Unlock while awaiting the previous task because a cancelled runTask locks
-    // `mutex` before returning.
+    // `mutex` before returning. shutdown waits for the await through
+    // `awaiting_old_task`, and a shutdown that began meanwhile ends the start.
     if (entry.task) |*existing| {
         var old_task = existing.*;
         entry.task = null;
+        entry.awaiting_old_task += 1;
         mutex.unlock(io);
         old_task.await(io);
         mutex.lockUncancelable(io);
+        entry.awaiting_old_task -= 1;
+        entry.changed.broadcast(io);
+        if (closing) return error.HelperFailed;
     }
 
     if (entry.state.waiters == 1) {
@@ -517,6 +537,13 @@ fn waiterCountForTest(identity: [32]u8) u16 {
     defer mutex.unlock(io);
     const entry = findEntryLocked(identity) orelse return 0;
     return entry.state.waiters;
+}
+
+fn closingForTest() bool {
+    const io = io_mod.getIo();
+    mutex.lockUncancelable(io);
+    defer mutex.unlock(io);
+    return closing;
 }
 
 fn isRunningForTest(identity: [32]u8) bool {
@@ -1092,4 +1119,102 @@ test "a woken waiter re-plans instead of taking a token marked expired" {
     defer lease.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("t1", lease.token);
     try std.testing.expectEqual(@as(command_token.Gen, 2), lease.gen);
+}
+
+test "shutdown waits for a start that awaits an old task, and that start spawns nothing" {
+    resetForTest();
+    defer resetForTest();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(cwd);
+
+    const id = testIdentity(16);
+    const conn: Connection = .{
+        .identity = id,
+        .argv = &.{ "/bin/sh", "-c", counter_script },
+        .cwd = cwd,
+    };
+
+    // The old task of an earlier run, still winding down until the test releases it.
+    const Gate = struct {
+        release: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            while (!self.release.load(.acquire)) io_mod.sleep(5 * std.time.ns_per_ms);
+        }
+    };
+    var gate: Gate = .{};
+    {
+        const io = io_mod.getIo();
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
+        const entry = try findOrCreateEntryLocked(id);
+        entry.task = try std.Io.concurrent(io, Gate.run, .{&gate});
+    }
+
+    const Worker = struct {
+        conn: Connection,
+        cancel: std.atomic.Value(bool) = .init(false),
+        err: ?TokenError = null,
+
+        fn run(self: *@This()) void {
+            if (token(std.testing.allocator, self.conn, &self.cancel, null)) |lease| {
+                var started = lease;
+                started.deinit(std.testing.allocator);
+            } else |err| {
+                self.err = err;
+            }
+        }
+    };
+    const Closer = struct {
+        returned: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            shutdown();
+            self.returned.store(true, .release);
+        }
+    };
+    var worker: Worker = .{ .conn = conn };
+    var closer: Closer = .{};
+    const worker_thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
+
+    // Wait until the request is awaiting the old task: it has taken entry.task and set running.
+    var awaiting = false;
+    const await_start = io_mod.milliTimestamp();
+    while (!awaiting and io_mod.milliTimestamp() - await_start < 2_000) {
+        const io = io_mod.getIo();
+        mutex.lockUncancelable(io);
+        const entry = findEntryLocked(id).?;
+        awaiting = entry.state.running and entry.task == null;
+        mutex.unlock(io);
+        if (!awaiting) io_mod.sleep(5 * std.time.ns_per_ms);
+    }
+
+    const closer_thread = try std.Thread.spawn(.{}, Closer.run, .{&closer});
+
+    // Wait until shutdown has begun. If it returns without waiting for the await,
+    // it does so within this window.
+    var began = false;
+    const began_start = io_mod.milliTimestamp();
+    while (!began and io_mod.milliTimestamp() - began_start < 2_000) {
+        began = closingForTest();
+        if (!began) io_mod.sleep(5 * std.time.ns_per_ms);
+    }
+    const window_start = io_mod.milliTimestamp();
+    while (!closer.returned.load(.acquire) and io_mod.milliTimestamp() - window_start < 300) {
+        io_mod.sleep(5 * std.time.ns_per_ms);
+    }
+    const returned_before_release = closer.returned.load(.acquire);
+
+    gate.release.store(true, .release);
+    worker_thread.join();
+    closer_thread.join();
+
+    try std.testing.expect(awaiting);
+    try std.testing.expect(began);
+    try std.testing.expect(!returned_before_release);
+    try std.testing.expectEqual(@as(?TokenError, error.HelperFailed), worker.err);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(io_mod.getIo(), "count", .{}));
 }

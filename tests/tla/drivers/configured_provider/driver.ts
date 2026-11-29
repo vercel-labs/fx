@@ -954,7 +954,7 @@ async function loadAuthGraph(out: string, requests: string[], label: string): Pr
   const dir = join(out, `auth-graph-${label}`);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "Driver.cfg"), ["INIT Init", "NEXT Next", "CONSTANTS", `    Requests = ${set(requests)}`,
-    `    MaxGen = ${AUTH_MAX_GEN}`, "    Design = \"b\"", "    Bug = \"none\"", "    Nonideal = TRUE", `    Exits = ${walkExits}`, "CHECK_DEADLOCK FALSE", ""].join("\n"));
+    `    MaxGen = ${AUTH_MAX_GEN}`, "    Design = \"b\"", "    Bug = \"none\"", "    Nonideal = TRUE", `    Exits = ${walkExits}`, "    Awaits = FALSE", "CHECK_DEADLOCK FALSE", ""].join("\n"));
   const run = await runTlc(dir, "ConfiguredAuth", "Driver.cfg", ["ConfiguredAuth.tla"], tlaDir, ["-dump", "dot,actionlabels", "graph"]);
   if (run.exitCode !== 0) {
     console.log(`TLC failed on ConfiguredAuth.tla (exit ${run.exitCode}); see ${join(dir, "tlc.log")}`);
@@ -1291,7 +1291,7 @@ function obsValue(obs: AuthObs): string {
 }
 
 function authTraceConstants(bug: string): string[] {
-  return ['Requests = {"r1", "r2"}', "MaxGen = 3", 'Design = "b"', `Bug = ${str(bug)}`, "Nonideal = TRUE", "Exits = FALSE"];
+  return ['Requests = {"r1", "r2"}', "MaxGen = 3", 'Design = "b"', `Bug = ${str(bug)}`, "Nonideal = TRUE", "Exits = FALSE", "Awaits = FALSE"];
 }
 
 function buildAuthObservations(
