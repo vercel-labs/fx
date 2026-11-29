@@ -6308,11 +6308,13 @@ test "a finished turn the loop does not save after an earlier save failure is ac
 /// presentation.
 const FlushApp = struct {
     alloc: std.mem.Allocator,
+    workspace_root: []const u8 = "",
     input_runtime: InputRuntime = .{},
     pacer: assistant_pacer.AssistantPacer = .{},
     main_agent: struct {
         total_input_tokens: u64 = 0,
         total_output_tokens: u64 = 0,
+        total_web_search_requests: u64 = 0,
         session: @import("../session/session.zig").SessionRuntime = .{ .max_history_turns = 8 },
         session_persistence: app_session_runtime.Persistence = .{},
         worker: worker_runtime.WorkerRuntime = .{},
@@ -6343,11 +6345,18 @@ const FlushApp = struct {
     fail_commit: bool = false,
     fail_presentation: bool = false,
     commits: usize = 0,
+    permission_state: struct {
+        authority_mutex: std.Io.Mutex = .init,
+    } = .{},
 
     const finished_turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("prompt") }, .assistant = @constCast("answer") } };
 
     pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
         return &self.main_agent;
+    }
+
+    pub fn toolAdvertisementSet(_: *const @This(), _: anytype) @import("../tooling/tool_set.zig").ToolSet {
+        return @import("../../builtins/tools.zig").advertisement_set;
     }
 
     pub fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}

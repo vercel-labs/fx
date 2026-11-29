@@ -3648,6 +3648,8 @@ const CommitSplitTestApp = struct {
     const session_codec = @import("../session/session_codec.zig");
     const model_provider = @import("../config/model_provider.zig");
     const tool_dispatch = @import("../tooling/tool_dispatch.zig");
+    const tool_set_contract = @import("../tooling/tool_set.zig");
+    const builtin_tools = @import("../../builtins/tools.zig");
 
     alloc: Allocator,
     workspace_root: []const u8,
@@ -3683,6 +3685,9 @@ const CommitSplitTestApp = struct {
     shell: transcript_runtime.TranscriptRuntime = .{},
     pacer: assistant_pacer.AssistantPacer = .{},
     metrics: types.Metrics = .{},
+    permission_state: struct {
+        authority_mutex: std.Io.Mutex = .init,
+    } = .{},
     summary_presentations: usize = 0,
     notifications_finished: usize = 0,
     notice_count: usize = 0,
@@ -3706,6 +3711,10 @@ const CommitSplitTestApp = struct {
 
     pub fn toolRegistry(_: *@This(), _: anytype) tool_dispatch.Registry {
         return .{};
+    }
+
+    pub fn toolAdvertisementSet(_: *const @This(), _: anytype) tool_set_contract.ToolSet {
+        return builtin_tools.advertisement_set;
     }
 
     pub fn notificationPresentationFinished(self: *CommitSplitTestApp) void {
