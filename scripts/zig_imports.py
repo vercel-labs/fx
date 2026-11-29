@@ -25,8 +25,9 @@ components is checked before anything under it is read. The list exits 2 and
 names the path when a path is empty, does not exist, leaves the current
 folder, has a symlink in it, or is not a regular file or folder, when a folder
 holds a symlink, a .zig name that is not a regular file, or a folder it cannot
-read, or when a file holds an import path with a quote, a backslash, or a
-control character, which a line cannot show.
+read or search, when it cannot read a .zig file, or when a file holds an
+import path with a quote, a backslash, or a control character, which a line
+cannot show.
 
 Usage:
   python3 scripts/zig_imports.py [--edges] <path>...
@@ -65,10 +66,7 @@ def shown_whole(path: str) -> bool:
 def import_lines(files: Sequence[str], edges: bool) -> list[str]:
     lines = []
     for path in files:
-        try:
-            text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
-        except OSError as error:
-            raise reader.TreeError(f"{path}: {error.strerror}") from None
+        text = reader.read_source(pathlib.Path(), path)
         for call in reader.import_calls(text):
             if not shown_whole(call.path):
                 raise reader.TreeError(f"{path}:{call.line}: an import path that a line cannot show: {json.dumps(call.path)}")

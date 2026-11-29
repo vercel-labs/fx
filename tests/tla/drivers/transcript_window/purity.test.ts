@@ -10,14 +10,36 @@ afterEach(() => {
   for (const folder of folders.splice(0)) rmSync(folder, { recursive: true, force: true });
 });
 
-/// A core file with `production` above its `// Tests` line and `tests` below it.
-function core(production: string, tests = ""): string {
+/// A core file that holds exactly `text`.
+function zigFile(text: string): string {
   const folder = mkdtempSync(join(tmpdir(), "fx-purity-"));
   folders.push(folder);
   const path = join(folder, "core.zig");
-  writeFileSync(path, `${production}// Tests\n${tests}`);
+  writeFileSync(path, text);
   return path;
 }
+
+/// A core file with `production` above its `// Tests` line and `tests` below it.
+function core(production: string, tests = ""): string {
+  return zigFile(`${production}// Tests\n${tests}`);
+}
+
+test("with no // Tests line, an import on the last line is impure", () => {
+  const cases = [
+    ['const std = @import("std");\nconst other = @import("other.zig");', 2],
+    ['const other = @import("other.zig");', 1],
+    ['const std = @import("std");\r\nconst other = @import("other.zig");', 2],
+  ] as const;
+  for (const [text, line] of cases) {
+    expect(impurities(zigFile(text))).toEqual([`@import("other.zig") at line ${line}`]);
+  }
+});
+
+test("an import before // Tests on its line is production code", () => {
+  expect(impurities(zigFile('const std = @import("std");\nconst other = @import("other.zig"); // Tests\n'))).toEqual([
+    '@import("other.zig") at line 2',
+  ]);
+});
 
 test("an import of std, also one with an escaped path, is pure", () => {
   expect(impurities(core('const std = @import("std");\nconst also = @import("\\x73td");\n'))).toEqual([]);
