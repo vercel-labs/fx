@@ -27,6 +27,9 @@ pub const Error = error{
     InvalidInputResponses,
     UnsupportedInputRequest,
     MetadataLimitExceeded,
+    /// A URL question whose URL fx cannot read, or will not open (`elicitation.classifyUrl`): the user hears which.
+    InvalidUrl,
+    InsecureUrl,
 } || Allocator.Error || std.Io.Writer.Error;
 
 const UnsupportedMethod = enum { sampling, roots };
@@ -347,6 +350,8 @@ fn parseElicitationParams(
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.LimitExceeded => return error.MetadataLimitExceeded,
+        error.InvalidUrl => return error.InvalidUrl,
+        error.InsecureUrl => return error.InsecureUrl,
         else => return error.InvalidInputRequired,
     } };
 }
@@ -448,6 +453,42 @@ test "a round the engine read is refused when a key or a form is not one fx can 
     try std.testing.expectError(error.InvalidInputRequired, readRequests(alloc, &.{no_params}, "", .modern_mcp, .{}));
     const not_object: RawRequest = .{ .key = "\"k\"", .kind = .elicitation, .raw = "{\"method\":\"elicitation/create\",\"params\":[]}", .params = "[]" };
     try std.testing.expectError(error.InvalidInputRequired, readRequests(alloc, &.{not_object}, "", .modern_mcp, .{}));
+}
+
+test "a URL question keeps the reason fx will not take its URL for, in the text form of a round and in the engine's slices" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { url: []const u8, want: []const u8 }{
+        .{ .url = "https://example.test/x", .want = "ok" },
+        .{ .url = "http://127.0.0.1/x", .want = "ok" },
+        .{ .url = "http://example.test/x", .want = "InsecureUrl" },
+        .{ .url = "ftp://example.test/x", .want = "InsecureUrl" },
+        .{ .url = "http://127.0.0.2/x", .want = "InsecureUrl" },
+        .{ .url = "http://a.localhost/x", .want = "InsecureUrl" },
+        .{ .url = "https://example.test/x ", .want = "InvalidUrl" },
+        .{ .url = " https://example.test/x", .want = "InvalidUrl" },
+        .{ .url = "https://u@example.test/x", .want = "InvalidUrl" },
+        .{ .url = "not a url", .want = "InvalidUrl" },
+    };
+    for (cases) |case| {
+        var arena: std.heap.ArenaAllocator = .init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const params = try a.print("{{\"mode\":\"url\",\"message\":\"m\",\"url\":\"{s}\"}}", .{case.url});
+        const request = try a.print("{{\"method\":\"elicitation/create\",\"params\":{s}}}", .{params});
+        const text = try a.print("{{\"k\":{s}}}", .{request});
+        const raw = [_]RawRequest{.{ .key = "\"k\"", .kind = .elicitation, .raw = request, .params = params }};
+        var names: [2][]const u8 = undefined;
+        if (parseRequestJsonForWire(alloc, text, .modern_mcp, .{})) |requests| {
+            freeRequests(alloc, requests);
+            names[0] = "ok";
+        } else |err| names[0] = @errorName(err);
+        if (readRequests(alloc, &raw, "", .modern_mcp, .{})) |requests| {
+            freeRequests(alloc, requests);
+            names[1] = "ok";
+        } else |err| names[1] = @errorName(err);
+        try std.testing.expectEqualStrings(case.want, names[0]);
+        try std.testing.expectEqualStrings(case.want, names[1]);
+    }
 }
 
 fn repeatIn(a: Allocator, piece: []const u8, count: usize) ![]u8 {

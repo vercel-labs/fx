@@ -8025,6 +8025,103 @@ describe("acp: model-independent", () => {
     );
   }
 
+  // One rule reads the URL of a URL question, in the engine and in core: a URL fx will not open is declined and says why,
+  // and a string that is no URL is refused as unreadable. `127.0.0.2` and `a.localhost` were declined with a form's
+  // words, and `http://example.test/x` was refused as unreadable, before the engine took core's rule.
+  const urlQuestionRows = [
+    { url: "http://example.test/x", kind: "unsafe" },
+    { url: "ftp://example.test/x", kind: "unsafe" },
+    { url: "http://127.0.0.2/x", kind: "unsafe" },
+    { url: "http://a.localhost/x", kind: "unsafe" },
+    { url: "http://%6cocalhost/x", kind: "unsafe" },
+    { url: "https://example.test/x ", kind: "unreadable" },
+    { url: " https://example.test/x", kind: "unreadable" },
+    { url: "https://[::1]\u00a0", kind: "unreadable" },
+    { url: "https://u@example.test/x", kind: "unreadable" },
+    { url: "not a url", kind: "unreadable" },
+  ] as const;
+  const unsafeNotice = "MCP server 'fixture' asked for input, and fx declined it: the link in it is not a safe web address.";
+  for (const row of urlQuestionRows) {
+    for (const era of ["2026", "2025"] as const) {
+      test(
+        `a ${row.kind} URL question (${JSON.stringify(row.url)}) from a ${era} server is ${row.kind === "unsafe" ? "declined with its true words" : "refused as unreadable"}, and never shown`,
+        async () => {
+          const root = createIsolatedRoot("fx-acp-mcp-url-rule-");
+          const pidPath = join(root.root, "mcp-url-rule.pid");
+          const wirePath = join(root.root, "mcp-url-rule.wire.jsonl");
+          const fixture = era === "2025"
+            ? startLegacyStreamableHttpFixture("2025-11-25", { mode: "elicitation_url", elicitationUrl: row.url, manualUrlCompletion: true })
+            : null;
+          const gateway = startFakeGateway([
+            fakeGatewayToolCall("select_url", "toolbox", { open: MCP_TOOL_NAME }),
+            fakeGatewayToolCall("call_url", "toolbox", { run: MCP_TOOL_NAME, arguments: { text: "url-rule" } }),
+            finalText("URL rule checked"),
+          ]);
+          const directRequests: Array<Record<string, unknown>> = [];
+          try {
+            client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+            await client.request("initialize", { protocolVersion: 1, clientCapabilities: { elicitation: { url: {} } } }, 1);
+            const created = await client.request(
+              "session/new",
+              {
+                cwd: root.workspace,
+                mcpServers: [fixture
+                  ? acpRemoteServer("http", fixture.url, root.workspace)
+                  : acpStdioServer("unused", pidPath, "mrtr_url_required", {
+                    FX_MCP_WIRE_LOG: wirePath,
+                    FX_MCP_EXPECT_ELICITATION: "url",
+                    FX_MCP_ELICITATION_URL: row.url,
+                  })],
+              },
+              2,
+            ) as any;
+            expect(created.error).toBeUndefined();
+            await client.readLine();
+            await client.request("session/set_mode", { modeId: "auto" }, 3);
+            client.setElicitationHandler((params) => {
+              directRequests.push(params);
+              return { action: "accept" };
+            });
+
+            const prompt = await runPrompt(client, "Call the MCP tool that asks for a URL.", TIMEOUT);
+            expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+            // The editor is never asked to open it.
+            expect(directRequests).toHaveLength(0);
+            const texts = prompt.messages
+              .map((message) => message.params?.update)
+              .filter((update) => update?.sessionUpdate === "agent_message_chunk")
+              .map((update) => update.content?.text ?? "");
+            if (row.kind === "unsafe") expect(texts.filter((text) => text.includes(unsafeNotice))).toHaveLength(1);
+            else expect(texts.join("")).not.toContain("fx declined it");
+            // What the server received.
+            if (fixture) {
+              expect(fixture.elicitationResponses).toHaveLength(1);
+              if (row.kind === "unsafe") {
+                expect(fixture.elicitationResponses[0]).toEqual({ jsonrpc: "2.0", id: 9001, result: { action: "decline" } });
+              } else {
+                expect(fixture.elicitationResponses[0]).toMatchObject({ jsonrpc: "2.0", id: 9001, error: { code: -32602 } });
+              }
+            } else {
+              const wire = readFileSync(wirePath, "utf8").trim().split("\n").map((line) => JSON.parse(line).message as Record<string, any>);
+              // No retry: the server is not answered a round fx did not take.
+              expect(wire.filter((message) => message.method === "tools/call")).toHaveLength(1);
+              const toolResult = acpToolResultText(gateway.requests[2]!.body, "call_url");
+              if (row.kind === "unsafe") expect(toolResult).toContain("the server asked for input fx can't give");
+              else expect(toolResult).toContain("the server's answer was malformed");
+            }
+          } finally {
+            await client?.close();
+            if (existsSync(pidPath)) await expectMcpProcessExited(pidPath);
+            gateway.stop();
+            fixture?.stop();
+            rmSync(root.root, { recursive: true, force: true });
+          }
+        },
+        LIVE_TIMEOUT,
+      );
+    }
+  }
+
   test(
     `ACP URL consent completes only after modern MCP retry without prefetching`,
     async () => {
