@@ -1235,8 +1235,16 @@ pub fn Runtime(comptime App: type) type {
                 .delete_to_line_end,
                 .insert_newline,
                 .composer_shortcut,
+                => unreachable,
+                // Each of these returns before this switch: the full
+                // transcript key, the agent list key, the paste bounds, a
+                // remapped byte, and Esc.
                 .toggle_full_transcript,
                 .open_agent_list,
+                .paste_start,
+                .paste_end,
+                .remapped_byte,
+                .escape,
                 => unreachable,
                 .mouse_wheel,
                 .mouse_pointer,
@@ -1291,10 +1299,6 @@ pub fn Runtime(comptime App: type) type {
                     try session_commands.Commands(App).cycleEffort(app, agent);
                     app.shell.render_requests.request(.footer);
                 },
-                .paste_start => dismissActiveMenusThenRedraw(app, agents.screenAgentOf(app)),
-                .paste_end => {},
-                .remapped_byte => unreachable,
-                .escape => unreachable,
                 .ignore => {},
             }
             return .done;
