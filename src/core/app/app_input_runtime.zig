@@ -678,7 +678,7 @@ pub fn Runtime(comptime App: type) type {
             if (terminalPasteActive(app)) return false;
             if (agent.question_prompt.isActive() or approvalOwnsCurrentSurface(app, agent)) return false;
             if (agentsMenuActive(app) or modelPickerShortcutBlocked(app, agent)) return false;
-            if (modelMenuActive(app) or app.input_runtime.model_picker_draft != null) return false;
+            if (modelMenuActive(app) or modelPickerDraftStashed(app)) return false;
             if (completion_rt.hasModelQuery(app) or app.input_runtime.effort_menu.active or
                 completion_rt.slashCompletionCount(app, agent) > 0) return false;
             return activeCompactCommandMenu(app) == null;
@@ -1725,7 +1725,7 @@ pub fn Runtime(comptime App: type) type {
                     // A Ctrl+P flow's or a card's borrowed composer holds only
                     // a picker query. Submitting it as a prompt or command
                     // would act on the stashed draft's pending images.
-                    if (app.input_runtime.model_picker_draft != null or app.input_runtime.card_model_picker_draft != null) {
+                    if (modelPickerDraftStashed(app)) {
                         debug_trace.logf("input", "submit skipped reason=model_picker_borrows_composer", .{});
                         app.shell.render_requests.request(.footer);
                         return;
@@ -2682,6 +2682,12 @@ pub fn Runtime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
+        /// A Ctrl+P or a card's model picker still holds the composer until
+        /// its draft comes back, even once its query is gone.
+        fn modelPickerDraftStashed(app: *App) bool {
+            return app.input_runtime.model_picker_draft != null or app.input_runtime.card_model_picker_draft != null;
+        }
+
         /// Surfaces that own the keyboard make Ctrl+P a no-op instead of
         /// borrowing a composer they are already using.
         fn modelPickerShortcutBlocked(app: *App, agent: *AppAgent) bool {
@@ -2703,7 +2709,7 @@ pub fn Runtime(comptime App: type) type {
         fn effortCycleShortcutBlocked(app: *App, agent: *AppAgent) bool {
             const reason: []const u8 = if (modelPickerShortcutBlocked(app, agent))
                 "surface_owns_input"
-            else if (modelMenuActive(app) or app.input_runtime.model_picker_draft != null)
+            else if (modelMenuActive(app) or modelPickerDraftStashed(app))
                 "model_picker_open"
             else if (completion_rt.hasModelQuery(app))
                 "model_query"
@@ -10883,6 +10889,22 @@ test "app_input_runtime Enter on a typed /model <id> <effort> in a card's model 
     try std.testing.expectEqualStrings(model, app.selected_model.items);
     try std.testing.expect(app.input_runtime.card_model_picker_draft == null);
     try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
+}
+
+test "app_input_runtime a card's model picker keeps Ctrl+T and bound chords out until its draft comes back" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+    app.input_runtime.stashModelPickerDraft();
+    try app.input_runtime.textReplacementState().replace(alloc, "/model ");
+    // Esc dismissed the picker. A subagent's picker keeps the draft set aside
+    // until the next tick settles its target.
+    app.input_runtime.picker.dismissInlinePicker(.model);
+    try std.testing.expect(!input_completion_runtime.CompletionRuntime(RoutingFakeApp).hasModelQuery(&app));
+
+    try std.testing.expect(Runtime(RoutingFakeApp).effortCycleShortcutBlocked(&app, app.agent()));
+    try std.testing.expect(!Runtime(RoutingFakeApp).composerOwnsKeyboard(&app, app.agent()));
 }
 
 test "app_input_runtime Esc over a card's model picker gives the draft back, so the next Enter submits it" {
