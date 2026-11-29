@@ -1765,7 +1765,6 @@ describe("fx ask", () => {
 // A test named "guard: ..." holds on the code before the change.
 describe("fx mcp add and remove refuse what fx would skip", () => {
   const PLAIN_HTTP = "fx uses plain http only for localhost, 127.0.0.1 and [::1]; use https";
-  const NEEDS_PORT = "a plain http address needs a port, such as http://localhost:8080/mcp";
   const AUTHORIZATION = 'fx won\'t send its Authorization header; put the token in "bearer_token_env", or sign in with login';
   const fixFor = (key: string, real: string) =>
     `the key "${key}" looks like a misspelling of "${real}", so fx doesn't read it. Move its servers into "${real}", then delete "${key}", and run the command again`;
@@ -1816,11 +1815,50 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     expect(await loaded(root)).toEqual(["old"]);
   }, 120_000);
 
-  test("add refuses plain http to localhost without a port, and says a port is needed", async () => {
+  const NOT_VALID_URL = 'its "url" isn\'t valid';
+
+  test("add refuses a bracketed host that is no IPv6 literal and a port, says the address isn't valid, and leaves the file as it was", async () => {
     const root = fresh({ mcpServers: { old: { command: "true" } } });
-    await refused(root, ["--no-login", "web", "http://localhost/mcp"], NEEDS_PORT);
-    await refused(root, ["--no-login", "web", "http://127.0.0.1/mcp"], NEEDS_PORT);
-    await refused(root, ["--no-login", "web", "http://[::1]/mcp"], NEEDS_PORT);
+    for (const url of ["https://[::1]evil.test/mcp", "https://[]/mcp", "https://[::1]:foo]/mcp", "https://[::1]::1]/mcp"]) {
+      await refused(root, ["--no-login", "web", url], NOT_VALID_URL);
+    }
+    expect(await loaded(root)).toEqual(["old"]);
+    const added = await mcp(root, "add", "--no-login", "web", "https://[::1]:8443/mcp");
+    expect(added.stderr).toBe("");
+    expect(added.code).toBe(0);
+  }, 120_000);
+
+  test("the skip note for an OAuth resource or client metadata URL with a broken bracketed host says its \"oauth\" isn't valid", async () => {
+    const server = (oauth: object) => ({ type: "http", url: "https://x.example/mcp", oauth });
+    const root = fresh({
+      mcpServers: {
+        res: server({ resource: "https://[::1]evil.test/mcp" }),
+        meta: server({ client_metadata_url: "https://[::1]evil.test/client.json" }),
+        fine: server({ resource: "https://[::1]:8443/mcp", client_metadata_url: "https://[::1]:8443/client.json" }),
+      },
+    });
+    const list = await mcp(root, "list");
+    expect(list.stderr).toBe(
+      "note: ~/.fx/mcp.json server 'res' was skipped: its \"oauth\" isn't valid.\n" +
+        "note: ~/.fx/mcp.json server 'meta' was skipped: its \"oauth\" isn't valid.\n",
+    );
+    expect(list.stdout).toContain("fine");
+    expect(list.stdout).not.toContain("res ");
+  }, 120_000);
+
+  test("add takes plain http to localhost, 127.0.0.1 and [::1] without a port, as port 80, and lists each", async () => {
+    const root = fresh({ mcpServers: { old: { command: "true" } } });
+    const adds: [string, string][] = [
+      ["local1", "http://localhost/mcp"],
+      ["local2", "http://127.0.0.1/mcp"],
+      ["local3", "http://[::1]/mcp"],
+    ];
+    for (const [name, url] of adds) {
+      const added = await mcp(root, "add", "--no-login", name, url);
+      expect(added.stderr).toBe("");
+      expect(added.code).toBe(0);
+    }
+    expect((await loaded(root)).sort()).toEqual(["local1", "local2", "local3", "old"]);
   }, 120_000);
 
   test("add refuses an address with a user name or password, a #fragment, or no host, each for its own reason", async () => {
@@ -2101,11 +2139,13 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     const cases: [string, string][] = [
       ["http://example.com/mcp", PLAIN_HTTP],
       ["http://localhost.:8080/mcp", PLAIN_HTTP],
-      ["http://localhost/mcp", NEEDS_PORT],
       ["https://user:secret@x.example/mcp", 'its "url" has a user name or password in it; remove it'],
       ["https://x.example/mcp#part", 'its "url" has a #fragment; remove it'],
       ["https:///mcp", 'its "url" has no host name'],
       ["ftp://x.example/mcp", 'its "url" must start with https:// (or http:// for localhost)'],
+      ["https://[::1]evil.test/mcp", NOT_VALID_URL],
+      ["https://[]/mcp", NOT_VALID_URL],
+      ["https://[::1]:foo]/mcp", NOT_VALID_URL],
     ];
     for (const [url, why] of cases) {
       const root = fresh({ mcpServers: { web: entry(url), ok: entry("https://x.example/mcp") } });

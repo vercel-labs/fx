@@ -482,6 +482,10 @@ pub fn PasteEditRuntime(comptime App: type) type {
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 if (agents.screenAgentOf(app).session_persistence.session_picker.active) return true;
             }
+            // The agent list sets the draft aside and filters by the composer.
+            if (comptime @hasField(App, "instances")) {
+                if (app.instances.agents_menu.open) return true;
+            }
             return false;
         }
 
@@ -507,7 +511,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 return;
             }
             debug_trace.logf("input", "composer paste empty action=clipboard_image", .{});
-            try image_commands.Commands(App).attachClipboard(app);
+            try image_commands.Commands(App).attachClipboardForEmptyPaste(app);
         }
 
         pub fn finalizePastedBlock(app: *App, agent: *AppAgent, max_input_len: usize) !void {

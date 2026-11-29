@@ -1,5 +1,6 @@
 const std = @import("std");
 const command_lex = @import("command_lex.zig");
+const env_settings = @import("../config/env_settings.zig");
 const safe_git = @import("safe_git.zig");
 
 const max_command_bytes = 8 * 1024;
@@ -2226,12 +2227,29 @@ fn parityShellPath(shell: ParityShell) !?[]const u8 {
         std.Io.Dir.accessAbsolute(std.testing.io, path, .{}) catch continue;
         return path;
     }
-    if (try std.testing.environ.contains(std.testing.allocator, "FX_TEST_SHELL_PARITY_ALL_SHELLS")) {
+    var environ = try std.process.Environ.createMap(std.testing.environ, std.testing.allocator);
+    defer environ.deinit();
+    if (missingShellFails(environ.get("FX_TEST_SHELL_PARITY_ALL_SHELLS"))) {
         // The failure output names the path where the shell was expected.
         std.testing.expectEqualStrings(shell.paths[0], "") catch {};
         return error.TestShellParityShellMissing;
     }
     return null;
+}
+
+/// Whether `raw`, the value of `FX_TEST_SHELL_PARITY_ALL_SHELLS`, makes a
+/// missing shell fail the check instead of skipping it. Only an on value such
+/// as `1` turns it on.
+fn missingShellFails(raw: ?[]const u8) bool {
+    return env_settings.testSwitchOn(raw);
+}
+
+test "only an on value fails a missing parity shell" {
+    try std.testing.expect(!missingShellFails(null));
+    try std.testing.expect(!missingShellFails("0"));
+    try std.testing.expect(!missingShellFails(""));
+    try std.testing.expect(!missingShellFails("false"));
+    try std.testing.expect(missingShellFails("1"));
 }
 
 fn runParityShell(

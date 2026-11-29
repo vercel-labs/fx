@@ -5,6 +5,7 @@ import {
   buildEvalArgs,
   buildEvalProcessEnv,
   FX_BIN,
+  fxChildEnv,
   runEval,
   shouldLoadDotEnv,
 } from "./eval-helpers";
@@ -64,6 +65,16 @@ describe("eval helpers", () => {
         else process.env[key] = value;
       }
     }
+  });
+
+  test("fxChildEnv strips an inherited FX_DEBUG_REVIEW_RECORD and FX_DEBUG_RECORD", () => {
+    const env = fxChildEnv(
+      {},
+      { inherited: { FX_DEBUG_REVIEW_RECORD: "1", FX_DEBUG_RECORD: "1" } },
+    );
+
+    expect(env).not.toHaveProperty("FX_DEBUG_REVIEW_RECORD");
+    expect(env).not.toHaveProperty("FX_DEBUG_RECORD");
   });
 
   test("passes the eval budget to fx --timeout in seconds", () => {

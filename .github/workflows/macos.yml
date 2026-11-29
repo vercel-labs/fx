@@ -15,11 +15,10 @@ on:
         type: boolean
         default: false
 
-# A run started by a label waits for the run in progress instead of
-# cancelling it. A cancelled run still reports its macOS arm64 check, as a
-# failure, which reads as a broken pull request.
+# A label other than ci:macos starts no macOS work and no "macOS arm64" check; ci:macos requests the checks,
+# and giving ignored label runs their own group keeps opening a labeled PR from cancelling its real run.
 concurrency:
-  group: macos-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ (github.event.action == 'labeled' && github.event.label.name != 'ci:macos') && format('macos-label-{0}', github.run_id) || format('macos-{0}', github.event.pull_request.number || github.ref) }}
   cancel-in-progress: ${{ github.event.action != 'labeled' }}
 
 permissions:
@@ -28,6 +27,7 @@ permissions:
 jobs:
   detect:
     name: Detect macOS need
+    if: ${{ !(github.event.action == 'labeled' && github.event.label.name != 'ci:macos') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -170,7 +170,7 @@ jobs:
         working-directory: tests/e2e
 
       # The fake Vercel API runs the sandbox scripts with GNU find, GNU coreutils and bash 4.4, as the Linux sandbox has them.
-      # Each of the two shards runs one of runner.test.ts and sandbox-provider.test.ts, so both need them.
+      # The shard weights decide which shard runs runner.test.ts and sandbox-provider.test.ts, so both shards install them.
       - name: Install the GNU tools the runner E2E files need
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -181,7 +181,7 @@ jobs:
         shell: bash
         run: |
           bun ci-shards.ts --shard-count 2 --shard-index "$SHARD_INDEX" \
-            --only macos-platform-tests.json > "$RUNNER_TEMP/fx-macos-shard.txt"
+            --only macos-platform-tests.json --weights macos-shard-weights.json > "$RUNNER_TEMP/fx-macos-shard.txt"
           files=()
           while IFS= read -r test_file; do
             files+=("$test_file")
@@ -249,8 +249,8 @@ jobs:
           bun test ./tests/tla/drivers/mcp_host/store-lock-budget.test.ts
 
   macos:
-    name: macOS arm64
-    if: ${{ always() }}
+    name: ${{ (github.event.action == 'labeled' && github.event.label.name != 'ci:macos') && 'macOS arm64 (label event, not required)' || 'macOS arm64' }}
+    if: ${{ always() && !(github.event.action == 'labeled' && github.event.label.name != 'ci:macos') }}
     needs: [detect, unit, build, e2e, store-lock]
     runs-on: ubuntu-24.04
     timeout-minutes: 5

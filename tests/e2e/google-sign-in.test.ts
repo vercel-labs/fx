@@ -7,6 +7,7 @@ import {
   cleanupIsolatedTestHome,
   createIsolatedTestHome,
   FX_BIN,
+  fxChildEnv,
   REPO_ROOT,
   runFx,
 } from "../evals/eval-helpers";
@@ -255,7 +256,7 @@ function spawnFxLoginGoogle(
   env: Record<string, string | undefined>,
   options: { pipeStdin?: boolean } = {},
 ) {
-  const childEnv: NodeJS.ProcessEnv = { ...process.env };
+  const childEnv: NodeJS.ProcessEnv = fxChildEnv();
   for (const [k, v] of Object.entries(env)) {
     if (v === undefined) delete childEnv[k];
     else childEnv[k] = v;

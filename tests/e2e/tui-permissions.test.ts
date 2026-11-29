@@ -1431,6 +1431,61 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
   );
 
   test(
+    "1998_E1: main-agent reveal once rejects stale no-op when file changes while prompt is open",
+    async () => {
+      const root = createIsolatedRoot();
+      const target = join(root.external, "private.txt");
+      const content = "private-value\n";
+      writeFileSync(target, content);
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({
+          sandbox: "none",
+          permission: {
+            read: {
+              [`${root.external}/**`]: "ask",
+            },
+          },
+        }),
+      );
+
+      const gateway = startFakeGateway([
+        toolCall("reveal_stale_noop", "write_file", {
+          path: target,
+          content,
+        }),
+        finalText("reveal stale complete"),
+      ]);
+      const launched = await launch(root, gateway, {
+        width: 180,
+        height: 40,
+      });
+
+      await launched.session.sendText("Check the private file.");
+      await waitForFileApproval(launched.session, {
+        intent: "reveal",
+        required: ["private.txt", "No content changes"],
+      });
+
+      writeFileSync(target, "changed-on-disk\n");
+      await decide(launched.session, 1);
+      await launched.session.waitForReplyAndTurnEnd(
+        "reveal stale complete",
+        TIMEOUT,
+      );
+
+      expect(readFileSync(target, "utf8")).toBe("changed-on-disk\n");
+      expect(gateway.requests).toHaveLength(2);
+      expect(gateway.requests[1]!.body).not.toContain("No changes");
+      expect(gateway.requests[1]!.body).toContain(
+        "file mutation rejected because the file changed after preview",
+      );
+      expectCleanStderr(launched.stderrPath);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "file approval style roles render under light and dark themes",
     async () => {
       for (const theme of ["dark", "light"] as const) {
