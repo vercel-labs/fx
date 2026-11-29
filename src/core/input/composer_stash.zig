@@ -66,8 +66,12 @@ pub const State = struct {
     }
 
     /// The same rule as `holdsInput`, for the live composer.
-    pub fn composerHoldsInput(view: ComposerView) bool {
-        return inputHeld(view.edit, view.entities, view.composer_history.draftView());
+    pub fn composerHoldsInput(
+        edit: *const editor_state.State,
+        entities: *const registered_entities.State,
+        history: *const composer_history.State,
+    ) bool {
+        return inputHeld(edit, entities, history.draftView());
     }
 
     fn inputHeld(

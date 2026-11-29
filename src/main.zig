@@ -7033,6 +7033,31 @@ test "main's failed prompt on screen leaves a draft its history browsing set asi
     try std.testing.expect(std.mem.find(u8, trace, "main failed prompt") == null);
 }
 
+test "main's failed prompt over /usage leaves a draft its history browsing set aside for Down" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+
+    try app.input_runtime.composer_history.installTextEntries(alloc, &.{"history entry"});
+    try app.input_runtime.insertionState().insertSlice(alloc, "kept draft", .preserve);
+    try input_completion_runtime.CompletionRuntime(App).navigatePromptHistory(&app, &app.main_agent, -1);
+    try app.input_runtime.textReplacementState().replace(alloc, "");
+    // A personal shortcut opens /usage over the empty composer.
+    app.input_runtime.stashUsageDraft();
+    app.input_runtime.usage_menu.active = true;
+
+    try failPromptOnScreen(&app, "main failed prompt");
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+
+    try input_completion_runtime.CompletionRuntime(App).navigatePromptHistory(&app, &app.main_agent, 1);
+    try std.testing.expectEqualStrings("kept draft", app.input_runtime.edit_state.input.items);
+}
+
 test "main's failed prompt on screen drops a separator left pending from before" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
