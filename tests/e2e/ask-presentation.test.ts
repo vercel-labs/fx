@@ -3544,6 +3544,233 @@ describe("slice 7: fx tool web and search", () => {
   }, TIMEOUT);
 });
 
+describe("slice 8: fx tool view", () => {
+  const BASH_SETTING = ["--config", "experimental.bash_tool=true"];
+  const PNG = join(import.meta.dir, "fixtures", "placeholder-logo.png");
+  const IMAGE_MODELS = [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["vision", "file-input", "tool-use"] }];
+  const TEXT_ONLY_MODELS = [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }];
+
+  test("fx tool view attaches the image, and the next model request carries it", async () => {
+    const root = createRoot();
+    writeFileSync(join(root.workspace, "img.png"), readFileSync(PNG));
+    const gateway = startFakeGateway(
+      [
+        fakeGatewayToolCall("b_view", "bash", { command: `${JSON.stringify(FX_BIN)} tool view img.png; echo "exit=$?"` }),
+        fakeGatewayFinalText("Viewed.\n"),
+      ],
+      { models: IMAGE_MODELS },
+    );
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--yolo", ...BASH_SETTING, "View the image."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TIMEOUT,
+    });
+
+    expect(result.code).toBe(0);
+    const out = toolResultText(gateway.requests[1]!.body, "b_view");
+    expect(out).toContain("exit=0");
+    expect(out).toContain("viewed ");
+    expect(out).toContain("img.png (image/png,");
+    expect(gateway.requests[1]!.body).toContain(readFileSync(PNG).toString("base64"));
+  }, TIMEOUT);
+
+  test("fx tool view on a text file exits 6 and names the next step", async () => {
+    const root = createRoot();
+    writeFileSync(join(root.workspace, "notes.txt"), "plain text\n");
+    const gateway = startFakeGateway(
+      [
+        fakeGatewayToolCall("b_view_text", "bash", {
+          command: `${JSON.stringify(FX_BIN)} tool view notes.txt; echo "exit=$?"`,
+        }),
+        fakeGatewayFinalText("Checked.\n"),
+      ],
+      { models: IMAGE_MODELS },
+    );
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--yolo", ...BASH_SETTING, "View a text file."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TIMEOUT,
+    });
+
+    expect(result.code).toBe(0);
+    const out = (JSON.parse(toolResultText(gateway.requests[1]!.body, "b_view_text")) as { value: string }).value;
+    expect(out).toContain("exit=6");
+    expect(out).toContain("cat, sed, or rg");
+  }, TIMEOUT);
+
+  test("fx tool view on a missing file exits 6", async () => {
+    const root = createRoot();
+    const gateway = startFakeGateway(
+      [
+        fakeGatewayToolCall("b_view_missing", "bash", {
+          command: `${JSON.stringify(FX_BIN)} tool view missing.png; echo "exit=$?"`,
+        }),
+        fakeGatewayFinalText("Checked.\n"),
+      ],
+      { models: IMAGE_MODELS },
+    );
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--yolo", ...BASH_SETTING, "View a missing file."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TIMEOUT,
+    });
+
+    expect(result.code).toBe(0);
+    const out = (JSON.parse(toolResultText(gateway.requests[1]!.body, "b_view_missing")) as { value: string }).value;
+    expect(out).toContain("exit=6");
+  }, TIMEOUT);
+
+  test("fx tool view under a read_file deny rule exits 5 and sends no image", async () => {
+    const root = createRoot();
+    mkdirSync(join(root.home, ".fx"), { recursive: true });
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { bash: "allow", read_file: "deny" } }));
+    writeFileSync(join(root.workspace, "img.png"), readFileSync(PNG));
+    const gateway = startFakeGateway(
+      [
+        fakeGatewayToolCall("b_view_deny", "bash", { command: `${JSON.stringify(FX_BIN)} tool view img.png; echo "exit=$?"` }),
+        fakeGatewayFinalText("Denied.\n"),
+      ],
+      { models: IMAGE_MODELS },
+    );
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--auto", ...BASH_SETTING, "View the image."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TIMEOUT,
+    });
+
+    expect(result.code).toBe(0);
+    const out = (JSON.parse(toolResultText(gateway.requests[1]!.body, "b_view_deny")) as { value: string }).value;
+    expect(out).toContain("exit=5");
+    expect(gateway.requests[1]!.body).not.toContain(readFileSync(PNG).toString("base64"));
+  }, TIMEOUT);
+
+  test("fx tool view under a read_file deny rule exits 5 for folders and FIFOs, and without the rule exits 6 without blocking", async () => {
+    const deniedRoot = createRoot();
+    mkdirSync(join(deniedRoot.home, ".fx"), { recursive: true });
+    writeFileSync(
+      join(deniedRoot.home, ".fx", "settings.json"),
+      JSON.stringify({ permission: { bash: "allow", read_file: { "secret/**": "deny" } } }),
+    );
+    mkdirSync(join(deniedRoot.workspace, "secret", "subdir"), { recursive: true });
+    writeFileSync(join(deniedRoot.workspace, "secret", "img.png"), readFileSync(PNG));
+    const deniedFifo = Bun.spawnSync(["mkfifo", join(deniedRoot.workspace, "secret", "myfifo")]);
+    expect(deniedFifo.exitCode).toBe(0);
+
+    const deniedGateway = startFakeGateway(
+      [
+        fakeGatewayToolCall("b_view_deny_kinds", "bash", {
+          command: [
+            `${JSON.stringify(FX_BIN)} tool view secret/img.png; echo "FILE_EXIT=$?"`,
+            `${JSON.stringify(FX_BIN)} tool view secret/subdir; echo "DIR_EXIT=$?"`,
+            `${JSON.stringify(FX_BIN)} tool view secret/myfifo; echo "FIFO_EXIT=$?"`,
+          ].join("\n"),
+        }),
+        fakeGatewayFinalText("Denied.\n"),
+      ],
+      { models: IMAGE_MODELS },
+    );
+    gateways.push(deniedGateway);
+
+    const deniedRes = await runFx(["ask", "--json", "--auto", ...BASH_SETTING, "View secret paths."], {
+      cwd: deniedRoot.workspace,
+      env: gatewayEnv(deniedRoot.home, deniedGateway),
+      timeoutMs: TIMEOUT,
+    });
+    expect(deniedRes.code).toBe(0);
+    const deniedOut = (JSON.parse(toolResultText(deniedGateway.requests[1]!.body, "b_view_deny_kinds")) as { value: string }).value;
+    expect(deniedOut).toContain("FILE_EXIT=5");
+    expect(deniedOut).toContain("DIR_EXIT=5");
+    expect(deniedOut).toContain("FIFO_EXIT=5");
+    expect(deniedOut).not.toContain("is not a regular file");
+    expect(deniedGateway.requests[1]!.body).not.toContain(readFileSync(PNG).toString("base64"));
+
+    const plainRoot = createRoot();
+    mkdirSync(join(plainRoot.workspace, "subdir"), { recursive: true });
+    const plainFifo = Bun.spawnSync(["mkfifo", join(plainRoot.workspace, "myfifo")]);
+    expect(plainFifo.exitCode).toBe(0);
+
+    const plainGateway = startFakeGateway(
+      [
+        fakeGatewayToolCall("b_view_nonreg", "bash", {
+          command: [
+            `${JSON.stringify(FX_BIN)} tool view subdir; echo "DIR_EXIT=$?"`,
+            `${JSON.stringify(FX_BIN)} tool view myfifo; echo "FIFO_EXIT=$?"`,
+          ].join("\n"),
+        }),
+        fakeGatewayFinalText("Checked.\n"),
+      ],
+      { models: IMAGE_MODELS },
+    );
+    gateways.push(plainGateway);
+
+    const plainRes = await runFx(["ask", "--json", "--yolo", ...BASH_SETTING, "View folder and FIFO."], {
+      cwd: plainRoot.workspace,
+      env: gatewayEnv(plainRoot.home, plainGateway),
+      timeoutMs: TIMEOUT,
+    });
+    expect(plainRes.code).toBe(0);
+    const plainOut = (JSON.parse(toolResultText(plainGateway.requests[1]!.body, "b_view_nonreg")) as { value: string }).value;
+    expect(plainOut).toContain("DIR_EXIT=6");
+    expect(plainOut).toContain("FIFO_EXIT=6");
+    expect(plainOut).toContain("is not a regular file");
+  }, TIMEOUT);
+
+  test("on a model without image input, the viewed image is withheld with a notice that names vision", async () => {
+    const root = createRoot();
+    writeFileSync(join(root.workspace, "img.png"), readFileSync(PNG));
+    const gateway = startFakeGateway(
+      [
+        fakeGatewayToolCall("b_view_text", "bash", { command: `${JSON.stringify(FX_BIN)} tool view img.png; echo "exit=$?"` }),
+        fakeGatewayFinalText("Withheld.\n"),
+      ],
+      { models: TEXT_ONLY_MODELS },
+    );
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--yolo", ...BASH_SETTING, "View the image."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TIMEOUT,
+    });
+
+    expect(result.code).toBe(0);
+    expect(gateway.requests[1]!.body).toContain("this model receives image input through the vision tool");
+    expect(gateway.requests[1]!.body).not.toContain(readFileSync(PNG).toString("base64"));
+  }, TIMEOUT);
+  test("fx tool ask on a host with no question UI exits 6 and tells the model to ask in its reply", async () => {
+    const root = createRoot();
+    const gateway = startFakeGateway(
+      [
+        fakeGatewayToolCall("b_ask_no_ui", "bash", {
+          command: `${JSON.stringify(FX_BIN)} tool ask "Which one?" --option=A --option=B; echo "exit=$?"`,
+        }),
+        fakeGatewayFinalText("Asked.\n"),
+      ],
+      { models: IMAGE_MODELS },
+    );
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--yolo", ...BASH_SETTING, "Ask me a question."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TIMEOUT,
+    });
+
+    expect(result.code).toBe(0);
+    const out = (JSON.parse(toolResultText(gateway.requests[1]!.body, "b_ask_no_ui")) as { value: string }).value;
+    expect(out).toContain("exit=6");
+    expect(out).toContain("Ask in your reply instead");
+  }, TIMEOUT);
+});
+
 function walkAllFiles(dir: string): string[] {
   if (!existsSync(dir)) return [];
   const results: string[] = [];
