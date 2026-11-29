@@ -2,7 +2,6 @@ const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
 const wait_card = @import("../agent/wait_card.zig");
-const workspace_trust = @import("../workspace_trust/workspace_trust.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const app_lifecycle = @import("app_lifecycle.zig");
@@ -379,14 +378,29 @@ fn pendingCardTerminalWireBytes(
     return wire;
 }
 
+fn pendingTailReservedRows(
+    preview: render_engine.frame_layout.TranscriptFlowPreview,
+    card: PendingCardProjection,
+    pending_submission_card: bool,
+    activity_visible: bool,
+) u16 {
+    const trailing_gap: u16 = if (!pending_submission_card and card.leading_advance_rows == 0)
+        @max(preview.trailing_boundary_blank_rows, preview.footer_boundary_gap_rows)
+    else
+        0;
+    const activity_gap: u16 = @intFromBool(activity_visible and card.paint_row_count > 1);
+    return card.row_count +| trailing_gap +| activity_gap;
+}
+
 fn previewWithPendingCard(
     preview: render_engine.frame_layout.TranscriptFlowPreview,
     pending: ?PendingCardProjection,
+    reserved_rows: u16,
 ) render_engine.frame_layout.TranscriptFlowPreview {
-    const card = pending orelse return preview;
+    if (pending == null) return preview;
     var next = preview;
-    next.natural_visual_rows +|= card.row_count;
-    next.cursor_row +|= card.row_count;
+    next.natural_visual_rows +|= reserved_rows;
+    next.cursor_row +|= reserved_rows;
     next.cursor_col = 1;
     next.replaceable_row = next.cursor_row;
     next.tail_kind = .user_turn;
@@ -644,6 +658,7 @@ pub fn Runtime(comptime App: type) type {
             var provider_stage: picker_state.ProviderPickerStage = .provider;
             var provider_picker_items: []const []const u8 = &.{};
             var provider_picker_annotations: []const []const u8 = &.{};
+            var provider_picker_detail_lines: []const []const u8 = &.{};
             var provider_picker_index: usize = 0;
             var provider_picker_window_start: usize = 0;
             var provider_picker_anchor: usize = 0;
@@ -672,6 +687,12 @@ pub fn Runtime(comptime App: type) type {
                     },
                     .api_key => {},
                 }
+                provider_picker_detail_lines = provider_picker_runtime.Runtime(App).selectedDetailLines(
+                    app,
+                    picker_query,
+                    &provider_picker_column,
+                    provider_picker_index,
+                );
             }
 
             const completion_rt = input_completion_runtime.CompletionRuntime(App);
@@ -808,6 +829,7 @@ pub fn Runtime(comptime App: type) type {
                 .provider_picker_stage = provider_stage,
                 .provider_picker_completions = provider_picker_items,
                 .provider_picker_annotations = provider_picker_annotations,
+                .provider_picker_detail_lines = provider_picker_detail_lines,
                 .provider_picker_completion_index = provider_picker_index,
                 .provider_picker_completion_window_start = provider_picker_window_start,
                 .provider_picker_completion_anchor = provider_picker_anchor,
@@ -874,6 +896,9 @@ pub fn Runtime(comptime App: type) type {
                     .query = agent.session_persistence.session_picker.query(),
                     .now_ms = now_ms,
                     .selection_failure = agent.session_persistence.session_picker.selection_failure,
+                    .opening_id = agent.session_persistence.session_picker_open.openingId(),
+                    .rest_loading = agent.session_persistence.pickerListingRest(),
+                    .marker_phase = shimmer_pos,
                 } else .{},
                 .fork_menu = if (comptime agents.hasAgentField(App, "session_persistence"))
                     app_session_runtime.forkMenuProjection(&agent.session_persistence.fork_menu)
@@ -919,7 +944,6 @@ pub fn Runtime(comptime App: type) type {
                     "",
                 .esc_clear_armed = app.input_runtime.gestures.escapeClearArmed(),
                 .esc_interrupt_armed = app.input_runtime.gestures.escapeInterruptArmed(),
-                .trust_prompt = shownTrustPrompt(app),
                 .question = shownQuestion(app, agent),
                 .wait_card = shownWaitCard(app, agent),
                 .statusline = statusline,
@@ -1467,10 +1491,6 @@ pub fn Runtime(comptime App: type) type {
                         .cursor_col = presentation_shell.cursor_col,
                         .replaceable_row = presentation_shell.replaceable_row,
                     };
-                const transcript_preview = previewWithPendingCard(
-                    canonical_transcript_preview,
-                    pending_card,
-                );
                 const neutral_footer = if (footer_measurement) |*measurement|
                     measurement.frameLayoutMeasurement()
                 else
@@ -1486,6 +1506,20 @@ pub fn Runtime(comptime App: type) type {
                         .assistant_turn,
                     ) -| 1;
                 }
+                const pending_tail_reserved_rows: u16 = if (pending_card) |card|
+                    pendingTailReservedRows(
+                        canonical_transcript_preview,
+                        card,
+                        pending_submission_card,
+                        frame_activity != .none,
+                    )
+                else
+                    0;
+                const transcript_preview = previewWithPendingCard(
+                    canonical_transcript_preview,
+                    pending_card,
+                    pending_tail_reserved_rows,
+                );
                 const target_activity_projection: activity_runtime.ActivityProjection = if (footer_measurement) |*measurement|
                     measurement.activity_projection
                 else
@@ -1519,7 +1553,10 @@ pub fn Runtime(comptime App: type) type {
                     else
                         footer_frame.paint.invalidation,
                     .attempt_invalidations = attempt_invalidations,
-                    .pending_tail_rows = if (pending_card) |card| card.row_count else 0,
+                    .pending_tail_rows = pending_tail_reserved_rows,
+                    .pending_tail_paint_rows = if (pending_card) |card| card.paint_row_count else 0,
+                    .pending_submission_card = pending_submission_card,
+                    .pending_submission_leading_rows = if (pending_card) |card| card.leading_advance_rows else 0,
                 };
                 const fixed_point = try presentation_shell.solveFrameWithFooterCloseReset(
                     &app.metrics,
@@ -2197,17 +2234,10 @@ pub fn Runtime(comptime App: type) type {
 
         /// The wait card the agent on screen holds. The open agent list takes
         /// the footer, and `waitCardFor` holds it under the alternate screen,
-        /// so the card returns when either closes. The Folder access screen
-        /// takes the footer ahead of it and the card returns when it closes.
+        /// so the card returns when either closes.
         fn shownWaitCard(app: *const App, agent: *const AppAgent) ?*const wait_card.WaitCardPrompt {
             if (agentsMenuActive(app)) return null;
             return @import("app_agents_runtime.zig").Runtime(App).waitCardFor(app, agent);
-        }
-
-        fn shownTrustPrompt(app: *const App) ?*const workspace_trust.prompt.Prompt {
-            if (comptime !@hasField(App, "trust")) return null;
-            if (app.trust.prompt) |*prompt| return prompt;
-            return null;
         }
 
         fn forkMenuActive(_: *const App, agent: *const AppAgent) bool {
@@ -2235,7 +2265,6 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn anyMenuOrPickerActive(app: *const App, agent: *const AppAgent) bool {
-            if (shownTrustPrompt(app) != null) return true;
             if (comptime @hasField(App, "input_runtime")) {
                 if (comptime @hasDecl(@FieldType(App, "input_runtime"), "hasActiveMenu")) {
                     if (app.input_runtime.hasActiveMenu()) return true;
@@ -2330,6 +2359,9 @@ fn FixedPointTranscriptContext(comptime App: type) type {
         base_invalidation: render_engine.paint_plan.FrameInvalidationSet,
         attempt_invalidations: render_engine.paint_plan.FrameInvalidationSet,
         pending_tail_rows: u16 = 0,
+        pending_tail_paint_rows: u16 = 0,
+        pending_submission_card: bool = false,
+        pending_submission_leading_rows: u16 = 0,
         scroll_facts: ?transcript_runtime.TranscriptScrollFacts = null,
 
         fn prepareCandidate(
@@ -2368,14 +2400,21 @@ fn FixedPointTranscriptContext(comptime App: type) type {
                 self.replay_displaced_footer_history,
             );
             self.scroll_facts = scroll_facts;
-            const canonical_occupied_rows = if (prepared.selection.last_visible_row >= canonical_area.top)
-                prepared.selection.last_visible_row - canonical_area.top + 1
-            else
-                0;
+            const occupied_rows = occupiedTranscriptRowsWithPendingTail(
+                canonical_area.top,
+                prepared.selection.last_visible_row,
+                prepared.cursor.cursor_row,
+                prepared.cursor.cursor_col,
+                self.pending_tail_rows,
+                self.pending_tail_paint_rows,
+                self.pending_submission_card,
+                self.pending_submission_leading_rows,
+                self.frame_activity != .none,
+            );
             return .{
                 .inline_advance_rows = scroll_facts.planned_rows,
                 .occupied_transcript_rows = @min(
-                    canonical_occupied_rows +| self.pending_tail_rows,
+                    occupied_rows,
                     candidate.transcript_area.height(),
                 ),
             };
@@ -2444,12 +2483,50 @@ fn FixedPointTranscriptContext(comptime App: type) type {
                 activity == .overlay_entry,
             );
             self.resolved_target.* = target;
+            const occupied_rows = occupiedTranscriptRowsWithPendingTail(
+                target.target_layout.transcript_area.top,
+                target.target.selection.last_visible_row,
+                target.target.cursor_row,
+                target.target.cursor_col,
+                self.pending_tail_rows,
+                self.pending_tail_paint_rows,
+                self.pending_submission_card,
+                self.pending_submission_leading_rows,
+                activity != .none,
+            );
             return .{ .occupied_transcript_rows = @min(
-                target.occupiedTranscriptRows() +| self.pending_tail_rows,
+                occupied_rows,
                 candidate.transcript_area.height(),
             ) };
         }
     };
+}
+
+fn occupiedTranscriptRowsWithPendingTail(
+    area_top: u16,
+    last_visible_row: u16,
+    cursor_row: u16,
+    cursor_col: u16,
+    pending_tail_rows: u16,
+    pending_tail_paint_rows: u16,
+    pending_submission_card: bool,
+    pending_submission_leading_rows: u16,
+    activity_visible: bool,
+) u16 {
+    const canonical_occupied_rows = if (last_visible_row >= area_top)
+        last_visible_row - area_top + 1
+    else
+        0;
+    if (pending_tail_paint_rows == 0) return canonical_occupied_rows;
+    const leading = if (pending_submission_card)
+        pending_submission_leading_rows
+    else
+        pendingCardLeadingAdvanceRows(cursor_col);
+    const start_row = @max(cursor_row +| leading, area_top);
+    const tail_end_row = start_row +| pending_tail_paint_rows -| 1 +| @intFromBool(activity_visible and pending_tail_paint_rows > 1);
+    const total_end_row = @max(last_visible_row, tail_end_row);
+    const tail_occupied_rows = if (total_end_row >= area_top) total_end_row - area_top + 1 else 0;
+    return @max(canonical_occupied_rows +| pending_tail_rows, tail_occupied_rows);
 }
 
 fn transcriptAreaBeforePendingTail(
@@ -2845,6 +2922,44 @@ test "pending steering cards preserve feedback order and tool waiting placement"
         shell.layout.cols = cols;
         try std.testing.expect((try buildPendingSteeringCardProjection(alloc, &shell, steering, null)) == null);
     }
+}
+
+test "occupiedTranscriptRowsWithPendingTail preserves pending card rows past trailing separator" {
+    const single_rows = occupiedTranscriptRowsWithPendingTail(1, 8, 10, 1, 1, 1, false, 0, false);
+    try std.testing.expectEqual(@as(u16, 10), single_rows);
+    const stacked_rows = occupiedTranscriptRowsWithPendingTail(1, 19, 21, 1, 4, 3, false, 0, false);
+    try std.testing.expectEqual(@as(u16, 23), stacked_rows);
+    const active_rows = occupiedTranscriptRowsWithPendingTail(1, 19, 21, 1, 5, 3, false, 0, true);
+    try std.testing.expectEqual(@as(u16, 24), active_rows);
+    // Mid-line full-screen endpoint keeps canonical + reserved height (`17 + 3 = 20`).
+    const full_rows = occupiedTranscriptRowsWithPendingTail(1, 17, 17, 20, 3, 1, true, 2, false);
+    try std.testing.expectEqual(@as(u16, 20), full_rows);
+
+    const paint = PendingCardPaintContext.init(
+        .{ .bytes = @constCast("a\nb\nc"), .row_count = 3, .paint_row_count = 3, .leading_advance_rows = 0 },
+        .{ .top = 1, .bottom = stacked_rows, .owner = .transcript },
+        21,
+        false,
+    ).?;
+    try std.testing.expectEqual(@as(u16, 21), paint.row);
+    try std.testing.expectEqual(@as(u16, 3), paint.max_rows);
+
+    const base_preview: render_engine.frame_layout.TranscriptFlowPreview = .{
+        .natural_visual_rows = 19,
+        .trailing_boundary_blank_rows = 1,
+        .cursor_row = 21,
+        .cursor_col = 1,
+    };
+    const stacked_card: PendingCardProjection = .{
+        .bytes = @constCast("a\nb\nc"),
+        .row_count = 3,
+        .paint_row_count = 3,
+        .leading_advance_rows = 0,
+    };
+    const reserved = pendingTailReservedRows(base_preview, stacked_card, false, true);
+    try std.testing.expectEqual(@as(u16, 5), reserved);
+    const preview = previewWithPendingCard(base_preview, stacked_card, reserved);
+    try std.testing.expectEqual(@as(u16, 24), preview.natural_visual_rows);
 }
 
 test "pending prompt at an occupied band bottom preserves the summary through adoption" {

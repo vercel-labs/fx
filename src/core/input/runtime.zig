@@ -139,6 +139,18 @@ pub const Runtime = struct {
         return true;
     }
 
+    /// Gives back the draft a Ctrl+P model picker flow set aside, dropping
+    /// the flow's query and stage. False when no flow holds a draft.
+    pub fn restoreShortcutModelPickerDraft(self: *Runtime, alloc: Allocator) bool {
+        if (self.model_picker_draft) |*draft| {
+            self.inputResetState().clearCurrent(alloc);
+            draft.restore(alloc, self.composerStashView());
+            self.model_picker_draft = null;
+            return true;
+        }
+        return false;
+    }
+
     /// Sets the person's draft aside so the model picker a card's "Change
     /// model" opens can use the composer as its query box.
     pub fn stashModelPickerDraft(self: *Runtime) void {
@@ -168,6 +180,25 @@ pub const Runtime = struct {
         var draft = self.usage_draft orelse return false;
         self.usage_draft = null;
         draft.restore(alloc, self.composerStashView());
+        return true;
+    }
+
+    pub fn closeUsageMenuClearingQuery(self: *Runtime, alloc: Allocator, reason: []const u8) bool {
+        if (!self.usage_menu.active) return false;
+        debug_trace.logf("input", "usage menu closed and its query cleared reason={s} query_bytes={d} pasted_blocks={d} image_tokens={d} draft_restored={}", .{
+            reason,
+            self.edit_state.input.items.len,
+            self.entities.pasted_blocks.items.len,
+            self.entities.image_tokens.items.len,
+            self.usage_draft != null,
+        });
+        self.usage_menu.close();
+        self.inputResetState().clearCurrent(alloc);
+        pasted_blocks.clearBlocks(alloc, &self.entities.pasted_blocks);
+        if (self.usage_draft) |*draft| {
+            draft.restore(alloc, self.composerStashView());
+            self.usage_draft = null;
+        }
         return true;
     }
 

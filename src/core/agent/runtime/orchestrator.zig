@@ -3275,6 +3275,55 @@ fn preparedFileMutationTargetMatches(
     };
 }
 
+const PreparedCallFreshness = enum {
+    fresh,
+    target_changed,
+    target_unavailable,
+    file_mutation_target_changed,
+    non_file_mutation,
+    file_mutation_decode_failed,
+};
+
+fn fileMutationAdmissionFreshness(
+    admission: tooling_tool_admission.FileMutationExecutionPreparation,
+    preparation: ?*tool_preparation.Result,
+) PreparedCallFreshness {
+    return switch (admission) {
+        .tool_failure => .file_mutation_decode_failed,
+        .target_resolution_failure => .target_unavailable,
+        .not_file_mutation => .non_file_mutation,
+        .prepared => |prepared| if (preparedFileMutationTargetMatches(preparation, prepared))
+            .fresh
+        else
+            .file_mutation_target_changed,
+    };
+}
+
+fn preparedCallApplicableTargetsFreshness(
+    arena: Allocator,
+    deps: *const AgentRuntimeDeps,
+    config: Config,
+    call: ToolCall,
+    maybe_preparation: ?*tool_preparation.Result,
+) Allocator.Error!PreparedCallFreshness {
+    const preparation = maybe_preparation orelse return .fresh;
+    return switch (preparation.*) {
+        .terminal => .fresh,
+        .candidate => |*candidate| switch (try tool_preparation.ordinaryApplicableTargetFreshnessInScope(
+            arena,
+            call,
+            deps.tool_registry,
+            config.workspace_root,
+            config.access_scope,
+            candidate,
+        )) {
+            .fresh => .fresh,
+            .target_changed => .target_changed,
+            .target_unavailable => .target_unavailable,
+        },
+    };
+}
+
 fn preparedCallApplicableTargetsFresh(
     arena: Allocator,
     deps: *const AgentRuntimeDeps,
@@ -3282,24 +3331,23 @@ fn preparedCallApplicableTargetsFresh(
     call: ToolCall,
     maybe_preparation: ?*tool_preparation.Result,
 ) Allocator.Error!bool {
-    const preparation = maybe_preparation orelse return true;
-    return switch (preparation.*) {
-        .terminal => true,
-        .candidate => |*candidate| tool_preparation.ordinaryApplicableTargetsFreshInScope(
-            arena,
-            call,
-            deps.tool_registry,
-            config.workspace_root,
-            config.access_scope,
-            candidate,
-        ),
-    };
+    return (try preparedCallApplicableTargetsFreshness(
+        arena,
+        deps,
+        config,
+        call,
+        maybe_preparation,
+    )) == .fresh;
 }
 
 const LateTargetResolution = enum {
     may_run,
     scoped_instructions_pending,
-    stale,
+    target_changed,
+    target_unavailable,
+    file_mutation_target_changed,
+    non_file_mutation,
+    file_mutation_decode_failed,
 };
 
 const NotExecutedReason = struct {
@@ -3314,10 +3362,37 @@ fn lateTargetNotExecutedReason(resolution: LateTargetResolution) ?NotExecutedRea
             .result_kind = "scoped_instructions_pending",
             .model_output = types.scoped_instructions_pending_tool_result_output,
         },
-        .stale => .{
+        .target_changed => .{
             .result_kind = "applicable_targets_changed",
+            .model_output = types.target_changed_tool_result_output,
+        },
+        .target_unavailable => .{
+            .result_kind = "applicable_targets_unavailable",
+            .model_output = types.target_unavailable_tool_result_output,
+        },
+        .file_mutation_target_changed => .{
+            .result_kind = "file_mutation_target_changed",
+            .model_output = types.file_mutation_target_changed_tool_result_output,
+        },
+        .non_file_mutation => .{
+            .result_kind = "not_file_mutation",
+            .model_output = types.non_file_mutation_tool_result_output,
+        },
+        .file_mutation_decode_failed => .{
+            .result_kind = "file_mutation_decode_failed",
             .model_output = types.deferred_tool_result_output,
         },
+    };
+}
+
+fn staleLateTargetResolution(freshness: PreparedCallFreshness) LateTargetResolution {
+    return switch (freshness) {
+        .fresh => unreachable,
+        .target_changed => .target_changed,
+        .target_unavailable => .target_unavailable,
+        .file_mutation_target_changed => .file_mutation_target_changed,
+        .non_file_mutation => .non_file_mutation,
+        .file_mutation_decode_failed => .file_mutation_decode_failed,
     };
 }
 
@@ -3339,11 +3414,13 @@ fn lateTargetResolution(
     step_ctx: TraceContext,
     tool_call: ToolCall,
     maybe_preparation: ?tool_preparation.Result,
+    stale_freshness: PreparedCallFreshness,
 ) !LateTargetResolution {
-    const context_registry = deps.context_registry orelse return .stale;
-    const preparation = maybe_preparation orelse return .stale;
+    const stale = staleLateTargetResolution(stale_freshness);
+    const context_registry = deps.context_registry orelse return stale;
+    const preparation = maybe_preparation orelse return stale;
     const stale_candidate = switch (preparation) {
-        .terminal => return .stale,
+        .terminal => return stale,
         .candidate => |*candidate| candidate,
     };
     const late_targets = (try tool_preparation.lateResolvedApplicableTargets(
@@ -3353,7 +3430,7 @@ fn lateTargetResolution(
         config.workspace_root,
         config.access_scope,
         stale_candidate,
-    )) orelse return .stale;
+    )) orelse return stale;
     // The probe is only a question to the registry.
     var resolved_candidate: tool_preparation.Candidate = .{
         .kind = .registered,
@@ -5406,6 +5483,7 @@ fn needsUserFailureKind(
     failure: agent_stream_provider.Failure,
     credential_source: ?types.CredentialSource,
 ) ?runtime_request_recovery.Failure.Kind {
+    if (failure.daily_limit) return .daily_limit;
     if (failure.kind == .quota_exhausted or
         gateway_error_format.namesOutOfCredits(alloc, failure.detail orelse ""))
     {
@@ -5438,9 +5516,24 @@ fn gatewayLogin(credential_source: ?types.CredentialSource) bool {
 fn signInRepairs(credential_source: ?types.CredentialSource) bool {
     const source = credential_source orelse return false;
     return switch (source) {
-        .fx_login, .chatgpt_subscription, .grok_subscription => true,
-        .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .host_managed, .configured => false,
+        .fx_login, .chatgpt_subscription, .grok_subscription, .google_subscription => true,
+        .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured => false,
     };
+}
+
+test "signInRepairs enables sign-in repair for Google AI Pro or Ultra plan and disables it for Gemini API key" {
+    try std.testing.expect(signInRepairs(.google_subscription));
+    try std.testing.expect(!signInRepairs(.gemini_api_key));
+    try std.testing.expect(!signInRepairs(null));
+    const unauthorized = agent_stream_provider.Failure{ .kind = .unauthorized };
+    try std.testing.expectEqual(
+        @as(?runtime_request_recovery.Failure.Kind, .sign_in),
+        needsUserFailureKind(std.testing.allocator, unauthorized, .google_subscription),
+    );
+    try std.testing.expectEqual(
+        @as(?runtime_request_recovery.Failure.Kind, null),
+        needsUserFailureKind(std.testing.allocator, unauthorized, .gemini_api_key),
+    );
 }
 
 /// The provider's HTTP error detail, clipped, as fx shows it.
@@ -5449,8 +5542,10 @@ fn httpFailureDetail(
     failure: agent_stream_provider.Failure,
     job: QueuedPrompt,
     request_capabilities: model_capabilities.Capabilities,
+    prefer_interactive: bool,
 ) ![]const u8 {
-    const detail = if (failure.detail) |body| std.mem.trim(u8, body, " \r\n\t") else "";
+    const raw = if (prefer_interactive) (failure.interactive_detail orelse failure.detail) else failure.detail;
+    const detail = if (raw) |body| std.mem.trim(u8, body, " \r\n\t") else "";
     const clipped = detail[0..@min(detail.len, http_error_detail_max_bytes)];
     return runtime_gateway_step.gatewayHttpErrorDetail(
         arena,
@@ -5470,7 +5565,7 @@ fn pushWaitingHttpFailureReason(
     job: QueuedPrompt,
     request_capabilities: model_capabilities.Capabilities,
 ) !void {
-    const detail = try httpFailureDetail(arena, failure, job, request_capabilities);
+    const detail = try httpFailureDetail(arena, failure, job, request_capabilities, true);
     if (deps.push_interactive_notice) |push| {
         const notice = try gateway_error_format.formatHttpErrorNotice(arena, failureStatus(failure), detail);
         try push(deps.ctx, .{
@@ -5504,7 +5599,7 @@ fn pushRefusedTeamHint(deps: *const AgentRuntimeDeps, arena: Allocator, job: Que
     try deps.pushWarningNotice(message);
 }
 
-const UserAnswer = enum { resend, cancelled, switch_model };
+const UserAnswer = enum { resend, cancelled, switch_model, use_gemini_api_key };
 
 /// Reads the provider, model and capabilities a subagent's continued request
 /// runs with: the pick its worker holds for this one wait, taken so no later
@@ -5547,8 +5642,13 @@ fn waitForUser(
     request_recovery: *runtime_request_recovery.RequestRecovery,
     deps: *const AgentRuntimeDeps,
     kind: runtime_request_recovery.Failure.Kind,
+    failure: agent_stream_provider.Failure,
+    job: QueuedPrompt,
 ) !UserAnswer {
-    var send = try request_recovery.failed(.{ .kind = kind });
+    var send = try request_recovery.failed(.{
+        .kind = kind,
+        .retry_after_ms = if (kind == .daily_limit) retryAfterMs(failure.retry_after_seconds) else null,
+    });
     // fx compacts a request that is too long before it reports one, so the
     // module's compacted send would repeat the same request. That send fails
     // the same way without going out, and the module asks the user.
@@ -5562,6 +5662,15 @@ fn waitForUser(
         return switch (choice) {
             .retry => if (try request_recovery.userContinue() != null) .resend else .cancelled,
             .switch_model => .switch_model,
+            .cancel => .cancelled,
+        };
+    };
+    if (kind == .daily_limit) if (deps.ask_daily_limit) |ask| {
+        const choice = try ask(deps.ctx, job.model, job.credential_source == .google_subscription);
+        debug_trace.logf("recovery", "daily limit choice={s}", .{@tagName(choice)});
+        return switch (choice) {
+            .switch_model => .switch_model,
+            .use_api_key => .use_gemini_api_key,
             .cancel => .cancelled,
         };
     };
@@ -6264,6 +6373,7 @@ fn renewRejectedCredentialForJob(
     job_arena: Allocator,
     active_api_key: *[]const u8,
     owned_api_key: *?[]u8,
+    google_sign_in_required: *bool,
     trace_ctx: TraceContext,
 ) !bool {
     // A host can free the active key while it loads the stored one, such as
@@ -6272,6 +6382,7 @@ fn renewRejectedCredentialForJob(
     const rejected = try alloc.dupe(u8, active_api_key.*);
     defer secret.zeroAndFree(alloc, rejected);
     const renewal = try credential_renewal.renewRejected(deps, alloc, jobSignIn(job.*), rejected, trace_ctx);
+    google_sign_in_required.* = renewal.google_sign_in_required;
     // Adopt the stored one even when it is the rejected token: the job then
     // owns the bytes it holds if the forced refresh gives nothing.
     if (renewal.stored) |stored| adoptJobCredential(alloc, job, job_arena, .reload, stored, active_api_key, owned_api_key, trace_ctx) catch |err| {
@@ -8930,6 +9041,7 @@ fn processQueuedPromptLoop(
         // The next send reads the stored credential again, after a sign-in.
         var credential_reload_pending = false;
         var auth_retry_used = false;
+        var google_sign_in_required = false;
         // The gateway's reason for refusing this request's login is on
         // screen; its resends do not repeat it.
         var auth_reason_shown = false;
@@ -9228,15 +9340,15 @@ fn processQueuedPromptLoop(
             provider_opts.provider_strict = config.provider_strict;
             runtime_telemetry.traceGatewayProviderOptions(step_ctx, gateway_model, attempt_fast_mode, step_effort, provider_opts);
             // A custom connection sends an effort level only when the model's
-            // settings declare it, and the Gateway only when its catalog lists
-            // it. One the person set and the model does not declare is left
-            // out, and the session says so once
-            // (`tests/tla/configured_provider/ConfiguredRequest.tla`
-            // IgnoredEffortNoticed, NoticeOncePerSession). A Gateway catalog
-            // that failed cannot say what it lists, so its drop stays quiet
+            // settings declare it, and providers whose catalog declares effort
+            // levels only when that catalog lists it. One the person set and
+            // the model does not declare is left out, and the session says so
+            // once (`tests/tla/configured_provider/ConfiguredRequest.tla`
+            // IgnoredEffortNoticed, NoticeOncePerSession). A catalog that
+            // failed cannot say what it lists, so its drop stays quiet
             // (`deps.zig` model_catalog_failure).
             const effort_catalog_known = job.provider == .configured or
-                (job.provider == .gateway and deps.model_catalog_failure != null and request_catalog_failure == null);
+                (config.provider_capabilities.declares_effort_levels and deps.model_catalog_failure != null and request_catalog_failure == null);
             if (effort_catalog_known and !step_effort.isDefault() and provider_opts.reasoning == null and !ignored_effort_notified) {
                 ignored_effort_notified = true;
                 if (deps.push_session_notice) |push| {
@@ -9958,6 +10070,7 @@ fn processQueuedPromptLoop(
                     arena,
                     &active_api_key,
                     &owned_refreshed_api_key,
+                    &google_sign_in_required,
                     step_ctx,
                 )) {
                     auth_retry_used = true;
@@ -10226,7 +10339,7 @@ fn processQueuedPromptLoop(
                 continue;
             }
 
-            if (response_failure) |failure| if (isRetryableModelFailure(failure.kind)) {
+            if (response_failure) |failure| if (isRetryableModelFailure(failure.kind) and !failure.daily_limit) {
                 // 429 and 5xx wait and resend through the recovery module,
                 // which honors the server's Retry-After. Esc during the wait
                 // falls through to the cancel path below.
@@ -10320,7 +10433,7 @@ fn processQueuedPromptLoop(
                         request_recovery.sign_in_renewed = .{ .ctx = &stored_sign_in, .check = StoredSignInWatch.renewed };
                     }
                     defer request_recovery.sign_in_renewed = null;
-                    switch (try waitForUser(&request_recovery, deps, kind)) {
+                    switch (try waitForUser(&request_recovery, deps, kind, failure, job)) {
                         .resend => {
                             stream_result.deinit(arena);
                             stream_result_set = false;
@@ -10357,6 +10470,10 @@ fn processQueuedPromptLoop(
                                 reset_stream_for_next_attempt = true;
                                 continue;
                             }
+                        },
+                        .use_gemini_api_key => {
+                            restorePromptAfterTerminalFailure(deps, job, config);
+                            try deps.push_event(deps.ctx, .open_google_api_key_picker);
                         },
                         .cancelled => {},
                     }
@@ -10871,7 +10988,10 @@ fn processQueuedPromptLoop(
                 if (config.recovery_retry_budget_exhausted) |out| out.* = true;
             }
             if (!http_failure_notice_shown) {
-                const http_detail = try httpFailureDetail(arena, failure, job, request_capabilities);
+                const http_detail = if (google_sign_in_required)
+                    credentials.google_sign_in_required_message
+                else
+                    try httpFailureDetail(arena, failure, job, request_capabilities, request_recovery.canAskUser());
                 try deps.push_http_error(deps.ctx, failureStatus(failure), http_detail, job.credential_source);
             }
             if (stop_state.retained_candidate != null) {
@@ -12921,10 +13041,10 @@ fn processQueuedPromptLoop(
             var prepared_file_mutation: ?tooling_tool_admission.PreparedFileMutationCall = null;
             defer if (prepared_file_mutation) |*prepared| prepared.deinit(arena);
 
-            const applicable_targets_fresh = if (is_file_mutation and
+            const call_freshness: PreparedCallFreshness = if (is_file_mutation and
                 preparation_batch.preparations[tool_call_index] != null)
             fresh: {
-                const admission = tooling_tool_admission.prepareFileMutationCall(
+                const admission = tooling_tool_admission.prepareFileMutationCallForExecution(
                     arena,
                     tool_call,
                     .{
@@ -12943,24 +13063,18 @@ fn processQueuedPromptLoop(
                         err,
                     );
                 };
+                const maybe_prep = if (preparation_batch.preparations[tool_call_index]) |*preparation|
+                    preparation
+                else
+                    null;
+                const freshness = fileMutationAdmissionFreshness(admission, maybe_prep);
                 switch (admission) {
-                    .tool_failure => break :fresh false,
-                    // A host tool reuses a reserved mutation name; it has no
-                    // builtin mutation targets to keep fresh.
-                    .not_file_mutation => break :fresh false,
-                    .prepared => |prepared| {
-                        prepared_file_mutation = prepared;
-                        break :fresh preparedFileMutationTargetMatches(
-                            if (preparation_batch.preparations[tool_call_index]) |*preparation|
-                                preparation
-                            else
-                                null,
-                            prepared,
-                        );
-                    },
+                    .prepared => |prepared| prepared_file_mutation = prepared,
+                    .target_resolution_failure, .tool_failure, .not_file_mutation => {},
                 }
+                break :fresh freshness;
             } else if (preparation_batch.preparations[tool_call_index]) |*preparation|
-                preparedCallApplicableTargetsFresh(
+                preparedCallApplicableTargetsFreshness(
                     arena,
                     deps,
                     config,
@@ -12978,8 +13092,8 @@ fn processQueuedPromptLoop(
                     );
                 }
             else
-                true;
-            const late_resolution: LateTargetResolution = if (applicable_targets_fresh)
+                .fresh;
+            const late_resolution: LateTargetResolution = if (call_freshness == .fresh)
                 .may_run
             else
                 lateTargetResolution(
@@ -12990,6 +13104,7 @@ fn processQueuedPromptLoop(
                     step_ctx,
                     tool_call,
                     preparation_batch.preparations[tool_call_index],
+                    call_freshness,
                 ) catch |err| {
                     return settleFailedContextGate(
                         deps,
@@ -13339,7 +13454,7 @@ fn processQueuedPromptLoop(
                     return;
                 }
                 permission_result = maybe_revalidated.?;
-                if (exact_human_approval.kind != .once) {
+                if (permission_result.human_approval.kind != .none) {
                     exact_human_approval = permission_result.human_approval;
                 }
             }
@@ -14774,4 +14889,98 @@ test "pushUnsafeNoRetryStatus records request.attempt() on unsafe_assistant_outp
     const second = fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1];
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.unsafe_tool_start, second.kind);
     try std.testing.expectEqual(@as(usize, 2), second.attempt);
+}
+
+test "file mutation execution freshness gives true reasons for host tools and decode failures" {
+    const builtin_tools = @import("../../../builtins/tools.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const builtin_registry: tool_dispatch.Registry = .{
+        .tools = &.{ builtin_tools.write_file, builtin_tools.edit_file },
+    };
+    const HostHooks = struct {
+        fn deinitInput(_: *anyopaque, _: Allocator) void {}
+        fn decode(_: tool_dispatch.DispatchContext, _: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
+            return .{ .input = .{ .ptr = @ptrFromInt(1), .deinit_fn = deinitInput } };
+        }
+        fn call(_: tool_dispatch.DispatchContext, _: tool_dispatch.ToolInput) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+            return error.InvalidToolArguments;
+        }
+        fn readsOnly(_: tool_dispatch.ToolInput) bool {
+            return false;
+        }
+        fn irreversible(_: tool_dispatch.ToolInput) bool {
+            return false;
+        }
+    };
+    const host_tools = [_]tool_dispatch.Tool{.{
+        .name = "write_file",
+        .description = "",
+        .model_schema = .{ .name = "write_file", .description = "" },
+        .model_visible = false,
+        .executor_kind = .host,
+        .activity_kind = .command,
+        .action_label = "Running",
+        .completed_action_label = "Ran",
+        .decode = HostHooks.decode,
+        .call = HostHooks.call,
+        .reads_only_fn = HostHooks.readsOnly,
+        .irreversible_fn = HostHooks.irreversible,
+    }};
+
+    const host_admission = try tooling_tool_admission.prepareFileMutationCallForExecution(arena, .{
+        .id = "host_write",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\"ignored.txt\"}",
+    }, .{
+        .tool_registry = .{ .tools = &host_tools },
+        .workspace_root = workspace,
+    });
+    const host_reason = lateTargetNotExecutedReason(
+        staleLateTargetResolution(fileMutationAdmissionFreshness(host_admission, null)),
+    ).?;
+    try std.testing.expectEqualStrings(
+        types.non_file_mutation_tool_result_output,
+        host_reason.model_output,
+    );
+
+    const parse_admission = try tooling_tool_admission.prepareFileMutationCallForExecution(arena, .{
+        .id = "bad_json",
+        .name = "write_file",
+        .arguments_json = "{",
+    }, .{
+        .tool_registry = builtin_registry,
+        .workspace_root = workspace,
+    });
+    const parse_reason = lateTargetNotExecutedReason(
+        staleLateTargetResolution(fileMutationAdmissionFreshness(parse_admission, null)),
+    ).?;
+    try std.testing.expectEqualStrings(
+        types.deferred_tool_result_output,
+        parse_reason.model_output,
+    );
+
+    const missing_admission = try tooling_tool_admission.prepareFileMutationCallForExecution(arena, .{
+        .id = "missing_edit",
+        .name = "edit_file",
+        .arguments_json = "{\"path\":\"missing.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}",
+    }, .{
+        .tool_registry = builtin_registry,
+        .workspace_root = workspace,
+    });
+    const missing_reason = lateTargetNotExecutedReason(
+        staleLateTargetResolution(fileMutationAdmissionFreshness(missing_admission, null)),
+    ).?;
+    try std.testing.expectEqualStrings(
+        types.target_unavailable_tool_result_output,
+        missing_reason.model_output,
+    );
 }

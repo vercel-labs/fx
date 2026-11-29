@@ -17,6 +17,15 @@ WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "publish-libfx.yml"
 WAIT_STEP = "Wait for npm to show every published package"
 VERIFY_STEP = "Download and compare the immutable registry versions"
 VERSION = "1.2.3"
+# The wait step must ask npm past its cache, give up on one stalled request
+# within its deadline, and ask the public registry. The fake npm refuses a
+# call that lacks any of these.
+REQUIRED_NPM_FLAGS = (
+    "--prefer-online",
+    "--fetch-timeout=30000",
+    "--fetch-retries=0",
+    "--registry=https://registry.npmjs.org/",
+)
 PACKAGES = (
     "libfx",
     "@libfx/libfx-darwin-arm64",
@@ -36,8 +45,45 @@ import pathlib
 import sys
 
 args = sys.argv[1:]
-if args[0] != "view" or "--json" not in args:
+
+
+def refuse(message: str) -> None:
+    # The step sends npm's stderr to a shared file, so the refusal is also kept
+    # in this test's own folder for the test to read.
+    with open(os.environ["FAKE_NPM_REFUSALS"], "a", encoding="utf-8") as refusals:
+        refusals.write(message + "\n")
+    raise SystemExit(message)
+
+
+# npm reads no options after "--", keeps the last value of a repeated option,
+# takes any number of leading dashes, any number of "no-" prefixes, and any
+# unique start of a name, and lets offline and cache settings win over
+# --prefer-online. So before "--", every option npm could read as one of
+# these settings must be exactly a required flag, once.
+options = args[:args.index("--")] if "--" in args else args
+if args[0] != "view":
     raise SystemExit(f"unexpected npm arguments: {args}")
+if "--json" not in options:
+    refuse(f"npm view lacks --json: {args}")
+required = json.loads(os.environ["FAKE_NPM_REQUIRED_FLAGS"])
+guarded = [flag[2:].split("=", 1)[0] for flag in required] + ["offline", "prefer-offline", "cache-min", "userconfig"]
+for index, arg in enumerate(options):
+    if not arg.startswith("-"):
+        continue
+    name = arg.lstrip("-").split("=", 1)[0]
+    while name.startswith("no-"):
+        name = name[3:]
+    if not name or not any(setting.startswith(name) for setting in guarded):
+        continue
+    value_follows = index + 1 < len(options) and options[index + 1] in ("true", "false")
+    if arg not in required or value_follows:
+        refuse(f"npm view overrides the wait with {arg}: {args}")
+for flag in required:
+    uses = options.count(flag)
+    if uses == 0:
+        refuse(f"npm view lacks {flag}: {args}")
+    if uses > 1:
+        refuse(f"npm view repeats {flag}: {args}")
 name, version = args[1].rsplit("@", 1)
 plan = json.loads(pathlib.Path(os.environ["FAKE_NPM_PLAN"]).read_text())
 calls_path = pathlib.Path(os.environ["FAKE_NPM_CALLS"])
@@ -84,12 +130,33 @@ def step_script(job: str, step: str) -> str:
     return textwrap.dedent(match.group(1))
 
 
+def wait_step_sets_npm_config(job: str) -> bool:
+    """The whole wait step, up to the next step: env: can follow run: |, and run: | can export it."""
+    start = job.index(f"- name: {WAIT_STEP}\n")
+    end = job.find("\n      - name: ", start + 1)
+    step = job[start:] if end == -1 else job[start:end]
+    return "npm_config_" in step.lower()
+
+
 def add_package(path: pathlib.Path, name: str) -> None:
     manifest = json.dumps({"name": name, "version": VERSION}).encode()
     with tarfile.open(path, "w:gz") as archive:
         info = tarfile.TarInfo("package/package.json")
         info.size = len(manifest)
         archive.addfile(info, io.BytesIO(manifest))
+
+
+class PublishQueueTests(unittest.TestCase):
+    def test_every_waiting_publish_keeps_its_place(self) -> None:
+        # CI runs on main can end out of order, so with one waiting run a
+        # newer commit's dev publish could be replaced by an older one's, and
+        # the forward-only check would then hold the dev tag until the next
+        # run.
+        workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+        block = re.search(r"^concurrency:\n((?:  .*\n)+)", workflow, re.MULTILINE)
+        self.assertIsNotNone(block)
+        self.assertIn("cancel-in-progress: false", block.group(1))
+        self.assertRegex(block.group(1), r"(?m)^  queue: max$")
 
 
 class WaitForPublishedPackagesTests(unittest.TestCase):
@@ -116,11 +183,16 @@ class WaitForPublishedPackagesTests(unittest.TestCase):
             "FAKE_NPM_PLAN": str(self.root / "plan.json"),
             "FAKE_NPM_CALLS": str(self.root / "calls.json"),
             "FAKE_SLEEP_CALLS": str(self.root / "sleeps"),
+            "FAKE_NPM_REQUIRED_FLAGS": json.dumps(REQUIRED_NPM_FLAGS),
+            "FAKE_NPM_REFUSALS": str(self.root / "refusals"),
         }
 
-    def run_wait(self, plan: dict, deadline_seconds: int | None = None) -> subprocess.CompletedProcess[str]:
+    def run_wait(
+        self, plan: dict, deadline_seconds: int | None = None, script: str | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         (self.root / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
-        script = self.script
+        (self.root / "refusals").unlink(missing_ok=True)
+        script = self.script if script is None else script
         if deadline_seconds is not None:
             script, count = re.subn(r"\bdeadline_seconds=\d+\n", f"deadline_seconds={deadline_seconds}\n", script)
             self.assertEqual(count, 1, "the wait must name its deadline once")
@@ -136,6 +208,10 @@ class WaitForPublishedPackagesTests(unittest.TestCase):
     def sleeps(self) -> int:
         path = self.root / "sleeps"
         return int(path.read_text()) if path.exists() else 0
+
+    def refusals(self) -> str:
+        path = self.root / "refusals"
+        return path.read_text() if path.exists() else ""
 
     def calls(self) -> dict[str, int]:
         return json.loads((self.root / "calls.json").read_text())
@@ -180,6 +256,96 @@ class WaitForPublishedPackagesTests(unittest.TestCase):
         self.assertEqual(self.sleeps(), 0)
         self.assertIn("::error::npm view @libfx/libfx-darwin-arm64@1.2.3 failed with exit 1 and code 'E401'", result.stdout)
         self.assertIn("npm error code E401", result.stderr)
+
+    def test_the_wait_fails_when_it_drops_any_required_npm_flag(self) -> None:
+        for flag in REQUIRED_NPM_FLAGS:
+            with self.subTest(flag=flag):
+                script, count = re.subn(rf" {re.escape(flag)}(?= )", "", self.script)
+                self.assertEqual(count, 1, f"the wait must pass {flag} to npm view once")
+                result = self.run_wait({}, script=script)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"npm view lacks {flag}", self.refusals())
+
+    def test_the_wait_fails_when_a_required_npm_flag_comes_after_the_end_of_options(self) -> None:
+        for flag in REQUIRED_NPM_FLAGS:
+            with self.subTest(flag=flag):
+                script, count = re.subn(rf" {re.escape(flag)}(?= )", "", self.script)
+                self.assertEqual(count, 1)
+                script = script.replace(" 2>/tmp/npm-view.err", f" -- {flag} 2>/tmp/npm-view.err", 1)
+                result = self.run_wait({}, script=script)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"npm view lacks {flag}", self.refusals())
+
+    def test_the_wait_fails_when_a_later_flag_overrides_a_required_value(self) -> None:
+        for flag in REQUIRED_NPM_FLAGS:
+            name = flag.split("=", 1)[0]
+            override = f"--no-{name[2:]}" if name == flag else f"{name}=other"
+            with self.subTest(flag=flag):
+                script = self.script.replace(" 2>/tmp/npm-view.err", f" {override} 2>/tmp/npm-view.err", 1)
+                self.assertNotEqual(script, self.script)
+                result = self.run_wait({}, script=script)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"npm view overrides the wait with {override}", self.refusals())
+
+    def test_the_wait_fails_when_another_option_changes_how_npm_asks(self) -> None:
+        tail = " 2>/tmp/npm-view.err"
+        edits = {
+            "--prefer-offline": self.script.replace(tail, f" --prefer-offline{tail}", 1),
+            "--offline": self.script.replace(tail, f" --offline{tail}", 1),
+            "--cache-min=9999": self.script.replace(tail, f" --cache-min=9999{tail}", 1),
+            "--userconfig=/tmp/npmrc": self.script.replace(tail, f" --userconfig=/tmp/npmrc{tail}", 1),
+            "--no-prefer-on": self.script.replace(tail, f" --no-prefer-on{tail}", 1),
+            "--reg=https://example.invalid/": self.script.replace(tail, f" --reg=https://example.invalid/{tail}", 1),
+            "--fetch-time=1": self.script.replace(tail, f" --fetch-time=1{tail}", 1),
+            "--prefer-online false": self.script.replace("--prefer-online ", "--prefer-online false ", 1),
+        }
+        for option, script in edits.items():
+            with self.subTest(option=option):
+                self.assertNotEqual(script, self.script)
+                result = self.run_wait({}, script=script)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"npm view overrides the wait with {option.split()[0]}", self.refusals())
+                self.assertNotIn("npm shows", result.stdout)
+
+    def test_the_wait_step_sets_no_npm_config_in_its_environment(self) -> None:
+        self.assertFalse(wait_step_sets_npm_config(self.job))
+        start = self.job.index(f"- name: {WAIT_STEP}\n")
+        end = self.job.find("\n      - name: ", start + 1)
+        end = len(self.job) if end == -1 else end + 1
+        env_after_run = self.job[:end] + '        env:\n          NPM_CONFIG_PREFER_OFFLINE: "true"\n' + self.job[end:]
+        self.assertTrue(wait_step_sets_npm_config(env_after_run), "an env: after run: | counts")
+        marker = "set -euo pipefail\n"
+        inside = self.job.index(marker, start) + len(marker)
+        export_in_run = self.job[:inside] + "          export npm_config_prefer_offline=true\n" + self.job[inside:]
+        self.assertTrue(wait_step_sets_npm_config(export_in_run), "an npm_config_ inside run: | counts")
+
+    def test_the_wait_fails_when_json_comes_after_the_end_of_options(self) -> None:
+        tail = " 2>/tmp/npm-view.err"
+        script, count = re.subn(r"(?<= version) --json(?= )", "", self.script)
+        self.assertEqual(count, 1)
+        result = self.run_wait({}, script=script.replace(tail, f" -- --json{tail}", 1))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("npm view lacks --json", self.refusals())
+
+    def test_the_wait_fails_on_any_dash_form_npm_reads(self) -> None:
+        tail = " 2>/tmp/npm-view.err"
+        for option in (
+            "-offline", "-prefer-offline", "-registry=https://example.invalid/", "-fetch-timeout=1",
+            "-fetch-retries=5", "-no-prefer-online", "---registry=https://example.invalid/",
+            "--no-no-no-prefer-online", "--no-no-prefer-offline",
+        ):
+            with self.subTest(option=option):
+                result = self.run_wait({}, script=self.script.replace(tail, f" {option}{tail}", 1))
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"npm view overrides the wait with {option}", self.refusals())
+
+    def test_the_wait_fails_when_it_repeats_a_required_flag(self) -> None:
+        tail = " 2>/tmp/npm-view.err"
+        for flag in REQUIRED_NPM_FLAGS:
+            with self.subTest(flag=flag):
+                result = self.run_wait({}, script=self.script.replace(tail, f" {flag}{tail}", 1))
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"npm view repeats {flag}", self.refusals())
 
     def test_an_npm_error_on_several_lines_stays_on_one_annotation_line(self) -> None:
         result = self.run_wait({"@libfx/libfx-darwin-arm64": {"error": "E401", "pretty": True}})

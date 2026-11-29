@@ -11,6 +11,8 @@ test {
     _ = @import("core/agent/assistant_presentation.zig");
     _ = @import("core/agent/presentation/inline_render.zig");
     _ = @import("core/auth/credentials.zig");
+    _ = @import("core/auth/google_oauth.zig");
+    _ = @import("core/auth/google_session.zig");
     _ = @import("core/auth/pending_revocation.zig");
     _ = @import("core/auth/oauth_session.zig");
     _ = @import("core/agent/runtime/execution_memory.zig");
@@ -26,7 +28,9 @@ test {
     _ = @import("core/app/app_agents_runtime.zig");
     _ = @import("core/app/app_session_runtime.zig");
     _ = @import("core/cli/doctor_child_status.zig");
+    _ = @import("core/rex_rename/answers.zig");
     _ = @import("core/upgrade/update_target.zig");
+    _ = @import("core/upgrade/upgrade_helpers.zig");
     _ = @import("core/app/trace_report.zig");
     _ = @import("core/compactor/compactor.zig");
     _ = @import("core/app/host_record.zig");
@@ -62,7 +66,6 @@ test {
     _ = @import("core/shared/text_utils.zig");
     _ = @import("core/shared/types.zig");
     _ = @import("core/workspace/network_metrics.zig");
-    _ = @import("core/workspace/repo_root.zig");
     _ = @import("core/shell_command/command_classification.zig");
     _ = @import("core/shell_command/command_effect.zig");
     _ = @import("core/shell_command/command_lex.zig");
@@ -81,6 +84,8 @@ test {
     _ = @import("core/workspace/tool_files.zig");
     _ = @import("gateway/chat_completions_protocol.zig");
     _ = @import("gateway/client.zig");
+    _ = @import("gateway/gemini_errors.zig");
+    _ = @import("gateway/gemini_interactions_protocol.zig");
     _ = @import("gateway/openai_codex.zig");
     _ = @import("gateway/responses_protocol.zig");
     _ = @import("gateway/sse.zig");
@@ -97,9 +102,11 @@ test {
     _ = @import("ui/transcript/frozen_prefix_tests.zig");
     _ = @import("ui/transcript/tool_group_projection.zig");
     _ = @import("core/flight_recorder/reader_fuzz.zig");
+    _ = @import("core/flight_recorder/gaps_fuzz.zig");
     _ = @import("ui/transcript/transcript_window_fuzz.zig");
     _ = @import("core/runner/vercel/vercel.zig");
     _ = @import("core/runner/config.zig");
+    _ = @import("core/runner/consent.zig");
     _ = @import("core/runner/vercel/api.zig");
     _ = @import("core/runner/vercel/bring_back.zig");
     _ = @import("core/runner/vercel/credentials.zig");

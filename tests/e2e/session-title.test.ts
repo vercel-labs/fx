@@ -123,8 +123,9 @@ test("fx ask generates a model title for a fresh session", async () => {
     expect(list.stdout).toContain(GENERATED_TITLE);
   } finally {
     gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
   }
-});
+}, 60_000);
 
 test("fx ask keeps the derived title when session_titles is off", async () => {
   const root = createFixtureRoot("disabled", JSON.stringify({ session_titles: false }));
@@ -141,23 +142,37 @@ test("fx ask keeps the derived title when session_titles is off", async () => {
     expect(sessionTitles(root)).not.toContain(GENERATED_TITLE);
   } finally {
     gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
   }
-});
+}, 45_000);
 
 test("fx ask keeps the derived title when the title model output is unusable", async () => {
   const root = createFixtureRoot("unusable");
-  const gateway = startDynamicFakeGateway(_raw => fakeGatewayFinalText("MAIN_ANSWER_OK"), {
+  const tracePath = join(root.root, "trace.log");
+  let titleSent = false;
+  const gateway = startDynamicFakeGateway(async () => {
+    await waitUntil(
+      () => titleSent && traceHas(tracePath, "event=title_generation_done status=unavailable"),
+      "the unusable title task to finish before the main answer",
+    );
+    return fakeGatewayFinalText("MAIN_ANSWER_OK");
+  }, {
     models: [{ id: MAIN_MODEL, type: "language", tags: ["tool-use"] }],
-    titleResponses: [fakeGatewayFinalText("\n  \n")],
+    titleResponses: [() => {
+      titleSent = true;
+      return fakeGatewayFinalText("\n  \n");
+    }],
   });
   try {
     const result = await runFx(["ask", "refactor the renderer loop to fix the crash"], {
       cwd: root.workspace,
-      env: baseEnv(root, gateway),
+      env: { ...baseEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "session" },
       timeoutMs: 30_000,
     });
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("MAIN_ANSWER_OK");
+    expect(traceHas(tracePath, "event=title_generation_done status=unavailable")).toBe(true);
+    expect(traceHas(tracePath, "reason=exit_no_wait")).toBe(false);
     const titles = sessionTitles(root);
     expect(titles.length).toBe(1);
     expect(titles[0]).toContain("refactor the renderer loop");
@@ -165,8 +180,9 @@ test("fx ask keeps the derived title when the title model output is unusable", a
     expect(titles[0].length).toBeGreaterThan(0);
   } finally {
     gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
   }
-});
+}, 60_000);
 
 test("fx ask exits soon after its answer while the title request never answers", async () => {
   const root = createFixtureRoot("title-hang");
@@ -396,6 +412,7 @@ test.skipIf(SKIP_TMUX)("tui trace report shows an installed session title", asyn
   } finally {
     await tui?.kill();
     gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
   }
 }, 60_000);
 
@@ -432,6 +449,7 @@ test.skipIf(SKIP_TMUX)("tui trace report explains why no session title was gener
   } finally {
     await tui?.kill();
     gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
   }
 }, 60_000);
 
@@ -455,6 +473,7 @@ test.skipIf(SKIP_TMUX)("tui shows the generated session title", async () => {
   } finally {
     await tui?.kill();
     gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
   }
 }, 60_000);
 
@@ -507,6 +526,7 @@ test.skipIf(SKIP_TMUX)("tui generates a title in the fresh session an upgrade re
     await tui?.kill();
     gateway.stop();
     release.stop();
+    rmSync(root.root, { recursive: true, force: true });
   }
 }, 120_000);
 

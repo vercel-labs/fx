@@ -503,16 +503,6 @@ function captureFxProcessState(): string {
   }
 }
 
-// A copy of env without FX_HOME, which moves fx's profile out of HOME, so fx
-// gets a developer's FX_HOME only when a test passes one itself.
-export function envWithoutFxHome(
-  env: Record<string, string | undefined> = process.env,
-): Record<string, string | undefined> {
-  const copy = { ...env };
-  delete copy.FX_HOME;
-  return copy;
-}
-
 /// The credentials fx reads from the environment.
 export const CREDENTIAL_ENV_KEYS = [
   "AI_GATEWAY_API_KEY",
@@ -541,6 +531,12 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_GROK_REVOKE_URL",
   "FX_TEST_GROK_TOKEN_URL",
   "FX_TEST_GROK_USERINFO_URL",
+  "FX_TEST_GEMINI_BASE_URL",
+  "FX_TEST_GOOGLE_AUTH_URL",
+  "FX_TEST_GOOGLE_CLIENT_ID",
+  "FX_TEST_GOOGLE_CLIENT_SECRET",
+  "FX_TEST_GOOGLE_REVOKE_URL",
+  "FX_TEST_GOOGLE_TOKEN_URL",
   "FX_TEST_OPENAI_CODEX_MODELS_URL",
   "FX_TEST_OPENAI_CODEX_RESPONSES_URL",
   "FX_TEST_XAI_GROK_MODALITIES_URL",
@@ -564,6 +560,11 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   // A terminal that supports program resume, such as Rex, gives each shell a
   // token, and every test's fx would then send resume reports with it.
   "OSC7577_TOKEN",
+  // A Rex tab gives each shell these, and a test's fx must never reach the
+  // developer's Rex through them.
+  "REX_BIN_DIR",
+  "REX_BLOCK",
+  "REX_SERVER",
   // fx reads its test holds, fault injections, and timing overrides in release
   // builds, so a switch left in the outer shell would change every test's fx.
   // A test that sets one passes it explicitly.
@@ -580,6 +581,8 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_RECOVERY_RETRY_BUDGET_MS",
   "FX_TEST_REPORT_DELIVERY_HELD",
   "FX_TEST_REPORT_DELIVERY_RELEASE",
+  "FX_TEST_SESSION_OPEN_HELD",
+  "FX_TEST_SESSION_OPEN_RELEASE",
   "FX_TEST_SESSION_WRITE_HELD",
   "FX_TEST_SESSION_WRITE_RELEASE",
   "FX_TEST_SHELL_QUIET_NOTICE_MS",
@@ -588,7 +591,6 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_SHUTDOWN_RELEASE_HELD",
   "FX_TEST_SHUTDOWN_RELEASE_RELEASE",
   "FX_TEST_SKIP_ONBOARDING",
-  "FX_TEST_SKIP_WORKSPACE_TRUST",
   "FX_TEST_STEER_YIELD_GRACE_MS",
   "FX_TEST_SUBAGENT_CLOSE_HELD",
   "FX_TEST_SUBAGENT_CLOSE_RELEASE",

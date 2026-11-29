@@ -18,7 +18,6 @@ import {
   cleanupIsolatedTestHome,
   createIsolatedTestHome,
   DEFAULT_UNSET_ENV_KEYS,
-  envWithoutFxHome,
   FX_BIN,
   fxChildEnv,
   needsProcessSnapshot,
@@ -47,7 +46,6 @@ import {
 const tmuxTest = test.skipIf(!tmuxAvailable());
 const TMUX_DEFAULT_TEST_SWITCHES = new Set<string>([
   "FX_TEST_SKIP_ONBOARDING",
-  "FX_TEST_SKIP_WORKSPACE_TRUST",
   "FX_TEST_INPUT_LOOP_NETWORK_GUARD",
 ]);
 const UNIT_ONLY_TEST_ENV_KEYS = new Set<string>([
@@ -817,13 +815,6 @@ tmuxTest("tmux launch drops an inherited FX_HOME unless the test passes one", as
     else process.env.FX_HOME = previous;
     rmSync(root, { recursive: true, force: true });
   }
-});
-
-test("envWithoutFxHome drops FX_HOME and keeps the rest", () => {
-  const env = { FX_HOME: "/Users/example/profile", HOME: "/Users/example", PATH: "/usr/bin" };
-
-  expect(envWithoutFxHome(env)).toEqual({ HOME: "/Users/example", PATH: "/usr/bin" });
-  expect(env.FX_HOME).toBe("/Users/example/profile");
 });
 
 test("fxChildEnv drops every name on the unset list and keeps the caller's own", () => {

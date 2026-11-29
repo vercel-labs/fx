@@ -306,6 +306,7 @@ const StoredResult = struct {
     end_record: ?usize = null,
     unavailable: bool = false,
     required_replay_unavailable: bool = false,
+    retained_command_complete: bool = false,
     line_prefix: []const u8 = "  ",
 
     fn deinit(self: StoredResult, alloc: Allocator) void {
@@ -5340,6 +5341,12 @@ fn appendStoredResultFallback(
 ) !bool {
     const styled_prefix = try styledSecondaryLinePrefix(alloc, styles, stored.line_prefix);
     defer alloc.free(styled_prefix);
+    if (stored.retained_command_complete and !stored.required_replay_unavailable) {
+        if (stored.retained_command_fallback) |retained| {
+            return walker.append(retained);
+        }
+        return true;
+    }
     if (stored.required_replay_unavailable) {
         if (stored.retained_command_fallback) |retained| {
             if (!try walker.append(retained)) return false;
@@ -5463,6 +5470,9 @@ const StoredResultDegradation = enum { retry, unavailable };
 fn degradeStoredResult(stored: *StoredResult, err: anyerror) StoredResultDegradation {
     if (activateStoredResultFallback(stored, err)) return .retry;
     stored.unavailable = true;
+    if (err == error.ResultHandleUnavailable and stored.retained_command_complete) {
+        stored.required_replay_unavailable = false;
+    }
     logStoredResultUnavailable(stored.handle, err);
     return .unavailable;
 }
@@ -5855,6 +5865,7 @@ const ProjectionSourceIndex = struct {
     fn renderableCommandBlockIndexForEntry(self: *const ProjectionSourceIndex, entry_id: u32) ?usize {
         const block_index = self.commandBlockIndexForEntry(entry_id) orelse return null;
         const block = self.command_blocks[block_index];
+        if (block.tail_trimmed) return null;
         return if (block.canReconstructEntries() or block.retention_overflow) block_index else null;
     }
 
@@ -6329,10 +6340,12 @@ fn appendOpenEndedStoredCommandTail(
     context: *ProjectionComposeContext,
     stored_value: StoredResult,
     start_record: usize,
+    retained_command_complete: bool,
 ) !void {
     var stored = stored_value;
     stored.start_record = start_record;
     stored.end_record = null;
+    stored.retained_command_complete = retained_command_complete;
     stored.retained_command_fallback = try context.alloc.alloc(u8, 0);
     try context.builder.appendStoredResult(stored);
 }
@@ -6421,6 +6434,10 @@ fn appendCommandBlockAtEntry(
             (storedResultForDetail(command_detail) != null or command_detail.result != null)
     else
         false;
+    const has_full_in_memory = !block.retention_overflow and
+        !block.tail_trimmed and
+        block.lines.items.len >= block.total_lines and
+        block.lines.items.len > 0;
     const stored_terminal_source = if (detail) |command_detail|
         if (!active_partial) terminalStoredCommandSource(command_detail) else null
     else
@@ -6497,10 +6514,13 @@ fn appendCommandBlockAtEntry(
                 }
             }
             if (stored_terminal_source) |stored| {
+                const complete_without_artifact = has_full_in_memory and
+                    command_detail.command_artifact_handle == null;
                 try appendOpenEndedStoredCommandTail(
                     context,
                     stored,
                     block.total_lines,
+                    complete_without_artifact,
                 );
                 ends_with_newline = true;
             }
@@ -6890,6 +6910,7 @@ fn appendDetailContent(
         null;
     const deferred_command_source = if (owned_command_block_index) |block_index| blk: {
         const block = command_blocks[block_index];
+        if (block.tail_trimmed) break :blk false;
         break :blk (block.canReconstructEntries() or block.retention_overflow) and
             if (commandDeferredAnchorEntryId(block)) |entry_id|
                 transcriptHasEntry(entries, entry_id)
@@ -6920,7 +6941,17 @@ fn appendDetailContent(
         isActivePartialCommand(detail, command_blocks[block_index])
     else
         false;
-    const stored_result = if (deferred_command_source)
+    const retained_complete_command_block = if (command_block_index) |block_index| blk: {
+        const block = command_blocks[block_index];
+        const no_stored_command_replay = (detail.command_output_replay == null or
+            detail.command_output_replay.? == .unavailable) and
+            detail.command_artifact_handle == null;
+        break :blk no_stored_command_replay and
+            !block.retention_overflow and
+            block.lines.items.len >= block.total_lines and
+            block.lines.items.len > 0;
+    } else false;
+    const stored_result = if (deferred_command_source or retained_complete_command_block)
         null
     else
         authoritative_stored_result;
@@ -6941,6 +6972,14 @@ fn appendDetailContent(
         var stored = stored_value;
         stored.line_prefix = detail_indent;
         if (isCapturedCommandDetail(detail) and stored.kind == .command_replay) {
+            if (owned_command_block_index) |block_index| {
+                const block = command_blocks[block_index];
+                stored.retained_command_complete = detail.command_artifact_handle == null and
+                    !block.retention_overflow and
+                    block.canReconstructEntries() and
+                    block.lines.items.len >= block.total_lines and
+                    block.lines.items.len > 0;
+            }
             stored.retained_command_fallback = try degradedInlineCommandFallback(
                 alloc,
                 entries,
@@ -6954,7 +6993,7 @@ fn appendDetailContent(
             var fallback: std.Io.Writer.Allocating = .init(alloc);
             errdefer fallback.deinit();
             const block = command_blocks[block_index];
-            _ = if (block.canReconstructEntries())
+            _ = if (block.canReconstructEntries() or block.tail_trimmed)
                 try appendCommandBlock(&fallback.writer, alloc, block, styles, builder.projection_cols)
             else
                 try appendRetainedCommandEntries(&fallback.writer, entries, block);
@@ -6973,6 +7012,16 @@ fn appendDetailContent(
             builder.projection_cols,
         );
         ends_with_newline = true;
+    } else if (retained_complete_command_block) {
+        if (command_block_index) |block_index| {
+            ends_with_newline = try appendCommandBlock(
+                &out.writer,
+                alloc,
+                command_blocks[block_index],
+                styles,
+                builder.projection_cols,
+            );
+        }
     } else if (detail.result) |result| {
         if (isCapturedCommandDetail(detail)) {
             var rendered: std.Io.Writer.Allocating = .init(alloc);
@@ -7018,7 +7067,7 @@ fn appendDetailContent(
         }
         ends_with_newline = true;
     }
-    if (!deferred_command_source and stored_result == null and detail.result == null and !active_partial) {
+    if (!deferred_command_source and stored_result == null and detail.result == null and !active_partial and !retained_complete_command_block) {
         if (command_block_index) |block_index| {
             ends_with_newline = try appendCommandBlock(
                 &out.writer,
@@ -7056,6 +7105,14 @@ fn degradedInlineCommandFallback(
     var fallback: std.Io.Writer.Allocating = .init(alloc);
     errdefer fallback.deinit();
 
+    if (owned_command_block_index) |block_index| {
+        const block = command_blocks[block_index];
+        if (!block.retention_overflow and block.canReconstructEntries() and block.lines.items.len >= block.total_lines and block.lines.items.len > 0) {
+            _ = try appendCommandBlock(&fallback.writer, alloc, block, styles, cols);
+            if (fallback.written().len > 0) return fallback.toOwnedSlice();
+        }
+    }
+
     if (detail.result) |result| {
         if (try appendInlineCommandResult(
             &fallback.writer,
@@ -7068,7 +7125,7 @@ fn degradedInlineCommandFallback(
 
     if (owned_command_block_index) |block_index| {
         const block = command_blocks[block_index];
-        _ = if (block.canReconstructEntries())
+        _ = if (block.canReconstructEntries() or block.tail_trimmed)
             try appendCommandBlock(&fallback.writer, alloc, block, styles, cols)
         else
             try appendRetainedCommandEntries(&fallback.writer, entries, block);
@@ -7186,4 +7243,135 @@ test "containsIgnoringSgr matches arguments inside styled tool headings" {
     try std.testing.expect(!containsIgnoringSgr("Sent input to python3", "y"));
     try std.testing.expect(containsIgnoringSgr("Read src/foo.zig:1-10", "src/foo.zig"));
     try std.testing.expect(containsIgnoringSgr("Sent y then python3", "y"));
+}
+
+test "retained complete command block renders output once when detail.result is null" {
+    const alloc = std.testing.allocator;
+    const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
+        .id = 1,
+        .created_at_ms = 0,
+        .bytes = @constCast("● Ran command\n"),
+        .class = .tool_status,
+    } }};
+    var blocks = [_]command_output_runtime.CommandOutputBlock{.{ .entry_id = 2 }};
+    defer blocks[0].deinit(alloc);
+    try blocks[0].lines.append(alloc, .{
+        .stream = .stdout,
+        .text = try alloc.dupe(u8, "DEDUP_CMD_LINE_0"),
+        .record_ordinal = 0,
+    });
+    try blocks[0].lines.append(alloc, .{
+        .stream = .stdout,
+        .text = try alloc.dupe(u8, "DEDUP_CMD_LINE_1"),
+        .record_ordinal = 1,
+    });
+    blocks[0].total_lines = 2;
+
+    var details = [_]ToolDetailRecord{.{
+        .entry_id = 1,
+        .tool_name = try alloc.dupe(u8, "shell"),
+        .result = null,
+        .command_output_replay = .unavailable,
+        .command_output_entry_id = 2,
+        .outcome = .completed,
+    }};
+    defer details[0].deinit(alloc);
+
+    var projection = try buildProjection(
+        alloc,
+        &entries,
+        &details,
+        &blocks,
+        .{ .system_notice_label_style = "", .system_notice_text_style = "", .reset_style = "", .dim_style = "", .red_style = "" },
+        80,
+        null,
+    );
+    defer projection.deinit(alloc);
+    const source = try renderProjectionViewportSource(alloc, &projection, null, 80, 20, 0);
+    defer alloc.free(source);
+
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "DEDUP_CMD_LINE_0"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "DEDUP_CMD_LINE_1"));
+}
+
+test "zero-line command output block preserves detail.result and unavailable replay notice in Ctrl+O" {
+    const alloc = std.testing.allocator;
+    const styles: transcript_blocks.Styles = .{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+
+    // Case A: split/non-deferred 0-line block still renders detail.result.
+    {
+        const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
+            .id = 1,
+            .created_at_ms = 0,
+            .bytes = @constCast("● Ran command\n"),
+            .class = .tool_status,
+        } }};
+        var blocks = [_]command_output_runtime.CommandOutputBlock{.{
+            .entry_id = 2,
+            .total_lines = 0,
+        }};
+        defer blocks[0].deinit(alloc);
+        var details = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .tool_name = try alloc.dupe(u8, "shell"),
+            .result = try alloc.dupe(u8, "exit_code=1\n<stderr>\nZERO_LINE_IMPORTANT_ERROR\n</stderr>\n"),
+            .command_output_replay = null,
+            .command_output_entry_id = 2,
+            .outcome = .failed,
+        }};
+        defer details[0].deinit(alloc);
+
+        var projection = try buildProjection(alloc, &entries, &details, &blocks, styles, 80, null);
+        defer projection.deinit(alloc);
+        const source = try renderProjectionViewportSource(alloc, &projection, null, 80, 20, 0);
+        defer alloc.free(source);
+
+        try std.testing.expect(std.mem.find(u8, source, "ZERO_LINE_IMPORTANT_ERROR") != null);
+    }
+
+    // Case B: deferred 0-line block with unavailable replay keeps the unavailable notice.
+    {
+        const entries = [_]transcript_blocks.TranscriptEntry{
+            .{ .raw_bytes = .{
+                .id = 1,
+                .created_at_ms = 0,
+                .bytes = @constCast("● Ran command\n"),
+                .class = .tool_status,
+            } },
+            .{ .raw_bytes = .{
+                .id = 2,
+                .created_at_ms = 0,
+                .bytes = @constCast("│ placeholder\n"),
+                .class = .command_output,
+            } },
+        };
+        var blocks = [_]command_output_runtime.CommandOutputBlock{.{
+            .entry_id = 2,
+            .total_lines = 0,
+        }};
+        defer blocks[0].deinit(alloc);
+        var details = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .tool_name = try alloc.dupe(u8, "shell"),
+            .result = try alloc.dupe(u8, "exit_code=1\n<stderr>\nZERO_LINE_UNAVAILABLE_ERR\n</stderr>\n"),
+            .result_handle = try alloc.dupe(u8, "missing-result.txt"),
+            .command_output_replay = .unavailable,
+            .command_output_entry_id = 2,
+            .outcome = .failed,
+        }};
+        defer details[0].deinit(alloc);
+
+        var projection = try buildProjection(alloc, &entries, &details, &blocks, styles, 80, null);
+        defer projection.deinit(alloc);
+        const source = try renderProjectionViewportSource(alloc, &projection, null, 80, 20, 0);
+        defer alloc.free(source);
+
+        try std.testing.expect(std.mem.find(u8, source, "… full output unavailable") != null);
+    }
 }

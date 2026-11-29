@@ -443,7 +443,17 @@ fn authPickerInteractionHint(view: auth_runtime.PickerView, width: u16) ?[]const
     if (!view.active or view.include_skip) return null;
 
     if (view.stage == .api_key and view.api_key_inline) {
-        const key_variants = [_][]const u8{
+        const key_variants = if (view.api_key_target == .google) blk: {
+            const full_hint = if (std.mem.eql(u8, view.api_key_backend_label, "macOS Keychain"))
+                "enter saves     esc cancels     macOS Keychain"
+            else
+                "enter saves     esc cancels     profile file";
+            break :blk [_][]const u8{
+                full_hint,
+                "enter saves  esc cancels",
+                "enter  esc",
+            };
+        } else [_][]const u8{
             "enter saves     esc cancels     " ++ credentials.stored_key_backend_label,
             "enter saves  esc cancels",
             "enter  esc",
@@ -496,6 +506,18 @@ fn authPickerInteractionHint(view: auth_runtime.PickerView, width: u16) ?[]const
         "enter  tab  esc",
         "enter tab esc",
     };
+    const google_browser_variants = [_][]const u8{
+        "enter reopens browser · tab pastes URL · esc cancels",
+        "enter browser  tab paste url  esc cancels",
+        "enter  tab  esc",
+        "enter tab esc",
+    };
+    const google_manual_variants = [_][]const u8{
+        "enter submits URL · tab returns to browser · esc cancels",
+        "enter submits  tab browser  esc cancels",
+        "enter  tab  esc",
+        "enter tab esc",
+    };
     const variants = switch (view.stage) {
         .root => root_variants,
         .connections => connections_variants,
@@ -507,6 +529,10 @@ fn authPickerInteractionHint(view: auth_runtime.PickerView, width: u16) ?[]const
                 grok_manual_variants
             else
                 grok_browser_variants,
+            .google_subscription => if (view.sign_in_code_visible)
+                google_manual_variants
+            else
+                google_browser_variants,
             else => return null,
         },
         .api_key => return null,
@@ -769,25 +795,23 @@ pub fn composeHelpMenuHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool
 }
 
 pub fn composeEffortMenuHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool) !std.ArrayList(u8) {
-    const variants = [_][]const u8{
-        "↑↓ navigate     enter use     esc close",
-        "↑↓ navigate  enter use  esc close",
-        "↑↓ move  enter  esc",
-        "enter use  esc close",
-        "enter esc",
-    };
-    return composeVariantHintRow(alloc, width, ctrl_c_pending, &variants);
+    return composeVariantHintRow(alloc, width, ctrl_c_pending, &use_hint_variants);
 }
 
-pub fn composeForkMenuHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool) !std.ArrayList(u8) {
-    const variants = [_][]const u8{
-        "↑↓ navigate     enter fork     esc close",
-        "↑↓ navigate  enter fork  esc close",
-        "↑↓ move  enter  esc",
-        "enter fork  esc close",
-        "enter esc",
-    };
-    return composeVariantHintRow(alloc, width, ctrl_c_pending, &variants);
+/// The keys of a menu whose Enter uses the highlighted entry, strictly widest to narrowest.
+const use_hint_variants = [_][]const u8{
+    "↑↓ navigate     enter use     esc close",
+    "↑↓ navigate  enter use  esc close",
+    "↑↓ move  enter use  esc",
+    "enter use  esc close",
+    "enter esc",
+};
+
+fn widestFittingHint(variants: []const []const u8, width: u16) []const u8 {
+    for (variants) |candidate| {
+        if (display_width.visibleWidth(candidate) <= width) return candidate;
+    }
+    return variants[variants.len - 1];
 }
 
 pub fn composeSettingsMenuHintRow(
@@ -921,25 +945,10 @@ fn composeCatalogMenuHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool,
 }
 
 pub fn composeSlashMenuHintRow(alloc: Allocator, width: u16) !std.ArrayList(u8) {
-    const variants = [_][]const u8{
-        "↑↓ navigate     enter use     esc close",
-        "↑↓ navigate  enter use  esc close",
-        "↑↓ move  enter  esc",
-        "enter use  esc close",
-        "enter esc",
-    };
-    var hint = variants[variants.len - 1];
-    for (variants) |candidate| {
-        if (display_width.visibleWidth(candidate) <= width) {
-            hint = candidate;
-            break;
-        }
-    }
-
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
     try row.appendSlice(alloc, ui_render.dim_style);
-    try row_text.appendClipped(alloc, &row, hint, width);
+    try row_text.appendClipped(alloc, &row, widestFittingHint(&use_hint_variants, width), width);
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
@@ -954,6 +963,28 @@ test "slash menu hint keeps navigation and selection controls width safe" {
     defer narrow.deinit(std.testing.allocator);
     try std.testing.expect(std.mem.find(u8, narrow.items, "enter esc") != null);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(narrow.items) <= 12);
+}
+
+test "slash and effort menu hints keep 'use' while it fits and reach every variant" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { width: u16, hint: []const u8 }{
+        .{ .width = 32, .hint = "↑↓ move  enter use  esc" },
+        .{ .width = 23, .hint = "↑↓ move  enter use  esc" },
+        .{ .width = 22, .hint = "enter use  esc close" },
+        .{ .width = 20, .hint = "enter use  esc close" },
+        .{ .width = 19, .hint = "enter esc" },
+    };
+    for (cases) |case| {
+        var slash = try composeSlashMenuHintRow(alloc, case.width);
+        defer slash.deinit(alloc);
+        var effort = try composeEffortMenuHintRow(alloc, case.width, false);
+        defer effort.deinit(alloc);
+        for ([_][]const u8{ slash.items, effort.items }) |row| {
+            const start = std.mem.find(u8, row, case.hint) orelse return error.TestUnexpectedResult;
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row) <= case.width);
+            try std.testing.expect(start > 0);
+        }
+    }
 }
 
 pub fn composeVisibleInputRows(
@@ -1758,6 +1789,16 @@ test "compose hint row replaces model status with subscription sign-in controls"
             .source = .grok_subscription,
             .manual_code_visible = true,
             .expected = "enter submits code · tab returns to browser · esc cancels",
+        },
+        .{
+            .source = .google_subscription,
+            .manual_code_visible = false,
+            .expected = "enter reopens browser · tab pastes URL · esc cancels",
+        },
+        .{
+            .source = .google_subscription,
+            .manual_code_visible = true,
+            .expected = "enter submits URL · tab returns to browser · esc cancels",
         },
     };
 

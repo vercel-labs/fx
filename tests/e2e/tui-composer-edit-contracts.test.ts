@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -34,7 +35,7 @@ const PASTE_END = ["1b", "5b", "32", "30", "31", "7e"] as const;
 const SUFFIX_IGNORED_NOTICE = "Input that arrived right after the paste was ignored.";
 const UNSUPPORTED_BYTES_NOTICE = "Pasted text contains unsupported bytes and was not added to the draft.";
 const CLIPBOARD_CHECK_TRACE = "composer paste empty action=clipboard_image";
-const MODEL_PICKER_BORROW_TRACE = "composer paste empty action=none reason=model_picker_borrows_composer";
+const MENU_BORROW_TRACE = "composer paste empty action=none reason=menu_borrows_composer";
 const CONTROL_ONLY_PASTE_TRACE = "composer paste dropped bytes=2 reason=unsupported_bytes";
 const MANAGED_REVIEW_BODY = "GROUP_C_MANAGED_REVIEW_BODY";
 const WORKSPACE_REVIEW_BODY = "GROUP_C_WORKSPACE_REVIEW_BODY";
@@ -71,6 +72,23 @@ async function startFx(
   const workspace = join(root, "workspace");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(workspace);
+  // fx reads the clipboard by running `osascript`, `pbpaste`, or `xclip` from
+  // PATH. These stubs stand in for them, so no test reads the developer's
+  // clipboard. The image read reports no image. The text reads serve the state
+  // files that setFakeClipboardText and setFakeClipboardFailure write.
+  const binDir = join(root, "bin");
+  const clipboardDir = join(root, "clipboard");
+  mkdirSync(binDir);
+  mkdirSync(clipboardDir);
+  const clipboardTextShim = [
+    "#!/bin/sh",
+    `state="${clipboardDir}"`,
+    `if [ -f "$state/fail" ]; then echo "clipboard helper failed" >&2; exit 2; fi`,
+    `if [ -f "$state/text" ]; then cat "$state/text"; fi`,
+  ].join("\n") + "\n";
+  writeShim(binDir, "osascript", "#!/bin/sh\nexit 1\n");
+  writeShim(binDir, "pbpaste", clipboardTextShim);
+  writeShim(binDir, "xclip", clipboardTextShim);
   writeFileSync(
     join(home, ".fx", "settings.json"),
     JSON.stringify({}),
@@ -138,6 +156,7 @@ async function startFx(
       FX_AUTO_UPGRADE: "0",
       FX_TRACE_LOG: tracePath,
       FX_TRACE_SCOPES: traceScopes,
+      PATH: `${binDir}:${process.env.PATH ?? ""}`,
     },
     width: 112,
     height: 32,
@@ -145,6 +164,23 @@ async function startFx(
   });
   await session.waitForComposer(TIMEOUT);
   return session;
+}
+
+function writeShim(dir: string, name: string, script: string): void {
+  writeFileSync(join(dir, name), script);
+  chmodSync(join(dir, name), 0o755);
+}
+
+/// The text the fake clipboard holds. An empty string is an empty clipboard.
+function setFakeClipboardText(text: string): void {
+  const clipboardDir = join(root!, "clipboard");
+  rmSync(join(clipboardDir, "fail"), { force: true });
+  writeFileSync(join(clipboardDir, "text"), text);
+}
+
+/// Makes the fake clipboard's text read exit 2 with its own stderr.
+function setFakeClipboardFailure(): void {
+  writeFileSync(join(root!, "clipboard", "fail"), "");
 }
 
 /// The folders fx captures prompt images into, outside the session store,
@@ -385,7 +421,7 @@ tmuxTest(
     );
 
     await active.sendHexBytes([...PASTE_START, ...PASTE_END]);
-    await waitForTraceOrExit(active, MODEL_PICKER_BORROW_TRACE);
+    await waitForTraceOrExit(active, MENU_BORROW_TRACE);
     const pane = await active.waitForPane((pane) => pane.includes("esc close"), TIMEOUT);
     expect(pane).toContain("Models");
     expect(readFileSync(join(root!, "trace.log"), "utf8")).not.toContain(CLIPBOARD_CHECK_TRACE);
@@ -404,6 +440,69 @@ tmuxTest(
     const pane = await active.waitForText(UNSUPPORTED_BYTES_NOTICE, TIMEOUT);
     expect(hasEmptyComposer(pane)).toBe(true);
     expect(readFileSync(join(root!, "trace.log"), "utf8")).not.toContain(CLIPBOARD_CHECK_TRACE);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "Ctrl+V pastes short clipboard text into the composer and submits it",
+  async () => {
+    const active = await startFx(true);
+    setFakeClipboardText("CLIPBOARD_SHORT_TEXT");
+
+    await active.sendHexBytes(["16"]);
+    await active.waitForText("CLIPBOARD_SHORT_TEXT", TIMEOUT);
+    await active.sendKeys("Enter");
+    await waitForGatewayRequest();
+
+    expect(finalUserText()).toBe("CLIPBOARD_SHORT_TEXT");
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "Ctrl+V filters escape bytes from clipboard text",
+  async () => {
+    const active = await startFx(true);
+    setFakeClipboardText("a\x1b[31mb");
+
+    await active.sendHexBytes(["16"]);
+    await active.waitForText("a[31mb", TIMEOUT);
+    await active.sendKeys("Enter");
+    await waitForGatewayRequest();
+
+    expect(finalUserText()).toBe("a[31mb");
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "Ctrl+V on an empty clipboard shows the no-text notice and leaves the composer empty",
+  async () => {
+    const active = await startFx(true);
+    setFakeClipboardText("");
+
+    await active.sendHexBytes(["16"]);
+    const pane = await active.waitForText("no image or text found on clipboard", TIMEOUT);
+    expect(hasEmptyComposer(pane)).toBe(true);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "Ctrl+V shows its own notice when the clipboard read fails",
+  async () => {
+    const active = await startFx(true);
+    setFakeClipboardFailure();
+
+    await active.sendHexBytes(["16"]);
+    const pane = await active.waitForText("couldn't read the clipboard text", TIMEOUT);
+    expect(hasEmptyComposer(pane)).toBe(true);
+    expect(pane).not.toContain("no image or text found on clipboard");
     expectCleanRuntime(active);
   },
   TIMEOUT,
@@ -429,6 +528,7 @@ tmuxTest(
       "paste suffix dropped owner=composer bytes=15 reason=same_delivery_as_end_marker",
     );
     await active.waitForText(SUFFIX_IGNORED_NOTICE, TIMEOUT);
+    expect(readFileSync(join(root!, "trace.log"), "utf8")).not.toContain(CLIPBOARD_CHECK_TRACE);
 
     expect(gateway?.requestCount()).toBe(0);
     const scrollback = await active.captureFullScrollback();
@@ -1400,7 +1500,6 @@ async function startFxOnPty(): Promise<void> {
       FX_MODEL: FAKE_GATEWAY_MODEL,
       FX_AUTO_UPGRADE: "0",
       FX_SOUND: "0",
-      FX_TEST_SKIP_WORKSPACE_TRUST: "1",
     }),
     terminal: {
       cols: 112,

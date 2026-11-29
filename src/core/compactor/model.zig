@@ -50,6 +50,11 @@ pub const ModelCaller = struct {
         /// Sends the conversation, as the agent sent it, to its own model
         /// with the provider's compaction option, and waits for the block.
         compact_with_provider: ?*const fn (context: *anyopaque, alloc: Allocator, call: ProviderCall) CallError!ProviderReply = null,
+        /// Whether a reply `model` wrote keeps its reasoning only after the
+        /// exact messages it was written after, for any model whose replies
+        /// the conversation holds. Null when the caller's provider has no
+        /// such policy, so no reply's reasoning counts as bound.
+        binds_reasoning: ?*const fn (context: *anyopaque, model: []const u8) bool = null,
     };
 
     /// The model's replies keep their reasoning only after the exact prefix
@@ -57,6 +62,14 @@ pub const ModelCaller = struct {
     /// fx's own summary keeps no turn after it for such a model.
     pub fn bindsReasoning(self: ModelCaller) bool {
         return self.provider_compaction != null;
+    }
+
+    /// A reply `model` wrote keeps its reasoning only after the exact prefix
+    /// it was written after, as `bindsReasoning` says for the conversation's
+    /// own model.
+    pub fn modelBindsReasoning(self: ModelCaller, reply_model: []const u8) bool {
+        const binds = self.vtable.binds_reasoning orelse return false;
+        return binds(self.context, reply_model);
     }
 
     /// The provider can write this conversation's compaction block.

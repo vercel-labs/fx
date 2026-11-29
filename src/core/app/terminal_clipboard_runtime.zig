@@ -8,7 +8,6 @@ const agents = @import("../agents/agents.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_auth_runtime = @import("app_auth_runtime.zig");
 const app_input_runtime = @import("app_input_runtime.zig");
-const app_trust_runtime = @import("app_trust_runtime.zig");
 const clipboard_protocol = @import("../../ui/terminal/clipboard_protocol.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const image_attachments = @import("../images/image_attachments.zig");
@@ -83,12 +82,12 @@ pub fn Runtime(comptime App: type) type {
                 try disablePasteEventsAfterDenial(app);
                 return;
             }
-            // The model picker may have taken the composer while the terminal
-            // answered; an image placeholder would land in its query.
-            if (outcome == .image and input_paste_runtime.PasteEditRuntime(App).modelPickerBorrowsComposer(app)) {
+            // A menu or the model picker may have taken the composer while the
+            // terminal answered; an image placeholder would land in its query.
+            if (outcome == .image and input_paste_runtime.PasteEditRuntime(App).composerBorrowedAsQuery(app)) {
                 debug_trace.logf(
                     "clipboard",
-                    "clipboard image dropped bytes={d} reason=model_picker_borrows_composer",
+                    "clipboard image dropped bytes={d} reason=menu_borrows_composer",
                     .{outcome.image.items.len},
                 );
                 try app.writeDomainNotice(.{
@@ -226,15 +225,6 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(App, "openAgentsMenu")) {
                 _ = app_agents_runtime.Runtime(App).closeMenu(app);
             }
-            if (comptime @hasField(App, "trust") and @hasDecl(@TypeOf(app.trust), "asking")) {
-                const paste_start_ingress: input_action.TerminalInputIngress = .{
-                    .event = .{ .action = .{ .action = .paste_start } },
-                };
-                if (try app_trust_runtime.Runtime(App).routeIngress(app, paste_start_ingress)) {
-                    try dropPasteEvent(app, "trust_screen");
-                    return;
-                }
-            }
             if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "signInEntryActive")) {
                 if (app_auth_runtime.Runtime(App).routeAuthPickerEscapeAction(app, .paste_start)) {
                     try dropPasteEvent(app, "auth_screen");
@@ -251,7 +241,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
 
-            const image_allowed = capture.owner == .composer and !paste_rt.modelPickerBorrowsComposer(app);
+            const image_allowed = capture.owner == .composer and !paste_rt.composerBorrowedAsQuery(app);
             const mime = clipboard_protocol.pickPasteMime(event.mimes.items, image_allowed) orelse {
                 const empty = std.mem.trim(u8, event.mimes.items, " \t\n\r\x0b\x0c").len == 0;
                 debug_trace.logf(
@@ -360,7 +350,6 @@ const TestShellRuntime = @import("../../ui/shell_runtime.zig");
 const TestTranscriptRuntime = @import("../../ui/transcript/runtime.zig");
 const TestTypes = @import("../shared/types.zig");
 const TestUiInput = @import("../../ui/input/runtime.zig");
-const TestWorkspaceTrust = @import("../workspace_trust/workspace_trust.zig");
 
 const ClipboardTestFakeApp = struct {
     pub const input_byte_limit: usize = 4096;
@@ -371,7 +360,6 @@ const ClipboardTestFakeApp = struct {
     input_runtime: TestCoreInputRuntime.Runtime = .{},
     shell: TestTranscriptRuntime.TranscriptRuntime = .{},
     terminal: TestShellRuntime.TerminalState = .{},
-    trust: TestWorkspaceTrust.gate.Gate = .{},
     auth: TestAuthRuntime.Runtime = .{},
     main_agent: struct {
         pending_images: TestStd.ArrayList(TestTypes.ImageAttachment) = .empty,
@@ -398,7 +386,6 @@ const ClipboardTestFakeApp = struct {
         self.terminal_input_runtime.deinit(self.alloc);
         self.input_runtime.deinit(self.alloc);
         self.shell.deinit(self.alloc);
-        self.trust.deinit(self.alloc);
         self.auth.deinit(self.alloc);
         self.main_agent.question_prompt.deinit(self.alloc);
         self.main_agent.approval_prompt.deinit(self.alloc);
@@ -608,24 +595,8 @@ test "terminal clipboard listing while decision prompt is open sends no request 
     try TestStd.testing.expectEqualStrings("this prompt doesn't take pasted text", app.notice_body.items);
 }
 
-test "terminal clipboard listing while trust, API key, or non-code sign-in is open drops with notice" {
+test "terminal clipboard listing while API key or non-code sign-in is open drops with notice" {
     const alloc = TestStd.testing.allocator;
-
-    // Trust screen active.
-    {
-        var app = ClipboardTestFakeApp{ .alloc = alloc };
-        defer app.deinit();
-        app.attachWriteSink();
-        app.trust = try TestWorkspaceTrust.gate.Gate.open(alloc, "/", null, false);
-
-        try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
-        try Runtime(ClipboardTestFakeApp).collectFacts(&app);
-
-        try TestStd.testing.expectEqualStrings("", app.writtenBytes());
-        try TestStd.testing.expectEqual(@as(usize, 1), app.notice_count);
-        try TestStd.testing.expectEqual(TestTypes.NoticeTone.neutral, app.notice_tone.?);
-        try TestStd.testing.expectEqualStrings("this prompt doesn't take pasted text", app.notice_body.items);
-    }
 
     // API key entry active.
     {
