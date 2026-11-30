@@ -4,6 +4,7 @@ const debug_trace = @import("debug_trace.zig");
 const io_mod = @import("io.zig");
 const ipv6_loopback = @import("ipv6_loopback.zig");
 const local_address = @import("local_address.zig");
+const tls_roots = @import("tls_roots.zig");
 
 /// Long-lived HTTP client wrapper that keeps std's ConnectionPool alive
 /// across requests to one product origin. std already implements acquire,
@@ -119,15 +120,12 @@ pub const HttpPool = struct {
     fn warm(self: *HttpPool, url: []const u8) void {
         const io = io_mod.getIo();
         const uri = std.Uri.parse(url) catch return;
-        const protocol = std.http.Client.Protocol.fromUri(uri) orelse return;
-        if (protocol == .tls) {
-            // Client.connect skips the TLS preamble that Client.request
-            // performs; Tls.create requires ca_bundle loaded and now set.
-            self.ensureTlsReady() catch |err| {
-                debug_trace.logf("gateway", "pool_warm result=error stage=tls_init err={s}", .{@errorName(err)});
-                return;
-            };
-        }
+        // Client.connect skips the TLS preamble that Client.request performs;
+        // Tls.create requires the roots loaded and now set.
+        tls_roots.prepareClient(&self.client, uri) catch |err| {
+            debug_trace.logf("gateway", "pool_warm result=error stage=tls_init err={s}", .{@errorName(err)});
+            return;
+        };
         var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
         const to = ipv6_loopback.poolCriteria(uri, &host_buf) orelse return;
         const started = io_mod.milliTimestamp();
@@ -142,27 +140,6 @@ pub const HttpPool = struct {
         self.client.connection_pool.release(conn, io);
         self.noteActivity();
         debug_trace.logf("gateway", "pool_warm result=ok elapsed_ms={d}", .{io_mod.milliTimestamp() - started});
-    }
-
-    /// Mirrors the cert-bundle preamble of std.http.Client.request so direct
-    /// Client.connect calls are safe. Concurrent with real requests by lock.
-    fn ensureTlsReady(self: *HttpPool) !void {
-        const client = &self.client;
-        const io = client.io;
-        {
-            try client.ca_bundle_lock.lockShared(io);
-            defer client.ca_bundle_lock.unlockShared(io);
-            if (client.now != null) return;
-        }
-        var bundle: std.crypto.Certificate.Bundle = .empty;
-        defer bundle.deinit(client.allocator);
-        const now = std.Io.Clock.real.now(io);
-        bundle.rescan(client.allocator, io, now) catch return error.CertificateBundleLoadFailure;
-        try client.ca_bundle_lock.lock(io);
-        defer client.ca_bundle_lock.unlock(io);
-        if (client.now != null) return; // a concurrent request loaded it first
-        client.now = now;
-        std.mem.swap(std.crypto.Certificate.Bundle, &client.ca_bundle, &bundle);
     }
 
     /// Spawns the warmer on a detached thread, at most once per pool.
@@ -203,7 +180,8 @@ pub const HttpPool = struct {
         method: std.http.Method,
         uri: std.Uri,
         options: std.http.Client.RequestOptions,
-    ) std.http.Client.RequestError!PooledRequest {
+    ) (std.http.Client.RequestError || tls_roots.PrepareError)!PooledRequest {
+        try tls_roots.prepareClient(&self.client, uri);
         self.refreshTlsClock();
         const io = self.client.io;
         self.setup_lock.lockSharedUncancelable(io);

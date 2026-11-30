@@ -1571,7 +1571,7 @@ pub fn Runtime(comptime App: type) type {
         /// footer. The alternate screen does, so the card waits for it to
         /// close (`tests/tla/subagent/ViewWaits.tla` HeldUnderAltScreen).
         pub fn waitCardFor(app: *const App, agent: *const AppAgent) ?*const wait_card.WaitCardPrompt {
-            if (comptime @hasField(AppAgent, "wait_card_prompt")) {
+            if (comptime agents.hasAgentField(App, "wait_card_prompt")) {
                 if (alternateScreenOwned(app)) return null;
                 if (!agent.wait_card_prompt.isActive()) return null;
                 return &agent.wait_card_prompt;
@@ -2211,9 +2211,10 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Logs the work each agent still holds as fx exits for an upgrade's
-        /// restart. After Ctrl+G's checks only reports can be here: queued
-        /// work refuses Ctrl+G (`queuedWorkElsewhere`), a prompt sent during
-        /// the wait goes out and the restart waits until it has run
+        /// restart. After the restart's checks only reports can be here:
+        /// queued work makes it wait until idle (`queuedWorkElsewhere`), a
+        /// prompt sent during the wait goes out and the restart waits until
+        /// it has run
         /// (`restartWhenIdleForPrompt`), and a message is refused
         /// (`reserveMessagePlace`, `WorkerRuntime.postMailWith`). Each report
         /// stays owed in its parent's log and comes again after the restart.

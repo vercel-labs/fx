@@ -8,6 +8,7 @@ const agent_stream_provider = @import("../core/agent/stream_provider.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const local_address = @import("../core/shared/local_address.zig");
 const http_pool = @import("../core/shared/http_pool.zig");
+const tls_roots = @import("../core/shared/tls_roots.zig");
 const input_loop_guard = @import("../core/shared/input_loop_guard.zig");
 const io_mod = @import("../core/shared/io.zig");
 const ipv6_loopback = @import("../core/shared/ipv6_loopback.zig");
@@ -1455,6 +1456,7 @@ const RequestOpenOperation = struct {
             self.reused = opened.reused;
             return opened.request;
         }
+        try tls_roots.prepareClient(self.client, self.uri);
         return ipv6_loopback.request(self.client, self.method, self.uri, self.options);
     }
 };
@@ -3061,7 +3063,9 @@ pub fn fetchOnOpenJobWithResponseHeaders(
 /// a body read that fails. Redirects are not followed, as in `fetchWholeBodyOnOpenJob`.
 pub fn fetchWithClient(client: *std.http.Client, options: std.http.Client.FetchOptions) !std.http.Client.FetchResult {
     std.debug.assert(options.redirect_behavior == .unhandled);
-    var req = try ipv6_loopback.request(client, fetchMethod(options), try fetchUri(options), fetchRequestOptions(options));
+    const uri = try fetchUri(options);
+    try tls_roots.prepareClient(client, uri);
+    var req = try ipv6_loopback.request(client, fetchMethod(options), uri, fetchRequestOptions(options));
     defer req.deinit();
     return fetchOnRequest(&req, options, false);
 }

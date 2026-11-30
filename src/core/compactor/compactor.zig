@@ -169,6 +169,9 @@ pub const Request = struct {
     /// The toolbox menu the conversation sends. The checkpoint keeps it, so
     /// a resume after the compaction sends it too (D103).
     toolbox_menu: ?ToolboxMenu = null,
+    /// The effort the conversation's requests named, for a model that takes
+    /// effort changes as messages. A provider block keeps it (D106).
+    reasoning_anchor: ?[]const u8 = null,
     /// Compacts every turn into fx's own summary, whatever the size, and asks
     /// for no provider block: the repair of a session saved with raw turns
     /// after fx's summary whose reasoning a provider binds
@@ -255,9 +258,10 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
             trace.failure(trace_ctx, .provider_block_failed, "model={s} reason=no_request; fx writes its own summary and keeps no turns", .{caller.model});
         }
     }
-    const bound_kept = if (caller.bindsReasoning()) null else boundReasoningModel(caller, chosen.kept);
+    // A fold already chose every turn, so it keeps none to check.
+    const bound_kept = if (caller.bindsReasoning() or request.fold_every_turn) null else boundReasoningModel(caller, chosen.kept);
     if (bound_kept) |bound_model| trace.log(false, "kept turns hold reasoning that model={s} binds; fx's summary keeps no turns", .{bound_model});
-    if (caller.bindsReasoning() or bound_kept != null) {
+    if (!request.fold_every_turn and (caller.bindsReasoning() or bound_kept != null)) {
         // fx's own summary keeps no turn whose reasoning a provider binds: it
         // would follow a summary the provider never read before it
         // (`tests/tla/compaction/ProviderCompaction.tla` Commit). The
@@ -307,6 +311,10 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
             .summary = try checkpoint.encode(out, payload),
             .removed_turn_count = chosen_fx.cut.turns,
             .compaction_count = latestCompactionCount(request.history) + 1,
+            // The turns a resume of this session counts as kept, so a switch
+            // to a model that binds their reasoning repairs them in this
+            // process too (`keptReasoningToRefold`).
+            .kept_turns = chosen_fx.retained_history.len,
         },
         .model_text = try out.dupe(u8, summary.text),
         .retained_history = chosen_fx.retained_history,
@@ -421,6 +429,7 @@ fn compactWithProvider(
         .parts_json = block.parts_json,
         .kept_turns = chosen.retained_history.len,
         .runtime_context = request.runtime_context,
+        .reasoning_anchor = request.reasoning_anchor,
     };
     payload.toolbox_menu = request.toolbox_menu;
     trace.info(trace_ctx, .provider_completed, "model={s} path=provider_block text_bytes={d} parts_bytes={d} turns={d} tools={d}", .{ caller.model, block.text.len, block.parts_json.len, exact.compacted.turn_count, exact.compacted.tool_count });
@@ -630,6 +639,65 @@ test "turns fx's own summary kept with reasoning a provider binds are found, and
     try std.testing.expect(try keptReasoningToRefold(arena, &.{ signed, signed }, binds) == null);
     // A count past the history's end reads what is there.
     try std.testing.expectEqualStrings("anthropic/claude-sonnet-4.6", (try keptReasoningToRefold(arena, &.{ summary(fx_summary, 9), signed }, binds)).?);
+}
+
+test "fx's own summary counts the raw turns it keeps, as a resumed session counts them" {
+    const Refusing = struct {
+        fn capabilities(_: *anyopaque, _: []const u8) @import("../config/model_capabilities.zig").Capabilities {
+            return .{};
+        }
+
+        // Every summary request fails, so the summary is the exact text of
+        // the compacted turns.
+        fn send(_: *anyopaque, alloc: Allocator, _: Call) CallError!Reply {
+            return .{ .failed = .{ .reason = .provider, .detail = try alloc.dupe(u8, "kind=bad_request") } };
+        }
+
+        fn appendNothing(_: Allocator, _: *std.ArrayList(types.ChatMessage), _: []const types.HistoryTurn) AppendMessagesError!void {}
+    };
+    var unused: u8 = 0;
+    var cancel = std.atomic.Value(bool).init(false);
+    var history: [6]types.HistoryTurn = undefined;
+    for (&history) |*turn| turn.* = .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer") } };
+    var result = (try compact(std.testing.allocator, std.testing.allocator, .{
+        .history = &history,
+        .append_messages = Refusing.appendNothing,
+        .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
+        .caller = .{
+            .context = &unused,
+            .vtable = &.{ .capabilities = Refusing.capabilities, .send = Refusing.send },
+            .model = "google/gemini-3-pro",
+            .provider = .gateway,
+            .credential_source = .ai_gateway_api_key,
+        },
+        .records = null,
+        .cancel_flag = &cancel,
+        .trace_ctx = .{},
+    })).?;
+    defer result.deinit();
+    try std.testing.expect(result.retained_history.len > 0);
+    try std.testing.expectEqual(result.retained_history.len, result.checkpoint.kept_turns);
+
+    // Everything compacted keeps none.
+    var everything = (try compact(std.testing.allocator, std.testing.allocator, .{
+        .history = &history,
+        .append_messages = Refusing.appendNothing,
+        .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
+        .caller = .{
+            .context = &unused,
+            .vtable = &.{ .capabilities = Refusing.capabilities, .send = Refusing.send },
+            .model = "google/gemini-3-pro",
+            .provider = .gateway,
+            .credential_source = .ai_gateway_api_key,
+        },
+        .records = null,
+        .cancel_flag = &cancel,
+        .trace_ctx = .{},
+        .fold_every_turn = true,
+    })).?;
+    defer everything.deinit();
+    try std.testing.expectEqual(@as(usize, 0), everything.retained_history.len);
+    try std.testing.expectEqual(@as(usize, 0), everything.checkpoint.kept_turns);
 }
 
 test "a question's result gives the user's answers, not the questions" {

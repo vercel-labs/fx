@@ -5,8 +5,8 @@
 //!
 //! The lab plays the warmer's part and knows nothing about the model: it
 //! delivers each event at the time the driver names, answers the ping on the
-//! wire with the outcome the driver names, and reports the planner's plan
-//! and state after every operation.
+//! wire with the outcome the driver names, asks whether a refused ping may go
+//! out again, and reports the planner's plan and state after every operation.
 const std = @import("std");
 const cache_warming = @import("cache_warming");
 
@@ -17,6 +17,8 @@ const Op = struct {
     now: i64 = 0,
     started: i64 = 0,
     outcome: []const u8 = "",
+    /// For `resend`: only ask, and leave the planner as it is.
+    probe: bool = false,
 };
 
 const PlanOut = struct {
@@ -36,6 +38,8 @@ const StateOut = struct {
 
 const Result = struct {
     plan: ?PlanOut = null,
+    /// For `resend`: "allowed", or why the planner refused.
+    resend: ?[]const u8 = null,
     state: StateOut,
     @"error": ?[]const u8 = null,
 };
@@ -81,7 +85,18 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
         .{ .disarmed = .{ .now_ms = op.now } }
     else if (is(op.op, "woke"))
         .{ .woke = .{ .now_ms = op.now } }
-    else if (is(op.op, "answered")) answered: {
+    else if (is(op.op, "resend")) {
+        const generation = lab.state.in_flight orelse {
+            result.@"error" = "no ping on the wire";
+            return;
+        };
+        const skip = if (op.probe)
+            cache_warming.resendSkip(&lab.state, lab.timing, generation, op.now)
+        else
+            cache_warming.resend(&lab.state, lab.timing, generation, op.now);
+        result.resend = if (skip) |reason| @tagName(reason) else "allowed";
+        return;
+    } else if (is(op.op, "answered")) answered: {
         const generation = lab.state.in_flight orelse {
             result.@"error" = "no ping on the wire";
             return;

@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import warnings
 
@@ -34,6 +35,7 @@ first_frame = load_module(
 
 READY_DEADLINE_S = 5.0
 DEATH_SIGNAL_DEADLINE_S = 2.0
+DEATH_POLL_INTERVAL_S = 0.01
 
 
 def wait_for_socket_eof(conn: socket.socket, deadline_s: float = DEATH_SIGNAL_DEADLINE_S) -> bool:
@@ -41,6 +43,20 @@ def wait_for_socket_eof(conn: socket.socket, deadline_s: float = DEATH_SIGNAL_DE
     if not readable:
         return False
     return conn.recv(1) == b""
+
+
+def poll_process_gone(pid: int, deadline_s: float = DEATH_SIGNAL_DEADLINE_S) -> bool:
+    # Socket EOF fires before PID 1 reaps a reparented zombie, and POSIX provides no reap
+    # signal for non-children; bound the post-exit zombie-reap check against `deadline`.
+    deadline = time.monotonic() + deadline_s
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(DEATH_POLL_INTERVAL_S)
 
 
 class FirstFrameTests(unittest.TestCase):
@@ -52,7 +68,9 @@ class FirstFrameTests(unittest.TestCase):
             ready_sock_path = root / "ready.sock"
             fake_bin.write_text(
                 f"#!/bin/sh\n"
-                f"{sys.executable} -c 'import os, pathlib, socket, sys, time; "
+                f"{sys.executable} -c 'import os, pathlib, signal, socket, sys, time; "
+                f"signal.signal(signal.SIGHUP, signal.SIG_IGN); "
+                f"signal.signal(signal.SIGTERM, signal.SIG_IGN); "
                 f"pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); "
                 f"s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect(sys.argv[2]); s.sendall(b\"1\"); "
                 f"time.sleep(10)' "
@@ -121,8 +139,10 @@ class FirstFrameTests(unittest.TestCase):
                     wait_for_socket_eof(grandchild_conn),
                     f"grandchild {grandchild_pid} still alive after timeout group kill",
                 )
-                with self.assertRaises(ProcessLookupError):
-                    os.kill(grandchild_pid, 0)
+                self.assertTrue(
+                    poll_process_gone(grandchild_pid),
+                    f"grandchild {grandchild_pid} still alive after timeout group kill",
+                )
 
                 still_running = [
                     str(w.message)
