@@ -955,10 +955,12 @@ pub const InstructionFilterState = struct {
 
     /// The filter to pass into a context input, or null when no user hooks can run here. With no
     /// InstructionsLoaded hook for either reason, there is no filter, so the gather does no stat or hook work.
+    /// The context gather runs before a turn's first refresh, so this refreshes the hook files first.
     pub fn filter(self: *InstructionFilterState) ?context_contract.InstructionFilter {
         if (comptime host_target.is_wasm) return null;
         const lifecycle = self.lifecycle orelse return null;
         const runtime = lifecycle.user_hooks orelse return null;
+        runtime.refresh();
         const trust = lifecycle.trust_required;
         if (!runtime.wants(.instructions_loaded, @tagName(context_contract.InstructionLoadReason.session_start), trust) and
             !runtime.wants(.instructions_loaded, @tagName(context_contract.InstructionLoadReason.nested_traversal), trust)) return null;
@@ -2715,6 +2717,32 @@ test "an InstructionsLoaded hook decides each instruction file once per session 
     const written = try io_mod.readFileToEnd(alloc, &file, 65536);
     defer alloc.free(written);
     try std.testing.expectEqualStrings("ran\nran\n", written);
+}
+
+test "the instruction filter reads the hook files on its own before the first turn" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    try writeHookFile(alloc, &fixture, "{\"hooks\":{\"InstructionsLoaded\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"exit 2\"}]}]}}");
+    // Built without startRuntime, so no refresh runs before the filter is asked.
+    var runtime = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{
+        .enabled = true,
+        .home = fixture.home,
+        .workspace_root = fixture.workspace,
+    });
+    defer runtime.deinit();
+    runtime.native.base_env = &fixture.env;
+
+    const lifecycle: runtime_lifecycle.LifecycleContext = .{
+        .view = old_hooks.RuntimeView.empty(),
+        .scope = .{ .kind = .interactive, .workspace_root = fixture.workspace, .session_id = "session-1" },
+        .outcome_allocator = alloc,
+        .user_hooks = &runtime,
+        .trust_required = false,
+    };
+    var state: InstructionFilterState = .{ .lifecycle = lifecycle };
+    const filter = state.filter() orelse return error.MissingInstructionFilter;
+    try std.testing.expect(!filter.allow(filter.context, "/workspace/AGENTS.md", .session_start, 1));
 }
 
 test "hook text a person reads is escaped where it is built, and the model's copy keeps its bytes" {
