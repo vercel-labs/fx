@@ -2661,6 +2661,18 @@ test "FXC-2317: readFileToEnd preserves appendRemaining max_bytes boundary at 0,
     try std.testing.expectEqualStrings("0123456789", ok);
 }
 
+test "FXC-2317: readFileToEnd reads a Linux /proc file whose reported size is 0" {
+    if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var file = try std.Io.Dir.openFileAbsolute(getIo(), "/proc/self/status", .{});
+    defer file.close(getIo());
+    try std.testing.expectEqual(@as(u64, 0), (try file.stat(getIo())).size);
+
+    const data = try readFileToEnd(alloc, &file, 1 << 20);
+    defer alloc.free(data);
+    try std.testing.expect(std.mem.startsWith(u8, data, "Name:"));
+}
+
 /// Holds each standard stream the parent left closed open on /dev/null,
 /// read-only, so no file fx opens later takes its number. A write meant for a
 /// closed stdout then fails, instead of landing in that file, such as the
