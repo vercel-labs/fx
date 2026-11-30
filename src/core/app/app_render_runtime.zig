@@ -3301,10 +3301,11 @@ fn expectPendingCardFramesFrom(
     try std.testing.expectEqualStrings(expected_written, written);
     const transcript = try rewritePublicationText(alloc, &physical, history.items);
     defer alloc.free(transcript);
-    switch (setup.tail) {
-        .summary => try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "6m 25s")),
-        .user_turn => try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "EARLIER_USER_PROMPT")),
-        .empty => {},
+    if (setup.tail == .summary) {
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "6m 25s"));
+    }
+    if (setup.tail == .user_turn) {
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "EARLIER_USER_PROMPT"));
     }
     // A wrapped card breaks its text across rows, so count its first row's start.
     for (written_messages) |message| {
