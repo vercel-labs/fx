@@ -208,6 +208,10 @@ pub const StreamChunkContext = struct {
     paced_tail_fallback_traced: bool = false,
     /// The tail last sent to the sink, to skip a send when nothing changed.
     sent_tail: std.ArrayList(assistant_presentation.Event) = .empty,
+    /// Set when committed text or a block went out after the last tail. The
+    /// consumer clears its tail on a commit, so an open tail equal to
+    /// `sent_tail` must be sent again.
+    committed_since_tail: bool = false,
     /// Tail previews this stream has rendered. A test reads it to see that a sink with no tail builds none.
     tail_previews_built: usize = 0,
 
@@ -216,6 +220,7 @@ pub const StreamChunkContext = struct {
     }
 
     fn recordTextOutput(self: *StreamChunkContext, text: []const u8) void {
+        if (text.len > 0) self.committed_since_tail = true;
         if (text.len > 0 and self.saw_tool_start) {
             self.saw_visible_text_after_tool_start = true;
         }
@@ -236,6 +241,7 @@ pub const StreamChunkContext = struct {
     }
 
     fn recordSemanticBoundary(self: *StreamChunkContext) void {
+        self.committed_since_tail = true;
         if (self.saw_tool_start) {
             self.saw_visible_text_after_tool_start = true;
         }
@@ -877,8 +883,15 @@ fn deliverStagedTailSnapshot(
     }
     stream_ctx.tail_previews_built += 1;
     _ = try stream_ctx.staged_markdown.renderProvisional(alloc, &tail);
-    if (eventSlicesEqual(tail.items, stream_ctx.sent_tail.items)) return;
+    if (tailAlreadyShown(stream_ctx, tail.items)) return;
     try deliverAssistantTail(sink, stream_ctx, try tail.toOwnedSlice(alloc));
+}
+
+/// Whether the consumer already shows `tail`. A commit since the last send
+/// cleared the consumer's tail, so a non-empty tail is not shown then.
+fn tailAlreadyShown(stream_ctx: *const StreamChunkContext, tail: []const assistant_presentation.Event) bool {
+    if (stream_ctx.committed_since_tail and tail.len > 0) return false;
+    return eventSlicesEqual(tail, stream_ctx.sent_tail.items);
 }
 
 fn eventSlicesEqual(a: []const assistant_presentation.Event, b: []const assistant_presentation.Event) bool {
@@ -982,7 +995,7 @@ fn sendAssistantTail(stream_ctx: *StreamChunkContext) !void {
     defer deinitEventList(alloc, &tail);
     stream_ctx.tail_previews_built += 1;
     _ = try stream_ctx.markdown.renderProvisional(alloc, &tail);
-    if (eventSlicesEqual(tail.items, stream_ctx.sent_tail.items)) return;
+    if (tailAlreadyShown(stream_ctx, tail.items)) return;
     try deliverAssistantTail(sink, stream_ctx, try tail.toOwnedSlice(alloc));
 }
 
@@ -1001,6 +1014,7 @@ fn deliverAssistantTail(
     try sink.assistant_tail.?(sink.ctx, alloc, events);
     deinitEventList(alloc, &stream_ctx.sent_tail);
     stream_ctx.sent_tail = sent;
+    stream_ctx.committed_since_tail = false;
 }
 
 fn appendClonedEvents(
