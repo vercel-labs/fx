@@ -42,6 +42,9 @@ test {
     _ = @import("core/app/host_record.zig");
     _ = @import("core/config/tool_placement.zig");
     _ = @import("core/gateway/token_pass_memory.zig");
+    _ = @import("core/auth/chatgpt_oauth.zig");
+    _ = @import("core/auth/grok_oauth.zig");
+    _ = @import("core/auth/subscription_session.zig");
     _ = @import("core/hooks_host/decoder_tests.zig");
     _ = @import("core/images/clipboard_read.zig");
     _ = @import("core/images/image_attachments.zig");

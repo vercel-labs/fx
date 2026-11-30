@@ -12,8 +12,9 @@ src/unit_test_files.zig imports every file with named tests, and src/main.zig
 imports it from an unnamed test, which every shard keeps. CI writes that file
 with `imports` before each shard builds, so a new test file needs no update to
 the copy in git; the full `zig build test` reaches every file without it.
-`check` fails only when the copy names a file that is gone, which breaks every
-test build. Files whose tests run in another build are listed in
+`check` fails when the copy names a file that is gone, which breaks every
+test build, or a file without named tests, or imports anything outside its
+list, since the module boundary checks skip this file. Files whose tests run in another build are listed in
 OUTSIDE_FX_TESTS.
 
 The script groups the test files by folder, gives each group the filter of its
@@ -218,17 +219,32 @@ def imports_text(files: dict[str, int]) -> str:
 _IMPORT_LINE = re.compile(r'^    _ = @import\("([^"]+)"\);$', re.MULTILINE)
 
 
-def imports_problems(src: pathlib.Path = SRC) -> list[str]:
-    """Lists every file src/unit_test_files.zig names that is gone."""
+# Zig allows space, a line break too, between @import and its bracket.
+_ANY_IMPORT = re.compile(r'@import\s*\(')
+
+
+def imports_problems(src: pathlib.Path = SRC, files: dict[str, int] | None = None) -> list[str]:
+    """Lists what is wrong with src/unit_test_files.zig: an import that is not
+    one of its list lines, or a listed file that is gone or has no named tests.
+    The module boundary checks skip this file, so it may import only files
+    with tests of their own. `files` is `test_files(src)` when the caller has
+    it already."""
     path = src / IMPORTS_FILE
     if not path.is_file():
         return [f"src/{IMPORTS_FILE} is missing"]
+    text = path.read_text(encoding="utf-8")
     fix = f"run python3 -m scripts.unit_test_shards imports > src/{IMPORTS_FILE}"
-    return [
-        f"src/{IMPORTS_FILE} imports src/{name}, which is gone: {fix}"
-        for name in _IMPORT_LINE.findall(path.read_text(encoding="utf-8"))
-        if not (src / name).is_file()
-    ]
+    listed = _IMPORT_LINE.findall(text)
+    found = []
+    if len(_ANY_IMPORT.findall(text)) != len(listed):
+        found.append(f"src/{IMPORTS_FILE} has an import outside its list: {fix}")
+    test_paths = {f"{namespace}.zig" for namespace in (test_files(src) if files is None else files)}
+    for name in listed:
+        if not (src / name).is_file():
+            found.append(f"src/{IMPORTS_FILE} imports src/{name}, which is gone: {fix}")
+        elif name not in test_paths:
+            found.append(f"src/{IMPORTS_FILE} imports src/{name}, which has no named tests: {fix}")
+    return found
 
 
 _ZIG_IMPORT = re.compile(r'@import\("([^"]+\.zig)"\)')
@@ -328,7 +344,7 @@ def main(argv: list[str]) -> int:
     if len(argv) == 3 and argv[1] == "check":
         names = test_names()
         files = {namespace: len(found) for namespace, found in names.items()}
-        found = imports_problems() + outside_problems() + problems(files, int(argv[2]), names)
+        found = imports_problems(SRC, files) + outside_problems() + problems(files, int(argv[2]), names)
         for line in found:
             print(line, file=sys.stderr)
         return 1 if found else 0

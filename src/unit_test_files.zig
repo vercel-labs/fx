@@ -194,6 +194,7 @@ test {
     _ = @import("core/config/profile_shortcuts.zig");
     _ = @import("core/config/prompt_policy.zig");
     _ = @import("core/config/request_fragment.zig");
+    _ = @import("core/config/served_model.zig");
     _ = @import("core/config/settings_catalog.zig");
     _ = @import("core/config/settings_entries.zig");
     _ = @import("core/config/settings_keys.zig");
