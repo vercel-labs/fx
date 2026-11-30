@@ -268,6 +268,7 @@ async function textOf(turn) {
 
 async function readLines(stream, count, quietMs = 300) {
   const reader = stream.getReader();
+  const streamDecoder = new TextDecoder();
   let buffered = "";
   const lines = [];
   while (lines.length < count) {
@@ -276,7 +277,7 @@ async function readLines(stream, count, quietMs = 300) {
     const { value, done } = await Promise.race([reader.read(), quiet]);
     clearTimeout(timer);
     if (done) break;
-    buffered += decoder.decode(value, { stream: true });
+    buffered += streamDecoder.decode(value, { stream: true });
     for (let index = buffered.indexOf("\n"); index >= 0; index = buffered.indexOf("\n")) {
       lines.push(JSON.parse(buffered.slice(0, index)));
       buffered = buffered.slice(index + 1);
@@ -4460,6 +4461,71 @@ if (durabilityKind === "queue") {
     for (const closing of [first, second]) await closing.close();
   });
 }
+
+// A stream that hands out one byte per read, each after a turn of the event
+// loop, so a character arrives in pieces and two readers that read at once
+// take turns byte by byte.
+function oneByteAtATime(stream) {
+  const reader = stream.getReader();
+  let pending = new Uint8Array(0);
+  return new ReadableStream({
+    async pull(controller) {
+      await new Promise((resolve) => setImmediate(resolve));
+      while (pending.length === 0) {
+        const { value, done } = await reader.read();
+        if (done) {
+          controller.close();
+          return;
+        }
+        pending = typeof value === "string" ? encoder.encode(value) : value;
+      }
+      controller.enqueue(pending.subarray(0, 1));
+      pending = pending.subarray(1);
+    },
+    cancel(reason) { return reader.cancel(reason); },
+  });
+}
+
+// A durability whose World reads its streams one byte at a time. memory()
+// hands a line over whole, so only a World can cut one.
+function byteAtATime(durability) {
+  if (typeof durability.world !== "function") return durability;
+  const worldOf = durability.world;
+  return {
+    ...durability,
+    async world() {
+      const world = await worldOf();
+      const streams = new Proxy(world.streams, {
+        get(target, key) {
+          if (key !== "get") return bound(target, key);
+          return async (...args) => oneByteAtATime(await target.get(...args));
+        },
+      });
+      return new Proxy(world, { get: (target, key) => (key === "streams" ? streams : bound(target, key)) });
+    },
+  };
+}
+
+function bound(target, key) {
+  const value = Reflect.get(target, key);
+  return typeof value === "function" ? value.bind(target) : value;
+}
+
+test("two UI streams read at once each get every character whole", async () => {
+  const agent = createAgent({ durability: byteAtATime(await durabilityFor()) });
+  try {
+    const session = agent.session();
+    const input = "héllo 😀";
+    const { result } = await textOf(session.prompt(input, { messageId: "turn-utf8" }));
+    assert.equal(result.stopReason, "end_turn");
+    const words = [0, 1, 2].map((step) => `${input}-${step}`);
+    const [first, second] = await Promise.all([readLines(session.stream(0), 16), readLines(session.stream(0), 16)]);
+    assert.deepEqual(deltasOf(first).map((delta) => delta.trim()), words, "the first reader shows each word whole");
+    assert.deepEqual(deltasOf(second).map((delta) => delta.trim()), words, "the second reader shows each word whole");
+  } finally {
+    await agent.close();
+  }
+});
 
 // LIBFX_TEST_ONLY runs only the tests whose names contain it.
 const only = process.env.LIBFX_TEST_ONLY;

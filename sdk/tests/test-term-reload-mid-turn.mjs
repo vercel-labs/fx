@@ -76,6 +76,7 @@ function createStore(name, initial = new Map()) {
 }
 
 function createTerminalCapture() {
+  const streamDecoder = new TextDecoder();
   let text = "";
   return {
     terminal: {
@@ -83,7 +84,7 @@ function createTerminalCapture() {
       rows: 24,
       write(value) {
         const bytes = value instanceof Uint8Array ? value : encoded.encode(value);
-        text += decoder.decode(bytes, { stream: true });
+        text += streamDecoder.decode(bytes, { stream: true });
       },
       async drain() {},
       onData() { return () => {}; },
