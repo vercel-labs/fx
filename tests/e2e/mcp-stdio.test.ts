@@ -3535,6 +3535,57 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     );
   }
 
+  // `std.Uri` alone read a bracketed host that is no IPv6 literal as a good URL, and fx sent it to the server as the
+  // answer. A typed answer in a `format: "uri"` field is held to the same rule as an MCP server's URL.
+  for (const row of [
+    { name: "takes a URL", input: "https://example.test/x", refused: false },
+    { name: "takes an IPv6 literal with a port", input: "http://[::1]:8080/x", refused: false },
+    { name: "refuses an empty bracketed host", input: "https://[]/x", refused: true },
+    { name: "refuses a host after an IPv6 literal", input: "http://[::1]evil.test:8080/x", refused: true },
+  ]) {
+    test.skipIf(!tmuxAvailable())(
+      `the TUI ${row.name} in a uri field`,
+      async () => {
+        const root = createRoot(`tui-uri-field-${row.refused ? "refused" : "taken"}`, MODERN_FIXTURE, {
+          mode: "mrtr_input_required",
+          expectedElicitation: "both",
+          compactField: { type: "string", format: "uri" },
+        });
+        const activeGateway = startToolGateway("Uri field answered.");
+        gateway = activeGateway;
+        const stderrPath = join(root.root, "stderr.log");
+        tui = await TmuxSession.create({
+          isolated: true, cwd: root.workspace, width: 110, height: 34,
+          stderrPath, env: fixtureEnv(root, activeGateway),
+        });
+        await tui.waitForComposer(15_000);
+        await tui.sendText("Call the uri MCP fixture.");
+        await tui.waitForText("MCP server fixture requests answer", 20_000);
+        await tui.sendText(row.input);
+        if (row.refused) {
+          // The answer never reaches the review: the form asks to edit it or cancel, and Cancel is the second choice.
+          await tui.waitForText("did not satisfy the requested form constraints", 20_000);
+          await tui.sendKeys("2");
+        } else {
+          await tui.waitForText("Current values:", 20_000);
+          await tui.sendKeys("1");
+        }
+        await tui.waitForText("Uri field answered.", 20_000);
+        const wire = readWire(root.wireLogPath);
+        const calls = wire.filter((entry) => entry.message.method === "tools/call");
+        expect(calls).toHaveLength(2);
+        expect(calls[1]?.message.params?.inputResponses).toEqual({
+          confirm: row.refused ? { action: "cancel" } : { action: "accept", content: { answer: row.input } },
+        });
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+        await tui.kill();
+        tui = null;
+        await expectFixtureProcessesExited(wire);
+      },
+      40_000,
+    );
+  }
+
   for (const surface of ["TUI", "Ask"] as const) {
     test.skipIf(!tmuxAvailable())(
       `${surface} terminal-safes untrusted MCP elicitation display strings`,

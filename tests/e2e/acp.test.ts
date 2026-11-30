@@ -8676,6 +8676,80 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
+  // An editor's answer in a `format: "uri"` field is held to the rule for an MCP server's URL: `std.Uri` alone took a
+  // bracketed host that is no IPv6 literal, and fx sent it to the server as the answer.
+  for (const row of [
+    { name: "takes", input: "http://[::1]:8080/x", refused: false },
+    { name: "refuses", input: "https://[]/x", refused: true },
+    { name: "refuses", input: "http://[::1]evil.test:8080/x", refused: true },
+  ]) {
+    test(
+      `an editor's answer ${JSON.stringify(row.input)} in a uri field is ${row.refused ? "refused, and the user is told" : "sent to the server"}`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-mcp-uri-field-");
+        const pidPath = join(root.root, "mcp-uri-field.pid");
+        const wirePath = join(root.root, "mcp-uri-field.wire.jsonl");
+        const gateway = startFakeGateway([
+          fakeGatewayToolCall("select_uri", "toolbox", { open: MCP_TOOL_NAME }),
+          fakeGatewayToolCall("call_uri", "toolbox", { run: MCP_TOOL_NAME, arguments: { text: "acp-uri" } }),
+          finalText("Uri field checked"),
+        ]);
+        const directRequests: Array<Record<string, any>> = [];
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          await client.request("initialize", { protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } } }, 1);
+          const created = await client.request(
+            "session/new",
+            {
+              cwd: root.workspace,
+              mcpServers: [acpStdioServer("unused", pidPath, "mrtr_input_required", {
+                FX_MCP_WIRE_LOG: wirePath,
+                FX_MCP_EXPECT_ELICITATION: "form",
+                FX_MCP_COMPACT_FIELD: JSON.stringify({ type: "string", format: "uri" }),
+              })],
+            },
+            2,
+          ) as any;
+          expect(created.error).toBeUndefined();
+          await client.readLine();
+          await client.request("session/set_mode", { modeId: "auto" }, 3);
+          client.setElicitationHandler((params) => {
+            directRequests.push(params);
+            return { action: "accept", content: { answer: row.input } };
+          });
+          const prompt = await runPrompt(client, "Call the MCP tool that asks for a URL.", TIMEOUT);
+          expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+          expect(directRequests).toHaveLength(1);
+          const texts = prompt.messages
+            .map((message) => message.params?.update)
+            .filter((update) => update?.sessionUpdate === "agent_message_chunk")
+            .map((update) => update.content?.text ?? "");
+          const declined = "MCP server 'fixture' asked for input, and fx declined it: the answers did not fit the form.";
+          const calls = readFileSync(wirePath, "utf8")
+            .trim()
+            .split("\n")
+            .map((line) => JSON.parse(line).message as Record<string, any>)
+            .filter((message) => message.method === "tools/call");
+          if (row.refused) {
+            expect(texts.filter((text) => text.includes(declined))).toHaveLength(1);
+            // The server is not sent the answer.
+            expect(calls).toHaveLength(1);
+          } else {
+            expect(texts.join("")).not.toContain("fx declined it");
+            expect(calls).toHaveLength(2);
+            expect(calls[1]?.params?.inputResponses).toEqual({ confirm: { action: "accept", content: { answer: row.input } } });
+          }
+        } finally {
+          await client?.close();
+          if (existsSync(pidPath)) await expectMcpProcessExited(pidPath);
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      LIVE_TIMEOUT,
+    );
+  }
+
   test(
     "ACP EOF cancels a pending direct elicitation without hanging",
     async () => {
