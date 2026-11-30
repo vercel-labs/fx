@@ -430,6 +430,9 @@ const Run = struct {
         const store_missing = !(isPresent(io, store_head) catch |err| return self.ioFail("store_check", store_head, err));
         const index_missing = !(isPresent(io, self.store.index_file) catch |err| return self.ioFail("index_check", self.store.index_file, err));
         const started: std.Io.Clock.Timestamp = .now(io, clock);
+        if (builtin.is_test and test_hooks.expire_run_deadline_at_setup) {
+            self.deadline = started;
+        }
         const setup_deadline = setupDeadline(started, self.deadline, store_missing or index_missing);
         // An existing store is only checked. Its lock, which a prune or a
         // pack also holds, is waited for only briefly, so a turn never waits
@@ -484,7 +487,7 @@ const Run = struct {
             // tree copied, after setup.
             self.deadline = first_deadline;
             const took = started.durationTo(.now(io, clock));
-            debug_trace.logf("workspace", "event=workspace_capture_setup store_created={} index={s} captures={d} ms={d} budget_ms={d}", .{ store_missing, @tagName(self.outcome.index.?), self.copy_base.len, took.raw.toMilliseconds(), first_capture_budget_ms });
+            debug_trace.logf("workspace", "event=workspace_capture_setup store_created={} index={s} captures={d} ms={d} budget_ms={d}", .{ store_missing, @tagName(self.outcome.index.?), self.copy_base.len, took.raw.toMilliseconds(), effectiveFirstCaptureBudgetMs() });
         }
         return null;
     }
@@ -1109,6 +1112,9 @@ const CatchUp = struct {
 const test_hooks = struct {
     /// Replaces `first_capture_budget_ms`.
     var first_capture_budget_ms_override: ?i64 = null;
+    /// Expires the per-run deadline right as `Run.setUp` starts, to prove the
+    /// one-time setup budget outlives an exhausted per-run deadline without sleeping.
+    var expire_run_deadline_at_setup: bool = false;
     /// Replaces `copy_batch_objects`.
     var copy_batch_objects: ?usize = null;
     /// The packs a copy writes before it stops as if its deadline passed.
@@ -4872,10 +4878,15 @@ test "capture store: a gitdir file into another checkout's separate git director
 
 test "capture store: a user's index that is a pipe is rebuilt from HEAD, never opened" {
     if (!builtin.link_libc) return error.SkipZigTest;
-    defer test_hooks.first_capture_budget_ms_override = null;
-    const pipe_budget_ms: i64 = 300;
-    const pipe_guard_ms: i64 = 2_500;
+    defer {
+        test_hooks.first_capture_budget_ms_override = null;
+        test_hooks.expire_run_deadline_at_setup = false;
+    }
+    const resolve_budget_ms: i64 = 1_500;
+    const pipe_budget_ms: i64 = 1_500;
+    const pipe_guard_ms: i64 = 4_000;
     test_hooks.first_capture_budget_ms_override = pipe_budget_ms;
+    test_hooks.expire_run_deadline_at_setup = true;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var tmp = testing.tmpDir(.{});
@@ -4886,7 +4897,7 @@ test "capture store: a user's index that is a pipe is rebuilt from HEAD, never o
     const repo = try repos.repository("repo");
     const index = try std.Io.Dir.path.join(repos.arena, &.{ repo.git_dir, "index" });
     try replaceWithFifo(repos, index);
-    const outcome, const took_ms = try captureBesideFifo(repos, repo, index, pipe_budget_ms, pipe_guard_ms);
+    const outcome, const took_ms = try captureBesideFifo(repos, repo, index, resolve_budget_ms, pipe_guard_ms);
     // The user's git blocks on the pipe until the deadline stops it; fx
     // itself never opened it.
     try testing.expect(took_ms < pipe_guard_ms);

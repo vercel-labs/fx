@@ -54,6 +54,8 @@ normalize() {
 # files named like this engine's, so resolve each path before comparing.
 # Only a path that names "hooks" can resolve inside the folder, so the rest
 # skip it without running a command.
+# src/unit_test_files.zig imports every file with tests for the unit test
+# shards; it is a generated, test-only list, not a dependency.
 reaching_in=""
 while IFS= read -r line; do
   file="${line%%:*}"
@@ -68,7 +70,7 @@ while IFS= read -r line; do
     "$folder/hooks.zig") ;;
     "$folder"/*) reaching_in+="$line"$'\n' ;;
   esac
-done < <(git grep --untracked -n -o -E '@import\("[^"]+\.zig"\)' -- src ":(exclude)$folder" || true)
+done < <(git grep --untracked -n -o -E '@import\("[^"]+\.zig"\)' -- src ":(exclude)$folder" ":(exclude)src/unit_test_files.zig" || true)
 if [[ -n "$reaching_in" ]]; then
   printf 'Only %s/hooks.zig may be imported from outside the hooks engine:\n%s' "$folder" "$reaching_in" >&2
   exit 1

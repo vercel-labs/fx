@@ -3,6 +3,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const tool_result_cut_marker = @import("../shared/tool_result_cut_marker.zig");
 const types = @import("../shared/types.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const Allocator = std.mem.Allocator;
 
 pub const default_max_tool_result_bytes: usize = 64 * 1024;
@@ -53,6 +54,12 @@ pub fn prepareModelOutputWithTruncation(
     const scratch = scratch_impl.allocator();
 
     const sanitized = try text_utils.sanitizeModelText(scratch, raw);
+    // `alloc` is often the turn's arena, which keeps the scratch arena's
+    // blocks until the turn ends, so text that fits builds no cut marker.
+    if (sanitized.len <= max_bytes) return .{
+        .model_output = try alloc.dupe(u8, sanitized),
+        .truncated = false,
+    };
     const capped = try truncateText(scratch, .{
         .text = sanitized,
         .max_bytes = max_bytes,
@@ -65,7 +72,7 @@ pub fn prepareModelOutputWithTruncation(
     });
     return .{
         .model_output = try alloc.dupe(u8, capped),
-        .truncated = sanitized.len > max_bytes,
+        .truncated = true,
     };
 }
 
@@ -75,6 +82,17 @@ pub fn modelProjectionPreservesText(
 ) error{OutOfMemory}!bool {
     const sanitized = try text_utils.sanitizeModelText(request_scratch, raw);
     return std.mem.eql(u8, raw, sanitized);
+}
+
+test "a result that fits leaves only its copy in the caller's arena" {
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const raw = "a read_file result that fits under the cap";
+    const prepared = try prepareModelOutputWithTruncation(turn.allocator(), "read_file", raw, default_max_tool_result_bytes);
+    try std.testing.expectEqualStrings(raw, prepared.model_output);
+    try std.testing.expect(!prepared.truncated);
+    // A cut marker built in a nested arena would stay in the turn's arena too.
+    try std.testing.expectEqual(raw.len, turn.requested_bytes);
 }
 
 test "model projection stability rejects non-utf8 identities" {

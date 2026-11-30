@@ -11,8 +11,10 @@ cd "$repo_root"
 
 folder="src/core/agents"
 
+# src/unit_test_files.zig imports every file with tests for the unit test
+# shards; it is a generated, test-only list, not a dependency.
 reaching_in="$({
-  git grep --untracked -n -E '@import\("([^"]*/)?agents/[a-z_]+\.zig"\)' -- src ":(exclude)$folder" || true
+  git grep --untracked -n -E '@import\("([^"]*/)?agents/[a-z_]+\.zig"\)' -- src ":(exclude)$folder" ":(exclude)src/unit_test_files.zig" || true
 } | grep -v 'agents/agents\.zig")' || true)"
 if [[ -n "$reaching_in" ]]; then
   printf 'Only %s/agents.zig may be imported from outside the agents folder:\n%s\n' "$folder" "$reaching_in" >&2

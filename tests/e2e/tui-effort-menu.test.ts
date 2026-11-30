@@ -69,6 +69,7 @@ afterEach(async () => {
 /// the catalog has been served, so `/effort` sees the levels.
 async function launch(options: {
   model?: string;
+  catalog?: typeof catalog;
   width?: number;
   height?: number;
   respond?: (body: string) => Response | Promise<Response>;
@@ -88,7 +89,7 @@ async function launch(options: {
   const gateway = startDynamicFakeGateway(options.respond ?? (() => fakeGatewayFinalText("ANSWER")), {
     models: () => {
       catalogServed += 1;
-      return catalog;
+      return options.catalog ?? catalog;
     },
   });
   const tape = join(root, "session.fxtape");
@@ -348,6 +349,40 @@ test.skipIf(!tmuxAvailable())("/effort <level> applies the level directly, and t
   // The model's default sends no effort at all.
   expect(turn("second question")).not.toHaveProperty("reasoning");
   expect(menuViews(current, "direct")).toEqual([]);
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("/effort on GPT-6 keeps the session's first effort and sends the change as an update before the next message", async () => {
+  // GPT-6 drops its whole prompt cache when the request's own effort changes
+  // (D106).
+  const gpt6 = "openai/gpt-6.1-sol";
+  const current = await launch({ model: gpt6, catalog: [{ ...catalog[0]!, id: gpt6 }, catalog[1]!] });
+  const { session, gateway } = current;
+  await session.sendText("/effort low");
+  await session.waitForText(`Reasoning effort set to low for ${gpt6}`, 5_000);
+  await session.sendText("first question");
+  await session.waitForReplyAndTurnEnd("ANSWER", 10_000);
+  await session.waitForComposer(10_000);
+
+  await session.sendText("/effort high");
+  await session.waitForText(`Reasoning effort set to high for ${gpt6}`, 5_000);
+  await session.sendText("second question");
+  await session.waitForPane(() => gateway.requests.some((request) => request.body.includes("second question")), 10_000);
+  await session.waitForComposer(10_000);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+
+  const turn = (prompt: string) => gateway.requests
+    .filter((request) => request.body.includes(prompt))
+    .map((request) => JSON.parse(request.body) as { prompt: unknown[]; reasoning?: string })[0]!;
+  const first = turn("first question"), second = turn("second question");
+  expect(first.reasoning).toBe("low");
+  expect(second.reasoning).toBe("low");
+  expect(second.prompt.slice(0, first.prompt.length)).toEqual(first.prompt);
+  const update = { role: "system", content: "", providerOptions: { openai: { reasoningEffortUpdate: "high" } } };
+  const at = second.prompt.findIndex((message) => JSON.stringify(message).includes("reasoningEffortUpdate"));
+  expect(second.prompt[at]).toEqual(update);
+  expect(JSON.stringify(second.prompt[at + 1])).toContain("second question");
+  expect(second.prompt.filter((message) => JSON.stringify(message).includes("reasoningEffortUpdate"))).toHaveLength(1);
 }, TIMEOUT);
 
 test.skipIf(!tmuxAvailable())("typing over the open /effort menu filters its levels, as typing over the /model menu filters its models", async () => {
@@ -1449,4 +1484,56 @@ test.skipIf(!tmuxAvailable())("/mcp filter stays literal on inline slash text, T
   await session.waitForPane((pane) => !pane.includes("MCP servers") && /^┃ *$/m.test(pane), 5_000);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await quit(current);
+  const trace = readFileSync(current.trace, "utf8");
+  expect(trace).toContain("tab ignored reason=mcp_menu_active");
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("/help and /settings ignore Shift+Enter and Alt+Enter instead of adding newlines to the filter", async () => {
+  const current = await launch();
+  const { session } = current;
+  const toHex = (seq: string) => Array.from(Buffer.from(seq), (b) => b.toString(16).padStart(2, "0"));
+  const shiftEnter = toHex("\x1b[13;2u");
+  const altEnter = toHex("\x1b\r");
+  const cmdR = toHex("\x1b[114;9u");
+  const ctrlP = toHex("\x10");
+  const composerLines = (pane: string) => pane.split("\n").filter((line) => line.startsWith("┃"));
+
+  for (const { menu, open, shown } of [
+    { menu: "help", open: "/help", shown: (pane: string) => pane.includes("Commands ") },
+    { menu: "settings", open: "/settings", shown: (pane: string) => pane.includes("←→ change") },
+  ]) {
+    await session.sendText(open);
+    await session.waitForPane(shown, 5_000);
+    await session.sendLiteral("abc");
+    await session.waitForPane((pane) => shown(pane) && /^┃ abc$/m.test(pane), 5_000);
+    await session.sendHexBytes(shiftEnter);
+    await session.sendHexBytes(altEnter);
+    await session.sendHexBytes(cmdR);
+    await session.sendHexBytes(ctrlP);
+    await session.sendLiteral("d");
+    const after = await session.waitForPane(
+      (pane) => shown(pane) && /^┃ .*d$/m.test(pane),
+      5_000,
+    );
+    expect(composerLines(after), `menu=${menu}\n${after}`).toEqual(["┃ abcd"]);
+    await session.sendKeys("Escape");
+    await session.waitForPane((pane) => !shown(pane) && /^┃ *$/m.test(pane), 5_000);
+  }
+
+  await session.sendText("/effort");
+  await waitForEffortMenu(current);
+  await session.sendKeys("Tab");
+  await session.sendKeys("Escape");
+  await session.waitForPane((pane) => !pane.includes("Effort ") && /^┃ *$/m.test(pane), 5_000);
+
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+  const trace = readFileSync(current.trace, "utf8");
+  expect(trace).toContain("insert_newline ignored reason=help_menu_active");
+  expect(trace).toContain("insert_newline ignored reason=settings_menu_active");
+  expect(trace).toContain("open_all_sessions ignored reason=help_menu_active");
+  expect(trace).toContain("open_all_sessions ignored reason=settings_menu_active");
+  expect(trace).toContain("open_model_catalog ignored reason=help_menu_active");
+  expect(trace).toContain("open_model_catalog ignored reason=settings_menu_active");
+  expect(trace).toContain("tab ignored reason=effort_menu_active");
 }, TIMEOUT);

@@ -1747,14 +1747,30 @@ fn parseEscapeTeamPickerKey(bytes: []const u8) TeamPickerKey {
     return .cancel;
 }
 
+/// Fails with `NotATerminal` when `in_fd` or `out_fd` is not a terminal, so
+/// the caller can fall back, or with `TerminalHungUp` when it was one that
+/// hung up. Linux reports a pty whose other side closed as not a terminal,
+/// and that run must end quietly instead of starting a sign-in
+/// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`). Only a descriptor
+/// that failed the terminal check is probed, so a live terminal never waits.
+/// Other systems still report such a pty as a terminal, and their `poll`
+/// calls devices such as `/dev/zero` gone, so only Linux probes.
+fn requireTerminals(in_fd: std.posix.fd_t, out_fd: std.posix.fd_t) error{ NotATerminal, TerminalHungUp }!void {
+    for ([_]std.posix.fd_t{ in_fd, out_fd }) |fd| {
+        if (std.c.isatty(fd) != 0) continue;
+        if (comptime builtin.target.os.tag == .linux) {
+            if (ui_terminal.terminalInputGone(fd)) return error.TerminalHungUp;
+        }
+        return error.NotATerminal;
+    }
+}
+
 const TeamPickerRawMode = struct {
     original: std.posix.termios = undefined,
     active: bool = false,
 
     fn enable() !TeamPickerRawMode {
-        if (std.c.isatty(std.posix.STDIN_FILENO) == 0 or std.c.isatty(std.posix.STDOUT_FILENO) == 0) {
-            return error.NotATerminal;
-        }
+        try requireTerminals(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
 
         var self = TeamPickerRawMode{};
         self.original = io_mod.tcgetattr(std.posix.STDIN_FILENO) catch |err| {
@@ -2426,9 +2442,11 @@ test "sign-in cancellation notifies failure without saving" {
     try std.testing.expectEqual(@as(usize, 1), state.finish_count);
 }
 
-/// Answers the team list as a server error, or fails the request with `err`.
+/// Answers the team list as a server error, or as a 200 with `accepted_body`,
+/// or fails the request with `err`.
 const FailingTeamsTransport = struct {
     err: ?anyerror = null,
+    accepted_body: ?[]const u8 = null,
 
     fn provider(self: *FailingTeamsTransport) oauth_transport.Provider {
         return .{ .context = self, .execute_fn = execute };
@@ -2437,6 +2455,7 @@ const FailingTeamsTransport = struct {
     fn execute(raw: ?*anyopaque, alloc: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
         const self: *FailingTeamsTransport = @ptrCast(@alignCast(raw.?));
         if (self.err) |err| return err;
+        if (self.accepted_body) |body| return .{ .disposition = .accepted, .body = try alloc.dupe(u8, body) };
         return .{ .disposition = .rejected, .body = try alloc.dupe(u8, "") };
     }
 };
@@ -2451,6 +2470,22 @@ test "a sign-in whose team list fails does not complete" {
     try std.testing.expectError(error.Cancelled, completeSignIn(null, alloc, cancelled.provider(), "https://vercel.test", "client", &token));
     var out_of_memory: FailingTeamsTransport = .{ .err = error.OutOfMemory };
     try std.testing.expectError(error.OutOfMemory, completeSignIn(null, alloc, out_of_memory.provider(), "https://vercel.test", "client", &token));
+}
+
+test "a sign-in whose team request fails in the transport fails as a team request failure" {
+    const alloc = std.testing.allocator;
+    var token = try testTokenSet(alloc);
+    defer token.deinit(alloc);
+    var failed_request: FailingTeamsTransport = .{ .err = error.OAuthRequestFailed };
+    try std.testing.expectError(error.TeamRequestFailed, completeSignIn(null, alloc, failed_request.provider(), "https://vercel.test", "client", &token));
+}
+
+test "a sign-in whose team list is not valid JSON fails as a team request failure" {
+    const alloc = std.testing.allocator;
+    var token = try testTokenSet(alloc);
+    defer token.deinit(alloc);
+    var malformed: FailingTeamsTransport = .{ .accepted_body = "{\"teams\":[" };
+    try std.testing.expectError(error.TeamRequestFailed, completeSignIn(null, alloc, malformed.provider(), "https://vercel.test", "client", &token));
 }
 
 fn countSave(raw: ?*anyopaque, _: Allocator, _: SignInCompletion) !void {
@@ -3228,6 +3263,32 @@ test "end of input on a live terminal still counts as Enter, as before" {
     FakeEnterInput.ready = 1;
     FakeEnterInput.revents = std.posix.POLL.IN;
     try std.testing.expectEqual(true, try FakeEnterInput.waitForEnter(100));
+}
+
+test "the picker's terminal check calls a hung-up pty a hang-up and a pipe not a terminal" {
+    const shell_runtime = @import("../../ui/shell_runtime.zig");
+    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer _ = std.c.close(pipe[0]);
+    defer _ = std.c.close(pipe[1]);
+    try std.testing.expectError(error.NotATerminal, requireTerminals(pipe[0], pipe[1]));
+
+    const pty = try shell_runtime.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    try requireTerminals(pty.slave, pty.slave);
+    _ = std.c.close(pty.master);
+    // Linux no longer counts the slave as a terminal once the master closes;
+    // macOS still does. Either way it must not read as "not a terminal",
+    // which would start a sign-in on a terminal that is gone.
+    requireTerminals(pty.slave, pty.slave) catch |err| try std.testing.expectEqual(error.TerminalHungUp, err);
+}
+
+test "the picker's terminal check calls a character device that is not a terminal not a terminal" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const zero = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/zero", .{ .mode = .read_write });
+    defer zero.close(io_mod.getIo());
+    try std.testing.expectError(error.NotATerminal, requireTerminals(zero.handle, zero.handle));
 }
 
 test "login team picker readLineFromFile and readTeamPickerKeyFromFd return TerminalHungUp on a closed TestPty" {
