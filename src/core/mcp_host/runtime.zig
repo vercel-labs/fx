@@ -7031,7 +7031,7 @@ test "HTTP mod server with same URL across versions does not pin old version acr
     try testing.expect(cleaned);
 }
 
-test "reload releases old pin and runs store cleanup detached without waiting on store lock" {
+test "reload releases old pin and runs store cleanup in the owned group without waiting on store lock" {
     if (comptime build_options.libfx) return;
     var f: Fixture = undefined;
     try f.init();
@@ -7126,7 +7126,7 @@ test "reload releases old pin and runs store cleanup detached without waiting on
     }
     try testing.expect(pin_free);
 
-    // Runtime answers well under the 2s store lock deadline because cleanup is detached.
+    // Runtime answers well under the 2s store lock deadline because cleanup runs as a task in its group.
     _ = try r.statuses(arena.allocator());
     const elapsed_ms = io_mod.milliTimestamp() - reload_started;
     try testing.expect(elapsed_ms < @as(i64, @intCast(ops.lock_deadline_ms)));
@@ -7134,7 +7134,7 @@ test "reload releases old pin and runs store cleanup detached without waiting on
     // While the store lock is held, v1's folder remains on disk.
     try std.Io.Dir.accessAbsolute(testing.io, v1_path, .{});
 
-    // Releasing the store lock before the deadline lets the detached cleanup delete v1.
+    // Releasing the store lock before the deadline lets the cleanup task delete v1.
     store_lock_held = false;
     store_lock.release(ops.io);
     var cleaned = false;

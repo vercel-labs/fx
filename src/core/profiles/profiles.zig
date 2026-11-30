@@ -1327,10 +1327,21 @@ test "mod profiles are freed once when completion runs out of memory at any allo
     try writeTestProfile(tmp.dir, "alpha/clashed", "{\"description\": \"Alpha clash\"}");
     try writeTestProfile(tmp.dir, "beta/clashed", "{\"description\": \"Beta clash\"}");
     try writeTestProfile(tmp.dir, "beta/other", "{\"description\": \"Beta other\"}");
-    const mod_roots = [_]ModRoot{
-        .{ .mod_name = "alpha", .dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "alpha") },
-        .{ .mod_name = "beta", .dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "beta") },
-    };
+    // Four mods with six profiles each add kept entries, so the list grows while
+    // the kept entries move into it. An allocation that fails there, after some
+    // entries have moved, must not free them a second time.
+    for ([_][]const u8{ "m0", "m1", "m2", "m3" }) |mod| {
+        for (0..6) |p| {
+            const sub = try arena.print("{s}/{s}-p{d}", .{ mod, mod, p });
+            const json = try arena.print("{{\"description\": \"{s} {d}\"}}", .{ mod, p });
+            try writeTestProfile(tmp.dir, sub, json);
+        }
+    }
+    const mod_names = [_][]const u8{ "alpha", "beta", "m0", "m1", "m2", "m3" };
+    var mod_roots: [mod_names.len]ModRoot = undefined;
+    for (mod_names, 0..) |name, i| {
+        mod_roots[i] = .{ .mod_name = name, .dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, name) };
+    }
     const roots: Roots = .{ .mod_roots = &mod_roots };
     try testing.checkAllAllocationFailures(testing_allocator.no_resize, completionAllocationCase, .{roots});
 }
@@ -1340,6 +1351,8 @@ fn completionAllocationCase(alloc: Allocator, roots: Roots) !void {
     defer result.deinit(alloc);
     try testing.expect(findEntry(result.entries, "kept") != null);
     try testing.expect(findEntry(result.entries, "other") != null);
+    try testing.expect(findEntry(result.entries, "m0-p0") != null);
+    try testing.expect(findEntry(result.entries, "m3-p5") != null);
     try testing.expect(findEntry(result.entries, "clashed") == null);
 }
 
