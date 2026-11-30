@@ -1221,6 +1221,16 @@ fn authorizeBridgeBashTool(
     const allowed = switch (try checkNestedCall(ctx, arena, call, null)) {
         .allow => |value| value,
         .deny => |why| return .{ .deny = why },
+        .fail => |why| switch (operation) {
+            // Input for a session that has ended: nothing was denied, so it is a tool error, as the
+            // shell tool's own interact gives it, with the bash form of the read it names.
+            .tty_send => |req| {
+                const refused = try arena.create(BridgeAuthority);
+                refused.* = .{ .bash_tool = .{ .ctx = ctx, .operation = operation, .tool_call = call, .refusal = try ttySendFailureText(typedDispatchContextForCall(ctx, arena, call), arena, req.session_id, why) } };
+                return .{ .allow = .{ .prepared = refused } };
+            },
+            else => return .{ .deny = why },
+        },
     };
     const authority = try arena.create(BridgeAuthority);
     authority.* = .{ .bash_tool = .{
@@ -1299,14 +1309,16 @@ fn bridgeRequestRefusal(
                 debug_trace.logf("mcp-call", "tty send refused: keys over the limit, dropped bytes={d}", .{req.keys.len});
                 return try ttyLimitText(arena, "tty keys are", terminal_contracts.max_write_bytes);
             }
-            if (!shell_impl.ttySessionRunning(dispatch_ctx, req.session_id)) {
-                debug_trace.logf("mcp-call", "tty send refused: no running session, dropped bytes={d}", .{req.keys.len});
+            // Only an ID fx already finished, or one that is not this agent's terminal, is refused here. A
+            // session whose program ended goes on to the shell tool's interact, which reads its last output.
+            if (!shell_impl.ttySessionOpen(dispatch_ctx, req.session_id)) {
+                debug_trace.logf("mcp-call", "tty send refused: no unfinished session, dropped bytes={d}", .{req.keys.len});
                 return try ttyNotRunningText(arena, req.session_id);
             }
             return null;
         },
         .tty_stop => |req| {
-            if (!shell_impl.ttySessionRunning(dispatch_ctx, req.session_id)) return try ttyNotRunningText(arena, req.session_id);
+            if (!shell_impl.ttySessionOpen(dispatch_ctx, req.session_id)) return try ttyNotRunningText(arena, req.session_id);
             return null;
         },
         .view => {
@@ -1386,7 +1398,7 @@ fn authorizeBridgeCall(
     const call: ToolCall = .{ .id = request_id, .name = tool, .arguments_json = arguments_json };
     return switch (try checkNestedCall(ctx, arena, call, resolved)) {
         .allow => .{ .allow = .{ .binding = resolved.mcp_binding } },
-        .deny => |why| .{ .deny = why },
+        .deny, .fail => |why| .{ .deny = why },
     };
 }
 
@@ -2014,6 +2026,19 @@ fn ttyNotRunningText(arena: Allocator, session_id: []const u8) Allocator.Error![
     return arena.print("no running terminal session has the ID {f}. Start one with fx tool tty start CMD, and use the ID it prints.", .{text_utils.terminalSafe(session_id)});
 }
 
+/// A bridged send's failure text. When the session's program has ended, it adds
+/// the bash form of the empty send that reads its last output and exit code and
+/// finishes it, since the shell tool's own text names its interact call.
+fn ttySendFailureText(
+    dispatch_ctx: tool_dispatch.DispatchContext,
+    arena: Allocator,
+    session_id: []const u8,
+    text: []const u8,
+) Allocator.Error![]const u8 {
+    if (!shell_impl.ttySessionEnded(dispatch_ctx, session_id)) return text;
+    return arena.print("{s}\nRun tty send {f} \"\" to read its last output and exit code.", .{ text, text_utils.terminalSafe(session_id) });
+}
+
 const TtyOp = enum { start, send, stop };
 
 /// Runs a bridged `fx tool tty` request as the shell tool runs its run,
@@ -2046,12 +2071,18 @@ fn runBridgeTty(
         .bytes = try arena.print("another call is waiting on {f}; nothing was typed. Send again after it returns.", .{text_utils.terminalSafe(session.session_id)}),
     };
     // A start or send whose program exited non-zero is a failure to the shell tool, but the
-    // terminal still answered: its ID, last output, and exit code are the reply. A stop never
-    // reports a session on failure, since its ID is the request's own.
-    const answered = op != .stop and session.session_id.len != 0;
+    // terminal still answered: its ID, last output, and exit code are the reply. A stop reports a
+    // session only when it found the program ended, since another stop's ID is the request's own.
+    const answered = session.session_id.len != 0 and (op != .stop or session.ended);
     switch (result) {
         .success => {},
-        .failure => |text| if (!answered) return .{ .status = .tool_error, .bytes = try arena.dupe(u8, text) },
+        .failure => |text| if (!answered) {
+            const owned = try arena.dupe(u8, text);
+            if (op != .send) return .{ .status = .tool_error, .bytes = owned };
+            const args = try tool_args.parseToolArgsObject(arena, tool_call.arguments_json);
+            const session_id = tool_args.optionalStringArg(args, "session_id") orelse "";
+            return .{ .status = .tool_error, .bytes = try ttySendFailureText(dispatch_ctx, arena, session_id, owned) };
+        },
         .rich => return .{ .status = .failed, .bytes = "the shell tool gave a result fx cannot show." },
     }
     if (op != .stop and !answered) return .{ .status = .failed, .bytes = "the terminal did not report its screen." };
@@ -2059,11 +2090,12 @@ fn runBridgeTty(
 }
 
 /// The reply a tty start, send, or stop gives. A start prints its ID and the
-/// screen; a send prints the screen; a stop prints one line. The notice,
-/// on stderr, says whether the session runs, exited, or was stopped.
+/// screen; a send prints the screen; a stop prints one line, or, when the
+/// program had already ended, its last output as a send does. The notice, on
+/// stderr, says whether the session runs, exited, or was stopped.
 fn ttyOutcome(arena: Allocator, op: TtyOp, session: shell_impl.BridgeTty) !mcp_call_capability.CallOutcome {
     const id = text_utils.terminalSafe(session.session_id);
-    if (op == .stop) return .{
+    if (op == .stop and !session.ended) return .{
         .status = .ok,
         .bytes = try arena.print("stopped {f}", .{id}),
         .notice = try arena.print("{f} stopped", .{id}),
@@ -2389,6 +2421,10 @@ const NestedCheck = union(enum) {
     allow: NestedAllow,
     /// Why not, for the model.
     deny: []const u8,
+    /// The admission failed the call with this text before any rule or review: nothing was
+    /// denied, such as input for a session that has ended. Callers that have no tool error
+    /// to give treat it as a denial.
+    fail: []const u8,
 };
 
 const NestedAllow = struct {
@@ -2437,7 +2473,8 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mc
         check.tool_registry = ctx.tool_registry;
         return .{ .allow = .{ .ctx = check, .execution_authority = outcome.execution_authority } };
     }
-    if (outcome.tool_failure orelse outcome.feedback) |message| return .{ .deny = message };
+    if (outcome.tool_failure) |message| return .{ .fail = message };
+    if (outcome.feedback) |message| return .{ .deny = message };
     // Say why, as a direct call would: a held review's reason and advice tell
     // the calling command what to change, such as an action too large to
     // review in full.
@@ -3584,6 +3621,47 @@ test "a bridged tty send to an ID with no running session is refused, with the n
     try std.testing.expect(std.mem.find(u8, outcome.bytes, "fx tool tty start") != null);
 }
 
+test "the bridged tty send and stop pre-check passes this agent's unfinished session without reading it, and refuses a finished or unknown one" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var rt = TestRuntime{ .permission_mode = .yolo, .nested_tool_registry = test_builtin_tools.registry };
+    defer rt.deinit(alloc);
+    var managed = managed_execution.Runtime.init(alloc);
+    defer managed.deinit();
+    // A session whose program may have ended since its last call: fx has not finalized it, so the
+    // shell tool's own interact or stop reads its last output. This context has no terminal, so a
+    // pre-check that read the session would refuse it.
+    var open = try managed.registerTty(alloc, .{ .execution_id = "shell-open", .command = "exit 7", .state = .running, .max_output_bytes = 64, .published_running = true });
+    try managed.commitDelivery(open.snapshot.execution_id, open.reservation_id);
+    open.deinit(alloc);
+    // A finished session: its delivery is committed, so the entry is a tombstone.
+    var finished = try managed.registerTty(alloc, .{ .execution_id = "shell-finished", .command = "true", .state = .{ .completed = .{ .exit_code = 0 } }, .max_output_bytes = 64, .published_running = true });
+    try managed.commitDelivery(finished.snapshot.execution_id, finished.reservation_id);
+    finished.deinit(alloc);
+    try std.testing.expect(managed.isTombstone("shell-finished"));
+    var ctx = rt.context();
+    ctx.managed_executions = &managed;
+
+    for ([_][]const u8{ "shell-open", "shell-finished", "shell-missing" }) |session_id| {
+        const operations = [_]mcp_call_capability.BashToolRequest{
+            .{ .tty_send = .{ .session_id = session_id, .keys = "x" } },
+            .{ .tty_send = .{ .session_id = session_id, .keys = "" } },
+            .{ .tty_stop = .{ .session_id = session_id } },
+        };
+        for (operations) |operation| {
+            const call = try bash_tool_requests.toolCall(arena, "fx-mcp-call-83", operation, "");
+            const refusal = try bridgeRequestRefusal(ctx, arena, operation, call);
+            if (std.mem.eql(u8, session_id, "shell-open")) {
+                try std.testing.expect(refusal == null);
+            } else {
+                try std.testing.expect(std.mem.find(u8, refusal.?, "no running terminal session") != null);
+            }
+        }
+    }
+}
+
 test "a nested tty start that the admission allows carries the admission's execution authority" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -3602,7 +3680,7 @@ test "a nested tty start that the admission allows carries the admission's execu
 
     switch (checked) {
         .allow => |allowed| try std.testing.expect(allowed.execution_authority != null),
-        .deny => return error.TestExpectedAllow,
+        .deny, .fail => return error.TestExpectedAllow,
     }
 }
 
@@ -5211,7 +5289,7 @@ test "a nested call of a tool with no permission contract is refused with its na
     defer rt.deinit(alloc);
     const call: ToolCall = .{ .id = "nested-made-up", .name = "made_up_tool", .arguments_json = "{}" };
     switch (try checkNestedCall(rt.context(), arena, call, null)) {
-        .allow => return error.TestExpectedDeny,
+        .allow, .fail => return error.TestExpectedDeny,
         .deny => |why| try std.testing.expect(std.mem.find(u8, why, "made_up_tool") != null),
     }
 }

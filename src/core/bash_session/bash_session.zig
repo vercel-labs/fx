@@ -739,8 +739,9 @@ fn appendFxFunctions(alloc: std.mem.Allocator, out: *std.ArrayList(u8), fx_binar
         try out.appendSlice(alloc, " \"$@\"; }\n");
     }
     // `tty` passes start, send, and stop to fx and runs the real utility for
-    // every other use, such as `tty -s`.
-    try out.appendSlice(alloc, "tty() { case \"$1\" in start|send|stop) ");
+    // every other use, such as `tty -s`. `${1-}`, so a bare `tty` under `set -u`
+    // reaches the utility instead of stopping on an unbound variable.
+    try out.appendSlice(alloc, "tty() { case \"${1-}\" in start|send|stop) ");
     try appendQuotedWord(alloc, out, &.{fx_binary});
     try out.appendSlice(alloc, " tool tty \"$@\" ;; *) command tty \"$@\" ;; esac; }\n");
     try out.appendSlice(alloc, "builtin export -f edit write view ask skill agent web search tty\n");
@@ -1099,7 +1100,8 @@ test "the no-save folder is out/ in the session folder, made on first use, and r
 test "the bash script defines tty to pass start, send, and stop to fx, and keeps the tty utility for the rest" {
     const script = try sessionEnvScript(std.testing.allocator, "/tmp/fx-tty", &test_fx_variables, test_fx_binary);
     defer std.testing.allocator.free(script);
-    try std.testing.expect(std.mem.find(u8, script, "tty() { case \"$1\" in start|send|stop) ") != null);
+    // `${1-}`, not `$1`: a bare `tty` under `set -u` would stop on an unbound variable.
+    try std.testing.expect(std.mem.find(u8, script, "tty() { case \"${1-}\" in start|send|stop) ") != null);
     try std.testing.expect(std.mem.find(u8, script, "tool tty \"$@\" ;; *) command tty \"$@\" ;; esac; }") != null);
     try std.testing.expect(std.mem.find(u8, script, "builtin export -f edit write view ask skill agent web search tty\n") != null);
     try std.testing.expect(std.mem.find(u8, script, "unset|edit|write|view|ask|skill|agent|web|search|tty|.) builtin continue") != null);
@@ -1120,7 +1122,7 @@ test "the bash script keeps the reviewed bytes" {
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(script, &digest, .{});
     const hex = std.fmt.bytesToHex(digest, .lower);
-    try std.testing.expectEqualStrings("99ae3d5d32b78ecbae74c8749b242f09cd9fe8ed6ad8ddf19aecf14dd68c8281", &hex);
+    try std.testing.expectEqualStrings("f35162e538a4c683a5326150d216497d178542a15b83225d5c09b8a4d86d6091", &hex);
 }
 
 /// Writes an executable shell script at `path` that prints its arguments, standing

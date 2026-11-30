@@ -2935,4 +2935,65 @@ describe("TUI bash tty in ask mode", () => {
     },
     120_000,
   );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI bash tty in ask mode: an approved send with keys to a terminal whose program ended types nothing and exits 6 with the next step, and the empty send reads its last output",
+    async () => {
+      const fixture = createFixture("fx-tui-bash-tty-ended-", {
+        experimental: { bash_tool: true },
+        permission_mode: "ask",
+        permission: { bash: "allow" },
+      });
+      const fx = JSON.stringify(FX_BIN);
+      // Waits until fx has recorded the program's exit, so the next send finds it ended.
+      const waitExited = `wait_exited() { n=0; until grep -qs '"lifecycle":"exited"' "$HOME"/.fx/terminal/*/terminal/state/record-"$1".json; do n=$((n+1)); if [ "$n" -gt 500 ]; then echo "WAIT_EXITED_TIMEOUT $1"; return 1; fi; sleep 0.02; done; }`;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (body.includes('"toolCallId":"tui_ended_read"')) return fakeGatewayFinalText("TUI_TTY_ENDED_DONE");
+        if (body.includes('"toolCallId":"tui_ended_keys"')) {
+          return fakeGatewayToolCall("tui_ended_read", "bash", {
+            command: `${fx} tool tty send ${ttyIdFrom(body, "tui_ended_start")} ""; echo "read=$?"`,
+          });
+        }
+        if (body.includes('"toolCallId":"tui_ended_start"')) {
+          return fakeGatewayToolCall("tui_ended_keys", "bash", {
+            command: `${fx} tool tty send ${ttyIdFrom(body, "tui_ended_start")} $'x\\\\n'; echo "keys=$?"`,
+          });
+        }
+        return fakeGatewayToolCall("tui_ended_start", "bash", {
+          command: `id=$(${fx} tool tty start 'while [ ! -e go ]; do sleep 0.02; done; echo ENDED_LAST_63; exit 7' | sed -n 1p); echo "$id"; touch go; ${waitExited}; wait_exited "$id"`,
+        });
+      });
+      gateways.push(gateway);
+      const active = await launch(fixture, gateway, FX_BIN, { FX_PERMISSION_MODE: "ask" });
+
+      const answer = async (marker: (pane: string) => boolean, keys: string) => {
+        await active.waitForPane((value) => value.includes(APPROVAL) && marker(value), TIMEOUT);
+        await active.sendKeys(keys);
+      };
+      await active.sendText("Type into a terminal that ended.");
+      await answer((pane) => pane.includes("tool tty start"), "1");
+      await answer((pane) => !pane.includes("tool tty start") && pane.includes("while [ ! -e go ]"), "1");
+      await answer((pane) => pane.includes("tool tty send") && pane.includes("$'x"), "1");
+      await answer((pane) => pane.includes("shell interact"), "1");
+      await answer((pane) => pane.includes("tool tty send") && pane.includes('""; echo'), "1");
+      await answer((pane) => pane.includes("shell interact"), "1");
+      await active.waitForText("TUI_TTY_ENDED_DONE", TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+
+      const resultOf = (callId: string) =>
+        toolResultText(gateway.requests.find((item) => item.body.includes(`"toolCallId":"${callId}"`))!.body, callId);
+      const started = resultOf("tui_ended_start");
+      expect(started).not.toContain("WAIT_EXITED_TIMEOUT");
+      const id = /shell-[A-Za-z0-9_-]+/.exec(started)![0];
+      const keys = resultOf("tui_ended_keys");
+      expect(keys).toContain("keys=6");
+      expect(keys).toContain(`Run tty send ${id} \\"\\" to read its last output and exit code.`);
+      const read = resultOf("tui_ended_read");
+      expect(read).toContain("ENDED_LAST_63");
+      expect(read).toContain(`${id} exited with code 7`);
+      expect(read).toContain("read=0");
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    },
+    120_000,
+  );
 });
