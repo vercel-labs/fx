@@ -5,9 +5,10 @@
 //   bun test ./tests/tla/drivers/acp/prompt_delivery/harness.test.ts
 
 import { expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { shellQuote } from "../../lib/refusal";
 import { Fixture } from "./harness";
 
 function alive(pid: number): boolean {
@@ -20,14 +21,17 @@ function alive(pid: number): boolean {
 }
 
 test("Fixture.dispose closes the fx acp child whose initialize failed", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "fx-harness-init-error-"));
+  const root = mkdtempSync(join(tmpdir(), "fx-harness-init-error-"));
+  // Shell characters in the path: the fake writes its pid file from /bin/sh.
+  const dir = join(root, "it's a $HOME `x` \"y\"");
+  mkdirSync(dir);
   const pidFile = join(dir, "fake.pid");
   const fake = join(dir, "fake-fx.sh");
   writeFileSync(
     fake,
     [
       "#!/bin/sh",
-      `echo $$ > ${JSON.stringify(pidFile)}`,
+      `echo $$ > ${shellQuote(pidFile)}`,
       "while IFS= read -r line; do",
       `  printf '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"boom"}}\\n'`,
       "done",
@@ -46,6 +50,6 @@ test("Fixture.dispose closes the fx acp child whose initialize failed", async ()
     expect(alive(pid)).toBe(false);
   } finally {
     if (pid && alive(pid)) process.kill(pid, "SIGKILL");
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
   }
 }, 60_000);
