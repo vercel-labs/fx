@@ -988,6 +988,18 @@ fn failPermissionRequestFrame(_: ?*anyopaque, bytes: []const u8) anyerror!void {
     return error.BrokenPipe;
 }
 
+/// Counts the `$/cancel_request` frames the client receives, and fails the
+/// permission request so the other frames are written.
+const PermissionFrameProbe = struct {
+    cancel_frames: usize = 0,
+
+    fn write(raw: ?*anyopaque, bytes: []const u8) anyerror!void {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        if (std.mem.find(u8, bytes, "\"$/cancel_request\"") != null) self.cancel_frames += 1;
+        if (std.mem.find(u8, bytes, "session/request_permission") != null) return error.BrokenPipe;
+    }
+};
+
 test "a host tool request whose write fails leaves nothing in the outbound registry" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1115,12 +1127,18 @@ test "a host tool request that runs out of memory before it is written reports i
         defer state.deinit();
         var answerer: Host = .{ .state = &state };
         state.writer = jsonrpc.Writer.initCallback(&answerer, Host.write);
+        // The failing allocator backs the state too, so the outbound slot is swept.
+        state.alloc = fail_once.allocator();
         const result = callHostTool(&state, alloc, "todo", "call_1", "{}", 1024, null);
         const triggered = fail_once.count > index;
         if (triggered and testing_allocator.notOutOfMemory("callHostTool", result)) wrong += 1;
         if (answerer.cancel_frames != 0) cancelled_runs += 1;
         if (result) |found| found.deinit(alloc) else |_| {}
         if (state.pending_outbound.count() != 0) wrong += 1;
+        // The outbound table grew with the failing allocator, so it is freed with it.
+        state.pending_outbound.deinit(fail_once.allocator());
+        state.pending_outbound = .empty;
+        state.alloc = arena;
         if (!triggered) break;
     }
     try std.testing.expectEqual(@as(usize, 0), wrong);
@@ -1142,12 +1160,15 @@ test "permission params that run out of memory report it, not a write failure" {
         fail_once.failAfter(index);
         var state = try initTestAcpState(arena, "/tmp/workspace", .ask);
         defer state.deinit();
-        state.writer = jsonrpc.Writer.initCallback(null, failPermissionRequestFrame);
+        var frames: PermissionFrameProbe = .{};
+        state.writer = jsonrpc.Writer.initCallback(&frames, PermissionFrameProbe.write);
         var ctx = AcpContext{ .alloc = arena, .state = &state, .session_id = "session_1" };
         defer ctx.deinitPublishedToolCalls();
         // Publishes the call's card first, so every failure below lands in the
         // request's own writes, not in the card's (a path outside this check).
         _ = try ctx.sendToolCallPending(arena, call);
+        // The failing allocator backs the state too, so the outbound slot is swept.
+        state.alloc = fail_once.allocator();
         const result = requestAcpPermission(&ctx, alloc, .{ .label = "run a command" }, call, null, null);
         const triggered = fail_once.count > index;
         if (triggered and testing_allocator.notOutOfMemory("requestAcpPermission", result)) wrong += 1;
@@ -1156,6 +1177,14 @@ test "permission params that run out of memory report it, not a write failure" {
             owned.deinit();
         } else |_| {}
         if (state.pending_outbound.count() != 0) wrong += 1;
+        if (frames.cancel_frames != 0) {
+            std.debug.print("requestAcpPermission: {d} $/cancel_request frame(s) for a request that was never written\n", .{frames.cancel_frames});
+            wrong += 1;
+        }
+        // The outbound table grew with the failing allocator, so it is freed with it.
+        state.pending_outbound.deinit(fail_once.allocator());
+        state.pending_outbound = .empty;
+        state.alloc = arena;
         if (!triggered) break;
     }
     try std.testing.expectEqual(@as(usize, 0), wrong);
@@ -1192,23 +1221,30 @@ test "an elicitation/complete that runs out of memory is traced without its id" 
     var responder = AcpElicitationResponderContext{ .acp = &ctx, .tool_call_id = "call_1", .operation_cancel_flag = null };
 
     var fail_once: testing_allocator.FailOnce = .{};
-    var index: usize = 0;
-    while (true) : (index += 1) {
-        fail_once = .{};
-        fail_once.failAfter(index);
-        try responder.accepted_url_ids.append(arena, try arena.dupe(u8, "elicit-do-not-trace"));
-        finishAcpUrlElicitations(&responder, fail_once.allocator(), undefined, .completed);
-        if (fail_once.count <= index) break;
+    // Each filler length sweeps every allocation, so for some length each of the three writes runs out of memory.
+    var runs: usize = 0;
+    var filler: usize = 0;
+    while (filler <= server.elicitation_filler_max) : (filler += 1) {
+        var index: usize = 0;
+        while (true) : (index += 1) {
+            fail_once = .{};
+            fail_once.failAfter(index);
+            try responder.accepted_url_ids.append(arena, try server.elicitationIdWithFiller(arena, filler));
+            finishAcpUrlElicitations(&responder, fail_once.allocator(), undefined, .completed);
+            if (fail_once.count <= index) break;
+        }
+        runs += index;
     }
-    // Only the last run, which ran out of memory in no allocation, wrote the notification.
-    try std.testing.expectEqual(@as(usize, 1), probe.frames);
+    // Each length's last run ran out of memory in no allocation, so it wrote the notification.
+    try std.testing.expectEqual(server.elicitation_filler_max + 1, probe.frames);
 
     debug_trace.shutdown();
     var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
     defer trace_file.close(io_mod.getIo());
     const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
     defer alloc.free(trace);
-    try std.testing.expect(std.mem.find(u8, trace, "event=elicitation_complete_dropped err=OutOfMemory") != null);
+    // Each run that ran out of memory dropped its notification, and traced it once.
+    try std.testing.expectEqual(runs, try server.countTraceLines(alloc, trace_path, "event=elicitation_complete_dropped err=OutOfMemory"));
     try std.testing.expect(std.mem.find(u8, trace, "elicit-do-not-trace") == null);
 }
 
@@ -1281,8 +1317,7 @@ fn callHostTool(
     params.writer.writeAll(arguments_json) catch return error.OutOfMemory;
     params.writer.writeByte('}') catch return error.OutOfMemory;
 
-    const outbound_id = (server.beginOutboundRequest(state, .host_tool) catch
-        return .{ .failure = try alloc.dupe(u8, "Host tool request failed") }) orelse
+    const outbound_id = (try server.beginOutboundRequest(state, .host_tool)) orelse
         return if (server.outboundClosedOrCancelled(state))
             error.Cancelled
         else
@@ -3278,14 +3313,21 @@ fn requestAcpPermission(
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     prompt_test_controls.pauseBeforePermissionInsert();
     if (server.outboundClosedOrCancelled(ctx.state)) return error.Cancelled;
-    const request_id = server.beginPermissionRequest(ctx.state) orelse
+    const request_id = (try server.beginPermissionRequest(ctx.state)) orelse
         return if (server.outboundClosedOrCancelled(ctx.state))
             error.Cancelled
         else
             error.PermissionRequestAlreadyPending;
+    // A request the client never got must not be cancelled: until it is
+    // written, the errdefer only forgets its slot.
+    var written = false;
     errdefer {
-        server.cancelPermissionRequest(ctx.state, request_id);
-        _ = server.awaitPermissionDecision(ctx.state, request_id);
+        if (written) {
+            server.cancelPermissionRequest(ctx.state, request_id);
+            _ = server.awaitPermissionDecision(ctx.state, request_id);
+        } else {
+            server.discardOutboundRequest(ctx.state, request_id);
+        }
     }
 
     var pending_arena = std.heap.ArenaAllocator.init(alloc);
@@ -3326,6 +3368,7 @@ fn requestAcpPermission(
         "session/request_permission",
         params.writer.buffered(),
     );
+    written = true;
     const decision = server.awaitPermissionDecision(ctx.state, request_id);
     if (for_subagent and !had_card) {
         switch (decision) {
