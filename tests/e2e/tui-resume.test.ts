@@ -10031,6 +10031,267 @@ test.skipIf(!tmuxAvailable())(
   UPGRADE_TIMEOUT * 2,
 );
 
+// While Ctrl+G waits, a message to a subagent asked to stop and a message from
+// a subagent to a parent asked to stop are both refused. A second Ctrl+G then
+// cancels the restart, so neither refusal may say the restart is under way,
+// and the turns go on with them.
+test.skipIf(!tmuxAvailable())(
+  "upgrade ctrl-g refuses messages to and from a stopping agent without saying fx restarts",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-upgrade-ctrl-g-refusals-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const installDir = join(root, "install");
+    const stderrPath = join(root, "stderr.log");
+    const tracePath = join(root, "trace.log");
+    const argvLogPath = join(root, "upgrade-argv.log");
+    mkdirSync(home);
+    mkdirSync(workspace);
+    mkdirSync(installDir);
+    const workspaceRoot = realpathSync(workspace);
+    const installedFx = join(installDir, "fx");
+    copyFileSync(FX_BIN, installedFx);
+    chmodSync(installedFx, 0o755);
+
+    // The anchor stays busy, so the restart waits while the others stop.
+    const anchorAsked = signal();
+    const releaseAnchor = signal();
+    const soloAsked = signal();
+    const releaseSolo = signal();
+    const mainAsked = signal();
+    const releaseMain = signal();
+    const mainRefused = signal();
+    const soloRefused = signal();
+    let mainAfterRefusal = "";
+    let soloAfterRefusal = "";
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes("ANCHOR_TASK") && !body.includes('"main_anchor"')) {
+        anchorAsked.fire();
+        await releaseAnchor.fired;
+        return fakeGatewayFinalText("ANCHOR_DONE");
+      }
+      if (body.includes("SOLO_TASK") && !body.includes('"main_solo"')) {
+        if (!body.includes('"solo_to_parent"')) {
+          soloAsked.fire();
+          await releaseSolo.fired;
+          return fakeGatewayToolCall("solo_to_parent", "subagent", { request: { action: "message", agent: "parent", message: "PING_WHILE_WAITING" } });
+        }
+        soloAfterRefusal = body;
+        soloRefused.fire();
+        return fakeGatewayFinalText("SOLO_DONE");
+      }
+      if (body.includes("ANCHOR_DONE") || body.includes("SOLO_DONE")) return fakeGatewayFinalText("MAIN_SAW_REPORT");
+      if (!body.includes('"main_anchor"')) {
+        return fakeGatewayToolCall("main_anchor", "subagent", { request: { action: "message", agent: "anchor", message: "ANCHOR_TASK" } });
+      }
+      if (!body.includes('"main_solo"')) {
+        return fakeGatewayToolCall("main_solo", "subagent", { request: { action: "message", agent: "solo", message: "SOLO_TASK" } });
+      }
+      if (!body.includes('"main_to_solo"')) {
+        mainAsked.fire();
+        await releaseMain.fired;
+        return fakeGatewayToolCall("main_to_solo", "subagent", { request: { action: "message", agent: "solo", message: "FOLLOW_UP_WHILE_WAITING" } });
+      }
+      if (!mainAfterRefusal) {
+        mainAfterRefusal = body;
+        mainRefused.fire();
+      }
+      return fakeGatewayFinalText("MAIN_DONE");
+    });
+    const release = startUpgradeServer(root, argvLogPath);
+    const relaunched = () => existsSync(argvLogPath) && readFileSync(argvLogPath, "utf8").includes("\t--upgrade-relaunch");
+
+    let active: TmuxSession | null = null;
+    try {
+      writeFileSync(stderrPath, "");
+      active = await TmuxSession.create({
+        cmd: shellQuote(installedFx),
+        cwd: workspaceRoot,
+        env: {
+          ...manualUpgradeEnv(home, gateway, release),
+          FX_PERMISSION_MODE: "full-access",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "worker",
+        },
+        stderrPath,
+        width: 110,
+        height: 32,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+
+      // Every turn has a model request out when Ctrl+G asks them to stop.
+      await active.sendText("UPGRADE_MAIN start anchor and solo");
+      await Promise.all([anchorAsked.fired, soloAsked.fired, mainAsked.fired]);
+      await active.sendHexBytes(["07"]);
+      await active.waitForText("restart pending · ctrl+g cancel", TIMEOUT);
+
+      // Main messages solo and solo messages main: both are refused, and
+      // both turns then hold at their next step.
+      releaseMain.fire();
+      releaseSolo.fire();
+      await waitForCondition(
+        () => existsSync(tracePath) && countOccurrences(readFileSync(tracePath, "utf8"), "event=turn_held_for_restart") >= 2,
+        "main and solo held for the restart",
+      );
+
+      // A second Ctrl+G cancels the restart, and both turns go on.
+      await active.sendHexBytes(["07"]);
+      await active.waitForText("restart cancelled; Ctrl+G restarts for the update later", TIMEOUT);
+      await Promise.all([mainRefused.fired, soloRefused.fired]);
+      for (const [body, code, sentence] of [
+        [mainAfterRefusal, "child_restarting", "fx asked this subagent to stop for an upgrade restart, so it cannot take a message now. Send it again later."],
+        [soloAfterRefusal, "no_parent", "fx asked your parent to stop for an upgrade restart, so it cannot take a message now. Put it in your final reply instead."],
+      ] as const) {
+        expect(body).toContain(code);
+        expect(body).toContain(sentence);
+        for (const claim of ["is restarting", "is pausing", "after the restart"]) expect(body).not.toContain(claim);
+      }
+
+      releaseAnchor.fire();
+      await active.waitForPane((pane) => pane.includes("MAIN_SAW_REPORT") && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
+      expect(relaunched()).toBe(false);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+    } finally {
+      releaseAnchor.fire();
+      releaseSolo.fire();
+      releaseMain.fire();
+      if (active) {
+        try {
+          await active.sendText("/quit");
+        } catch {}
+        await active.kill();
+      }
+      release.stop();
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  UPGRADE_TIMEOUT * 2,
+);
+
+// A subagent's message that waits in the main loop's hand-off reaches main
+// after Ctrl+G asked main to stop. It is dropped, and the notice must say so
+// without saying fx restarts: a second Ctrl+G cancels the restart here.
+test.skipIf(!tmuxAvailable())(
+  "upgrade ctrl-g drops a subagent message that reaches a stopping parent and says so without saying fx restarts",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-upgrade-ctrl-g-dropped-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const installDir = join(root, "install");
+    const stderrPath = join(root, "stderr.log");
+    const tracePath = join(root, "trace.log");
+    const argvLogPath = join(root, "upgrade-argv.log");
+    const deliveryHeld = join(root, "delivery.held");
+    const deliveryRelease = join(root, "delivery.release");
+    mkdirSync(home);
+    mkdirSync(workspace);
+    mkdirSync(installDir);
+    const workspaceRoot = realpathSync(workspace);
+    const installedFx = join(installDir, "fx");
+    copyFileSync(FX_BIN, installedFx);
+    chmodSync(installedFx, 0o755);
+
+    const mainAsked = signal();
+    const releaseMain = signal();
+    const soloPosted = signal();
+    const releaseSolo = signal();
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes("SOLO_TASK") && !body.includes('"main_solo"')) {
+        if (!body.includes('"solo_to_parent"')) {
+          return fakeGatewayToolCall("solo_to_parent", "subagent", { request: { action: "message", agent: "parent", message: "DROPPED_MESSAGE_TEXT" } });
+        }
+        soloPosted.fire();
+        await releaseSolo.fired;
+        return fakeGatewayFinalText("SOLO_DONE");
+      }
+      if (body.includes("SOLO_DONE")) return fakeGatewayFinalText("MAIN_SAW_REPORT");
+      if (!body.includes('"main_solo"')) {
+        return fakeGatewayToolCall("main_solo", "subagent", { request: { action: "message", agent: "solo", message: "SOLO_TASK" } });
+      }
+      mainAsked.fire();
+      await releaseMain.fired;
+      return fakeGatewayFinalText("MAIN_DONE");
+    });
+    const release = startUpgradeServer(root, argvLogPath);
+    const relaunched = () => existsSync(argvLogPath) && readFileSync(argvLogPath, "utf8").includes("\t--upgrade-relaunch");
+
+    let active: TmuxSession | null = null;
+    try {
+      writeFileSync(stderrPath, "");
+      active = await TmuxSession.create({
+        cmd: shellQuote(installedFx),
+        cwd: workspaceRoot,
+        env: {
+          ...manualUpgradeEnv(home, gateway, release),
+          FX_PERMISSION_MODE: "full-access",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "upgrade",
+          FX_TEST_REPORT_DELIVERY_HELD: deliveryHeld,
+          FX_TEST_REPORT_DELIVERY_RELEASE: deliveryRelease,
+        },
+        stderrPath,
+        width: 110,
+        height: 32,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+
+      // Solo's message waits in the hand-off while main's request is out.
+      await active.sendText("UPGRADE_MAIN start solo");
+      await Promise.all([mainAsked.fired, soloPosted.fired, waitForMarkerFile(`${deliveryHeld}.1`)]);
+      await active.sendHexBytes(["07"]);
+      await active.waitForText("restart pending · ctrl+g cancel", TIMEOUT);
+
+      // The message reaches main, which is asked to stop: it is dropped. The
+      // release without a number lets solo's later report through too.
+      writeFileSync(deliveryRelease, "");
+      await waitForCondition(
+        () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=held_work_dropped kind=message"),
+        "the message dropped for the restart",
+      );
+      expect(readFileSync(tracePath, "utf8")).not.toContain("DROPPED_MESSAGE_TEXT");
+
+      // A second Ctrl+G cancels the restart; the notice never said fx restarts.
+      await active.sendHexBytes(["07"]);
+      await active.waitForText("restart cancelled; Ctrl+G restarts for the update later", TIMEOUT);
+      const scrollback = await active.captureFullScrollback();
+      expect(scrollback).toContain("a message from solo came while fx waits to restart and was not delivered");
+      expect(scrollback).not.toContain("restarts without");
+
+      releaseMain.fire();
+      releaseSolo.fire();
+      await active.waitForPane((pane) => pane.includes("MAIN_SAW_REPORT") && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
+      expect(relaunched()).toBe(false);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+    } finally {
+      releaseMain.fire();
+      releaseSolo.fire();
+      if (active) {
+        try {
+          await active.sendText("/quit");
+        } catch {}
+        await active.kill();
+      }
+      release.stop();
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  UPGRADE_TIMEOUT * 2,
+);
+
 // A crash is not a restart: the held subagent continues from its saved turn, and its report is not the interrupted one.
 test.skipIf(!tmuxAvailable())(
   "upgrade ctrl-g: a kill -9 while a subagent holds continues it on the next launch",
