@@ -35,7 +35,7 @@ import {
 } from "./conditional-guidance-oracle";
 import { expectPermissionModeContext } from "./permission-mode-context";
 import { completion as configuredCompletion, createConfiguredProviderFixture } from "./fixtures/chat-completions";
-import { childLines, childWork, compactionRecordPath, copyV1Fixture, holdChildAnswer, logLines, onlySessionId, rootSessionIds, savedSession, savedSessionIds, savedToolCallIds, savedText, savedToolResults, sessionDir, withoutConversionNotice } from "./saved-sessions";
+import { childLines, childWork, compactionRecordPath, copyV1Fixture, holdChildAnswer, logLines, onlySessionId, parseCompleteJsonlLines, rootSessionIds, savedSession, savedSessionIds, savedToolCallIds, savedText, savedToolResults, sessionDir, withoutConversionNotice } from "./saved-sessions";
 import { stdoutFrames } from "./render-lab/tape";
 import {
   fakeGatewayFinalText,
@@ -190,8 +190,8 @@ function compactionRaceFixture(label: string) {
     /// Whether `racer`'s own log has committed its turn: its finish line to
     /// main's session comes next.
     childCommitted: () => savedSessionIds(root.home).some((id) => {
-      const log = readFileSync(join(sessionDir(root.home, id), "log.jsonl"), "utf8");
-      return JSON.parse(log.split("\n", 1)[0]!).role === "child" && log.includes('"kind":"turn_committed"');
+      const lines = parseCompleteJsonlLines(readFileSync(join(sessionDir(root.home, id), "log.jsonl"), "utf8"));
+      return lines[0]?.role === "child" && lines.some((line) => line.kind === "turn_committed");
     }),
     dispose: () => {
       held.dispose();
@@ -1058,9 +1058,9 @@ function writeMcpFixture(
   const readyPath = join(root.root, "mcp.ready");
   writeFileSync(
     scriptPath,
-    `const { appendFileSync, writeFileSync } = require("node:fs");
+    `const { appendFileSync, renameSync, writeFileSync } = require("node:fs");
 const callLogPath = process.env.FX_MCP_CALL_LOG;
-writeFileSync(process.env.FX_MCP_PID_PATH, String(process.pid));
+writeFileSync(process.env.FX_MCP_PID_PATH + ".tmp", String(process.pid));\nrenameSync(process.env.FX_MCP_PID_PATH + ".tmp", process.env.FX_MCP_PID_PATH);
 let buffer = Buffer.alloc(0);
 
 function send(message) {

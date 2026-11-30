@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -112,7 +113,7 @@ def need_step_script() -> str:
     text = "\n".join(script) + "\n"
     if "scripts/ci-diff-base.sh" not in text:
         raise AssertionError("the need step no longer calls scripts/ci-diff-base.sh")
-    return text.replace("scripts/ci-diff-base.sh", str(REPO_ROOT / "scripts" / "ci-diff-base.sh"))
+    return text.replace("scripts/ci-diff-base.sh", shlex.quote(str(REPO_ROOT / "scripts" / "ci-diff-base.sh")))
 
 
 def sets_fetch_depth_2(checkout: str) -> bool:
@@ -169,6 +170,18 @@ def git(repo: pathlib.Path, *args: str) -> None:
     """Runs git in `repo` with the empty home its test made next to it."""
     home = repo.parent / "home"
     subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, env=isolated_env(home))
+
+
+class NeedStepScriptTests(unittest.TestCase):
+    def test_the_script_path_survives_a_checkout_path_with_a_space(self) -> None:
+        global REPO_ROOT
+        saved = REPO_ROOT
+        REPO_ROOT = pathlib.Path("/tmp/a checkout/fx")
+        try:
+            script = need_step_script()
+        finally:
+            REPO_ROOT = saved
+        self.assertIn("base=\"$('/tmp/a checkout/fx/scripts/ci-diff-base.sh')\"", script)
 
 
 class ShellBenchmarkFilterTests(unittest.TestCase):
@@ -248,6 +261,7 @@ class ShellBenchmarkFilterTests(unittest.TestCase):
             "src/core/mcp_host/mcp_call_wire.zig",
             "benchmarks/shell_command_overhead.py",
             ".github/workflows/bench.yml",
+            "scripts/ci-diff-base.sh",
             "build.zig",
             "build.zig.zon",
         ):

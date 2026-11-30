@@ -6,6 +6,8 @@
 const std = @import("std");
 const io_mod = @import("../../core/shared/io.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const poll_once = @import("../../core/shared/poll_once.zig");
+const signal_storm = @import("../../core/shared/testing_signal_storm.zig");
 const host_target = @import("../../core/hosts/target.zig");
 const jsonrpc = @import("../../acp/jsonrpc.zig");
 
@@ -246,8 +248,11 @@ fn drainResponse(socket: std.posix.socket_t) void {
         const remaining = deadline - io_mod.milliTimestamp();
         if (remaining <= 0) return;
         var fds = [_]std.posix.pollfd{.{ .fd = socket, .events = std.posix.POLL.IN, .revents = 0 }};
-        const ready = std.posix.poll(&fds, @intCast(remaining)) catch return;
-        if (ready == 0) return;
+        switch (poll_once.pollOnce(&fds, remaining) catch return) {
+            .interrupted => continue,
+            .timed_out => return,
+            .ready => {},
+        }
         const count = std.posix.read(socket, &buffer) catch return;
         if (count == 0) return;
         if (std.mem.findScalar(u8, buffer[0..count], '\n') != null) return;
@@ -357,6 +362,26 @@ test "waiting for herdr's reply ends at its line, at a close, or at the deadline
     started = io_mod.milliTimestamp();
     drainResponse(handles[0]);
     try std.testing.expect(io_mod.milliTimestamp() - started < response_wait_ms);
+}
+
+test "waiting for herdr's reply keeps its deadline while signals interrupt it" {
+    if (comptime host_target.is_wasm) return;
+    var handles: [2]std.posix.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &handles) != 0) return error.SocketPairFailed;
+    defer for (handles) |fd| {
+        _ = std.c.close(fd);
+    };
+
+    var storm: signal_storm.Storm = .{};
+    try storm.start();
+    defer storm.stop();
+    const started_ms = io_mod.milliTimestamp();
+    drainResponse(handles[0]);
+    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    std.testing.expect(elapsed_ms < 1_000) catch |err| {
+        std.debug.print("the reply wait took {d} ms against its {d} ms deadline\n", .{ elapsed_ms, response_wait_ms });
+        return err;
+    };
 }
 
 test "shouldEnable requires both socket path and pane id" {

@@ -19,6 +19,7 @@ const io_mod = @import("../shared/io.zig");
 const host_target = @import("../hosts/target.zig");
 const mods = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const net_proxy = @import("../shared/net_proxy.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const url_opener = @import("../hosts/url_opener.zig");
 const secret = @import("../auth/secret.zig");
@@ -310,6 +311,8 @@ pub const Error = Allocator.Error || error{
     Stopped,
     /// The caller's cancel flag ended the request.
     Cancelled,
+    /// The terminal the question was asked on hung up.
+    TerminalHungUp,
     /// The engine refused the request; the trace says why.
     Failed,
     /// The saved sign-ins can't be read, damaged or saved by a newer fx, so a
@@ -944,7 +947,8 @@ pub const Runtime = struct {
         }
         try r.pin_tracker.prepare(gpa, io, options.mod_pins, options.mods_root, local_engine.items, r.resolved.engine_server, r.resolved.servers, null);
         errdefer r.pin_tracker.deinit(gpa);
-        try r.engine.init(io, gpa, .{ .context = r, .prepare_tls = &tls_roots.prepareAnyClient, .allow = allow, .log = log, .slot_destroyed = onSlotDestroyed }, .{
+        const proxies = net_proxy.proxies();
+        try r.engine.init(io, gpa, .{ .context = r, .prepare_tls = &tls_roots.prepareAnyClient, .allow = allow, .log = log, .slot_destroyed = onSlotDestroyed, .proxy = .{ .http = proxies.http, .https = proxies.https, .request = net_proxy.open } }, .{
             .client = .{ .info = .{ .name = "fx", .version = options.client_version }, .capabilities = declaredCapabilities(options.questions) },
             .gate = mcp.core.engine.limitsFor(options.idle_ms),
             .judge = dropped_tools.judge(&r.gpa),
@@ -1212,9 +1216,14 @@ pub const Runtime = struct {
         var cancel_req: Request = .{ .kind = .{ .cancel = req }, .alloc = r.gpa };
         var cancel_tried = false;
         var cancel_sent = false;
+        var hung_up = false;
         while (!req.done.isSet()) {
             req.done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
-            if (req.asker) |asker| r.askWaiting(req, asker);
+            if (req.asker) |asker| {
+                r.askWaiting(req, asker) catch {
+                    hung_up = true;
+                };
+            }
             if (req.progress) |sink| r.reportProgress(req, sink);
             if (!cancel_tried) if (cancel) |flag| if (flag.load(.acquire)) {
                 cancel_tried = true;
@@ -1225,6 +1234,7 @@ pub const Runtime = struct {
         if (cancel_sent) cancel_req.done.waitUncancelable(io);
         // A note that came with the end is shown too, and freed.
         if (req.progress) |sink| r.reportProgress(req, sink);
+        if (hung_up) return error.TerminalHungUp;
     }
 
     /// On the caller's thread: passes the latest note the owner left, if
@@ -1244,7 +1254,9 @@ pub const Runtime = struct {
     /// On the caller's thread: asks the question the owner left, if any, and
     /// posts the answer back. The call may end meanwhile; the answer is then
     /// dropped.
-    fn askWaiting(r: *Runtime, req: *Request, asker: Asker) void {
+    /// A hang-up still gets the null answer the server expects, and then the
+    /// caller learns of it, so the question ends the call instead of declining it.
+    fn askWaiting(r: *Runtime, req: *Request, asker: Asker) error{TerminalHungUp}!void {
         r.mutex.lockUncancelable(r.io);
         var pending = req.question orelse {
             r.mutex.unlock(r.io);
@@ -1254,6 +1266,7 @@ pub const Runtime = struct {
         r.mutex.unlock(r.io);
         var scratch: std.heap.ArenaAllocator = .init(r.gpa);
         defer scratch.deinit();
+        var hung_up = false;
         const answer = asker.ask(asker.context, scratch.allocator(), .{
             .server = pending.name,
             .input_requests_json = pending.json,
@@ -1265,12 +1278,14 @@ pub const Runtime = struct {
             .url_wait = if (pending.reply == .url_wait) &req.url_signal else null,
         }) catch |err| answer: {
             debug_trace.logf("mcp", "MCP question not answered server={s} err={s}", .{ pending.name, @errorName(err) });
+            if (err == error.TerminalHungUp) hung_up = true;
             break :answer null;
         };
         const reply = r.gpa.create(Request) catch return pending.deinit(r.gpa);
         reply.* = .{ .kind = .{ .answer = .{ .pending = pending, .json = null } }, .alloc = r.gpa, .owned = true };
         if (answer) |text| reply.kind.answer.json = r.gpa.dupe(u8, text) catch null;
         r.post(reply) catch r.finish(reply, .ok);
+        if (hung_up) return error.TerminalHungUp;
     }
 
     fn post(r: *Runtime, req: *Request) Error!void {
