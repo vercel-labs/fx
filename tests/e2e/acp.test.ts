@@ -1438,8 +1438,10 @@ test("ACP shell output after a yielded call keeps the run card completed", async
     testFailed = true;
     throw error;
   } finally {
+    const wasReleased = released;
+    released = true;
     try {
-      if (gateCreated && !released) {
+      if (gateCreated && !wasReleased) {
         try {
           closeSync(openSync(gate, constants.O_WRONLY | constants.O_NONBLOCK));
         } catch (error) {
