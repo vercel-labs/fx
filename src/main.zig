@@ -11985,35 +11985,54 @@ test "a worker's model picker closes /status, /statusline, and /workspace, and s
     }
 }
 
-test "a hidden subagent's model picker closes /fork on main's screen, so Enter picks a model and forks nothing" {
+test "a hidden subagent's model picker closes /fork and its subagent question on main's screen, so Enter picks a model and forks nothing" {
     const alloc = std.testing.allocator;
-    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
-    defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
-    defer app.shell.deinit(alloc);
-    defer app.pacer.deinit(alloc);
-    defer app.input_runtime.deinit(alloc);
-    defer App.AgentsAppRuntime.deinitChildren(&app);
-    const fork_menu = &app.main_agent.session_persistence.fork_menu;
-    defer fork_menu.close(alloc);
-    const payer = try addTestChildAgent(&app, "payer-id");
-    payer.name = try alloc.dupe(u8, "payer");
-    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
-    const points = try alloc.alloc(std.meta.Child(@TypeOf(fork_menu.points)), 1);
-    points[0] = .{ .turn = 1, .prompt = try alloc.dupe(u8, "first") };
-    fork_menu.* = .{ .points = points };
-    // The subagent's events run with it as the screen's owner
-    // (`visitScreen`), while main and main's /fork stay on screen.
-    app.screen_owner = &payer.agent;
-    defer app.screen_owner = null;
-    const handlers = app_callbacks.Bindings(App).workerEventHandlers(&payer.agent);
+    for ([_]bool{ false, true }) |asking| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        const fork_menu = &app.main_agent.session_persistence.fork_menu;
+        defer fork_menu.close(alloc);
+        const payer = try addTestChildAgent(&app, "payer-id");
+        payer.name = try alloc.dupe(u8, "payer");
+        try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+        const points = try alloc.alloc(std.meta.Child(@TypeOf(fork_menu.points)), 1);
+        points[0] = .{ .turn = 1, .prompt = try alloc.dupe(u8, "first") };
+        fork_menu.* = .{ .points = points };
+        if (asking) {
+            // Enter chose a prompt where the session had a subagent, so the
+            // menu asks whether the fork takes a copy of it (D97); that
+            // question takes every byte until it is answered.
+            const children = try alloc.alloc(std.meta.Child(std.meta.Child(@TypeOf(fork_menu.question))), 1);
+            children[0] = .{
+                .id = try alloc.dupe(u8, "kid"),
+                .work_id = try alloc.dupe(u8, "w1"),
+                .open = false,
+                .outcome = .ok,
+                .spawn_data = null,
+                .finish_data = null,
+                .seq = 1,
+            };
+            fork_menu.question = children;
+        }
+        // The subagent's events run with it as the screen's owner
+        // (`visitScreen`), while main and main's /fork stay on screen.
+        app.screen_owner = &payer.agent;
+        defer app.screen_owner = null;
+        const handlers = app_callbacks.Bindings(App).workerEventHandlers(&payer.agent);
 
-    try handlers.open_model_picker(handlers.ctx);
+        try handlers.open_model_picker(handlers.ctx);
 
-    try std.testing.expect(!fork_menu.active());
-    try std.testing.expect(app.model_choice_target == &payer.agent);
-    try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.card_model_picker_draft.?.edit.input.items);
+        try std.testing.expect(!fork_menu.active());
+        try std.testing.expect(!fork_menu.asking());
+        try std.testing.expect(app.model_choice_target == &payer.agent);
+        try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings("keep my draft", app.input_runtime.card_model_picker_draft.?.edit.input.items);
+    }
 }
 
 test "a worker's model picker closes a $ skill list, whose query the picker replaces" {
