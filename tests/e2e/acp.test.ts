@@ -714,6 +714,11 @@ class AcpClient {
   private pendingSessionTargets = new Map<number | string, string>();
   private pendingNewSessions = new Set<number | string>();
   readonly rawLines: string[] = [];
+  get pid(): number | undefined {
+    return this.proc.pid;
+  }
+  /// Woken on each chunk read from stdout, so a wait resumes on the line, not on a timer.
+  private arrivals = new Set<() => void>();
   private permissionOptionId: "allow_once" | "allow_always" | "reject_once" = "reject_once";
   private holdPermissionRequests = false;
   private elicitationHandler?: (
@@ -735,6 +740,7 @@ class AcpClient {
           this.queue.push(line);
         }
       }
+      for (const wake of [...this.arrivals]) wake();
     });
     proc.stderr!.on("data", (chunk: Buffer) => { this._stderrChunks.push(chunk); });
     proc.on("close", () => { this._closed = true; });
@@ -847,6 +853,25 @@ class AcpClient {
 
   endStdin(): void {
     this.proc.stdin!.end();
+  }
+
+  /// Resolves when a line that is already read, or one read later, matches. The timer is only
+  /// the deadline: a line that never comes fails the test with its message instead of hanging.
+  waitForRawLine(matches: (line: string) => boolean, timeoutMs: number): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const check = () => {
+        if (!this.rawLines.some(matches)) return;
+        clearTimeout(deadline);
+        this.arrivals.delete(check);
+        resolve();
+      };
+      const deadline = setTimeout(() => {
+        this.arrivals.delete(check);
+        reject(new Error(`no matching line from fx acp after ${timeoutMs} ms`));
+      }, timeoutMs);
+      this.arrivals.add(check);
+      check();
+    });
   }
 
   async readLine(timeoutMs = 10_000): Promise<object> {
@@ -4690,6 +4715,8 @@ describe("acp: model-independent", () => {
         expect(resp.result.agentCapabilities.mcpCapabilities).toEqual({ http: true, sse: false, acp: false });
         expect(resp.result.agentCapabilities.sessionCapabilities.resume).toEqual({});
         expect(resp.result.agentCapabilities.sessionCapabilities.close).toEqual({});
+        // A load can send its newest turns first, and older ones on request.
+        expect(resp.result.agentCapabilities._meta.fx.historyPages).toBe(true);
       } finally {
         await client?.close();
         rmSync(root.root, { recursive: true, force: true });
@@ -18713,3 +18740,668 @@ test(
   },
   TIMEOUT * 2,
 );
+
+// History a page at a time: with `_meta.fx.historyPages`, a load sends the newest turns first and
+// `_fx/session/history` sends the older ones, so the bottom screen comes first whatever the size
+// of the chat (tests/tla/session/HistoryLoad.tla BottomBounded, TranscriptExact).
+const HISTORY_KINDS = new Set(["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"]);
+
+function historyParagraphs(label: string, count: number, size: number): string {
+  return Array.from({ length: count }, (_, i) => `${label} paragraph ${i} ${"x".repeat(size)}`).join("\n\n");
+}
+
+/// The reply of `configuredCompletion`, streamed in 64 KiB deltas, for a reply too large for one
+/// delta (fx refuses a single event over about 1 MB with EventTooLarge).
+function streamedHistoryReply(model: string, text: string): Response {
+  const chunks: unknown[] = [];
+  for (let i = 0; i < text.length; i += 64 * 1024) {
+    const delta = i === 0 ? { role: "assistant", content: text.slice(i, i + 64 * 1024) } : { content: text.slice(i, i + 64 * 1024) };
+    chunks.push({ id: "chat-local", model, choices: [{ index: 0, delta, finish_reason: null }] });
+  }
+  chunks.push({ id: "chat-local", model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] });
+  chunks.push({ id: "chat-local", model, choices: [], usage: { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15 } });
+  return new Response(chunks.map(value => `data: ${JSON.stringify(value)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
+}
+
+/// A saved chat whose turns get `replies` in order, made through fx acp against the fake provider.
+async function savedHistoryChat(replies: string[], later?: (body: any) => Response | Promise<Response> | undefined) {
+  let turn = 0;
+  const reply = (model: string, text: string) => (text.length > 512 * 1024 ? streamedHistoryReply(model, text) : configuredCompletion(model, text));
+  const fixture = createConfiguredProviderFixture(body => {
+    if (JSON.stringify(body).includes("short title")) return configuredCompletion(body.model, "History pages");
+    if (turn >= replies.length && later) return later(body) ?? configuredCompletion(body.model, "later reply");
+    return reply(body.model, replies[Math.min(turn++, replies.length - 1)]);
+  });
+  const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+  try {
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    for (let i = 0; i < replies.length; i++) {
+      const prompt = await runPrompt(client, `turn ${i}`, TIMEOUT);
+      expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+    }
+    client.endStdin();
+    expect(await client.waitForExit()).toBe(0);
+    return { fixture, sessionId: created.result.sessionId as string };
+  } finally {
+    await client.close();
+  }
+}
+
+/// A fresh fx's `session/load` of the chat, with `meta` as its `_meta`: the reply and the
+/// `session/update` params that came before it.
+async function loadHistoryChat(fixture: ReturnType<typeof createConfiguredProviderFixture>, sessionId: string, meta?: object) {
+  const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+  await client.request("initialize", { protocolVersion: 1 }, 1);
+  const from = client.rawLines.length;
+  const loaded = await client.request("session/load", { sessionId, cwd: fixture.workspace, mcpServers: [], ...(meta ? { _meta: meta } : {}) }, 2) as any;
+  if (loaded.error) throw new Error(JSON.stringify(loaded.error));
+  const updates = client.rawLines.slice(from).map((line) => JSON.parse(line)).filter((m: any) => m.method === "session/update").map((m: any) => m.params);
+  return { client, loaded, updates };
+}
+
+/// The transcript's updates among `params`, without the message ids, which each load makes anew.
+function historyOf(params: any[]): any[] {
+  return params
+    .filter((p: any) => HISTORY_KINDS.has(p.update?.sessionUpdate))
+    .map((p: any) => JSON.parse(JSON.stringify(p.update, (key, value) => key === "messageId" ? undefined : value)));
+}
+
+function newestEnd(updates: any[]): number {
+  return updates.findIndex((p: any) => p._meta?.fx?.historyNewestEnd === true);
+}
+
+test("ACP history pages: the newest turns come first, and pages to the top give a whole load's history in order", async () => {
+  const replies = Array.from({ length: 12 }, (_, i) => historyParagraphs(`reply ${i}`, 6, 2000));
+  const { fixture, sessionId } = await savedHistoryChat(replies);
+  try {
+    // A client that doesn't ask gets today's load: no cursor and no marker.
+    const whole = await loadHistoryChat(fixture, sessionId);
+    expect(whole.loaded.result._meta?.fx?.historyCursor).toBeUndefined();
+    expect(newestEnd(whole.updates)).toBe(-1);
+    const wholeHistory = historyOf(whole.updates);
+    expect(wholeHistory.length).toBeGreaterThanOrEqual(24);
+    await whole.client.close();
+
+    const paged = await loadHistoryChat(fixture, sessionId, { fx: { historyPages: true } });
+    try {
+      const marker = newestEnd(paged.updates);
+      expect(marker).toBeGreaterThan(0);
+      const newest = historyOf(paged.updates.slice(0, marker));
+      expect(newest.length).toBeGreaterThan(0);
+      expect(JSON.stringify(newest).length).toBeLessThan(80 * 1024);
+      expect(newest).toEqual(wholeHistory.slice(wholeHistory.length - newest.length));
+      let cursor = paged.loaded.result._meta.fx.historyCursor;
+      expect(cursor).toBeDefined();
+      let shown = newest;
+      let pages = 0;
+      while (cursor) {
+        const page = await paged.client.request("_fx/session/history", { sessionId, cursor }, 100 + pages) as any;
+        if (page.error) throw new Error(JSON.stringify(page.error));
+        expect(page.result.damaged).toBe(false);
+        expect(page.result.continues).toBe(false);
+        shown = [...historyOf(page.result.updates), ...shown];
+        cursor = page.result.cursor;
+        pages += 1;
+        expect(pages).toBeLessThan(50);
+      }
+      expect(pages).toBeGreaterThan(0);
+      expect(shown).toEqual(wholeHistory);
+      expect(paged.client.stderr).toBe("");
+    } finally {
+      await paged.client.close();
+    }
+  } finally {
+    fixture.close();
+  }
+}, 180000);
+
+test("ACP history pages: a reply past the page is cut at a paragraph start, and its parts join into the reply", async () => {
+  const huge = historyParagraphs("huge", 60, 5000);
+  const { fixture, sessionId } = await savedHistoryChat(["short reply", huge]);
+  try {
+    const whole = await loadHistoryChat(fixture, sessionId);
+    const wholeHistory = historyOf(whole.updates);
+    await whole.client.close();
+    const paged = await loadHistoryChat(fixture, sessionId, { fx: { historyPages: true } });
+    try {
+      const newest = historyOf(paged.updates.slice(0, newestEnd(paged.updates)));
+      // Only the end of the reply: one message, from a paragraph start, about a page long.
+      expect(newest.map((u: any) => u.sessionUpdate)).toEqual(["agent_message_chunk"]);
+      const tail: string = newest[0].content.text;
+      expect(tail.length).toBeLessThanOrEqual(64 * 1024);
+      expect(tail.startsWith("huge paragraph ")).toBe(true);
+      expect(huge.endsWith(tail)).toBe(true);
+      let cursor = paged.loaded.result._meta.fx.historyCursor;
+      expect(cursor.part).toBeGreaterThan(0);
+      let shown: any[] = newest;
+      let pages = 0;
+      let cuts = 0;
+      while (cursor) {
+        const page = await paged.client.request("_fx/session/history", { sessionId, cursor }, 200 + pages) as any;
+        if (page.error) throw new Error(JSON.stringify(page.error));
+        const updates = historyOf(page.result.updates);
+        expect(updates.length).toBeGreaterThan(0);
+        if (page.result.continues) {
+          // The page ends inside the reply: its last message and the first one below are one.
+          const last = updates[updates.length - 1];
+          expect(last.sessionUpdate).toBe("agent_message_chunk");
+          expect(shown[0].sessionUpdate).toBe("agent_message_chunk");
+          shown = [...updates.slice(0, -1), { ...last, content: { ...last.content, text: last.content.text + shown[0].content.text } }, ...shown.slice(1)];
+          cuts += 1;
+        } else shown = [...updates, ...shown];
+        cursor = page.result.cursor;
+        pages += 1;
+        expect(pages).toBeLessThan(20);
+      }
+      expect(cuts).toBeGreaterThan(0);
+      expect(shown).toEqual(wholeHistory);
+    } finally {
+      await paged.client.close();
+    }
+  } finally {
+    fixture.close();
+  }
+}, 180000);
+
+// A 2 MB reply with no paragraph start is a blob, and its older page is cut to the budget like any other reply,
+// not sent whole: every page's text fits 256 KiB, the pages say `continues` where they cut, and they join to the whole.
+test("ACP history pages: an older page of a 2 MB blob-backed reply with no paragraph start is cut to the budget, and its parts join into the reply", async () => {
+  const oneLine = "one long line of prose with no paragraph start, so the cut has to be inside it. ".repeat(30_000).slice(0, 2_000_000);
+  const { fixture, sessionId } = await savedHistoryChat([oneLine, "short reply"]);
+  try {
+    const whole = await loadHistoryChat(fixture, sessionId);
+    const wholeHistory = historyOf(whole.updates);
+    await whole.client.close();
+    const paged = await loadHistoryChat(fixture, sessionId, { fx: { historyPages: true } });
+    try {
+      let cursor = paged.loaded.result._meta.fx.historyCursor;
+      let shown = historyOf(paged.updates.slice(0, newestEnd(paged.updates)));
+      let pages = 0;
+      let cuts = 0;
+      while (cursor) {
+        const page = await paged.client.request("_fx/session/history", { sessionId, cursor }, 700 + pages) as any;
+        if (page.error) throw new Error(JSON.stringify(page.error));
+        const updates = historyOf(page.result.updates);
+        const text = updates.reduce((total: number, u: any) => total + (u.sessionUpdate === "agent_message_chunk" ? u.content.text.length : 0), 0);
+        expect(text).toBeLessThanOrEqual(256 * 1024);
+        if (page.result.continues) {
+          const last = updates[updates.length - 1];
+          expect(last.sessionUpdate).toBe("agent_message_chunk");
+          expect(shown[0].sessionUpdate).toBe("agent_message_chunk");
+          shown = [...updates.slice(0, -1), { ...last, content: { ...last.content, text: last.content.text + shown[0].content.text } }, ...shown.slice(1)];
+          cuts += 1;
+        } else shown = [...updates, ...shown];
+        cursor = page.result.cursor;
+        pages += 1;
+        expect(pages).toBeLessThan(40);
+      }
+      expect(pages).toBeGreaterThanOrEqual(2);
+      expect(cuts).toBeGreaterThan(0);
+      expect(shown).toEqual(wholeHistory);
+    } finally {
+      await paged.client.close();
+    }
+  } finally {
+    fixture.close();
+  }
+}, 180000);
+
+// The last reply is past the newest page's 64 KiB but inside an older page's 256 KiB, so the
+// newest page cuts it and the next page must send only the part before the cut.
+test("ACP history pages: a multi-turn chat whose last reply is over one newest page joins back into the whole history", async () => {
+  const long = historyParagraphs("long", 50, 4000);
+  const { fixture, sessionId } = await savedHistoryChat(["first reply", "second reply", long]);
+  try {
+    const whole = await loadHistoryChat(fixture, sessionId);
+    const wholeHistory = historyOf(whole.updates);
+    await whole.client.close();
+    const paged = await loadHistoryChat(fixture, sessionId, { fx: { historyPages: true } });
+    try {
+      let cursor = paged.loaded.result._meta.fx.historyCursor;
+      expect(cursor.part).toBeGreaterThan(0);
+      let shown = historyOf(paged.updates.slice(0, newestEnd(paged.updates)));
+      let pages = 0;
+      while (cursor) {
+        const page = await paged.client.request("_fx/session/history", { sessionId, cursor }, 600 + pages) as any;
+        if (page.error) throw new Error(JSON.stringify(page.error));
+        const updates = historyOf(page.result.updates);
+        if (page.result.continues) {
+          const last = updates[updates.length - 1];
+          const below = shown[0];
+          expect(last.sessionUpdate).toBe("agent_message_chunk");
+          expect(below.sessionUpdate).toBe("agent_message_chunk");
+          shown = [...updates.slice(0, -1), { ...last, content: { ...last.content, text: last.content.text + below.content.text } }, ...shown.slice(1)];
+        } else shown = [...updates, ...shown];
+        cursor = page.result.cursor;
+        pages += 1;
+        expect(pages).toBeLessThan(20);
+      }
+      expect(pages).toBeGreaterThan(0);
+      expect(shown).toEqual(wholeHistory);
+    } finally {
+      await paged.client.close();
+    }
+  } finally {
+    fixture.close();
+  }
+}, 180000);
+
+/// Bytes this process has read so far (Linux `/proc/<pid>/io`), or null where that file is missing.
+function bytesRead(pid: number | undefined): number | null {
+  if (pid === undefined) return null;
+  try {
+    const match = /^rchar: (\d+)$/m.exec(readFileSync(`/proc/${pid}/io`, "utf8"));
+    return match ? Number(match[1]) : null;
+  } catch {
+    return null;
+  }
+}
+
+test("ACP history pages: a blob-backed bottom reads its newest reply once, not every reply in the window", async () => {
+  // Each reply is 2 MB, so each one is a blob and its turn's log line is short: the log window
+  // holds every turn. The bottom screen needs only the newest reply.
+  const replyBytes = 2_000_000;
+  const replies = Array.from({ length: 12 }, (_, i) => historyParagraphs(`blob reply ${i}`, 1, replyBytes));
+  const { fixture, sessionId } = await savedHistoryChat(replies);
+  const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+  try {
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const before = bytesRead(client.pid);
+    const loading = client.request(
+      "session/load",
+      { sessionId, cwd: fixture.workspace, mcpServers: [], _meta: { fx: { historyPages: true } } },
+      2,
+    ) as Promise<any>;
+    await client.waitForRawLine((line) => line.includes("historyNewestEnd"), TIMEOUT);
+    const atMarker = bytesRead(client.pid);
+    const loaded = await loading;
+    expect(loaded.error).toBeUndefined();
+    // The byte counts come from `/proc`, so they are checked only where it exists.
+    if (before !== null && atMarker !== null) {
+      const readForBottom = atMarker - before;
+      // One reply is read: at least one blob. Twelve blobs, as the whole window reads, is about 25 MB.
+      // The bound allows a few more reads, since the model's restore after the reply can start first.
+      expect(readForBottom).toBeGreaterThanOrEqual(replyBytes);
+      expect(readForBottom).toBeLessThan(6 * replyBytes);
+    }
+  } finally {
+    await client.close();
+    fixture.close();
+  }
+}, 180000);
+
+/// One scripted turn of a cross-turn chat. A `shell` turn runs `command`; a `read` turn reads the
+/// output the first turn's shell call saved, then answers with `bytes` of text; a `text` turn answers
+/// with `bytes` of text.
+type CrossTurn = { kind: "shell"; command: string } | { kind: "read"; bytes: number } | { kind: "text"; bytes: number };
+
+function crossTurnFinal(model: string, text: string): Response {
+  return text.length > 512 * 1024 ? streamedHistoryReply(model, text) : configuredCompletion(model, text);
+}
+
+/// The fake provider's answer to one request of a cross-turn chat. The current turn is the last
+/// `cross turn <n>` prompt in the request.
+function crossTurnReply(model: string, requestText: string, turns: CrossTurn[]): Response {
+  const i = Number([...requestText.matchAll(/cross turn (\d+)/g)].at(-1)![1]);
+  const turn = turns[i]!;
+  if (turn.kind === "shell") {
+    if (requestText.includes(`cross-call-${i}`)) return crossTurnFinal(model, `shell turn ${i} done`);
+    return configuredToolCompletion(model, "shell", { request: { yield_time_ms: 30_000, action: "run", command: turn.command } }, `cross-call-${i}`);
+  }
+  if (turn.kind === "read") {
+    if (requestText.includes(`cross-read-${i}`)) return crossTurnFinal(model, historyParagraphs(`cross reply ${i}`, 1, turn.bytes));
+    const handle = /result-[a-f0-9]{64}\.txt|fx-command-replay-[a-f0-9]{12}-[a-f0-9]{64}\.bin/.exec(requestText)?.[0] ?? "missing-handle";
+    return configuredToolCompletion(model, "read_tool_result", { request: { handle } }, `cross-read-${i}`);
+  }
+  return crossTurnFinal(model, historyParagraphs(`cross reply ${i}`, 1, turn.bytes));
+}
+
+/// A saved chat whose turns run `turns` in order, made through fx acp against the fake provider.
+async function savedCrossTurnChat(turns: CrossTurn[]) {
+  const fixture = createConfiguredProviderFixture(body => {
+    if (JSON.stringify(body).includes("short title")) return configuredCompletion(body.model, "Cross turn");
+    return crossTurnReply(body.model, JSON.stringify(body), turns);
+  });
+  // Full access, so the shell turn runs and its output is saved.
+  const client = await AcpClient.create({ cwd: fixture.workspace, env: { ...fixture.env, FX_PERMISSION_MODE: "full-access" } });
+  try {
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    for (let i = 0; i < turns.length; i++) {
+      const prompt = await runPrompt(client, `cross turn ${i}`, TIMEOUT);
+      expect(prompt.promptResult.result?.stopReason).toBe("end_turn");
+    }
+    client.endStdin();
+    expect(await client.waitForExit()).toBe(0);
+    return { fixture, sessionId: created.result.sessionId as string };
+  } finally {
+    await client.close();
+  }
+}
+
+/// The transcript a client holds after paging to the top from the bottom screen, oldest first.
+async function pagedHistoryOf(fixture: ReturnType<typeof createConfiguredProviderFixture>, sessionId: string): Promise<any[]> {
+  const paged = await loadHistoryChat(fixture, sessionId, { fx: { historyPages: true } });
+  try {
+    const marker = newestEnd(paged.updates);
+    expect(marker).toBeGreaterThan(0);
+    let shown = historyOf(paged.updates.slice(0, marker));
+    let cursor = paged.loaded.result._meta?.fx?.historyCursor;
+    let pages = 0;
+    while (cursor) {
+      // fx sends the newest page's title updates after the reply and before it reads the next request,
+      // so the notifications that arrive before this first answer are those updates.
+      const sentFrom = paged.client.rawLines.length;
+      const page = await paged.client.request("_fx/session/history", { sessionId, cursor }, 100 + pages) as any;
+      if (page.error) throw new Error(JSON.stringify(page.error));
+      if (pages === 0) shown = applyTitleUpdates(shown, notificationsSince(paged.client, sentFrom));
+      const updates = historyOf(page.result.updates);
+      if (page.result.continues) {
+        // The page ends inside a reply: its last message and the one below are one message.
+        const last = updates[updates.length - 1];
+        shown = [...updates.slice(0, -1), { ...last, content: { ...last.content, text: last.content.text + shown[0].content.text } }, ...shown.slice(1)];
+      } else shown = [...updates, ...shown];
+      cursor = page.result.cursor;
+      pages += 1;
+      // A 2 MB reply is about eight pages of 256 KiB, so the blob-backed chat has about ninety.
+      expect(pages).toBeLessThan(200);
+    }
+    return shown;
+  } finally {
+    await paged.client.close();
+  }
+}
+
+/// The `session/update` params the client received from `from` on, in order.
+function notificationsSince(client: AcpClient, from: number): any[] {
+  return client.rawLines.slice(from).map((line) => JSON.parse(line)).filter((m: any) => m.method === "session/update").map((m: any) => m.params);
+}
+
+/// Applies title-only `tool_call_update`s to the calls a client shows, as the client draws them. A title
+/// for a call the client does not show is a failure.
+function applyTitleUpdates(shown: any[], notifications: any[]): any[] {
+  for (const params of notifications) {
+    const update = params.update;
+    if (update?.sessionUpdate !== "tool_call_update" || update.title === undefined || update.status !== undefined) continue;
+    const call = shown.find((u: any) => u.sessionUpdate === "tool_call" && u.toolCallId === update.toolCallId);
+    if (!call) throw new Error(`title update for a call the client does not show: ${update.toolCallId}`);
+    call.title = update.title;
+  }
+  return shown;
+}
+
+/// The updates of the one read row, by its call id, as JSON.
+function readRowOf(history: any[], callId: string): string {
+  return JSON.stringify(history.filter((u: any) => u.toolCallId === callId));
+}
+
+test("ACP history pages: a read_tool_result on another page keeps the call that saved its output, with log-backed turns", async () => {
+  // Each turn's reply is 200 KB, so it stays in the log: a page's window is one turn (64 KiB of log),
+  // and the saving call's turn is on the page before the read's turn.
+  const { fixture, sessionId } = await savedCrossTurnChat([
+    // Past the inline limit, so the output is saved and the read names it by handle.
+    { kind: "shell", command: "echo CROSS_SOURCE_LOG; seq 1 200000" },
+    { kind: "read", bytes: 200_000 },
+  ]);
+  try {
+    const whole = await loadHistoryChat(fixture, sessionId);
+    const wholeHistory = historyOf(whole.updates);
+    await whole.client.close();
+    const wholeRow = readRowOf(wholeHistory, "cross-read-1");
+    expect(wholeRow).toContain("CROSS_SOURCE_LOG");
+
+    const shown = await pagedHistoryOf(fixture, sessionId);
+    expect(readRowOf(shown, "cross-read-1")).toEqual(wholeRow);
+    expect(shown).toEqual(wholeHistory);
+  } finally {
+    fixture.close();
+  }
+}, 180000);
+
+test("ACP history pages: a read_tool_result on another page keeps the call that saved its output, with blob-backed turns", async () => {
+  // Each reply is 2 MB, a blob, so the log window reaches every turn: the read's page has the saving call.
+  const turns: CrossTurn[] = [
+    { kind: "shell", command: "echo CROSS_SOURCE_BLOB; seq 1 200000" },
+    ...Array.from({ length: 10 }, (): CrossTurn => ({ kind: "text", bytes: 2_000_000 })),
+    { kind: "read", bytes: 2_000_000 },
+  ];
+  const { fixture, sessionId } = await savedCrossTurnChat(turns);
+  try {
+    const whole = await loadHistoryChat(fixture, sessionId);
+    const wholeHistory = historyOf(whole.updates);
+    await whole.client.close();
+    const wholeRow = readRowOf(wholeHistory, "cross-read-11");
+    expect(wholeRow).toContain("CROSS_SOURCE_BLOB");
+
+    const shown = await pagedHistoryOf(fixture, sessionId);
+    expect(readRowOf(shown, "cross-read-11")).toEqual(wholeRow);
+    expect(shown).toEqual(wholeHistory);
+  } finally {
+    fixture.close();
+  }
+}, 300000);
+
+test("ACP history pages: a cursor whose part is past the reply is refused", async () => {
+  const { fixture, sessionId } = await savedHistoryChat(["short reply", historyParagraphs("huge", 60, 5000)]);
+  try {
+    const paged = await loadHistoryChat(fixture, sessionId, { fx: { historyPages: true } });
+    try {
+      const cursor = paged.loaded.result._meta.fx.historyCursor;
+      const far = await paged.client.request("_fx/session/history", { sessionId, cursor: { ...cursor, part: 2 ** 62 } }, 700) as any;
+      expect(far.error?.code).toBe(-32602);
+      expect(far.error?.message).toBe("Unknown history cursor");
+      const beyond = await paged.client.request("_fx/session/history", { sessionId, cursor: { ...cursor, part: 2 ** 40 } }, 701) as any;
+      expect(beyond.error?.code).toBe(-32602);
+      const valid = await paged.client.request("_fx/session/history", { sessionId, cursor }, 702) as any;
+      expect(valid.error).toBeUndefined();
+    } finally {
+      await paged.client.close();
+    }
+  } finally {
+    fixture.close();
+  }
+}, 180000);
+
+test("ACP history pages: a page is answered while a turn runs, and an unknown cursor is refused", async () => {
+  let release: () => void = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const replies = Array.from({ length: 10 }, (_, i) => historyParagraphs(`reply ${i}`, 6, 2000));
+  const { fixture, sessionId } = await savedHistoryChat(replies, (body) => held.then(() => configuredCompletion(body.model, "after the page")) as any);
+  try {
+    const paged = await loadHistoryChat(fixture, sessionId, { fx: { historyPages: true } });
+    try {
+      const cursor = paged.loaded.result._meta.fx.historyCursor;
+      expect(cursor).toBeDefined();
+      paged.client.send({ jsonrpc: "2.0", id: 300, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "one more" }] } });
+      const page = await paged.client.request("_fx/session/history", { sessionId, cursor }, 301) as any;
+      if (page.error) throw new Error(JSON.stringify(page.error));
+      expect(historyOf(page.result.updates).length).toBeGreaterThan(0);
+      // The turn is still waiting for its reply, so the page came first.
+      expect(paged.client.rawLines.some((line) => JSON.parse(line).id === 300)).toBe(false);
+      release();
+      await paged.client.waitForRawLine((line) => JSON.parse(line).id === 300, TIMEOUT);
+      const done = paged.client.rawLines.map((line) => JSON.parse(line)).find((m: any) => m.id === 300);
+      expect(done?.result?.stopReason).toBe("end_turn");
+
+      const unknown = await paged.client.request("_fx/session/history", { sessionId, cursor: { offset: cursor.offset + 1, seq: cursor.seq } }, 302) as any;
+      expect(unknown.error?.code).toBe(-32602);
+      const other = await paged.client.request("_fx/session/history", { sessionId: "not-this-one", cursor }, 303) as any;
+      expect(other.error?.code).toBe(-32602);
+    } finally {
+      await paged.client.close();
+    }
+  } finally {
+    fixture.close();
+  }
+}, 180000);
+
+test("ACP history pages: a compacted chat with kept turns pages to the same history as a whole load, and its bottom page stops at the compaction", async () => {
+  // Turn 0 is a short reply. Turn 1 reads a file again and again, one result of about 5 KB per request, until the
+  // history passes 20 percent of the context window. The compaction lands inside turn 1, after its finished
+  // read_file steps, and keeps the newest of them.
+  const texts = ["CK_TURN_0 short reply", "CK_TURN_1 after the reads", "CK_TURN_2 short reply", "CK_TURN_3 short reply"];
+  const readWork = (id: string) =>
+    fakeGatewaySse([
+      { type: "tool-call", toolCallId: id, toolName: "read_file", input: { path: "work.txt" } },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]);
+  let turnOneReads = 0;
+  // Each request is answered by the turn its newest prompt names; compaction notes get a plain summary.
+  const pick = (raw: string) => {
+    if (raw.includes("You write compaction notes")) {
+      return fakeGatewaySse([
+        { type: "text-delta", id: "notes_1", delta: "Compaction notes: earlier work summarized." },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+    }
+    const found = [...raw.matchAll(/CK prompt (\d+)/g)];
+    const turn = found.length > 0 ? Number(found[found.length - 1]![1]) : 0;
+    if (turn === 1 && turnOneReads < 24) {
+      turnOneReads += 1;
+      return readWork(`call_read_${turnOneReads}`);
+    }
+    return fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: texts[turn]! },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+    ]);
+  };
+  const gateway = startFakeGateway(Array.from({ length: 40 }, () => pick) as any, {
+    models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
+  });
+  const root = createIsolatedRoot("fx-acp-history-kept-");
+  writeFileSync(join(root.workspace, "work.txt"), "WORK_LINE text the read_file tool returns\n".repeat(400));
+  const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 16);
+  let client: AcpClient | undefined;
+  try {
+    client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_AUTO_COMPACT_PERCENT: "20" } });
+    await startAutoSession(client);
+    for (let i = 0; i < texts.length; i++) {
+      const turnRun = await runPrompt(client, `CK prompt ${i}`, TIMEOUT);
+      expect(turnRun.promptResult.result.stopReason).toBe("end_turn");
+    }
+  } finally {
+    await client?.close();
+    gateway.stop();
+  }
+
+  const ids = savedSessionIds(root.home);
+  expect(ids).toHaveLength(1);
+  const sid = ids[0]!;
+  const logLines = readFileSync(join(sessionDir(root.home, sid), "log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  const compactedAt = logLines.findIndex((line) => line.kind === "compacted");
+  expect(compactedAt).toBeGreaterThan(0);
+  // The compaction record names the first turn it kept.
+  const keepFrom = /"keep_from_turn":(\d+)/.exec(JSON.stringify(logLines[compactedAt]));
+  expect(keepFrom, "the compaction record keeps no turn").not.toBeNull();
+  const keepFromTurn = Number(keepFrom![1]);
+  // Each turn: the line where it starts, and its number. A turn starts before the compaction line when it has steps the
+  // compaction kept.
+  const starts = logLines.flatMap((line, at) => (line.kind === "turn_started" ? [{ at, number: Number(line.turn) }] : []));
+  const kept = starts.filter((turn) => turn.at < compactedAt && turn.number >= keepFromTurn);
+  expect(kept.length, "no turn before the compaction is kept").toBeGreaterThan(0);
+  // A turn's reply is on the line of its marker; the turn is the last start before that line.
+  const turns = texts.map((_, i) => {
+    const marker = `CK_TURN_${i}`;
+    const at = logLines.findIndex((line) => JSON.stringify(line).includes(marker));
+    expect(at).toBeGreaterThanOrEqual(0);
+    const started = starts.filter((turn) => turn.at <= at).at(-1)!;
+    return { marker, before: started.at < compactedAt, number: started.number };
+  });
+  const beforeCompaction = turns.filter((turn) => turn.before);
+  expect(beforeCompaction.length).toBeGreaterThan(0);
+
+  const load = async (meta?: object) => {
+    const loadClient = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+    await loadClient.request("initialize", { protocolVersion: 1 }, 1);
+    const from = loadClient.rawLines.length;
+    const loaded = await loadClient.request("session/load", { sessionId: sid, cwd: root.workspace, mcpServers: [], ...(meta ? { _meta: meta } : {}) }, 2) as any;
+    if (loaded.error) throw new Error(JSON.stringify(loaded.error));
+    const updates = loadClient.rawLines.slice(from).map((line) => JSON.parse(line)).filter((m: any) => m.method === "session/update").map((m: any) => m.params);
+    return { client: loadClient, loaded, updates };
+  };
+
+  const whole = await load();
+  let wholeHistory: any[] = [];
+  try {
+    expect(whole.loaded.result._meta?.fx?.historyCursor).toBeUndefined();
+    wholeHistory = historyOf(whole.updates);
+  } finally {
+    await whole.client.close();
+  }
+  expect(wholeHistory.length).toBeGreaterThan(0);
+
+  const paged = await load({ fx: { historyPages: true } });
+  try {
+    const marker = newestEnd(paged.updates);
+    expect(marker).toBeGreaterThan(0);
+    // The bottom page holds the newest turn, and stops at the compaction: no turn that starts before the line.
+    const bottom = historyOf(paged.updates.slice(0, marker));
+    const bottomText = JSON.stringify(bottom);
+    expect(bottomText).toContain(`CK_TURN_${texts.length - 1}`);
+    for (const turn of beforeCompaction) expect(bottomText, turn.marker).not.toContain(turn.marker);
+    let shown = bottom;
+    let cursor = paged.loaded.result._meta.fx.historyCursor;
+    expect(cursor).toBeDefined();
+    let pages = 0;
+    while (cursor) {
+      const page = await paged.client.request("_fx/session/history", { sessionId: sid, cursor }, 100 + pages) as any;
+      if (page.error) throw new Error(JSON.stringify(page.error));
+      expect(page.result.damaged).toBe(false);
+      shown = [...historyOf(page.result.updates), ...shown];
+      cursor = page.result.cursor;
+      pages += 1;
+      expect(pages).toBeLessThan(50);
+    }
+    expect(pages).toBeGreaterThan(0);
+    // The turn that the compaction cut is on the older pages, and paging to the top gives the whole load, by digest and in full.
+    for (const turn of beforeCompaction) expect(JSON.stringify(shown)).toContain(turn.marker);
+    expect(digest(shown)).toBe(digest(wholeHistory));
+    expect(shown).toEqual(wholeHistory);
+    expect(paged.client.stderr).toBe("");
+  } finally {
+    await paged.client.close();
+  }
+}, 240000);
+
+test("ACP history pages: a damaged line stops the pages there, and says so", async () => {
+  const replies = Array.from({ length: 12 }, (_, i) => historyParagraphs(`reply ${i}`, 6, 2000));
+  const { fixture, sessionId } = await savedHistoryChat(replies);
+  try {
+    // One character of reply 2's saved line changes, so its line's crc fails.
+    const logPath = join(sessionDir(fixture.home, sessionId), "log.jsonl");
+    const log = readFileSync(logPath, "utf8");
+    const at = log.indexOf("reply 2 paragraph 3");
+    expect(at).toBeGreaterThan(0);
+    writeFileSync(logPath, log.slice(0, at) + "reply 2 paragraph 4" + log.slice(at + "reply 2 paragraph 3".length));
+    const paged = await loadHistoryChat(fixture, sessionId, { fx: { historyPages: true } });
+    try {
+      let cursor = paged.loaded.result._meta.fx.historyCursor;
+      let shown = historyOf(paged.updates.slice(0, newestEnd(paged.updates)));
+      let damaged = paged.loaded.result._meta.fx.historyDamaged === true;
+      let pages = 0;
+      while (cursor) {
+        const page = await paged.client.request("_fx/session/history", { sessionId, cursor }, 400 + pages) as any;
+        if (page.error) throw new Error(JSON.stringify(page.error));
+        shown = [...historyOf(page.result.updates), ...shown];
+        damaged = damaged || page.result.damaged;
+        cursor = page.result.cursor;
+        pages += 1;
+        expect(pages).toBeLessThan(50);
+      }
+      expect(damaged).toBe(true);
+      // Every turn after the damaged line shows, and nothing from it or before it.
+      const texts = shown.map((u: any) => u.content?.text ?? "").join("\n");
+      expect(texts).toContain("reply 11 paragraph 0");
+      expect(texts).toContain("reply 3 paragraph 0");
+      expect(texts).not.toContain("reply 2 paragraph");
+      expect(texts).not.toContain("reply 1 paragraph");
+    } finally {
+      await paged.client.close();
+    }
+  } finally {
+    fixture.close();
+  }
+}, 180000);

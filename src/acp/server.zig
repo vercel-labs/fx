@@ -19,6 +19,7 @@ pub const has_v2_session_store = runtime_profile.host.durable_sessions;
 const jsonrpc = @import("jsonrpc.zig");
 const acp_types = @import("types.zig");
 const sessions = @import("sessions.zig");
+const history_pages = @import("history_pages.zig");
 const prompt_handler = @import("prompt.zig");
 const prompt_test_controls = @import("prompt_test_controls.zig");
 const app_lifecycle = @import("../core/app/app_lifecycle.zig");
@@ -73,6 +74,7 @@ const libfx_steering = @import("libfx_steering.zig");
 const journal_events = @import("../core/agent/runtime/journal.zig");
 const libfx_journal = @import("libfx_journal.zig");
 const tool_call_identities = @import("../core/mcp/tool_call_identities.zig");
+const read_targets = @import("read_targets.zig");
 const mcp_access_policy = @import("../core/mcp/access_policy.zig");
 
 const Allocator = std.mem.Allocator;
@@ -109,6 +111,7 @@ const AcpMethod = enum {
     libfx_journal_open,
     libfx_journal_images,
     mcp_message,
+    fx_session_history,
     unknown,
 
     fn parse(method: []const u8) AcpMethod {
@@ -136,6 +139,7 @@ const AcpMethod = enum {
         if (std.mem.eql(u8, method, "libfx/journal_open")) return .libfx_journal_open;
         if (std.mem.eql(u8, method, "libfx/journal_images")) return .libfx_journal_images;
         if (std.mem.eql(u8, method, "mcp/message")) return .mcp_message;
+        if (std.mem.eql(u8, method, "_fx/session/history")) return .fx_session_history;
         return .unknown;
     }
 
@@ -155,6 +159,7 @@ const AcpMethod = enum {
             .libfx_handoff,
             .libfx_yield,
             .libfx_follow_up,
+            .fx_session_history,
             => false,
             .session_list,
             .session_remove,
@@ -289,6 +294,8 @@ pub const ActiveSessionState = struct {
     client_system_prompt: []u8 = &.{},
     /// MCP identities shown for earlier tool calls, for session/load replay.
     tool_identities: tool_call_identities.Record = .{},
+    /// The saved-output targets of the session's read rows, for the history pages; set by its restore.
+    read_targets: ?read_targets.ReadTargets = null,
     cancel_flag: std.atomic.Value(bool),
     /// Set with `cancel_flag` only by a cancel that stops the turn: the
     /// client's `session/cancel`, its closed steering, or a host tool it
@@ -353,6 +360,10 @@ const ActivePrompt = struct {
 const UserHooksSlot = if (host_target.is_wasm) void else ?hooks_host.Runtime;
 
 pub const ServerState = struct {
+    /// While a history page is built, its updates go here instead of to the
+    /// client, for its reply (`history_pages.zig`). Only the request thread
+    /// that builds the page sets it, so a running turn's updates never do.
+    history_capture: ?*history_pages.Capture = null,
     configured_providers: @import("../core/config/configured_provider.zig").Registry = .{},
     alloc: Allocator,
     cfg: Config,
@@ -1012,6 +1023,7 @@ fn destroyActiveSession(state: *ServerState) void {
     state.alloc.free(active.model);
     if (active.client_system_prompt.len > 0) state.alloc.free(active.client_system_prompt);
     active.tool_identities.deinit(state.alloc);
+    if (comptime !host_target.is_wasm) if (active.read_targets) |*targets| targets.deinit();
     active.steering.deinit(state.alloc);
     if (active.journal) |*journal| journal.deinit(state.alloc);
     active.staged_images.deinit(state.alloc);
@@ -1848,6 +1860,10 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         .libfx_snapshot => handleKernelSnapshot(state, alloc, msg),
         .libfx_journal_open => handleKernelJournalOpen(state, alloc, msg),
         .libfx_journal_images => handleKernelJournalImages(state, alloc, msg),
+        .fx_session_history => if (comptime host_target.is_wasm) state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.method_not_found,
+            .message = "Method not found",
+        }) else sessions.handleHistoryPage(state, alloc, msg),
         .initialize,
         .request_cancel,
         .session_cancel,
@@ -4040,6 +4056,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         .image_prompts = !host_target.is_wasm,
         .mcp_servers = state.cfg.allowsAcpMcp(),
         .steering = !host_target.is_wasm and !state.cfg.minimalKernel(),
+        .history_pages = !host_target.is_wasm,
         .system_prompt = !host_target.is_wasm and !state.cfg.minimalKernel(),
         // fx takes only what ACP v1 defines and fx's MCP engine speaks: stdio and
         // HTTP.

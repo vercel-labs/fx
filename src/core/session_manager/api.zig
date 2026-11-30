@@ -36,6 +36,7 @@ pub const Event = fold.Event;
 pub const Piece = fold.Piece;
 pub const State = fold.State;
 pub const Child = fold.Child;
+pub const OpenInput = fold.OpenInput;
 pub const Diagnostic = diag.Event;
 pub const DiagnosticKind = diag.Kind;
 pub const Diagnostics = diag.Sink;
@@ -483,6 +484,14 @@ pub const Manager = struct {
         if (!schema.validBlobHash(hash)) return error.InvalidArgument;
         if (!try readyToRead(m)) return error.NotFound;
         return session_mod.readBlob(&m.env, gpa, id, hash);
+    }
+
+    /// The size of a durable blob of session `id`, without reading its bytes.
+    pub fn blobSize(m: *Manager, id: []const u8, hash: []const u8) BlobError!u64 {
+        try checkId(id);
+        if (!schema.validBlobHash(hash)) return error.InvalidArgument;
+        if (!try readyToRead(m)) return error.NotFound;
+        return session_mod.blobSize(&m.env, id, hash);
     }
 
     /// The path of a durable blob of session `id`, for a tool that opens
