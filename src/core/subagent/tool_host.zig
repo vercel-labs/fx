@@ -11387,6 +11387,7 @@ const Leftovers = struct {
         fixture.release.set(io_mod.getIo());
     }
 
+    const start_wait_limit_ms: u64 = 200;
     const dropped_stop = "Stopped reviewer: its turn ended, and the message waiting for it was dropped.";
     /// A stop after the end is recorded finds no turn to stop.
     const dropped_not_working = "reviewer was not working; the message waiting for it was dropped.";
@@ -11886,6 +11887,8 @@ test "the user's close that lands as the next work is installed ends it, and its
 }
 
 test "a message sent after a stop that landed before the end hook runs starts the next work once, and the dropped one does not" {
+    start_test_controls.test_wait_limit_ms = Leftovers.start_wait_limit_ms;
+    defer start_test_controls.test_wait_limit_ms = null;
     HeldRecorded.arm();
     defer HeldRecorded.clear();
     var t: StopFixture = undefined;
@@ -12088,6 +12091,8 @@ fn endSecondWorkUnread(runtime: *Runtime, fixture: *MailboxFixture, arena: Alloc
 }
 
 test "a stop of a work's end counts what that work left unread after an earlier stop counted what its work left" {
+    start_test_controls.test_wait_limit_ms = Leftovers.start_wait_limit_ms;
+    defer start_test_controls.test_wait_limit_ms = null;
     HeldRecordedTwice.arm();
     defer HeldRecordedTwice.clear();
     var t: StopFixture = undefined;
@@ -12107,6 +12112,8 @@ test "a stop of a work's end counts what that work left unread after an earlier 
 }
 
 test "the message a work left unread runs as the next work after an earlier stop dropped what its work left" {
+    start_test_controls.test_wait_limit_ms = Leftovers.start_wait_limit_ms;
+    defer start_test_controls.test_wait_limit_ms = null;
     HeldRecordedTwice.arm();
     defer HeldRecordedTwice.clear();
     var t: StopFixture = undefined;
