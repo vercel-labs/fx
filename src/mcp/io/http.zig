@@ -17,11 +17,14 @@ const wire = @import("../protocol/wire.zig");
 const elicitation_url = @import("../protocol/elicitation_url.zig");
 const Budget = @import("budget.zig").Budget;
 const Read = @import("budget.zig").Read;
+const host_api = @import("../host.zig");
 
 pub const Options = struct {
     url: []const u8,
     /// Headers the host configured for every request, such as an API key.
     headers: []const std.http.Header = &.{},
+    /// The proxies and the send path the host gives this server.
+    proxy: host_api.Proxy = .{},
     /// The largest JSON body or SSE event.
     max_message: usize = @import("limits.zig").max_message_bytes,
     max_in_flight: usize = 32,
@@ -176,7 +179,7 @@ pub const Client = struct {
                 gpa.free(slots);
                 return error.InvalidUrl;
             },
-            .http = .{ .allocator = gpa, .io = io },
+            .http = .{ .allocator = gpa, .io = io, .http_proxy = options.proxy.http, .https_proxy = options.proxy.https },
             .queue = undefined,
             .slots = slots,
             .budget = .{ .max = options.max_message },
@@ -532,7 +535,7 @@ pub const Client = struct {
                 error.Canceled => return error.Canceled,
                 else => return null,
             };
-            var req = c.http.request(switch (method) {
+            var req = c.options.proxy.request(&c.http, switch (method) {
                 .post => .POST,
                 .get => .GET,
                 .delete => .DELETE,

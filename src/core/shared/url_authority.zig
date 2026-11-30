@@ -1,11 +1,20 @@
-//! The one check of a bracketed URL authority for the places in core and the gateway that read a URL with
-//! `std.Uri.parse`. That parser finds the last `]` and the last `:` of an authority that starts with `[`, so it takes
+//! The checks of a URL for the places in core and the gateway that read one with `std.Uri.parse`, for what that parser
+//! takes and fx must not. It finds the last `]` and the last `:` of an authority that starts with `[`, so it takes
 //! `https://[]/x` and `https://[::1]:foo]/x`, and reads `http://[::1]evil.test:8080/x` as host `[::1]` and port 8080,
-//! dropping `evil.test`. The MCP engine imports only `std` and its own files, so `src/mcp/protocol/elicitation_url.zig`
-//! keeps its own copy of this rule; a test in `src/core/mcp_host/wire_tests.zig` holds the two together. Pure; nothing
-//! allocates.
+//! dropping `evil.test`. It also keeps a space or a control character. The MCP engine imports only `std` and its own
+//! files, so `src/mcp/protocol/elicitation_url.zig` keeps its own copy of both rules; tests in
+//! `src/core/mcp_host/wire_tests.zig` hold each pair together. Pure; nothing allocates.
 
 const std = @import("std");
+
+/// Whether `url` holds a space or an ASCII control character: a byte up to 0x20, or 0x7f. `std.http` writes a path into
+/// the request line as it is, so a CR or LF there starts a header of the URL's own. A percent escape is not one.
+pub fn hasSpaceOrControl(url: []const u8) bool {
+    for (url) |byte| {
+        if (byte <= 0x20 or byte == 0x7f) return true;
+    }
+    return false;
+}
 
 /// Whether the authority of `url` starts with `[` and is not an IPv6 literal that only a port follows: no `]`, an empty
 /// `[]`, or after the first `]` anything but a port, which is `:` and then a number that fits 16 bits (the way
@@ -50,6 +59,21 @@ pub const good_forms = [_][]const u8{
     "https://example.test:99999/x", "not a url",              "",                        "https://u@example.test/x",
     "https://example.test:443]/x",  "https:///x",             "http://:80/x",            "https://exa]mple.test/x",
 };
+
+test "the space and control rule holds each byte up to 0x20 and 0x7f, and no other byte" {
+    for (0..0x100) |b| {
+        const byte: u8 = @intCast(b);
+        var buffer: [32]u8 = undefined;
+        const url = try std.mem.print(&buffer, "https://x.test/a{c}b", .{byte});
+        std.testing.expectEqual(byte <= 0x20 or byte == 0x7f, hasSpaceOrControl(url)) catch |err| {
+            std.debug.print("byte 0x{x:0>2}\n", .{byte});
+            return err;
+        };
+    }
+    for ([_][]const u8{ "", "https://x.test/a%20b", "https://x.test/a%0Ab", "https://x.test/\xc3\xa9\xc2\xa0" }) |url| {
+        try std.testing.expect(!hasSpaceOrControl(url));
+    }
+}
 
 test "the rule refuses a bracketed authority that is no IPv6 literal with at most a port, and nothing else" {
     for (bad_forms) |url| {

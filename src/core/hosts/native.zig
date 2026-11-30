@@ -5,6 +5,8 @@ const native_secret_store = @import("native_secret_store.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const child_wait = @import("../shared/child_wait.zig");
+const poll_once = @import("../shared/poll_once.zig");
+const signal_storm = @import("../shared/testing_signal_storm.zig");
 
 pub const clipboard = host.Clipboard{
     .copy_fn = copyToClipboard,
@@ -97,17 +99,13 @@ fn writeClipboardText(
 
 /// Waits until `fd` takes more bytes or `remaining_ms` passes. A signal ends
 /// the wait early, and the caller works out the time left from the deadline
-/// again, so signals cannot stretch the copy past it. `std.posix.poll` would
-/// restart the full timeout after each one ("native clipboard copy keeps its
-/// deadline while signals interrupt the wait for room").
+/// again, so signals cannot stretch the copy past it ("native clipboard copy
+/// keeps its deadline while signals interrupt the wait for room").
 fn waitWritable(fd: std.posix.fd_t, remaining_ms: i64) !void {
     var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
-    const timeout_ms: i32 = @intCast(@min(remaining_ms, std.math.maxInt(i32)));
-    const rc = std.posix.system.poll(&fds, fds.len, timeout_ms);
-    switch (std.posix.errno(rc)) {
-        .SUCCESS => if (rc == 0) return error.WriteTimeout,
-        .INTR => {},
-        else => return error.WriteFailed,
+    switch (poll_once.pollOnce(&fds, remaining_ms) catch return error.WriteFailed) {
+        .timed_out => return error.WriteTimeout,
+        .ready, .interrupted => {},
     }
 }
 
@@ -566,54 +564,15 @@ test "native clipboard copy bounds a write that the helper never reads" {
     try std.testing.expectEqual(std.posix.E.CHILD, std.posix.errno(std.c.waitpid(pid, &status, std.c.W.NOHANG)));
 }
 
-fn ignoreSignal(_: std.posix.SIG) callconv(.c) void {}
-
-const signal_storm_interval_ms = 50;
-const signal_storm_max_signals = 80;
-
-/// Interrupts one thread with SIGUSR1 every `signal_storm_interval_ms`, as
-/// terminal resizes do with SIGWINCH, until `stop` is set or
-/// `signal_storm_max_signals` have gone. It signals the thread, not the
-/// process, so the signal reaches the thread that waits.
-const SignalStorm = struct {
-    target: std.c.pthread_t,
-    stop: *std.atomic.Value(bool),
-
-    fn run(self: @This()) void {
-        for (0..signal_storm_max_signals) |_| {
-            io_mod.sleep(signal_storm_interval_ms * std.time.ns_per_ms);
-            if (self.stop.load(.seq_cst)) return;
-            _ = std.c.pthread_kill(self.target, std.posix.SIG.USR1);
-        }
-    }
-};
-
 test "native clipboard copy keeps its deadline while signals interrupt the wait for room" {
     const alloc = std.testing.allocator;
-    // No SA_RESTART, as a signal that interrupts the wait has.
-    const action: std.posix.Sigaction = .{
-        .handler = .{ .handler = ignoreSignal },
-        .mask = std.posix.sigemptyset(),
-        .flags = 0,
-    };
-    var old_action: std.posix.Sigaction = undefined;
-    std.posix.sigaction(.USR1, &action, &old_action);
-    defer std.posix.sigaction(.USR1, &old_action, null);
-
     const text = try alloc.alloc(u8, one_mebibyte_bytes);
     defer alloc.free(text);
     @memset(text, 'x');
 
-    var stop: std.atomic.Value(bool) = .init(false);
-    const storm = try std.Thread.spawn(.{}, SignalStorm.run, .{SignalStorm{
-        .target = std.c.pthread_self(),
-        .stop = &stop,
-    }});
-    // Stopped before the old action is back, so no signal meets it.
-    defer {
-        stop.store(true, .seq_cst);
-        storm.join();
-    }
+    var storm: signal_storm.Storm = .{};
+    try storm.start();
+    defer storm.stop();
 
     const started_ms = io_mod.milliTimestamp();
     try std.testing.expectError(error.CopyFailed, runClipboardCopy(
