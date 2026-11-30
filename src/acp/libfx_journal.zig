@@ -317,9 +317,10 @@ pub const Journal = struct {
     pub fn appendMarked(self: *Journal, alloc: Allocator, session_id: []const u8, event: Event, barrier: bool) !void {
         var params: std.Io.Writer.Allocating = .init(alloc);
         defer params.deinit();
-        try params.writer.writeAll("{\"sessionId\":");
-        try jsonrpc.writeJsonStr(session_id, &params.writer);
-        try params.writer.writeAll(",\"events\":[");
+        // An allocating writer fails only when it runs out of memory.
+        params.writer.writeAll("{\"sessionId\":") catch return error.OutOfMemory;
+        jsonrpc.writeJsonStr(session_id, &params.writer) catch return error.OutOfMemory;
+        params.writer.writeAll(",\"events\":[") catch return error.OutOfMemory;
         const next = if (self.storedImages()) |stored|
             try self.cursor.writeNamingImages(&params.writer, event, stored)
         else
@@ -957,6 +958,40 @@ fn testProgress(alloc: Allocator) !session_codec.RecoveryCheckpoint {
         .max_provider_attempts = 3,
         .consumed_provider_attempts = 0,
     };
+}
+
+test "a journal append that runs out of memory reports it and writes no frame" {
+    const alloc = std.testing.allocator;
+    const event: Event = .{ .input_withdrawn = "steer-1" };
+    var expected: TestCapture = .{};
+    defer expected.frames.deinit(alloc);
+    {
+        var writer = jsonrpc.Writer.initCallback(&expected, TestCapture.write);
+        var session: Journal = .{ .writer = &writer };
+        defer session.deinit(alloc);
+        try session.appendMarked(alloc, "session", event, true);
+    }
+    try std.testing.expect(expected.frames.items.len != 0);
+    var wrong: usize = 0;
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = index });
+        var capture: TestCapture = .{};
+        defer capture.frames.deinit(alloc);
+        var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
+        var session: Journal = .{ .writer = &writer };
+        defer session.deinit(alloc);
+        const result = session.appendMarked(failing.allocator(), "session", event, true);
+        const triggered = failing.has_induced_failure;
+        if (result) |_| {
+            if (!std.mem.eql(u8, capture.frames.items, expected.frames.items)) wrong += 1;
+        } else |err| {
+            if (!triggered or err != error.OutOfMemory) wrong += 1;
+            if (capture.frames.items.len != 0) wrong += 1;
+        }
+        if (!triggered) break;
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
 }
 
 test "inputs taken for a request that never went out are not placed by the next turn" {

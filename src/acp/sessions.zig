@@ -107,6 +107,93 @@ test "hook configuration OOM is not converted to an ACP parameter error" {
     }
 }
 
+/// Runs one history or command update writer, picked by number, on a state
+/// that holds only the writer, as those writers use nothing else.
+fn runHistoryUpdateAction(state: *server.ServerState, alloc: Allocator, action: usize) !void {
+    switch (action) {
+        // A long chunk makes the write grow the buffer, so the sweep reaches it.
+        0 => try sendUserHistoryChunk(state, alloc, "session_1", "message_1", text_utils.repeat("h", 512)),
+        1 => try sendAgentHistoryChunk(state, alloc, "session_1", "reply"),
+        2 => try sendSteeringHistoryChunk(state, alloc, "session_1", "steer"),
+        3 => try sendAvailableCommands(state, alloc, "session_1", "[]"),
+        else => unreachable,
+    }
+}
+
+test "session history updates that run out of memory report it and write no frame" {
+    const Frames = struct {
+        count: usize = 0,
+        last: std.ArrayList(u8) = .empty,
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.count += 1;
+            self.last.clearRetainingCapacity();
+            try self.last.appendSlice(std.testing.allocator, frame);
+        }
+    };
+    var wrong: usize = 0;
+    for (0..4) |action| {
+        var expected: Frames = .{};
+        defer expected.last.deinit(std.testing.allocator);
+        var unfailed: server.ServerState = undefined;
+        unfailed.writer = jsonrpc.Writer.initCallback(&expected, Frames.write);
+        try runHistoryUpdateAction(&unfailed, std.testing.allocator, action);
+        try std.testing.expectEqual(@as(usize, 1), expected.count);
+
+        var fail_once: testing_allocator.FailOnce = .{};
+        var index: usize = 0;
+        while (true) : (index += 1) {
+            fail_once = .{};
+            fail_once.failAfter(index);
+            var frames: Frames = .{};
+            defer frames.last.deinit(std.testing.allocator);
+            var state: server.ServerState = undefined;
+            state.writer = jsonrpc.Writer.initCallback(&frames, Frames.write);
+            const result = runHistoryUpdateAction(&state, fail_once.allocator(), action);
+            const triggered = fail_once.count > index;
+            if (result) |_| {
+                // The agent and steering chunks draw random message ids, so only their length is fixed.
+                const random_id = action == 1 or action == 2;
+                const same_bytes = random_id or std.mem.eql(u8, frames.last.items, expected.last.items);
+                if (frames.count != 1 or frames.last.items.len != expected.last.items.len or !same_bytes) {
+                    std.debug.print("history update {d}: answer differs from the unfailed run\n", .{action});
+                    wrong += 1;
+                }
+            } else |_| {
+                if (!triggered or testing_allocator.notOutOfMemory("history update", result)) wrong += 1;
+                if (frames.count != 0) {
+                    std.debug.print("history update {d}: wrote a frame while out of memory\n", .{action});
+                    wrong += 1;
+                }
+            }
+            if (!triggered) break;
+        }
+    }
+
+    // The pending-input notice builds its text in an allocating writer.
+    const unfailed_notice = try formatPendingInputsNotice(std.testing.allocator, &.{ "one", "two" });
+    defer std.testing.allocator.free(unfailed_notice);
+    var notice_fail: testing_allocator.FailOnce = .{};
+    var notice_index: usize = 0;
+    while (true) : (notice_index += 1) {
+        notice_fail = .{};
+        notice_fail.failAfter(notice_index);
+        const result = formatPendingInputsNotice(notice_fail.allocator(), &.{ "one", "two" });
+        const triggered = notice_fail.count > notice_index;
+        if (result) |text| {
+            if (!std.mem.eql(u8, text, unfailed_notice)) {
+                std.debug.print("pending-input notice differs from the unfailed text\n", .{});
+                wrong += 1;
+            }
+            notice_fail.allocator().free(text);
+        } else |_| {
+            if (!triggered or testing_allocator.notOutOfMemory("formatPendingInputsNotice", result)) wrong += 1;
+        }
+        if (!triggered) break;
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
 test "session/list reports error.OutOfMemory from every allocation on its success path, and writes no answer" {
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
@@ -784,8 +871,10 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
         }
     }
 
-    var loaded = (js_host_session_store.load(alloc, session_id) catch
-        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.internal_error, .message = "Session could not be loaded" })) orelse
+    var loaded = (js_host_session_store.load(alloc, session_id) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.internal_error, .message = "Session could not be loaded" });
+    }) orelse
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Session not found" });
     var loaded_owned = true;
     defer if (loaded_owned) loaded.deinit(alloc);
@@ -1992,15 +2081,16 @@ fn sendUserHistoryChunk(
 ) !void {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try out.writer.writeAll("{\"sessionId\":");
-    try writeJsonStr(session_id, &out.writer);
-    try out.writer.writeAll(",\"update\":");
-    try acp_types.writeUserMessageChunk(
+    // An allocating writer fails only when it runs out of memory.
+    out.writer.writeAll("{\"sessionId\":") catch return error.OutOfMemory;
+    writeJsonStr(session_id, &out.writer) catch return error.OutOfMemory;
+    out.writer.writeAll(",\"update\":") catch return error.OutOfMemory;
+    acp_types.writeUserMessageChunk(
         &out.writer,
         message_id,
         text,
-    );
-    try out.writer.writeAll("}");
+    ) catch return error.OutOfMemory;
+    out.writer.writeAll("}") catch return error.OutOfMemory;
     try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
 }
 
@@ -2263,17 +2353,18 @@ fn sendSteeringHistoryChunk(state: *server.ServerState, alloc: Allocator, sessio
     var message_id: acp_types.MessageIdBuffer = undefined;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try out.writer.writeAll("{\"sessionId\":");
-    try writeJsonStr(session_id, &out.writer);
-    try out.writer.writeAll(",\"update\":");
-    try acp_types.writeSteeringUserMessageChunk(
+    // An allocating writer fails only when it runs out of memory.
+    out.writer.writeAll("{\"sessionId\":") catch return error.OutOfMemory;
+    writeJsonStr(session_id, &out.writer) catch return error.OutOfMemory;
+    out.writer.writeAll(",\"update\":") catch return error.OutOfMemory;
+    acp_types.writeSteeringUserMessageChunk(
         &out.writer,
         acp_types.generateMessageId(&message_id),
         text,
         null,
         null,
-    );
-    try out.writer.writeAll("}");
+    ) catch return error.OutOfMemory;
+    out.writer.writeAll("}") catch return error.OutOfMemory;
     try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
 }
 
@@ -2281,23 +2372,25 @@ fn sendAgentHistoryChunk(state: *server.ServerState, alloc: Allocator, session_i
     var message_id: acp_types.MessageIdBuffer = undefined;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try out.writer.writeAll("{\"sessionId\":");
-    try writeJsonStr(session_id, &out.writer);
-    try out.writer.writeAll(",\"update\":");
-    try acp_types.writeAgentMessageChunk(
+    // An allocating writer fails only when it runs out of memory.
+    out.writer.writeAll("{\"sessionId\":") catch return error.OutOfMemory;
+    writeJsonStr(session_id, &out.writer) catch return error.OutOfMemory;
+    out.writer.writeAll(",\"update\":") catch return error.OutOfMemory;
+    acp_types.writeAgentMessageChunk(
         &out.writer,
         acp_types.generateMessageId(&message_id),
         text,
-    );
-    try out.writer.writeAll("}");
+    ) catch return error.OutOfMemory;
+    out.writer.writeAll("}") catch return error.OutOfMemory;
     try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
 }
 
 fn formatPendingInputsNotice(alloc: Allocator, texts: []const []const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try session_adapter.writeUndeliveredPromptPrefix(&out.writer, texts.len);
-    try out.writer.writeAll(":");
+    // An allocating writer fails only when it runs out of memory.
+    session_adapter.writeUndeliveredPromptPrefix(&out.writer, texts.len) catch return error.OutOfMemory;
+    out.writer.writeAll(":") catch return error.OutOfMemory;
     for (texts) |text| {
         try out.writer.writeAll("\n\n");
         try out.writer.writeAll(text);
@@ -2363,11 +2456,12 @@ fn notifyPendingAcceptedInputs(
 fn sendAvailableCommands(state: *server.ServerState, alloc: Allocator, session_id: []const u8, commands_json: []const u8) !void {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try out.writer.writeAll("{\"sessionId\":");
-    try writeJsonStr(session_id, &out.writer);
-    try out.writer.writeAll(",\"update\":");
-    try acp_types.writeAvailableCommandsUpdate(&out.writer, commands_json);
-    try out.writer.writeAll("}");
+    // An allocating writer fails only when it runs out of memory.
+    out.writer.writeAll("{\"sessionId\":") catch return error.OutOfMemory;
+    writeJsonStr(session_id, &out.writer) catch return error.OutOfMemory;
+    out.writer.writeAll(",\"update\":") catch return error.OutOfMemory;
+    acp_types.writeAvailableCommandsUpdate(&out.writer, commands_json) catch return error.OutOfMemory;
+    out.writer.writeAll("}") catch return error.OutOfMemory;
     try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
 }
 

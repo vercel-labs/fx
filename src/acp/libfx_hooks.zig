@@ -73,8 +73,10 @@ pub const Bridge = struct {
         if (!self.enabled) return;
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
+        // An allocating writer fails only when it runs out of memory. The hook event is best effort: it is dropped and traced.
         std.json.Stringify.value(WireEvent{ .bridge = self, .step = step, .event = event }, .{}, &out.writer) catch |err| {
-            debug_trace.logf("hooks", "event encoding failed err={s}", .{@errorName(err)});
+            const reason = if (err == error.WriteFailed) error.OutOfMemory else err;
+            debug_trace.logf("hooks", "event encoding dropped step={d} err={s}", .{ step, @errorName(reason) });
             return;
         };
         self.writer.writeNotification(self.alloc, "libfx/hook", out.written()) catch |err| {
@@ -300,6 +302,7 @@ const WireEvent = struct {
             .model_start => |value| {
                 var scratch = std.heap.ArenaAllocator.init(self.bridge.alloc);
                 defer scratch.deinit();
+                // std.json's callback admits only WriteFailed, so an out-of-memory plan is passed as one. Bridge.emit traces it as OutOfMemory.
                 const plan: ModelAllotment = if (content.enabled) content.planModel(scratch.allocator(), value) catch return error.WriteFailed else .{ .messages = &.{}, .instructions = &.{}, .descriptions = &.{}, .schemas = &.{}, .tools_json = null };
                 try field(writer, "modelCallId", value.id);
                 try field(writer, "parentCallId", value.parent_call_id);
@@ -581,6 +584,60 @@ test "libfx hooks are disabled by default and reject invalid capture configurati
     try std.testing.expect((try parseConfig(alloc, "{\"hooks\":{\"captureContent\":true}}")).?.capture_content);
     try std.testing.expectError(error.InvalidHooks, parseConfig(alloc, "{\"hooks\":true}"));
     try std.testing.expectError(error.InvalidHooks, parseConfig(alloc, "{\"hooks\":{\"captureContent\":\"true\"}}"));
+}
+
+test "a libfx hook event that runs out of memory is dropped and traced as OutOfMemory" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "hooks-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "hooks");
+    const Capture = struct {
+        writes: usize = 0,
+        fn write(raw: ?*anyopaque, _: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.writes += 1;
+        }
+    };
+    // Every run is one turn's begin. A run whose allocation fails sends no
+    // frame and traces one OutOfMemory drop; the unfailed run sends one frame.
+    var dropped: usize = 0;
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = index });
+        var capture: Capture = .{};
+        var writer = jsonrpc.Writer.initCallback(&capture, Capture.write);
+        var bridge: Bridge = undefined;
+        bridge.init(failing.allocator(), &writer, "fixture-session", "fixture-turn", .{});
+        bridge.observer.beginTurn("input", false);
+        const triggered = failing.has_induced_failure;
+        if (capture.writes == 0) {
+            if (!triggered) return error.TestUnexpectedResult;
+            dropped += 1;
+        } else if (capture.writes != 1) {
+            return error.TestUnexpectedResult;
+        }
+        if (!triggered) break;
+    }
+    debug_trace.shutdown();
+    try std.testing.expect(dropped > 0);
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+    // A drop is traced either as an encoding drop or as a delivery failure, and
+    // both name OutOfMemory. No drop may name WriteFailed.
+    var out_of_memory_lines: usize = 0;
+    var lines = std.mem.splitScalar(u8, trace, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.find(u8, line, "err=OutOfMemory") != null) out_of_memory_lines += 1;
+        try std.testing.expect(std.mem.find(u8, line, "err=WriteFailed") == null);
+    }
+    try std.testing.expectEqual(dropped, out_of_memory_lines);
 }
 
 test "libfx hook encoding failure cannot fail the execution callback" {

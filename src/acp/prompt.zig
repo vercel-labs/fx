@@ -445,7 +445,8 @@ const AcpContext = struct {
     fn sendUpdate(self: *AcpContext, update_json: []const u8) !void {
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
-        try acp_types.writeSessionUpdate(&out.writer, self.session_id, update_json);
+        // An allocating writer fails only when it runs out of memory.
+        acp_types.writeSessionUpdate(&out.writer, self.session_id, update_json) catch return error.OutOfMemory;
         try self.state.writer.writeNotification(self.alloc, "session/update", out.writer.buffered());
     }
 
@@ -470,7 +471,7 @@ const AcpContext = struct {
         defer if (plain.ptr != text.ptr) self.alloc.free(plain);
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
-        try acp_types.writeAgentMessageChunk(&out.writer, message_id, plain);
+        acp_types.writeAgentMessageChunk(&out.writer, message_id, plain) catch return error.OutOfMemory;
         try self.sendUpdate(out.writer.buffered());
     }
 
@@ -482,7 +483,7 @@ const AcpContext = struct {
         const title = std.mem.trimStart(u8, std.mem.cutPrefix(u8, plain, "[context]") orelse plain, " ");
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
-        try acp_types.writeNotice(&out.writer, "info", if (title.len > 0) title else plain);
+        acp_types.writeNotice(&out.writer, "info", if (title.len > 0) title else plain) catch return error.OutOfMemory;
         try self.sendUpdate(out.writer.buffered());
     }
 
@@ -499,7 +500,7 @@ const AcpContext = struct {
     fn clearModelRecoveryStatus(self: *AcpContext) !void {
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
-        try acp_types.writeModelRecoveryInfoUpdate(&out.writer, null);
+        acp_types.writeModelRecoveryInfoUpdate(&out.writer, null) catch return error.OutOfMemory;
         try self.sendUpdate(out.writer.buffered());
     }
 
@@ -573,7 +574,7 @@ const AcpContext = struct {
         errdefer self.alloc.free(owned_id);
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
-        try acp_types.writeToolCall(&out.writer, owned_id, name, title, kind, .pending, raw_input, presentation.meta);
+        acp_types.writeToolCall(&out.writer, owned_id, name, title, kind, .pending, raw_input, presentation.meta) catch return error.OutOfMemory;
         try self.sendUpdate(out.writer.buffered());
         self.published_tool_calls.putAssumeCapacity(
             owned_id,
@@ -628,7 +629,7 @@ const AcpContext = struct {
     fn sendReportUpdate(self: *AcpContext, tool_call_id: []const u8, text: []const u8) !void {
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
-        try acp_types.writeToolCallUpdate(&out.writer, tool_call_id, .completed, text);
+        acp_types.writeToolCallUpdate(&out.writer, tool_call_id, .completed, text) catch return error.OutOfMemory;
         try self.sendUpdate(out.writer.buffered());
     }
 
@@ -639,7 +640,7 @@ const AcpContext = struct {
         };
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
-        try acp_types.writeToolCallUpdate(&out.writer, tool_call_id, .in_progress, plain);
+        acp_types.writeToolCallUpdate(&out.writer, tool_call_id, .in_progress, plain) catch return error.OutOfMemory;
         try self.sendUpdate(out.writer.buffered());
     }
 
@@ -648,7 +649,7 @@ const AcpContext = struct {
         defer if (plain.ptr != text.ptr) self.alloc.free(plain);
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
-        try acp_types.writeToolCallContentUpdate(&out.writer, tool_call_id, plain);
+        acp_types.writeToolCallContentUpdate(&out.writer, tool_call_id, plain) catch return error.OutOfMemory;
         try self.sendUpdate(out.writer.buffered());
     }
 
@@ -669,7 +670,7 @@ const AcpContext = struct {
     fn sendToolCallCompletedWithCommandResult(self: *AcpContext, tool_call_id: []const u8, result_text: ?[]const u8, command_result_json: ?[]const u8) !void {
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
-        try acp_types.writeToolCallUpdateWithCommandResult(&out.writer, tool_call_id, .completed, result_text, command_result_json);
+        acp_types.writeToolCallUpdateWithCommandResult(&out.writer, tool_call_id, .completed, result_text, command_result_json) catch return error.OutOfMemory;
         try self.sendUpdate(out.writer.buffered());
         self.markCardFinished(tool_call_id);
     }
@@ -681,7 +682,7 @@ const AcpContext = struct {
     fn sendToolCallErrorWithCommandResult(self: *AcpContext, tool_call_id: []const u8, err_text: []const u8, command_result_json: ?[]const u8) !void {
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
-        try acp_types.writeToolCallUpdateWithCommandResult(&out.writer, tool_call_id, .failed, err_text, command_result_json);
+        acp_types.writeToolCallUpdateWithCommandResult(&out.writer, tool_call_id, .failed, err_text, command_result_json) catch return error.OutOfMemory;
         try self.sendUpdate(out.writer.buffered());
         self.markCardFinished(tool_call_id);
     }
@@ -1255,10 +1256,20 @@ test "a journal flush whose write fails leaves nothing in the outbound registry"
     const alloc = arena_state.allocator();
     var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
     defer state.deinit();
-    state.writer = jsonrpc.Writer.initCallback(null, failEveryFrame);
+    const Host = struct {
+        cancel_frames: usize = 0,
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (std.mem.find(u8, frame, "\"$/cancel_request\"") != null) self.cancel_frames += 1;
+            return error.BrokenPipe;
+        }
+    };
+    var failing: Host = .{};
+    state.writer = jsonrpc.Writer.initCallback(&failing, Host.write);
 
     try std.testing.expectError(error.JournalFlushFailed, flushJournal(&state, alloc, "session_1"));
     try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
+    try std.testing.expectEqual(@as(usize, 0), failing.cancel_frames);
 }
 
 test "a journal flush whose slot runs out of memory reports it, not a failed flush" {
@@ -1304,6 +1315,7 @@ test "a journal flush that runs out of memory before it is written reports it an
     const alloc = fail_once.allocator();
     var wrong: usize = 0;
     var cancelled_runs: usize = 0;
+    var completed_runs: usize = 0;
     var index: usize = 0;
     while (true) : (index += 1) {
         fail_once = .{};
@@ -1315,6 +1327,9 @@ test "a journal flush that runs out of memory before it is written reports it an
         // The failing allocator backs the state too, so the outbound slot is swept.
         state.alloc = fail_once.allocator();
         const result = flushJournal(&state, alloc, "session_1");
+        if (result) |_| {
+            completed_runs += 1;
+        } else |_| {}
         const triggered = fail_once.count > index;
         if (triggered and testing_allocator.notOutOfMemory("flushJournal", result)) wrong += 1;
         if (answerer.cancel_frames != 0) cancelled_runs += 1;
@@ -1328,6 +1343,8 @@ test "a journal flush that runs out of memory before it is written reports it an
     try std.testing.expectEqual(@as(usize, 0), wrong);
     if (cancelled_runs != 0) std.debug.print("flushJournal: {d} run(s) sent $/cancel_request for a request that was never written\n", .{cancelled_runs});
     try std.testing.expectEqual(@as(usize, 0), cancelled_runs);
+    // The last run has no failure, so it must reach the answer.
+    try std.testing.expect(completed_runs != 0);
 }
 
 test "an elicitation that runs out of memory before it is written reports it and sends no cancel" {
@@ -1408,6 +1425,303 @@ test "an elicitation that runs out of memory before it is written reports it and
     try std.testing.expectEqual(@as(usize, 0), cancelled_runs);
     // The last run has no failure, so it must reach the answer.
     try std.testing.expect(completed_runs != 0);
+}
+
+test "a legacy URL-mode answer that runs out of memory reports it, sends no cancel, and keeps no slot" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Answers each elicitation once it is written, with a cancel, so a run
+    // without an out-of-memory failure finishes. It counts the cancel frames
+    // the client receives: a request that was never written must send none.
+    const Client = struct {
+        state: *server.ServerState,
+        cancel_frames: usize = 0,
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (std.mem.find(u8, frame, "\"$/cancel_request\"") != null) self.cancel_frames += 1;
+            if (std.mem.find(u8, frame, "\"elicitation/create\"") == null) return;
+            const result = try std.testing.allocator.dupe(u8, "{\"action\":\"cancel\"}");
+            self.state.outbound_mutex.lockUncancelable(io_mod.getIo());
+            defer self.state.outbound_mutex.unlock(io_mod.getIo());
+            var pending = self.state.pending_outbound.valueIterator();
+            pending.next().?.response = .{ .result_json = result };
+        }
+    };
+    const origin: tool_mcp_runtime.InputOrigin = .{
+        .wire = .legacy_mcp_2025_11,
+        .kind = .host,
+        .server_name = "fx",
+        .operation = .{ .tools_call = "elicit" },
+        .connection_generation = 0,
+        .client_generation = 0,
+        .catalog_generation = 0,
+        .request_generation = 0,
+        .auth_generation = 0,
+        .deadline_ms = std.math.maxInt(i64),
+    };
+    const required_json = "{\"first\":{\"method\":\"elicitation/create\",\"params\":{\"mode\":\"url\",\"message\":\"One\",\"url\":\"https://one.test/\",\"elicitationId\":\"one\"}}}";
+
+    var fail_once: testing_allocator.FailOnce = .{};
+    const alloc = fail_once.allocator();
+    var wrong: usize = 0;
+    var cancelled_runs: usize = 0;
+    var completed_runs: usize = 0;
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        fail_once = .{};
+        fail_once.failAfter(index);
+        var state = try initTestAcpState(arena, "/tmp/workspace", .ask);
+        defer state.deinit();
+        state.client_elicitation = .{ .form = true, .url = true };
+        var client: Client = .{ .state = &state };
+        state.writer = jsonrpc.Writer.initCallback(&client, Client.write);
+        var ctx = AcpContext{ .alloc = arena, .state = &state, .session_id = "session_1" };
+        defer ctx.deinitPublishedToolCalls();
+        var responder = AcpElicitationResponderContext{ .acp = &ctx, .tool_call_id = "call_1", .operation_cancel_flag = null };
+        // The failing allocator backs the state too, so the outbound slot is swept.
+        state.alloc = fail_once.allocator();
+        const result = respondToAcpMcpInput(&responder, alloc, origin, .{ .input_requests_json = required_json });
+        const triggered = fail_once.count > index;
+        if (triggered and testing_allocator.notOutOfMemory("respondToAcpMcpInput", result)) wrong += 1;
+        if (result) |found| {
+            alloc.free(found);
+            completed_runs += 1;
+        } else |_| {}
+        if (client.cancel_frames != 0) cancelled_runs += 1;
+        if (state.pending_outbound.count() != 0) wrong += 1;
+        // The outbound table and the legacy URL entries grew with the failing
+        // allocator, so they are freed with it, before the arena is restored.
+        state.pending_outbound.deinit(fail_once.allocator());
+        state.pending_outbound = .empty;
+        while (state.pending_legacy_urls.items.len > 0) server.removeLegacyUrl(&state, state.pending_legacy_urls.items[0].acp_id);
+        state.pending_legacy_urls.deinit(fail_once.allocator());
+        state.pending_legacy_urls = .empty;
+        state.alloc = arena;
+        if (!triggered) break;
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+    if (cancelled_runs != 0) std.debug.print("respondToAcpMcpInput: {d} run(s) sent $/cancel_request for a request that was never written\n", .{cancelled_runs});
+    try std.testing.expectEqual(@as(usize, 0), cancelled_runs);
+    // The last run has no failure, so it must reach the answer.
+    try std.testing.expect(completed_runs != 0);
+
+    // A legacy URL question without an elicitation_id is refused before it is
+    // written: no cancel and no slot.
+    const no_id_request: mcp_elicitation.Request = .{
+        .wire = .legacy_mcp_2025_11,
+        .mode = .url,
+        .message = try arena.dupe(u8, "One"),
+        .raw_params_json = try arena.dupe(u8, "{}"),
+        .requested_schema_json = try arena.dupe(u8, "{}"),
+    };
+    var state = try initTestAcpState(arena, "/tmp/workspace", .ask);
+    defer state.deinit();
+    state.client_elicitation = .{ .form = true, .url = true };
+    var client: Client = .{ .state = &state };
+    state.writer = jsonrpc.Writer.initCallback(&client, Client.write);
+    var ctx = AcpContext{ .alloc = arena, .state = &state, .session_id = "session_1" };
+    defer ctx.deinitPublishedToolCalls();
+    var responder = AcpElicitationResponderContext{ .acp = &ctx, .tool_call_id = "call_1", .operation_cancel_flag = null };
+    try std.testing.expectError(error.McpInputRequired, requestAcpElicitation(&responder, arena, origin, no_id_request));
+    try std.testing.expectEqual(@as(usize, 0), client.cancel_frames);
+    try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
+}
+
+/// Runs one best-effort-free update writer, picked by number, for the
+/// out-of-memory sweep: each writes one notification through `sendUpdate` or
+/// the steering replay.
+fn runUpdateWriterAction(ctx: *AcpContext, action: usize) !void {
+    switch (action) {
+        0 => try ctx.sendAgentText("message_1", "hello"),
+        1 => try ctx.sendNotice("[context] A notice"),
+        2 => try ctx.clearModelRecoveryStatus(),
+        3 => try pushReasoningDelta(ctx, "thinking"),
+        4 => try ctx.sendToolCallProgressText("call_1", "progress"),
+        5 => try ctx.sendToolCallOutputText("call_1", "output"),
+        6 => try ctx.sendReportUpdate("call_1", "report"),
+        7 => try ctx.sendToolCallCompletedWithCommandResult("call_1", "done", null),
+        8 => try ctx.sendToolCallError("call_1", "failed"),
+        9 => try publishSteeringReplay(ctx, "steer", jsonrpc.RequestId{ .integer = 3 }, "input_1"),
+        else => unreachable,
+    }
+}
+
+test "a system notice and an HTTP error notice that run out of memory are dropped and traced by name" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "notice-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "acp");
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var state = try initTestAcpState(arena, "/tmp/workspace", .ask);
+    defer state.deinit();
+    state.writer = jsonrpc.Writer.initCallback(null, failEveryFrame);
+
+    // Each notice draws its one allocation from the failing allocator, so it is dropped.
+    var notice_alloc = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    var ctx = AcpContext{ .alloc = notice_alloc.allocator(), .state = &state, .session_id = "session_1" };
+    try pushSystemNotice(&ctx, "fixture notice");
+    var http_alloc = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    ctx.alloc = http_alloc.allocator();
+    try pushHttpError(&ctx, .bad_request, "detail", null);
+
+    debug_trace.shutdown();
+    try std.testing.expectEqual(@as(usize, 1), try server.countTraceLines(alloc, trace_path, "system notice dropped len=14 err=OutOfMemory"));
+    try std.testing.expectEqual(@as(usize, 1), try server.countTraceLines(alloc, trace_path, "HTTP error notice dropped len=16 err=OutOfMemory"));
+}
+
+test "ACP update writers that run out of memory report it and write no frame" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Frames = struct {
+        count: usize = 0,
+        last: std.ArrayList(u8) = .empty,
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.count += 1;
+            self.last.clearRetainingCapacity();
+            try self.last.appendSlice(std.testing.allocator, frame);
+        }
+    };
+    const action_count: usize = 10;
+    var wrong: usize = 0;
+    for (0..action_count) |action| {
+        var expected: Frames = .{};
+        defer expected.last.deinit(std.testing.allocator);
+        {
+            var state = try initTestAcpState(arena, "/tmp/workspace", .ask);
+            defer state.deinit();
+            state.writer = jsonrpc.Writer.initCallback(&expected, Frames.write);
+            var ctx = AcpContext{ .alloc = arena, .state = &state, .session_id = "session_1" };
+            try runUpdateWriterAction(&ctx, action);
+        }
+        try std.testing.expectEqual(@as(usize, 1), expected.count);
+
+        var fail_once: testing_allocator.FailOnce = .{};
+        var index: usize = 0;
+        while (true) : (index += 1) {
+            fail_once = .{};
+            fail_once.failAfter(index);
+            var frames: Frames = .{};
+            defer frames.last.deinit(std.testing.allocator);
+            var state = try initTestAcpState(arena, "/tmp/workspace", .ask);
+            defer state.deinit();
+            state.writer = jsonrpc.Writer.initCallback(&frames, Frames.write);
+            // The failing allocator backs the writers, so every write is swept.
+            var ctx = AcpContext{ .alloc = fail_once.allocator(), .state = &state, .session_id = "session_1" };
+            const result = runUpdateWriterAction(&ctx, action);
+            const triggered = fail_once.count > index;
+            if (result) |_| {
+                // The steering replay draws a random message id, so only its length is fixed.
+                const same_bytes = action == 9 or std.mem.eql(u8, frames.last.items, expected.last.items);
+                if (frames.count != 1 or frames.last.items.len != expected.last.items.len or !same_bytes) {
+                    std.debug.print("update writer {d}: answer differs from the unfailed run\n", .{action});
+                    wrong += 1;
+                }
+            } else |_| {
+                if (!triggered or testing_allocator.notOutOfMemory("update writer", result)) wrong += 1;
+                if (frames.count != 0) {
+                    std.debug.print("update writer {d}: wrote a frame while out of memory\n", .{action});
+                    wrong += 1;
+                }
+            }
+            if (!triggered) break;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "a tool call announce that runs out of memory reports it and writes no frame" {
+    const alloc = std.testing.allocator;
+    const Frames = struct {
+        count: usize = 0,
+        all: std.ArrayList(u8) = .empty,
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.count += 1;
+            try self.all.appendSlice(std.testing.allocator, frame);
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A subagent's call takes the titled path (567), and any other call the plain one (576).
+    const calls = [_]ToolCall{
+        .{ .id = "subagent:research:call_1", .name = "read_file", .arguments_json = "{\"path\":\"README.md\"}" },
+        .{ .id = "provider_call_7", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"ls\"}" },
+    };
+    var wrong: usize = 0;
+    for (calls) |call| {
+        var expected: Frames = .{};
+        defer expected.all.deinit(alloc);
+        {
+            var state = try initTestAcpState(arena, "/tmp/workspace", .ask);
+            defer state.deinit();
+            state.writer = jsonrpc.Writer.initCallback(&expected, Frames.write);
+            var ctx = AcpContext{ .alloc = arena, .state = &state, .session_id = "session_1" };
+            defer ctx.deinitPublishedToolCalls();
+            _ = try ctx.sendToolCallPending(arena, call);
+        }
+        try std.testing.expectEqual(@as(usize, 1), expected.count);
+
+        var index: usize = 0;
+        while (true) : (index += 1) {
+            var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = index });
+            var frames: Frames = .{};
+            defer frames.all.deinit(alloc);
+            var state = try initTestAcpState(arena, "/tmp/workspace", .ask);
+            defer state.deinit();
+            state.writer = jsonrpc.Writer.initCallback(&frames, Frames.write);
+            // The failing allocator backs both the arena argument and the registry.
+            var ctx = AcpContext{ .alloc = failing.allocator(), .state = &state, .session_id = "session_1" };
+            defer ctx.deinitPublishedToolCalls();
+            // The call's arena frees what describing it allocates, as the caller's arena does.
+            var call_arena = std.heap.ArenaAllocator.init(failing.allocator());
+            defer call_arena.deinit();
+            const result = ctx.sendToolCallPending(call_arena.allocator(), call);
+            const triggered = failing.has_induced_failure;
+            if (result) |_| {
+                if (frames.count != 1 or !std.mem.eql(u8, frames.all.items, expected.all.items)) wrong += 1;
+            } else |_| {
+                if (!triggered or testing_allocator.notOutOfMemory("sendToolCallPending", result)) wrong += 1;
+                if (frames.count != 0) wrong += 1;
+            }
+            if (!triggered) break;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "an image placeholder that runs out of memory reports it and keeps the prompt whole" {
+    const alloc = std.testing.allocator;
+    // An image with data takes the placeholder path (2755).
+    const params = "{\"prompt\":[{\"type\":\"image\",\"data\":\"aGVsbG8=\",\"mimeType\":\"image/png\"}]}";
+    var unfailed = try parsePromptInput(alloc, params);
+    defer unfailed.deinit(alloc);
+    var wrong: usize = 0;
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = index });
+        const result = parsePromptInput(failing.allocator(), params);
+        const triggered = failing.has_induced_failure;
+        if (result) |parsed_value| {
+            var parsed = parsed_value;
+            if (!std.mem.eql(u8, parsed.text, unfailed.text)) wrong += 1;
+            parsed.deinit(failing.allocator());
+        } else |err| {
+            if (!triggered or err != error.OutOfMemory) wrong += 1;
+        }
+        if (!triggered) break;
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
 }
 
 test "host tool arguments are sent as the types the tool's schema names" {
@@ -2752,7 +3066,7 @@ fn parsePromptInputWithFirstImageId(
             if (text_buf.items.len > 0) try text_buf.append(alloc, '\n');
             var placeholder: std.Io.Writer.Allocating = .init(alloc);
             defer placeholder.deinit();
-            try image_attachments.writeImagePlaceholder(&placeholder.writer, image_id);
+            image_attachments.writeImagePlaceholder(&placeholder.writer, image_id) catch return error.OutOfMemory;
             try text_buf.appendSlice(alloc, placeholder.writer.buffered());
 
             const media_type = try alloc.dupe(u8, media_type_value.string);
@@ -3128,11 +3442,12 @@ fn publishSteeringReplay(ctx: *AcpContext, text: []const u8, request_id: ?jsonrp
     const message_id = acp_types.generateMessageId(&message_id_storage);
     var update: std.Io.Writer.Allocating = .init(ctx.alloc);
     defer update.deinit();
-    try update.writer.writeAll("{\"sessionId\":");
-    try jsonrpc.writeJsonStr(ctx.session_id, &update.writer);
-    try update.writer.writeAll(",\"update\":");
-    try acp_types.writeSteeringUserMessageChunk(&update.writer, message_id, text, request_id, input_id);
-    try update.writer.writeByte('}');
+    // An allocating writer fails only when it runs out of memory.
+    update.writer.writeAll("{\"sessionId\":") catch return error.OutOfMemory;
+    jsonrpc.writeJsonStr(ctx.session_id, &update.writer) catch return error.OutOfMemory;
+    update.writer.writeAll(",\"update\":") catch return error.OutOfMemory;
+    acp_types.writeSteeringUserMessageChunk(&update.writer, message_id, text, request_id, input_id) catch return error.OutOfMemory;
+    update.writer.writeByte('}') catch return error.OutOfMemory;
     try ctx.state.writer.writeNotification(ctx.alloc, "session/update", update.written());
 }
 
@@ -3634,7 +3949,9 @@ fn executeToolCall(
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
 
     const acp_id = ctx.sendToolCallPending(request.call_allocator, request.call) catch "call_unknown";
-    ctx.sendToolCallProgressText(acp_id, null) catch {};
+    ctx.sendToolCallProgressText(acp_id, null) catch |err| {
+        debug_trace.logf("acp", "tool call progress dropped call_id={s} err={s}", .{ acp_id, @errorName(err) });
+    };
 
     // The call's own copy of the sign-in lives in this arena, which frees it on
     // every path: success, error, and cancel.
@@ -3685,7 +4002,9 @@ fn sendAuthorizedToolCallError(
     _: anyerror,
     err_text: []const u8,
 ) void {
-    ctx.sendToolCallError(acp_id, err_text) catch {};
+    ctx.sendToolCallError(acp_id, err_text) catch |err| {
+        debug_trace.logf("acp", "tool call error dropped call_id={s} err={s}", .{ acp_id, @errorName(err) });
+    };
 }
 
 fn completeAuthorizedToolCallTransport(
@@ -3737,7 +4056,9 @@ fn completeToolCallTransport(
             acp_id,
             output_text,
             result.command_result_json,
-        ) catch {};
+        ) catch |err| {
+            debug_trace.logf("acp", "failed tool call update dropped call_id={s} err={s}", .{ acp_id, @errorName(err) });
+        };
         return result;
     }
     if (file_mutation_contract.isToolName(call.name) and
@@ -3755,7 +4076,9 @@ fn completeToolCallTransport(
         acp_id,
         output_text,
         result.command_result_json,
-    ) catch {};
+    ) catch |err| {
+        debug_trace.logf("acp", "completed tool call update dropped call_id={s} err={s}", .{ acp_id, @errorName(err) });
+    };
     return result;
 }
 
@@ -3798,12 +4121,16 @@ const AcpWebFetchProgressContext = struct {
 
 fn onWebSearchProgress(raw_ctx: *anyopaque, _: []const u8, progress: types.WebSearchProgress) void {
     const progress_ctx: *AcpWebSearchProgressContext = @ptrCast(@alignCast(raw_ctx));
-    progress_ctx.ctx.sendWebSearchProgress(progress_ctx.tool_call_id, progress) catch {};
+    progress_ctx.ctx.sendWebSearchProgress(progress_ctx.tool_call_id, progress) catch |err| {
+        debug_trace.logf("acp", "web search progress dropped call_id={s} err={s}", .{ progress_ctx.tool_call_id, @errorName(err) });
+    };
 }
 
 fn onWebFetchProgress(raw_ctx: *anyopaque, _: []const u8, progress: types.WebFetchProgress) void {
     const progress_ctx: *AcpWebFetchProgressContext = @ptrCast(@alignCast(raw_ctx));
-    progress_ctx.ctx.sendWebFetchProgress(progress_ctx.tool_call_id, progress) catch {};
+    progress_ctx.ctx.sendWebFetchProgress(progress_ctx.tool_call_id, progress) catch |err| {
+        debug_trace.logf("acp", "web fetch progress dropped call_id={s} err={s}", .{ progress_ctx.tool_call_id, @errorName(err) });
+    };
 }
 
 fn writeWebSearchProgressUpdate(alloc: Allocator, writer: *std.Io.Writer, tool_call_id: []const u8, progress: types.WebSearchProgress) !void {
@@ -3841,7 +4168,9 @@ fn recordToolCallRejected(
             .model_output = model_output,
         }),
         command_result_json,
-    ) catch {};
+    ) catch |err| {
+        debug_trace.logf("acp", "rejected tool call card dropped call_id={s} err={s}", .{ acp_id, @errorName(err) });
+    };
 }
 
 fn recordToolCallFailed(
@@ -3860,7 +4189,9 @@ fn recordToolCallFailed(
             .model_output = model_output,
         }),
         command_result_json,
-    ) catch {};
+    ) catch |err| {
+        debug_trace.logf("acp", "failed tool call card dropped call_id={s} err={s}", .{ acp_id, @errorName(err) });
+    };
 }
 
 fn toolUpdateContentText(result: ToolExecutionResult) []const u8 {
@@ -4519,14 +4850,17 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
         .operational => |text| .{ text, ctx.operationalMessageId() },
     };
     if (text.len == 0) return;
-    ctx.sendAgentText(message_id, text) catch {};
+    ctx.sendAgentText(message_id, text) catch |err| {
+        debug_trace.logf("acp", "agent text dropped len={d} err={s}", .{ text.len, @errorName(err) });
+    };
 }
 
 fn pushReasoningDelta(raw_ctx: *anyopaque, delta: []const u8) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     var update: std.Io.Writer.Allocating = .init(ctx.alloc);
     defer update.deinit();
-    try acp_types.writeAgentThoughtChunk(&update.writer, delta);
+    // An allocating writer fails only when it runs out of memory.
+    acp_types.writeAgentThoughtChunk(&update.writer, delta) catch return error.OutOfMemory;
     try ctx.sendUpdate(update.written());
 }
 
@@ -4568,7 +4902,9 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
 
 fn pushSystemNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    ctx.sendAgentText(ctx.operationalMessageId(), text) catch {};
+    ctx.sendAgentText(ctx.operationalMessageId(), text) catch |err| {
+        debug_trace.logf("acp", "system notice dropped len={d} err={s}", .{ text.len, @errorName(err) });
+    };
 }
 
 fn pushContextNotice(raw_ctx: *anyopaque, text: []const u8) !void {
@@ -4577,7 +4913,9 @@ fn pushContextNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     if (!try session.session_rt.claimContextNotice(ctx.alloc, text)) return;
     // ACP v1 Session Notices where the client shows them;
     // otherwise a message, as ACP allows.
-    if (ctx.state.client_notices) return ctx.sendNotice(text) catch {};
+    if (ctx.state.client_notices) return ctx.sendNotice(text) catch |err| {
+        debug_trace.logf("acp", "context notice dropped len={d} err={s}", .{ text.len, @errorName(err) });
+    };
     try pushSystemNotice(raw_ctx, text);
 }
 
@@ -4601,7 +4939,9 @@ fn pushHttpError(raw_ctx: *anyopaque, status: std.http.Status, detail: []const u
         std.mem.print(&buf, "HTTP {d}: {s}", .{ @backingInt(status), detail }) catch "HTTP error"
     else
         std.mem.print(&buf, "HTTP {d}", .{@backingInt(status)}) catch "HTTP error";
-    ctx.sendAgentText(ctx.operationalMessageId(), msg) catch {};
+    ctx.sendAgentText(ctx.operationalMessageId(), msg) catch |err| {
+        debug_trace.logf("acp", "HTTP error notice dropped len={d} err={s}", .{ msg.len, @errorName(err) });
+    };
 }
 
 fn formatToolExecutionError(_: *anyopaque, arena: Allocator, tool_name: []const u8, err: anyerror) ![]const u8 {
@@ -4695,7 +5035,8 @@ fn respondToAcpMcpInput(
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try out.writer.writeByte('{');
+    // An allocating writer fails only when it runs out of memory.
+    out.writer.writeByte('{') catch return error.OutOfMemory;
     for (responses, 0..) |response, index| {
         if (index > 0) try out.writer.writeByte(',');
         try out.writer.writeAll(response.key);

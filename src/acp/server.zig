@@ -1503,8 +1503,9 @@ fn cancelPendingOutbound(state: *ServerState, notify_client: bool) void {
 fn publishRequestCancellation(state: *ServerState, id: u64) void {
     var params: std.Io.Writer.Allocating = .init(state.alloc);
     defer params.deinit();
-    params.writer.print("{{\"requestId\":{d}}}", .{id}) catch |err| {
-        debug_trace.logf("acp", "request cancellation serialization failed id={d} err={s}", .{ id, @errorName(err) });
+    // An allocating writer fails only when it runs out of memory. The cancel is best effort, so it is dropped and traced.
+    params.writer.print("{{\"requestId\":{d}}}", .{id}) catch {
+        debug_trace.logf("acp", "request cancellation dropped id={d} err=OutOfMemory", .{id});
         return;
     };
     state.writer.writeNotification(
@@ -1514,6 +1515,35 @@ fn publishRequestCancellation(state: *ServerState, id: u64) void {
     ) catch |err| {
         debug_trace.logf("acp", "request cancellation publication failed id={d} err={s}", .{ id, @errorName(err) });
     };
+}
+
+test "a request cancellation that runs out of memory is dropped and traced as OutOfMemory" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "cancel-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "acp");
+    const Frames = struct {
+        count: usize = 0,
+        fn write(raw: ?*anyopaque, _: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.count += 1;
+        }
+    };
+    var frames: Frames = .{};
+    // The first allocation is the cancel's params, so it fails.
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    var state: ServerState = undefined;
+    state.alloc = failing.allocator();
+    state.writer = jsonrpc.Writer.initCallback(&frames, Frames.write);
+    publishRequestCancellation(&state, 7);
+    debug_trace.shutdown();
+    try std.testing.expectEqual(@as(usize, 0), frames.count);
+    try std.testing.expectEqual(@as(usize, 1), try countTraceLines(alloc, trace_path, "request cancellation dropped id=7 err=OutOfMemory"));
 }
 
 pub fn reserveLegacyUrl(
