@@ -551,6 +551,23 @@ test "reads and checks both metadata documents" {
     try testing.expectError(error.IssuerMismatch, parseServerMetadata(a, ok, "https://auth.x.com/", "https://mcp.x.com/mcp"));
     try testing.expectError(error.NoPkce, parseServerMetadata(a, "{\"issuer\":\"https://a\",\"authorization_endpoint\":\"https://a/x\",\"token_endpoint\":\"https://a/t\"}", "https://a", "https://mcp.x.com/mcp"));
     try testing.expectError(error.NoPkce, parseServerMetadata(a, "{\"issuer\":\"https://a\",\"authorization_endpoint\":\"https://a/x\",\"token_endpoint\":\"https://a/t\",\"code_challenge_methods_supported\":[\"plain\"]}", "https://a", "https://mcp.x.com/mcp"));
+    // S256 written with escapes is listed; a broken escape is a document that is not valid; a spelling of another method lists nothing.
+    const pkce = [_]struct { []const u8, ?anyerror }{
+        .{ "[\"S\\u0032\\u0035\\u0036\"]", null },
+        .{ "[\"plain\",\"\\u0053256\"]", null },
+        .{ "[\"S\\u0032\\u0035\"]", error.NoPkce },
+        .{ "[\"pl\\u0061in\"]", error.NoPkce },
+        .{ "[\"S\\u00zz56\"]", error.Malformed },
+        .{ "[\"S\\ud800256\"]", error.Malformed },
+    };
+    for (pkce) |case| {
+        const doc = try a.print("{{\"issuer\":\"https://a\",\"authorization_endpoint\":\"https://a/x\",\"token_endpoint\":\"https://a/t\",\"code_challenge_methods_supported\":{s}}}", .{case[0]});
+        if (case[1]) |want| {
+            try testing.expectError(want, parseServerMetadata(a, doc, "https://a", "https://mcp.x.com/mcp"));
+        } else {
+            _ = try parseServerMetadata(a, doc, "https://a", "https://mcp.x.com/mcp");
+        }
+    }
     try testing.expectError(error.InsecureEndpoint, parseServerMetadata(a, "{\"issuer\":\"https://a\",\"authorization_endpoint\":\"http://a/x\",\"token_endpoint\":\"https://a/t\",\"code_challenge_methods_supported\":[\"S256\"]}", "https://a", "https://mcp.x.com/mcp"));
 }
 
