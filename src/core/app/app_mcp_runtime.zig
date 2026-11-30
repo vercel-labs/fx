@@ -1426,8 +1426,10 @@ test "a swap test signals only a pid file that names one process" {
 }
 
 /// Ends the fake server by the process id it wrote, for a server that did not leave when its host stopped it. Whether
-/// there was a process to end.
+/// there was a process to end. A server that already left wrote its marker, and its process id may name another process
+/// by now, so it is not signalled.
 fn killSwapServer(f: *const fake_server.Fixture) bool {
+    if (swapServerExited(f)) return false;
     const pid = swapServerPid(f) orelse return false;
     std.posix.kill(pid, .KILL) catch return false;
     return true;
@@ -1442,6 +1444,10 @@ const SwapTest = struct {
     swapped: bool,
     /// How long `endHosts` waits for the retired hosts, in milliseconds.
     stop_limit_ms: u32,
+    /// How long the retired hosts may take to end once `endHosts` has ended their server.
+    kill_limit_ms: u32,
+    /// How many times `endHosts` tried to end the server.
+    kills: u32,
     /// `expectOldStopped` waited out its limit: the old server is not leaving by itself.
     stuck: bool,
 
@@ -1457,6 +1463,8 @@ const SwapTest = struct {
         t.state.host = t.old;
         t.swapped = false;
         t.stop_limit_ms = swap_stop_limit_ms;
+        t.kill_limit_ms = swap_killed_limit_ms;
+        t.kills = 0;
         t.stuck = false;
     }
 
@@ -1482,15 +1490,22 @@ const SwapTest = struct {
         server_up,
     };
 
+    fn killServer(t: *SwapTest) bool {
+        t.kills += 1;
+        return killSwapServer(&t.f);
+    }
+
     /// Ends the hosts and waits for the retired ones, once. A server that did not leave is ended by its process id, so
-    /// that no process is left behind: before the stop when `expectOldStopped` already waited its limit out, so the
-    /// test does not wait for it twice, and after the wait when this one ran out.
+    /// that no process is left behind, and only once: before the stop when `expectOldStopped` already waited its limit
+    /// out, so the test does not wait for it twice, and after the wait when this one ran out. A second signal to the
+    /// same process id would fail, or reach another process that took the number.
     fn endHosts(t: *SwapTest) Ended {
-        if (t.stuck) _ = killSwapServer(&t.f);
+        const killed = t.stuck and t.killServer();
         if (!t.swapped) t.next.destroy();
         t.state.replaceHost(null);
-        if (mcp_host.retiredGoneWithin(if (t.stuck) swap_killed_limit_ms else t.stop_limit_ms)) return .gone;
-        return if (killSwapServer(&t.f)) .server_ended else .server_up;
+        if (mcp_host.retiredGoneWithin(if (t.stuck) t.kill_limit_ms else t.stop_limit_ms)) return .gone;
+        if (t.stuck) return if (killed) .server_ended else .server_up;
+        return if (t.killServer()) .server_ended else .server_up;
     }
 
     /// The shell swaps hosts: from here `next` is the state's.
@@ -1588,6 +1603,90 @@ test "a swap test whose retired host is not gone in time ends its server by its 
     t.f.deinit();
     try std.testing.expectEqual(SwapTest.Ended.server_ended, ended);
     try std.testing.expect(gone);
+}
+
+test "a swap test does not signal the pid file of a server that already left" {
+    var f: fake_server.Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // A process this test starts, to stand where the server was: it exits with 7 when its stdin ends, and a signal
+    // would end it another way.
+    var child = try std.process.spawn(std.testing.io, .{
+        .argv = &.{ "/bin/sh", "-c", "read line; exit 7" },
+        .stdin = .pipe,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer child.kill(std.testing.io);
+    const pid = child.id orelse return error.TestChildHasNoPid;
+    const text = try std.testing.allocator.print("{d}", .{pid});
+    defer std.testing.allocator.free(text);
+    try f.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "server.pid", .data = text });
+    try f.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "server.gone", .data = "x" });
+    try std.testing.expect(swapServerExited(&f));
+    try std.testing.expectEqual(@as(?std.posix.pid_t, pid), swapServerPid(&f));
+
+    try std.testing.expect(!killSwapServer(&f));
+    child.stdin.?.close(std.testing.io);
+    child.stdin = null;
+    const term = try child.wait(std.testing.io);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 7 }, term);
+}
+
+test "a swap test whose stuck server was ended before the stop says so when its retired host is still not gone" {
+    var t: SwapTest = undefined;
+    try t.init();
+    var hosts_ended = false;
+    errdefer if (!hosts_ended) t.deinit();
+    // A lease held on the old host keeps it from stopping, so it is not gone when `endHosts` looks: the case of a host
+    // that does not end after its server was ended.
+    var lease: ?State.HostLease = null;
+    defer if (lease) |l| l.deinit();
+    lease = t.state.leaseHost();
+    t.swap();
+    try std.testing.expect(swapServerPid(&t.f) != null);
+    t.stuck = true;
+    t.kill_limit_ms = 100;
+
+    const ended = t.endHosts();
+    hosts_ended = true;
+    const kills = t.kills;
+    // The lease is released, so the old host stops: its server is ended already.
+    lease.?.deinit();
+    lease = null;
+    const gone = mcp_host.retiredGoneWithin(swap_stop_limit_ms);
+    t.f.deinit();
+    try std.testing.expectEqual(SwapTest.Ended.server_ended, ended);
+    try std.testing.expectEqual(@as(u32, 1), kills);
+    try std.testing.expect(gone);
+}
+
+test "a swap test whose retired host is not gone in time and that has no process id to end says its server is up" {
+    var t: SwapTest = undefined;
+    try t.init();
+    var hosts_ended = false;
+    errdefer if (!hosts_ended) t.deinit();
+    var lease: ?State.HostLease = null;
+    defer if (lease) |l| l.deinit();
+    lease = t.state.leaseHost();
+    t.swap();
+    // A damaged pid file names no process, so nothing is signalled.
+    try t.f.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "server.pid", .data = "-1" });
+    t.stop_limit_ms = 100;
+
+    const ended = t.endHosts();
+    hosts_ended = true;
+    const kills = t.kills;
+    // The server was never ended, so releasing the lease lets its host stop it: it leaves when its stdin ends.
+    lease.?.deinit();
+    lease = null;
+    const gone = mcp_host.retiredGoneWithin(swap_stop_limit_ms);
+    const left_by_itself = swapServerExited(&t.f);
+    t.f.deinit();
+    try std.testing.expectEqual(SwapTest.Ended.server_up, ended);
+    try std.testing.expectEqual(@as(u32, 1), kills);
+    try std.testing.expect(gone);
+    try std.testing.expect(left_by_itself);
 }
 
 test "the /mcp completions describe an idle server with a saved login as the menu does: not started" {
