@@ -6224,7 +6224,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.sendText("MY_STEER");
         await session.waitForPane((pane) => pane.includes("\u250b MY_STEER"), 10_000);
         releaseSolo();
-        await until("the report to reach main", () => traceHas(tracePath, "event=child_delivery_posted"), 30_000);
+        await until("the report to reach main", () => mainWentOnEarly || traceHas(tracePath, "event=child_delivery_posted"), 30_000);
         noEarlyYield();
         // The report is now the newest steering, but ↑ brings back the
         // user's: MY_STEER's 8 bytes, not the report's.
@@ -6236,8 +6236,12 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         expect(restored).not.toContain("Subagent report");
         await session.sendKeys("C-u");
         // Main still gets the report once its command ends.
+        noEarlyYield();
         writeFileSync(gate, "");
         await session.waitForReplyAndTurnEnd("MAIN_SAW_REPORT", 60_000);
+        // A request that came before the gate opened was flagged when it
+        // arrived.
+        noEarlyYield();
         await session.waitForComposer(30_000);
         await session.sendText("/quit");
         expect(await session.waitForSessionEnd(15_000)).toBe(true);
