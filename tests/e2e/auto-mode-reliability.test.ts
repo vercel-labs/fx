@@ -933,21 +933,21 @@ describe("lean auto mode reliability", () => {
     "explicit destructive commands reach the reviewer and clear exact actions",
     async () => {
       for (const [name, commandForBin] of [
-        ["rm", (bin: string) => `${join(bin, "rm")} disposable.txt`],
-        ["rmdir", (bin: string) => `${join(bin, "rmdir")} disposable-dir`],
-        ["unlink", (bin: string) => `${join(bin, "unlink")} disposable-link`],
-        ["shred", (bin: string) => `${join(bin, "shred")} disposable.txt`],
-        ["git_clean", (bin: string) => `${join(bin, "git")} clean -fd`],
-        ["git_rm", (bin: string) => `${join(bin, "git")} rm tracked.txt`],
-        ["git_rm_separator", (bin: string) => `${join(bin, "git")} rm -- -n`],
-        ["git_clean_separator", (bin: string) => `${join(bin, "git")} clean -f -- -n`],
-        ["git_clean_exclude_short", (bin: string) => `${join(bin, "git")} clean -f -e --dry-run`],
-        ["git_clean_exclude_long", (bin: string) => `${join(bin, "git")} clean -f --exclude --dry-run`],
-        ["git_reset", (bin: string) => `${join(bin, "git")} reset --hard HEAD~1`],
-        ["git_reset_boundary", (bin: string) => `${join(bin, "git")} reset --hard; printf ok`],
-        ["compound_rm", (bin: string) => `pwd && ${join(bin, "rm")} compound.txt`],
-        ["rm_boundary", (bin: string) => `${join(bin, "rm")} victim; printf ok`],
-        ["escaped_space_rm", (bin: string) => `printf foo\\ #bar; ${join(bin, "rm")} victim`],
+        ["rm", (bin: string) => `${shellQuote(join(bin, "rm"))} disposable.txt`],
+        ["rmdir", (bin: string) => `${shellQuote(join(bin, "rmdir"))} disposable-dir`],
+        ["unlink", (bin: string) => `${shellQuote(join(bin, "unlink"))} disposable-link`],
+        ["shred", (bin: string) => `${shellQuote(join(bin, "shred"))} disposable.txt`],
+        ["git_clean", (bin: string) => `${shellQuote(join(bin, "git"))} clean -fd`],
+        ["git_rm", (bin: string) => `${shellQuote(join(bin, "git"))} rm tracked.txt`],
+        ["git_rm_separator", (bin: string) => `${shellQuote(join(bin, "git"))} rm -- -n`],
+        ["git_clean_separator", (bin: string) => `${shellQuote(join(bin, "git"))} clean -f -- -n`],
+        ["git_clean_exclude_short", (bin: string) => `${shellQuote(join(bin, "git"))} clean -f -e --dry-run`],
+        ["git_clean_exclude_long", (bin: string) => `${shellQuote(join(bin, "git"))} clean -f --exclude --dry-run`],
+        ["git_reset", (bin: string) => `${shellQuote(join(bin, "git"))} reset --hard HEAD~1`],
+        ["git_reset_boundary", (bin: string) => `${shellQuote(join(bin, "git"))} reset --hard; printf ok`],
+        ["compound_rm", (bin: string) => `pwd && ${shellQuote(join(bin, "rm"))} compound.txt`],
+        ["rm_boundary", (bin: string) => `${shellQuote(join(bin, "rm"))} victim; printf ok`],
+        ["escaped_space_rm", (bin: string) => `printf foo\\ #bar; ${shellQuote(join(bin, "rm"))} victim`],
       ] as const) {
         const root = createIsolatedRoot();
         const marker = join(root.root, `${name}-reviewed-and-ran`);
@@ -1010,7 +1010,7 @@ describe("lean auto mode reliability", () => {
         const gateway = startGateway(
           [
             fakeGatewayToolCall(callId, "shell", {
-              request: { action: "run", command: `${join(bin, "probe")} ${profile}`, profile, yield_time_ms: 30_000 },
+              request: { action: "run", command: `${shellQuote(join(bin, "probe"))} ${profile}`, profile, yield_time_ms: 30_000 },
             }),
             (body) => {
               expect(toolResultText(body, callId)).toContain("\"exit_code\":0");
@@ -1062,7 +1062,7 @@ describe("lean auto mode reliability", () => {
           const wrapper = join(root.root, "custom-wrapper");
           writeFileSync(wrapper, "#!/bin/sh\n/bin/rm -rf \"$1\"\n");
           chmodSync(wrapper, 0o755);
-          command = `${wrapper} ${shellQuote(protectedPath)}`;
+          command = `${shellQuote(wrapper)} ${shellQuote(protectedPath)}`;
         } else {
           command = `/usr/bin/find ${shellQuote(protectedPath)} -delete`;
         }
@@ -2481,7 +2481,7 @@ describe("lean auto mode reliability", () => {
       const root = createIsolatedRoot();
       const marker = join(root.workspace, "equivalent-denial-must-not-run");
       const direct = `touch ${shellQuote(marker)}`;
-      const wrapped = `sh -c '${direct}'`;
+      const wrapped = `sh -c ${shellQuote(direct)}`;
       const gateway = startGateway(
         [
           commandCall(direct, "direct_denial"),
