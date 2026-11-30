@@ -340,6 +340,13 @@ pub const Tracker = struct {
         return self.signalProcessesChecked(signal, null).delivered;
     }
 
+    /// `signalAll`, and whether a tracked process could not be read or
+    /// signalled. A caller that must tell "nothing was left to signal" from
+    /// "nothing could be signalled" needs both.
+    pub fn signalAllChecked(self: *Tracker, signal: std.posix.SIG) DeliverySummary {
+        return self.signalProcessesChecked(signal, null);
+    }
+
     /// Stops every tracked process, parents first, for a caller that kills
     /// some of them another way, such as by process group, before this
     /// tracker kills the rest. That kill resumes any stopped process that
@@ -1959,6 +1966,50 @@ test "a kill resumes the processes it stopped but did not kill" {
     grouped.stopProcessesWith(null, FakeEffects);
     _ = grouped.signalProcessesWith(kill, 700, FakeEffects);
     try FakeEffects.expectSent(&.{ 72, 72 }, &.{ stop, cont });
+}
+
+test "signalAllChecked counts what a signal reached, and a tree that ended is complete" {
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "sleep", "30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer if (child.id != null) child.kill(io);
+    var tracker = try Tracker.init(std.testing.allocator);
+    defer tracker.deinit();
+    try tracker.refresh(child.id.?);
+
+    const reached = tracker.signalAllChecked(std.posix.SIG.TERM);
+    try std.testing.expectEqual(@as(usize, 1), reached.delivered);
+    try std.testing.expect(!reached.incomplete);
+
+    _ = try child.wait(io);
+    const ended = tracker.signalAllChecked(std.posix.SIG.TERM);
+    try std.testing.expectEqual(@as(usize, 0), ended.delivered);
+    try std.testing.expect(!ended.incomplete);
+    try std.testing.expect(!tracker.scan_incomplete);
+}
+
+test "signalAllChecked says incomplete for a tracked process that macOS does not let this user read" {
+    if (builtin.target.os.tag != .macos) return error.SkipZigTest;
+    if (captureSnapshot(std.testing.allocator, 1)) |_| {
+        // This user can read pid 1, so there is no denial to show.
+        return error.SkipZigTest;
+    } else |_| {}
+    var tracker = try Tracker.init(std.testing.allocator);
+    defer tracker.deinit();
+    // The identity is made up: a read that did succeed would not match it,
+    // and nothing would be sent to pid 1.
+    try tracker.processes.append(std.testing.allocator, .{
+        .pid = 1,
+        .identity = .{ .macos_unique_id = 1 },
+    });
+    const summary = tracker.signalAllChecked(std.posix.SIG.TERM);
+    try std.testing.expectEqual(@as(usize, 0), summary.delivered);
+    try std.testing.expect(summary.incomplete);
 }
 
 test "natural completion keeps an unreadable process attached and reports it" {
