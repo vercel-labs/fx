@@ -23,7 +23,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, runFx, shellQuote } from "../evals/eval-helpers";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -232,7 +232,7 @@ function spawnAsk(fixture: Fixture, gateway: any, args: string[], cwd = fixture.
 /// macOS, counts 1024; dash on Linux counts 512. Measured once.
 const SH_LIMIT_BLOCK = (() => {
   const probe = join(tmpdir(), `fx-v2-ulimit-${process.pid}`);
-  Bun.spawnSync(["/bin/sh", "-c", `trap '' XFSZ; ulimit -f 1; head -c 4096 /dev/zero > '${probe}'`]);
+  Bun.spawnSync(["/bin/sh", "-c", `trap '' XFSZ; ulimit -f 1; head -c 4096 /dev/zero > ${shellQuote(probe)}`]);
   const bytes = statSync(probe).size;
   rmSync(probe, { force: true });
   return bytes;
@@ -6619,7 +6619,7 @@ test.skipIf(!tmuxAvailable())("the app and ACP refuse a session whose blob went 
 /// pane's own shell quoting.
 function limitedAppScript(fixture: Fixture, id: string, blocks: number) {
   const script = join(fixture.root, `limited-fx-${blocks}.sh`);
-  writeFileSync(script, `#!/bin/sh\ntrap '' XFSZ\nulimit -f ${blocks}\nexec '${FX_BIN}' --resume ${id}\n`, { mode: 0o700 });
+  writeFileSync(script, `#!/bin/sh\ntrap '' XFSZ\nulimit -f ${blocks}\nexec ${shellQuote(FX_BIN)} --resume ${id}\n`, { mode: 0o700 });
   return script;
 }
 
@@ -6635,7 +6635,7 @@ test.skipIf(!tmuxAvailable())("an app whose disk fills keeps running, and the se
   let full: TmuxSession | undefined;
   const launch = async (id: string, blocks: number) => {
     full = await TmuxSession.create({
-      cmd: limitedAppScript(fixture, id, blocks),
+      cmd: shellQuote(limitedAppScript(fixture, id, blocks)),
       cwd: fixture.workspace,
       env: { ...env(fixture, gateway), NO_COLOR: "1" },
       stderrPath: join(fixture.root, `stderr-${blocks}.log`),
@@ -7341,10 +7341,11 @@ async function gridEnter(entry: GridEntry, c: GridCase, gateway: any, token: str
       const args = entry === "app-id" ? `--resume ${c.id}` : entry === "app-last" ? "-c" : "";
       const stderrPath = join(c.harness, `stderr-${token}.log`);
       writeFileSync(stderrPath, "");
-      let cmd = `${FX_BIN} ${args}`;
+      let cmd = `${shellQuote(FX_BIN)} ${args}`;
       if (limit !== undefined) {
-        cmd = join(c.harness, `limited-${token}.sh`);
-        writeFileSync(cmd, `#!/bin/sh\ntrap '' XFSZ\nulimit -f ${limit}\nexec '${FX_BIN}' ${args}\n`, { mode: 0o700 });
+        const script = join(c.harness, `limited-${token}.sh`);
+        writeFileSync(script, `#!/bin/sh\ntrap '' XFSZ\nulimit -f ${limit}\nexec ${shellQuote(FX_BIN)} ${args}\n`, { mode: 0o700 });
+        cmd = shellQuote(script);
       }
       const paneShowsRestoredPrior = (pane: string) =>
         acceptRestoredPrior &&
