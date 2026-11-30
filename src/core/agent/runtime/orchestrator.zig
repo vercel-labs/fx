@@ -57,6 +57,7 @@ const credential_renewal = @import("credential_renewal.zig");
 const runtime_lifecycle = @import("lifecycle.zig");
 const runtime_prompt_context = @import("prompt_context.zig");
 const runtime_context_state = @import("runtime_context.zig");
+const effort_anchor_state = @import("effort_anchor.zig");
 const compactor = @import("../../compactor/compactor.zig");
 const runtime_text_completion = @import("text_completion.zig");
 const compaction_activity = @import("../../output/compaction_activity.zig");
@@ -5415,6 +5416,29 @@ fn discardCompletionProse(
     completed.completion.provider_state_json = if (selected) |value| value.parts_json else null;
 }
 
+/// A request that resumes the one a previous fx process left unfinished, as
+/// opposed to a turn that continues a yielded one. A resume's prompt is the
+/// resume prompt, so the prompt tells a yielded resume apart.
+fn isResumedRequest(job: QueuedPrompt) bool {
+    return job.recovery_resume != null and (!job.continues_yielded_turn or session_runtime.isResumePrompt(job.prompt));
+}
+
+/// The history this turn's requests send: a resumed request leaves out the
+/// resumes a later one replaced. The projection, the turn's effort decision
+/// and the request's effort anchor all read this one (D106).
+fn sentHistory(job: QueuedPrompt) []const HistoryTurn {
+    return if (isResumedRequest(job)) session_runtime.withoutSupersededResumes(job.history) else job.history;
+}
+
+/// Whether `messages`, the part of the running turn a compaction kept, hold
+/// a step the model already answered.
+fn hasAssistantStep(messages: []const ChatMessage) bool {
+    for (messages) |message| {
+        if (message.role == .assistant) return true;
+    }
+    return false;
+}
+
 /// What a route's stream says binds, as the compactor asks it.
 const RouteBinds = struct {
     provider: agent_stream_provider.Provider,
@@ -7493,8 +7517,8 @@ fn processQueuedPromptInner(
     // projects its history as that turn did, so it is a resumed request when
     // the yielded turn was one. A resume's prompt is the resume prompt, so the
     // prompt tells us which.
-    const resumed_request = job.recovery_resume != null and (!job.continues_yielded_turn or session_runtime.isResumePrompt(job.prompt));
-    const resumed_history = if (resumed_request) session_runtime.withoutSupersededResumes(job.history) else job.history;
+    const resumed_request = isResumedRequest(job);
+    const resumed_history = sentHistory(job);
     if (job.delivery.isContinuation() or resumed_request) {
         try session_runtime.appendSteeringActiveContextHistoryChatMessages(
             arena,
@@ -7535,6 +7559,24 @@ fn processQueuedPromptInner(
             job.images = images;
         }
     }
+    // Every save of the turn carries the effort it asked for and the update
+    // it decided to send, the prompt's first one included, for a model that
+    // takes effort changes as messages (D106). The turn decides once, here,
+    // with the same listed efforts the request writer checks. A recovered
+    // turn keeps what its first attempt saved.
+    if (deps.agent_stream_provider.effortUpdates(job.model)) {
+        const saved = if (job.recovery_checkpoint) |checkpoint| checkpoint.execution else null;
+        if (saved != null and saved.?.turn_effort != null) {
+            finalization.turn_effort = saved.?.turn_effort;
+            finalization.effort_update = saved.?.effort_update;
+        } else {
+            // Against the history this turn's requests send: a resume
+            // leaves out the one it replaces.
+            const decision = try effort_anchor_state.decide(arena, resumed_history, request_capabilities.reasoning_efforts.slice(), config.effort);
+            finalization.turn_effort = config.effort;
+            finalization.effort_update = decision.update;
+        }
+    }
     // Hook context and PostModelSwitch notes reach the model as one fx-own message after the prompt, saved as
     // steering at this boundary so the next request starts with it.
     if (try turnStartContext(arena, prompt_context, turn_hooks.takeSessionNotes(arena))) |text| {
@@ -7567,6 +7609,7 @@ fn processQueuedPromptInner(
         else
             job.prompt,
         .images = job.images,
+        .effort_update = finalization.effort_update,
     };
 
     var stop_state = CommonStopState{};
@@ -8936,7 +8979,7 @@ fn processQueuedPromptLoop(
     for (config.initial_dynamic_tools) |tool| {
         selected_dynamic_tools.appendAssumeCapacity(tool);
     }
-    const current_user_effective = current_user_message;
+    var current_user_effective = current_user_message;
     const initial_pending_image_ids = try arena.alloc(usize, job.images.len);
     for (job.images, 0..) |attachment, index| initial_pending_image_ids[index] = attachment.id;
     if (initial_pending_image_ids.len > 0) {
@@ -9021,6 +9064,13 @@ fn processQueuedPromptLoop(
     );
     finalization.captured_runtime_context = runtime_context.captured;
     debug_trace.logf("context", "runtime context saved_copy={} known_update={}", .{ runtime_context.frozen != null, runtime_context.known_update != null });
+    // Every request names the session's first effort, and a later change
+    // rides as an update before its turn's message (D106).
+    // It reads the history the turn's decision read (`sentHistory`).
+    var effort_anchor: ?types.ReasoningEffort = if (finalization.turn_effort) |asked|
+        (try effort_anchor_state.sessionAnchor(arena, sentHistory(initial_job))) orelse asked
+    else
+        null;
     var step: usize = 0;
     agent_steps_loop: while (agent_steps.allowsStep(config.agent_step_limit, step)) : (step += 1) {
         // Each step is one reply, which the user's Stop hooks judge on its own. A steering or
@@ -9555,6 +9605,21 @@ fn processQueuedPromptLoop(
                     try deps.push_text(deps.ctx, .{ .operational = "\n" });
                 }
             }
+            // The anchor and the saved updates go only to a model that takes
+            // effort changes as messages: a subagent's request can go on on
+            // another model after a wait (`applyContinuedSelection`), and that
+            // model gets its own effort (D106). A resend after a reply cut
+            // while it reasoned names its lower effort itself, so that effort
+            // applies; the next step names the anchor again. So does a
+            // request the recovery module sends again without its updates
+            // after a provider refused them.
+            const takes_effort_updates = deps.agent_stream_provider.effortUpdates(gateway_model);
+            if (effort_anchor) |anchor| if (resend_effort == null and takes_effort_updates and !request_recovery.send.no_effort_updates) {
+                provider_opts = model_capabilities.withEffortUpdates(request_capabilities, provider_opts, anchor);
+            };
+            var sent_effort_labels_buffer: [256]u8 = undefined;
+            var sent_effort_labels: std.Io.Writer = .fixed(&sent_effort_labels_buffer);
+            const sent_effort_updates = model_capabilities.sentEffortUpdates(provider_opts, request_messages, &sent_effort_labels);
             const tool_choice: types.ToolChoice = if (recovery_strategy == .reconcile_tool)
                 .none
             else if (configured_first_tool_choice_pending and vision_mode != .required)
@@ -9770,6 +9835,8 @@ fn processQueuedPromptLoop(
                             else
                                 &.{},
                             .toolbox_menu = try agent.compactionToolboxMenu(arena, compaction_history),
+                            // The effort this compaction's request named.
+                            .reasoning_anchor = if (!takes_effort_updates) null else if (effort_anchor) |*anchor| anchor.label() else null,
                             .fold_every_turn = refold_kept != null,
                         },
                     });
@@ -9833,6 +9900,22 @@ fn processQueuedPromptLoop(
                         trace_count_after_compaction = true;
                         active_compaction_history_tail = compacted_messages.items[1..];
                         compaction_history = next_history;
+                        // The block does not keep the effort the turns it
+                        // replaced had set, so a turn with none of its own
+                        // steps after it decides again against the new
+                        // history (D106). One whose steps the block kept
+                        // keeps the bytes it sent them with, and runs at the
+                        // anchor when its update came from a removed turn,
+                        // which D106 accepts. A changed decision changes the turn's
+                        // saved effort piece, so its next save rewrites the
+                        // open turn whole (`session_adapter.zig`
+                        // streamedPrefix).
+                        if (finalization.turn_effort) |asked| if (!hasAssistantStep(within_turn_suffix.items[compacted_suffix_len..])) {
+                            const decision = try effort_anchor_state.decide(arena, next_history, request_capabilities.reasoning_efforts.slice(), asked);
+                            effort_anchor = decision.anchor;
+                            finalization.effort_update = decision.update;
+                            current_user_effective.effort_update = decision.update;
+                        };
                         if (try runtime_context.restartAfterSummary(arena, overlay_arena, next_history, within_turn_suffix.items[compacted_suffix_len..], current_runtime_context.items)) |restart| {
                             ephemeral_overlay.clearRetainingCapacity();
                             try ephemeral_overlay.appendSlice(overlay_arena, runtime_context.messages());
@@ -10556,6 +10639,36 @@ fn processQueuedPromptLoop(
                         continue;
                     }
                 }
+            };
+
+            // When the model's own provider fails, the AI Gateway sends the
+            // request on to a fallback, and a fallback that takes no effort
+            // update messages refuses the whole request. The recovery module
+            // sends it again at once without them, naming the turn's own
+            // effort; the turn keeps the update it saved, and the next request
+            // sends it again. A send without updates that fails is an
+            // ordinary failure (`tests/tla/recovery/Recovery.tla`
+            // DropsUpdatesOnce).
+            if (response_failure) |failure| if (sent_effort_updates > 0 and failure.kind == .invalid_request and
+                !config.cancel_flag.load(.seq_cst) and
+                gateway_error_format.refusesEffortUpdates(arena, failure.detail orelse ""))
+            {
+                const send = try request_recovery.failed(.{ .kind = .rejected, .updates_refused = true });
+                if (send) |next| if (next.no_effort_updates) {
+                    debug_trace.logf("recovery", "effort updates dropped count={d} efforts={s} model={s} reason=the gateway's fallback refused them (HTTP 400 AI_UnsupportedFunctionalityError); the request goes again once with effort={s}", .{
+                        sent_effort_updates,
+                        sent_effort_labels.buffered(),
+                        gateway_model,
+                        step_effort.label(),
+                    });
+                    stream_result.deinit(arena);
+                    stream_result_set = false;
+                    // A refused request reached no model.
+                    recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
+                    reset_stream_for_next_attempt = true;
+                    continue;
+                };
+                debug_trace.logf("recovery", "effort update refusal kept count={d} reason=the recovery module sends no request without them", .{sent_effort_updates});
             };
 
             // fx refreshed the login after a 401, or took the one another fx
