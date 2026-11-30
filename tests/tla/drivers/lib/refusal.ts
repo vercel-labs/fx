@@ -16,7 +16,7 @@ export function loggingStub(root: string, dir = root): { bin: string; started: s
 }
 
 /// Quotes a path for sh, as shellQuote in context.ts does. This file keeps its own copy, because importing context.ts makes a temp folder.
-function shellQuote(value: string): string {
+export function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 

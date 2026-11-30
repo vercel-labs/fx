@@ -8,6 +8,7 @@ import { expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { shellQuote } from "../../lib/refusal";
 import { Fixture } from "./harness";
 
 function alive(pid: number): boolean {
@@ -30,7 +31,7 @@ test("Fixture.dispose closes the fx acp child whose initialize failed", async ()
     fake,
     [
       "#!/bin/sh",
-      `echo $$ > ${JSON.stringify(pidFile)}`,
+      `echo $$ > ${shellQuote(pidFile)}`,
       "while IFS= read -r line; do",
       `  printf '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"boom"}}\\n'`,
       "done",
