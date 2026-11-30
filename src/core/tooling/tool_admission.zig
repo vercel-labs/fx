@@ -2343,13 +2343,26 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
             else
                 return error.RequestProjectionTooLarge;
             const shell_epoch = shell_snapshot.processOwner().approvalEpoch();
+            const read_disclosure_only = authorization.read_disclosure_required and
+                authorization.approval_intent == .equality_disclosure;
             // A user's PermissionRequest hook answers in place of a person when it can.
             if (permissionRequestVerdictOf(input, arena, call, request_view.label)) |verdict| {
                 const hooked: command_admission.PermissionOutcome = switch (verdict) {
-                    .allow => .{
-                        .decision = .once,
-                        .execution_authority = .{ .file_mutation = authorization },
-                        .human_approval = humanApprovalProvenance(.once, shell_epoch),
+                    .allow => allow: {
+                        // Like a person's Allow once, the hook's allow records only the exact targets.
+                        authorization.approved_once_grants = try exactFileMutationGrants(
+                            arena,
+                            call.name,
+                            authorization.policy_targets,
+                            authorization.grant_offer,
+                            read_disclosure_only,
+                            shell_epoch,
+                        );
+                        break :allow .{
+                            .decision = .once,
+                            .execution_authority = .{ .file_mutation = authorization },
+                            .human_approval = humanApprovalProvenance(.once, shell_epoch),
+                        };
                     },
                     .deny => |reason| .{
                         .decision = .deny,
@@ -2370,8 +2383,6 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
                 else => return err,
             };
             defer response.deinit();
-            const read_disclosure_only = authorization.read_disclosure_required and
-                authorization.approval_intent == .equality_disclosure;
             if (response.decision == .once) {
                 authorization.approved_once_grants = try exactFileMutationGrants(
                     arena,
@@ -8999,6 +9010,77 @@ test "a permission request hook approves a file change prompt" {
         else => return error.TestExpectedEqual,
     };
     try std.testing.expect(authorization.prepared != null);
+}
+
+test "FXC-2336_U1: a PermissionRequest hook allow on a file mutation records only the exact target once grants" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    var editable = try tmp.dir.createFile(
+        io_mod.getIo(),
+        "workspace/editable.txt",
+        .{ .truncate = true },
+    );
+    defer editable.close(io_mod.getIo());
+    try editable.writeStreamingAll(io_mod.getIo(), "before\n");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var recording = RecordingPrompter{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.disabled(),
+    );
+    input.workspace_root = workspace;
+    input.permission_prompter = recording.prompter();
+    var hook = FakePermissionRequestHook{ .verdict = .allow };
+    input.permission_review_turn.?.permission_request_hook = hook.asHook();
+    const edit_target = try std.Io.Dir.path.join(arena, &.{ workspace, "editable.txt" });
+    const arguments_json = try arena.print(
+        "{{\"path\":\"{s}\",\"content\":\"after\\n\"}}",
+        .{edit_target},
+    );
+
+    const outcome = try requestPermissionOutcome(
+        input,
+        arena,
+        .{ .id = "prompt-hook-file-once-grants", .name = "write_file", .arguments_json = arguments_json },
+        .ask,
+        &.{},
+    );
+    try std.testing.expectEqual(@as(usize, 1), hook.calls);
+    try std.testing.expectEqual(@as(usize, 0), recording.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+    const authority = outcome.execution_authority orelse return error.TestExpectedEqual;
+    const authorization = switch (authority) {
+        .file_mutation => |value| value,
+        else => return error.TestExpectedEqual,
+    };
+    const offer = authorization.grant_offer orelse return error.TestExpectedEqual;
+    try std.testing.expect(offer.grants.len > 0);
+    const sibling_path = try std.Io.Dir.path.join(arena, &.{ workspace, "other.txt" });
+    try std.testing.expect(authorization.approved_once_grants.len > 0);
+    try std.testing.expect(permissions.sessionGrantAllowed(authorization.approved_once_grants, "write_file", edit_target));
+    try std.testing.expect(!permissions.sessionGrantAllowed(authorization.approved_once_grants, "write_file", sibling_path));
+    for (authorization.approved_once_grants) |grant| {
+        // Each grant names the file or its own directory, the exact targets a person's Allow once records.
+        var names_exact_target = false;
+        for (authorization.policy_targets.items) |item| {
+            if (std.mem.eql(u8, grant.target_path, authorization.policy_targets.permissionPath(item))) {
+                names_exact_target = true;
+            }
+        }
+        try std.testing.expect(names_exact_target);
+        for (offer.grants) |offer_grant| {
+            try std.testing.expect(!std.mem.eql(u8, offer_grant.target_path, grant.target_path));
+        }
+    }
 }
 
 test "a permission request hook is not asked when no prompt is needed" {
