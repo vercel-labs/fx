@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const Event = enum {
     toggle,
@@ -332,7 +333,12 @@ fn pending_anchor_row(state: State, item_rows: []const ItemRow) ?u32 {
     return resolve_bookmark_row(item_rows, state.anchor_entry_id);
 }
 
+/// Counts row lookups in test builds only, so a test can show that a frame with
+/// a settled anchor does no lookup.
+var resolve_bookmark_row_calls_in_test: usize = 0;
+
 fn resolve_bookmark_row(item_rows: []const ItemRow, entry_id: ?u32) ?u32 {
+    if (builtin.is_test) resolve_bookmark_row_calls_in_test += 1;
     const target = entry_id orelse return null;
     var preceding: ?ItemRow = null;
     var following: ?ItemRow = null;
@@ -541,7 +547,73 @@ test "transcript presentation moves to a pending anchor once and then keeps the 
         .anchor_entry_id = 9,
         .anchor_pending = true,
     };
-    try std.testing.expectEqual(@as(u32, 2), missing.select_visual_offset(40, 4, &[_]ItemRow{}).offset);
+    const still_missing = missing.select_visual_offset(40, 4, &[_]ItemRow{});
+    try std.testing.expectEqual(@as(u32, 2), still_missing.offset);
+    try std.testing.expect(still_missing.state.anchor_pending);
+
+    // A pending anchor without an entry id also leaves the scroll offset alone.
+    const no_id = State{
+        .depth = .full,
+        .scroll_rows = 2,
+        .follow_tail = false,
+        .anchor_entry_id = null,
+        .anchor_pending = true,
+    };
+    const no_id_selected = no_id.select_visual_offset(40, 4, &item_rows);
+    try std.testing.expectEqual(@as(u32, 2), no_id_selected.offset);
+    try std.testing.expect(no_id_selected.state.anchor_pending);
+
+    // A pending bookmark wins over a pending anchor, and the anchor stays pending.
+    const both = State{
+        .depth = .full,
+        .scroll_rows = 0,
+        .follow_tail = false,
+        .anchor_entry_id = 2,
+        .anchor_pending = true,
+        .bookmark_entry_id = 3,
+        .bookmark_pending = true,
+    };
+    const both_selected = both.select_visual_offset(40, 4, &item_rows);
+    try std.testing.expectEqual(@as(u32, 12), both_selected.offset);
+    try std.testing.expect(both_selected.state.anchor_pending);
+    try std.testing.expect(!both_selected.state.bookmark_pending);
+
+    // An anchor below the last full screen clamps to it and follows the tail.
+    const near_end = State{
+        .depth = .full,
+        .scroll_rows = 0,
+        .follow_tail = false,
+        .anchor_entry_id = 3,
+        .anchor_pending = true,
+    };
+    const clamped = near_end.select_visual_offset(14, 4, &item_rows);
+    try std.testing.expectEqual(@as(u32, 10), clamped.offset);
+    try std.testing.expect(!clamped.state.anchor_pending);
+    try std.testing.expect(clamped.state.follow_tail);
+}
+
+test "transcript presentation looks up no anchor row on frames after the anchor settles" {
+    var item_rows: [4096]ItemRow = undefined;
+    for (&item_rows, 0..) |*item, index| item.* = .{ .entry_id = @intCast(index + 1), .row = @intCast(index * 2) };
+
+    const pending = State{
+        .depth = .full,
+        .scroll_rows = 0,
+        .follow_tail = false,
+        .anchor_entry_id = 4096,
+        .anchor_pending = true,
+    };
+    resolve_bookmark_row_calls_in_test = 0;
+    const first = pending.select_visual_offset(8192, 40, &item_rows);
+    try std.testing.expectEqual(@as(usize, 1), resolve_bookmark_row_calls_in_test);
+    try std.testing.expect(!first.state.anchor_pending);
+
+    resolve_bookmark_row_calls_in_test = 0;
+    var state = first.state;
+    for (0..8) |_| {
+        state = state.scroll(.up, 3).select_visual_offset(8192, 40, &item_rows).state;
+    }
+    try std.testing.expectEqual(@as(usize, 0), resolve_bookmark_row_calls_in_test);
 }
 
 test "transcript presentation snapshot round trips all state" {
