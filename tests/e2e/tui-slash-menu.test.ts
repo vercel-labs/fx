@@ -1395,7 +1395,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       };
 
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: workspace,
         env,
         stderrPath,
@@ -1436,7 +1436,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       gateway.stop();
       gateway = startFakeGateway([]);
       session = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume ${sessionIds[0]}`,
+        cmd: `${shellQuote(FX_BIN)} --resume ${sessionIds[0]}`,
         cwd: resumedWorkspace,
         env: {
           ...env,
@@ -1488,7 +1488,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       gateway = startFakeGateway([fakeGatewayFinalText(longAssistantResponse())]);
 
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: workspace,
         env: {
           HOME: home,
@@ -1525,7 +1525,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       gateway.stop();
       gateway = startFakeGateway([]);
       session = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume ${sessionIds[0]}`,
+        cmd: `${shellQuote(FX_BIN)} --resume ${sessionIds[0]}`,
         cwd: workspace,
         env: {
           HOME: home,
@@ -4318,7 +4318,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       creditsReplies = 0;
       gateway = startFakeGateway([], { models, usage });
       session = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume ${sessionIds[0]}`,
+        cmd: `${shellQuote(FX_BIN)} --resume ${sessionIds[0]}`,
         cwd: fixture.workspace,
         stderrPath: fixture.stderrPath,
         env: {

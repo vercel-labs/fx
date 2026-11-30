@@ -5,7 +5,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN } from "../evals/eval-helpers";
+import { shellQuote, FX_BIN } from "../evals/eval-helpers";
 import { startDynamicFakeGateway, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
 import { rotateFxLogin, startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
 import {
@@ -471,7 +471,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
     async () => {
       const { env } = start("fx-tui-usage-agents-", { report: (from) => rows(from) });
       session = await TmuxSession.create({
-        cmd: `${FX_BIN} --instances 2`,
+        cmd: `${shellQuote(FX_BIN)} --instances 2`,
         env: { ...env, AI_GATEWAY_API_KEY: "e2e-usage-key" },
       });
       await session.waitForComposer(TIMEOUT);

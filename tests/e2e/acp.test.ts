@@ -20,7 +20,7 @@ import {
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { FX_BIN, fxChildEnv, HAS_API_KEY, pinnedClientVersions, REPO_ROOT, runFx } from "../evals/eval-helpers";
+import { shellQuote, FX_BIN, fxChildEnv, HAS_API_KEY, pinnedClientVersions, REPO_ROOT, runFx } from "../evals/eval-helpers";
 import {
   AUTO_EXA_SERIALIZED_TOOL_NAMES,
   customProviderGuidanceState,
@@ -1297,7 +1297,7 @@ test("ACP shell output after a yielded call keeps the run card completed", async
   const fixture = createConfiguredProviderFixture(body => {
     const results = body.messages.filter((message: any) => message.role === "tool");
     if (results.length === 0) return configuredToolCompletion(body.model, "shell", { request: {
-      action: "run", yield_time_ms: 1, command: `read _ < "${gate}"; printf LATE_STDOUT`,
+      action: "run", yield_time_ms: 1, command: `read _ < ${shellQuote(gate)}; printf LATE_STDOUT`,
     } }, "call_split");
     if (results.length === 1) {
       const session = JSON.stringify(results[0].content).match(/shell-\d+/)?.[0];
@@ -13911,7 +13911,7 @@ describe("acp: model-independent", () => {
       const root = createIsolatedRoot("fx-acp-stdin-close-shell-");
       const started = join(root.root, "shell-started");
       const gateway = startDynamicFakeGateway((body) => {
-        if (!body.includes('"name":"subagent"')) return fakeShellRun("stdin_close_shell", `touch '${started}'; sleep 30`);
+        if (!body.includes('"name":"subagent"')) return fakeShellRun("stdin_close_shell", `touch ${shellQuote(started)}; sleep 30`);
         if (body.includes("stdin_close_call")) return finalText("ACP_STDIN_CLOSE_PARENT_DONE");
         return fakeGatewayToolCall("stdin_close_call", "subagent", {
           request: { action: "message", agent: "sheller", message: "Run the command." },
@@ -14761,7 +14761,7 @@ describe("acp: model-independent", () => {
         JSON.stringify({ permission: { bash: { "printf *": "ask" } } }),
       );
       const gateway = startFakeGateway([
-        fakeShellRun("approved_command_1", `printf approved > '${marker}'`, {
+        fakeShellRun("approved_command_1", `printf approved > ${shellQuote(marker)}`, {
           timeout_ms: 600_000,
         }),
         finalText("command approval complete"),
@@ -14866,7 +14866,7 @@ describe("acp: model-independent", () => {
         const root = createIsolatedRoot("fx-acp-stdin-close-shell-");
         const started = join(root.root, "shell-started");
         const gateway = startDynamicFakeGateway((body) => {
-          if (!body.includes('"name":"subagent"')) return fakeShellRun("stdin_close_shell", `touch '${started}'; sleep 30`);
+          if (!body.includes('"name":"subagent"')) return fakeShellRun("stdin_close_shell", `touch ${shellQuote(started)}; sleep 30`);
           if (body.includes("stdin_close_call")) return finalText("ACP_STDIN_CLOSE_PARENT_DONE");
           return fakeGatewayToolCall("stdin_close_call", "subagent", {
             request: { action: "message", agent: "sheller", message: "Run the command." },
@@ -14916,8 +14916,8 @@ describe("acp: model-independent", () => {
       const gateway = startDynamicFakeGateway((body) => {
         if (!body.includes('"name":"subagent"')) {
           return body.includes("RUN_COMMAND_ONE")
-            ? fakeShellRun("two_close_shell_one", `touch '${startedOne}'; sleep 30`)
-            : fakeShellRun("two_close_shell_two", `trap '' TERM; touch '${startedTwo}'; sleep 30`);
+            ? fakeShellRun("two_close_shell_one", `touch ${shellQuote(startedOne)}; sleep 30`)
+            : fakeShellRun("two_close_shell_two", `trap '' TERM; touch ${shellQuote(startedTwo)}; sleep 30`);
         }
         if (body.includes("two_close_call_two")) return finalText("ACP_TWO_CLOSE_PARENT_DONE");
         if (body.includes("two_close_call_one")) {
@@ -14963,7 +14963,7 @@ describe("acp: model-independent", () => {
         [
           fakeShellRun(
             "cancelled_review_command",
-            `printf cancelled > ${JSON.stringify(marker)}`,
+            `printf cancelled > ${shellQuote(marker)}`,
             { timeout_ms: 600_000 },
           ),
           finalText("follow-up after ACP review cancellation"),
@@ -15034,8 +15034,8 @@ describe("acp: model-independent", () => {
         const gateway = startDynamicFakeGateway((body) => {
           if (!body.includes('"name":"subagent"')) {
             return body.includes("RUN_COMMAND_ONE")
-              ? fakeShellRun("switch_shell_one", `touch '${startedOne}'; sleep 30`)
-              : fakeShellRun("switch_shell_two", `trap '' TERM; touch '${startedTwo}'; sleep 30`);
+              ? fakeShellRun("switch_shell_one", `touch ${shellQuote(startedOne)}; sleep 30`)
+              : fakeShellRun("switch_shell_two", `trap '' TERM; touch ${shellQuote(startedTwo)}; sleep 30`);
           }
           const text = acpPromptText(body);
           if (text.includes("Prepare a session to load")) return finalText("ACP_SWITCH_PREPARED");
@@ -15811,7 +15811,7 @@ describe.skipIf(!HAS_API_KEY)("acp: model-backed protocol", () => {
       const root = createIsolatedRoot("fx-acp-full-access-");
       const marker = join(root.workspace, "full-access-ran.txt");
       const gateway = startFakeGateway([
-        fakeShellRun("full_access_command", `printf ran > ${JSON.stringify(marker)}`),
+        fakeShellRun("full_access_command", `printf ran > ${shellQuote(marker)}`),
         finalText("full access done"),
       ]);
       try {

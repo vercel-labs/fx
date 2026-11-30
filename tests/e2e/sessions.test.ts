@@ -1769,7 +1769,7 @@ async function startApp(fixture: Fixture, gateway: any, args: string[], waitForC
   const stderrPath = join(fixture.root, "stderr.log");
   writeFileSync(stderrPath, "");
   const session = await TmuxSession.create({
-    cmd: `${FX_BIN} ${args.join(" ")}`.trim(),
+    cmd: `${shellQuote(FX_BIN)} ${args.join(" ")}`.trim(),
     cwd: fixture.workspace,
     env: { ...env(fixture, gateway), NO_COLOR: "1", ...extraEnv },
     stderrPath,
@@ -1988,7 +1988,7 @@ test.skipIf(!tmuxAvailable())("the picker shows a session open in another fx as 
     const contenderStderr = join(fixture.root, "contender-stderr.log");
     writeFileSync(contenderStderr, "");
     contender = await TmuxSession.create({
-      cmd: `${FX_BIN} -r`,
+      cmd: `${shellQuote(FX_BIN)} -r`,
       cwd: fixture.workspace,
       env: { ...env(fixture, gateway), NO_COLOR: "1" },
       stderrPath: contenderStderr,
@@ -2056,7 +2056,7 @@ test.skipIf(!tmuxAvailable())("opening a session from the picker and quitting wi
     const openPicker = async () => {
       writeFileSync(stderrPath, "");
       picker = await TmuxSession.create({
-        cmd: `${FX_BIN} -r`,
+        cmd: `${shellQuote(FX_BIN)} -r`,
         cwd: fixture.workspace,
         env: { ...env(fixture, gateway), NO_COLOR: "1" },
         stderrPath,
@@ -4978,7 +4978,7 @@ test.skipIf(!tmuxAvailable())("fx session lists a compacted session's every turn
       const stderrPath = join(fixture.root, "stderr.log");
       writeFileSync(stderrPath, "");
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: fixture.workspace,
         env: { ...env(fixture, gateway), NO_COLOR: "1" },
         stderrPath,
@@ -5378,7 +5378,7 @@ test.skipIf(!tmuxAvailable())("fx sessions fits a terminal in color, and NO_COLO
   // What `fx sessions` printed in a 60-column terminal with `extra` in its environment, with its escapes.
   const inTerminal = async (extra: Record<string, string | undefined>) => {
     const pane = await TmuxSession.create({
-      cmd: `${FX_BIN} sessions`,
+      cmd: `${shellQuote(FX_BIN)} sessions`,
       cwd: fixture.workspace,
       env: { ...env(fixture, gateway), NO_COLOR: undefined, ...extra },
       width: 60,
@@ -6240,7 +6240,7 @@ test("a parent killed while a named child runs a tool records that work interrup
     if (isChildRequest(body)) {
       childBodies.push(body);
       if (phase === "first") return fakeGatewayFinalText("CHILD_FIRST_DONE");
-      if (phase === "crash") return fakeShellRun("child-crash-shell", `echo $$ > '${started}'; exec sleep 300`);
+      if (phase === "crash") return fakeShellRun("child-crash-shell", `echo $$ > ${shellQuote(started)}; exec sleep 300`);
       return fakeGatewayFinalText("CHILD_AGAIN_DONE");
     }
     if (isReportTurn(body)) return fakeGatewayFinalText(phase === "first" ? "PARENT_FIRST_DONE" : "PARENT_AGAIN_DONE");
@@ -6336,7 +6336,7 @@ test.skipIf(!tmuxAvailable())("the app talks to the user while a child runs, and
   let tui: TmuxSession | undefined;
   try {
     tui = await TmuxSession.create({
-      cmd: JSON.stringify(FX_BIN), cwd: fixture.workspace, isolated: true, remainOnExit: true, stderrPath,
+      cmd: shellQuote(FX_BIN), cwd: fixture.workspace, isolated: true, remainOnExit: true, stderrPath,
       env: {
         ...env(fixture, gateway), NO_COLOR: "1", FX_PERMISSION_MODE: "full-access", FX_MAX_AGENT_STEPS: "5",
         FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
@@ -6428,7 +6428,7 @@ async function appExit(fixture: Fixture, gateway: any, args: string[]) {
   const stderrPath = join(fixture.root, `stderr-${Date.now()}.log`);
   writeFileSync(stderrPath, "");
   const session = await TmuxSession.create({
-    cmd: `${FX_BIN} ${args.join(" ")}`,
+    cmd: `${shellQuote(FX_BIN)} ${args.join(" ")}`,
     cwd: fixture.workspace,
     env: { ...env(fixture, gateway), NO_COLOR: "1" },
     stderrPath,

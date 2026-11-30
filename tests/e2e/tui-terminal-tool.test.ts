@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { shellQuote, FX_BIN, runFx } from "../evals/eval-helpers";
 import { rootSessionIds } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
@@ -67,7 +67,7 @@ function createFixture(prefix: string) {
 async function launch(
   fixture: ReturnType<typeof createFixture>,
   gateway: ReturnType<typeof startFakeGateway>,
-  cmd = FX_BIN,
+  cmd = shellQuote(FX_BIN),
 ) {
   const session = await TmuxSession.create({
     isolated: true,
@@ -382,7 +382,7 @@ test.skipIf(!tmuxAvailable())(
     const row = async (prefix: string) =>
       (await session.capturePaneGrid()).map((line) => line.trimEnd()).find((line) => line.startsWith(prefix));
     await session.waitForText("CHECK_SHELL>", TIMEOUT);
-    await session.sendText(`${FX_BIN} 2>${fixture.stderrPath}`);
+    await session.sendText(`${shellQuote(FX_BIN)} 2>${fixture.stderrPath}`);
     await session.waitForStableComposer(TIMEOUT);
     await session.sendText("Start the script and check on it.");
 
@@ -409,7 +409,7 @@ test.skipIf(!tmuxAvailable())(
     // The resumed row says the same.
     const fxSessionIds = rootSessionIds(fixture.home);
     expect(fxSessionIds).toHaveLength(1);
-    await session.sendText(`clear; ${FX_BIN} --resume ${fxSessionIds[0]} 2>>${fixture.stderrPath}`);
+    await session.sendText(`clear; ${shellQuote(FX_BIN)} --resume ${fxSessionIds[0]} 2>>${fixture.stderrPath}`);
     await session.waitForText("session resumed", TIMEOUT);
     await session.waitForStableComposer(TIMEOUT);
     expect(await row("● Waited for ")).toBe("● Waited for python3 · 2 calls");
@@ -563,7 +563,7 @@ test.skipIf(!tmuxAvailable())(
       fakeGatewayToolCall("shell_stubborn_run", "shell", {
         request: {
           action: "run",
-          command: `printf '%s' "$$" > ${JSON.stringify(pidPath)}; trap '' TERM; while :; do sleep 1; done`,
+          command: `printf '%s' "$$" > ${shellQuote(pidPath)}; trap '' TERM; while :; do sleep 1; done`,
           profile: "clean",
           yield_time_ms: 0,
         },
@@ -626,7 +626,7 @@ test.skipIf(!tmuxAvailable())(
       fakeGatewayToolCall("reused_shell_call", "shell", {
         request: {
           action: "run",
-          command: `printf first > ${JSON.stringify(firstMarker)}; sleep 30`,
+          command: `printf first > ${shellQuote(firstMarker)}; sleep 30`,
           profile: "clean",
           yield_time_ms: 0,
         },
@@ -635,7 +635,7 @@ test.skipIf(!tmuxAvailable())(
       fakeGatewayToolCall("reused_shell_call", "shell", {
         request: {
           action: "run",
-          command: `printf second > ${JSON.stringify(secondMarker)}; sleep 30`,
+          command: `printf second > ${shellQuote(secondMarker)}; sleep 30`,
           profile: "clean",
           yield_time_ms: 0,
         },
@@ -1035,7 +1035,7 @@ test.skipIf(!tmuxAvailable())(
     });
     sessions.push(session);
     await session.waitForText("RESUME_SHELL>", TIMEOUT);
-    await session.sendText(`${FX_BIN} 2>${fixture.stderrPath}`);
+    await session.sendText(`${shellQuote(FX_BIN)} 2>${fixture.stderrPath}`);
     await session.waitForStableComposer(TIMEOUT);
     await session.sendText("Run and observe the session.");
     await session.waitForReplyAndTurnEnd("RESUME_WIDTH_DONE", TIMEOUT);
@@ -1045,7 +1045,7 @@ test.skipIf(!tmuxAvailable())(
     const fxSessionIds = rootSessionIds(fixture.home);
     expect(fxSessionIds).toHaveLength(1);
 
-    await session.sendText(`${FX_BIN} --resume ${fxSessionIds[0]} 2>>${fixture.stderrPath}`);
+    await session.sendText(`${shellQuote(FX_BIN)} --resume ${fxSessionIds[0]} 2>>${fixture.stderrPath}`);
     await session.waitForText("session resumed", TIMEOUT);
     await session.waitForStableComposer(TIMEOUT);
 
@@ -1247,7 +1247,7 @@ test("shell TTY timeout stops a nested interactive shell before its next command
     // process group, so killing only that group leaves it to run `touch`.
     ttyRun(
       "shell_tty_tree_timeout_run",
-      `bash --norc --noprofile -i -c 'printf %s $$ > ${pidFile}; sleep 3; touch ${marker}'`,
+      `bash --norc --noprofile -i -c ${shellQuote(`printf %s $$ > ${shellQuote(pidFile)}; sleep 3; touch ${shellQuote(marker)}`)}`,
       { yield_time_ms: 30_000, timeout_ms: 1_000 },
     ),
     fakeGatewayFinalText("TREE_TIMEOUT_DONE"),
@@ -1308,7 +1308,7 @@ test.skipIf(!tmuxAvailable())(
     const resumed = await launch(
       fixture,
       gateway,
-      `${FX_BIN} --resume last`,
+      `${shellQuote(FX_BIN)} --resume last`,
     );
     await resumed.sendText("Use the earlier managed TTY.");
     await resumed.waitForText("SHELL_TTY_RESUME_OK", TIMEOUT);
@@ -1459,7 +1459,7 @@ test("TTY stop reaches a background job the terminal started", async () => {
   const gateway = startFakeGateway([
     ttyRun(
       "shell_tty_signal_run",
-      `sleep 43.5 & printf '%s' "$!" > ${JSON.stringify(pidFile)}; printf 'BG_READY\\n'; wait`,
+      `sleep 43.5 & printf '%s' "$!" > ${shellQuote(pidFile)}; printf 'BG_READY\\n'; wait`,
       { yield_time_ms: 0 },
     ),
     async (body) => {

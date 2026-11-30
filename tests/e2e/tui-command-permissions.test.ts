@@ -672,7 +672,7 @@ async function launchPermissionResumeHarness(initialResponses: Response[]) {
 
   const initialGateway = startFakeGateway(initialResponses);
   const initialSession = await TmuxSession.create({
-    cmd: FX_BIN,
+    cmd: shellQuote(FX_BIN),
     cwd: root.workspace,
     env: gatewayEnv(root, initialGateway, { FX_PERMISSION_MODE: undefined }),
     stderrPath: initialStderrPath,
@@ -699,7 +699,7 @@ async function launchPermissionResumeHarness(initialResponses: Response[]) {
 
       const gateway = startFakeGateway(responses);
       const session = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume last`,
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, { FX_PERMISSION_MODE: undefined }),
         stderrPath: resumedStderrPath,
@@ -824,7 +824,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "ask",
@@ -901,7 +901,7 @@ describe("effect-aware command permissions", () => {
       ]);
       writeFileSync(stderrPath, "");
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, pickerGateway),
         stderrPath,
@@ -953,7 +953,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "ask",
@@ -992,7 +992,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -1034,7 +1034,7 @@ describe("effect-aware command permissions", () => {
       const settingsBefore = readFileSync(settingsPath, "utf8");
 
       activeSession = await TmuxSession.create({
-        cmd: `${FX_BIN} --ask`,
+        cmd: `${shellQuote(FX_BIN)} --ask`,
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, { FX_PERMISSION_MODE: "yolo" }),
         stderrPath,
@@ -1086,7 +1086,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -1208,7 +1208,7 @@ describe("effect-aware command permissions", () => {
       };
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "auto",
@@ -1263,7 +1263,7 @@ describe("effect-aware command permissions", () => {
       await activeSession.kill();
       activeSession = null;
       activeSession = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume last`,
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "auto",
@@ -1332,7 +1332,7 @@ describe("effect-aware command permissions", () => {
       ]);
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, { FX_PERMISSION_MODE: "auto" }),
         stderrPath,
@@ -1367,7 +1367,7 @@ describe("effect-aware command permissions", () => {
       const command =
         "printf ok && printf '%s' alpha-beta-gamma-delta-epsilon-zeta-eta-theta-iota-kappa-lambda-mu-nu-xi-omicron-pi-rho-sigma-tau-upsilon-phi-chi-psi-omega >/dev/null";
       const workspaceCommand =
-        `printf '%s' ${"absolute-path-prefix-".repeat(7)} ${root.workspace}/file >/dev/null`;
+        `printf '%s' ${"absolute-path-prefix-".repeat(7)} ${shellQuote(`${root.workspace}/file`)} >/dev/null`;
       const gateway = startFakeGateway([
         toolCall(command, {}, "command_summary_width"),
         finalText("COMMAND_SUMMARY_WIDTH_COMPLETE"),
@@ -1376,7 +1376,7 @@ describe("effect-aware command permissions", () => {
       ]);
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "yolo",
@@ -1427,7 +1427,7 @@ describe("effect-aware command permissions", () => {
       );
       const losslessFormat =
         Array.from({ length: losslessRows.length - 1 }, () => "%s\\n").join("") + "%s";
-      const losslessCommand = `printf '${losslessFormat}' ${
+      const losslessCommand = `printf ${shellQuote(losslessFormat)} ${
         losslessRows.map((row) => JSON.stringify(row)).join(" ")
       }`;
       const lossyRows = [
@@ -1441,7 +1441,7 @@ describe("effect-aware command permissions", () => {
         "DIRECT_TRAILING",
       ];
       const lossyFormat = "  %s  \\n\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s   ";
-      const lossyCommand = `printf '${lossyFormat}' ${
+      const lossyCommand = `printf ${shellQuote(lossyFormat)} ${
         lossyRows.map((row) => JSON.stringify(row)).join(" ")
       }`;
       const gateway = startFakeGateway([
@@ -1471,7 +1471,7 @@ describe("effect-aware command permissions", () => {
       };
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -1583,7 +1583,7 @@ describe("effect-aware command permissions", () => {
 
       const resumedGateway = startFakeGateway([]);
       activeSession = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume last`,
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
         cwd: root.workspace,
         env: gatewayEnv(root, resumedGateway),
         stderrPath: resumedStderrPath,
@@ -1646,7 +1646,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, { FX_PERMISSION_MODE: "yolo" }),
         stderrPath,
@@ -1724,7 +1724,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -1800,7 +1800,7 @@ describe("effect-aware command permissions", () => {
       });
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -1928,7 +1928,7 @@ describe("effect-aware command permissions", () => {
     });
 
     activeSession = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: root.workspace,
       env: gatewayEnv(root, gateway, {
         PATH: hostilePath(root),
@@ -2047,7 +2047,7 @@ describe("effect-aware command permissions", () => {
       installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
       const gateway = startDynamicFakeGateway(async () => finalText("nothing to delegate"));
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -2126,7 +2126,7 @@ describe("effect-aware command permissions", () => {
       });
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -2247,7 +2247,7 @@ describe("effect-aware command permissions", () => {
       });
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -2343,7 +2343,7 @@ describe("effect-aware command permissions", () => {
       });
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -2427,7 +2427,7 @@ describe("effect-aware command permissions", () => {
       });
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -2488,7 +2488,7 @@ describe("effect-aware command permissions", () => {
         if (!body.includes(rootPrompt)) return finalText("unexpected request");
         if (!body.includes('"toolCallId":"trace_running_echo"')) {
           return toolCall(
-            `echo '${token}'; while [ ! -e '${gate}' ]; do sleep 0.1; done`,
+            `echo ${shellQuote(token)}; while [ ! -e ${shellQuote(gate)} ]; do sleep 0.1; done`,
             {},
             "trace_running_echo",
           );
@@ -2497,7 +2497,7 @@ describe("effect-aware command permissions", () => {
       });
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -2577,7 +2577,7 @@ describe("effect-aware command permissions", () => {
       });
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -2639,7 +2639,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -2729,7 +2729,7 @@ describe("effect-aware command permissions", () => {
       gateways.push(gateway);
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -2812,7 +2812,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -2905,7 +2905,7 @@ describe("effect-aware command permissions", () => {
       const tmpDir = join(root.root, "tmp-not-yet");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -2985,7 +2985,7 @@ describe("effect-aware command permissions", () => {
       );
       gateways.push(gateway);
       activeSession = await TmuxSession.create({
-        cmd: `${FX_BIN} --effort high`,
+        cmd: `${shellQuote(FX_BIN)} --effort high`,
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           TMPDIR: root.root,
@@ -3067,7 +3067,7 @@ describe("effect-aware command permissions", () => {
       mkdirSync(tmpDir);
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -3117,7 +3117,7 @@ describe("effect-aware command permissions", () => {
       mkdirSync(tmpDir);
       const start = () =>
         TmuxSession.create({
-          cmd: FX_BIN,
+          cmd: shellQuote(FX_BIN),
           cwd: root.workspace,
           env: gatewayEnv(root, gateway, { PATH: hostilePath(root), TMPDIR: tmpDir }),
           stderrPath,
@@ -3191,7 +3191,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -3240,7 +3240,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "auto",
@@ -3336,7 +3336,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "auto",
@@ -3641,7 +3641,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "auto",
@@ -3689,7 +3689,7 @@ describe("effect-aware command permissions", () => {
         { force: true },
       );
       activeSession = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume ${sessionId}`,
+        cmd: `${shellQuote(FX_BIN)} --resume ${sessionId}`,
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, { TMPDIR: root.root }),
         stderrPath,
@@ -3744,7 +3744,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "auto",
@@ -3798,7 +3798,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -3849,7 +3849,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "auto",
@@ -4003,7 +4003,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: undefined,
@@ -4216,7 +4216,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       gateways.push(gateway);
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "ask",
@@ -4314,7 +4314,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       gateways.push(gateway);
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "ask",
@@ -4420,7 +4420,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "ask",
@@ -4464,7 +4464,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "ask",
@@ -4504,7 +4504,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       writeFileSync(foregroundStderr, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: foregroundRoot.workspace,
         env: gatewayEnv(foregroundRoot, foregroundGateway, {
           FX_PERMISSION_MODE: "ask",
@@ -4562,7 +4562,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "ask",
@@ -4787,7 +4787,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       const stderrPath = join(root.root, "stderr.log");
       writeFileSync(stderrPath, "");
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN, cwd: root.workspace,
+        cmd: shellQuote(FX_BIN), cwd: root.workspace,
         env: gatewayEnv(root, gateway, { FX_PERMISSION_MODE: "auto" }),
         stderrPath, width: 120, height: 40,
       });
@@ -5512,7 +5512,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
 
       const gateway = startDynamicFakeGateway(async () => finalText("setup traced"));
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -5629,7 +5629,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     const gateway = startDynamicFakeGateway(async (body) =>
       finalText(currentUserText(body).includes("again") ? "answered after trace" : "answered before trace"));
     activeSession = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: root.workspace,
       env: gatewayEnv(root, gateway, {
         PATH: hostilePath(root),

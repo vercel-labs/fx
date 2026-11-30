@@ -45,6 +45,7 @@ import { constants as osConstants, tmpdir } from "node:os";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
+import { shellQuote } from "../../evals/eval-helpers";
 
 // The sandbox's scripts need GNU find, xargs, dirname and realpath, and bash 4 or later, as the Linux sandbox has them.
 // On a Mac the fake puts Homebrew's copies first, for its own commands only, when Homebrew has them.
@@ -1241,7 +1242,7 @@ async function selfTest(): Promise<number> {
     // First use: the setup command makes the Mac path inside the private root only.
     const setup = await readLines(await post(`/v2/sandboxes/sessions/${session}/cmd`, {
       command: "bash",
-      args: ["-c", `mkdir -p ${mac} && cd ${mac} && git init -q`],
+      args: ["-c", `mkdir -p ${mac} && cd ${shellQuote(mac)} && git init -q`],
       sudo: true,
       wait: true,
       logs: true,

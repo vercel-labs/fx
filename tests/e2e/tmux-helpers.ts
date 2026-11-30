@@ -796,7 +796,7 @@ export class TmuxSession {
     socketName?: string;
   }): Promise<TmuxSession> {
     const {
-      cmd = FX_BIN,
+      cmd = shellQuote(FX_BIN),
       cwd = REPO_ROOT,
       env: requestedEnv = {},
       width = 120,

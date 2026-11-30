@@ -8,7 +8,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  cleanupIsolatedTestHome,
+  shellQuote, cleanupIsolatedTestHome,
   createIsolatedTestHome,
   FX_BIN,
 } from "../evals/eval-helpers";
@@ -146,7 +146,7 @@ describe.skipIf(SKIP)("tui: logical-line deletion", () => {
 
         testHome = createIsolatedTestHome();
         session = await TmuxSession.create({
-          cmd: FX_BIN,
+          cmd: shellQuote(FX_BIN),
           cwd: workDir,
           env: { HOME: testHome },
           stderrPath,
@@ -229,7 +229,7 @@ describe.skipIf(SKIP)("tui: logical-line deletion", () => {
 
         testHome = createIsolatedTestHome();
         session = await TmuxSession.create({
-          cmd: FX_BIN,
+          cmd: shellQuote(FX_BIN),
           cwd: workDir,
           env: { HOME: testHome },
           stderrPath,
@@ -324,7 +324,7 @@ describe.skipIf(SKIP)("tui: backward word deletion", () => {
       const stderrPath = join(testHome, "stderr.log");
       writeFileSync(stderrPath, "");
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: testHome,
         env: { HOME: testHome },
         stderrPath,

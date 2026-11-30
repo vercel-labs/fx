@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFi
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { onlySessionId, sessionDir } from "./saved-sessions";
+import { shellQuote } from "../evals/eval-helpers";
 
 // The shared tmux helper imports eval helpers; do not load repository dotenv files.
 process.env.FX_E2E_DISABLE_DOTENV = "1";
@@ -161,7 +162,7 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
         expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
         await session.kill();
         session = await TmuxSession.create({
-          cmd: `${binary} --resume ${id}`, cwd: built.workspace, env: built.env, width: 200, height: 60, isolated: true,
+          cmd: `${shellQuote(binary)} --resume ${id}`, cwd: built.workspace, env: built.env, width: 200, height: 60, isolated: true,
         });
         await session.waitForComposer(TIMEOUT);
         // The newest cycle's first prompt is far above the screen: read the
@@ -202,7 +203,7 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
         damaged[at] ^= 0x01;
         writeFileSync(log, damaged);
         session = await TmuxSession.create({
-          cmd: `${binary} --resume ${id}`,
+          cmd: `${shellQuote(binary)} --resume ${id}`,
           cwd: built.workspace,
           env: built.env,
           width: 200,

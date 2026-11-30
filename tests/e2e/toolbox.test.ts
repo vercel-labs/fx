@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, runFx } from "../evals/eval-helpers";
+import { shellQuote, cleanupIsolatedTestHome, createIsolatedTestHome, runFx } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
 import { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, startDynamicFakeGateway, startFakeGateway } from "./tmux-helpers";
 import { manyMcpServerName, startManyMcpHttpServers } from "./fixtures/mcp-many";
@@ -599,7 +599,7 @@ describe("toolbox", () => {
         if (!body.includes('"toolCallId":"child_run_shell"')) {
           return fakeGatewayToolCall("child_run_shell", "toolbox", {
             run: "shell",
-            arguments: { action: "run", command: `touch '${marker}'` },
+            arguments: { action: "run", command: `touch ${shellQuote(marker)}` },
           });
         }
         if (!body.includes('"toolCallId":"child_open_skill"')) {

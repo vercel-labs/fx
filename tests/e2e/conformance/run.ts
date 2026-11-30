@@ -1,6 +1,7 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { shellQuote } from "../../evals/eval-helpers";
 
 const protocolVersion = "2026-07-28";
 const runnerVersion = "0.2.0-alpha.10";
@@ -72,7 +73,7 @@ async function runClient(args: string[]): Promise<number> {
       runner,
       "client",
       "--command",
-      `bun ${JSON.stringify(client)}`,
+      `bun ${shellQuote(client)}`,
       ...args,
       "--timeout",
       "30000",

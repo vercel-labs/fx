@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EVAL_MODEL, HAS_API_KEY, runFx } from "../evals/eval-helpers";
+import { shellQuote, EVAL_MODEL, HAS_API_KEY, runFx } from "../evals/eval-helpers";
 import { pngPixelSize, solidPng } from "./fixtures/image-encoding";
 import { sessionDir } from "./saved-sessions";
 import { confirmationReplay, fakeGatewayHeldDecision, fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
@@ -1136,7 +1136,7 @@ describe("filesystem path handling", () => {
               action: "run",
               yield_time_ms: 30_000,
               timeout_ms: 600_000,
-              command: `pwd; printf ${scenario.id} > ${scenario.id}.txt`,
+              command: `pwd; printf ${scenario.id} > ${shellQuote(scenario.id)}.txt`,
               cwd: scenario.cwd,
             } }),
             finalText("external cwd complete"),

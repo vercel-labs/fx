@@ -620,7 +620,7 @@ describe("modern MCP stdio compatibility", () => {
         local: {
           type: "local",
           command: "/bin/sh",
-          args: ["-c", `printf launched > ${marker}`],
+          args: ["-c", `printf launched > ${shellQuote(marker)}`],
           enabled: true,
           required: true,
         },
@@ -2779,7 +2779,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       await expectFixtureProcessesExited(wire);
       const resumedStderrPath = join(root.root, "resumed-stderr.log");
       tui = await TmuxSession.create({
-        cmd: `${JSON.stringify(FX_BIN)} --resume last`,
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
         isolated: true,
         cwd: root.workspace,
         width: 120,
@@ -2834,7 +2834,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     expect(await tui.waitForSessionEnd(10_000)).toBe(true);
 
     const resumedStderrPath = join(root.root, "resumed-stderr.log");
-    tui = await TmuxSession.create({ cmd: `${JSON.stringify(FX_BIN)} --resume last`, isolated: true, cwd: root.workspace, width: 120, height: 32, stderrPath: resumedStderrPath, env });
+    tui = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, isolated: true, cwd: root.workspace, width: 120, height: 32, stderrPath: resumedStderrPath, env });
     await tui.waitForComposer(15_000);
     await tui.waitForText(finalText, 15_000);
     expect(compactRows(await tui.captureFullScrollback())).toEqual(live);
@@ -2933,7 +2933,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         expect(await tui.waitForSessionEnd(10_000)).toBe(true);
 
         const resumedStderrPath = join(root.root, "resumed-stderr.log");
-        tui = await TmuxSession.create({ cmd: `${JSON.stringify(FX_BIN)} --resume last`, isolated: true, cwd: root.workspace, width: 120, height: 32, stderrPath: resumedStderrPath, env });
+        tui = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, isolated: true, cwd: root.workspace, width: 120, height: 32, stderrPath: resumedStderrPath, env });
         await tui.waitForComposer(15_000);
         await tui.waitForText(finalText, 15_000);
         expect(compactRows(await tui.captureFullScrollback())).toEqual(live);
@@ -3010,7 +3010,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         expect(await tui.waitForSessionEnd(10_000)).toBe(true);
 
         const resumedStderrPath = join(root.root, "resumed-stderr.log");
-        tui = await TmuxSession.create({ cmd: `${JSON.stringify(FX_BIN)} --resume last`, isolated: true, cwd: root.workspace, width: 120, height: 32, stderrPath: resumedStderrPath, env });
+        tui = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, isolated: true, cwd: root.workspace, width: 120, height: 32, stderrPath: resumedStderrPath, env });
         await tui.waitForComposer(15_000);
         // A resume shows the call's row as live did, with the server and tool
         // the session recorded.
@@ -3075,7 +3075,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     expect(await tui.waitForSessionEnd(10_000)).toBe(true);
 
     const resumedStderrPath = join(root.root, "resumed-stderr.log");
-    tui = await TmuxSession.create({ cmd: `${JSON.stringify(FX_BIN)} --resume last`, isolated: true, cwd: root.workspace, width: 120, height: 32, stderrPath: resumedStderrPath, env });
+    tui = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, isolated: true, cwd: root.workspace, width: 120, height: 32, stderrPath: resumedStderrPath, env });
     await tui.waitForComposer(15_000);
     await tui.waitForText(finalText, 15_000);
     expect(compactRows(await tui.captureFullScrollback())).toEqual(live);
@@ -5076,7 +5076,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       const wire = readWire(root.wireLogPath);
 
       tui = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume last`,
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
         isolated: true,
         cwd: root.workspace,
         width: 100,
@@ -5617,7 +5617,7 @@ describe("fx mcp call", () => {
     writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify(settings));
     return root;
   };
-  const command = `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hello"}' > out.txt; echo "exit=$?"; wc -c < out.txt | tr -d ' '; tail -c 18 out.txt`;
+  const command = `${shellQuote(FX_BIN)} mcp call ${TOOL_NAME} '{"text":"hello"}' > out.txt; echo "exit=$?"; wc -c < out.txt | tr -d ' '; tail -c 18 out.txt`;
   const toolCalls = (root: FixtureRoot) =>
     existsSync(root.wireLogPath)
       ? readWire(root.wireLogPath).filter((entry) => entry.message.method === "tools/call")
@@ -5729,7 +5729,7 @@ describe("fx mcp call", () => {
     const root = bridgeRoot("bridge-unreviewable");
     // Larger than the 64 KiB of one action field the safety review can see.
     writeFileSync(join(root.workspace, "args.json"), JSON.stringify({ text: "x".repeat(70 * 1024) }));
-    const bigCall = `"${FX_BIN}" mcp call ${TOOL_NAME} "$(cat args.json)" > out.txt 2> err.txt; echo "exit=$?"; cat err.txt`;
+    const bigCall = `${shellQuote(FX_BIN)} mcp call ${TOOL_NAME} "$(cat args.json)" > out.txt 2> err.txt; echo "exit=$?"; cat err.txt`;
     let seen = "";
     gateway = startFakeGateway([
       fakeGatewayToolCall("run_call", "shell", { action: "run", command: bigCall }),
@@ -5779,7 +5779,7 @@ describe("fx mcp call", () => {
     return seen;
   };
   const callTo = (outFile: string, text = "hello") =>
-    `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"${text}"}' > ${outFile} 2> err.txt; echo "exit=$?"; cat err.txt; echo "out=$(wc -c < ${outFile} | tr -d ' ')"`;
+    `${shellQuote(FX_BIN)} mcp call ${TOOL_NAME} '{"text":"${text}"}' > ${shellQuote(outFile)} 2> err.txt; echo "exit=$?"; cat err.txt; echo "out=$(wc -c < ${shellQuote(outFile)} | tr -d ' ')"`;
 
   // ---- a shell command's `fx mcp call` on a tool whose first answer is an input_required round ----
   // The round reaches the session's input responder, as any call's does. Without a terminal there is none, so the
@@ -5818,7 +5818,7 @@ describe("fx mcp call", () => {
         } else {
           tui = await TmuxSession.create({
             isolated: true, cwd: root.workspace, width: 140, height: 40, env, remainOnExit: true,
-            cmd: `${JSON.stringify(FX_BIN)} ask --full-access --no-save ${JSON.stringify("Run the command.")}`,
+            cmd: `${shellQuote(FX_BIN)} ask --full-access --no-save ${JSON.stringify("Run the command.")}`,
           });
         }
         const press = (text: string) => (surface === "TUI" ? tui!.sendKeys(text) : tui!.sendText(text));
@@ -5894,7 +5894,7 @@ describe("fx mcp call", () => {
     const root = bridgeRoot("bridge-usage");
     const seen = await runBridgeCommand(
       root,
-      `"${FX_BIN}" mcp call ${TOOL_NAME} '[1]'; echo "array=$?"; "${FX_BIN}" mcp call ${TOOL_NAME} 'not json'; echo "text=$?"; "${FX_BIN}" mcp call; echo "none=$?"`,
+      `${shellQuote(FX_BIN)} mcp call ${TOOL_NAME} '[1]'; echo "array=$?"; ${shellQuote(FX_BIN)} mcp call ${TOOL_NAME} 'not json'; echo "text=$?"; ${shellQuote(FX_BIN)} mcp call; echo "none=$?"`,
     );
     expect(seen).toContain("array=2");
     expect(seen).toContain("text=2");
@@ -5906,7 +5906,7 @@ describe("fx mcp call", () => {
   test("a ninth call while eight are running exits 4, and it never reaches the server", async () => {
     const root = bridgeRoot("bridge-busy", {}, { mode: "stall_operation", operationTimeoutMs: 15_000 });
     const holders = Array.from({ length: 8 }, (_, index) =>
-      `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hold${index}"}' > /dev/null 2>&1 &`).join(" ");
+      `${shellQuote(FX_BIN)} mcp call ${TOOL_NAME} '{"text":"hold${index}"}' > /dev/null 2>&1 &`).join(" ");
     const seen = await runBridgeCommand(
       root,
       `${holders} sleep 3; ${callTo("out.txt", "ninth")}; kill $(jobs -p) 2>/dev/null; wait 2>/dev/null; true`,
@@ -6044,7 +6044,7 @@ describe("fx mcp call", () => {
   const pageLoop = [
     `cursor=0; n=0; : > all.txt`,
     `while [ -n "$cursor" ]; do`,
-    `  "${FX_BIN}" mcp call ${TOOL_NAME} "{\\"text\\":\\"$cursor\\"}" > page.json 2>/dev/null || { echo "exit=$?"; break; }`,
+    `  ${shellQuote(FX_BIN)} mcp call ${TOOL_NAME} "{\\"text\\":\\"$cursor\\"}" > page.json 2>/dev/null || { echo "exit=$?"; break; }`,
     `  n=$((n+1)); grep -o '"item-[0-9]*"' page.json >> all.txt`,
     `  cursor=$(grep -o '"nextCursor":"[0-9]*"' page.json | grep -o '[0-9][0-9]*')`,
     `done`,
@@ -6065,7 +6065,7 @@ describe("fx mcp call", () => {
 
   test("a command still running after its run call returns is told its fx mcp calls stop, and a later call says why", async () => {
     const root = bridgeRoot("bridge-run-returned");
-    const call = `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hello"}'`;
+    const call = `${shellQuote(FX_BIN)} mcp call ${TOOL_NAME} '{"text":"hello"}'`;
     // The command waits for the file go, which the test creates only after
     // the run call has returned, so the second call runs after that return.
     const command = `${call} > first.json; while [ ! -f go ]; do sleep 0.1; done; ${call} > second.json 2> second.err; echo "second_exit=$?"`;
@@ -6106,7 +6106,7 @@ describe("fx mcp call", () => {
 
   test("a structured result that is only one result string saves as that text", async () => {
     const root = bridgeRoot("bridge-wrapped", {}, { mode: "wrapped_text" });
-    const seen = await runBridgeCommand(root, `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"docs"}' > docs.md; echo "exit=$?"`);
+    const seen = await runBridgeCommand(root, `${shellQuote(FX_BIN)} mcp call ${TOOL_NAME} '{"text":"docs"}' > docs.md; echo "exit=$?"`);
     expect(seen).toContain("exit=0");
     const saved = readFileSync(join(root.workspace, "docs.md"), "utf8");
     expect(saved).toBe("# Page: Overview\n\nwrapped docs\n");
@@ -6116,11 +6116,11 @@ describe("fx mcp call", () => {
   test("list, search, and help describe the agent's tools to a command, and call none", async () => {
     const root = bridgeRoot("bridge-lookups");
     const seen = shellOutput(await runBridgeCommand(root, [
-      `"${FX_BIN}" mcp call list fixture; echo "list=$?"`,
-      `"${FX_BIN}" mcp call search echo text; echo "search=$?"`,
-      `"${FX_BIN}" mcp call help ${TOOL_NAME}; echo "help=$?"`,
-      `"${FX_BIN}" mcp call help mcp_fixture_nope; echo "missing=$?"`,
-      `"${FX_BIN}" mcp call list nope; echo "server=$?"`,
+      `${shellQuote(FX_BIN)} mcp call list fixture; echo "list=$?"`,
+      `${shellQuote(FX_BIN)} mcp call search echo text; echo "search=$?"`,
+      `${shellQuote(FX_BIN)} mcp call help ${TOOL_NAME}; echo "help=$?"`,
+      `${shellQuote(FX_BIN)} mcp call help mcp_fixture_nope; echo "missing=$?"`,
+      `${shellQuote(FX_BIN)} mcp call list nope; echo "server=$?"`,
     ].join("\n")));
     const line = `${TOOL_NAME}\tEcho text through the modern MCP fixture`;
     expect(seen).toContain(`${line}\nlist=0`);
@@ -6150,9 +6150,9 @@ describe("fx mcp call", () => {
   test("list and search name the variable a server needs, not a login", async () => {
     const root = heldRoot("bridge-held-variable", "FX_BRIDGE_NOT_SET_ANYWHERE");
     const seen = shellOutput(await runBridgeCommand(root, [
-      `"${FX_BIN}" mcp call list keyed 2>&1; echo "list=$?"`,
-      `"${FX_BIN}" mcp call search keyed 2>&1; echo "search=$?"`,
-      `"${FX_BIN}" mcp call list fixture 2>&1; echo "other=$?"`,
+      `${shellQuote(FX_BIN)} mcp call list keyed 2>&1; echo "list=$?"`,
+      `${shellQuote(FX_BIN)} mcp call search keyed 2>&1; echo "search=$?"`,
+      `${shellQuote(FX_BIN)} mcp call list fixture 2>&1; echo "other=$?"`,
     ].join("\n")));
     const words = "fx mcp call: MCP server 'keyed' needs FX_BRIDGE_NOT_SET_ANYWHERE set before fx starts.";
     expect(seen).toContain(`${words}\nlist=1`);
@@ -6168,8 +6168,8 @@ describe("fx mcp call", () => {
     // The name is a word the model wrote, so it can hold an escape sequence.
     const seen = shellOutput(await runBridgeCommand(root, [
       `name=$(printf 'mcp_fixture_\\033]0;x\\007nope')`,
-      `"${FX_BIN}" mcp call "$name" '{}' 2>&1; echo "call=$?"`,
-      `"${FX_BIN}" mcp call help "$name" 2>&1; echo "help=$?"`,
+      `${shellQuote(FX_BIN)} mcp call "$name" '{}' 2>&1; echo "call=$?"`,
+      `${shellQuote(FX_BIN)} mcp call help "$name" 2>&1; echo "help=$?"`,
     ].join("\n")));
     const shown = "mcp_fixture_\\x1b]0;x\\x07nope";
     expect(seen).toContain(`fx mcp call: ${shown} did not run. No MCP tool named ${shown} is available to this agent.`);
@@ -6184,8 +6184,8 @@ describe("fx mcp call", () => {
   test("in auto, list, search, and help hide a tool the permission rules deny", async () => {
     const root = bridgeRoot("bridge-lookups-denied", { permission: { bash: { "*": "allow" }, [TOOL_NAME]: "deny" } });
     const seen = shellOutput(await runBridgeCommand(root, [
-      `"${FX_BIN}" mcp call list fixture; echo "list=$?"`,
-      `"${FX_BIN}" mcp call help ${TOOL_NAME}; echo "help=$?"`,
+      `${shellQuote(FX_BIN)} mcp call list fixture; echo "list=$?"`,
+      `${shellQuote(FX_BIN)} mcp call help ${TOOL_NAME}; echo "help=$?"`,
     ].join("\n"), "--auto"));
     expect(seen).not.toContain(`${TOOL_NAME}\t`);
     expect(seen).toContain("list=0");
@@ -6197,8 +6197,8 @@ describe("fx mcp call", () => {
   test("in full access, list and help show a tool the permission rules deny", async () => {
     const root = bridgeRoot("bridge-lookups-denied-full", { permission: { bash: { "*": "allow" }, [TOOL_NAME]: "deny" } });
     const seen = shellOutput(await runBridgeCommand(root, [
-      `"${FX_BIN}" mcp call list fixture; echo "list=$?"`,
-      `"${FX_BIN}" mcp call help ${TOOL_NAME}; echo "help=$?"`,
+      `${shellQuote(FX_BIN)} mcp call list fixture; echo "list=$?"`,
+      `${shellQuote(FX_BIN)} mcp call help ${TOOL_NAME}; echo "help=$?"`,
     ].join("\n")));
     expect(seen).toContain(`${TOOL_NAME}\t`);
     expect(seen).toContain("list=0");
@@ -6279,7 +6279,7 @@ describe("fx mcp call", () => {
       // command's group, and asks the model nothing.
       const resumedStderrPath = join(root.root, "resumed-stderr.log");
       tui = await TmuxSession.create({
-        cmd: `${JSON.stringify(FX_BIN)} --resume last`,
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
         isolated: true,
         cwd: root.workspace,
         width: 140,
@@ -6377,7 +6377,7 @@ describe("fx mcp call", () => {
       // A resume shows the call as it ended, cancelled.
       const resumedStderrPath = join(root.root, "resumed-stderr.log");
       tui = await TmuxSession.create({
-        cmd: `${JSON.stringify(FX_BIN)} --resume last`,
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
         isolated: true,
         cwd: root.workspace,
         width: 140,

@@ -131,7 +131,7 @@ async function launchRecordedSurfaceSession(
   tempDirs.push(root);
 
   const active = await createResizeSession({
-    cmd: FX_BIN,
+    cmd: shellQuote(FX_BIN),
     cwd: workspace,
     env: {
       HOME: home,
@@ -1125,7 +1125,7 @@ async function runLargeSkillResizeAttempt(attempt: number): Promise<string> {
     [
       `cwd=${fixture.workspace}`,
       `HOME=${fixture.home}`,
-      `binary=${FX_BIN}`,
+      `binary=${shellQuote(FX_BIN)}`,
       "tmux_size=120x34",
       "tmux_remain_on_exit=on",
       `minimum_history_lines=${MINIMUM_RESIZE_HISTORY_LINES}`,
@@ -1141,7 +1141,7 @@ async function runLargeSkillResizeAttempt(attempt: number): Promise<string> {
   let s: TmuxSession | null = null;
   try {
     s = await createResizeSession({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: fixture.workspace,
       env: {
         HOME: fixture.home,
@@ -1327,7 +1327,7 @@ async function runRapidSkillResizeAttempt(
     [
       `cwd=${fixture.workspace}`,
       `HOME=${fixture.home}`,
-      `binary=${FX_BIN}`,
+      `binary=${shellQuote(FX_BIN)}`,
       `inter_resize_delay_ms=${delayMs}`,
       "tmux_size=120x34",
       "1. /skills list",
@@ -1342,7 +1342,7 @@ async function runRapidSkillResizeAttempt(
   let s: TmuxSession | null = null;
   try {
     s = await createResizeSession({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: fixture.workspace,
       env: {
         HOME: fixture.home,
@@ -1915,7 +1915,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
         : `RETAIN_OLD_${String(id).padStart(4, "0")} immutable sentinel\n\n`;
       const tail = (id: number) => inertRow(`RETAIN_TAIL_${String(id).padStart(4, "0")}`);
       session = await createResizeSession({
-        cmd: FX_BIN, cwd: workspace, width: 168, height: 75,
+        cmd: shellQuote(FX_BIN), cwd: workspace, width: 168, height: 75,
         isolated: true, remainOnExit: true, minimumHistoryLines: 10_000, stderrPath,
         env: {
           HOME: home, AI_GATEWAY_API_KEY: "synthetic-retention-key",
@@ -2338,7 +2338,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       gateways.push(gateway);
 
       session = await createResizeSession({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: workspace,
         env: {
           HOME: home,
@@ -2418,7 +2418,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       writeFileSync(
         join(root, "commands.txt"),
         [
-          `binary=${FX_BIN}`,
+          `binary=${shellQuote(FX_BIN)}`,
           "tmux_size=120x36",
           "1. submit seed prompt",
           "2. submit effectful command prompt",
@@ -2437,7 +2437,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       ]);
       gateways.push(gateway);
       const active = await createResizeSession({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: workspace,
         env: {
           HOME: home,
@@ -2718,7 +2718,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       ]);
       gateways.push(gateway);
       session = await createResizeSession({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: workspace,
         env: {
           HOME: home,
@@ -2983,7 +2983,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
         [
           `cwd=${workspace}`,
           `HOME=${home}`,
-          `binary=${FX_BIN}`,
+          `binary=${shellQuote(FX_BIN)}`,
           "tmux_size=120x34",
           "1. submit gated assistant request",
           "2. wait for active stream",
@@ -2995,7 +2995,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       );
 
       session = await createResizeSession({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: workspace,
         env: {
           HOME: home,
@@ -3113,7 +3113,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
         [
           `cwd=${workspace}`,
           `HOME=${home}`,
-          `binary=${FX_BIN}`,
+          `binary=${shellQuote(FX_BIN)}`,
           "tmux_size=120x34",
           "1. /permissions auto",
           "2. type / and assert /help selected",
@@ -3125,7 +3125,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       );
 
       session = await createResizeSession({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: workspace,
         env: {
           HOME: home,
@@ -3257,7 +3257,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       tempDirs.push(root);
 
       session = await createResizeSession({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: workspace,
         env: {
           HOME: home,
@@ -3527,7 +3527,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
         [
           `cwd=${workspace}`,
           `HOME=${home}`,
-          `binary=${FX_BIN}`,
+          `binary=${shellQuote(FX_BIN)}`,
           "tmux_size=80x24",
           "resize=40x18",
           "prompt=34 ASCII cells + U+754C + U+1F642",
@@ -3543,7 +3543,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       ]);
       gateways.push(gateway);
       session = await createResizeSession({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: workspace,
         env: {
           HOME: home,
@@ -3757,7 +3757,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       const tapePath = join(root.root, "active-file-approval.fxtape");
       writeFileSync(stderrPath, "");
       session = await createResizeSession({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: {
           HOME: root.home,
@@ -3898,7 +3898,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       const stderrPath = join(root.root, "resize-gated-stderr.txt");
       writeFileSync(stderrPath, "");
       session = await createResizeSession({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: {
           HOME: root.home,
@@ -3984,7 +3984,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       const tracePath = join(root.root, "resize-after-approval-trace.log");
       writeFileSync(stderrPath, "");
       session = await createResizeSession({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: {
           HOME: root.home,
@@ -4810,7 +4810,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       ]);
       gateways.push(gateway);
       session = await createResizeSession({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: workspace,
         env: {
           HOME: home,
@@ -4985,7 +4985,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       ]);
       gateways.push(gateway);
       session = await createResizeSession({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: workspace,
         env: {
           HOME: home,

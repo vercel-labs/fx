@@ -384,10 +384,10 @@ test(
       try {
         const marker = join(trapDir, "marker");
         const trap = join(trapDir, "trap.sh");
-        writeFileSync(trap, `: > '${marker}'\n`);
+        writeFileSync(trap, `: > ${shellQuote(marker)}\n`);
         const zdot = join(trapDir, "zdot");
         mkdirSync(zdot);
-        writeFileSync(join(zdot, ".zshenv"), `: > '${marker}'\n`);
+        writeFileSync(join(zdot, ".zshenv"), `: > ${shellQuote(marker)}\n`);
         await withFixture(
           { rules: [{ command: "echo hi", runner: "remote" }], responses: [fakeShellRun("run_1", "echo hi"), fakeGatewayFinalText("Done.")] },
           async (fixture) => {

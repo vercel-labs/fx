@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { copyFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { FX_BIN, fxChildEnv, REPO_ROOT, runFx } from "../evals/eval-helpers";
+import { shellQuote, FX_BIN, fxChildEnv, REPO_ROOT, runFx } from "../evals/eval-helpers";
 import { completion, neverAnswers, stallsAfterFirstChunk, toolCompletion, createConfiguredProviderFixture as fixture } from "./fixtures/chat-completions";
 import * as messagesFake from "./fixtures/anthropic-messages";
 import * as responsesFake from "./fixtures/responses";
@@ -710,7 +710,7 @@ describe("configured providers", () => {
           : { decision: "clear" });
       }
       if (body.messages.some((message: any) => message.role === "tool")) return completion(body.model, "review finished");
-      return toolCompletion(body.model, "shell", { request: { action: "run", command: `python3 -c 'from pathlib import Path; p=Path(${JSON.stringify(marker)}); p.write_text(p.read_text()+"one\\n")'` } });
+      return toolCompletion(body.model, "shell", { request: { action: "run", command: `python3 -c ${shellQuote(`from pathlib import Path; p=Path(${JSON.stringify(marker)}); p.write_text(p.read_text()+"one\\n")`)}` } });
     });
     try {
       marker = join(f.workspace, "review-effects.txt");

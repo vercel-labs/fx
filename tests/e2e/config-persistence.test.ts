@@ -16,7 +16,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { shellQuote, FX_BIN, runFx } from "../evals/eval-helpers";
 import { savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
 import { readStatusPanel } from "./info-panel";
 import {
@@ -228,7 +228,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
       if (created.code !== 0) throw new Error(created.stdout + created.stderr);
       const id = JSON.parse(created.stdout).session_id;
       for (const [index, override] of [undefined, "local"].entries()) {
-        session = await TmuxSession.create({ cmd: `${JSON.stringify(FX_BIN)} --resume ${JSON.stringify(id)}`, cwd: fixture.workspace, env: { ...env, FX_PROVIDER: override } });
+        session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(id)}`, cwd: fixture.workspace, env: { ...env, FX_PROVIDER: override } });
         await session.waitForComposer(TIMEOUT);
         await session.sendText(`resume check ${index}`);
         await session.waitForPane((pane) => pane.includes("local reply") && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
@@ -258,7 +258,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
       const created = await runFx(["ask", "--json", "remember remote"], { cwd: fixture.workspace, env: { ...env, FX_PROVIDER: "remote" } });
       if (created.code !== 0) throw new Error(created.stdout + created.stderr);
       const id = JSON.parse(created.stdout).session_id;
-      session = await TmuxSession.create({ cmd: `${JSON.stringify(FX_BIN)} --resume ${JSON.stringify(id)}`, cwd: fixture.workspace, env: { ...env, FX_TEST_PROVIDER_TOKEN: undefined } });
+      session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(id)}`, cwd: fixture.workspace, env: { ...env, FX_TEST_PROVIDER_TOKEN: undefined } });
       await session.waitForText("Configured provider authentication is unavailable", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
       await session.sendText("must not send with the startup key");
@@ -1965,7 +1965,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
             stderrPath: stderrAPath,
           }),
           TmuxSession.create({
-            cmd: `${FX_BIN} --add-dir ${launchRoot}`,
+            cmd: `${shellQuote(FX_BIN)} --add-dir ${shellQuote(launchRoot)}`,
             cwd: workspaceRoot,
             env,
             stderrPath: stderrBPath,
@@ -2046,7 +2046,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         });
 
         session = await TmuxSession.create({
-          cmd: `${FX_BIN} --add-dir ${launchRoot}`,
+          cmd: `${shellQuote(FX_BIN)} --add-dir ${shellQuote(launchRoot)}`,
           cwd: workspaceRoot,
           env: {
             ...NO_AUTH,
@@ -2800,7 +2800,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         };
 
         session = await TmuxSession.create({
-          cmd: `${FX_BIN} --add-dir ${sharedRoot}`,
+          cmd: `${shellQuote(FX_BIN)} --add-dir ${shellQuote(sharedRoot)}`,
           cwd: workspaceRoot,
           env,
           stderrPath,

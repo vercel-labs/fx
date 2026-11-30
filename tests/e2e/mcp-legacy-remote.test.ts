@@ -679,7 +679,7 @@ describe("version-scoped legacy MCP remote transports", () => {
   test("Streamable HTTP gives the grace of an unreadable event with no id to the call on its stream alone", async () => {
     streamable = startLegacyStreamableHttpFixture("2025-06-18", { mode: "refused_sse_other_stream" });
     const root = createRoot("refused-sse-two-streams", "http", streamable.url, 300_000);
-    const call = (text: string) => `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"${text}"}' > ${text}.out 2> ${text}.err`;
+    const call = (text: string) => `${shellQuote(FX_BIN)} mcp call ${TOOL_NAME} '{"text":"${text}"}' > ${shellQuote(text)}.out 2> ${shellQuote(text)}.err`;
     const command = [
       `${call("slow")} & slow=$!`,
       `${call("noisy")}; echo "noisy exit=$?"; cat noisy.err`,

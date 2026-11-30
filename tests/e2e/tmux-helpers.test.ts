@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-  buildEvalProcessEnv,
+  shellQuote, buildEvalProcessEnv,
   cleanupIsolatedTestHome,
   createIsolatedTestHome,
   DEFAULT_UNSET_ENV_KEYS,
@@ -199,7 +199,7 @@ tmuxTest("a test that times out does not leave its tmux server or pane process a
       `import { test } from "bun:test";`,
       `import { TmuxSession } from ${JSON.stringify(helperUrl)};`,
       `test("body keeps waiting after its timeout", async () => {`,
-      `  const session = await TmuxSession.create({ cmd: "sleep 60", startupWaitMs: 300, socketName: ${JSON.stringify(socketName)} });`,
+      `  const session = await TmuxSession.create({ cmd: "sleep 60", startupWaitMs: 300, socketName: ${shellQuote(socketName)} });`,
       `  writeFileSync(${JSON.stringify(report)}, JSON.stringify({ name: session.name, pane: session.processPid() }));`,
       `  await session.waitForPane(() => false, 30_000);`,
       `}, 3_000);`,
@@ -653,7 +653,7 @@ tmuxTest("waitForReplyAndTurnEnd waits for the turn's end, not only the reply's 
   const scriptPath = join(root, "pane.sh");
   writeFileSync(scriptPath, [
     "printf 'REPLY_TEXT_DONE\\nGenerating (1s)\\n'",
-    `while [ ! -e '${releasePath}' ]; do sleep 0.05; done`,
+    `while [ ! -e ${shellQuote(releasePath)} ]; do sleep 0.05; done`,
     "clear",
     "printf 'REPLY_TEXT_DONE\\n'",
     "sleep 60",

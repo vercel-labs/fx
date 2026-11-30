@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { shellQuote, FX_BIN, runFx } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -121,7 +121,7 @@ async function runTtyPromptPermissionsCase(
   );
   writeFileSync(stdoutPath, "");
   const gateway = startFakeGateway([
-    fakeShellRun(`${decision}_${outputMode}_call`, `touch ${JSON.stringify(marker)}`, {
+    fakeShellRun(`${decision}_${outputMode}_call`, `touch ${shellQuote(marker)}`, {
       timeout_ms: 600_000,
     }),
     fakeGatewayFinalText(`${decision} ${outputMode} complete`),
@@ -129,7 +129,7 @@ async function runTtyPromptPermissionsCase(
   let session: TmuxSession | null = null;
   try {
     session = await TmuxSession.create({
-      cmd: `${JSON.stringify(FX_BIN)} ask --${outputMode} --prompt-permissions --no-save "Run the exact ${outputMode} fixture." > ${JSON.stringify(stdoutPath)}`,
+      cmd: `${shellQuote(FX_BIN)} ask --${outputMode} --prompt-permissions --no-save "Run the exact ${outputMode} fixture." > ${shellQuote(stdoutPath)}`,
       cwd: root.workspace,
       env: permissionEnv(root.home, gateway),
       remainOnExit: true,
@@ -172,7 +172,7 @@ describe("generic permission typed errors", () => {
       const toolCallId = "permission_denied_text_call";
       const gateway = startFakeGateway([
         fakeGatewayToolCall(toolCallId, "shell", {
-          request: JSON.stringify({ action: "run", command: `touch ${JSON.stringify(marker)}`, timeout_ms: 600_000 }),
+          request: JSON.stringify({ action: "run", command: `touch ${shellQuote(marker)}`, timeout_ms: 600_000 }),
         }),
         fakeGatewayFinalText("permission error observed"),
       ]);
@@ -335,7 +335,7 @@ describe("generic permission typed errors", () => {
             if (index > 0) expect(body).toContain("review_caution");
             return fakeShellRun(
               `auto_call_${index + 1}`,
-              `touch ${JSON.stringify(marker)}`,
+              `touch ${shellQuote(marker)}`,
               { timeout_ms: 600_000 },
             );
           }),
@@ -351,7 +351,7 @@ describe("generic permission typed errors", () => {
       let session: TmuxSession | null = null;
       try {
         session = await TmuxSession.create({
-          cmd: `${JSON.stringify(FX_BIN)} ask --auto --json --prompt-permissions --no-save "Run the advisory caution fixture." > ${JSON.stringify(stdoutPath)}`,
+          cmd: `${shellQuote(FX_BIN)} ask --auto --json --prompt-permissions --no-save "Run the advisory caution fixture." > ${shellQuote(stdoutPath)}`,
           cwd: root.workspace,
           env: permissionEnv(root.home, gateway),
           remainOnExit: true,
@@ -409,7 +409,7 @@ describe("generic permission typed errors", () => {
           JSON.stringify({ permission_mode: "ask", sandbox: "none" }),
         );
         const gateway = startFakeGateway([
-          fakeShellRun("non_tty_call", `touch ${JSON.stringify(marker)}`, {
+          fakeShellRun("non_tty_call", `touch ${shellQuote(marker)}`, {
             timeout_ms: 600_000,
           }),
         ]);

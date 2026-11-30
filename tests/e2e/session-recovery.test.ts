@@ -1007,7 +1007,7 @@ describe("session recovery", () => {
       const fencedBefore = savedFileHashes(fenced);
       const stderrPath = join(fixture.root, "continue.stderr");
       tui = await TmuxSession.create({
-        cmd: `${JSON.stringify(FX_BIN)} --resume last`,
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
         cwd: fixture.workspace, env: gatewayEnv(fixture, gateway), stderrPath,
       });
       await tui.waitForComposer(TIMEOUT);
@@ -1066,7 +1066,7 @@ describe("session recovery", () => {
         for (const [index, args] of [initialArgs, ["--resume", legacy.id], ["-c"]].entries()) {
           const stderrPath = join(fixture.root, `legacy-${index}.stderr`);
           tui = await TmuxSession.create({
-            cmd: [FX_BIN, ...args].map((arg) => JSON.stringify(arg)).join(" "),
+            cmd: [FX_BIN, ...args].map(shellQuote).join(" "),
             cwd: fixture.workspace, env: legacyGatewayEnv(fixture, gateway), stderrPath,
           });
           if (index === 0 && entry !== "--resume id") {
