@@ -3764,16 +3764,26 @@ describe("acp: model-independent", () => {
   test(
     "ACP /compact summarizes history without recording /compact as a turn",
     async () => {
-      const reply = (text: string) => fakeGatewaySse([
+      const reply = (text: string, usage?: { inputTokens: number; outputTokens: number }) => fakeGatewaySse([
         { type: "text-delta", id: "answer_1", delta: text },
-        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        {
+          type: "finish",
+          finishReason: { unified: "stop", raw: "stop" },
+          ...(usage ? { usage: { inputTokens: { total: usage.inputTokens }, outputTokens: { total: usage.outputTokens } } } : {}),
+        },
       ]);
-      // ~30,000 estimated tokens in turn 1: well below the default 80%
-      // auto-compact point of 128,000, so automatic compaction does not fire,
-      // while manual /compact compacts turn 1 and keeps turn 2.
-      const large = "ACP_MANUAL_COMPACT_SOURCE\n" + "historical reference line, not new completed work.\n".repeat(2_400);
       const root = createIsolatedRoot("fx-acp-manual-compact-");
-      const gateway = startFakeGateway([reply(large), reply("Second reply."), reply("ACP_AFTER_MANUAL_COMPACT")], {
+      writeFileSync(join(root.workspace, "notes.txt"), "ACP_MANUAL_COMPACT_FILE_LINE\n".repeat(3_500));
+      // Turn 1 reads a large file (below the default 80% auto-compact point of
+      // 128,000, so automatic compaction does not fire), requiring model notes
+      // when manual /compact runs while keeping turn 2 unchanged.
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("compact_read_ok", "read_file", { path: "notes.txt" }),
+        reply("Read notes.txt."),
+        reply("Second reply."),
+        reply("Condensed notes from reading notes.txt.", { inputTokens: 120, outputTokens: 35 }),
+        reply("ACP_AFTER_MANUAL_COMPACT"),
+      ], {
         models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
       });
       try {
@@ -3782,17 +3792,22 @@ describe("acp: model-independent", () => {
           env: fakeGatewayEnv(root, gateway),
         });
         const sessionId = await startAutoSession(client);
-        expect((await runPrompt(client, "Write the large reply.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect((await runPrompt(client, "Read notes.txt.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
         expect((await runPrompt(client, "Short follow-up.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(3);
 
         const compact = await runPrompt(client, "/compact", TIMEOUT);
         expect(compact.promptResult.error).toBeUndefined();
         expect(compact.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(4);
+        expect(compact.promptResult.result.usage?.inputTokens).toBe(120);
+        expect(compact.promptResult.result.usage?.outputTokens).toBe(35);
 
         expect((await runPrompt(client, "Continue after compact.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
-        expect(gateway.requests).toHaveLength(3);
-        expect(gateway.requests[2]!.body).toContain("compacted_conversation");
-        expect(gateway.requests[2]!.body).not.toContain("\"/compact\"");
+        expect(gateway.requests).toHaveLength(5);
+        expect(gateway.requests[4]!.body).toContain("compacted_conversation");
+        expect(gateway.requests[4]!.body).toContain("Short follow-up.");
+        expect(gateway.requests[4]!.body).not.toContain("\"/compact\"");
         await client.close();
 
         // Reloading the session replays saved turns without any /compact turn.
@@ -3820,7 +3835,7 @@ describe("acp: model-independent", () => {
           }
         }
         expect(replayedUserTexts).toEqual([
-          "Write the large reply.",
+          "Read notes.txt.",
           "Short follow-up.",
           "Continue after compact.",
         ]);
@@ -3943,7 +3958,8 @@ describe("acp: model-independent", () => {
         // Add a second turn so turn 1 (with its large read_file tool call) is compacted.
         expect((await runPrompt(client, "Keep going.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
 
-        // Now run /compact; once the summary model request hits the gateway, cancel it.
+        // Now run /compact; once the summary model request hits the gateway,
+        // verify steering is rejected promptly, then cancel the compaction.
         client.send({
           jsonrpc: "2.0",
           id: 32,
@@ -3951,6 +3967,20 @@ describe("acp: model-independent", () => {
           params: { sessionId, prompt: [{ type: "text", text: "/compact" }] },
         });
         await compactArrived.promise;
+        client.send({
+          jsonrpc: "2.0",
+          id: 34,
+          method: "session/prompt",
+          params: {
+            sessionId,
+            prompt: [{ type: "text", text: "Steer during compact" }],
+            _meta: { fx: { steer: true } },
+          },
+        });
+        const steerDuringCompact = await readUntilResponses(client, [34], TIMEOUT);
+        expect(steerDuringCompact.responses.get(34)?.error?.code).toBe(-32600);
+        expect(steerDuringCompact.responses.get(34)?.error?.message).toBe("Prompt already in progress");
+
         client.send({ jsonrpc: "2.0", id: 33, method: "session/cancel", params: { sessionId } });
         const cancelDone = await readUntilResponses(client, [32, 33], TIMEOUT);
         releaseCompact.resolve();
@@ -3964,6 +3994,7 @@ describe("acp: model-independent", () => {
           .map((message) => message.params.update.content?.text ?? "")
           .join("");
         expect(followUpText).toContain("Post-cancel follow-up.");
+        expect(gateway.requests.at(-1)!.body).toContain("Read big.txt successfully.");
         expect(gateway.requests.at(-1)!.body).not.toContain("compacted_conversation");
         expect(client.stderr).toBe("");
       } finally {

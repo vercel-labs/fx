@@ -1580,6 +1580,20 @@ fn withdrawUnusedV2Input(session: *server.ActiveSessionState, maybe_id: ?u64) vo
     };
 }
 
+pub fn isManualCompactParams(
+    state: *const server.ServerState,
+    session: *const server.ActiveSessionState,
+    alloc: Allocator,
+    params_raw: ?[]const u8,
+) bool {
+    if (comptime host_target.is_wasm) return false;
+    if (state.cfg.minimalKernel() or session.journal != null) return false;
+    const raw = params_raw orelse return false;
+    var parsed = parsePromptInputWithFirstImageId(alloc, raw, 1, null) catch return false;
+    defer parsed.deinit(alloc);
+    return isManualCompactPrompt(state, session, &parsed);
+}
+
 fn isManualCompactPrompt(
     state: *const server.ServerState,
     session: *const server.ActiveSessionState,
@@ -1643,7 +1657,10 @@ fn handleManualCompact(
     var hook_bridge: libfx_hooks.Bridge = undefined;
     if (session.observer_hooks) |hook_config| {
         hook_bridge.init(alloc, &state.writer, session.session_id, prompt_input.turn_id, hook_config);
-        if (hook_bridge.enabled) ctx.observer = &hook_bridge.observer;
+        if (hook_bridge.enabled) {
+            ctx.observer = &hook_bridge.observer;
+            ctx.observer.?.beginTurn("/compact", false);
+        }
     }
     var observer_outcome: observation.TurnOutcome = .failed;
     defer if (ctx.observer) |observer| observer.endTurn(
@@ -1702,6 +1719,9 @@ fn handleManualCompact(
     };
     defer summary_model.deinit();
 
+    if (comptime !host_target.is_wasm) {
+        if (state.hooksRuntime()) |hooks_runtime| hooks_runtime.refresh();
+    }
     var user_hooks = runtime_user_hooks.TurnHooks.init(.{
         .view = state.lifecycle_view,
         .scope = .{
@@ -1727,6 +1747,7 @@ fn handleManualCompact(
         } };
     }
 
+    if (acpCacheWarmer(state, session)) |warmer| warmer.disarm("manual_compaction");
     const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, history);
     const toolbox_menu = try session.session_rt.agent.compactionToolboxMenu(arena, history);
     // The summary works in `c_allocator` under the arena, which frees as the
@@ -1757,6 +1778,8 @@ fn handleManualCompact(
     };
     if (result) |*outcome| {
         defer outcome.deinit();
+        // The compaction already committed; run PostCompact even if cancel raced with publication.
+        user_hooks.cancel = null;
         user_hooks.postCompact(arena, "manual", outcome.cut.turns, outcome.model_text.len);
         session.context_used.store(0, .release);
         observer_outcome = .completed;
