@@ -50,7 +50,6 @@ const agent_run_flags = @import("agent_run_flags.zig");
 const flag_placement = @import("flag_placement.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
-const served_model = @import("../config/served_model.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const token_pass_check = @import("../app/token_pass_check.zig");
@@ -1169,7 +1168,6 @@ const AskContext = struct {
                 restored.permission_state orelse .{},
             );
             updateStaleShellHandles(self, restored.history);
-            try primeServedModelNotices(self, restored.history);
             if (restored.preferences) |preferences| {
                 self.v2_preferences = preferences;
                 restored.preferences = null;
@@ -4295,30 +4293,6 @@ fn noteServedModel(ctx: *AskContext, served: ?[]const u8) !void {
     const kept: ?[]u8 = if (served) |name| try ctx.alloc.dupe(u8, name) else null;
     if (ctx.served_model) |old| ctx.alloc.free(old);
     ctx.served_model = kept;
-}
-
-/// Marks the served-model notices a resumed session already showed, from the
-/// model calls it saved, so the resumed request does not repeat them.
-fn primeServedModelNotices(ctx: *AskContext, history: []const types.HistoryTurn) !void {
-    for (history) |turn| switch (turn) {
-        .assistant => |entry| try primeExecutionCalls(ctx, entry.execution, entry.saved_execution),
-        .interrupted => |entry| try primeExecutionCalls(ctx, entry.execution, entry.saved_execution),
-        .compacted_summary => {},
-    };
-}
-
-fn primeExecutionCalls(ctx: *AskContext, execution: types.ExecutionMemory, saved: ?types.ExecutionMemory) !void {
-    try primeModelCalls(ctx, execution.model_calls);
-    if (saved) |whole| try primeModelCalls(ctx, whole.model_calls);
-}
-
-fn primeModelCalls(ctx: *AskContext, calls: []const types.ModelCallRecord) !void {
-    for (calls) |call| {
-        const served = call.served_model orelse continue;
-        const text = try served_model.notice(ctx.alloc, call.model, served);
-        defer ctx.alloc.free(text);
-        _ = try ctx.session.claimContextNotice(ctx.alloc, text);
-    }
 }
 
 fn pushSessionNotice(raw_ctx: *anyopaque, _: []const u8, text: []const u8) !void {
