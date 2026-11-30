@@ -313,7 +313,6 @@ test {
     _ = @import("core/mcp/json_schema_pattern.zig");
     _ = @import("core/mcp/json_schema_unicode_letter.zig");
     _ = @import("core/mcp/mcp_contract.zig");
-    _ = @import("core/mcp/mcp_json.zig");
     _ = @import("core/mcp/mrtr.zig");
     _ = @import("core/mcp/project_config.zig");
     _ = @import("core/mcp/selected_schema.zig");
