@@ -1114,7 +1114,7 @@ const App = struct {
     pub fn takeUpgradeRelaunchRequest(
         self: *App,
     ) ?auto_upgrade.RelaunchRequest {
-        return self.upgrader.takeRelaunchRequest();
+        return UpgradeAppRuntime.takeRelaunchForExit(self);
     }
 
     /// Native interactive exit. Runs only the work whose effects outlive the
