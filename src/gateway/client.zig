@@ -10,6 +10,7 @@ const local_address = @import("../core/shared/local_address.zig");
 const http_pool = @import("../core/shared/http_pool.zig");
 const input_loop_guard = @import("../core/shared/input_loop_guard.zig");
 const io_mod = @import("../core/shared/io.zig");
+const ipv6_loopback = @import("../core/shared/ipv6_loopback.zig");
 const select_watch = @import("../core/shared/select_watch.zig");
 const mem_utils = @import("../core/shared/mem_utils.zig");
 const types = @import("../core/shared/types.zig");
@@ -1454,7 +1455,7 @@ const RequestOpenOperation = struct {
             self.reused = opened.reused;
             return opened.request;
         }
-        return self.client.request(self.method, self.uri, self.options);
+        return ipv6_loopback.request(self.client, self.method, self.uri, self.options);
     }
 };
 
@@ -3060,7 +3061,7 @@ pub fn fetchOnOpenJobWithResponseHeaders(
 /// a body read that fails. Redirects are not followed, as in `fetchWholeBodyOnOpenJob`.
 pub fn fetchWithClient(client: *std.http.Client, options: std.http.Client.FetchOptions) !std.http.Client.FetchResult {
     std.debug.assert(options.redirect_behavior == .unhandled);
-    var req = try client.request(fetchMethod(options), try fetchUri(options), fetchRequestOptions(options));
+    var req = try ipv6_loopback.request(client, fetchMethod(options), try fetchUri(options), fetchRequestOptions(options));
     defer req.deinit();
     return fetchOnRequest(&req, options, false);
 }
@@ -11768,6 +11769,38 @@ test "fetchWholeBodyOnOpenJob keeps the status of an error answer whose body is 
 test "fetchWholeBodyOnOpenJob accepts a complete chunked answer whose Content-Length is wrong" {
     const result = try fetchOneLoopbackAnswer("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nContent-Length: 4096\r\nConnection: close\r\n\r\nb\r\n{\"data\":[]}\r\n0\r\n\r\n");
     try std.testing.expectEqual(std.http.Status.ok, result.status);
+}
+
+test "a fetch on an open job and one on the caller's own client reach a server on [::1]" {
+    const alloc = std.testing.allocator;
+    const answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}";
+    for ([_]bool{ true, false }) |on_open_job| {
+        var server = try raw_answer_testing.AnswerServer.startIpv6Loopback(alloc, answer);
+        const url = server.url(alloc, "/v1/models") catch |err| {
+            server.abandon();
+            return err;
+        };
+        defer alloc.free(url);
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        const options: std.http.Client.FetchOptions = .{
+            .location = .{ .url = url },
+            .method = .GET,
+            .headers = .{ .accept_encoding = .omit },
+            .redirect_behavior = .unhandled,
+            .response_writer = &out.writer,
+        };
+        var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+        defer client.deinit();
+        const result = (if (on_open_job) fetchWholeBodyOnOpenJob(options) else fetchWithClient(&client, options)) catch |err| {
+            server.abandon();
+            return err;
+        };
+        try server.finish();
+        try std.testing.expect(std.mem.startsWith(u8, url, "http://[::1]:"));
+        try std.testing.expectEqual(std.http.Status.ok, result.status);
+        try std.testing.expectEqualStrings("{\"data\":[]}", out.written());
+    }
 }
 
 fn fetchZstdLoopbackAnswer(alloc: std.mem.Allocator, answer: []const u8, out: *std.Io.Writer.Allocating) !std.http.Client.FetchResult {

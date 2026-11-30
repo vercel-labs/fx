@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("debug_trace.zig");
 const io_mod = @import("io.zig");
+const ipv6_loopback = @import("ipv6_loopback.zig");
 const local_address = @import("local_address.zig");
 
 /// Long-lived HTTP client wrapper that keeps std's ConnectionPool alive
@@ -128,13 +129,12 @@ pub const HttpPool = struct {
             };
         }
         var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-        const host = std.Io.net.HostName.fromUri(uri, &host_buf) catch return;
-        const port: u16 = uri.port orelse defaultPort(protocol);
+        const to = ipv6_loopback.poolCriteria(uri, &host_buf) orelse return;
         const started = io_mod.milliTimestamp();
         const conn = conn: {
             self.setup_lock.lockSharedUncancelable(io);
             defer self.setup_lock.unlockShared(io);
-            break :conn self.client.connect(host, port, protocol) catch |err| {
+            break :conn self.client.connect(to.host, to.port, to.protocol) catch |err| {
                 debug_trace.logf("gateway", "pool_warm result=error err={s}", .{@errorName(err)});
                 return;
             };
@@ -211,7 +211,7 @@ pub const HttpPool = struct {
         var pooled_options = options;
         const idle = if (options.connection == null) self.takeIdleConnection(uri) else null;
         if (idle) |connection| pooled_options.connection = connection;
-        const request = self.client.request(method, uri, pooled_options) catch |err| {
+        const request = ipv6_loopback.request(&self.client, method, uri, pooled_options) catch |err| {
             if (idle) |connection| self.client.connection_pool.release(connection, io);
             return err;
         };
@@ -224,7 +224,7 @@ pub const HttpPool = struct {
     /// network change, can never answer again, so it is closed instead.
     fn takeIdleConnection(self: *HttpPool, uri: std.Uri) ?*std.http.Client.Connection {
         var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-        const criteria = originCriteria(uri, &host_buf) orelse return null;
+        const criteria = ipv6_loopback.poolCriteria(uri, &host_buf) orelse return null;
         const proxy = switch (criteria.protocol) {
             .plain => self.client.http_proxy,
             .tls => self.client.https_proxy,
@@ -294,7 +294,7 @@ pub const HttpPool = struct {
         const io = io_mod.getIo();
         const uri = std.Uri.parse(url) catch return 0;
         var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-        const criteria = originCriteria(uri, &host_buf) orelse return 0;
+        const criteria = ipv6_loopback.poolCriteria(uri, &host_buf) orelse return 0;
         var closed: usize = 0;
         while (true) {
             // A cancelled drain stops early and leaves the cancellation pending.
@@ -308,26 +308,6 @@ pub const HttpPool = struct {
             closed += 1;
         }
         return closed;
-    }
-
-    fn originCriteria(
-        uri: std.Uri,
-        host_buf: *[std.Io.net.HostName.max_len]u8,
-    ) ?std.http.Client.ConnectionPool.Criteria {
-        const protocol = std.http.Client.Protocol.fromUri(uri) orelse return null;
-        const host = std.Io.net.HostName.fromUri(uri, host_buf) catch return null;
-        return .{
-            .host = host,
-            .port = uri.port orelse defaultPort(protocol),
-            .protocol = protocol,
-        };
-    }
-
-    fn defaultPort(protocol: std.http.Client.Protocol) u16 {
-        return switch (protocol) {
-            .plain => 80,
-            .tls => 443,
-        };
     }
 };
 
@@ -435,6 +415,33 @@ test "openRequest reports a reused idle connection and returns it to the pool" {
     try std.testing.expectEqual(@as(usize, 1), pool.closeIdleConnections(url));
     try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
     try std.testing.expectEqual(@as(usize, 0), pool.closeIdleConnections("not a url"));
+}
+
+test "plain http to [::1] opens on the IPv6 loopback, and its idle connection is warmed, reused and drained like any other" {
+    const zio = io_mod.getIo();
+    var server = try @import("testing_listener.zig").listenIpv6Loopback(zio);
+    defer server.deinit(zio);
+    const url = try std.testing.allocator.print("http://[::1]:{d}/v1/chat/completions", .{server.socket.address.getPort()});
+    defer std.testing.allocator.free(url);
+    const uri = try std.Uri.parse(url);
+
+    var pool = HttpPool.init(std.testing.allocator);
+    defer _ = pool.deinit();
+
+    // The listen backlog completes the connect without any server accept.
+    var first = try pool.openRequest(.POST, uri, .{});
+    try std.testing.expect(!first.reused);
+    first.request.deinit();
+    try std.testing.expectEqual(@as(usize, 1), pool.freeConnectionCount());
+
+    var second = try pool.openRequest(.POST, uri, .{});
+    try std.testing.expect(second.reused);
+    second.request.deinit();
+    try std.testing.expectEqual(@as(usize, 1), pool.closeIdleConnections(url));
+    try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
+
+    pool.warm(url);
+    try std.testing.expectEqual(@as(usize, 1), pool.freeConnectionCount());
 }
 
 test "drain evicts a real parked connection past the TTL" {
