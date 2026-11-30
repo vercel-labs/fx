@@ -190,14 +190,16 @@ def imports_text(files: dict[str, int]) -> str:
 _IMPORT_LINE = re.compile(r'^    _ = @import\("([^"]+)"\);$', re.MULTILINE)
 
 
-_ANY_IMPORT = re.compile(r'@import\(')
+# Zig allows space, a line break too, between @import and its bracket.
+_ANY_IMPORT = re.compile(r'@import\s*\(')
 
 
-def imports_problems(src: pathlib.Path = SRC) -> list[str]:
+def imports_problems(src: pathlib.Path = SRC, files: dict[str, int] | None = None) -> list[str]:
     """Lists what is wrong with src/unit_test_files.zig: an import that is not
     one of its list lines, or a listed file that is gone or has no named tests.
     The module boundary checks skip this file, so it may import only files
-    with tests of their own."""
+    with tests of their own. `files` is `test_files(src)` when the caller has
+    it already."""
     path = src / IMPORTS_FILE
     if not path.is_file():
         return [f"src/{IMPORTS_FILE} is missing"]
@@ -207,7 +209,7 @@ def imports_problems(src: pathlib.Path = SRC) -> list[str]:
     found = []
     if len(_ANY_IMPORT.findall(text)) != len(listed):
         found.append(f"src/{IMPORTS_FILE} has an import outside its list: {fix}")
-    test_paths = {f"{namespace}.zig" for namespace in test_files(src)}
+    test_paths = {f"{namespace}.zig" for namespace in (test_files(src) if files is None else files)}
     for name in listed:
         if not (src / name).is_file():
             found.append(f"src/{IMPORTS_FILE} imports src/{name}, which is gone: {fix}")
@@ -224,7 +226,7 @@ def main(argv: list[str]) -> int:
     if len(argv) == 3 and argv[1] == "check":
         names = test_names()
         files = {namespace: len(found) for namespace, found in names.items()}
-        found = imports_problems() + problems(files, int(argv[2]), names)
+        found = imports_problems(SRC, files) + problems(files, int(argv[2]), names)
         for line in found:
             print(line, file=sys.stderr)
         return 1 if found else 0
