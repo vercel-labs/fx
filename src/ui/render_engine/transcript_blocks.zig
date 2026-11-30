@@ -11,6 +11,7 @@ const assistant_wrap = @import("assistant_wrap.zig");
 const assistant_pacer = @import("../assistant/pacer.zig");
 const transcript_measure = @import("transcript_measure.zig");
 const user_message_card = @import("../assistant/user_message_card.zig");
+const question_resolution = @import("question_resolution.zig");
 const input_visual_layout = @import("../input/visual_layout.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
@@ -64,6 +65,9 @@ pub const ToolDetailRecord = struct {
     command_display: ?[]u8 = null,
     command_action_label: ?[]u8 = null,
     result: ?[]u8 = null,
+    /// The notice lines of a shell run's result, joined by newlines, as the person sees them
+    /// (`ToolResultMemory.notice`). Only the call's own end sets it.
+    notice: ?[]u8 = null,
     result_handle: ?[]u8 = null,
     command_artifact_handle: ?[]u8 = null,
     command_output_replay: ?types.CommandOutputReplay = null,
@@ -80,6 +84,41 @@ pub const ToolDetailRecord = struct {
     /// (src/core/subagent/reports.zig, Row), not a call main made. Its call
     /// has no id, so only this mark tells the two apart.
     subagent_report: bool = false,
+    /// Whether the call, a shell check, found its session's command ended,
+    /// which its status (`Observed`) does not say when the command passed
+    /// (`checkFoundCommandEnded` in src/core/agent/runtime/tool_presentation.zig).
+    check_found_command_ended: bool = false,
+    /// The file a read, edit, or write read or changed, as core resolved it
+    /// with symlinks followed, the same for every way the call named the
+    /// file: live, from the terminal event; on resume, the path its saved
+    /// result names. It is absolute when the transcript knows the folder a
+    /// relative one is in, and relative when the call may have run in another
+    /// workspace (`TranscriptRuntime.saved_calls_root`). Only the compact rows
+    /// read it: to join a file's changes, and to link to the file, which
+    /// they do only from an absolute path.
+    resolved_path: ?[]u8 = null,
+    /// A `subagent` message that made a new subagent, as its host said
+    /// live and its session saved (D101).
+    subagent_started: bool = false,
+    /// What the saved call a `read_tool_result` call reopened did, as core
+    /// read it from the record live and its session saved (D105). Owned.
+    opened_record: ?types.OpenedRecord = null,
+    /// Where an admitted shell command ran, from admission's placement
+    /// (`ToolLifecycleEvent.authoritative_started.command_placement` and
+    /// `ToolResultMemory.command_placement`). Null for any other call or a
+    /// row restored from a saved session (R3.5).
+    command_placement: ?types.CommandPlacement = null,
+    /// The MCP server a call's tool is on and the tool's own name, as core
+    /// knew them when the call started or the session recorded them
+    /// (`types.McpToolName`); null for any other call, or one core could not
+    /// name. Only the compact rows read them.
+    mcp_server: ?[]u8 = null,
+    mcp_tool: ?[]u8 = null,
+    failure_reason: ?[]u8 = null,
+    command_session_id: ?[]u8 = null,
+    stopped_question: bool = false,
+    toolbox_opened_skill: bool = false,
+    invalid_field_count: u16 = 0,
 
     pub fn isCapturedCommand(self: ToolDetailRecord) bool {
         // Hand-built details and restored records may predate the explicit
@@ -93,12 +132,19 @@ pub const ToolDetailRecord = struct {
         if (self.command_display) |value| alloc.free(value);
         if (self.command_action_label) |value| alloc.free(value);
         if (self.result) |value| alloc.free(value);
+        if (self.notice) |value| alloc.free(value);
         if (self.result_handle) |value| alloc.free(value);
         if (self.command_artifact_handle) |value| alloc.free(value);
         if (self.command_output_replay) |replay| {
             types.freeCommandOutputReplay(alloc, replay);
         }
+        if (self.resolved_path) |value| alloc.free(value);
         if (self.lifecycle_id) |id| alloc.free(@constCast(id.call_id));
+        if (self.mcp_server) |value| alloc.free(value);
+        if (self.mcp_tool) |value| alloc.free(value);
+        types.freeOpenedRecord(alloc, self.opened_record);
+        if (self.failure_reason) |value| alloc.free(value);
+        if (self.command_session_id) |value| alloc.free(value);
         self.* = undefined;
     }
 };
@@ -239,6 +285,7 @@ fn blockKindForEntry(entry: TranscriptEntry) TranscriptBlockKind {
         .assistant_table => .assistant_table,
         .assistant_code_block => .assistant_code_block,
         .assistant_thematic_rule => .assistant_thematic_rule,
+        .question_answers => .unknown_raw,
     };
 }
 
@@ -256,6 +303,7 @@ pub fn entryClassForEntry(entry: TranscriptEntry) TranscriptEntryClass {
         .assistant_table => .assistant_table,
         .assistant_code_block => .assistant_code_block,
         .assistant_thematic_rule => .assistant_thematic_rule,
+        .question_answers => .unknown_raw,
         .semantic_notice => |notice| switch (notice.tone) {
             .information, .success, .warning, .neutral => if (std.ascii.eqlIgnoreCase(notice.topic, "context"))
                 .context_notice
@@ -308,6 +356,14 @@ pub const EntryRenderAction = union(enum) {
 
 pub const default_block_gap_policy: BlockGapPolicy = .{};
 
+pub const TurnRecap = union(enum) {
+    /// A turn summary made without `appendTurnSummaryEntry` has no stored
+    /// recap, so projection computes it from the entries before it.
+    uncomputed,
+    empty,
+    text: []const u8,
+};
+
 pub const TranscriptEntry = union(enum) {
     /// Banners, command-output summaries, system notices, spinners:
     /// content with a fixed byte shape that does not reshape across
@@ -332,6 +388,9 @@ pub const TranscriptEntry = union(enum) {
     /// One completed Markdown thematic rule, retained semantically so it
     /// can fill the active terminal width.
     assistant_thematic_rule: AssistantThematicRuleEntry,
+    /// One answered question batch, retained as its question and answer
+    /// pairs so the block re-wraps at the active terminal width.
+    question_answers: QuestionAnswersEntry,
 
     pub const RawBytesEntry = struct {
         id: u32,
@@ -340,6 +399,8 @@ pub const TranscriptEntry = union(enum) {
         bytes: []const u8,
         class: RawEntryClass = .unknown_raw,
         lifecycle_pinned: bool = false,
+        tail_trimmed: bool = false,
+        turn_recap: TurnRecap = .uncomputed,
     };
 
     pub const SemanticNoticeEntry = struct {
@@ -351,6 +412,7 @@ pub const TranscriptEntry = union(enum) {
         body: []const u8,
         visibility: types.NoticeVisibility,
         detail: []const u8 = "",
+        detail_visibility: types.NoticeVisibility = .compact_and_full,
         // The producer will replace this entry in place; its bytes are not
         // final and must not be released into terminal history.
         pending_replacement: bool = false,
@@ -368,6 +430,10 @@ pub const TranscriptEntry = union(enum) {
         id: u32,
         created_at_ms: i64 = 0,
         inline_hidden: bool = false,
+        /// Holds a line fx wrote between steps, such as the empty-reply
+        /// nudge. It draws as any other text; the main screen draws the
+        /// turn's later calls below it (`breaksPresentationGroup`).
+        operational: bool = false,
         segments: AssistantTurnSegments,
     };
 
@@ -391,6 +457,14 @@ pub const TranscriptEntry = union(enum) {
         inline_hidden: bool = false,
     };
 
+    pub const QuestionAnswersEntry = struct {
+        id: u32,
+        created_at_ms: i64 = 0,
+        inline_hidden: bool = false,
+        /// Owned by the entry, strings included (`question_resolution.dupeAnswers`).
+        answers: []const types.QuestionAnswer,
+    };
+
     pub fn hideInline(self: *TranscriptEntry) void {
         switch (self.*) {
             inline else => |*payload| payload.inline_hidden = true,
@@ -406,6 +480,7 @@ pub const TranscriptEntry = union(enum) {
             .assistant_table => |e| e.id,
             .assistant_code_block => |e| e.id,
             .assistant_thematic_rule => |e| e.id,
+            .question_answers => |e| e.id,
         };
     }
 
@@ -418,6 +493,7 @@ pub const TranscriptEntry = union(enum) {
             .assistant_table => |e| e.created_at_ms,
             .assistant_code_block => |e| e.created_at_ms,
             .assistant_thematic_rule => |e| e.created_at_ms,
+            .question_answers => |e| e.created_at_ms,
         };
     }
 
@@ -425,6 +501,10 @@ pub const TranscriptEntry = union(enum) {
         switch (self.*) {
             .raw_bytes => |e| {
                 alloc.free(e.bytes);
+                switch (e.turn_recap) {
+                    .text => |recap| alloc.free(recap),
+                    .uncomputed, .empty => {},
+                }
             },
             .semantic_notice => |e| {
                 alloc.free(e.topic);
@@ -443,6 +523,7 @@ pub const TranscriptEntry = union(enum) {
             .assistant_table => |*e| e.table.deinit(alloc),
             .assistant_code_block => |*e| e.block.deinit(alloc),
             .assistant_thematic_rule => {},
+            .question_answers => |e| question_resolution.freeAnswers(alloc, e.answers),
         }
     }
 };
@@ -1016,25 +1097,56 @@ pub fn renderTableForTranscript(
 
 /// A wrapped column keeps at least this many cells, or its natural width when
 /// narrower, so its text stays legible and every two-cell rune still fits.
-const table_min_column_width: usize = 3;
+pub const table_min_column_width: usize = 3;
+/// A token at least this many cells wide reads as a path, URL, or hash.
+const table_long_token_width: usize = 20;
+/// Token-heavy columns shrink to this many cells before other columns give
+/// up room, and no column's kept word is capped below it.
+const table_soft_floor_width: usize = 16;
 
 const TableColumnMeasure = struct {
     /// Width of the widest cell laid out on one line.
     natural: usize = 0,
     /// Width of the widest run between spaces.
     word: usize = 0,
+    /// Words in body cells, and how many of them are at least `table_long_token_width` wide.
+    body_words: usize = 0,
+    long_words: usize = 0,
+
+    /// Paths, URLs, and hashes make up at least half of the body words.
+    fn tokenHeavy(measure: TableColumnMeasure) bool {
+        return measure.long_words > 0 and measure.long_words * 2 >= measure.body_words;
+    }
 };
 
 fn measureTableColumns(table: assistant_presentation.TablePayload, measures: []TableColumnMeasure) void {
     @memset(measures, .{});
-    for (table.rows) |row| for (row.cells, 0..) |cell, col| {
+    for (table.rows, 0..) |row, row_index| for (row.cells, 0..) |cell, col| {
+        const words = tableCellWords(cell);
         measures[col].natural = @max(measures[col].natural, display_width.visibleWidthIgnoringAnsi(cell));
-        measures[col].word = @max(measures[col].word, longestTableWordWidth(cell));
+        measures[col].word = @max(measures[col].word, words.longest);
+        if (row_index > 0) {
+            measures[col].body_words += words.count;
+            measures[col].long_words += words.long;
+        }
     };
 }
 
-fn longestTableWordWidth(text: []const u8) usize {
-    var longest: usize = 0;
+const TableCellWords = struct {
+    longest: usize = 0,
+    count: usize = 0,
+    long: usize = 0,
+
+    fn add(words: *TableCellWords, width: usize) void {
+        if (width == 0) return;
+        words.longest = @max(words.longest, width);
+        words.count += 1;
+        words.long += @intFromBool(width >= table_long_token_width);
+    }
+};
+
+fn tableCellWords(text: []const u8) TableCellWords {
+    var words: TableCellWords = .{};
     var current: usize = 0;
     var index: usize = 0;
     while (index < text.len) {
@@ -1043,7 +1155,7 @@ fn longestTableWordWidth(text: []const u8) usize {
             continue;
         }
         if (text[index] == ' ' or text[index] == '\t') {
-            longest = @max(longest, current);
+            words.add(current);
             current = 0;
             index += 1;
             continue;
@@ -1052,7 +1164,8 @@ fn longestTableWordWidth(text: []const u8) usize {
         current += unit.cell_width;
         index += unit.byte_len;
     }
-    return @max(longest, current);
+    words.add(current);
+    return words;
 }
 
 /// Marks a column whose wrapped width is still being chosen.
@@ -1061,11 +1174,12 @@ const table_column_open = std.math.maxInt(usize);
 /// Fractional bits of the shared scale applied to natural widths.
 const table_scale_bits = 16;
 
-/// Chooses content widths so the boxed grid fits within `cols`. Columns that
-/// fit within an even share keep their natural width. The remaining columns
-/// wrap and grow by one shared factor of their natural width, keeping whole
-/// words when every column can. Returns false when the minimum legible widths
-/// do not fit.
+/// Chooses content widths so the boxed grid fits within `cols`. Token-heavy
+/// columns give up room first, down to their soft floor. Columns that fit
+/// within an even share keep their natural width. The remaining columns grow by
+/// one shared factor of their natural width. A longest word stays whole up to an
+/// even share of the open width, never below the soft floor. Returns false when
+/// the minimum legible widths do not fit.
 fn fitTableColumnWidths(measures: []const TableColumnMeasure, cols: usize, widths: []usize) bool {
     std.debug.assert(measures.len == widths.len);
     const border_width = measures.len * 3 + 1;
@@ -1080,32 +1194,22 @@ fn fitTableColumnWidths(measures: []const TableColumnMeasure, cols: usize, width
         floor_total += @min(measure.natural, table_min_column_width);
     }
     if (natural_total <= available) return true;
-    // This is the only reason to stack. A column settles below only while its
-    // natural width fits an even share, so the open floors always fit.
+    // This is the only reason to stack. Columns settle only while the remaining
+    // minimum widths still fit, so the open floors always fit.
     if (floor_total > available) return false;
 
-    // Settle every column that fits on one line within an even share of what
-    // remains. A settled column takes no more than that share, so the share
-    // only grows for the columns still open.
     @memset(widths, table_column_open);
     var settled_total: usize = 0;
     var open_count = measures.len;
-    var settled_any = true;
-    while (settled_any and open_count > 0) {
-        settled_any = false;
-        const share = (available - settled_total) / open_count;
-        for (measures, widths) |measure, *width| {
-            if (width.* != table_column_open or measure.natural > share) continue;
-            width.* = measure.natural;
-            settled_total += measure.natural;
-            open_count -= 1;
-            settled_any = true;
-        }
-    }
+    const heavy_settled = settleTokenHeavyColumns(measures, available, widths, &settled_total, &open_count);
+    settleColumnsWithinShare(measures, available, widths, &settled_total, &open_count);
+    // A column keeps its longest word whole only up to an even share of the open
+    // width, and never less than the soft floor.
+    const word_cap = @max(table_soft_floor_width, (available - settled_total) / @max(open_count, 1));
 
     var word_total = settled_total;
     for (measures, widths) |measure, width| {
-        if (width == table_column_open) word_total += wrappedColumnSpan(measure, false).base;
+        if (width == table_column_open) word_total += wrappedColumnSpan(measure, false, word_cap).base;
     }
     const break_words = word_total > available;
 
@@ -1115,7 +1219,7 @@ fn fitTableColumnWidths(measures: []const TableColumnMeasure, cols: usize, width
     var high: u64 = (@as(u64, available) + 1) << table_scale_bits;
     while (high - low > 1) {
         const middle = low + (high - low) / 2;
-        if (settled_total + openColumnsWidth(measures, widths, break_words, middle) <= available) {
+        if (settled_total + openColumnsWidth(measures, widths, break_words, middle, word_cap) <= available) {
             low = middle;
         } else {
             high = middle;
@@ -1124,15 +1228,16 @@ fn fitTableColumnWidths(measures: []const TableColumnMeasure, cols: usize, width
     var assigned = settled_total;
     for (measures, widths) |measure, *width| {
         if (width.* != table_column_open) continue;
-        width.* = scaledColumnWidth(measure, break_words, low);
+        width.* = scaledColumnWidth(measure, break_words, low, word_cap);
         assigned += width.*;
     }
-    // Settled columns already sit at or above their span target, and the open
+    // Settled columns sit at their natural width or their soft floor, and the open
     // targets sum above `available`, so every pass finds room.
     while (assigned < available) {
         for (measures, widths) |measure, *width| {
             if (assigned == available) break;
-            if (width.* >= wrappedColumnSpan(measure, break_words).target) continue;
+            if (heavy_settled and measure.tokenHeavy()) continue;
+            if (width.* >= wrappedColumnSpan(measure, break_words, word_cap).target) continue;
             width.* += 1;
             assigned += 1;
         }
@@ -1140,16 +1245,77 @@ fn fitTableColumnWidths(measures: []const TableColumnMeasure, cols: usize, width
     return true;
 }
 
-fn openColumnsWidth(measures: []const TableColumnMeasure, widths: []const usize, break_words: bool, scale: u64) usize {
+/// Token-heavy columns give up room before the others. When every other column
+/// fits on one line beside token-heavy columns at their soft floor, the others
+/// settle at their natural width; otherwise token-heavy columns settle at their
+/// soft floor while the others' minimums still fit. Returns whether the
+/// token-heavy columns were settled at their soft floor.
+fn settleTokenHeavyColumns(
+    measures: []const TableColumnMeasure,
+    available: usize,
+    widths: []usize,
+    settled_total: *usize,
+    open_count: *usize,
+) bool {
+    var heavy_count: usize = 0;
+    var heavy_floor_total: usize = 0;
+    var other_natural_total: usize = 0;
+    var other_floor_total: usize = 0;
+    for (measures) |measure| {
+        if (measure.tokenHeavy()) {
+            heavy_count += 1;
+            heavy_floor_total += @min(measure.natural, table_soft_floor_width);
+        } else {
+            other_natural_total += measure.natural;
+            other_floor_total += @min(measure.natural, table_min_column_width);
+        }
+    }
+    if (heavy_count == 0 or heavy_count == measures.len) return false;
+    const settle_heavy = heavy_floor_total + other_natural_total > available;
+    if (settle_heavy and heavy_floor_total + other_floor_total > available) return false;
+    for (measures, widths) |measure, *width| {
+        if (measure.tokenHeavy() != settle_heavy) continue;
+        width.* = if (settle_heavy) @min(measure.natural, table_soft_floor_width) else measure.natural;
+        settled_total.* += width.*;
+        open_count.* -= 1;
+    }
+    return settle_heavy;
+}
+
+/// Settles every column that fits on one line within an even share of what
+/// remains. A settled column takes no more than that share, so the share only
+/// grows for the columns still open.
+fn settleColumnsWithinShare(
+    measures: []const TableColumnMeasure,
+    available: usize,
+    widths: []usize,
+    settled_total: *usize,
+    open_count: *usize,
+) void {
+    var settled_any = true;
+    while (settled_any and open_count.* > 0) {
+        settled_any = false;
+        const share = (available - settled_total.*) / open_count.*;
+        for (measures, widths) |measure, *width| {
+            if (width.* != table_column_open or measure.natural > share) continue;
+            width.* = measure.natural;
+            settled_total.* += measure.natural;
+            open_count.* -= 1;
+            settled_any = true;
+        }
+    }
+}
+
+fn openColumnsWidth(measures: []const TableColumnMeasure, widths: []const usize, break_words: bool, scale: u64, word_cap: usize) usize {
     var total: usize = 0;
     for (measures, widths) |measure, width| {
-        if (width == table_column_open) total += scaledColumnWidth(measure, break_words, scale);
+        if (width == table_column_open) total += scaledColumnWidth(measure, break_words, scale, word_cap);
     }
     return total;
 }
 
-fn scaledColumnWidth(measure: TableColumnMeasure, break_words: bool, scale: u64) usize {
-    const span = wrappedColumnSpan(measure, break_words);
+fn scaledColumnWidth(measure: TableColumnMeasure, break_words: bool, scale: u64, word_cap: usize) usize {
+    const span = wrappedColumnSpan(measure, break_words, word_cap);
     const scaled = (@as(u128, measure.natural) * scale) >> table_scale_bits;
     if (scaled >= span.target) return span.target;
     return @max(span.base, @as(usize, @intCast(scaled)));
@@ -1158,15 +1324,16 @@ fn scaledColumnWidth(measure: TableColumnMeasure, break_words: bool, scale: u64)
 const TableColumnSpan = struct { base: usize, target: usize };
 
 /// The width a wrapped column starts from and the width it grows toward.
-/// Columns first keep their longest word and grow toward one line; when
-/// words must break, they start at the legible minimum and grow toward it.
-fn wrappedColumnSpan(measure: TableColumnMeasure, break_words: bool) TableColumnSpan {
+/// Columns first keep their longest word, up to `word_cap`, and grow toward
+/// one line; when words must break, they start at the legible minimum and grow
+/// toward it.
+fn wrappedColumnSpan(measure: TableColumnMeasure, break_words: bool, word_cap: usize) TableColumnSpan {
     const floor = @min(measure.natural, table_min_column_width);
     const word = @max(floor, @min(measure.word, measure.natural));
     return if (break_words)
         .{ .base = floor, .target = word }
     else
-        .{ .base = word, .target = measure.natural };
+        .{ .base = @min(word, word_cap), .target = measure.natural };
 }
 
 pub fn renderCodeBlockForTranscript(
@@ -1756,13 +1923,137 @@ fn updateNoticeHyperlinkState(fragment: []const u8, active: *?[]const u8) void {
     }
 }
 
+/// A bare URL up to this wide shows whole in the compact view; a longer one shows its host.
+const max_full_url_cells: usize = 40;
+
+/// Host of a notice URL, or the URL itself when it has no host. Userinfo is
+/// dropped, so the shown host is the one the link opens.
+fn urlHost(url: []const u8) []const u8 {
+    const authority = text_utils.urlAuthority(url) orelse return url;
+    const host = url[authority.host_start..authority.end];
+    return if (host.len == 0) url else host;
+}
+
+/// URL an fx OSC 8 opener carries: the payload after its first ';'.
+fn noticeOpenerUrl(opener: []const u8) []const u8 {
+    const terminator_len: usize = if (opener[opener.len - 1] == 0x07) 1 else 2;
+    const payload = opener[notice_osc8_prefix.len .. opener.len - terminator_len];
+    const separator = std.mem.findScalar(u8, payload, ';') orelse return "";
+    return payload[separator + 1 ..];
+}
+
+/// One OSC 8 link on a bare URL. The compact view shows the URL when it fits
+/// `max_full_url_cells` and its host when it does not; the full view always
+/// shows the whole URL. A link target is printable ASCII, so its bytes are its cells.
+fn appendBareUrlLink(out: *std.ArrayList(u8), alloc: Allocator, url: []const u8, presentation: TranscriptPresentation) !void {
+    try out.appendSlice(alloc, "\x1b]8;;");
+    try out.appendSlice(alloc, url);
+    try out.appendSlice(alloc, "\x1b\\");
+    const shows_whole_url = presentation == .full or url.len <= max_full_url_cells;
+    try out.appendSlice(alloc, if (shows_whole_url) url else urlHost(url));
+    try out.appendSlice(alloc, notice_osc8_close);
+}
+
+/// Copies notice text and turns each bare http(s) URL outside an fx link into
+/// an OSC 8 link, labeled as appendBareUrlLink describes. In the full view, a
+/// link whose label is not its URL gets the URL after it, so the full
+/// transcript shows where the link goes.
+fn appendLinkedNoticeText(out: *std.ArrayList(u8), alloc: Allocator, text: []const u8, presentation: TranscriptPresentation) !void {
+    var link: ?[]const u8 = null;
+    var label_start: usize = 0;
+    var copied: usize = 0;
+    var index: usize = 0;
+    while (index < text.len) {
+        if (text[index] == 0x1b) {
+            const sequence_end = display_width.ansiSequenceEnd(text, index);
+            if (sequence_end <= index or sequence_end > text.len) {
+                index += 1;
+                continue;
+            }
+            const opener = link;
+            updateNoticeHyperlinkState(text[index..sequence_end], &link);
+            if (opener == null and link != null) label_start = sequence_end;
+            if (opener != null and link == null and presentation == .full) {
+                const url = noticeOpenerUrl(opener.?);
+                if (!std.mem.eql(u8, text[label_start..index], url)) {
+                    try out.appendSlice(alloc, text[copied..sequence_end]);
+                    try out.appendSlice(alloc, " (");
+                    try out.appendSlice(alloc, url);
+                    try out.append(alloc, ')');
+                    copied = sequence_end;
+                }
+            }
+            index = sequence_end;
+            continue;
+        }
+        if (link == null) {
+            if (assistant_presentation.bareUrlEnd(text, index)) |bare_end| {
+                // An escaped outside byte shows as `\xNN` text, so it must not join a link.
+                const url_end = if (std.mem.findScalar(u8, text[index..bare_end], '\\')) |backslash| index + backslash else bare_end;
+                const url = text[index..url_end];
+                if (text_utils.isLinkTarget(url)) {
+                    try out.appendSlice(alloc, text[copied..index]);
+                    try appendBareUrlLink(out, alloc, url, presentation);
+                    index = url_end;
+                    copied = url_end;
+                    continue;
+                }
+            }
+        }
+        index += 1;
+    }
+    try out.appendSlice(alloc, text[copied..]);
+}
+
+/// Notice text with each fx OSC 8 link written as "label (url)", for plain-text views. The caller owns the result.
+pub fn noticeLinksAsText(alloc: Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var link: ?[]const u8 = null;
+    var label_start: usize = 0;
+    var copied: usize = 0;
+    var index: usize = 0;
+    while (index < text.len) {
+        if (text[index] != 0x1b) {
+            index += 1;
+            continue;
+        }
+        const sequence_end = display_width.ansiSequenceEnd(text, index);
+        if (sequence_end <= index or sequence_end > text.len) {
+            index += 1;
+            continue;
+        }
+        if (!std.mem.startsWith(u8, text[index..sequence_end], notice_osc8_prefix)) {
+            index = sequence_end;
+            continue;
+        }
+        const opener = link;
+        updateNoticeHyperlinkState(text[index..sequence_end], &link);
+        try out.appendSlice(alloc, text[copied..index]);
+        copied = sequence_end;
+        if (opener == null and link != null) label_start = sequence_end;
+        if (opener != null and link == null) {
+            const url = noticeOpenerUrl(opener.?);
+            if (!std.mem.eql(u8, text[label_start..index], url)) {
+                try out.appendSlice(alloc, " (");
+                try out.appendSlice(alloc, url);
+                try out.append(alloc, ')');
+            }
+        }
+        index = sequence_end;
+    }
+    try out.appendSlice(alloc, text[copied..]);
+    return out.toOwnedSlice(alloc);
+}
+
 fn skipNoticeWhitespace(text: []const u8, start: usize) usize {
     var index = start;
     while (index < text.len and (text[index] == ' ' or text[index] == '\t')) : (index += 1) {}
     return index;
 }
 
-fn scanNoticeLine(text: []const u8, start: usize, max_width: usize) NoticeLine {
+/// `linked`: the row starts inside an fx link, so its `/` is not a break point.
+fn scanNoticeLine(text: []const u8, start: usize, max_width: usize, linked: bool) NoticeLine {
     std.debug.assert(max_width > 0);
     if (start >= text.len) return .{ .end = start, .next = start };
 
@@ -1770,11 +2061,13 @@ fn scanNoticeLine(text: []const u8, start: usize, max_width: usize) NoticeLine {
     var width: usize = 0;
     var last_wrap_end: ?usize = null;
     var last_wrap_next: usize = start;
+    var link: ?[]const u8 = if (linked) "" else null;
     while (index < text.len) {
         const byte = text[index];
         if (byte == 0x1b) {
             const sequence_end = display_width.ansiSequenceEnd(text, index);
             if (sequence_end <= index) return .{ .end = index, .next = index + 1 };
+            updateNoticeHyperlinkState(text[index..sequence_end], &link);
             index = sequence_end;
             continue;
         }
@@ -1810,7 +2103,7 @@ fn scanNoticeLine(text: []const u8, start: usize, max_width: usize) NoticeLine {
         }
         width += cell_width;
         index += unit.byte_len;
-        if (byte == '/' or byte == '\\') {
+        if ((byte == '/' or byte == '\\') and link == null) {
             last_wrap_end = index;
             last_wrap_next = index;
         }
@@ -1877,6 +2170,17 @@ pub fn renderSemanticNotice(
     styles: Styles,
     cols: u16,
 ) ![]u8 {
+    return renderSemanticNoticeForPresentation(alloc, notice, styles, cols, .compact);
+}
+
+/// Returns an owned semantic notice block for `presentation`, without surrounding blank rows.
+pub fn renderSemanticNoticeForPresentation(
+    alloc: Allocator,
+    notice: types.SemanticNotice,
+    styles: Styles,
+    cols: u16,
+    presentation: TranscriptPresentation,
+) ![]u8 {
     var logical: std.ArrayList(u8) = .empty;
     defer logical.deinit(alloc);
     try logical.appendSlice(alloc, types.noticeGlyph(notice.tone));
@@ -1890,14 +2194,17 @@ pub fn renderSemanticNotice(
     const body = std.mem.trimEnd(u8, notice.body, "\r\n");
     if (body.len > 0) {
         if (notice.topic.len > 0) try logical.append(alloc, ' ');
-        try logical.appendSlice(alloc, body);
+        try appendLinkedNoticeText(&logical, alloc, body, presentation);
     }
     // The detail starts on its own row; rows from here on render dim.
-    const detail = std.mem.trim(u8, notice.detail, "\r\n");
+    const detail = if (notice.detail_visibility == .compact_and_full or presentation == .full)
+        std.mem.trim(u8, notice.detail, "\r\n")
+    else
+        "";
     const detail_start = if (detail.len > 0) blk: {
         try logical.append(alloc, '\n');
         const start = logical.items.len;
-        try logical.appendSlice(alloc, detail);
+        try appendLinkedNoticeText(&logical, alloc, detail, presentation);
         break :blk start;
     } else logical.items.len;
 
@@ -1910,7 +2217,7 @@ pub fn renderSemanticNotice(
         if (row > 0) try out.append(alloc, '\n');
         const indent: usize = if (row > 0) noticeContinuationIndent(logical.items, cursor, cols) else 0;
         const available: usize = @max(@as(usize, cols) -| indent, 1);
-        const line = scanNoticeLine(logical.items, cursor, available);
+        const line = scanNoticeLine(logical.items, cursor, available, active_hyperlink != null);
         var row_styles = styles;
         if (cursor >= detail_start) row_styles.system_notice_text_style = styles.dim_style;
         try appendNoticeRow(
@@ -1993,7 +2300,7 @@ fn renderEntryToBlockForPresentationInterruptible(
             break :blk try normalizeOwnedRenderedBlock(alloc, kind, compact);
         } else try normalizeRenderedBlockTail(alloc, kind, e.bytes),
         .semantic_notice => |e| blk: {
-            const rendered = try renderSemanticNotice(
+            const rendered = try renderSemanticNoticeForPresentation(
                 alloc,
                 .{
                     .topic = e.topic,
@@ -2001,9 +2308,11 @@ fn renderEntryToBlockForPresentationInterruptible(
                     .body = e.body,
                     .visibility = e.visibility,
                     .detail = e.detail,
+                    .detail_visibility = e.detail_visibility,
                 },
                 styles,
                 cols,
+                presentation,
             );
             break :blk try normalizeOwnedRenderedBlock(alloc, kind, rendered);
         },
@@ -2065,6 +2374,10 @@ fn renderEntryToBlockForPresentationInterruptible(
                 .allocation = rendered,
                 .owned = true,
             };
+        },
+        .question_answers => |e| blk: {
+            const rendered = try question_resolution.compose(alloc, e.answers, cols);
+            break :blk try normalizeOwnedRenderedBlock(alloc, kind, rendered);
         },
     };
 }
@@ -2262,7 +2575,7 @@ pub fn leadingWelcomeCutLine(alloc: Allocator, entries: []const TranscriptEntry,
     for (entries[1..]) |entry| {
         switch (entry) {
             .user_turn, .assistant_turn, .assistant_table, .assistant_code_block, .assistant_thematic_rule => return null,
-            .raw_bytes, .semantic_notice => {},
+            .raw_bytes, .semantic_notice, .question_answers => {},
         }
     }
     const boundary = try leadingWelcomeBoundary(alloc, entries, cols, styles) orelse return null;
@@ -2318,6 +2631,7 @@ const RenderedEntries = struct {
     bytes: []u8,
     target_entry_start_line: ?usize,
     target_entry_start_byte: ?usize,
+    tail_start_byte: ?usize = null,
 };
 
 const BlockSequenceState = struct {
@@ -2340,6 +2654,14 @@ const BlockSequenceState = struct {
     fn attachedNewlineCountBefore(self: BlockSequenceState) u16 {
         if (!self.emitted_any) return 0;
         return 1 -| @intFromBool(self.previous_ends_with_newline);
+    }
+
+    /// The newlines that continue the previous block's text: the newlines its
+    /// text ended with, which the block drops, so the blank rows they make stay
+    /// as they will when the next text commits into the same block.
+    fn continuedTextNewlineCountBefore(self: BlockSequenceState) usize {
+        if (!self.emitted_any) return 0;
+        return @max(1, self.final_tail_newlines) -| @intFromBool(self.previous_ends_with_newline);
     }
 
     fn observe(
@@ -2371,6 +2693,8 @@ const RenderEntriesOptions = struct {
     summary_transcript_indices: []usize = &.{},
     line_provenance: ?*std.ArrayList(LineProvenance) = null,
     entry_overrides: []const EntryRenderOverride = &.{},
+    /// Rendered after the committed entries, and never captured in a prefix.
+    tail: []const TranscriptEntry = &.{},
     /// Continue after this prefix instead of rendering from the first entry.
     resume_from: ?*const PreparationResume = null,
     /// Save the renderer's state before the entry at this index (or after the
@@ -2462,6 +2786,7 @@ const RenderEntriesBuilder = struct {
     target_entry_start_byte: ?usize = null,
     record_marks: bool = false,
     marks: std.ArrayList(PreparationMark) = .empty,
+    tail_start_byte: ?usize = null,
 
     fn deinit(self: *RenderEntriesBuilder, alloc: Allocator) void {
         self.out.deinit(alloc);
@@ -2585,7 +2910,39 @@ const RenderEntriesBuilder = struct {
         checkpoint: ?*build_checkpoint.BuildCheckpoint,
     ) !void {
         try self.appendSeparatorBefore(alloc, block.kind, options.line_provenance);
+        try self.appendBlockAfterSeparator(alloc, entry, block, options, block_provenance, checkpoint);
+    }
 
+    /// Starts an assistant text block where the previous block's text would
+    /// continue, after the blank rows that text ended with, as the text of one
+    /// turn continues in the same block.
+    fn appendContinuedBlock(
+        self: *RenderEntriesBuilder,
+        alloc: Allocator,
+        entry: TranscriptEntry,
+        block: RenderedBlock,
+        options: RenderEntriesOptions,
+        block_provenance: []const LineProvenance,
+        checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    ) !void {
+        const newlines = self.sequence.continuedTextNewlineCountBefore();
+        try self.out.appendNTimes(alloc, '\n', newlines);
+        self.line_index += newlines;
+        if (options.line_provenance) |lines| {
+            try lines.appendNTimes(alloc, .block_separator, newlines -| 1);
+        }
+        try self.appendBlockAfterSeparator(alloc, entry, block, options, block_provenance, checkpoint);
+    }
+
+    fn appendBlockAfterSeparator(
+        self: *RenderEntriesBuilder,
+        alloc: Allocator,
+        entry: TranscriptEntry,
+        block: RenderedBlock,
+        options: RenderEntriesOptions,
+        block_provenance: []const LineProvenance,
+        checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    ) !void {
         const entry_id = entry.id();
         if (self.record_marks) try self.marks.append(alloc, .{
             .entry_id = entry_id,
@@ -2629,6 +2986,7 @@ const RenderEntriesBuilder = struct {
             .bytes = try self.out.toOwnedSlice(alloc),
             .target_entry_start_line = self.target_entry_start_line,
             .target_entry_start_byte = self.target_entry_start_byte,
+            .tail_start_byte = self.tail_start_byte,
         };
     }
 };
@@ -2699,8 +3057,43 @@ fn renderEntriesInterruptible(
         try builder.appendBlock(alloc, entry, block, options, &.{}, checkpoint);
     }
     if (options.capture_at == entries.len) try builder.capture(alloc, options, entries.len);
+    try appendTailEntries(&builder, alloc, options.tail, cols, styles, options, checkpoint);
 
     return builder.finish(alloc);
+}
+
+/// Draws the provisional tail with the same per-entry renderer as committed
+/// entries. Its first rendered byte is the tail start, which the caller uses
+/// as a finality floor, so tail rows never enter native history.
+fn appendTailEntries(
+    builder: *RenderEntriesBuilder,
+    alloc: Allocator,
+    tail: []const TranscriptEntry,
+    cols: u16,
+    styles: Styles,
+    options: RenderEntriesOptions,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !void {
+    for (tail) |entry| {
+        try build_checkpoint.tick(checkpoint);
+        if (!isEntryVisibleInCompactPresentation(entry)) continue;
+        const block = try renderEntryToBlockForPresentationInterruptible(
+            alloc,
+            entry,
+            cols,
+            styles,
+            .compact,
+            checkpoint,
+        );
+        defer block.deinit(alloc);
+        if (!renderedBlockHasContent(block)) continue;
+        if (builder.tail_start_byte == null) builder.tail_start_byte = builder.out.items.len;
+        if (block.kind == .assistant_turn and builder.sequence.previous_kind == .assistant_turn) {
+            try builder.appendContinuedBlock(alloc, entry, block, options, &.{}, checkpoint);
+        } else {
+            try builder.appendBlock(alloc, entry, block, options, &.{}, checkpoint);
+        }
+    }
 }
 
 /// `renderEntriesToBytes` that continues after `resume_from` and saves the
@@ -2842,6 +3235,7 @@ pub const TranscriptPreparationBytes = struct {
     trailing_boundary_blank_rows: u16,
     target_entry_start_line: ?usize = null,
     target_entry_start_byte: ?usize = null,
+    tail_start_byte: ?usize = null,
     folded_summary_indices: []usize,
     line_provenance: []const LineProvenance = &.{},
 
@@ -2865,6 +3259,7 @@ pub const TranscriptPreparationOptions = struct {
     folded_summary_entry_ids: []const ?u32 = &.{},
     capture_provenance: bool = false,
     entry_overrides: []const EntryRenderOverride = &.{},
+    tail: []const TranscriptEntry = &.{},
     resume_from: ?*const PreparationResume = null,
     capture_at: ?usize = null,
     captured: ?*?PreparationResume = null,
@@ -2918,6 +3313,7 @@ pub fn renderEntriesForPreparationInterruptible(
             .summary_transcript_indices = summary_indices,
             .line_provenance = if (options.capture_provenance) &line_provenance else null,
             .entry_overrides = options.entry_overrides,
+            .tail = options.tail,
             .resume_from = options.resume_from,
             .capture_at = options.capture_at,
             .captured = options.captured,
@@ -2943,6 +3339,7 @@ pub fn renderEntriesForPreparationInterruptible(
             .trailing_boundary_blank_rows = boundary.blank_rows,
             .target_entry_start_line = rendered.target_entry_start_line,
             .target_entry_start_byte = rendered.target_entry_start_byte,
+            .tail_start_byte = rendered.tail_start_byte,
             .folded_summary_indices = summary_indices,
             .line_provenance = owned_provenance,
         };
@@ -2955,6 +3352,7 @@ pub fn renderEntriesForPreparationInterruptible(
         .trailing_boundary_blank_rows = boundary.blank_rows,
         .target_entry_start_line = rendered.target_entry_start_line,
         .target_entry_start_byte = rendered.target_entry_start_byte,
+        .tail_start_byte = rendered.tail_start_byte,
         .folded_summary_indices = summary_indices,
         .line_provenance = owned_provenance,
     };
@@ -3122,6 +3520,18 @@ pub fn compactTailVisibleBlockKindForProjection(
     );
 }
 
+/// The last visible block kind on screen: the provisional tail when it shows
+/// anything, otherwise the committed entries. The footer gap follows it.
+pub fn compactTailVisibleBlockKindWithTail(
+    entries: []const TranscriptEntry,
+    tail: []const TranscriptEntry,
+    omitted_entry_id: ?u32,
+    entry_actions: []const EntryRenderAction,
+) ?TranscriptBlockKind {
+    return tailVisibleBlockKindOmittingEntries(tail, null, &.{}, .compact) orelse
+        compactTailVisibleBlockKindForProjection(entries, omitted_entry_id, entry_actions);
+}
+
 fn tailVisibleBlockKindOmittingEntries(
     entries: []const TranscriptEntry,
     omitted_entry_id: ?u32,
@@ -3155,6 +3565,7 @@ fn tailVisibleBlockKindOmittingEntries(
             .assistant_table => return .assistant_table,
             .assistant_code_block => return .assistant_code_block,
             .assistant_thematic_rule => return .assistant_thematic_rule,
+            .question_answers => return .unknown_raw,
         }
     }
     return null;
@@ -3290,6 +3701,7 @@ fn appendSemanticNoticeTestEntry(
         .body = owned.body,
         .visibility = owned.visibility,
         .detail = owned.detail,
+        .detail_visibility = owned.detail_visibility,
     } });
 }
 
@@ -3313,7 +3725,7 @@ test "semantic notice renders every tone and resets before following content" {
     };
     const tones = [_]types.NoticeTone{ .information, .success, .warning, .@"error", .cancelled };
     const label_styles = [_][]const u8{ "\x1b[36m", "\x1b[32m", "\x1b[33m", "\x1b[31m", "\x1b[90m" };
-    const glyphs = [_][]const u8{ "i", "✓", "!", "✗", "⊘" };
+    const glyphs = [_][]const u8{ "i", "✓", "⚠", "✗", "⊘" };
 
     for (tones, label_styles, glyphs) |tone, label_style, glyph| {
         const rendered = try renderSemanticNotice(alloc, .{
@@ -3366,8 +3778,8 @@ test "semantic notice glyph grid regression locks tone markers and lowercase top
     }{
         .{ .tone = .neutral, .topic = "session", .body = "renamed to \"custom models\"", .row_text = "* session: renamed to \"custom models\"", .label_fg = 7 },
         .{ .tone = .information, .topic = "background", .body = "command #7 started", .row_text = "i background: command #7 started", .label_fg = 6 },
-        .{ .tone = .success, .topic = "upgrade", .body = "fx has been updated to v9.9.9", .row_text = "✓ upgrade: fx has been updated to v9.9.9", .label_fg = 2 },
-        .{ .tone = .warning, .topic = "skills", .body = "1 discovery issue", .row_text = "! skills: 1 discovery issue", .label_fg = 3 },
+        .{ .tone = .success, .topic = "update", .body = "fx has been updated to v9.9.9", .row_text = "✓ update: fx has been updated to v9.9.9", .label_fg = 2 },
+        .{ .tone = .warning, .topic = "skills", .body = "1 discovery issue", .row_text = "⚠ skills: 1 discovery issue", .label_fg = 3 },
         .{ .tone = .@"error", .topic = "session", .body = "usage: /rename <title>", .row_text = "✗ session: usage: /rename <title>", .label_fg = 1 },
         .{ .tone = .cancelled, .topic = "system", .body = "cancelled", .row_text = "⊘ system: cancelled", .label_fg = 8 },
     };
@@ -3433,6 +3845,39 @@ test "semantic notice detail renders dim on its own indented rows" {
     defer alloc.free(plain);
     try std.testing.expect(std.mem.find(u8, plain, "<D>") == null);
     try std.testing.expect(std.mem.find(u8, plain, "\n") == null);
+}
+
+test "a full-only notice detail shows only in the full transcript" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    try appendSemanticNoticeTestEntry(&entries, alloc, 1, .{
+        .topic = "",
+        .tone = .warning,
+        .body = "Gemini request failed.",
+        .detail = "HTTP 400",
+        .detail_visibility = .full_only,
+    });
+    const entry = entries.items[0];
+
+    const compact = try renderEntryToBlockForPresentation(alloc, entry, 80, .{}, .compact);
+    defer compact.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, compact.bytes, "HTTP 400") == null);
+
+    const full = try renderEntryToBlockForPresentation(alloc, entry, 80, .{}, .full);
+    defer full.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, full.bytes, "HTTP 400") != null);
+}
+
+test "a warning notice leads with the status line's warning sign" {
+    const alloc = std.testing.allocator;
+    const rendered = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = "x",
+    }, .{}, 80);
+    defer alloc.free(rendered);
+    try std.testing.expect(std.mem.startsWith(u8, rendered, "⚠ "));
 }
 
 test "semantic notice topics never render the tool-activity bullet or forced capitalization" {
@@ -3506,6 +3951,248 @@ test "semantic notice keeps an OSC 8 target hidden, clickable, and underlined" {
     // Each row a link wraps onto is underlined too, and nothing after it.
     try expectUnderlinedExactlyWhereLinked(&narrow_grid);
     try std.testing.expect(!narrow_grid.current_style.flags.underline);
+}
+
+const bare_notice_url = "https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Fbudgets%3Fdimension%3Duser&title=AI+Gateway+Budgets+%26+Spend";
+const bare_notice_body = "To keep sending requests, raise the budget in AI Gateway Budgets & Spend (" ++ bare_notice_url ++ ").";
+
+fn noticeGridText(alloc: Allocator, grid: *const vt_emulator.Grid) ![]u8 {
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(alloc);
+    for (1..grid.rows + 1) |row_index| {
+        var row: std.ArrayList(u8) = .empty;
+        defer row.deinit(alloc);
+        try grid.rowTextTrimmed(@intCast(row_index), &row);
+        try text.appendSlice(alloc, row.items);
+        try text.append(alloc, '\n');
+    }
+    return text.toOwnedSlice(alloc);
+}
+
+/// Expects the linked cells to read `text`, with every linked cell pointing at `url`.
+fn expectLinkedText(alloc: Allocator, grid: *const vt_emulator.Grid, text: []const u8, url: []const u8) !void {
+    var linked: std.ArrayList(u8) = .empty;
+    defer linked.deinit(alloc);
+    for (1..grid.rows + 1) |row_index| {
+        for (1..grid.cols + 1) |col_index| {
+            const cell = grid.cellAt(@intCast(row_index), @intCast(col_index)).?;
+            if (cell.style.hyperlink_id == 0) continue;
+            try std.testing.expectEqualStrings(url, grid.hyperlinkUrl(cell.style.hyperlink_id).?);
+            try linked.append(alloc, @intCast(cell.codepoint));
+        }
+    }
+    try std.testing.expectEqualStrings(text, linked.items);
+}
+
+fn gridFirstRowText(alloc: Allocator, grid: *const vt_emulator.Grid) ![]u8 {
+    var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
+    try grid.rowTextTrimmed(1, &row);
+    return row.toOwnedSlice(alloc);
+}
+
+test "a notice links a bare URL under its host and never breaks it" {
+    const alloc = std.testing.allocator;
+    for ([_]u16{ 60, 80, 120 }) |cols| {
+        const rendered = try renderSemanticNotice(alloc, .{
+            .topic = "",
+            .tone = .warning,
+            .body = bare_notice_body,
+        }, .{}, cols);
+        defer alloc.free(rendered);
+
+        var grid = try vt_emulator.Grid.init(alloc, cols, 8);
+        defer grid.deinit();
+        try grid.feed(rendered);
+        const text = try noticeGridText(alloc, &grid);
+        defer alloc.free(text);
+        try std.testing.expect(std.mem.find(u8, text, "(vercel.com).") != null);
+        try std.testing.expect(std.mem.find(u8, text, "https://") == null);
+        try expectLinkedText(alloc, &grid, "vercel.com", bare_notice_url);
+        try expectUnderlinedExactlyWhereLinked(&grid);
+    }
+}
+
+test "the full transcript shows a notice link's whole URL" {
+    const alloc = std.testing.allocator;
+    const wide = try renderSemanticNoticeForPresentation(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = bare_notice_body,
+    }, .{}, 200, .full);
+    defer alloc.free(wide);
+    var wide_grid = try vt_emulator.Grid.init(alloc, 200, 4);
+    defer wide_grid.deinit();
+    try wide_grid.feed(wide);
+    const wide_text = try noticeGridText(alloc, &wide_grid);
+    defer alloc.free(wide_text);
+    try std.testing.expect(std.mem.find(u8, wide_text, bare_notice_url) != null);
+
+    const narrow = try renderSemanticNoticeForPresentation(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = bare_notice_body,
+    }, .{}, 60, .full);
+    defer alloc.free(narrow);
+    var narrow_grid = try vt_emulator.Grid.init(alloc, 60, 12);
+    defer narrow_grid.deinit();
+    try narrow_grid.feed(narrow);
+    const narrow_text = try noticeGridText(alloc, &narrow_grid);
+    defer alloc.free(narrow_text);
+    var found_url_row = false;
+    var lines = std.mem.splitScalar(u8, narrow_text, '\n');
+    while (lines.next()) |line| {
+        try std.testing.expect(!std.mem.endsWith(u8, line, "vercel.com/"));
+        if (std.mem.find(u8, line, "https://") == null) continue;
+        found_url_row = true;
+        try std.testing.expect(std.mem.startsWith(u8, line, "  (https://vercel.com/d?to="));
+    }
+    try std.testing.expect(found_url_row);
+}
+
+test "a labeled notice link shows its URL only in the full transcript" {
+    const alloc = std.testing.allocator;
+    const body = "\x1b]8;;https://fx.sh/token-pass\x1b\\Subscribe to Token Pass\x1b]8;;\x1b\\";
+
+    const compact = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = body,
+    }, .{}, 120);
+    defer alloc.free(compact);
+    var compact_grid = try vt_emulator.Grid.init(alloc, 120, 2);
+    defer compact_grid.deinit();
+    try compact_grid.feed(compact);
+    const compact_row = try gridFirstRowText(alloc, &compact_grid);
+    defer alloc.free(compact_row);
+    try std.testing.expectEqualStrings("⚠ Subscribe to Token Pass", compact_row);
+    try expectLinkedText(alloc, &compact_grid, "Subscribe to Token Pass", "https://fx.sh/token-pass");
+
+    const full = try renderSemanticNoticeForPresentation(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = body,
+    }, .{}, 120, .full);
+    defer alloc.free(full);
+    var full_grid = try vt_emulator.Grid.init(alloc, 120, 2);
+    defer full_grid.deinit();
+    try full_grid.feed(full);
+    const full_row = try gridFirstRowText(alloc, &full_grid);
+    defer alloc.free(full_row);
+    try std.testing.expectEqualStrings("⚠ Subscribe to Token Pass (https://fx.sh/token-pass)", full_row);
+}
+
+test "a notice keeps a short bare URL whole and still links it" {
+    const alloc = std.testing.allocator;
+    const url = "https://fx.sh/feedback";
+    const rendered = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = "Could not open " ++ url ++ ". Open it manually.",
+    }, .{}, 80);
+    defer alloc.free(rendered);
+    var grid = try vt_emulator.Grid.init(alloc, 80, 2);
+    defer grid.deinit();
+    try grid.feed(rendered);
+    const row = try gridFirstRowText(alloc, &grid);
+    defer alloc.free(row);
+    try std.testing.expectEqualStrings("⚠ Could not open https://fx.sh/feedback. Open it manually.", row);
+    try expectLinkedText(alloc, &grid, url, url);
+    try expectUnderlinedExactlyWhereLinked(&grid);
+}
+
+test "a notice link shows the real host after userinfo" {
+    const alloc = std.testing.allocator;
+    const url = "https://vercel.com@evil.example/login/session";
+    try std.testing.expect(url.len > max_full_url_cells);
+    const rendered = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = "Open " ++ url ++ " now",
+    }, .{}, 80);
+    defer alloc.free(rendered);
+    var grid = try vt_emulator.Grid.init(alloc, 80, 2);
+    defer grid.deinit();
+    try grid.feed(rendered);
+    const row = try gridFirstRowText(alloc, &grid);
+    defer alloc.free(row);
+    try std.testing.expectEqualStrings("⚠ Open evil.example now", row);
+    try expectLinkedText(alloc, &grid, "evil.example", url);
+}
+
+test "a notice URL that cannot be a link stays plain text" {
+    const alloc = std.testing.allocator;
+    const rendered = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = "See https://h.example/caf\xc3\xa9 now",
+    }, .{}, 80);
+    defer alloc.free(rendered);
+    try std.testing.expect(std.mem.find(u8, rendered, "\x1b]8;") == null);
+
+    var grid = try vt_emulator.Grid.init(alloc, 80, 2);
+    defer grid.deinit();
+    try grid.feed(rendered);
+    const row = try gridFirstRowText(alloc, &grid);
+    defer alloc.free(row);
+    try std.testing.expect(std.mem.find(u8, row, "https://h.example/café") != null);
+}
+
+test "a notice does not link a URL inside an fx link again" {
+    const alloc = std.testing.allocator;
+    const rendered = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = "\x1b]8;;https://fx.sh/a\x1b\\https://fx.sh/a\x1b]8;;\x1b\\",
+    }, .{}, 80);
+    defer alloc.free(rendered);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered, "\x1b]8;;https://fx.sh/a"));
+}
+
+test "a notice link stops before escaped outside bytes" {
+    const alloc = std.testing.allocator;
+    const rendered = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .neutral,
+        .body = "Open https://evil.example\\x07fake now",
+    }, .{}, 100);
+    defer alloc.free(rendered);
+
+    var grid = try vt_emulator.Grid.init(alloc, 100, 2);
+    defer grid.deinit();
+    try grid.feed(rendered);
+    const row = try gridFirstRowText(alloc, &grid);
+    defer alloc.free(row);
+    try std.testing.expectEqualStrings("* Open https://evil.example\\x07fake now", row);
+    try std.testing.expectEqual(@as(u21, 'h'), grid.cellAt(1, 8).?.codepoint);
+    try std.testing.expectEqualStrings("https://evil.example", grid.hyperlinkUrl(grid.cellAt(1, 8).?.style.hyperlink_id).?);
+    try std.testing.expectEqual(@as(u21, 'f'), grid.cellAt(1, 32).?.codepoint);
+    try std.testing.expectEqual(@as(u32, 0), grid.cellAt(1, 32).?.style.hyperlink_id);
+    try expectLinkedText(alloc, &grid, "https://evil.example", "https://evil.example");
+    try expectUnderlinedExactlyWhereLinked(&grid);
+}
+
+test "noticeLinksAsText writes a link as its label and URL" {
+    const alloc = std.testing.allocator;
+    const labeled = try noticeLinksAsText(alloc, "Pay \x1b]8;;https://a.example/pay\x1b\\here\x1b]8;;\x1b\\ now");
+    defer alloc.free(labeled);
+    try std.testing.expectEqualStrings("Pay here (https://a.example/pay) now", labeled);
+
+    const same = try noticeLinksAsText(alloc, "\x1b]8;;https://a.example/x\x1b\\https://a.example/x\x1b]8;;\x1b\\");
+    defer alloc.free(same);
+    try std.testing.expectEqualStrings("https://a.example/x", same);
+
+    const plain = try noticeLinksAsText(alloc, "No link here.");
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings("No link here.", plain);
+}
+
+test "urlHost keeps only the host and port of a notice URL" {
+    try std.testing.expectEqualStrings("a.example", urlHost("https://a.example/x"));
+    try std.testing.expectEqualStrings("a.example:8080", urlHost("http://a.example:8080?q"));
+    try std.testing.expectEqualStrings("b.example", urlHost("https://u:p@b.example#f"));
+    try std.testing.expectEqualStrings("https://", urlHost("https://"));
+    try std.testing.expectEqualStrings("c.example", urlHost("https://c.example"));
 }
 
 fn expectUnderlinedExactlyWhereLinked(grid: *vt_emulator.Grid) !void {
@@ -4374,8 +5061,8 @@ test "compact presentation hides context notices while full presentation retains
     defer first_full.deinit(alloc);
     const second_full = try renderEntryToBlockForPresentation(alloc, entries.items[2], 80, .{}, .full);
     defer second_full.deinit(alloc);
-    try std.testing.expectEqualStrings("! context: first warning", first_full.bytes);
-    try std.testing.expectEqualStrings("! context: second warning", second_full.bytes);
+    try std.testing.expectEqualStrings("⚠ context: first warning", first_full.bytes);
+    try std.testing.expectEqualStrings("⚠ context: second warning", second_full.bytes);
     try std.testing.expectEqual(TranscriptEntryClass.context_notice, entryClassForEntry(entries.items[0]));
 }
 
@@ -5289,6 +5976,98 @@ test "renderTableForTranscript keeps a grid at every width that fits minimum col
             }
         }
     }
+}
+
+const token_breaks_table_source =
+    "| Check | Status | Notes |\n" ++
+    "|---|---|---|\n" ++
+    "| node tsec/scripts/seed.ts update && node tsec/scripts/seed.ts check | Pass (exit 0) | 63 .js files, byte-for-byte stage1 == stage2 == seed fixpoint |\n" ++
+    "| TSE_BUILD_JOBS=4 node tsec/scripts/native.ts | Pass (exit 0) | 58 C units compiled and linked cleanly into native tsec (8.0 MB) |\n" ++
+    "| TSE_BUILD_JOBS=4 node tsec/test/run.ts --only native-const-prim-arrays,native-cow-clone,native-export-inline,cache-gc,native-stats-line,native-fast-split,build-run305,d307 | Pass (exit 0) | All 8 sections passed (O2 -Werror, ASan+UBSan live 0, 8-thread TSan 0 races, --c-dir, nm -u inline proof, cache-gc 28/28, native-stats-line 213 checks) |\n" ++
+    "| node tsec/test/run.ts --only query | Pass (exit 0) | All query and query layout checks passed (nullable own + --cow-reachable) |\n";
+
+test "fitTableColumnWidths breaks a long token instead of widening its column" {
+    const alloc = std.testing.allocator;
+    var table = try assistant_presentation.parseTablePayload(alloc, token_breaks_table_source);
+    defer table.deinit(alloc);
+
+    var measures: [3]TableColumnMeasure = undefined;
+    measureTableColumns(table, &measures);
+    var widths: [3]usize = undefined;
+    try std.testing.expect(fitTableColumnWidths(&measures, 160, &widths));
+
+    // Check and Notes share the open width in proportion to their natural widths, and the long token breaks.
+    try std.testing.expectEqualSlices(usize, &.{ 73, 13, 64 }, &widths);
+
+    const out = try renderTableForTranscript(alloc, table, 160);
+    defer alloc.free(out);
+    _ = try expectGridLines(out, 160);
+    try std.testing.expect(std.mem.find(u8, out, "Pass (exit 0)") != null);
+}
+
+const token_heavy_table_source =
+    "| Path | Why |\n" ++
+    "|---|---|\n" ++
+    "| src/ui/render_engine/transcript_blocks.zig | Lays out assistant tables and wraps each cell inside the grid so long text stays readable |\n" ++
+    "| src/core/shared/display_width.zig | Measures display width while skipping escape sequences and keeps every grapheme whole |\n";
+
+test "fitTableColumnWidths shrinks token-heavy columns before prose" {
+    const alloc = std.testing.allocator;
+    var table = try assistant_presentation.parseTablePayload(alloc, token_heavy_table_source);
+    defer table.deinit(alloc);
+
+    var measures: [2]TableColumnMeasure = undefined;
+    measureTableColumns(table, &measures);
+    var widths: [2]usize = undefined;
+
+    // Path drops to its 16-cell soft floor, and Why takes the rest.
+    try std.testing.expect(fitTableColumnWidths(&measures, 60, &widths));
+    try std.testing.expectEqualSlices(usize, &.{ 16, 37 }, &widths);
+
+    // Why cannot fit on one line beside Path, so Path stays at its soft floor.
+    try std.testing.expect(fitTableColumnWidths(&measures, 100, &widths));
+    try std.testing.expectEqualSlices(usize, &.{ 16, 77 }, &widths);
+
+    // Why fits on one line, so it keeps its natural width and Path takes the rest.
+    try std.testing.expect(fitTableColumnWidths(&measures, 120, &widths));
+    try std.testing.expectEqualSlices(usize, &.{ 24, 89 }, &widths);
+}
+
+test "fitTableColumnWidths keeps leftover cells off a token-heavy column at its soft floor" {
+    // The rounding leftover goes to the open prose column, not to the settled token-heavy column.
+    const measures = [_]TableColumnMeasure{
+        .{ .natural = 102, .word = 44, .body_words = 2, .long_words = 2 },
+        .{ .natural = 60, .word = 57 },
+        .{ .natural = 24, .word = 22 },
+    };
+    var widths: [3]usize = undefined;
+    try std.testing.expect(fitTableColumnWidths(&measures, 39, &widths));
+    try std.testing.expectEqualSlices(usize, &.{ 16, 10, 3 }, &widths);
+}
+
+test "tableCellWords counts long tokens by display width" {
+    const nineteen = tableCellWords("aaaaaaaaaaaaaaaaaaa");
+    try std.testing.expectEqual(@as(usize, 19), nineteen.longest);
+    try std.testing.expectEqual(@as(usize, 0), nineteen.long);
+
+    const twenty = tableCellWords("aaaaaaaaaaaaaaaaaaaa");
+    try std.testing.expectEqual(@as(usize, 20), twenty.longest);
+    try std.testing.expectEqual(@as(usize, 1), twenty.count);
+    try std.testing.expectEqual(@as(usize, 1), twenty.long);
+
+    const wide = tableCellWords("表表表表表表表表表表");
+    try std.testing.expectEqual(@as(usize, 20), wide.longest);
+    try std.testing.expectEqual(@as(usize, 1), wide.long);
+
+    const zero_width = tableCellWords("a \u{200B} b");
+    try std.testing.expectEqual(@as(usize, 2), zero_width.count);
+    try std.testing.expectEqual(@as(usize, 1), zero_width.longest);
+
+    try std.testing.expectEqual(@as(usize, 2), tableCellWords("  a  b  ").count);
+
+    const styled = tableCellWords("\x1b[1m" ++ "aaaaaaaaaaaaaaaaaaaa" ++ "\x1b[0m");
+    try std.testing.expectEqual(@as(usize, 20), styled.longest);
+    try std.testing.expectEqual(@as(usize, 1), styled.long);
 }
 
 test "Unicode display units remain atomic in three-column vertical tables" {

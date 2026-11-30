@@ -48,6 +48,7 @@ export function traceObs(records: TraceRecord[], constants: Record<string, Value
 
 const substitutions: Record<string, string[]> = {
   HostLifecycle: ["Servers", "Project", "Reachable", "NeedsAuth", "MaxReloads", "MaxLeases"],
+  HostSwap: ["Ops", "MaxSwaps"],
   Credentials: ["Names", "Faults", "InitKinds", "InitEntries", "InitV1"],
   SignIn: ["MaxLogins", "MaxHosts", "MaxLeases", "Bridge", "CheckFirst"],
   ElicitationRouting: ["Versions", "MaxQ", "Slots", "Guard"],
@@ -57,8 +58,9 @@ const substitutions: Record<string, string[]> = {
   RefreshLease: ["RefreshMax", "Budget", "Slack", "Tolerance"],
   ErrorData: ["Cap", "MaxSize", "MaxChar", "Carry"],
   Connect: ["Std"],
-  ConfigEdit: ["Names", "Classes", "Checked", "KeyScan", "GuardRemove", "Atomic"],
+  ConfigEdit: ["Names", "Classes", "Checked", "KeyScan", "GuardRemove", "Atomic", "Deep"],
   McpRules: ["Tools", "OwnRules"],
+  SubagentAccess: ["Servers", "MaxRuns", "MaxViews", "Bridge", "DeniedFirst"],
   WireDepth: ["Limit", "Capacity", "EngineLimit", "MaxDepth"],
 };
 

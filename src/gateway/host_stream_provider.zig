@@ -3,6 +3,7 @@ const stream_provider = @import("../core/agent/stream_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
 const gateway_client = @import("client.zig");
 const vercel_protocol = @import("vercel_protocol.zig");
+const vercel_model_policy = @import("vercel_model_policy.zig");
 const vercel_failure_diagnostics = @import("vercel_failure_diagnostics.zig");
 const chat_completions_protocol = @import("chat_completions_protocol.zig");
 const credential_authority = @import("../core/auth/credential_authority.zig");
@@ -76,6 +77,12 @@ pub fn provider(context: *ProviderContext) stream_provider.Provider {
         .stream_fn = stream,
         .build_request_fn = buildRequest,
         .project_replay_fn = vercel_protocol.selectReplayParts,
+        // The host writes no compaction block, but its replies bind their
+        // reasoning as the native Gateway's do.
+        .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
+        // The host sends the native Gateway's request body, so a GPT-6 turn
+        // keeps the session's first effort and names a change as an update.
+        .effort_updates_fn = vercel_model_policy.effortUpdates,
     };
 }
 
@@ -85,6 +92,31 @@ pub fn initContext(
     transport: Transport,
 ) ProviderContext {
     return .{ .build_fn = build_fn, .endpoint = endpoint, .transport = transport };
+}
+
+test "host provider says which replies bind their reasoning and writes no compaction block" {
+    var context: ProviderContext = undefined;
+    const adapter = provider(&context);
+    const binds = adapter.binds_reasoning_fn.?;
+    try std.testing.expect(binds("anthropic/claude-opus-5.1"));
+    try std.testing.expect(binds("openai/gpt-6.1-sol"));
+    try std.testing.expect(!binds("google/gemini-3-pro"));
+    try std.testing.expect(!binds("anthropic/claude-sonnet-4.5"));
+    // A reply another route wrote names its model its own way.
+    try std.testing.expect(binds("claude-opus-4-6"));
+    try std.testing.expect(binds("gpt-6.1-sol"));
+    try std.testing.expect(!binds("gemini-4-hydrogen"));
+    try std.testing.expect(adapter.provider_compaction_fn == null);
+    try std.testing.expect(adapter.providerCompaction("anthropic/claude-opus-5.1") == null);
+}
+
+test "host provider takes effort updates for GPT-6 models only" {
+    var context: ProviderContext = undefined;
+    const adapter = provider(&context);
+    try std.testing.expect(adapter.effortUpdates("openai/gpt-6.1-sol"));
+    try std.testing.expect(!adapter.effortUpdates("openai/gpt-5.6"));
+    try std.testing.expect(!adapter.effortUpdates("anthropic/claude-opus-5.1"));
+    try std.testing.expect(!adapter.effortUpdates("google/gemini-3-pro"));
 }
 
 test "host provider selects replay without changing canonical input" {
@@ -202,6 +234,7 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
         stream_provider.EventSink.onReasoningChunk,
         request.cancel_flag,
         request.content_capture_limit,
+        .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages },
     ) catch |err| switch (err) {
         error.ReadFailed => return readFailure(&reader, request.cancel_flag),
         else => return err,
@@ -266,11 +299,13 @@ pub const GetResponse = struct {
 };
 
 /// Sends one GET through the host and reads its whole body, up to
-/// `max_body_bytes`. Checks `cancel_flag` and `deadline` before every host
-/// call, and pulses while the host has nothing ready, so a single-threaded
-/// runtime keeps serving input meanwhile. Headers reach the host as a JSON
-/// list of `{name, value}` objects. The handle is closed before returning.
-pub fn get(
+/// `max_body_bytes`. A body over the limit fails with `error.ResponseTooLarge`,
+/// so a caller can tell a size cap from a failed stream. Checks `cancel_flag`
+/// and `deadline` before every host call, and pulses while the host has nothing
+/// ready, so a single-threaded runtime keeps serving input meanwhile. Headers
+/// reach the host as a JSON list of `{name, value}` objects. The handle is
+/// closed before returning.
+pub fn getBounded(
     alloc: Allocator,
     transport: Transport,
     url: []const u8,
@@ -300,7 +335,7 @@ pub fn get(
         try pulse(cooperative_pulse);
     }
     const http_status = httpStatus(status_code) orelse return error.HostStreamFailed;
-    const body = try readBody(alloc, transport, handle, max_body_bytes, cancel_flag, deadline, cooperative_pulse);
+    const body = try readBoundedBody(alloc, transport, handle, max_body_bytes, cancel_flag, deadline, cooperative_pulse);
     return .{ .status = http_status, .body = body };
 }
 
@@ -433,8 +468,9 @@ test "host provider signals logical consumption only after valid uncancelled com
         .{ .body = text ++ "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"length\"}}\n\n" },
         .{ .body = "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"tool-calls\"}}\n\n" },
         .{ .body = text ++ "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"},\"code\":\"gateway_stream_timeout\"}\n\n" },
+        // A call with an empty id gets an fx id, so the reply is valid.
         .{ .body = "data: {\"type\":\"tool-call\",\"toolCallId\":\"\",\"toolName\":\"test_tool\",\"input\":{}}\n\n" ++
-            "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"tool-calls\"}}\n\n" },
+            "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"tool-calls\"}}\n\n", .expected_consumed = true },
         .{ .body = text ++ stop, .cancel_on_content = true },
         .{ .body = "upstream failure", .status = 500 },
         .{ .body = text ++ stop, .status = 0, .expected_error = error.HostStreamFailed },
@@ -524,6 +560,22 @@ fn readBody(
     deadline: ?std.Io.Clock.Timestamp,
     cooperative_pulse: ?stream_provider.CooperativePulse,
 ) ![]u8 {
+    return readBoundedBody(alloc, transport, handle, max_bytes, cancel_flag, deadline, cooperative_pulse) catch |err| switch (err) {
+        error.ResponseTooLarge => error.HostStreamFailed,
+        else => |other| other,
+    };
+}
+
+/// `readBody`, but a body over `max_bytes` fails with `error.ResponseTooLarge`.
+fn readBoundedBody(
+    alloc: Allocator,
+    transport: Transport,
+    handle: i32,
+    max_bytes: usize,
+    cancel_flag: *std.atomic.Value(bool),
+    deadline: ?std.Io.Clock.Timestamp,
+    cooperative_pulse: ?stream_provider.CooperativePulse,
+) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var chunk: [4096]u8 = undefined;
@@ -539,7 +591,7 @@ fn readBody(
         if (count < 0) return error.HostStreamFailed;
         if (count == 0) break;
         const len: usize = @intCast(count);
-        if (len > max_bytes - out.items.len) return error.HostStreamFailed;
+        if (len > max_bytes - out.items.len) return error.ResponseTooLarge;
         try out.appendSlice(alloc, chunk[0..len]);
     }
     return out.toOwnedSlice(alloc);
@@ -769,7 +821,7 @@ test "a host GET waits for its status and body while pulsing, then closes" {
     var host: ScriptedGet = .{ .pending_statuses = 2, .not_ready_reads = 1, .chunks = &.{ "hello ", "world" } };
     var pulses: CountingPulse = .{};
     var cancel_flag = std.atomic.Value(bool).init(false);
-    const response = try get(
+    const response = try getBounded(
         std.testing.allocator,
         host.transport(),
         "https://usage.example.test/v1/report",
@@ -791,18 +843,16 @@ test "a host GET waits for its status and body while pulsing, then closes" {
     try std.testing.expectEqual(@as(usize, 1), host.closes);
 }
 
-test "a host GET stops at its limit, on cancellation, on a failed status and at its deadline" {
+test "a host GET stops on cancellation, on a failed status and at its deadline" {
     const io = std.testing.io;
     const Case = struct {
         host: ScriptedGet,
-        max_body_bytes: usize = 64,
         cancelled_before: bool = false,
         cancel_on_pulse: bool = false,
         expired: bool = false,
         expected: anyerror,
     };
     const cases = [_]Case{
-        .{ .host = .{ .chunks = &.{ "hello ", "world" } }, .max_body_bytes = 5, .expected = error.HostStreamFailed },
         .{ .host = .{}, .cancelled_before = true, .expected = error.Cancelled },
         .{ .host = .{ .pending_statuses = 1 }, .cancel_on_pulse = true, .expected = error.Cancelled },
         .{ .host = .{ .status_result = -1 }, .expected = error.HostStreamFailed },
@@ -814,12 +864,12 @@ test "a host GET stops at its limit, on cancellation, on a failed status and at 
         var cancel_flag = std.atomic.Value(bool).init(case.cancelled_before);
         var pulses: CountingPulse = .{ .cancel_flag = if (case.cancel_on_pulse) &cancel_flag else null };
         const deadline: ?std.Io.Clock.Timestamp = if (case.expired) std.Io.Clock.Timestamp.now(io, .awake) else null;
-        try std.testing.expectError(case.expected, get(
+        try std.testing.expectError(case.expected, getBounded(
             std.testing.allocator,
             host.transport(),
             "https://usage.example.test/v1/report",
             &.{},
-            case.max_body_bytes,
+            64,
             &cancel_flag,
             deadline,
             pulses.callback(),
@@ -828,6 +878,14 @@ test "a host GET stops at its limit, on cancellation, on a failed status and at 
         try std.testing.expectEqual(host.opens, host.closes);
         try std.testing.expectEqual(@as(usize, if (case.cancelled_before) 0 else 1), host.opens);
     }
+}
+
+test "a host GET over its limit reports ResponseTooLarge" {
+    const url = "https://usage.example.test/v1/report";
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var bounded_host: ScriptedGet = .{ .chunks = &.{ "hello ", "world" } };
+    try std.testing.expectError(error.ResponseTooLarge, getBounded(std.testing.allocator, bounded_host.transport(), url, &.{}, 5, &cancel_flag, null, null));
+    try std.testing.expectEqual(bounded_host.opens, bounded_host.closes);
 }
 
 test "a key quoted in a gateway error never reaches the failure detail" {

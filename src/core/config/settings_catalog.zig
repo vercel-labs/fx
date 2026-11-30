@@ -36,9 +36,12 @@ pub const SettingId = enum {
     ultrafast_mode,
     permission_mode,
     sound_level,
-    startup_scrollback,
     prompt_history,
+    rex_session_rename,
 };
+
+/// The ConfigChange source of an effort change, which the TUI and ACP both send.
+pub const effort_change_source = "effort";
 
 pub const Spec = struct {
     id: SettingId,
@@ -62,8 +65,8 @@ pub const Snapshot = struct {
     slash_menu_categories: bool = true,
     collapse_tool_calls: bool = false,
     session_titles: bool = true,
-    startup_scrollback: bool = true,
     prompt_history: bool = true,
+    rex_session_rename: bool = true,
     sound_level: []const u8 = "on",
 
     pub fn value(self: Snapshot, id: SettingId) []const u8 {
@@ -79,8 +82,8 @@ pub const Snapshot = struct {
             .slash_menu_categories => onOff(self.slash_menu_categories),
             .collapse_tool_calls => onOff(self.collapse_tool_calls),
             .session_titles => onOff(self.session_titles),
-            .startup_scrollback => onOff(self.startup_scrollback),
             .prompt_history => onOff(self.prompt_history),
+            .rex_session_rename => onOff(self.rex_session_rename),
             .sound_level => self.sound_level,
         };
     }
@@ -192,14 +195,9 @@ pub const Menu = struct {
     category: Category = .all,
     selected_index: usize = 0,
     window_start: usize = 0,
-    startup_scrollback: bool = true,
 
     pub fn open(self: *Menu) void {
         self.* = .{ .active = true };
-    }
-
-    pub fn openWithStartupScrollback(self: *Menu, enabled: bool) void {
-        self.* = .{ .active = true, .startup_scrollback = enabled };
     }
 
     pub fn close(self: *Menu) void {
@@ -272,8 +270,8 @@ const specs = [_]Spec{
     .{ .id = .permission_mode, .category = .agent, .label = "Permission mode", .description = "Choose when fx asks before taking actions" },
     .{ .id = .session_titles, .category = .agent, .label = "Session titles", .description = "Generate a short session title from the first prompt" },
     .{ .id = .sound_level, .category = .notifications, .label = "Sound level", .description = "Choose off, on, or max sounds and terminal bells" },
-    .{ .id = .startup_scrollback, .category = .advanced, .label = "Startup scrollback", .description = "Restore terminal output when fx starts" },
     .{ .id = .prompt_history, .category = .advanced, .label = "Prompt history", .description = "Save accepted prompts and slash commands for composer history" },
+    .{ .id = .rex_session_rename, .category = .advanced, .label = "Rex session names", .description = "In a Rex tab, name the Rex session after the chat title when Rex lets agents rename sessions" },
 };
 
 const on_off_options = [_][]const u8{ "off", "on" };
@@ -358,8 +356,8 @@ fn staticOptionsFor(id: SettingId) []const []const u8 {
         .slash_menu_categories,
         .collapse_tool_calls,
         .session_titles,
-        .startup_scrollback,
         .prompt_history,
+        .rex_session_rename,
         => &on_off_options,
         .sound_level => &sound_level_options,
         .permission_mode => &permission_options,
@@ -416,7 +414,6 @@ test "settings catalog projects grouped searchable preferences" {
         .permission_mode = "ask",
         .statusline_context = true,
         .statusline_workspace = false,
-        .startup_scrollback = true,
         .prompt_history = true,
         .sound_level = "on",
     };
@@ -431,9 +428,12 @@ test "settings catalog projects grouped searchable preferences" {
     try std.testing.expectEqual(SettingId.model, current_model.id);
     try std.testing.expectEqualStrings("zai/glm-5.2", current_model.value);
 
-    const startup = itemAt(snapshot, .all, "restore startup", 0).?;
-    try std.testing.expectEqual(SettingId.startup_scrollback, startup.id);
-    try std.testing.expectEqualStrings("on", startup.value);
+    const history = itemAt(snapshot, .advanced, "", 0).?;
+    try std.testing.expectEqual(SettingId.prompt_history, history.id);
+    try std.testing.expectEqualStrings("on", history.value);
+    const rex = itemAt(snapshot, .advanced, "", 1).?;
+    try std.testing.expectEqual(SettingId.rex_session_rename, rex.id);
+    try std.testing.expectEqualStrings("on", rex.value);
     try std.testing.expect(itemAt(snapshot, .all, "missing preference", 0) == null);
 }
 
@@ -458,7 +458,6 @@ test "settings catalog returns typed edit choices without effects" {
         .supports_fast_mode = true,
         .permission_mode = "ask",
         .statusline_context = true,
-        .startup_scrollback = true,
         .prompt_history = true,
         .sound_level = "on",
     };
@@ -508,7 +507,6 @@ test "settings menu navigates rows and changes selected values inline" {
         .fast_mode = true,
         .permission_mode = "ask",
         .statusline_context = true,
-        .startup_scrollback = true,
         .prompt_history = true,
         .sound_level = "on",
     };
@@ -533,9 +531,6 @@ test "settings menu navigates rows and changes selected values inline" {
     menu.category = .agent;
     menu.selected_index = 0;
     try std.testing.expect(menu.changeSelectedOption(&snapshot, "", 1) == null);
-
-    menu.openWithStartupScrollback(false);
-    try std.testing.expect(!menu.startup_scrollback);
 }
 
 test "notification level keeps the existing off on and max policy" {

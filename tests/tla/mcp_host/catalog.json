@@ -139,5 +139,28 @@
       { "config": "Connect.findings-reissue.cfg", "invariant": "NoReissue" }
     ],
     "repair": []
+  },
+  {
+    "module": "SharedServers",
+    "smoke": "SharedServers.cfg",
+    "stress": "SharedServers.stress.cfg",
+    "findings": [],
+    "repair": []
+  },
+  {
+    "module": "OwnerWake",
+    "smoke": "OwnerWake.cfg",
+    "stress": "OwnerWake.stress.cfg",
+    "findings": [
+      { "config": "OwnerWake.findings.cfg", "invariant": "HeldStartLooksAgainSoon" }
+    ],
+    "repair": []
+  },
+  {
+    "module": "HostSwap",
+    "smoke": "HostSwap.cfg",
+    "stress": "HostSwap.stress.cfg",
+    "findings": [],
+    "repair": []
   }
 ]

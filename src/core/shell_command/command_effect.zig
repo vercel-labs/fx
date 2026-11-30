@@ -1,5 +1,6 @@
 const std = @import("std");
 const command_lex = @import("command_lex.zig");
+const env_settings = @import("../config/env_settings.zig");
 const safe_git = @import("safe_git.zig");
 
 const max_command_bytes = 8 * 1024;
@@ -1246,14 +1247,22 @@ fn expectArgv(expected: []const []const u8, actual: []const []const u8) !void {
     }
 }
 
+/// Appends `value` as one single-quoted shell word. Single quotes cannot be
+/// escaped inside single quotes, so each one closes the word, adds an escaped
+/// quote, and reopens it.
 fn appendShellSingleQuoted(
     list: *std.ArrayList(u8),
     alloc: std.mem.Allocator,
     value: []const u8,
 ) !void {
-    std.debug.assert(std.mem.findScalar(u8, value, '\'') == null);
     try list.append(alloc, '\'');
-    try list.appendSlice(alloc, value);
+    for (value) |byte| {
+        if (byte == '\'') {
+            try list.appendSlice(alloc, "'\\''");
+        } else {
+            try list.append(alloc, byte);
+        }
+    }
     try list.append(alloc, '\'');
 }
 
@@ -1271,6 +1280,21 @@ fn buildPrintfCommand(
         try appendShellSingleQuoted(&command, alloc, value);
     }
     return command.toOwnedSlice(alloc);
+}
+
+test "shell quoting writes a single quote as close, escaped quote, reopen" {
+    const cases = [_]struct { value: []const u8, expected: []const u8 }{
+        .{ .value = "it's", .expected = "printf '%s' 'it'\\''s'" },
+        .{ .value = "", .expected = "printf '%s' ''" },
+        .{ .value = "'''", .expected = "printf '%s' ''\\'''\\'''\\'''" },
+        .{ .value = "'x", .expected = "printf '%s' ''\\''x'" },
+        .{ .value = "x'", .expected = "printf '%s' 'x'\\'''" },
+    };
+    for (cases) |case| {
+        const command = try buildPrintfCommand(std.testing.allocator, "%s", &.{case.value});
+        defer std.testing.allocator.free(command);
+        try std.testing.expectEqualStrings(case.expected, command);
+    }
 }
 
 fn expectNativePrintfEquivalent(command: []const u8, target_os: std.Target.Os.Tag) !void {
@@ -2203,12 +2227,29 @@ fn parityShellPath(shell: ParityShell) !?[]const u8 {
         std.Io.Dir.accessAbsolute(std.testing.io, path, .{}) catch continue;
         return path;
     }
-    if (try std.testing.environ.contains(std.testing.allocator, "FX_TEST_SHELL_PARITY_ALL_SHELLS")) {
+    var environ = try std.process.Environ.createMap(std.testing.environ, std.testing.allocator);
+    defer environ.deinit();
+    if (missingShellFails(environ.get("FX_TEST_SHELL_PARITY_ALL_SHELLS"))) {
         // The failure output names the path where the shell was expected.
         std.testing.expectEqualStrings(shell.paths[0], "") catch {};
         return error.TestShellParityShellMissing;
     }
     return null;
+}
+
+/// Whether `raw`, the value of `FX_TEST_SHELL_PARITY_ALL_SHELLS`, makes a
+/// missing shell fail the check instead of skipping it. Only an on value such
+/// as `1` turns it on.
+fn missingShellFails(raw: ?[]const u8) bool {
+    return env_settings.testSwitchOn(raw);
+}
+
+test "only an on value fails a missing parity shell" {
+    try std.testing.expect(!missingShellFails(null));
+    try std.testing.expect(!missingShellFails("0"));
+    try std.testing.expect(!missingShellFails(""));
+    try std.testing.expect(!missingShellFails("false"));
+    try std.testing.expect(missingShellFails("1"));
 }
 
 fn runParityShell(

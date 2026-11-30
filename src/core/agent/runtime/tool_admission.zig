@@ -1086,6 +1086,8 @@ fn appendLocalGrant(arena: Allocator, grants: *std.ArrayList(PermissionGrant), g
     try grants.append(arena, grant);
 }
 
+/// The grants keep `shell_epoch`, the epoch the answer was given in, not the
+/// epoch current when they are recorded.
 pub fn applyInitialSessionGrants(
     hooks: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -1093,30 +1095,17 @@ pub fn applyInitialSessionGrants(
     workspace_root: []const u8,
     call: ToolCall,
     target_path: []const u8,
+    shell_epoch: u64,
 ) !void {
-    const command_call = try tooling_tool_admission.callUsesCommandAuthority(
+    const grants = try tooling_tool_admission.suggestedSessionGrantsForCall(
+        workspace_root,
         hooks.tool_registry,
         arena,
         call,
-    );
-    const permission_name = if (command_call) "run_command" else call.name;
-    const target_kind = if (command_call)
-        tool_dispatch.PermissionTargetKind.command_cwd
-    else if (hooks.tool_registry.lookup(call.name)) |tool|
-        tool.permission_target_kind
-    else
-        .none;
-    const grants = try permissions.suggestedSessionGrants(
-        arena,
-        workspace_root,
-        permission_name,
         target_path,
-        target_kind,
+        shell_epoch,
     );
     for (grants) |grant| {
-        if (std.mem.eql(u8, permissions.permissionNameForTool(grant.tool_name), "bash")) {
-            shell_snapshot.processOwner().recordShellGrant(grant.target_path);
-        }
         try appendLocalGrant(arena, local_grants, grant);
         try propagateGrant(hooks, grant);
     }
@@ -1127,8 +1116,11 @@ pub fn applyFrozenFileMutationSessionGrants(
     hooks: *const AgentRuntimeDeps,
     local_grants: *std.ArrayList(PermissionGrant),
     frozen_grants: []const PermissionGrant,
+    shell_epoch: u64,
 ) !void {
-    for (frozen_grants) |grant| {
+    for (frozen_grants) |frozen| {
+        var grant = frozen;
+        grant.shell_epoch = shell_epoch;
         const existed = permissions.sessionGrantAllowed(
             local_grants.items,
             grant.tool_name,
@@ -1139,7 +1131,7 @@ pub fn applyFrozenFileMutationSessionGrants(
     }
 }
 
-pub fn appendFrozenFileMutationGrants(
+fn appendFrozenFileMutationGrants(
     arena: Allocator,
     grants: *std.ArrayList(PermissionGrant),
     frozen_grants: []const PermissionGrant,
@@ -1149,11 +1141,36 @@ pub fn appendFrozenFileMutationGrants(
     }
 }
 
+pub fn appendOnceFileMutationExecutionGrants(
+    arena: Allocator,
+    grants: *std.ArrayList(PermissionGrant),
+    file_auth: file_mutation_contract.FileExecutionAuthorization,
+    shell_epoch: u64,
+) !void {
+    // Prefer exact recorded approved_once_grants first (defense-in-depth so a
+    // .once execution never falls through to a wider directory grant_offer).
+    const once_grants: []const PermissionGrant = if (file_auth.approved_once_grants.len > 0)
+        file_auth.approved_once_grants
+    else if (file_auth.read_disclosure_required and
+        file_auth.approval_intent == .equality_disclosure)
+        try tooling_tool_admission.exactTargetReadGrants(
+            arena,
+            file_auth.policy_targets,
+            shell_epoch,
+        )
+    else if (file_auth.grant_offer) |offer|
+        offer.grants
+    else
+        return;
+    try appendFrozenFileMutationGrants(arena, grants, once_grants);
+}
+
 fn propagateGrant(hooks: *const AgentRuntimeDeps, grant: PermissionGrant) !void {
-    try hooks.propagate_grant(hooks.ctx, grant.tool_name, grant.target_path);
+    try hooks.propagate_grant(hooks.ctx, grant.tool_name, grant.target_path, grant.shell_epoch);
     try hooks.push_event(hooks.ctx, .{ .session_grant = .{
         .tool_name = try std.heap.c_allocator.dupe(u8, grant.tool_name),
         .target_path = try std.heap.c_allocator.dupe(u8, grant.target_path),
+        .shell_epoch = grant.shell_epoch,
     } });
 }
 
@@ -1362,12 +1379,12 @@ test "turn file mutation denial state is local and does not retain approvals" {
     try root_denials.rememberHumanDenial(
         std.testing.allocator,
         action_a,
-        .{ .decision = .once, .human_approval = .once },
+        .{ .decision = .once, .human_approval = .{ .kind = .once, .shell_epoch = 0 } },
     );
     try root_denials.rememberHumanDenial(
         std.testing.allocator,
         action_a,
-        .{ .decision = .always, .human_approval = .always },
+        .{ .decision = .always, .human_approval = .{ .kind = .always, .shell_epoch = 0 } },
     );
     try root_denials.rememberHumanDenial(
         std.testing.allocator,
@@ -1390,4 +1407,42 @@ test "turn file mutation denial state is local and does not retain approvals" {
     try std.testing.expect(root_denials.preservedOutcome(action_b) == null);
     try std.testing.expect(child_denials.preservedOutcome(action_a) == null);
     try std.testing.expect(child_denials.preservedOutcome(action_b) != null);
+}
+
+test "FXC-2336_U2: an equality-disclosure once with no recorded grants falls back to exact read grants" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const target_path = "/workspace/secret.txt";
+    const items = [_]file_mutation_contract.EvaluatedPermissionTarget{.{
+        .kind = .target,
+        .disposition = .target_entry,
+        .path_end = target_path.len,
+        .expected_identity = null,
+        .rule = .none,
+        .session_grant_allowed = false,
+    }};
+    // The fallback reads only the policy targets and the approval fields, never the input.
+    const file_auth: file_mutation_contract.FileExecutionAuthorization = .{
+        .input = undefined,
+        .policy_targets = .{
+            .canonical_target_path = target_path,
+            .anchor = .{
+                .scope = .workspace,
+                .path_end = "/workspace".len,
+                .identity = .{ .device = 0, .inode = 0, .kind = .directory },
+                .relative_components = &.{},
+            },
+            .traversal_directories = &.{},
+            .items = &items,
+            .prompt_required = true,
+        },
+        .read_disclosure_required = true,
+        .approval_intent = .equality_disclosure,
+    };
+    var grants: std.ArrayList(PermissionGrant) = .empty;
+    try appendOnceFileMutationExecutionGrants(arena_state.allocator(), &grants, file_auth, 7);
+    try std.testing.expectEqual(@as(usize, 1), grants.items.len);
+    try std.testing.expectEqualStrings("read", grants.items[0].tool_name);
+    try std.testing.expectEqualStrings(target_path, grants.items[0].target_path);
+    try std.testing.expectEqual(@as(u64, 7), grants.items[0].shell_epoch);
 }

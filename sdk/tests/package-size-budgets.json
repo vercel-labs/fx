@@ -1,13 +1,13 @@
 {
   "libfx": {
-    "packed": 4042000,
-    "unpacked": 11647000
+    "packed": 4106000,
+    "unpacked": 11382729
   },
   "fx-core.wasm": {
-    "bytes": 2465000
+    "bytes": 2297744
   },
   "fx-term.wasm": {
-    "bytes": 4254000
+    "bytes": 4644000
   },
   "engine.js": {
     "gzip": 34600
@@ -19,19 +19,19 @@
     "gzip": 490
   },
   "@libfx/libfx-darwin-arm64": {
-    "packed": 3992000,
-    "unpacked": 8520000
+    "packed": 2451069,
+    "unpacked": 5480656
   },
   "@libfx/libfx-darwin-x64": {
-    "packed": 4359000,
-    "unpacked": 9821000
+    "packed": 2689496,
+    "unpacked": 6158981
   },
   "@libfx/libfx-linux-arm64-gnu": {
-    "packed": 4065000,
-    "unpacked": 8456000
+    "packed": 2521027,
+    "unpacked": 5307200
   },
   "@libfx/libfx-linux-x64-gnu": {
-    "packed": 4302000,
-    "unpacked": 9942000
+    "packed": 2627444,
+    "unpacked": 6285504
   }
 }
