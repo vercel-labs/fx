@@ -6785,6 +6785,103 @@ test "closing the first instance makes its clipboard read finish without it and 
     try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
 }
 
+test "after the first instance closes, a cue left in its slot never visits its closed screen and waits for the reply on screen" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const second = try addTestInstanceAgent(&app, "second");
+    try App.AgentsAppRuntime.closeFirstInstance(&app);
+    try std.testing.expect(app.screenAgent() == &second.agent);
+
+    // Another instance's turn ends while the reply on screen still paces.
+    // Its cue goes to the first slot's queue, which outlives the first
+    // instance (`builtins/hooks/notifications.zig` `enqueue`).
+    try app.pacer.enqueue(alloc, "reply still pacing");
+    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .notification = .{ .kind = .turn_end } });
+
+    const Ticks = struct {
+        closed_visits: usize = 0,
+
+        fn tick(self: *@This(), a: *App, agent: *agents.Agent) anyerror!void {
+            if (agent == &a.main_agent) self.closed_visits += 1;
+            try App.tickAgentInContext({}, a, agent);
+        }
+    };
+    var ticks: Ticks = .{};
+    try App.AgentsAppRuntime.tickChildren(&app, &ticks, Ticks.tick);
+
+    try std.testing.expectEqual(@as(usize, 0), ticks.closed_visits);
+    try std.testing.expectEqual(false, app.main_agent.worker.hasPendingEvents());
+    try std.testing.expectEqual(@as(usize, 1), app.notifications.pending_turn_end_success);
+    // Held until the reply on screen is shown, as while the first instance is open.
+    try std.testing.expectEqual(false, app.shell.render_requests.hasReason(.notification));
+}
+
+test "a theme change after the first instance closes retints the hidden agents but not the closed first screen" {
+    const alloc = std.testing.allocator;
+    const shared_theme = @import("core/shared/theme.zig");
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    app.shell.layout = .{ .cols = 80, .rows = 24, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 };
+    const second = try addTestInstanceAgent(&app, "second");
+    try App.AgentsAppRuntime.closeFirstInstance(&app);
+    try std.testing.expect(app.screenAgent() == &second.agent);
+    const hidden = try addTestChildAgent(&app, "hidden");
+
+    var dark = shared_theme.fx_dark;
+    dark.name = "probe-dark";
+    dark.inline_code_open = "\x1b[38;2;136;192;208m";
+    var light = shared_theme.fx_light;
+    light.name = "probe-light";
+    light.inline_code_open = "\x1b[38;2;23;108;116m";
+
+    const Fill = struct {
+        fn run(_: void, a: *App, _: *agents.Agent) anyerror!void {
+            _ = try a.shell.appendRawTranscriptEntryClassified(a.alloc, "\x1b[38;2;136;192;208mshown\x1b[39m\n", .tool_status);
+        }
+    };
+    try App.AgentsAppRuntime.visit(&app, hidden, {}, Fill.run);
+    // The closed first screen is empty after the close; a row put there
+    // shows whether the theme change visits it.
+    app.shell.swapSlot(&app.main_screen.transcript);
+    _ = try app.shell.appendRawTranscriptEntryClassified(alloc, "\x1b[38;2;136;192;208mclosed\x1b[39m\n", .tool_status);
+    app.shell.swapSlot(&app.main_screen.transcript);
+
+    App.AgentsAppRuntime.retintHiddenScreens(&app, dark, light);
+
+    try std.testing.expect(std.mem.find(u8, hidden.screen.transcript.notebook.transcript.items, "\x1b[38;2;23;108;116mshown") != null);
+    try std.testing.expect(std.mem.find(u8, app.main_screen.transcript.notebook.transcript.items, "\x1b[38;2;136;192;208mclosed") != null);
+}
+
+test "after the first instance closes, it has no hidden draft to hand out" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const second = try addTestInstanceAgent(&app, "second");
+    try App.AgentsAppRuntime.closeFirstInstance(&app);
+    try std.testing.expect(app.screenAgent() == &second.agent);
+    const hidden = try addTestChildAgent(&app, "hidden");
+
+    try std.testing.expect(App.AgentsAppRuntime.hiddenDraftOf(&app, &app.main_agent) == null);
+    try std.testing.expect(App.AgentsAppRuntime.hiddenDraftOf(&app, &hidden.agent) == &hidden.screen.draft);
+    try std.testing.expect(App.AgentsAppRuntime.hiddenDraftOf(&app, &second.agent) == null);
+}
+
 // The per-step refresh of a selected MCP tool reads the host's rules through the agent's own deps, in
 // the mode of the agent that runs it: none in full access, so a tool a deny rule names stays, and the
 // host's rules in ask (tests/tla/mcp_host/McpRules.tla `FullAccessIgnoresRules`, `DenyHoldsOutside`).
