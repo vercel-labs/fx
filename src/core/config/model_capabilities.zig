@@ -503,12 +503,54 @@ pub fn resolveUltrafastProviderOptions(
 ) error{UltrafastUnavailable}!ResolvedProviderOptions {
     var options = resolveProviderOptionsForCapabilities(capabilities, effort, fast_mode);
     if (!ultrafast_mode) return options;
-    if (provider != .gateway or !std.mem.startsWith(u8, model, "openai/") or !capabilities.supports_ultrafast_mode) {
+    if (!ultrafastRoute(provider, model) or !capabilities.supports_ultrafast_mode) {
         return error.UltrafastUnavailable;
     }
     options.fast = false;
     options.ultrafast = true;
     return options;
+}
+
+/// Ultrafast goes only to OpenAI models on AI Gateway.
+fn ultrafastRoute(provider: model_provider.ProviderId, model: []const u8) bool {
+    return provider == .gateway and std.mem.startsWith(u8, model, "openai/");
+}
+
+pub const UltrafastAvailability = enum { available, missing, unknown };
+
+/// What fx knows about `model`'s Ultrafast mode. A model off the Ultrafast
+/// route never has it. On the route only a loaded catalog entry can say it has
+/// none, so before that entry loads the answer is unknown.
+pub fn ultrafastAvailability(
+    capabilities: Capabilities,
+    provider: model_provider.ProviderId,
+    model: []const u8,
+    catalog_entry_loaded: bool,
+) UltrafastAvailability {
+    if (!ultrafastRoute(provider, model)) return .missing;
+    if (capabilities.supports_ultrafast_mode) return .available;
+    return if (catalog_entry_loaded) .missing else .unknown;
+}
+
+test "Ultrafast availability is unknown only for a Gateway OpenAI model whose catalog entry has not loaded" {
+    const priced = Capabilities{ .supports_ultrafast_mode = true };
+    const cases = [_]struct {
+        capabilities: Capabilities,
+        provider: model_provider.ProviderId,
+        model: []const u8,
+        loaded: bool,
+        expected: UltrafastAvailability,
+    }{
+        .{ .capabilities = priced, .provider = .gateway, .model = "openai/gpt-6-astra", .loaded = true, .expected = .available },
+        .{ .capabilities = .{}, .provider = .gateway, .model = "openai/gpt-5.6-sol", .loaded = true, .expected = .missing },
+        .{ .capabilities = .{}, .provider = .gateway, .model = "openai/gpt-6-astra", .loaded = false, .expected = .unknown },
+        .{ .capabilities = .{}, .provider = .gateway, .model = "google/gemini-4-neon", .loaded = false, .expected = .missing },
+        .{ .capabilities = .{}, .provider = .google, .model = "gemini-4-neon", .loaded = false, .expected = .missing },
+        .{ .capabilities = priced, .provider = .codex, .model = "openai/gpt-6-astra", .loaded = true, .expected = .missing },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.expected, ultrafastAvailability(case.capabilities, case.provider, case.model, case.loaded));
+    }
 }
 
 test "Ultrafast requires explicit opt-in and verified OpenAI Gateway capability" {

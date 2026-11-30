@@ -154,8 +154,8 @@ pub fn complete(alloc: Allocator, request: Request) Error!Outcome {
         };
     };
     defer streamed.deinit(alloc);
-    if (request.model_calls) |sink| sink.record(model_call_record.ofResult(
-        sink.provider,
+    if (request.model_calls) |sink| sink.record(model_call_record.ofSinkResult(
+        sink,
         request.model,
         callPurpose(request.purpose),
         started_ms,
@@ -457,7 +457,7 @@ pub const CompactorCaller = struct {
             };
         };
         defer streamed.deinit(alloc);
-        if (self.model_calls) |sink| sink.record(model_call_record.ofResult(sink.provider, self.model, .compaction, started_ms, io_mod.milliTimestamp(), &streamed, call.cancel_flag.load(.seq_cst)));
+        if (self.model_calls) |sink| sink.record(model_call_record.ofSinkResult(sink, self.model, .compaction, started_ms, io_mod.milliTimestamp(), &streamed, call.cancel_flag.load(.seq_cst)));
         if (call.cancel_flag.load(.seq_cst)) return error.Cancelled;
         const completion = switch (streamed) {
             .failed => |failure| {
@@ -1087,7 +1087,7 @@ test "a provider compaction request whose effort updates a fallback refuses goes
     }
 }
 
-test "the summary caller asks its Gateway stream which replies bind their reasoning, even one that writes no compaction block" {
+test "the summary caller asks its route's stream which replies bind their reasoning, even one that writes no compaction block" {
     const testing = std.testing;
     const Host = struct {
         fn stream(_: ?*anyopaque, _: Allocator, _: agent_stream_provider.ModelRequest) anyerror!agent_stream_provider.Result {

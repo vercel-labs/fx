@@ -412,6 +412,42 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
       }
     }
 
+    // 3b. A bare fx login on a terminal that hung up before it started ends
+    // quietly before its provider question, without starting the Vercel sign-in.
+    // Linux reports such a pty as not a terminal, which must not read as a pipe.
+    {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-login-")));
+      const home = join(root, "home");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      const issuerRequests: string[] = [];
+      const vercelIssuer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          issuerRequests.push(`${request.method} ${new URL(request.url).pathname}`);
+          return new Response("not found", { status: 404 });
+        },
+      });
+      try {
+        const closedLogin = await runPty({
+          mode: "immediate",
+          argv: ["login"],
+          cwd: root,
+          env: {
+            HOME: home,
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_OAUTH_ISSUER_URL: `http://127.0.0.1:${vercelIssuer.port}`,
+          },
+        });
+        expect(closedLogin).toEqual({ status: 129, stderr: "" });
+        expect(issuerRequests).toEqual([]);
+        mark({ termState: "hung_up", phase: "done", errKind: "TerminalHungUp", errOnOpenTerm: false, hasCatch: false, outcome: "quiet_129", msgPrinted: "none" });
+      } finally {
+        vercelIssuer.stop(true);
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
     // 4. Write-side hang-ups (catch=false: fx status, fx replay, fx ask mid-stream; catch=true: fx login --api-key).
     {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-write-")));

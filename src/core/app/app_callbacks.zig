@@ -796,7 +796,6 @@ pub fn Bindings(comptime App: type) type {
                                     };
                                     defer if (session_display) |bytes| alloc.free(bytes);
                                     const session_label = tool_presentation.terminalSessionCompletedActionLabel(
-                                        alloc,
                                         app.toolRegistry(agent),
                                         session_call,
                                     ) catch |err| blk: {
@@ -1611,14 +1610,14 @@ pub fn Bindings(comptime App: type) type {
             });
         }
 
-        fn agentPushSessionNotice(ctx: *anyopaque, text: []const u8) !void {
+        fn agentPushSessionNotice(ctx: *anyopaque, topic: []const u8, text: []const u8) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             if (comptime @hasDecl(@TypeOf(agent.session), "claimContextNotice")) {
                 if (!try agent.session.claimContextNotice(std.heap.c_allocator, text)) return;
             }
             try app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{
-                .topic = "effort",
+                .topic = topic,
                 .tone = .neutral,
                 .body = text,
             });
@@ -1914,48 +1913,10 @@ pub fn Bindings(comptime App: type) type {
                 }
                 // The picker borrows the composer as its query box; the
                 // person's draft goes back when the pick or the close is done.
-                closeComposerMenusForWorker(app, "worker_model_picker");
+                input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, "worker_model_picker");
                 app.input_runtime.stashModelPickerDraft();
                 try input_completion_runtime.CompletionRuntime(App).openCurrentModelPicker(app);
             }
-        }
-
-        /// A worker's model picker or key prompt takes the composer, so every
-        /// menu that holds the composer as its query (`catalogMenuOwnsComposer`
-        /// in `input_paste_runtime.zig`) closes first: one left open would
-        /// take Enter, Esc, and Ctrl+C ahead of it. `/effort`, `/usage`, and
-        /// the agent list give back the draft they set aside, so their query
-        /// is never kept as the draft. The other menus set nothing aside, so
-        /// the composer keeps its text: a shortcut bound to `/help` opens help
-        /// over the person's draft.
-        fn closeComposerMenusForWorker(app: *App, reason: []const u8) void {
-            const InputRuntime = @TypeOf(app.input_runtime);
-            if (comptime @hasDecl(InputRuntime, "cancelEffortMenu")) _ = app.input_runtime.cancelEffortMenu(app.alloc, reason);
-            if (comptime @hasField(InputRuntime, "usage_menu")) app_commands.Handlers(App).closeUsageMenu(app, reason);
-            if (comptime @hasField(InputRuntime, "help_menu")) app.input_runtime.help_menu.close();
-            if (comptime @hasField(InputRuntime, "settings_menu")) app.input_runtime.settings_menu.close();
-            if (comptime @hasField(App, "model_cache")) {
-                if (app.model_cache.menu.active) app.model_cache.closeMenu();
-            }
-            if (comptime @hasDecl(App, "mcpHostMenuKey")) {
-                if (app.mcp.hostMenuActive()) app.mcp.closeHostMenu();
-            }
-            if (comptime @hasField(App, "skills")) {
-                if (app.skills.menu.active and !app.skills.menu.origin.isMention()) app.skills.closeMenu();
-            }
-            if (comptime agents.hasAgentField(App, "session_persistence")) {
-                // The session picker is the composer's agent's. A hidden
-                // subagent's events run with that subagent as the screen's
-                // owner (`visitScreen`), so `screenAgentOf` would name it.
-                const composer_agent: *AppAgent = if (comptime @hasField(App, "agent_on_screen"))
-                    (if (app.agent_on_screen) |child| &child.agent else &app.main_agent)
-                else
-                    agents.screenAgentOf(app);
-                if (composer_agent.session_persistence.session_picker.active) {
-                    app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, composer_agent);
-                }
-            }
-            if (comptime @hasDecl(App, "openAgentsMenu")) _ = app_agents_runtime.Runtime(App).closeMenu(app);
         }
 
         fn workerBridgeOpenGoogleApiKeyPicker(ctx: *anyopaque) !void {
@@ -1969,7 +1930,7 @@ pub fn Bindings(comptime App: type) type {
                 if (comptime @hasField(InputRuntime, "model_picker_draft")) {
                     if (app.input_runtime.model_picker_draft != null or app.input_runtime.card_model_picker_draft != null) return;
                 }
-                closeComposerMenusForWorker(app, "worker_google_api_key_prompt");
+                input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, "worker_google_api_key_prompt");
                 try provider_picker_runtime.Runtime(App).openGoogleApiKeyPrompt(app);
             }
         }
@@ -3291,6 +3252,22 @@ test "subagent status renderer honors session and parent workspace toggles" {
     app.statusline_session = false;
     app.workspace_identity.enabled = false;
     try std.testing.expectEqualStrings("gpt-5.5 · high", renderer.render(&buf, status));
+}
+
+test "a session notice keeps the topic its caller gives" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+
+    const deps = Bindings(FakeApp).agentRuntimeDeps(&app, (&app).agent());
+    try deps.push_session_notice.?(deps.ctx, "served model", "requested model \"gpt-4o\", but the server answered with \"llama3\"");
+    try deps.push_session_notice.?(deps.ctx, "effort", "Effort is not sent.");
+
+    try std.testing.expectEqual(@as(usize, 2), app.agent().worker.events.items.len);
+    const served = app.agent().worker.events.items[0].semantic_notice;
+    try std.testing.expectEqualStrings("served model", served.topic);
+    try std.testing.expectEqual(types.NoticeTone.neutral, served.tone);
+    const effort = app.agent().worker.events.items[1].semantic_notice;
+    try std.testing.expectEqualStrings("effort", effort.topic);
 }
 
 test "agent context and system notices share semantic transport with distinct fields" {

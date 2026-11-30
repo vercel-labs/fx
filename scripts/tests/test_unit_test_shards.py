@@ -1,0 +1,221 @@
+from __future__ import annotations
+
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from scripts import unit_test_shards as shards
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+def fake_src(root: pathlib.Path, files: dict[str, int]) -> pathlib.Path:
+    """Writes `files`, each a path from src/ without `.zig` and its number of
+    named tests, under root/src."""
+    src = root / "src"
+    for namespace, count in files.items():
+        path = src / f"{namespace}.zig"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tests = "".join(f'test "case {i}" {{}}\n' for i in range(count))
+        path.write_text("const std = @import(\"std\");\ntest {}\n" + tests, encoding="utf-8")
+    return src
+
+
+def selecting_shards(filters_by_shard: list[list[str]], namespace: str) -> list[int]:
+    name = shards.test_name_prefix(namespace) + "a description"
+    return [i for i, filters in enumerate(filters_by_shard) if any(f in name for f in filters)]
+
+
+class UnitTestShardTests(unittest.TestCase):
+    def test_the_real_tree_puts_every_test_file_in_one_shard(self) -> None:
+        files = shards.test_files()
+        self.assertGreater(len(files), 100)
+        for count in (2, 3, 4):
+            with self.subTest(count=count):
+                self.assertEqual([], shards.problems(files, count))
+
+    def test_the_real_shards_are_balanced(self) -> None:
+        files = shards.test_files()
+        sizes: dict[str, int] = {}
+        for namespace, count in files.items():
+            group = shards.group_of(namespace)
+            sizes[group] = sizes.get(group, 0) + count
+        totals = [sum(sizes[g] for g in shard) for shard in shards.plan(files, 3)]
+        self.assertLess(max(totals) - min(totals), sum(totals) // 10)
+
+    def test_named_tests_are_counted_and_unnamed_ones_are_not(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "src"
+            src.mkdir()
+            (src / "a.zig").write_text('test {}\ntest "x" {}\n    test "y" {}\ntest decl_name {}\n', encoding="utf-8")
+            (src / "b.zig").write_text("test {}\nconst t = \"test\";\n", encoding="utf-8")
+            self.assertEqual({"a": 3}, shards.test_files(src))
+
+    def test_overlapping_filters_share_a_shard(self) -> None:
+        # "core.runner." is a substring of "core.runner.vercel.stream.test.",
+        # and "main." of "core.runner.runner_main.test.", so they must share
+        # a shard.
+        files = {
+            "core/runner/journal": 50,
+            "core/runner/vercel/stream": 50,
+            "main": 40,
+            "core/runner/runner_main": 40,
+            "ui/footer/composer": 45,
+            "core/app/app": 45,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            found = shards.test_files(fake_src(pathlib.Path(tmp), files))
+        plan = shards.plan(found, 3)
+        shard_of = {group: i for i, shard in enumerate(plan) for group in shard}
+
+        def shard(namespace: str) -> int:
+            return shard_of[shards.group_of(namespace)]
+
+        self.assertEqual(shard("core/runner/journal"), shard("core/runner/vercel/stream"))
+        self.assertEqual(shard("main"), shard("core/runner/runner_main"))
+        filters_by_shard = [[shards.filter_of(g) for g in shard] for shard in plan]
+        for namespace in files:
+            with self.subTest(namespace):
+                self.assertEqual(1, len(selecting_shards(filters_by_shard, namespace)))
+
+    def test_a_new_folder_lands_in_one_shard_without_a_list_entry(self) -> None:
+        files = {f"core/area{i}/file": 10 + i for i in range(9)} | {"tools/new_tool/run": 7}
+        with tempfile.TemporaryDirectory() as tmp:
+            found = shards.test_files(fake_src(pathlib.Path(tmp), files))
+        self.assertEqual([], shards.problems(found, 3))
+        filters_by_shard = [shards.filters(found, i, 3) for i in range(3)]
+        self.assertEqual(1, len(selecting_shards(filters_by_shard, "tools/new_tool/run")))
+
+    def test_the_plan_is_the_same_every_time(self) -> None:
+        files = shards.test_files()
+        self.assertEqual(shards.plan(files, 3), shards.plan(dict(reversed(list(files.items()))), 3))
+
+    def test_a_shard_with_no_tests_is_a_problem(self) -> None:
+        self.assertIn("shard 1 has no tests", shards.problems({"core/one/file": 5}, 2))
+
+    def test_bad_counts_and_indexes_are_refused(self) -> None:
+        files = {"core/one/file": 5, "core/two/file": 5}
+        with self.assertRaises(ValueError):
+            shards.plan(files, 0)
+        with self.assertRaises(ValueError):
+            shards.filters(files, 2, 2)
+        with self.assertRaises(ValueError):
+            shards.filters(files, -1, 2)
+
+    def test_a_zero_shard_count_is_refused_with_a_clear_message(self) -> None:
+        with self.assertRaisesRegex(ValueError, "at least 1"):
+            shards.filters({"core/one/file": 5}, 0, 0)
+
+    def test_a_description_that_another_shard_selects_is_a_problem(self) -> None:
+        files = {"core/one/file": 5, "core/two/file": 5}
+        plan = shards.plan(files, 2)
+        own = 0 if shards.group_of("core/one/file") in plan[0] else 1
+        other_filter = shards.filter_of(plan[1 - own][0])
+        names = {"core/one/file": [f"calls {other_filter}run"], "core/two/file": ["plain"]}
+        found = shards.problems(files, 2, names)
+        self.assertEqual(1, len(found), found)
+        self.assertIn("core/one/file.zig", found[0])
+        self.assertEqual([], shards.problems(files, 2, {"core/one/file": ["plain"], "core/two/file": ["plain"]}))
+
+    def test_the_imports_file_may_lag_new_files_but_not_name_gone_ones(self) -> None:
+        files = {"core/one/file": 5, "tools/two/run": 3}
+        with tempfile.TemporaryDirectory() as tmp:
+            src = fake_src(pathlib.Path(tmp), files)
+            found = shards.test_files(src)
+            self.assertIn("is missing", shards.imports_problems(src)[0])
+            (src / shards.IMPORTS_FILE).write_text(shards.imports_text(found), encoding="utf-8")
+            self.assertEqual([], shards.imports_problems(src))
+            # CI writes the list before each shard builds, so a new test
+            # file needs no list update in the pull request that adds it.
+            (src / "core/three").mkdir()
+            (src / "core/three/new.zig").write_text('test "new" {}\n', encoding="utf-8")
+            self.assertEqual([], shards.imports_problems(src))
+            # A listed file that is gone breaks every test build.
+            (src / "tools/two/run.zig").unlink()
+            found = shards.imports_problems(src)
+            self.assertEqual(1, len(found), found)
+            self.assertIn("tools/two/run.zig", found[0])
+        self.assertIn('    _ = @import("core/one/file.zig");\n', shards.imports_text({"core/one/file": 1}))
+
+    def test_the_imports_file_may_only_import_test_files(self) -> None:
+        # The module boundary checks skip this file, so it must not import a
+        # module's inner file unless that file has tests of its own.
+        files = {"core/one/file": 5, "core/two/inner": 0}
+        with tempfile.TemporaryDirectory() as tmp:
+            src = fake_src(pathlib.Path(tmp), files)
+            path = src / shards.IMPORTS_FILE
+            listed = shards.imports_text(shards.test_files(src))
+            path.write_text(listed, encoding="utf-8")
+            self.assertEqual([], shards.imports_problems(src))
+            path.write_text(listed.replace("}\n", '    _ = @import("core/two/inner.zig");\n}\n'), encoding="utf-8")
+            found = shards.imports_problems(src)
+            self.assertEqual(1, len(found), found)
+            self.assertIn("core/two/inner.zig, which has no named tests", found[0])
+            for extra in (
+                'const inner = @import("core/two/inner.zig");\n',
+                'const inner = @import ("core/two/inner.zig");\n',
+                'const inner = @import\n    ("core/two/inner.zig");\n',
+            ):
+                with self.subTest(extra):
+                    path.write_text(listed + extra, encoding="utf-8")
+                    found = shards.imports_problems(src)
+                    self.assertEqual(1, len(found), found)
+                    self.assertIn("outside its list", found[0])
+
+    def test_each_unit_shard_writes_the_imports_file_before_it_builds(self) -> None:
+        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        test_step = ci[ci.index("  zig_mode:\n") :]
+        test_step = test_step[test_step.index("      - name: Test\n") :]
+        write = test_step.find("python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig")
+        build = test_step.find('zig build "$step"')
+        self.assertNotEqual(-1, write)
+        self.assertNotEqual(-1, build)
+        self.assertLess(write, build)
+
+    def test_the_real_imports_file_names_no_gone_file_and_skips_other_builds(self) -> None:
+        self.assertEqual([], shards.imports_problems())
+        text = (REPO_ROOT / "src" / shards.IMPORTS_FILE).read_text(encoding="utf-8")
+        for namespace in shards.OUTSIDE_FX_TESTS:
+            with self.subTest(namespace):
+                # A stale entry would hide a file's tests from every shard.
+                path = REPO_ROOT / "src" / f"{namespace}.zig"
+                self.assertTrue(path.is_file())
+                self.assertTrue(shards._named_tests(path))
+                self.assertNotIn(f'@import("{namespace}.zig")', text)
+        main = (REPO_ROOT / "src" / "main.zig").read_text(encoding="utf-8")
+        self.assertRegex(main, r'(?m)^test \{\n(?:    .*\n)*?    _ = @import\("unit_test_files\.zig"\);')
+
+    def test_the_command_prints_build_options_and_checks_the_tree(self) -> None:
+        printed = subprocess.run(
+            [sys.executable, "-m", "scripts.unit_test_shards", "filters", "0", "3"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+        self.assertTrue(printed)
+        for line in printed:
+            self.assertRegex(line, r"^-Dtest-filter=[A-Za-z0-9_.]+\.$")
+        check = subprocess.run(
+            [sys.executable, "-m", "scripts.unit_test_shards", "check", "3"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(0, check.returncode, check.stderr)
+
+    def test_ci_runs_each_shard_and_the_check(self) -> None:
+        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("scripts.tests.test_unit_test_shards", ci)
+        self.assertIn("python3 -m scripts.unit_test_shards check", ci)
+        count = re.search(r"UNIT_SHARD_COUNT: (\d+)", ci)
+        self.assertIsNotNone(count)
+        indexes = re.findall(r"^          - shard: (\d+)$", ci, re.MULTILINE)
+        self.assertEqual([str(i) for i in range(int(count.group(1)))], indexes)
+
+
+if __name__ == "__main__":
+    unittest.main()

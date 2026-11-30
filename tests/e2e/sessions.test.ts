@@ -18,6 +18,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -2037,6 +2038,50 @@ function pickerRows(pane: string, titles: readonly string[]): { title: string; a
   }
   return rows;
 }
+
+/// Gives v1 session `id` a symlink in its `terminal/` folder named `name`,
+/// which a conversion leaves out and names.
+function leaveOutNamed(fixture: Fixture, id: string, name: string) {
+  const terminal = join(fixture.home, ".fx", "sessions", id, "terminal");
+  mkdirSync(terminal, { recursive: true });
+  symlinkSync("/etc/hosts", join(terminal, name));
+}
+
+test("a v1 file name's escape bytes show as text in fx ask and fx sessions convert, and its JSON keeps the name", async () => {
+  // A name a v1 folder can hold: CSI, OSC with BEL, and a joined emoji.
+  const name = "bad\x1b[31m\x1b]999;owned\x07link \u{1f469}\u{200d}\u{1f4bb}";
+  const shown = "terminal/bad\\x1b[31m\\x1b]999;owned\\x07link \u{1f469}\u{200d}\u{1f4bb}";
+  const fixture = createFixture("fx-v2-convert-escapes-");
+  const jsonFixture = createFixture("fx-v2-convert-escapes-json-");
+  const gateway = replyToLatest([["CONVERT_ESCAPES_ASK", "CONVERT_ESCAPES_OK"]]);
+  try {
+    const [askId, convertId] = copyV1Fixture(fixture.home, "plain", 2, fixture.workspace);
+    for (const id of [askId!, convertId!]) leaveOutNamed(fixture, id, name);
+
+    const asked = await ask(fixture, gateway, ["--resume", askId!, "CONVERT_ESCAPES_ASK"]);
+    expect(asked.code).toBe(0);
+    expect(asked.stderr).toContain(`fx ask: This session was converted without ${shown} because it is not a file or folder.`);
+    expect(asked.stderr).not.toContain("\x1b");
+    expect(asked.stderr).not.toContain("\x07");
+
+    const text = await command(fixture, gateway, ["sessions", "convert"]);
+    expect(text.code).toBe(0);
+    expect(text.stdout).toContain(`${convertId}: converted without ${shown} because it is not a file or folder`);
+    expect(text.stdout).not.toContain("\x1b");
+    expect(text.stdout).not.toContain("\x07");
+
+    const [jsonId] = copyV1Fixture(jsonFixture.home, "plain", 1, jsonFixture.workspace);
+    leaveOutNamed(jsonFixture, jsonId!, name);
+    const json = await command(jsonFixture, gateway, ["sessions", "convert", "--json"]);
+    expect(json.code).toBe(0);
+    expect(json.stdout).not.toContain("\x1b");
+    expect(JSON.parse(json.stdout).left_out[0].file).toBe(`terminal/${name}`);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+    rmSync(jsonFixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT);
 
 test.skipIf(!tmuxAvailable())("opening a session from the picker and quitting without a turn keeps its age and place (D104)", async () => {
   const fixture = createFixture("fx-v2-picker-activity-");

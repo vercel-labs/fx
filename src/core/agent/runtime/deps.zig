@@ -421,8 +421,9 @@ pub const AgentRuntimeDeps = struct {
     /// A notice the person should see once in a live session, however many
     /// turns repeat its cause. The host shows it where they read the
     /// transcript and drops a text it has already shown. Null: the host has
-    /// no session to remember it in, and the notice is not shown.
-    push_session_notice: ?*const fn (ctx: *anyopaque, text: []const u8) anyerror!void = null,
+    /// no session to remember it in, and the notice is not shown. The topic
+    /// labels the notice where the host shows it, such as `effort`.
+    push_session_notice: ?*const fn (ctx: *anyopaque, topic: []const u8, text: []const u8) anyerror!void = null,
     push_route_recovery_status: *const fn (ctx: *anyopaque, status: types.RouteRecoveryStatus) anyerror!void = discardRouteRecoveryStatus,
     /// Saves a recovery status in the session log's open turn, as a
     /// `model_recovery` item. `RequestRecovery` calls it when the status's

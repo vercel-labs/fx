@@ -47,11 +47,16 @@ export function savedText(home: string, id: string): string {
 
 export type LogLine = { seq: number; kind: string; role?: string; type?: string; reason?: string; key?: string };
 
+/// Parse every complete newline-terminated JSONL line so live pollers ignore
+/// a trailing partial write while fx is still appending.
+export function parseCompleteJsonlLines<T = LogLine>(text: string): T[] {
+  return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+}
+
 /// Every complete line of a session's log. A line fx is still appending is
 /// left out, so a test may read the log while fx runs.
 function readLog(home: string, id: string): LogLine[] {
-  const text = readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8");
-  return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  return parseCompleteJsonlLines<LogLine>(readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8"));
 }
 
 /// Every line of a session's log. A streamed turn always matches its
@@ -95,18 +100,25 @@ export function rewriteLogLines(home: string, id: string, edit: (head: string) =
   writeFileSync(path, sealed.join(""));
 }
 
+/// Every line of a session's log, superseded turns included: for a test that
+/// writes the fresh copies an older fx wrote.
+export function logLinesWithCopies(home: string, id: string): LogLine[] {
+  return readLog(home, id);
+}
+
 /// Writes session `id`'s log again from `edit`'s lines: each line, parsed and
-/// without its checksum, becomes what `edit` returns, or goes when it returns
-/// null. Snapshots go first, since they record byte offsets into the log, and
-/// fx folds the state from the lines again. The lines are numbered again in
-/// order and each is sealed with its CRC32C.
-export function rebuildLog(home: string, id: string, edit: (line: any) => any | null) {
+/// without its checksum, becomes what `edit` returns, the lines of an array
+/// in order, or goes when it returns null. Snapshots go first, since they
+/// record byte offsets into the log, and fx folds the state from the lines
+/// again. The lines are numbered again in order and each is sealed with its
+/// CRC32C.
+export function rebuildLog(home: string, id: string, edit: (line: any) => any | any[] | null) {
   const path = join(sessionDir(home, id), "log.jsonl");
   const kept = readFileSync(path, "utf8").split("\n").filter(Boolean).flatMap((text) => {
     const { crc: _crc, ...line } = JSON.parse(text);
     if (line.kind === "snapshot") return [];
     const edited = edit(line);
-    return edited === null ? [] : [edited];
+    return edited === null ? [] : Array.isArray(edited) ? edited : [edited];
   });
   const sealed = kept.map((line, index) => {
     const head = JSON.stringify({ ...line, seq: index + 1 }).slice(0, -1);

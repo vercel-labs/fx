@@ -869,10 +869,10 @@ fn foldedChild(child: sm.Child) Child {
 
 /// The newest spawn in `children` that goes by `name`, closed for good or
 /// not, so a closed subagent's turns stay readable. Null when none does.
-fn newestNamed(scratch: Allocator, children: []const sm.Child, name: []const u8) ?sm.Child {
+fn newestNamed(scratch: Allocator, children: []const sm.Child, name: []const u8) Allocator.Error!?sm.Child {
     var best: ?sm.Child = null;
     for (children) |child| {
-        const own = child_state.foldedName(scratch, foldedChild(child)) orelse continue;
+        const own = (try child_state.foldedName(scratch, foldedChild(child))) orelse continue;
         if (!std.mem.eql(u8, own, name)) continue;
         if (best == null or child.seq > best.?.seq) best = child;
     }
@@ -881,12 +881,12 @@ fn newestNamed(scratch: Allocator, children: []const sm.Child, name: []const u8)
 
 /// Whether a spawn in `children` that goes by `name` and is not closed for
 /// good is newer than `seq`.
-fn newerOpenNamed(scratch: Allocator, children: []const sm.Child, name: []const u8, seq: u64) bool {
+fn newerOpenNamed(scratch: Allocator, children: []const sm.Child, name: []const u8, seq: u64) Allocator.Error!bool {
     for (children) |child| {
         if (child.seq <= seq) continue;
         const entry = foldedChild(child);
         if (child_state.foldedClosed(entry)) continue;
-        const own = child_state.foldedName(scratch, entry) orelse continue;
+        const own = (try child_state.foldedName(scratch, entry)) orelse continue;
         if (std.mem.eql(u8, own, name)) return true;
     }
     return false;
@@ -901,8 +901,8 @@ fn liveAgents(store: *Store, arena: Allocator, scratch: Allocator, parent: []con
     for (children) |child| {
         const entry = foldedChild(child);
         if (child_state.foldedClosed(entry)) continue;
-        const name = child_state.foldedName(scratch, entry) orelse continue;
-        if (newerOpenNamed(scratch, children, name, child.seq)) continue;
+        const name = (try child_state.foldedName(scratch, entry)) orelse continue;
+        if (try newerOpenNamed(scratch, children, name, child.seq)) continue;
         const address = try std.mem.concat(arena, u8, &.{ parent, "/", name });
         var nested: []const session_store.LiveAgent = &.{};
         if (depth < max_agent_depth) {
@@ -1010,7 +1010,7 @@ pub fn resolveAgent(store: *Store, arena: Allocator, address: AgentAddress) !Age
     var parent: []const u8 = address.root;
     for (address.names(), 0..) |name, index| {
         const children = peeked.state.children.items;
-        const child = newestNamed(arena, children, name) orelse
+        const child = (try newestNamed(arena, children, name)) orelse
             return .{ .missing = .{ .parent = parent, .name = name, .names = try agentNames(arena, children) } };
         if (index + 1 == address.depth) return .{ .found = child.id };
         parent = try std.mem.concat(arena, u8, &.{ parent, "/", name });
@@ -1029,7 +1029,7 @@ fn agentNames(arena: Allocator, children: []const sm.Child) ![]const []const u8 
     for (children) |child| {
         const entry = foldedChild(child);
         if (child_state.foldedClosed(entry)) continue;
-        const name = child_state.foldedName(arena, entry) orelse continue;
+        const name = (try child_state.foldedName(arena, entry)) orelse continue;
         for (out.items) |known| {
             if (std.mem.eql(u8, known, name)) break;
         } else try out.append(arena, name);
@@ -6571,11 +6571,39 @@ const KeptTurns = struct {
 /// Whether a call saved running has neither a finished call nor a result
 /// among the open turn's pieces yet.
 fn hasUnfinishedRunning(running: []const session_event.ConversationToolCall, represented: []const []const u8) bool {
-    outer: for (running) |call| {
-        for (represented) |id| if (std.mem.eql(u8, id, call.call_id)) continue :outer;
-        return true;
-    }
+    for (running) |call| if (!containsId(represented, call.call_id)) return true;
     return false;
+}
+
+/// A superseded turn the skipped compaction kept: its prompt, and the ids of
+/// the calls it saved. The write that supersedes it, as fx did before it
+/// saved a cut turn whole, or when a cut's view no longer matches the stream
+/// (`writeSupersededReference`, `writeCutCopy`), starts a fresh copy: the
+/// same prompt and calls under a new number, so the copy is the kept turn. A
+/// turn that only supersedes a failed one has another prompt or other calls,
+/// and is not.
+const KeptCopy = struct {
+    prompt: []const u8,
+    call_ids: []const []const u8,
+
+    /// Copies what `builder`, the superseded turn, and its `running` calls
+    /// hold, into `arena`.
+    fn of(arena: Allocator, builder: *const session_log.ConversationTurnBuilder, running: []const session_event.ConversationToolCall) !KeptCopy {
+        var ids: std.ArrayList([]const u8) = .empty;
+        for (builder.steps.items) |step| for (step.tool_calls) |call| try ids.append(arena, try arena.dupe(u8, call.id));
+        for (builder.calls.items) |call| try ids.append(arena, try arena.dupe(u8, call.id));
+        for (running) |call| try ids.append(arena, try arena.dupe(u8, call.call_id));
+        const prompt = if (builder.user) |user| user.text else "";
+        return .{ .prompt = try arena.dupe(u8, prompt), .call_ids = ids.items };
+    }
+};
+
+/// Forgets the kept turn a copy could repeat, once a turn that is not its
+/// copy begins or any turn ends.
+fn forgetKeptCopy(kept_copy: *?KeptCopy, copy_prompt: *bool, arena: *std.heap.ArenaAllocator) void {
+    kept_copy.* = null;
+    copy_prompt.* = false;
+    _ = arena.reset(.retain_capacity);
 }
 
 /// Counts one turn `replay` hands on when the compaction kept it.
@@ -6814,6 +6842,12 @@ noinline fn replay(
     var passed_skip = false;
     var open_turn: ?u64 = null;
     var open_kept = false;
+    // The superseded kept turn a fresh copy may repeat, and whether the open
+    // turn has its prompt, so the calls it saves decide (`KeptCopy`).
+    var copy_arena = std.heap.ArenaAllocator.init(alloc);
+    defer copy_arena.deinit();
+    var kept_copy: ?KeptCopy = null;
+    var copy_prompt = false;
     var piece_arena = std.heap.ArenaAllocator.init(alloc);
     defer piece_arena.deinit();
     // The open turn's calls saved as running, and the call ids its pieces
@@ -6845,6 +6879,7 @@ noinline fn replay(
                 .turn_started => |started| {
                     open_turn = started.turn;
                     open_kept = false;
+                    copy_prompt = false;
                     interrupted_item = false;
                     superseded = false;
                     yield_item = false;
@@ -6895,6 +6930,7 @@ noinline fn replay(
                         // Kept for the whole turn: copies, not views of the page.
                         const call = try decodePiece(ta, .tool_call, try src.pieceData(ta, piece), .alloc_always);
                         try running.append(ta, call.tool_call);
+                        if (copy_prompt and containsId(kept_copy.?.call_ids, call.tool_call.call_id)) open_kept = true;
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, running_assistant_type)) {
@@ -6941,6 +6977,7 @@ noinline fn replay(
                     // reader, so strings may point into the page.
                     if (kind == .user) {
                         const user = try src.withMovedImages(pa, try src.decodeUser(pa, data));
+                        var continued_kept = false;
                         if (held) |value| {
                             if (continues and std.mem.eql(u8, value.turn.interrupted.user.text, user.text)) {
                                 if (extends) {
@@ -6949,14 +6986,23 @@ noinline fn replay(
                                     continues_held = true;
                                 } else {
                                     debug_trace.logf("session", "event=sessions_v2_replay_yielded session={s} turn={d} dropped=yielded_turn reason=continued", .{ src.id, value.number });
+                                    continued_kept = value.kept;
                                     types.freeHistoryTurn(alloc, value.turn);
                                     held = null;
                                 }
                             } else try sinkHeld(sink, &held);
                         }
-                        // A turn that begins here began after any skipped line.
+                        // A turn that begins here began after any skipped
+                        // line, so it is a kept one only as a copy of one: a
+                        // continuation in the copy format holds its kept held
+                        // turn's pieces again, and a fresh copy of a superseded
+                        // kept turn its prompt and calls (`KeptCopy`).
                         open_turn = piece.turn;
-                        open_kept = false;
+                        open_kept = continued_kept;
+                        if (kept_copy) |copy| {
+                            copy_prompt = std.mem.eql(u8, copy.prompt, user.text);
+                            if (!copy_prompt) forgetKeptCopy(&kept_copy, &copy_prompt, &copy_arena);
+                        }
                         try builder.begin(user);
                         // Its line says when it was sent, for Ctrl+O.
                         builder.user.?.sent_at_ms = std.math.cast(i64, entry.ts_ms) orelse 0;
@@ -6984,6 +7030,7 @@ noinline fn replay(
                         .tool_call => |value| {
                             try builder.appendToolCall(value);
                             try represented.append(ta, try ta.dupe(u8, value.call_id));
+                            if (copy_prompt and containsId(kept_copy.?.call_ids, value.call_id)) open_kept = true;
                         },
                         .tool_result => |value| {
                             try builder.appendToolResult(value);
@@ -7000,6 +7047,7 @@ noinline fn replay(
                             // Numbered as its chain's first turn when it continues one (RULES R1.8).
                             const joined = try joinHeld(alloc, &held, &continues_held, finished, lastStarted(entry));
                             countKept(sink, !passed_skip or open_kept or joined.held_kept);
+                            forgetKeptCopy(&kept_copy, &copy_prompt, &copy_arena);
                             try sink.turn(joined.turn, joined.number);
                         },
                         .interrupted => |value| {
@@ -7008,6 +7056,7 @@ noinline fn replay(
                             // Numbered as its chain's first turn when it continues one (RULES R1.8).
                             const joined = try joinHeld(alloc, &held, &continues_held, finished, lastStarted(entry));
                             countKept(sink, !passed_skip or open_kept or joined.held_kept);
+                            forgetKeptCopy(&kept_copy, &copy_prompt, &copy_arena);
                             try sink.turn(joined.turn, joined.number);
                         },
                         .context_checkpoint => return error.InvalidConversationFrame,
@@ -7016,6 +7065,10 @@ noinline fn replay(
                 .turn_interrupted => |ended| {
                     if (superseded) {
                         debug_trace.logf("session", "event=sessions_v2_replay_superseded session={s} turn={d} dropped=stale_turn", .{ src.id, ended.turn });
+                        // A kept turn's fresh copy follows it; any other
+                        // superseded turn leaves nothing a copy keeps.
+                        forgetKeptCopy(&kept_copy, &copy_prompt, &copy_arena);
+                        if (open_kept) kept_copy = try KeptCopy.of(copy_arena.allocator(), &builder, running.items);
                         builder.deinit();
                         builder = session_log.ConversationTurnBuilder.init(alloc);
                         continues_held = false;
@@ -7052,6 +7105,7 @@ noinline fn replay(
                         countKept(sink, !passed_skip or open_kept or joined.held_kept);
                         try sink.turn(joined.turn, joined.number);
                     }
+                    forgetKeptCopy(&kept_copy, &copy_prompt, &copy_arena);
                 },
                 .compacted => |line| {
                     abandonContinuation(alloc, &builder, &continues_held);
@@ -10285,6 +10339,133 @@ test "a turn whose stream no longer matches after a cut keeps fx's view in its f
     const want = try restoredKept(&t, a, reference_id);
     try testing.expectEqual(@as(usize, 2), got.turns);
     try testing.expectEqualStrings(want.steps, got.steps);
+}
+
+test "a fresh copy of a turn a compaction cut inside counts as kept when it holds steps from before the summary" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+
+    // Turn 2 saved steps 1 and 2; the cut covered step 1 and kept step 2,
+    // then turn 2 was superseded and its copy holds steps 2 and 3.
+    const id = try writeSupersededReference(&t, a, user);
+    defer testing.allocator.free(id);
+    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, superseded_type));
+    var counted = try restoredKeptTurns(&t, id);
+    try testing.expectEqual(@as(usize, 1), counted.after);
+    try testing.expectEqual(@as(usize, 1), counted.kept);
+
+    // A later turn with the same prompt and the same call ids is a new turn,
+    // not the copy, though a test's call ids repeat.
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    var restored = try r.restore(testing.allocator);
+    restored.deinit(testing.allocator);
+    try r.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("again"), .execution = .{ .tool_steps = try stepsUpTo(a, 3) } } }, types.ConversationLanguage.default());
+    r.close();
+    counted = try restoredKeptTurns(&t, id);
+    try testing.expectEqual(@as(usize, 2), counted.after);
+    try testing.expectEqual(@as(usize, 1), counted.kept);
+
+    // The cut covered the one step turn 2 saved before it, so its copy holds
+    // nothing from before the summary.
+    for ([_]bool{ false, true }) |at_stream| {
+        const cut_id = try writeCutCopy(&t, a, user, at_stream);
+        defer testing.allocator.free(cut_id);
+        const cut = try restoredKeptTurns(&t, cut_id);
+        try testing.expectEqual(@as(usize, 1), cut.after);
+        try testing.expectEqual(@as(usize, 0), cut.kept);
+    }
+}
+
+test "a turn that supersedes a failed turn the compaction kept is not its copy, so it is not a kept one" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+    var summary = "summary".*;
+    const language = types.ConversationLanguage.default();
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(s, "first");
+    // Turn 2 saves two steps and a capture, and the cut keeps its second
+    // step; then turn 2 fails, and the next turn supersedes it.
+    const failed = s.beginCaptureTurn();
+    try s.appendProgress(.{ .text = @constCast("work") }, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
+    try testing.expect(try s.saveWorkspaceCapture(failed, capture_start_a, .start));
+    try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = 1 });
+    const next = s.beginCaptureTurnKeeping(null);
+    const other: types.UserTurn = .{ .text = @constCast("other") };
+    // Its call ids repeat turn 2's, as a test's do.
+    try s.appendProgress(other, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
+    _ = try s.saveWorkspaceCapture(next, capture_end_b, .end);
+    try s.commitTurnWithCaptures(.{ .assistant = .{ .user = other, .assistant = @constCast("done"), .execution = .{ .tool_steps = try stepsUpTo(a, 2) } } }, language, next);
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, superseded_type));
+
+    const counted = try restoredKeptTurns(&t, id);
+    try testing.expectEqual(@as(usize, 1), counted.after);
+    try testing.expectEqual(@as(usize, 0), counted.kept);
+}
+
+test "a continuation in the copy format of a turn that yielded before a compaction counts as kept" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+    var summary = "summary".*;
+
+    // Turn 2 yields with steps 1 and 2, and the next run's compaction keeps
+    // it. The run after continues it; its stream no longer matches, so the
+    // continuation is superseded and written again in the copy format, after
+    // the compaction's line.
+    const id = try writeYieldedTwo(&t, a, user);
+    defer testing.allocator.free(id);
+    const compacting = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    var before = try compacting.restore(testing.allocator);
+    before.deinit(testing.allocator);
+    try compacting.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, false, .{ .turns = 1 });
+    compacting.close();
+    const c = try resumeContinuing(&t, id);
+    try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 3) }, .{});
+    try c.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = (try stepsUpTo(a, 3))[1..] } } }, types.ConversationLanguage.default());
+    c.close();
+    try expectLastItem(&t, id, continued_type, "{}");
+    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, superseded_type));
+    var counted = try restoredKeptTurns(&t, id);
+    try testing.expectEqual(@as(usize, 1), counted.after);
+    try testing.expectEqual(@as(usize, 1), counted.kept);
+
+    // A later turn is not the continuation.
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    var restored = try r.restore(testing.allocator);
+    restored.deinit(testing.allocator);
+    try commitPlainTurn(r, "after the summary");
+    r.close();
+    counted = try restoredKeptTurns(&t, id);
+    try testing.expectEqual(@as(usize, 2), counted.after);
+    try testing.expectEqual(@as(usize, 1), counted.kept);
+
+    // The same copy after a cut inside the continuation (`supersedeAfterCut`).
+    const cut_id = try writeYieldedTwo(&t, a, user);
+    defer testing.allocator.free(cut_id);
+    const cut = try supersedeAfterCut(&t, a, user, cut_id);
+    try cut.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = (try stepsUpTo(a, 3))[1..] } } }, types.ConversationLanguage.default());
+    cut.close();
+    try expectLastItem(&t, cut_id, continued_type, "{}");
+    const cut_counted = try restoredKeptTurns(&t, cut_id);
+    try testing.expectEqual(@as(usize, 1), cut_counted.after);
+    try testing.expectEqual(@as(usize, 1), cut_counted.kept);
 }
 
 fn expectLines(expected: []const []const u8, actual: []const []const u8) !void {
