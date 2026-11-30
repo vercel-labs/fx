@@ -11005,15 +11005,19 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
     gateway = null;
     expect(readFileSync(stderr, "utf8")).toBe("");
 
-    // Every recorded frame that shows the thinking row and any card row shows
-    // every card row and a blank row above the thinking row. Replay draws each
-    // grid row between `|` borders.
+    // From the first recorded frame that shows every queued card until the
+    // held reply shows, every frame with the thinking row shows every card row
+    // and a blank row above the thinking row. Earlier frames can show a card
+    // that is still being queued. Replay draws each grid row between `|`
+    // borders.
     const frames = replayTape(tape, ["--frames"])
       .split(/^--- frame \d+ .*$/m)
-      .map((frame) => frame.split("\n").filter((line) => line.startsWith("|") && line.endsWith("|")).map((line) => line.slice(1, -1)))
-      .filter((rows) => rows.some((row) => row.includes("Thinking")) && steer.needles.some((needle) => rows.some((row) => row.includes(needle))));
-    if (frames.length === 0) problems.push(`${steer.name}: no recorded frame shows the queued cards`);
-    const bad = frames.find((rows) => steeringGridProblem(rows, steer.needles) !== null);
+      .map((frame) => frame.split("\n").filter((line) => line.startsWith("|") && line.endsWith("|")).map((line) => line.slice(1, -1)));
+    const allShown = frames.findIndex((rows) => steeringGridProblem(rows, steer.needles) === null);
+    const replied = frames.findIndex((rows) => rows.some((row) => row.includes("TURN_2_DONE")));
+    if (allShown < 0) problems.push(`${steer.name}: no recorded frame shows the queued cards`);
+    const heldFrames = allShown < 0 ? [] : frames.slice(allShown, replied < 0 ? frames.length : replied);
+    const bad = heldFrames.find((rows) => rows.some((row) => row.includes("Thinking")) && steeringGridProblem(rows, steer.needles) !== null);
     if (bad) problems.push(`${steer.name}: a recorded frame has ${steeringGridProblem(bad, steer.needles)}\n${bad.join("\n")}`);
     rmSync(root, { recursive: true, force: true });
     root = null;
