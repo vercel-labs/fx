@@ -2367,8 +2367,9 @@ fn pinsOf(generation: *const CatalogGeneration) ?*const ModPinsSet {
 
 /// Frees a generation that no lease reads, on the owner thread. Its pins are
 /// released here without waiting on any lock. The store cleanup of the versions
-/// that `current` does not pin runs on a detached thread, because it may wait
-/// on another fx's lock. Plain `deinit` covers shutdown, where no cleanup runs.
+/// that `current` does not pin runs as a task in the runtime's cleanup group,
+/// because it may wait on another fx's lock, and `deinit` waits for that task.
+/// Plain `deinit` covers shutdown, where no new cleanup starts.
 fn releaseGeneration(self: *Runtime, generation: *CatalogGeneration, current: ?*const ModPinsSet) void {
     if (comptime !build_options.libfx) {
         if (generation.catalog.mod_pins) |pins| {
