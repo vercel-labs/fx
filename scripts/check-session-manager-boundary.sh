@@ -21,6 +21,13 @@ adapter="src/core/session/session_adapter.zig"
 # Read whole before any pattern, so a failed read stops the check.
 edges="$(python3 "$script_dir/zig_imports.py" --edges src)"
 
+# The adapter's own import shows that the list still resolves the module; with
+# none, every import of it could be missing and the check would still pass.
+if ! grep -qE "^$adapter:[0-9]+:[0-9]+:$folder/" <<<"$edges"; then
+  printf '%s does not import the session manager in %s, so this check sees no import of it.\n' "$adapter" "$folder" >&2
+  exit 2
+fi
+
 importers="$(grep -E "^[^:]+:[0-9]+:[0-9]+:$folder/" <<<"$edges" | grep -v -e "^$folder/" -e "^$adapter:" || true)"
 if [[ -n "$importers" ]]; then
   printf 'Only %s may import the session manager in %s:\n%s\n' "$adapter" "$folder" "$importers" >&2
