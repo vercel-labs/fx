@@ -3900,6 +3900,7 @@ pub fn Runtime(comptime App: type) type {
         /// first, or the next instance when `child` is the first row. The
         /// rest of the host keeps running.
         pub fn closeInstance(app: *App, child: *ChildAgent) !void {
+            dropResumeHandoffOnClose(&child.agent, child.id);
             try closeTree(app, &child.agent, child, nextInstanceAfter(app, child), child.id);
             dropHosted(app, child);
         }
@@ -3912,6 +3913,7 @@ pub fn Runtime(comptime App: type) type {
         pub fn closeFirstInstance(app: *App) !void {
             const next = instanceAfterFirst(app) orelse return error.LastInstance;
             const first = &app.main_agent;
+            dropResumeHandoffOnClose(first, "first");
             try closeTree(app, first, null, next, "first");
             visitScreen(app, first, &app.main_screen, {}, shutdownInContext) catch |err| {
                 app_session_runtime.Runtime(App).recordShutdownFailure(&next.agent, err);
@@ -3921,6 +3923,18 @@ pub fn Runtime(comptime App: type) type {
             app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
             app.instances.first_open = false;
             app.permission_state.authority_mutex.unlock(io_mod.getIo());
+        }
+
+        /// An instance closed while fx keeps running is not the one to resume:
+        /// a handoff it held, such as the one Ctrl+G asked for, would make
+        /// the exit or the relaunch reopen the closed conversation and leave
+        /// out the instances still open. The restart then asks the agent on
+        /// screen instead (`app_upgrade_runtime` `handOffForIdleRestart`).
+        fn dropResumeHandoffOnClose(agent: *AppAgent, name: []const u8) void {
+            const intent = agent.session_persistence.resume_handoff_intent;
+            if (intent == .none) return;
+            debug_trace.logf("host", "resume_handoff_dropped reason=instance_closed instance={s} intent={s}", .{ name, @tagName(intent) });
+            agent.session_persistence.resume_handoff_intent = .none;
         }
 
         /// Moves a resume request made on a subagent's screen to the instance
