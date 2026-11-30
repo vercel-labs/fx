@@ -183,4 +183,27 @@ describe("TUI custom connection served model", () => {
       f.close();
     }
   }, 60000);
+
+  // The session's saved model calls already showed the notice.
+  test.skipIf(!tmuxAvailable())("a resumed session does not show the notice again", async () => {
+    let calls = 0;
+    const f = fixture(() => completion("served-model-AAA", `reply ${++calls}`));
+    let tui: TmuxSession | null = null;
+    try {
+      const first = await runFx(["ask", "--json", "first turn"], { cwd: f.workspace, env: f.env, timeoutMs: 15000 });
+      if (first.code !== 0) throw new Error(first.stdout + first.stderr);
+      expect(first.stderr.split(notice).length - 1).toBe(1);
+      const session = JSON.parse(first.stdout).session_id;
+      tui = await TmuxSession.create({ cmd: `${FX_BIN} --resume ${session}`, cwd: f.workspace, env: f.env, width: 200, height: 40 });
+      await tui.waitForComposer(15000);
+      await tui.sendText("again");
+      await tui.sendKeys("Enter");
+      await tui.waitForReplyAndTurnEnd("reply 2", 20000);
+      expect(await tui.captureFullScrollback()).not.toContain(notice);
+      expect(f.requests).toHaveLength(2);
+    } finally {
+      await tui?.kill();
+      f.close();
+    }
+  }, 60000);
 });

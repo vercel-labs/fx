@@ -2021,16 +2021,16 @@ pub const PickerView = struct {
 
     pub fn googlePlanLabel(self: PickerView) []const u8 {
         if (!self.available_sources.contains(.google_subscription)) {
-            return "Sign in with Google (AI Pro or Ultra)";
+            return "Sign in with Google (AI Ultra)";
         }
-        return if (self.google_plan_label.len > 0) self.google_plan_label else "Google AI Pro or Ultra plan";
+        return if (self.google_plan_label.len > 0) self.google_plan_label else "Google AI Ultra plan";
     }
 
     pub fn googlePlanCurrentLabel(self: PickerView) []const u8 {
         if (!self.available_sources.contains(.google_subscription)) {
-            return "Sign in with Google (AI Pro or Ultra)";
+            return "Sign in with Google (AI Ultra)";
         }
-        return if (self.google_plan_current_label.len > 0) self.google_plan_current_label else "Google AI Pro or Ultra plan · current";
+        return if (self.google_plan_current_label.len > 0) self.google_plan_current_label else "Google AI Ultra plan · current";
     }
 
     pub fn selectedDetailLines(self: PickerView) []const []const u8 {
@@ -2324,7 +2324,7 @@ pub const StatusSnapshot = struct {
                 .interactive => credentials.missing_grok_interactive_credential_message,
             },
             .gemini_api_key => "Gemini API key is unavailable. Set GEMINI_API_KEY; no other credential was selected.",
-            .google_subscription => "Google AI Pro or Ultra plan is not signed in; no other credential was selected.",
+            .google_subscription => "Google AI Ultra plan is not signed in; no other credential was selected.",
             .host_managed => automatic_help,
             .configured => "The configured provider credential is unavailable. Check the connection's auth in ~/.fx/settings.json; no other provider was selected.",
         };
@@ -3139,7 +3139,7 @@ pub const Runtime = struct {
             self.google_plan_current_label_len = 0;
             return;
         }
-        const prefix = "Google AI Pro or Ultra plan · ";
+        const prefix = "Google AI Ultra plan · ";
         const suffix = " · current";
         const max_email = @min(email.len, self.google_plan_label_buf.len - prefix.len);
         const safe_email = text_utils.prefixTerminalSafeByWidth(email[0..max_email], max_email);
@@ -5976,7 +5976,7 @@ test "auth onboarding picker exposes the setup paths" {
     try std.testing.expect((Choice{ .action = .chatgpt_login }).eql(picker.choiceAt(1).?));
     try std.testing.expect((Choice{ .action = .grok_login }).eql(picker.choiceAt(2).?));
     try std.testing.expect((Choice{ .action = .google_login }).eql(picker.choiceAt(3).?));
-    try std.testing.expectEqualStrings("Sign in with Google (AI Pro or Ultra)", picker.choiceLabel(picker.choiceAt(3).?));
+    try std.testing.expectEqualStrings("Sign in with Google (AI Ultra)", picker.choiceLabel(picker.choiceAt(3).?));
     try std.testing.expect((Choice{ .action = .gemini_api_key }).eql(picker.choiceAt(4).?));
     try std.testing.expectEqualStrings("Gemini API key", picker.choiceLabel(picker.choiceAt(4).?));
     try std.testing.expect((Choice{ .action = .setup }).eql(picker.choiceAt(5).?));
@@ -5994,14 +5994,14 @@ test "setup provider and connections pickers expose Google on native builds" {
     try std.testing.expect(runtime.takePickerChoice(alloc) == null);
     const connections = runtime.pickerView();
     try std.testing.expectEqual(PickerStage.connections, connections.stage);
-    try std.testing.expectEqualStrings("Sign in with Google (AI Pro or Ultra)", connections.choiceLabel(.{ .action = .google_login }));
+    try std.testing.expectEqualStrings("Sign in with Google (AI Ultra)", connections.choiceLabel(.{ .action = .google_login }));
     try std.testing.expectEqualStrings("", connections.choiceDescription(.{ .action = .google_login }));
     try std.testing.expectEqualStrings("connected", connections.choiceDescription(.{ .action = .gemini_api_key }));
 
     runtime.source_inventory.insert(.google_subscription);
     runtime.setGooglePlanEmail("ultra@example.com");
     const linked = runtime.pickerView();
-    try std.testing.expectEqualStrings("Google AI Pro or Ultra plan · ultra@example.com", linked.choiceLabel(.{ .action = .google_login }));
+    try std.testing.expectEqualStrings("Google AI Ultra plan · ultra@example.com", linked.choiceLabel(.{ .action = .google_login }));
     try std.testing.expectEqualStrings("connected", linked.choiceDescription(.{ .action = .google_login }));
 
     runtime.openProviderPicker(alloc, .google);

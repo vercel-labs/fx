@@ -235,10 +235,15 @@ pub const Elements = struct {
     /// The next element, or null after the last one once the whole input
     /// has been checked.
     pub fn next(e: *Elements) DecodeError!?[]const u8 {
-        if ((e.scanner.peekNextTokenType() catch return error.InvalidJson) == .array_end) {
-            _ = try nextToken(&e.scanner);
-            if ((try nextToken(&e.scanner)) != .end_of_document) return error.InvalidJson;
-            return null;
+        switch (e.scanner.peekNextTokenType() catch return error.InvalidJson) {
+            .array_end => {
+                _ = try nextToken(&e.scanner);
+                if ((try nextToken(&e.scanner)) != .end_of_document) return error.InvalidJson;
+                return null;
+            },
+            // skipValue is unreachable at a closer or the end, so refuse them here.
+            .object_end, .end_of_document => return error.InvalidJson,
+            else => {},
         }
         const start = e.scanner.cursor;
         try skip(&e.scanner);
@@ -1155,6 +1160,34 @@ test "a long array is read once, and an entry of escapes is decoded only as far 
     try list.writer.writeAll("\"S\\u0032\\u0035\\u0036\"]");
     try testing.expect(try arrayHasString(list.written(), "S256"));
     try testing.expect(!try arrayHasString(list.written(), "S257"));
+}
+
+/// The number of elements `array` holds, or the first error `Elements` returns.
+fn countElements(array: []const u8) DecodeError!usize {
+    var elements: Elements = undefined;
+    try elements.init(array);
+    var count: usize = 0;
+    while (try elements.next()) |_| count += 1;
+    return count;
+}
+
+test "an array that closes with another bracket or ends early is refused, not a crash" {
+    const broken = [_][]const u8{ "[\"S256\"}", "[1}", "[}", "[[1}]", "[\"a\"", "[", "[\"a\"," };
+    for (broken) |array| {
+        try testing.expectError(error.InvalidJson, countElements(array));
+        try testing.expectError(error.InvalidJson, arrayHasString(array, "S256"));
+    }
+}
+
+test "a valid array gives each element's raw slice, nested values and escapes included" {
+    const array = "[[1,[2]],{\"k\":\"v\\u0041\"},\"e\\\"s\",true,null,-1.5e3]";
+    var elements: Elements = undefined;
+    try elements.init(array);
+    const expected = [_][]const u8{ "[1,[2]]", "{\"k\":\"v\\u0041\"}", "\"e\\\"s\"", "true", "null", "-1.5e3" };
+    for (expected) |want| try testing.expectEqualStrings(want, (try elements.next()).?);
+    try testing.expectEqual(@as(?[]const u8, null), try elements.next());
+    try testing.expectEqual(@as(usize, 0), try countElements("[]"));
+    try testing.expectEqual(@as(usize, 1), try countElements("[\"S256\"]"));
 }
 
 test "decodes notifications and 2025 server requests" {

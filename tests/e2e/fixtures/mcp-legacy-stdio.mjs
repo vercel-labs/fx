@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 
 const wireLogPath = process.env.FX_MCP_WIRE_LOG;
 const pidPath = process.env.FX_MCP_PID_PATH;
@@ -30,7 +30,11 @@ let pendingInitialize = null;
 let urlRequiredSent = false;
 let completionStage = 0;
 
-if (pidPath) writeFileSync(pidPath, String(process.pid));
+// Written whole: tests poll for the file and read it at once.
+if (pidPath) {
+  writeFileSync(`${pidPath}.tmp`, String(process.pid));
+  renameSync(`${pidPath}.tmp`, pidPath);
+}
 
 // Startup failure modes model a package runner that exits before the server
 // answers initialize, printing npm-style diagnostics to stderr.

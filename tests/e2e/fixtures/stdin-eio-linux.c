@@ -4,7 +4,10 @@
 // While the file named by FX_STDIN_EIO_ARM exists:
 //   poll on stdin   reports POLLIN only, never POLLHUP or POLLNVAL
 //   read on stdin   fails with EIO
-//   isatty on stdin answers 0
+//   isatty on stdin answers 0, unless FX_STDIN_KEEP_ISATTY is set, so a test
+//   can pass a terminal check that runs before the revoke
+// With FX_STDIN_HANGUP_EOF also set, read on stdin ends the input (0 bytes)
+// instead, and poll reports POLLHUP, as a hung-up terminal does.
 // Each rewritten answer appends a line to FX_STDIN_EIO_RECORD. Before the file
 // exists, and for every other descriptor, each call passes through to libc.
 #define _GNU_SOURCE
@@ -22,6 +25,16 @@ static int armed(void) {
     return arm != NULL && access(arm, F_OK) == 0;
 }
 
+static int hangs_up_at_eof(void) {
+    return getenv("FX_STDIN_HANGUP_EOF") != NULL;
+}
+
+static int revoked_read = 0;
+
+static int keeps_isatty(void) {
+    return getenv("FX_STDIN_KEEP_ISATTY") != NULL && !revoked_read;
+}
+
 static void record(const char *what) {
     const char *file = getenv("FX_STDIN_EIO_RECORD");
     if (file == NULL) return;
@@ -35,7 +48,12 @@ ssize_t read(int fd, void *buf, size_t count) {
     static ssize_t (*real_read)(int, void *, size_t);
     if (real_read == NULL) real_read = (ssize_t (*)(int, void *, size_t))dlsym(RTLD_NEXT, "read");
     if (fd == STDIN_FILENO && armed()) {
+        if (hangs_up_at_eof()) {
+            record("read-eof");
+            return 0;
+        }
         record("read-eio");
+        revoked_read = 1;
         errno = EIO;
         return -1;
     }
@@ -59,7 +77,12 @@ ssize_t readv(int fd, const struct iovec *iov, int count) {
     static ssize_t (*real_readv)(int, const struct iovec *, int);
     if (real_readv == NULL) real_readv = (ssize_t (*)(int, const struct iovec *, int))dlsym(RTLD_NEXT, "readv");
     if (fd == STDIN_FILENO && armed()) {
+        if (hangs_up_at_eof()) {
+            record("readv-eof");
+            return 0;
+        }
         record("readv-eio");
+        revoked_read = 1;
         errno = EIO;
         return -1;
     }
@@ -69,7 +92,7 @@ ssize_t readv(int fd, const struct iovec *iov, int count) {
 int isatty(int fd) {
     static int (*real_isatty)(int);
     if (real_isatty == NULL) real_isatty = (int (*)(int))dlsym(RTLD_NEXT, "isatty");
-    if (fd == STDIN_FILENO && armed()) {
+    if (fd == STDIN_FILENO && armed() && !keeps_isatty()) {
         record("isatty-0");
         errno = ENOTTY;
         return 0;
@@ -87,7 +110,11 @@ int poll(struct pollfd *fds, nfds_t count, int timeout) {
     if (!has_stdin || !armed()) return real_poll(fds, count, timeout);
     int ready = 0;
     for (nfds_t i = 0; i < count; i++) {
-        fds[i].revents = fds[i].fd == STDIN_FILENO ? (fds[i].events & POLLIN) : 0;
+        if (fds[i].fd != STDIN_FILENO) {
+            fds[i].revents = 0;
+        } else {
+            fds[i].revents = hangs_up_at_eof() ? POLLHUP : (fds[i].events & POLLIN);
+        }
         if (fds[i].revents != 0) ready++;
     }
     return ready;
