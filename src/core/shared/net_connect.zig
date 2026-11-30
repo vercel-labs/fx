@@ -58,6 +58,72 @@ pub fn wrap(inner: std.Io) std.Io {
     return .{ .userdata = inner.userdata, .vtable = &wrapped_vtable };
 }
 
+/// Whether `tunnelHost` connects reach `takeTunnel`. False where `wrap`
+/// keeps std's own connect.
+pub const tunnels_supported = supported;
+
+/// The host a proxied TLS connection asks std to connect to. It is in the
+/// IPv6 discard prefix (RFC 6666), and fx never connects to it: a connect
+/// to it gets the socket of an open proxy tunnel or fails.
+///
+/// std's TLS connection can only be made on a socket that std connects
+/// itself (`std.http.Client.Connection.Tls.create` is private), and
+/// Zig 0.17.1 neither starts TLS on a CONNECT tunnel nor sends
+/// Proxy-Authorization on it. So `net_proxy` opens the tunnel, puts its socket
+/// here under a port number, and asks std for a TLS connection to
+/// `tunnel_host` on that port. Remove this once fx builds with a Zig whose
+/// `std.http.Client.connectProxied` does both
+/// (https://codeberg.org/ziglang/zig/issues/35294).
+pub const tunnel_host = "100::";
+const tunnel_ip6: [16]u8 = .{ 0x01, 0x00 } ++ @as([14]u8, @splat(0));
+
+const TunnelSlot = struct { port: u16, socket: net.Socket };
+const max_tunnels = 32;
+var tunnel_lock: std.Io.Mutex = .init;
+var tunnel_slots: [max_tunnels]?TunnelSlot = @splat(null);
+var next_tunnel_port: u16 = 1;
+
+/// Keeps `socket` until `takeTunnel` or `dropTunnel` and returns its port.
+/// Fails when every slot is in use; the caller still owns `socket` then.
+pub fn putTunnel(io: std.Io, socket: net.Socket) error{TooManyTunnels}!u16 {
+    tunnel_lock.lockUncancelable(io);
+    defer tunnel_lock.unlock(io);
+    for (&tunnel_slots) |*slot| {
+        if (slot.* != null) continue;
+        const port = next_tunnel_port;
+        next_tunnel_port = if (next_tunnel_port == std.math.maxInt(u16)) 1 else next_tunnel_port + 1;
+        slot.* = .{ .port = port, .socket = socket };
+        return port;
+    }
+    return error.TooManyTunnels;
+}
+
+fn takeTunnel(io: std.Io, port: u16) ?net.Socket {
+    tunnel_lock.lockUncancelable(io);
+    defer tunnel_lock.unlock(io);
+    for (&tunnel_slots) |*slot| {
+        const kept = slot.* orelse continue;
+        if (kept.port != port) continue;
+        slot.* = null;
+        return kept.socket;
+    }
+    return null;
+}
+
+/// Closes the socket kept under `port` when no connect took it.
+pub fn dropTunnel(io: std.Io, port: u16) void {
+    const socket = takeTunnel(io, port) orelse return;
+    socket.close(io);
+    debug_trace.logf("proxy", "event=tunnel_dropped port={d} reason=not_taken", .{port});
+}
+
+fn isTunnelAddress(address: *const net.IpAddress) ?u16 {
+    return switch (address.*) {
+        .ip6 => |a| if (std.mem.eql(u8, &a.bytes, &tunnel_ip6)) a.port else null,
+        .ip4 => null,
+    };
+}
+
 fn netConnectIp(
     userdata: ?*anyopaque,
     address: *const net.IpAddress,
@@ -65,6 +131,12 @@ fn netConnectIp(
 ) net.IpAddress.ConnectError!net.Socket {
     const inner = wrapped_inner.?;
     const io: std.Io = .{ .userdata = userdata, .vtable = inner };
+    if (isTunnelAddress(address)) |port| {
+        // Never a real connect, also with no tunnel kept under `port`.
+        if (takeTunnel(io, port)) |socket| return socket;
+        debug_trace.logf("proxy", "event=tunnel_connect_refused port={d} reason=no_tunnel", .{port});
+        return error.ConnectionRefused;
+    }
     // std doesn't implement connect timeouts yet; those stay with std.
     if (options.timeout != .none or !std.options.networking) return inner.netConnectIp(userdata, address, options);
     unexpected_errno = 0;
@@ -419,6 +491,54 @@ test "connect reaches a local listener and returns a blocking socket" {
     try testing.expect(!try isNonblocking(socket.handle));
     try testing.expect(socket.address.getPort() != 0);
     try testing.expect(socket.address.getPort() != server.socket.address.getPort());
+}
+
+fn tunnelAddress(port: u16) !net.IpAddress {
+    return net.IpAddress.parse(tunnel_host, port);
+}
+
+test "a connect to the tunnel host with no tunnel kept is refused and never connects" {
+    if (comptime !supported) return error.SkipZigTest;
+    const io = wrap(testing.io);
+    // Port 9 would be the discard service on a host that answered.
+    const address = try tunnelAddress(9);
+    try testing.expectError(error.ConnectionRefused, address.connect(io, .{ .mode = .stream }));
+}
+
+test "a kept tunnel socket goes to exactly one connect" {
+    if (comptime !supported) return error.SkipZigTest;
+    const io = wrap(testing.io);
+    var server = try loopback(0).listen(io, .{});
+    defer server.deinit(io);
+    const client = try connect(io, &server.socket.address, .{ .mode = .stream });
+    const accepted = try server.accept(io);
+    defer accepted.close(io);
+
+    const port = try putTunnel(io, client);
+    const address = try tunnelAddress(port);
+    const stream = try address.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    try testing.expectEqual(client.handle, stream.socket.handle);
+    try testing.expectError(error.ConnectionRefused, address.connect(io, .{ .mode = .stream }));
+}
+
+test "a tunnel socket no connect took is closed by dropTunnel" {
+    if (comptime !supported) return error.SkipZigTest;
+    const io = wrap(testing.io);
+    var server = try loopback(0).listen(io, .{});
+    defer server.deinit(io);
+    const client = try connect(io, &server.socket.address, .{ .mode = .stream });
+    const accepted = try server.accept(io);
+    defer accepted.close(io);
+
+    const port = try putTunnel(io, client);
+    dropTunnel(io, port);
+    const address = try tunnelAddress(port);
+    try testing.expectError(error.ConnectionRefused, address.connect(io, .{ .mode = .stream }));
+    // The peer sees the close: its read ends at once.
+    var buf: [1]u8 = undefined;
+    var reader = accepted.reader(io, &buf);
+    try testing.expectError(error.EndOfStream, reader.interface.takeByte());
 }
 
 test "connect reports a port nobody listens on as refused" {

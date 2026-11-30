@@ -78,7 +78,11 @@ pub fn isConnectivityFailure(err: anyerror) bool {
 }
 
 fn isRetryableAgentNetworkError(err: anyerror) bool {
+    // A proxy that refuses a tunnel, such as with 502 when it cannot reach
+    // the host, can pass on the next try; a 407 (ProxyAuthenticationRequired)
+    // cannot, so it is not here.
     return err == error.TlsInitializationFailed or
+        err == error.ProxyConnectFailed or
         err == error.ConnectionSetupTimedOut or
         err == error.UnknownHostName or
         err == error.NameServerFailure or

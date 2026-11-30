@@ -182,7 +182,7 @@ pub const HttpPool = struct {
         method: std.http.Method,
         uri: std.Uri,
         options: std.http.Client.RequestOptions,
-    ) (std.http.Client.RequestError || tls_roots.PrepareError)!PooledRequest {
+    ) (net_proxy.OpenError || tls_roots.PrepareError)!PooledRequest {
         try tls_roots.prepareClient(&self.client, uri);
         self.refreshTlsClock();
         const io = self.client.io;

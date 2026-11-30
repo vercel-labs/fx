@@ -11,10 +11,14 @@ const http = @import("io/http.zig");
 pub const Proxy = struct {
     http: ?*std.http.Client.Proxy = null,
     https: ?*std.http.Client.Proxy = null,
-    request: *const fn (client: *std.http.Client, method: std.http.Method, uri: std.Uri, options: std.http.Client.RequestOptions) std.http.Client.RequestError!std.http.Client.Request = directRequest,
+    request: *const fn (client: *std.http.Client, method: std.http.Method, uri: std.Uri, options: std.http.Client.RequestOptions) RequestError!std.http.Client.Request = directRequest,
 };
 
-fn directRequest(client: *std.http.Client, method: std.http.Method, uri: std.Uri, options: std.http.Client.RequestOptions) std.http.Client.RequestError!std.http.Client.Request {
+/// What `Proxy.request` can fail with: std's errors, and a proxy that
+/// refused the tunnel or its credentials.
+pub const RequestError = std.http.Client.RequestError || error{ ProxyAuthenticationRequired, ProxyConnectFailed };
+
+fn directRequest(client: *std.http.Client, method: std.http.Method, uri: std.Uri, options: std.http.Client.RequestOptions) RequestError!std.http.Client.Request {
     return client.request(method, uri, options);
 }
 

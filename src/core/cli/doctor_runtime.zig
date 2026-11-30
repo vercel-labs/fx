@@ -339,6 +339,7 @@ fn causeRejectsLayer(cause: @FieldType(config_runtime.ConfigDiagnostic, "cause")
             .private_state_permissions_tightened,
             .reserved_provider_id,
             .mod_provider_problem,
+            .unsupported_proxy,
             => return false,
         }
     }

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer, connect as netConnect, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv, REPO_ROOT, runFx } from "../evals/eval-helpers";
@@ -1795,13 +1796,13 @@ describe("custom connection errors name the setting", () => {
   }, 30000);
 });
 
-/** A private CA and a 127.0.0.1 server certificate it signs, made with openssl. */
-function makePrivateCa(dir: string) {
+/** A private CA and a server certificate for `san` it signs, made with openssl. */
+function makePrivateCa(dir: string, san = "IP:127.0.0.1") {
   const run = (args: string[]) => {
     const result = Bun.spawnSync(["openssl", ...args], { cwd: dir, stderr: "pipe" });
     if (result.exitCode !== 0) throw new Error(`openssl ${args[0]} failed: ${result.stderr.toString()}`);
   };
-  writeFileSync(join(dir, "san.cnf"), "subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n");
+  writeFileSync(join(dir, "san.cnf"), `subjectAltName=${san}\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n`);
   run(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "ca.key", "-days", "2", "-subj", "/CN=fx e2e private CA", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-out", "ca.pem"]);
   run(["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "server.key", "-subj", "/CN=127.0.0.1", "-out", "server.csr"]);
   run(["x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-days", "2", "-extfile", "san.cnf", "-out", "server.pem"]);
@@ -2481,7 +2482,190 @@ describe("outbound proxy", () => {
       expect(proxy.heads).toEqual([]);
       const trace = readFileSync(tracePath, "utf8");
       expect(trace).toContain("variable=HTTPS_PROXY reason=unsupported_scheme scheme=socks5");
+      // The user sees it once, not only in the trace.
+      const note = "fx ask: note: HTTPS_PROXY names a socks5 proxy, which fx does not support, so fx connects directly.";
+      expect(result.stderr.split(note).length - 1).toBe(1);
       expect(trace.includes(password) || trace.includes(user) || result.stderr.includes(password)).toBe(false);
     } finally { proxy.close(); f.close(); }
+  }, 60000);
+
+  // A CONNECT proxy: it answers 407 unless the request carries `auth` (when
+  // set), then 200, and pipes the tunnel to `target` or records what fx sends
+  // into it. `extra` goes right after the 200 head, as if part of the tunnel.
+  async function connectProxy(opts: { auth?: string; target?: number; extra?: string }) {
+    const seen = { heads: [] as string[], auth: [] as (string | null)[], tunnelBytes: [] as Buffer[] };
+    const sockets = new Set<Socket>();
+    const server = createServer(sock => {
+      sockets.add(sock);
+      sock.on("close", () => sockets.delete(sock));
+      sock.on("error", () => {});
+      let buf = Buffer.alloc(0);
+      const onHead = (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        const end = buf.indexOf("\r\n\r\n");
+        if (end < 0) return;
+        sock.off("data", onHead);
+        const head = buf.subarray(0, end + 4).toString("latin1");
+        const rest = buf.subarray(end + 4);
+        seen.heads.push(head.split("\r\n")[0]);
+        if (!head.startsWith("CONNECT ")) {
+          sock.end("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+          return;
+        }
+        const given = /\r\nproxy-authorization: *([^\r\n]*)/i.exec(head)?.[1] ?? null;
+        seen.auth.push(given);
+        if (opts.auth !== undefined && given !== opts.auth) {
+          sock.end("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"fx\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+          return;
+        }
+        sock.write("HTTP/1.1 200 Connection established\r\n\r\n" + (opts.extra ?? ""));
+        if (opts.target === undefined) {
+          const record = (d: Buffer) => { seen.tunnelBytes.push(d); sock.destroy(); };
+          if (rest.length > 0) record(rest); else sock.once("data", record);
+          return;
+        }
+        const up = netConnect(opts.target, "127.0.0.1", () => {
+          if (rest.length > 0) up.write(rest);
+          sock.pipe(up);
+          up.pipe(sock);
+        });
+        up.on("error", () => sock.destroy());
+        sock.on("close", () => up.destroy());
+      };
+      sock.on("data", onHead);
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+    return {
+      port,
+      seen,
+      close: () => { for (const s of sockets) s.destroy(); server.close(); },
+    };
+  }
+
+  const basic = (u: string, p: string) => `Basic ${Buffer.from(`${u}:${p}`).toString("base64")}`;
+
+  // A TLS model server for model.test, signed by a private CA that fx trusts
+  // through SSL_CERT_FILE. model.test never resolves: only the proxy reaches it.
+  function privateModelServer() {
+    const dir = mkdtempSync(join(tmpdir(), "fx-proxy-ca-"));
+    const pki = makePrivateCa(dir, "DNS:model.test");
+    const served: string[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { cert: pki.cert, key: pki.key },
+      async fetch(request) {
+        const body = await request.json();
+        served.push(new URL(request.url).pathname);
+        return completion(body.model, "reply through the proxy");
+      },
+    });
+    return { port: server.port, caPath: pki.caPath, served, close: () => { server.stop(true); rmSync(dir, { recursive: true, force: true }); } };
+  }
+
+  function expectNoCredentials(texts: string[]) {
+    for (const text of texts) {
+      expect(text.includes(password)).toBe(false);
+      expect(text.includes(user)).toBe(false);
+      expect(text.includes(Buffer.from(`${user}:${password}`).toString("base64"))).toBe(false);
+    }
+  }
+
+  test("HTTPS through a proxy that needs a password returns the model's reply over TLS", async () => {
+    const model = privateModelServer();
+    const proxy = await connectProxy({ auth: basic(user, password), target: model.port });
+    const f = fixture();
+    try {
+      f.settings.providers.local.base_url = "https://model.test/v1";
+      f.save();
+      const tracePath = join(f.home, "trace.log");
+      const result = await ask(f, {
+        HTTPS_PROXY: `http://${user}:${password}@127.0.0.1:${proxy.port}`,
+        SSL_CERT_FILE: model.caPath,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "proxy,gateway",
+      });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(JSON.parse(result.stdout).output).toBe("reply through the proxy");
+      expect(model.served).toEqual(["/v1/chat/completions"]);
+      expect(proxy.seen.heads.length > 0).toBe(true);
+      for (const head of proxy.seen.heads) expect(head).toBe("CONNECT model.test:443 HTTP/1.1");
+      for (const auth of proxy.seen.auth) expect(auth).toBe(basic(user, password));
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("event=tunnel result=ok status=200 proxy=127.0.0.1:");
+      expectNoCredentials([result.stdout, result.stderr, trace]);
+    } finally { proxy.close(); model.close(); f.close(); }
+  }, 90000);
+
+  test("a wrong proxy password fails at once with a clear error and sends nothing in plain text", async () => {
+    const proxy = await connectProxy({ auth: basic(user, "the-right-one") });
+    const f = fixture();
+    try {
+      f.settings.providers.local.base_url = "https://model.test/v1";
+      f.save();
+      const tracePath = join(f.home, "trace.log");
+      const started = Date.now();
+      const result = await ask(f, {
+        HTTPS_PROXY: `http://${user}:${password}@127.0.0.1:${proxy.port}`,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "proxy,gateway",
+      });
+      expect(result.code).not.toBe(0);
+      expect(JSON.parse(result.stdout).error).toBe("ProxyAuthenticationRequired");
+      // Not retried: one CONNECT, and no wait for the retry schedule.
+      expect(proxy.seen.heads).toEqual(["CONNECT model.test:443 HTTP/1.1"]);
+      expect(Date.now() - started < 20000).toBe(true);
+      // The text output says what to fix.
+      const text = await runFx(["ask", "--no-save", "hello"], {
+        cwd: f.workspace,
+        env: { ...f.env, ...noProxy, HTTPS_PROXY: `http://${user}:${password}@127.0.0.1:${proxy.port}` },
+        timeoutMs: 30000,
+      });
+      expect(text.code).not.toBe(0);
+      expect(text.stdout + text.stderr).toContain("the proxy rejected its credentials (407); check the user and password in HTTPS_PROXY");
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("event=tunnel result=auth_required status=407");
+      expectNoCredentials([result.stdout, result.stderr, text.stdout, text.stderr, trace]);
+    } finally { proxy.close(); f.close(); }
+  }, 60000);
+
+  test("a proxy without a password carries TLS in its tunnel, never the plain request", async () => {
+    const proxy = await connectProxy({});
+    const f = fixture();
+    try {
+      f.settings.providers.local.base_url = "https://model.test/v1";
+      f.save();
+      await ask(f, { HTTPS_PROXY: `http://127.0.0.1:${proxy.port}` });
+      expect(proxy.seen.auth[0]).toBeNull();
+      expect(proxy.seen.tunnelBytes.length > 0).toBe(true);
+      for (const bytes of proxy.seen.tunnelBytes) {
+        // A TLS handshake record, not "POST /v1/chat/completions".
+        expect(bytes[0]).toBe(0x16);
+        expect(bytes.toString("latin1").includes("POST")).toBe(false);
+      }
+      for (const head of proxy.seen.heads) expect(head.startsWith("CONNECT ")).toBe(true);
+    } finally { proxy.close(); f.close(); }
+  }, 60000);
+
+  test("bytes after the proxy's CONNECT reply reach TLS and are never skipped", async () => {
+    // The same setup as the password test passes. With 3 stray bytes after the
+    // 200 head, TLS must see them and fail; a reader that read past the head
+    // would drop them and reach the model.
+    const model = privateModelServer();
+    const proxy = await connectProxy({ target: model.port, extra: "XYZ" });
+    const f = fixture();
+    try {
+      f.settings.providers.local.base_url = "https://model.test/v1";
+      f.save();
+      const result = await runFx(["ask", "--json", "--no-save", "hello"], {
+        cwd: f.workspace,
+        env: { ...f.env, ...noProxy, HTTPS_PROXY: `http://127.0.0.1:${proxy.port}`, SSL_CERT_FILE: model.caPath },
+        timeoutMs: 15000,
+      });
+      expect(result.code).not.toBe(0);
+      expect(model.served).toEqual([]);
+      expect(proxy.seen.heads.length > 0).toBe(true);
+    } finally { proxy.close(); model.close(); f.close(); }
   }, 60000);
 });
