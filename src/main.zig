@@ -5965,6 +5965,8 @@ test "semantic code block preserves indentation on wrapped continuation rows" {
 }
 
 test {
+    _ = @import("core/app/terminal_clipboard_runtime.zig");
+    _ = @import("ui/terminal/clipboard_protocol.zig");
     _ = @import("core/agent/runtime/journal.zig");
     _ = @import("acp/libfx_journal.zig");
     _ = @import("mcp/mcp.zig");
