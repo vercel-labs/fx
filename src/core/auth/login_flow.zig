@@ -1558,7 +1558,7 @@ fn pickTeamFromLines(alloc: Allocator, teams: []const Team, default_index: usize
     try sink.write(sink.ctx, "Model requests will use the selected team; Gateway access may still require billing or API setup.\n\n");
     for (teams, 0..) |team, i| {
         const marker = if (i == default_index) " (default)" else "";
-        const text = try std.fmt.allocPrint(alloc, "  {d}. {s} ({s}){s}\n", .{ i + 1, team.name, team.slug, marker });
+        const text = try alloc.print("  {d}. {s} ({s}){s}\n", .{ i + 1, team.name, team.slug, marker });
         defer alloc.free(text);
         try sink.write(sink.ctx, text);
     }
@@ -1566,7 +1566,7 @@ fn pickTeamFromLines(alloc: Allocator, teams: []const Team, default_index: usize
     var read_buf: [1024]u8 = undefined;
     var reader = file.readerStreaming(io_mod.getIo(), &read_buf);
     while (true) {
-        const prompt = try std.fmt.allocPrint(alloc, "Team [{d}]: ", .{default_index + 1});
+        const prompt = try alloc.print("Team [{d}]: ", .{default_index + 1});
         defer alloc.free(prompt);
         try sink.write(sink.ctx, prompt);
         const input = try readTeamLine(alloc, file, &reader);
