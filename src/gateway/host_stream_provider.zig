@@ -80,6 +80,9 @@ pub fn provider(context: *ProviderContext) stream_provider.Provider {
         // The host writes no compaction block, but its replies bind their
         // reasoning as the native Gateway's do.
         .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
+        // The host sends the native Gateway's request body, so a GPT-6 turn
+        // keeps the session's first effort and names a change as an update.
+        .effort_updates_fn = vercel_model_policy.effortUpdates,
     };
 }
 
@@ -105,6 +108,15 @@ test "host provider says which replies bind their reasoning and writes no compac
     try std.testing.expect(!binds("gemini-4-hydrogen"));
     try std.testing.expect(adapter.provider_compaction_fn == null);
     try std.testing.expect(adapter.providerCompaction("anthropic/claude-opus-5.1") == null);
+}
+
+test "host provider takes effort updates for GPT-6 models only" {
+    var context: ProviderContext = undefined;
+    const adapter = provider(&context);
+    try std.testing.expect(adapter.effortUpdates("openai/gpt-6.1-sol"));
+    try std.testing.expect(!adapter.effortUpdates("openai/gpt-5.6"));
+    try std.testing.expect(!adapter.effortUpdates("anthropic/claude-opus-5.1"));
+    try std.testing.expect(!adapter.effortUpdates("google/gemini-3-pro"));
 }
 
 test "host provider selects replay without changing canonical input" {

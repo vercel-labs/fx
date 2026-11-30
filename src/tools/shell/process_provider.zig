@@ -191,10 +191,7 @@ const SystemMacOS = struct {
     ) c_int;
 
     fn bsdInfo(pid: std.posix.pid_t, info: *MacOSBsdInfo) PidInfoRead {
-        const len = proc_pidinfo(pid, 3, 0, info, @sizeOf(MacOSBsdInfo));
-        // Read at once: nothing else may run between the call and this read.
-        const errno: std.c.E = if (len == 0) @fromBackingInt(@intCast(std.c._errno().*)) else .SUCCESS;
-        return .{ .len = len, .errno = errno };
+        return bsdInfoWith(LibcBsdInfo, pid, info);
     }
 
     /// The text of `kern.bootsessionuuid` in `buffer`, or null when the read fails.
@@ -204,6 +201,34 @@ const SystemMacOS = struct {
         return buffer[0..len];
     }
 };
+
+const LibcBsdInfo = struct {
+    fn call(pid: std.posix.pid_t, info: *MacOSBsdInfo) c_int {
+        return SystemMacOS.proc_pidinfo(pid, 3, 0, info, @sizeOf(MacOSBsdInfo));
+    }
+
+    fn clearErrno() void {
+        std.c._errno().* = 0;
+    }
+
+    fn readErrno() c_int {
+        return std.c._errno().*;
+    }
+};
+
+fn bsdInfoWith(comptime Raw: type, pid: std.posix.pid_t, info: *MacOSBsdInfo) PidInfoRead {
+    Raw.clearErrno();
+    const len = Raw.call(pid, info);
+    // Read at once: nothing else may run between the call and this read.
+    const errno: std.c.E = if (len <= 0) errnoFromCode(Raw.readErrno()) else .SUCCESS;
+    return .{ .len = len, .errno = errno };
+}
+
+fn errnoFromCode(code: c_int) std.c.E {
+    const Backing = @typeInfo(std.c.E).@"enum".tag_type;
+    const backing = std.math.cast(Backing, code) orelse return .SUCCESS;
+    return @fromBackingInt(backing);
+}
 
 /// The provider's error for one macOS capture. Only a process that is gone is
 /// `ProcessNotFound`.
@@ -227,7 +252,7 @@ fn captureMacOSTokenWith(
     // Anything else, such as EPERM for a process that a setuid program such as
     // `sudo` owns, means it exists and this user cannot read it. It must not
     // count as gone, because the terminal store ends a record whose owner is.
-    if (read.len == 0) return switch (read.errno) {
+    if (read.len <= 0) return switch (read.errno) {
         .SRCH => error.ProcessNotFound,
         else => error.ProcessIdentityUnavailable,
     };
@@ -572,4 +597,54 @@ test "signalling a process this user owns ends it" {
     try signalProcess(null, alloc, pid_text, token);
     const term = try child.wait(io);
     try std.testing.expect(term == .signal);
+}
+
+test "FXC-2261: bsdInfoWith clears stale errno before proc_pidinfo and handles out-of-range errno" {
+    const FakeRaw = struct {
+        var next_len: c_int = 0;
+        var errno_value: c_int = 0;
+        var set_on_call: ?c_int = null;
+
+        fn call(_: std.posix.pid_t, info: *MacOSBsdInfo) c_int {
+            info.* = std.mem.zeroes(MacOSBsdInfo);
+            if (set_on_call) |code| errno_value = code;
+            return next_len;
+        }
+
+        fn clearErrno() void {
+            errno_value = 0;
+        }
+
+        fn readErrno() c_int {
+            return errno_value;
+        }
+    };
+
+    var info: MacOSBsdInfo = undefined;
+
+    // A stale ESRCH before the call is cleared when the call does not set errno.
+    FakeRaw.next_len = 0;
+    FakeRaw.errno_value = @backingInt(std.c.E.SRCH);
+    FakeRaw.set_on_call = null;
+    const cleared = bsdInfoWith(FakeRaw, 7, &info);
+    try std.testing.expectEqual(@as(c_int, 0), cleared.len);
+    try std.testing.expectEqual(std.c.E.SUCCESS, cleared.errno);
+
+    // Out-of-range negative or huge errno codes fall back to .SUCCESS instead of panicking.
+    FakeRaw.next_len = 0;
+    FakeRaw.set_on_call = -1;
+    try std.testing.expectEqual(std.c.E.SUCCESS, bsdInfoWith(FakeRaw, 7, &info).errno);
+
+    FakeRaw.next_len = -1;
+    FakeRaw.set_on_call = std.math.maxInt(c_int);
+    try std.testing.expectEqual(std.c.E.SUCCESS, bsdInfoWith(FakeRaw, 7, &info).errno);
+
+    // Valid errno values on len <= 0 are preserved; positive len ignores errno.
+    FakeRaw.next_len = 0;
+    FakeRaw.set_on_call = @backingInt(std.c.E.SRCH);
+    try std.testing.expectEqual(std.c.E.SRCH, bsdInfoWith(FakeRaw, 7, &info).errno);
+
+    FakeRaw.next_len = @sizeOf(MacOSBsdInfo);
+    FakeRaw.set_on_call = @backingInt(std.c.E.PERM);
+    try std.testing.expectEqual(std.c.E.SUCCESS, bsdInfoWith(FakeRaw, 7, &info).errno);
 }

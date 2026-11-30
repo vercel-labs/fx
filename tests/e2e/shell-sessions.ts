@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameS
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
 import { infoPanel, panelReports, showsPanel, type InfoPanel, type PanelReport, type PanelTitle } from "./info-panel";
+import { parseCompleteJsonlLines } from "./saved-sessions";
 import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, heldFakeGatewayFinalText, startDynamicFakeGateway, TmuxSession } from "./tmux-helpers";
 
 const TIMEOUT = 30_000;
@@ -154,10 +155,8 @@ export class Profile {
     for (const id of readdirSync(store).sort()) {
       const log = join(store, id, "log.jsonl");
       if (id.startsWith(".") || !existsSync(log)) continue;
-      const text = readFileSync(log, "utf8");
-      // Only whole lines: fx may still be appending.
-      const lines = text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean);
-      saved[id] = lines.filter((line) => JSON.parse(line).kind === "turn_started").length;
+      const lines = parseCompleteJsonlLines(readFileSync(log, "utf8"));
+      saved[id] = lines.filter((line) => line.kind === "turn_started").length;
     }
     return saved;
   }
