@@ -2376,6 +2376,10 @@ test "Google concurrent loadAccess calls refresh only once" {
     const transport: oauth_transport.Provider = .{ .context = &probe, .execute_fn = ConcurrentProbe.execute };
     var w1 = Worker{ .transport = transport };
     var w2 = Worker{ .transport = transport };
+    // Registered before the threads start, so they run after the errdefers
+    // below join them, and a failed wait frees the tokens the workers saved.
+    defer if (w1.token) |t| secret.zeroAndFree(alloc, t);
+    defer if (w2.token) |t| secret.zeroAndFree(alloc, t);
 
     const t1 = try std.Thread.spawn(.{}, Worker.run, .{&w1});
     var waiter_busy: std.Io.Event = .unset;
@@ -2400,8 +2404,6 @@ test "Google concurrent loadAccess calls refresh only once" {
 
     t1.join();
     t2.join();
-    defer if (w1.token) |t| secret.zeroAndFree(alloc, t);
-    defer if (w2.token) |t| secret.zeroAndFree(alloc, t);
 
     try testing.expect(w1.err == null);
     try testing.expect(w2.err == null);

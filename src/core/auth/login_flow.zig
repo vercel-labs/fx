@@ -550,6 +550,8 @@ pub const SignInRuntime = struct {
         };
     }
 
+    /// Waits up to `timeout_ms` for the sign-in's next transition. An idle
+    /// runtime has none coming, so it returns `error.TimedOut` at once.
     pub fn waitTransitionForTest(self: *Self, alloc: Allocator, timeout_ms: u32) !SignInTransition {
         const io = io_mod.getIo();
         const deadline = std.Io.Clock.Timestamp.fromNow(io, .{
@@ -560,6 +562,10 @@ pub const SignInRuntime = struct {
             const next = self.pollTransition(alloc);
             if (next != .none) return next;
             self.mutex.lockUncancelable(io);
+            if (self.state == .idle) {
+                self.mutex.unlock(io);
+                return error.TimedOut;
+            }
             const wait_err: ?anyerror = while (self.state == .polling) {
                 const now = std.Io.Clock.Timestamp.now(io, .awake);
                 const remaining = now.durationTo(deadline);
@@ -2458,6 +2464,19 @@ test "a sign-in remembers the access token it saved, and only once it is saved" 
         // Taking the result keeps it: the team choice comes after.
         try std.testing.expectEqual(!fail_save, runtime.savedToken("access"));
     }
+}
+
+test "waitTransitionForTest times out on an idle or still polling runtime instead of spinning" {
+    const alloc = std.testing.allocator;
+    var runtime: SignInRuntime = .{};
+    defer runtime.deinit(alloc);
+    for ([_]SignInState{ .idle, .polling }) |state| {
+        runtime.state = state;
+        const started = io_mod.awakeMilliTimestamp();
+        try std.testing.expectError(error.TimedOut, runtime.waitTransitionForTest(alloc, 50));
+        try std.testing.expect(io_mod.awakeMilliTimestamp() - started < 2_000);
+    }
+    runtime.state = .idle;
 }
 
 test "sign-in cancellation notifies failure without saving" {
