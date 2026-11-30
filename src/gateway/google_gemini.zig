@@ -18,18 +18,18 @@ const vercel_model_policy = @import("vercel_model_policy.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const default_base_url = "https://generativelanguage.googleapis.com";
-pub const api_key_path = "/v1beta/interactions";
-pub const plan_path = "/v1beta/interactions:createPerUserQuota";
-pub const models_path = "/v1beta/models";
+const default_base_url = "https://generativelanguage.googleapis.com";
+const api_key_path = "/v1beta/interactions";
+const plan_path = "/v1beta/interactions:createPerUserQuota";
+const models_path = "/v1beta/models";
 /// Google returns at most 1000 models a page; one page holds the whole list.
 const models_page_size: u32 = 1000;
 pub const base_url_env = "FX_TEST_GEMINI_BASE_URL";
 
 pub const max_error_body_bytes: usize = 256 * 1024;
-pub const connect_timeout_ms: i64 = 30_000;
-pub const stream_stall_timeout_seconds: i64 = 3_600;
-pub const stream_stall_timeout_ms: i64 = stream_stall_timeout_seconds * std.time.ms_per_s;
+const connect_timeout_ms: i64 = 30_000;
+const stream_stall_timeout_seconds: i64 = 3_600;
+const stream_stall_timeout_ms: i64 = stream_stall_timeout_seconds * std.time.ms_per_s;
 
 const send_buffer_bytes: usize = 8 * 1024;
 const error_transfer_buffer_bytes: usize = 16 * 1024;
@@ -59,10 +59,6 @@ test "Gemini replies bind no reasoning, but the kept replies of Claude 4.6 and G
         try std.testing.expect(agent_stream_provider.bindsReasoning(model));
     }
     try std.testing.expect(agent_stream_provider.providerCompaction("anthropic/claude-opus-4.6") == null);
-}
-
-pub fn acceptsCredential(lease: stream_provider.CredentialLease) bool {
-    return routeForCredential(lease.credentialSource()) != null;
 }
 
 pub fn validApiKey(key: []const u8) bool {
@@ -209,7 +205,7 @@ fn selectInteractionsEndpoint(alloc: Allocator, override_url: ?[]const u8) ![]u8
 }
 
 /// Caller owns the returned endpoint URL.
-pub fn endpointForRoute(alloc: Allocator, route: Route) ![]u8 {
+fn endpointForRoute(alloc: Allocator, route: Route) ![]u8 {
     return selectEndpointForRoute(alloc, route, io_mod.getenv(base_url_env));
 }
 
@@ -233,7 +229,7 @@ pub fn extraHeaders(buf: *[max_extra_headers]std.http.Header, api_key: ?[]const 
     return buf[0..count];
 }
 
-pub fn bodyStallTimeoutMs(deadline: ?std.Io.Clock.Timestamp) i64 {
+fn bodyStallTimeoutMs(deadline: ?std.Io.Clock.Timestamp) i64 {
     if (deadline != null) return std.math.maxInt(i64);
     if (comptime builtin.is_test) {
         if (gateway_client.test_body_stall_timeout_ms) |ms| return ms;
@@ -282,7 +278,7 @@ fn validatedRoute(lease: stream_provider.CredentialLease) !Route {
 }
 
 /// Formats a reset duration in whole hours and minutes. Caller owns the slice.
-pub fn formatResetDuration(alloc: Allocator, seconds: u64) Allocator.Error![]u8 {
+fn formatResetDuration(alloc: Allocator, seconds: u64) Allocator.Error![]u8 {
     if (seconds < 60) return alloc.dupe(u8, "under a minute");
     const hours = seconds / 3_600;
     const minutes = (seconds % 3_600) / 60;
@@ -971,11 +967,13 @@ fn readCapturedRequest(alloc: Allocator, zio: std.Io, stream: std.Io.net.Stream)
     return error.TestRequestTooLarge;
 }
 
+const raw_answer_testing = @import("raw_answer_testing.zig");
+
 const TestServerRun = struct {
     alloc: Allocator,
     fixture: TestResponseFixture,
     base_url: []u8,
-    env_map: std.process.Environ.Map,
+    env: *raw_answer_testing.Env,
     state: TestRequestState = .{},
 
     fn start(alloc: Allocator, mode: TestResponseMode) !*@This() {
@@ -985,15 +983,13 @@ const TestServerRun = struct {
             .alloc = alloc,
             .fixture = try TestResponseFixture.init(mode),
             .base_url = undefined,
-            .env_map = std.process.Environ.Map.init(alloc),
+            .env = undefined,
         };
         errdefer self.fixture.deinit(std.heap.c_allocator);
-        errdefer self.env_map.deinit();
         try self.fixture.start();
         self.base_url = try alloc.print("http://127.0.0.1:{d}", .{self.fixture.port()});
         errdefer alloc.free(self.base_url);
-        try self.env_map.put(base_url_env, self.base_url);
-        io_mod.setEnvironMap(&self.env_map);
+        self.env = try raw_answer_testing.Env.install(alloc, &.{.{ base_url_env, self.base_url }});
         return self;
     }
 
@@ -1006,8 +1002,7 @@ const TestServerRun = struct {
     }
 
     fn deinit(self: *@This()) void {
-        io_mod.resetEnvironForTest();
-        self.env_map.deinit();
+        self.env.deinit();
         self.alloc.free(self.base_url);
         self.fixture.deinit(std.heap.c_allocator);
         const alloc = self.alloc;

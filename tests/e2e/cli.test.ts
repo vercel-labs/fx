@@ -2887,6 +2887,182 @@ describe("cli: resumed token calibration", () => {
     },
     60_000,
   );
+
+  // About 238 KB of words, which fx estimates at about 66,000 tokens. Sent
+  // without usage, so the turn after it starts uncalibrated.
+  const longReply = "alpha beta gamma ".repeat(14_000);
+  const refused = () =>
+    new Response(JSON.stringify({ error: { message: "request refused", type: "invalid_request_error" } }), {
+      status: 400,
+      headers: { "content-type": "application/json" },
+    });
+  const answer = (text: string, inputTokens?: number) =>
+    fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: text },
+      {
+        type: "finish",
+        finishReason: { unified: "stop", raw: "stop" },
+        ...(inputTokens === undefined ? {} : { usage: { inputTokens: { total: inputTokens }, outputTokens: { total: 5 } } }),
+      },
+    ]);
+  const readNote = (inputTokens: number) =>
+    fakeGatewaySse([
+      { type: "tool-call", toolCallId: "read_note_1", toolName: "read_file", input: { path: "note.txt" } },
+      {
+        type: "finish",
+        finishReason: { unified: "tool-calls", raw: "tool-calls" },
+        usage: { inputTokens: { total: inputTokens }, outputTokens: { total: 5 } },
+      },
+    ]);
+  const calibrationModels = {
+    models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 200_000, max_tokens: 8_192 }],
+  };
+
+  // Each run is its own `fx ask` process with its own trace of the
+  // compaction decisions, compacting at `percent` of the usable input.
+  function tracedAsk(home: string, gateway: { baseUrl: string; chatUrl: string }) {
+    const workspace = join(home, "workspace");
+    mkdirSync(workspace);
+    writeFileSync(join(workspace, "note.txt"), "a short note\n");
+    let runs = 0;
+    return async (percent: number, args: string[], prompt: string) => {
+      runs += 1;
+      const tracePath = join(home, `trace-${runs}.log`);
+      const env = fxChildEnv({
+        HOME: home,
+        AI_GATEWAY_API_KEY: "resume-calibration-key",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_AUTO_COMPACT_PERCENT: String(percent),
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "context_compaction",
+      });
+      const proc = Bun.spawn([FX_BIN, "ask", "--json", "--auto", ...args, prompt], {
+        cwd: workspace,
+        env,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+      const code = await proc.exited;
+      const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      return { code, stdout, stderr, trace };
+    };
+  }
+
+  // The provider's count the run's first request was calibrated with, as
+  // its compaction decision traces it: "null" when it had none.
+  const firstPriorInputTokens = (trace: string) => trace.match(/event=decision .*?prior_input_tokens=(\S+)/)?.[1];
+
+  test(
+    "fx ask --resume starts uncalibrated after a compaction that kept a turn and a failed request",
+    async () => {
+      const home = createIsolatedTestHome();
+      let phase: "long" | "kept" | "refuse" | "after" = "long";
+      const gateway = startDynamicFakeGateway((_body) => {
+        if (phase === "long") return answer(longReply);
+        if (phase === "kept") return answer("KEPT_TURN_REPLY", 60_000);
+        if (phase === "refuse") return refused();
+        return answer("AFTER_REPLY", 500);
+      }, calibrationModels);
+      const ask = tracedAsk(home, gateway);
+      try {
+        const first = await ask(80, [], "CALIBRATION_LONG Write the long reply.");
+        expect(first.code, first.stderr).toBe(0);
+        const sessionId = (JSON.parse(first.stdout) as { session_id: string }).session_id;
+        phase = "kept";
+        const kept = await ask(80, ["--resume", sessionId], "CALIBRATION_KEPT Reply briefly.");
+        expect(kept.code, kept.stderr).toBe(0);
+        // Measured at 60,000 tokens, the next request is past 25%: it
+        // compacts the long turn, keeps the short one, and is refused.
+        phase = "refuse";
+        const failed = await ask(25, ["--resume", sessionId], "CALIBRATION_REFUSED Go on.");
+        expect(failed.code, failed.stderr).not.toBe(0);
+        expect(failed.trace).toMatch(/event=committed .*removed_turns=1\b/);
+        phase = "after";
+        const resumed = await ask(80, ["--resume", sessionId], "CALIBRATION_AFTER Go on.");
+        expect(resumed.code, resumed.stderr).toBe(0);
+        const sent = gateway.requests.at(-1)!.body;
+        expect(sent).toContain("compacted_conversation");
+        expect(sent).toContain("KEPT_TURN_REPLY");
+        // The kept turn was measured before the compaction, so it does not
+        // calibrate the request after it.
+        expect(firstPriorInputTokens(resumed.trace), resumed.trace).toBe("null");
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    60_000,
+  );
+
+  type TracedRun = Awaited<ReturnType<ReturnType<typeof tracedAsk>>>;
+
+  // A turn that reads a note, measured high enough that its next request
+  // compacts the long turn and keeps this one whole, without asking a model
+  // for the summary. `next` answers that request; `check` gets the turn and
+  // the resumed run after it.
+  async function compactInsideTurn(next: () => Response, check: (turn: TracedRun, resumed: TracedRun) => void) {
+    const home = createIsolatedTestHome();
+    let phase: "long" | "turn" | "resume" = "long";
+    let turnRequests = 0;
+    const gateway = startDynamicFakeGateway((_body) => {
+      if (phase === "long") return answer(longReply);
+      if (phase === "resume") return answer("RESUMED_REPLY", 500);
+      turnRequests += 1;
+      return turnRequests === 1 ? readNote(170_000) : next();
+    }, calibrationModels);
+    const ask = tracedAsk(home, gateway);
+    try {
+      const first = await ask(80, [], "CALIBRATION_LONG Write the long reply.");
+      expect(first.code, first.stderr).toBe(0);
+      const sessionId = (JSON.parse(first.stdout) as { session_id: string }).session_id;
+      phase = "turn";
+      const turn = await ask(80, ["--resume", sessionId], "CALIBRATION_TOOL Read note.txt, then reply.");
+      expect(turn.trace).toMatch(/event=committed .*removed_turns=1\b/);
+      expect(turnRequests).toBe(2);
+      phase = "resume";
+      const resumed = await ask(80, ["--resume", sessionId], "CALIBRATION_RESUMED Go on.");
+      expect(resumed.code, resumed.stderr).toBe(0);
+      check(turn, resumed);
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }
+
+  test(
+    "fx ask --resume starts uncalibrated after a compaction inside a turn whose next request failed",
+    async () => {
+      await compactInsideTurn(refused, (turn, resumed) => {
+        expect(turn.code, turn.stderr).not.toBe(0);
+        // The turn's first request went out before the compaction, so it
+        // does not calibrate the request after it.
+        expect(firstPriorInputTokens(resumed.trace), resumed.trace).toBe("null");
+      });
+    },
+    60_000,
+  );
+
+  test(
+    "fx ask --resume calibrates from the request a turn sent after compacting",
+    async () => {
+      await compactInsideTurn(
+        () => answer("AFTER_COMPACTION_REPLY", 777),
+        (turn, resumed) => {
+          expect(turn.code, turn.stderr).toBe(0);
+          expect(firstPriorInputTokens(resumed.trace), resumed.trace).toBe("777");
+        },
+      );
+    },
+    60_000,
+  );
 });
 
 describe("cli: usage", () => {

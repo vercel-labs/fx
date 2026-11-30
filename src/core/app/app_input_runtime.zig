@@ -995,11 +995,15 @@ pub fn Runtime(comptime App: type) type {
         /// closes (`tests/tla/clipboard_read/ClipboardRead.tla`
         /// PickerComposerUntouched). It also waits for a bracketed paste
         /// that is still arriving, which owns the paste buffer the text
-        /// goes through.
+        /// goes through, and for a scrollback handoff: a hidden agent's
+        /// transcript must not be swapped onto the screen its rows still
+        /// own, as `tickChildren` waits (`ClipboardRead.tla`
+        /// NoSwapDuringHandoff).
         pub fn collectClipboardImageFacts(app: *App) !void {
             if (comptime !@hasField(App, "clipboard_read")) return;
             if (paste_rt.composerBorrowedAsQuery(app)) return;
             if (app.input_runtime.paste.owner != .none) return;
+            if (app.shell.sessionScrollbackHandoffPending()) return;
             var finished = app.clipboard_read.take() orelse return;
             defer finished.outcome.deinit(app.alloc);
             const images = image_commands.Commands(App);
@@ -1025,21 +1029,52 @@ pub fn Runtime(comptime App: type) type {
                 std.math.maxInt(usize);
         }
 
+        /// The input state besides the draft that a composer paste resets:
+        /// `openPasteCapture` clears the gestures, the input limit notice,
+        /// a character half typed, and the terminal's escape decoder, and
+        /// the insertion reconciles the picker. All of it belongs to the
+        /// agent on screen, so a paste into a hidden agent's draft runs on
+        /// this scratch state instead, as `DraftComposer` in
+        /// `image_commands.zig` keeps a scratch picker.
+        const HiddenPasteScratch = struct {
+            const EscapeDecoder = @FieldType(@FieldType(App, "terminal_input_runtime"), "terminal_action_decoder");
+
+            picker: picker_state.State = .{},
+            gestures: gesture_state.State = .{},
+            input_limit_rejection: input_limit_rejection.State = .{},
+            text_scalar: text_scalar.State = .{},
+            escape_decoder: EscapeDecoder = .{},
+
+            /// Puts this state in the place of the screen's, or back.
+            fn swap(self: *HiddenPasteScratch, app: *App) void {
+                std.mem.swap(picker_state.State, &app.input_runtime.picker, &self.picker);
+                std.mem.swap(gesture_state.State, &app.input_runtime.gestures, &self.gestures);
+                std.mem.swap(input_limit_rejection.State, &app.input_runtime.input_limit_rejection, &self.input_limit_rejection);
+                std.mem.swap(text_scalar.State, &app.input_runtime.text_scalar, &self.text_scalar);
+                std.mem.swap(EscapeDecoder, &app.terminal_input_runtime.terminal_action_decoder, &self.escape_decoder);
+            }
+        };
+
         /// Ctrl+V's read found no image: pastes the clipboard text where the
         /// agent in context keeps its draft. A hidden agent's stashed draft
         /// takes the composer's place for the paste, as an agent switch
-        /// moves it, so the text lands by the same paste rules.
+        /// moves it, so the text lands by the same paste rules, and the
+        /// rest of the state the paste touches is scratch.
         fn pasteClipboardTextInto(app: *App, draft: ?*composer_stash.State) !void {
             const agent = agents.screenAgentOf(app);
             const max_input_len = composerByteLimit();
             const hidden = draft orelse return pasteClipboardTextOrNotice(app, agent, max_input_len);
 
             const skill_menu_was_open = if (comptime @hasField(App, "skills")) app.skills.menu.active else false;
+            var scratch: HiddenPasteScratch = .{};
+            scratch.swap(app);
             var shown = composer_stash.State.capture(app.input_runtime.composerStashView());
             hidden.restore(app.alloc, app.input_runtime.composerStashView());
             defer {
                 hidden.* = composer_stash.State.capture(app.input_runtime.composerStashView());
                 shown.restore(app.alloc, app.input_runtime.composerStashView());
+                scratch.swap(app);
+                scratch.picker.deinit(app.alloc);
                 // A `$name` pasted into a hidden draft opens no skill menu over the composer on screen.
                 if (comptime @hasField(App, "skills")) {
                     if (!skill_menu_was_open and app.skills.menu.active) app.skills.closeMenu();
@@ -11663,7 +11698,7 @@ fn noClipboardImage(_: ?*anyopaque, _: std.mem.Allocator, _: image_attachments.C
     return error.NoClipboardImage;
 }
 
-/// Counts each export on the worker thread. Read the count only after
+/// Counts each export on the read's task. Read the count only after
 /// `waitClipboardReadDone`, which takes the read's mutex.
 fn countClipboardRead(ctx: ?*anyopaque, _: std.mem.Allocator, _: image_attachments.CaptureBudget) anyerror!image_attachments.ClipboardImageAttachment {
     const reads: *usize = @ptrCast(@alignCast(ctx.?));
@@ -11686,6 +11721,14 @@ fn waitClipboardReadDone(read: *clipboard_read.Runtime) !void {
         if (waited_ms > 10_000) return error.TestTimedOut;
         io_mod.sleep(std.time.ns_per_ms);
     }
+}
+
+/// Whether `read` has a read running or finished. Its task writes the
+/// phase under the read's mutex, so the phase is read under it too.
+fn clipboardReadStarted(read: *clipboard_read.Runtime) bool {
+    read.mutex.lockUncancelable(std.testing.io);
+    defer read.mutex.unlock(std.testing.io);
+    return read.phase != .idle;
 }
 
 test "a clipboard read that finishes while the model catalog borrows the composer waits until it closes" {
@@ -11735,7 +11778,7 @@ test "a clipboard read whose agent closed is dropped without touching the compos
 }
 
 /// Hands back a PNG in a temp folder, as osascript leaves one, and counts
-/// each export on the worker thread like `countClipboardRead`.
+/// each export on the read's task like `countClipboardRead`.
 fn loadClipboardPng(ctx: ?*anyopaque, alloc: std.mem.Allocator, _: image_attachments.CaptureBudget) anyerror!image_attachments.ClipboardImageAttachment {
     const reads: *usize = @ptrCast(@alignCast(ctx.?));
     reads.* += 1;
@@ -11838,6 +11881,35 @@ test "app_input_runtime ctrl+v whose agent is hidden pastes the clipboard text i
     control.skills.items = @constCast(&skills);
     try input_paste_runtime.PasteEditRuntime(RoutingFakeApp).insertClipboardText(&control, (&control).agent(), "words $review ", 4096);
     try std.testing.expect(control.skills.menu.active);
+}
+
+test "app_input_runtime ctrl+v text pasted into a hidden agent's draft leaves the screen's gestures, limit notice, picker, typed scalar, and escape decoder alone" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try app.input_runtime.textReplacementState().replace(alloc, "/he");
+    // The agent on screen is in the middle of things: Ctrl+C pressed once
+    // to exit, a limit notice shown once, a slash row picked, half of a
+    // typed character, and a key the terminal is still sending.
+    app.input_runtime.gestures.ctrl_c_exit_armed_ms = 1_000;
+    app.input_runtime.input_limit_rejection = .{ .owner = .composer };
+    app.input_runtime.picker.slash_completion_index = 2;
+    app.input_runtime.text_scalar = .{ .owner = .composer, .bytes = .{ 0xe2, 0, 0, 0 }, .len = 1, .expected_len = 3 };
+    app.terminal_input_runtime.terminal_action_decoder.stage = 1;
+    app.clipboard_text = "pasted";
+
+    var stash: composer_stash.State = .{};
+    defer stash.deinit(alloc);
+    var finished: clipboard_read.Finished = .{ .requester = (&app).agent(), .on_no_image = .paste_text, .outcome = .no_image };
+    try Runtime(RoutingFakeApp).finishClipboardIn(&finished, &app, &stash);
+
+    try std.testing.expectEqualStrings("pasted", stash.edit.input.items);
+    try std.testing.expectEqual(@as(?i64, 1_000), app.input_runtime.gestures.ctrl_c_exit_armed_ms);
+    try std.testing.expectEqual(@as(?text_scalar.Owner, .composer), app.input_runtime.input_limit_rejection.owner);
+    try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.slash_completion_index);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.text_scalar.len);
+    try std.testing.expect(app.terminal_input_runtime.hasPendingTerminalAction());
+    try std.testing.expectEqualStrings("/he", app.input_runtime.edit_state.input.items);
 }
 
 test "app_input_runtime image attach is skipped while ctrl+p inline stages borrow the composer" {
@@ -13240,7 +13312,7 @@ test "app_input_runtime ctrl+v pastes clipboard text when the clipboard has no i
     try Runtime(RoutingFakeApp).handleByte(&app, 22, 4096, 100);
     // The image read runs off the loop and starts silently: no text yet, no
     // "reading clipboard" line, and no "no image" notice ever.
-    try std.testing.expect(app.clipboard_read.phase != .idle);
+    try std.testing.expect(clipboardReadStarted(&app.clipboard_read));
     try std.testing.expectEqual(notices_before, app.notice_write_count);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);

@@ -15,6 +15,7 @@ import tempfile
 import time
 import unittest
 import warnings
+import weakref
 
 
 DEFAULT_MODULE_PATH = pathlib.Path(__file__).with_name("mcp_tools_ready.py")
@@ -319,14 +320,15 @@ class McpToolsReadyTests(unittest.TestCase):
 
             orig_communicate = subprocess.Popen.communicate
             grandchild_conn: socket.socket | None = None
-            target_proc: subprocess.Popen | None = None
+            target_proc_ref: weakref.ref[subprocess.Popen] | None = None
             started: float | None = None
             drain_finished: float | None = None
 
             def await_grandchild_then_communicate(proc_self, input=None, timeout=None):
-                nonlocal grandchild_conn, target_proc, started, drain_finished
-                if target_proc is None and timeout is not None:
-                    target_proc = proc_self
+                nonlocal grandchild_conn, target_proc_ref, started, drain_finished
+                if target_proc_ref is None and timeout is not None:
+                    # Keep only a weakref so the wrapper never extends Popen's lifetime past run_one().
+                    target_proc_ref = weakref.ref(proc_self)
                     conn, _ = ready_srv.accept()
                     grandchild_conn = conn
                     if not conn.recv(1):
@@ -335,7 +337,7 @@ class McpToolsReadyTests(unittest.TestCase):
                 try:
                     return orig_communicate(proc_self, input=input, timeout=timeout)
                 finally:
-                    if proc_self is target_proc:
+                    if target_proc_ref is not None and proc_self is target_proc_ref():
                         drain_finished = time.monotonic()
 
             kwargs = {}
@@ -468,14 +470,15 @@ class McpToolsReadyTests(unittest.TestCase):
             ready_srv.settimeout(OWNER_READY_DEADLINE_S)
 
             orig_communicate = subprocess.Popen.communicate
-            target_proc: subprocess.Popen | None = None
+            target_proc_ref: weakref.ref[subprocess.Popen] | None = None
             started: float | None = None
             drain_finished: float | None = None
 
             def await_setsid_then_communicate(proc_self, input=None, timeout=None):
-                nonlocal target_proc, started, drain_finished
-                if target_proc is None and timeout is not None:
-                    target_proc = proc_self
+                nonlocal target_proc_ref, started, drain_finished
+                if target_proc_ref is None and timeout is not None:
+                    # Keep only a weakref so gc.collect() inside catch_warnings collects any leaked pipe.
+                    target_proc_ref = weakref.ref(proc_self)
                     conn, _ = ready_srv.accept()
                     try:
                         if not conn.recv(1):
@@ -486,7 +489,7 @@ class McpToolsReadyTests(unittest.TestCase):
                 try:
                     return orig_communicate(proc_self, input=input, timeout=timeout)
                 finally:
-                    if proc_self is target_proc:
+                    if target_proc_ref is not None and proc_self is target_proc_ref():
                         drain_finished = time.monotonic()
 
             timeout_s = 0.3

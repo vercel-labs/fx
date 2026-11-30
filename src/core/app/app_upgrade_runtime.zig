@@ -126,6 +126,13 @@ pub fn Runtime(comptime App: type) type {
                 .none => return,
                 .waiting => {
                     if (app.anyTurnUnheld() or draftPending(app)) return;
+                    // Once the held turns go, the restart can no longer wait
+                    // for a prompt or be cancelled, so keys typed by now are
+                    // read first.
+                    if (terminalInputWaiting(app)) {
+                        debug_trace.logf("upgrade", "event=restart_release_waits_for_typed_input", .{});
+                        return;
+                    }
                     app.releaseTurnYields();
                     app.upgrader.restart = .releasing;
                     debug_trace.logf("upgrade", "event=restart_releases_held_turns", .{});
@@ -138,7 +145,7 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("upgrade", "event=restart_waits_for_typed_input", .{});
                 return;
             }
-            if (app.upgrader.restart == .when_idle and !handOffForIdleRestart(app)) return;
+            if (!handOffForIdleRestart(app)) return;
             app.upgrader.restart = .none;
             if (comptime @hasDecl(App, "logHeldWorkForRestart")) app.logHeldWorkForRestart();
             debug_trace.logf("upgrade", "event=restart_after_yield", .{});
@@ -166,7 +173,8 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Whether keys the person typed wait to be read. The exit puts the
+        /// Whether keys the person typed wait to be read, or the terminal
+        /// hung up. The exit puts the
         /// terminal back with a flush that drops unread input, so the restart
         /// waits a tick and the loop reads them first: as a draft or a sent
         /// prompt, they then hold the restart as any other does.
@@ -179,7 +187,10 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("upgrade", "event=restart_input_poll_failed err={s}", .{@errorName(err)});
                 return false;
             };
-            return state.readable;
+            // A hung-up terminal waits too: the input loop then sees the
+            // hangup and fx ends without the relaunch, rather than starting
+            // the new build on a terminal that is gone.
+            return state.readable or state.closed();
         }
 
         /// Whether a restart that waits for idle can run now: it loses no
@@ -241,11 +252,12 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Keeps the resume handoff Ctrl+G asked for while some agent still
-        /// holds it. What ran while the restart waited for idle can have
-        /// closed that session (`/new`, `/resume`), which drops the handoff;
-        /// then the agent on screen is asked again, as Ctrl+G does. When it
-        /// cannot hand off, the restart is cancelled with a notice rather than
-        /// relaunching without one.
+        /// holds it. What ran while the restart waited can have dropped it:
+        /// `/new` or `/resume` closed that session, or `/close` or Delete in
+        /// the agent list closed the instance that held it. Then the agent on
+        /// screen is asked again, as Ctrl+G does. When it cannot hand off, the
+        /// restart is cancelled with a notice rather than relaunching without
+        /// one.
         fn handOffForIdleRestart(app: *App) bool {
             if (anyAgentHoldsUpgradeHandoff(app)) return true;
             const agent = agents.screenAgentOf(app);
@@ -815,13 +827,23 @@ const TestSubagents = struct {
 const TestTerminal = struct {
     full_transcript_active: bool = false,
     readable: bool = false,
+    hung_up: bool = false,
+
+    const PollResult = struct {
+        readable: bool,
+        hung_up: bool,
+
+        fn closed(self: PollResult) bool {
+            return self.hung_up;
+        }
+    };
 
     pub fn fullTranscriptScreenActive(self: *const TestTerminal) bool {
         return self.full_transcript_active;
     }
 
-    fn pollInput(self: TestTerminal, _: i32) !struct { readable: bool } {
-        return .{ .readable = self.readable };
+    fn pollInput(self: TestTerminal, _: i32) !PollResult {
+        return .{ .readable = self.readable, .hung_up = self.hung_up };
     }
 };
 
@@ -1369,6 +1391,71 @@ test "app_upgrade_runtime asks running turns to yield and exits once they stop" 
     try std.testing.expect(app.should_exit);
     try std.testing.expectEqual(auto_upgrade.RestartWait.none, app.upgrader.restart);
     try std.testing.expectEqual(@as(usize, 1), app.held_work_logs);
+}
+
+test "app_upgrade_runtime reads keys typed before it lets the held turns go" {
+    const alloc = std.testing.allocator;
+    var app = TestApp{ .alloc = alloc };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    app.turn_running = true;
+    var deps_state = TestDepsState{};
+    const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
+    try std.testing.expectEqual(ApplyOutcome.waiting, outcome);
+
+    // The turn holds, but keys wait unread: a prompt or a second Ctrl+G
+    // typed now must reach fx while the restart can still wait or cancel,
+    // so the held turns are not let go yet.
+    app.turn_held = true;
+    app.terminal.readable = true;
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expectEqual(@as(usize, 0), app.release_count);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.waiting, app.upgrader.restart);
+    app.terminal.readable = false;
+    app.terminal_input_runtime.input_pending = true;
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expectEqual(@as(usize, 0), app.release_count);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.waiting, app.upgrader.restart);
+    app.terminal_input_runtime.input_pending = false;
+
+    // Once the keys are read, the held turns go.
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expectEqual(@as(usize, 1), app.release_count);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.releasing, app.upgrader.restart);
+}
+
+test "app_upgrade_runtime leaves a hung-up terminal to the input loop instead of exiting for the relaunch" {
+    const alloc = std.testing.allocator;
+    for ([_]auto_upgrade.RestartWait{ .releasing, .when_idle }) |wait| {
+        var app = TestApp{ .alloc = alloc };
+        defer app.deinit();
+        app.upgrader.state = .ready;
+        app.turn_running = true;
+        var deps_state = TestDepsState{};
+        _ = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
+        switch (wait) {
+            .releasing => {
+                app.turn_held = true;
+                Runtime(TestApp).collectUpgradeFacts(&app);
+            },
+            .when_idle => try std.testing.expect(Runtime(TestApp).restartWhenIdleForPrompt(&app)),
+            else => unreachable,
+        }
+        try std.testing.expectEqual(wait, app.upgrader.restart);
+        app.turn_running = false;
+        app.turn_held = false;
+
+        // The terminal hung up: fx does not exit for the relaunch, so the
+        // input loop sees the hangup and fx ends without one.
+        app.terminal.hung_up = true;
+        Runtime(TestApp).collectUpgradeFacts(&app);
+        try std.testing.expect(!app.should_exit);
+        try std.testing.expectEqual(wait, app.upgrader.restart);
+
+        app.terminal.hung_up = false;
+        Runtime(TestApp).collectUpgradeFacts(&app);
+        try std.testing.expect(app.should_exit);
+    }
 }
 
 test "app_upgrade_runtime holds the restart while a sent prompt waits for sign-in" {

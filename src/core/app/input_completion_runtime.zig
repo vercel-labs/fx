@@ -1413,7 +1413,10 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (comptime @hasField(App, "model_cache")) {
                 if (app.model_cache.menu.active) app.model_cache.closeMenu();
             }
-            if (comptime @hasDecl(App, "mcpHostMenuKey")) {
+            if (comptime @hasField(App, "mcp") and
+                @hasDecl(@TypeOf(app.mcp), "hostMenuActive") and
+                @hasDecl(@TypeOf(app.mcp), "closeHostMenu"))
+            {
                 if (app.mcp.hostMenuActive()) app.mcp.closeHostMenu();
             }
             if (comptime @hasField(App, "skills")) {
@@ -2478,4 +2481,43 @@ test "FXC-2023 T5: catalogMenuOwnsSurface treats active /mcp menu as owning comp
     try std.testing.expect(rt.catalogMenuOwnsSurface(&app, app.agent()));
     try std.testing.expect(!rt.inlineCompletionSurfaceAvailable(&app, app.agent()));
     try std.testing.expect(!rt.filePickerEligible(&app, app.agent()));
+}
+
+test "FXC-2235: closeComposerMenusForPicker closes app.mcp host menu without mcpHostMenuKey" {
+    const alloc = std.testing.allocator;
+    const McpOnlyFakeApp = struct {
+        alloc: std.mem.Allocator,
+        input_runtime: core_input_runtime.Runtime = .{},
+        shell: struct {
+            render_requests: RenderRequests = .{},
+            const RenderRequests = struct {
+                pub fn request(_: *@This(), _: anytype) void {}
+            };
+        } = .{},
+        mcp: McpProbe = .{},
+
+        const McpProbe = struct {
+            active: bool = true,
+            active_calls: usize = 0,
+            close_calls: usize = 0,
+
+            pub fn hostMenuActive(self: *@This()) bool {
+                self.active_calls += 1;
+                return self.active;
+            }
+
+            pub fn closeHostMenu(self: *@This()) void {
+                self.close_calls += 1;
+                self.active = false;
+            }
+        };
+    };
+
+    var app: McpOnlyFakeApp = .{ .alloc = alloc };
+    defer app.input_runtime.deinit(alloc);
+
+    CompletionRuntime(McpOnlyFakeApp).closeComposerMenusForPicker(&app, "worker_model_picker");
+    try std.testing.expectEqual(@as(usize, 1), app.mcp.active_calls);
+    try std.testing.expectEqual(@as(usize, 1), app.mcp.close_calls);
+    try std.testing.expect(!app.mcp.active);
 }

@@ -438,9 +438,13 @@ Refold ==
 \* No other compaction starts on such a session before the refold: a model
 \* that binds compacts only at a turn's first request, where the refold
 \* comes first, and a summary between turns on a model in Unbound keeps no
-\* bound turn (FxKeeps), as the refold does.
+\* bound turn (FxKeeps), as the refold does. A PreCompact hook can block the
+\* refold: the turn then ends before its first request (Abort) and sends
+\* nothing (`src/core/agent/runtime/orchestrator.zig`,
+\* CompactionBlockedByHook). Planted defect blocked_refold_sends sends the
+\* step anyway.
 RefoldNext ==
-  \/ NewTurn \/ (AddStep /\ ~NeedsRefold) \/ EndTurn \/ Abort \/ SwitchModel
+  \/ NewTurn \/ (AddStep /\ (~NeedsRefold \/ Bug = "blocked_refold_sends")) \/ EndTurn \/ Abort \/ SwitchModel
   \/ (KeepCompaction \/ WholeCompaction) /\ ~HoldsBound(KeptBySummary)
   \/ Reply \/ Resend \/ Commit \/ TodayCommit \/ Refold \/ Crash
 

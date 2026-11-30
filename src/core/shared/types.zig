@@ -550,6 +550,8 @@ pub fn plainErrorText(raw: []const u8, buf: []u8) []const u8 {
         // A write to fx's own stdout or stderr, which a command reports in
         // place of `WriteFailed` (`cli_surface.runIfRequested`).
         .{ "OutputWriteFailed", "couldn't write the output" },
+        // A turn that needed a new summary a PreCompact hook blocked.
+        .{ "CompactionBlockedByHook", "a hook blocked the summary this session needs" },
     };
     inline for (pairs) |pair| {
         if (std.mem.eql(u8, raw, pair[0])) return pair[1];
@@ -1671,6 +1673,10 @@ pub const RequestEstimate = struct {
     text_tokens: u64,
     estimated_input_tokens: u64,
     image_identity: ?[32]u8 = null,
+    /// How many compactions the request's conversation had been through. A
+    /// later compaction replaced what it measured. An estimate saved without
+    /// it counts as 0.
+    compaction_count: u64 = 0,
 };
 
 /// One settled model call, shown in Ctrl+O where it happened and never sent

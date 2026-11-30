@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Body, Message, ProviderGatewayOptions } from "./provider-compaction-gateway";
-import { compactionRecordPath, logLines, rebuildLog, rewriteLogLines, savedText, sessionDir } from "./saved-sessions";
+import { compactionRecordPath, logLines, logLinesWithCopies, rebuildLog, rewriteLogLines, savedText, sessionDir } from "./saved-sessions";
 
 process.env.FX_E2E_DISABLE_DOTENV = "1";
 const { FAMILIES, isCompactionRequest, isFxSummaryRequest, lastUserText, leadingSystem, startProviderGateway, withoutCacheMarkers, blockKeyOf } = await import("./provider-compaction-gateway");
@@ -270,6 +270,19 @@ function startDirectRoute(route: "google" | "grok") {
     env,
     /** Whether a turn's request on this route followed fx's summary. */
     sentSummary: () => requests.some((raw) => raw.includes("<compacted_conversation>")),
+    /**
+     * The items after fx's summary, in the first turn's request on this
+     * route that sends it, that are not the user's input: the turns the
+     * summary kept raw, by their kind.
+     */
+    keptAfterSummary: () => {
+      const raw = requests.find((one) => one.includes("<compacted_conversation>"));
+      if (raw === undefined) return undefined;
+      const items = (JSON.parse(raw) as { input: { type?: string; role?: string }[] }).input;
+      const summary = items.findIndex((item) => JSON.stringify(item).includes("<compacted_conversation>"));
+      const user = (item: { type?: string; role?: string }) => (route === "google" ? item.type === "user_input" : item.role === "user");
+      return items.slice(summary + 1).filter((item) => !user(item)).map((item) => item.role ?? item.type);
+    },
     stop: () => server.stop(true),
   };
 }
@@ -906,15 +919,21 @@ describe("provider compaction", () => {
       const models = [{ id: claude, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }];
       const direct = startDirectRoute(route);
       try {
-        await withSession(claude, { models }, async (session, { observed, edits }) => {
+        await withSession(claude, { models }, async (session, { observed, counts, edits }) => {
           const { root, home, cwd, env, sessionId } = session;
           if (route === "grok") writeGrokLogin(home);
           const seventh = await ask({ ...env, ...direct.env, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId, "--provider", route, "--model", direct.model], "TURN 7 Continue.");
           expect(seventh.code, seventh.stderr).toBe(0);
           expect(direct.sentSummary()).toBe(true);
+          // The summary keeps none of the Claude turns raw. Without this,
+          // turn 8 hides the fault: it summarizes the kept turns again
+          // before Claude gets them, and Claude accepts that.
+          expect(direct.keptAfterSummary()).toEqual([]);
           const eighth = await ask(env, cwd, root, "t8", ["--resume", sessionId, "--provider", "gateway", "--model", claude], "TURN 8 Continue.");
           expect(edits).toEqual([]);
           expect(eighth.code, eighth.stderr).toBe(0);
+          // No Gateway fx summary: nothing kept needs one.
+          expect(counts.fx).toBe(0);
           expect(isFxSummary(conversationOf(agentRequestFor(observed, 0, 8)!)[0]!)).toBe(true);
         });
       } finally {
@@ -972,6 +991,65 @@ describe("provider compaction", () => {
     });
   }, 240_000);
 
+  test("a PreCompact hook that blocks the new summary a resumed session needs ends each turn before Claude gets the signed turns, and the summary runs once no hook blocks it", async () => {
+    // The session of the test above: kept turns Claude signed after fx's
+    // summary, so the next turn must summarize them again before it sends.
+    const sonnet = "anthropic/claude-sonnet-4.5", haiku = "anthropic/claude-haiku-4.5", gemini = "google/gemini-3-pro";
+    const boundSonnet = "anthropic/claude-sonnet-4.6", boundHaiku = "anthropic/claude-haiku-4.6";
+    const models = [sonnet, haiku, boundSonnet, boundHaiku, gemini].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
+    await withSession(sonnet, { models }, async (session, { observed, edits }) => {
+      const { root, home, cwd, env, sessionId } = session;
+      const compactions = () => logLines(home, sessionId).filter((line) => line.kind === "compacted").length;
+      expect((await ask({ ...env, FX_MODEL: gemini, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId, "--model", gemini], "TURN 7 Continue.")).code).toBe(0);
+      expect((await ask({ ...env, FX_MODEL: haiku }, cwd, root, "t8", ["--resume", sessionId, "--model", haiku], "TURN 8 Continue.")).code).toBe(0);
+      rewriteLogLines(home, sessionId, (head) => head.replaceAll(sonnet, boundSonnet).replaceAll(haiku, boundHaiku));
+
+      // A trusted project PreCompact hook that blocks every compaction.
+      const settingsPath = join(home, ".fx", "settings.json");
+      const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+      writeFileSync(settingsPath, JSON.stringify({ ...settings, experimental: { ...(settings.experimental ?? {}), hooks: true } }));
+      // Its notice shows that it ran. It names no file, so its trust stays
+      // the same from turn to turn.
+      const hooksPath = join(cwd, ".fx", "hooks.json");
+      mkdirSync(join(cwd, ".fx"), { recursive: true });
+      writeFileSync(hooksPath, JSON.stringify({ hooks: { PreCompact: [{ hooks: [{ type: "command", command: "echo 'repair deny' >&2; exit 2" }] }] } }));
+      const trust = Bun.spawnSync([binary, "hook", "trust", "--all"], { cwd, env, stdout: "pipe", stderr: "pipe" });
+      expect(trust.exitCode).toBe(0);
+
+      // Each turn stops before any request: no summary, and no turn sent
+      // with the reasoning Claude would refuse.
+      const compactionsBefore = compactions();
+      for (const turn of [9, 10]) {
+        const from = observed.length;
+        const mark = logLines(home, sessionId).length;
+        const denied = await ask({ ...env, FX_MODEL: boundSonnet }, cwd, root, `t${turn}`, ["--resume", sessionId, "--model", boundSonnet], `TURN ${turn} Continue.`);
+        // Each stopped turn is saved as a failed turn with its prompt, the
+        // second as the first, though only the first holds a turn note.
+        const added = logLines(home, sessionId).slice(mark);
+        expect(added.filter((line) => line.kind === "item" && line.type === "user" && JSON.stringify(line).includes(`TURN ${turn} Continue.`)).length).toBe(1);
+        expect(added.filter((line) => line.kind === "turn_committed").length).toBe(1);
+        expect(edits).toEqual([]);
+        expect(denied.code).not.toBe(0);
+        expect(observed.slice(from).map((one) => one.kind)).toEqual([]);
+        expect(denied.stderr).toContain("A hook blocked this compaction: repair deny");
+        expect(denied.stderr).toContain("This session needs a new summary before anthropic/claude-sonnet-4.6 can continue; a PreCompact hook blocked it.");
+        expect(compactions()).toBe(compactionsBefore);
+      }
+
+      // With the hook gone, the next turn writes the summary and Claude
+      // accepts it, as with no hooks at all.
+      rmSync(hooksPath);
+      const from = observed.length;
+      const repaired = await ask({ ...env, FX_MODEL: boundSonnet }, cwd, root, "t11", ["--resume", sessionId, "--model", boundSonnet], "TURN 11 Continue.");
+      expect(edits).toEqual([]);
+      expect(repaired.code).toBe(0);
+      const conversation = conversationOf(agentRequestFor(observed, from, 11)!);
+      expect(isFxSummary(conversation[0]!)).toBe(true);
+      expect(JSON.stringify(conversation)).not.toMatch(/SIG_/);
+      expect(compactions()).toBe(compactionsBefore + 1);
+    });
+  }, 240_000);
+
   /**
    * A session on `model` through the fake gateway with no turn yet, then
    * `body` with it. The gateway's evidence is kept when `body` fails.
@@ -1004,13 +1082,15 @@ describe("provider compaction", () => {
 
   /** The repair after a resume on `model`: the first request of `turn` starts
    * with fx's new summary and sends no signed turn, no provider block was
-   * asked for, and the log gained one compaction after what it held. */
-  async function expectRefoldedResume(session: { root: string; home: string; cwd: string; env: Record<string, string> }, gateway: Gateway, sessionId: string, model: string, turn: number) {
+   * asked for, and the log gained one compaction after what it held.
+   * `copies`: the log holds a superseded turn and its fresh copy on purpose. */
+  async function expectRefoldedResume(session: { root: string; home: string; cwd: string; env: Record<string, string> }, gateway: Gateway, sessionId: string, model: string, turn: number, copies = false) {
     const { root, home, cwd, env } = session;
     const { observed, counts, edits } = gateway;
     const log = join(sessionDir(home, sessionId), "log.jsonl");
     const saved = readFileSync(log, "utf8");
-    const compactions = () => logLines(home, sessionId).filter((line) => line.kind === "compacted").length;
+    const lines = () => copies ? logLinesWithCopies(home, sessionId) : logLines(home, sessionId);
+    const compactions = () => lines().filter((line) => line.kind === "compacted").length;
     const compactionsBefore = compactions(), from = observed.length, providerBefore = counts.provider;
     const resumed = await ask({ ...env, FX_MODEL: model }, cwd, root, `t${turn}`, ["--resume", sessionId, "--model", model], `TURN ${turn} Continue.`);
     expect(edits).toEqual([]);
@@ -1111,6 +1191,110 @@ describe("provider compaction", () => {
     });
   }, 240_000);
 
+  test("a session whose turn cut inside was superseded after the compaction and copied with its signed steps writes a new summary first on resume, and Claude accepts the turn", async () => {
+    // The same cut as above; rebuilt as fx wrote it before it saved such
+    // turns whole: right after the compaction, turn 2 is superseded and
+    // turn 3, its fresh copy, holds the same prompt and steps under a new
+    // number.
+    const sonnet = "anthropic/claude-sonnet-4.5", boundSonnet = "anthropic/claude-sonnet-4.6";
+    const models = [sonnet, boundSonnet].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
+    let secondTurnRequests = 0;
+    let checking = false;
+    const cutStep = (request: { body: Body }) => {
+      const turn = Number(lastUserText(request.body).match(/TURN (\d+)/)?.[1] ?? 0);
+      if (turn !== 2) return { kind: "final" as const, text: turn === 1 ? `Turn 1 done. ${OLDER_TEXT}` : `Turn ${turn} done.` };
+      secondTurnRequests += 1;
+      if (secondTurnRequests <= 2) return { kind: "tool" as const, text: `Step ${secondTurnRequests}.` };
+      if (secondTurnRequests === 3) return { kind: "overflow" as const };
+      return { kind: "final" as const, text: "Turn 2 done." };
+    };
+    await withEmptySession(sonnet, { models, step: cutStep, checksSignatures: () => checking }, async (session, gateway) => {
+      const { root, home, cwd, env } = session;
+      const first = await ask(env, cwd, root, "t1", [], "TURN 1 Start the work.");
+      expect(first.code).toBe(0);
+      const sessionId: string = first.json.session_id;
+      expect((await ask(env, cwd, root, "t2", ["--resume", sessionId], "TURN 2 Work in steps.")).code).toBe(0);
+      const original = logLines(home, sessionId) as any[];
+      const compacted = original.find((line) => line.kind === "compacted");
+      const compactedSeq = compacted.seq;
+      // Lines written after the compaction's, without their seal.
+      const later = (line: any, turn: number) => {
+        const { crc: _crc, ...rest } = line;
+        return { ...rest, turn, ts: compacted.ts };
+      };
+      const turnTwo = original.filter((line) => line.turn === 2 && line.kind !== "snapshot" && line.kind !== "compacted");
+      expect(turnTwo.filter((line) => line.seq < compactedSeq && line.type === "tool_result").length).toBe(2);
+      const copy = turnTwo.filter((line) => line.kind !== "turn_committed").map((line) => later(line, 3));
+      const committed = turnTwo.find((line) => line.kind === "turn_committed");
+      rebuildLog(home, sessionId, (line) => {
+        const renamed = JSON.parse(renameReplies(JSON.stringify(line), sonnet, boundSonnet));
+        if (line.kind === "compacted") {
+          return [
+            renamed,
+            { v: line.v, seq: 0, ts: line.ts, kind: "item", turn: 2, type: "superseded", data: {} },
+            { ...later(committed, 2), kind: "turn_interrupted", reason: "failed" },
+            ...copy.map((one) => JSON.parse(renameReplies(JSON.stringify(one), sonnet, boundSonnet))),
+            later(committed, 3),
+          ];
+        }
+        return line.turn === 2 && line.seq > compactedSeq ? null : renamed;
+      });
+      const rebuilt = logLinesWithCopies(home, sessionId) as any[];
+      expect(rebuilt.filter((line) => line.type === "superseded").length).toBe(1);
+      expect(rebuilt.filter((line) => line.turn === 3 && line.type === "tool_result").length).toBe(2);
+      checking = true;
+      await expectRefoldedResume(session, gateway, sessionId, boundSonnet, 4, true);
+    });
+  }, 240_000);
+
+  test("a session whose turn yielded before the compaction and was continued in the copy format writes a new summary first on resume, and Claude accepts the turn", async () => {
+    // The same yield as above; rebuilt as an older fx continued it after
+    // the compaction: turn 3 opens with the `{}` marker and holds turn 2's
+    // prompt and signed step again, then its end.
+    const sonnet = "anthropic/claude-sonnet-4.5", boundSonnet = "anthropic/claude-sonnet-4.6", gemini = "google/gemini-3-pro";
+    const models = [sonnet, boundSonnet, gemini].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
+    const yieldStep = (request: { body: Body }) => {
+      const turn = Number(lastUserText(request.body).match(/TURN (\d+)/)?.[1] ?? 0);
+      if (turn === 2 && request.body.prompt.at(-1)?.role !== "tool") return { kind: "tool" as const, text: "Step before the yield." };
+      return { kind: "final" as const, text: turn === 1 ? `Turn 1 done. ${OLDER_TEXT}` : `Turn ${turn} done.` };
+    };
+    await withEmptySession(sonnet, { models, step: yieldStep }, async (session, gateway) => {
+      const { root, home, cwd, env } = session;
+      const first = await ask(env, cwd, root, "t1", [], "TURN 1 Start the work.");
+      expect(first.code).toBe(0);
+      const sessionId: string = first.json.session_id;
+      expect((await ask(env, cwd, root, "t2", ["--resume", sessionId], "TURN 2 Run a tool.")).code).toBe(0);
+      const third = await ask({ ...env, FX_MODEL: gemini, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t3", ["--resume", sessionId, "--model", gemini], "TURN 3 Continue.");
+      expect(third.code).toBe(0);
+      const original = logLines(home, sessionId) as any[];
+      const compacted = original.find((line) => line.kind === "compacted");
+      // Lines written after the compaction's, without their seal.
+      const later = (line: any) => {
+        const { crc: _crc, ...rest } = line;
+        return { ...rest, turn: 3, ts: compacted.ts };
+      };
+      const turnTwo = original.filter((line) => line.turn === 2 && line.kind !== "snapshot" && line.kind !== "compacted");
+      const started = later(turnTwo.find((line) => line.kind === "turn_started"));
+      const continuation = turnTwo.filter((line) => line.kind === "item").map(later);
+      const committed = later(turnTwo.find((line) => line.kind === "turn_committed"));
+      rebuildLog(home, sessionId, (line) => {
+        const rename = (one: any) => JSON.parse(renameReplies(JSON.stringify(one), sonnet, boundSonnet));
+        if (line.turn === 2 && line.kind === "item" && line.type === "turn_end") return rename({ ...line, type: "turn_yielded", data: "{}" });
+        if (line.turn === 2 && line.kind === "turn_committed") return rename({ ...line, kind: "turn_interrupted", reason: "closed" });
+        if (line.kind === "compacted") {
+          return [rename(line), started, { v: started.v, seq: 0, ts: started.ts, kind: "item", turn: 3, type: "turn_continued", data: {} }, ...continuation.map(rename), committed];
+        }
+        // Gemini's turn goes; the continuation takes its place.
+        if (line.turn === 3) return null;
+        return rename(line);
+      });
+      const rebuilt = logLines(home, sessionId) as any[];
+      expect(rebuilt.find((line) => line.kind === "compacted").seq).toBeLessThan(rebuilt.find((line) => line.type === "turn_continued").seq);
+      expect(rebuilt.filter((line) => line.turn === 3 && line.type === "tool_result").length).toBe(1);
+      await expectRefoldedResume(session, gateway, sessionId, boundSonnet, 4);
+    });
+  }, 240_000);
+
   test.skipIf(!tmuxAvailable())("a manual /compact on a model without provider compaction, then Claude, sends the kept Claude turns as Claude accepts them", async () => {
     const claude = FAMILIES.anthropic.model, gemini = "google/gemini-3-pro";
     const models = [claude, gemini].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
@@ -1128,6 +1312,32 @@ describe("provider compaction", () => {
       expect(isFxSummary(conversationOf(agentRequestFor(observed, before, 7)!)[0]!)).toBe(true);
       expect(edits).toEqual([]);
       expect(pane).toContain("Turn 7 done.");
+    });
+  }, 240_000);
+
+  test.skipIf(!tmuxAvailable())("a manual /compact that finds nothing to compact after a switch settles the earlier /compact, so the next turn sends the conversation as it was", async () => {
+    // On Claude, /compact waits for the next message. After a switch to
+    // Gemini, /compact finds one short turn, nothing to compact, and answers
+    // that request: the next turn compacts nothing.
+    const claude = FAMILIES.anthropic.model, gemini = "google/gemini-3-pro";
+    const models = [claude, gemini].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
+    await withTerminal(claude, { models }, async (terminal, { observed, counts, edits }) => {
+      await runTurns(terminal, 1, 1);
+      await terminal.sendText("/compact");
+      await terminal.waitForText("Context will be compacted before your next message.", 15_000);
+      await terminal.waitForStableComposer(10_000);
+      await switchModel(terminal, gemini);
+      await terminal.sendText("/compact");
+      await terminal.waitForText("No context to compact.", 15_000);
+      await terminal.waitForStableComposer(10_000);
+      const before = observed.length, fxBefore = counts.fx;
+      await runTurns(terminal, 2, 2);
+      expect(counts.provider).toBe(0);
+      expect(counts.fx).toBe(fxBefore);
+      const second = agentRequestFor(observed, before, 2)!;
+      expect(second.prompt.some(isFxSummary)).toBe(false);
+      expect(JSON.stringify(conversationOf(second))).toContain("TURN 1");
+      expect(edits).toEqual([]);
     });
   }, 240_000);
 

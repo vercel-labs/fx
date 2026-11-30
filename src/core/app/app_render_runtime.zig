@@ -259,12 +259,10 @@ fn buildPendingCardProjection(
         };
     }
 
-    const cursor_row = @min(
-        @max(presentation_shell.cursor_row, 1),
-        presentation_shell.layout.content_bottom,
-    );
     const leading_advance_rows = pendingCardLeadingAdvanceRows(presentation_shell.cursor_col);
-    const available_rows = presentation_shell.layout.content_bottom - cursor_row + 1 -| leading_advance_rows;
+    // The frame scrolls the transcript up to make room, so the card keeps as
+    // many rows as the transcript will write for it, up to the content area.
+    const available_rows = presentation_shell.layout.content_bottom -| leading_advance_rows;
     const card = try user_message_card.buildUserPromptCardTailForTerminalPresentationInterruptible(
         app.alloc,
         pending.draft.prompt,
@@ -387,14 +385,12 @@ fn pendingTailReservedRows(
     preview: render_engine.frame_layout.TranscriptFlowPreview,
     card: PendingCardProjection,
     pending_submission_card: bool,
-    activity_visible: bool,
 ) u16 {
     const trailing_gap: u16 = if (!pending_submission_card and card.leading_advance_rows == 0)
         @max(preview.trailing_boundary_blank_rows, preview.footer_boundary_gap_rows)
     else
         0;
-    const activity_gap: u16 = @intFromBool(activity_visible and card.paint_row_count > 1);
-    return card.row_count +| trailing_gap +| activity_gap;
+    return card.row_count +| trailing_gap;
 }
 
 fn previewWithPendingCard(
@@ -1503,7 +1499,6 @@ pub fn Runtime(comptime App: type) type {
                         canonical_transcript_preview,
                         card,
                         pending_submission_card,
-                        frame_activity != .none,
                     )
                 else
                     0;
@@ -2401,7 +2396,6 @@ fn FixedPointTranscriptContext(comptime App: type) type {
                 self.pending_tail_paint_rows,
                 self.pending_submission_card,
                 self.pending_submission_leading_rows,
-                self.frame_activity != .none,
             );
             return .{
                 .inline_advance_rows = scroll_facts.planned_rows,
@@ -2484,7 +2478,6 @@ fn FixedPointTranscriptContext(comptime App: type) type {
                 self.pending_tail_paint_rows,
                 self.pending_submission_card,
                 self.pending_submission_leading_rows,
-                activity != .none,
             );
             return .{ .occupied_transcript_rows = @min(
                 occupied_rows,
@@ -2503,7 +2496,6 @@ fn occupiedTranscriptRowsWithPendingTail(
     pending_tail_paint_rows: u16,
     pending_submission_card: bool,
     pending_submission_leading_rows: u16,
-    activity_visible: bool,
 ) u16 {
     const canonical_occupied_rows = if (last_visible_row >= area_top)
         last_visible_row - area_top + 1
@@ -2515,7 +2507,7 @@ fn occupiedTranscriptRowsWithPendingTail(
     else
         pendingCardLeadingAdvanceRows(cursor_col);
     const start_row = @max(cursor_row +| leading, area_top);
-    const tail_end_row = start_row +| pending_tail_paint_rows -| 1 +| @intFromBool(activity_visible and pending_tail_paint_rows > 1);
+    const tail_end_row = start_row +| pending_tail_paint_rows -| 1;
     const total_end_row = @max(last_visible_row, tail_end_row);
     const tail_occupied_rows = if (total_end_row >= area_top) total_end_row - area_top + 1 else 0;
     return @max(canonical_occupied_rows +| pending_tail_rows, tail_occupied_rows);
@@ -2917,14 +2909,12 @@ test "pending steering cards preserve feedback order and tool waiting placement"
 }
 
 test "occupiedTranscriptRowsWithPendingTail preserves pending card rows past trailing separator" {
-    const single_rows = occupiedTranscriptRowsWithPendingTail(1, 8, 10, 1, 1, 1, false, 0, false);
+    const single_rows = occupiedTranscriptRowsWithPendingTail(1, 8, 10, 1, 1, 1, false, 0);
     try std.testing.expectEqual(@as(u16, 10), single_rows);
-    const stacked_rows = occupiedTranscriptRowsWithPendingTail(1, 19, 21, 1, 4, 3, false, 0, false);
+    const stacked_rows = occupiedTranscriptRowsWithPendingTail(1, 19, 21, 1, 4, 3, false, 0);
     try std.testing.expectEqual(@as(u16, 23), stacked_rows);
-    const active_rows = occupiedTranscriptRowsWithPendingTail(1, 19, 21, 1, 5, 3, false, 0, true);
-    try std.testing.expectEqual(@as(u16, 24), active_rows);
     // Mid-line full-screen endpoint keeps canonical + reserved height (`17 + 3 = 20`).
-    const full_rows = occupiedTranscriptRowsWithPendingTail(1, 17, 17, 20, 3, 1, true, 2, false);
+    const full_rows = occupiedTranscriptRowsWithPendingTail(1, 17, 17, 20, 3, 1, true, 2);
     try std.testing.expectEqual(@as(u16, 20), full_rows);
 
     const paint = PendingCardPaintContext.init(
@@ -2948,10 +2938,13 @@ test "occupiedTranscriptRowsWithPendingTail preserves pending card rows past tra
         .paint_row_count = 3,
         .leading_advance_rows = 0,
     };
-    const reserved = pendingTailReservedRows(base_preview, stacked_card, false, true);
-    try std.testing.expectEqual(@as(u16, 5), reserved);
+    // The card's rows and its trailing gap, as the transcript writes them; the
+    // activity row below adds none ("a wrapped pending card keeps its rows
+    // when the transcript writes it").
+    const reserved = pendingTailReservedRows(base_preview, stacked_card, false);
+    try std.testing.expectEqual(@as(u16, 4), reserved);
     const preview = previewWithPendingCard(base_preview, stacked_card, reserved);
-    try std.testing.expectEqual(@as(u16, 24), preview.natural_visual_rows);
+    try std.testing.expectEqual(@as(u16, 23), preview.natural_visual_rows);
 }
 
 test "pending prompt at an occupied band bottom preserves the summary through adoption" {
@@ -3155,28 +3148,15 @@ test "pending prompt on a full screen is visible before adoption and keeps its r
     try std.testing.expectEqualStrings(adopted, quiet);
 }
 
-fn gridRowsText(alloc: std.mem.Allocator, physical: *vt_emulator.Grid) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
-    var row_text: std.ArrayList(u8) = .empty;
-    defer row_text.deinit(alloc);
-    for (1..physical.rows + 1) |row| {
-        row_text.clearRetainingCapacity();
-        try physical.rowTextTrimmed(@intCast(row), &row_text);
-        try out.appendSlice(alloc, row_text.items);
-        try out.append(alloc, '\n');
-    }
-    return out.toOwnedSlice(alloc);
-}
-
 const PendingCardKind = enum { submitted_prompt, steering };
 
-/// Paints a one-line pending card above the thinking row in a pane `rows`
+/// Paints `message` as a pending card above the thinking row in a pane `rows`
 /// tall, then writes the real card the way adoption or the worker does, and
 /// checks the grid of both frames row by row.
 fn expectPendingCardFrames(
     kind: PendingCardKind,
     rows: u16,
+    message: []const u8,
     expected_pending: []const u8,
     expected_written: []const u8,
 ) !void {
@@ -3209,7 +3189,6 @@ fn expectPendingCardFrames(
     try feedRewritePublicationFrame(alloc, &physical, &history, first);
     for (0..3) |_| _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
 
-    const message = "it's really nice now . were u able to animate favicon?";
     switch (kind) {
         .submitted_prompt => app.agent().submission.pending = .{ .draft = .{
             .turn_id = 1,
@@ -3223,7 +3202,7 @@ fn expectPendingCardFrames(
         },
     }
     _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
-    const pending = try gridRowsText(alloc, &physical);
+    const pending = try rewritePublicationText(alloc, &physical, "");
     defer alloc.free(pending);
     try std.testing.expectEqualStrings(expected_pending, pending);
 
@@ -3235,16 +3214,18 @@ fn expectPendingCardFrames(
     defer alloc.free(card_text);
     _ = try app.shell.writeUserPromptCard(alloc, &app.metrics, .{ .text = card_text }, true, &.{});
     _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
-    const written = try gridRowsText(alloc, &physical);
+    const written = try rewritePublicationText(alloc, &physical, "");
     defer alloc.free(written);
     try std.testing.expectEqualStrings(expected_written, written);
     const transcript = try rewritePublicationText(alloc, &physical, history.items);
     defer alloc.free(transcript);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "6m 25s"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, message));
+    // A wrapped card breaks its text across rows, so count its first row's start.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, message[0..@min(message.len, 40)]));
 }
 
 test "a pending card keeps the blank row above the thinking row" {
+    const message = "it's really nice now . were u able to animate favicon?";
     const summary = "  6m 25s (↑14 ↓30k)\n";
     const card = "┃ it's really nice now . were u able to animate favicon?\n";
     const activity_and_footer = "• Thinking\n\n┃\n\nrun /login · ask · test-model\n";
@@ -3255,15 +3236,42 @@ test "a pending card keeps the blank row above the thinking row" {
         try expectPendingCardFrames(
             kind,
             8,
+            message,
             summary ++ "\n\n" ++ activity_and_footer,
             "\n" ++ card ++ "\n" ++ activity_and_footer,
         );
         try expectPendingCardFrames(
             kind,
             9,
+            message,
             summary ++ "\n" ++ card ++ "\n" ++ activity_and_footer,
             summary ++ "\n" ++ card ++ "\n" ++ activity_and_footer,
         );
+    }
+}
+
+test "a wrapped pending card keeps its rows when the transcript writes it" {
+    const message = "let's take it further though, and have astra implement it. have it be super careful, with lots of tests";
+    const card_to_footer =
+        "  6m 25s (↑14 ↓30k)\n" ++
+        "\n" ++
+        "┃ let's take it further though, and have astra implement it. have it be super\n" ++
+        "┃ careful, with lots of tests\n" ++
+        "\n" ++
+        "• Thinking\n" ++
+        "\n" ++
+        "┃\n" ++
+        "\n" ++
+        "run /login · ask · test-model\n";
+    // A full pane: the frame scrolls the transcript up to fit both card rows.
+    const full = "previous answer\n" ++ "\n" ++ card_to_footer;
+    // A pane with room below the summary: nothing scrolls.
+    const roomy = text_utils.repeat("previous answer\n", 10) ++ "\n" ++ card_to_footer ++ "\n\n\n";
+    for ([_]PendingCardKind{ .submitted_prompt, .steering }) |kind| {
+        // The frame before the transcript writes the card and the frame after
+        // it hold the same rows, so nothing above the composer moves.
+        try expectPendingCardFrames(kind, 12, message, full, full);
+        try expectPendingCardFrames(kind, 24, message, roomy, roomy);
     }
 }
 

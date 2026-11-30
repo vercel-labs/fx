@@ -1,6 +1,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const io_mod = @import("../../core/shared/io.zig");
+const child_wait = @import("../../core/shared/child_wait.zig");
 const types = @import("../../core/shared/types.zig");
 
 /// Bounded re-poll delay when `EIO` surfaces before `POLLHUP`/`POLLNVAL`.
@@ -692,8 +693,7 @@ test "terminalGone returns true when a foreign foreground group owns the termina
             std.c._exit(0);
         }
         _ = std.c.close(res_pipe[1]);
-        var st: c_int = 0;
-        _ = std.c.waitpid(p2, &st, 0);
+        child_wait.reapBlocking(p2);
         var wait_done: [1]u8 = undefined;
         while (true) {
             const r = std.c.read(done_pipe[0], &wait_done, 1);
@@ -721,8 +721,7 @@ test "terminalGone returns true when a foreign foreground group owns the termina
     }
     _ = std.c.close(res_pipe[0]);
     _ = std.c.close(done_pipe[1]);
-    var st: c_int = 0;
-    _ = std.c.waitpid(p1, &st, 0);
+    child_wait.reapBlocking(p1);
 
     try std.testing.expectEqualStrings("OK", msg_buf[0..msg_len]);
 }
