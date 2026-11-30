@@ -2,6 +2,7 @@ const std = @import("std");
 const debug_trace = @import("debug_trace.zig");
 const display_width = @import("display_width.zig");
 const ascii_case = @import("ascii_case.zig");
+const testing_allocator = @import("testing_allocator.zig");
 
 pub const containsIgnoreCase = ascii_case.containsIgnoreCase;
 pub const hasMajorVersionAtLeast = ascii_case.hasMajorVersionAtLeast;
@@ -708,30 +709,43 @@ test "maskLiteral masks every occurrence in place" {
     try std.testing.expectEqualStrings("ab", &shorter);
 }
 
-pub fn maskSecrets(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+pub fn maskSecrets(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
     return maskSecretsWith(arena, text, null);
 }
 
 /// `maskSecrets`, which also puts each secret value it masks in `values` when
 /// one is given. The values are slices of `text`, not copies, so `text` must
 /// outlive them.
-fn maskSecretsWith(arena: std.mem.Allocator, text: []const u8, values: ?*SecretValues) ![]const u8 {
+fn maskSecretsWith(arena: std.mem.Allocator, text: []const u8, values: ?*SecretValues) std.mem.Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     defer out.deinit();
+    const modified = writeMaskedSecrets(&out.writer, arena, text, values) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+    };
+    if (!modified) return text;
+    return out.toOwnedSlice();
+}
+
+fn writeMaskedSecrets(
+    writer: *std.Io.Writer,
+    arena: std.mem.Allocator,
+    text: []const u8,
+    values: ?*SecretValues,
+) (std.mem.Allocator.Error || std.Io.Writer.Error)!bool {
     var spans: SecretSpans = .{ .text = text };
     var written: usize = 0;
     var modified = false;
     while (spans.next()) |span| {
         modified = true;
         if (values) |collected| try collected.put(arena, text[span.prefix_end..][0..span.value_len]);
-        try out.writer.writeAll(text[written..span.prefix_end]);
-        try out.writer.writeAll(redaction_marker);
+        try writer.writeAll(text[written..span.prefix_end]);
+        try writer.writeAll(redaction_marker);
         debug_trace.logf("core", "secret redacted kind={s} bytes={d}", .{ span.kind, span.value_len });
         written = span.prefix_end + span.value_len;
     }
-    if (!modified) return text;
-    try out.writer.writeAll(text[written..]);
-    return try out.toOwnedSlice();
+    if (!modified) return false;
+    try writer.writeAll(text[written..]);
+    return true;
 }
 
 /// The text that replaces each secret span in masked output.
@@ -1575,19 +1589,19 @@ const max_cut_short_secret_len = 512;
 /// secret only whole, so it would leave the start of one that the cut
 /// shortened unmasked. Returns `text` when nothing is masked; otherwise the
 /// result is allocated in `arena`.
-pub fn maskSecretsCutShort(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+pub fn maskSecretsCutShort(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
     return maskCutShortMarkers(arena, try maskSecrets(arena, text));
 }
 
 /// `maskSecretsCutShort`, and each whole secret value it masks is put in
 /// `values`, for `maskSecretPieces` to find the pieces a wrap leaves of them.
-pub fn maskSecretsCutShortCollect(arena: std.mem.Allocator, text: []const u8, values: *SecretValues) ![]const u8 {
+pub fn maskSecretsCutShortCollect(arena: std.mem.Allocator, text: []const u8, values: *SecretValues) std.mem.Allocator.Error![]const u8 {
     return maskCutShortMarkers(arena, try maskSecretsWith(arena, text, values));
 }
 
 /// The cut-marker pass of `maskSecretsCutShort`, over text that `maskSecrets`
 /// has already masked. It is kept apart so the collecting entry point shares it.
-fn maskCutShortMarkers(arena: std.mem.Allocator, masked: []const u8) ![]const u8 {
+fn maskCutShortMarkers(arena: std.mem.Allocator, masked: []const u8) std.mem.Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var copied: usize = 0;
     var changed = false;
@@ -3723,4 +3737,27 @@ test "dupeValidUtf8 escapes only bytes outside valid sequences" {
     defer alloc.free(fixed);
     try std.testing.expectEqualStrings("a\\xff\\xfe\x00\\xc3(b\\xed\\xa0\\x80", fixed);
     try std.testing.expect(std.unicode.utf8ValidateSlice(fixed));
+}
+
+test "FXC-2296: maskSecrets and maskSecretsWith return OutOfMemory and never WriteFailed" {
+    const Sweep = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var values: SecretValues = .{};
+            defer {
+                values.values.deinit(alloc);
+                values.seen.deinit(alloc);
+            }
+            const masked = maskSecretsWith(alloc, "https://user:secret@example.com/path?token=abc&next=1", &values) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                return err;
+            };
+            defer alloc.free(masked);
+            try std.testing.expect(std.mem.find(u8, masked, "secret") == null);
+            try std.testing.expect(std.mem.find(u8, masked, "[redacted]") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
+
+    const plain = try maskSecrets(std.testing.allocator, "plain safe text");
+    try std.testing.expectEqualStrings("plain safe text", plain);
 }

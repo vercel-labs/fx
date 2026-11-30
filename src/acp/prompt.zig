@@ -677,16 +677,16 @@ const AcpContext = struct {
         var titled: std.Io.Writer.Allocating = .init(arena);
         defer titled.deinit();
         const title = if (subagentCardAgent(call.id)) |agent| blk: {
-            try titled.writer.print("{s}: {s}", .{ agent, presentation.title });
+            titled.writer.print("{s}: {s}", .{ agent, presentation.title }) catch return error.OutOfMemory;
             break :blk titled.writer.buffered();
         } else presentation.title;
 
         var tool_update_out: std.Io.Writer.Allocating = .init(arena);
         defer tool_update_out.deinit();
-        try acp_types.writeToolCall(&tool_update_out.writer, call.id, name, title, kind, .pending, raw_input, presentation.meta);
+        acp_types.writeToolCall(&tool_update_out.writer, call.id, name, title, kind, .pending, raw_input, presentation.meta) catch return error.OutOfMemory;
         var session_update_out: std.Io.Writer.Allocating = .init(arena);
         defer session_update_out.deinit();
-        try acp_types.writeSessionUpdate(&session_update_out.writer, self.session_id, tool_update_out.writer.buffered());
+        acp_types.writeSessionUpdate(&session_update_out.writer, self.session_id, tool_update_out.writer.buffered()) catch return error.OutOfMemory;
 
         const card_state: ToolCallCard = if (tool_presentation.isProviderSearchAlias(call.name))
             .awaiting_provider_terminal
@@ -6445,6 +6445,39 @@ test "ACP pending tool_call updates keep provider ids stable and dedupe" {
     }
     try std.testing.expectEqual(@as(usize, 1), pending_count);
     try std.testing.expectEqual(@as(usize, 1), malformed_count);
+}
+
+test "FXC-2296: sendToolCallPending allocation sweep returns OutOfMemory and never WriteFailed" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-oom.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+
+    const Sweep = struct {
+        fn run(arena_alloc: Allocator, file: std.Io.File) !void {
+            var state = try initTestAcpState(std.testing.allocator, "/tmp/workspace", .ask);
+            defer state.deinit();
+            state.writer = .{ .stdout = file };
+            var ctx = AcpContext{
+                .alloc = std.testing.allocator,
+                .state = &state,
+                .session_id = "session_1",
+            };
+            defer ctx.deinitPublishedToolCalls();
+            const call = ToolCall{
+                .id = "subagent:worker:call_1",
+                .name = "shell",
+                .arguments_json = "{\"action\":\"run\",\"command\":\"ls\"}",
+            };
+            var arena_state = std.heap.ArenaAllocator.init(arena_alloc);
+            defer arena_state.deinit();
+            _ = ctx.sendToolCallPending(arena_state.allocator(), call) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                return err;
+            };
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{capture});
 }
 
 test "ACP provider search lifecycle publishes only public terminal updates" {
