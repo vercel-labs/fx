@@ -193,6 +193,10 @@ pub fn targetResolutionCheckCountForTest() usize {
     return if (builtin.is_test) target_resolution_check_count else 0;
 }
 
+const AfterTargetStatHook = *const fn (dir: std.Io.Dir, name: []const u8) void;
+var after_target_stat_hook_for_test: if (builtin.is_test) ?AfterTargetStatHook else void =
+    if (builtin.is_test) null else {};
+
 pub fn prepare(
     call_alloc: std.mem.Allocator,
     call: types.ToolCall,
@@ -416,10 +420,9 @@ const ApplyResources = struct {
 };
 
 pub fn verifyFreshness(
-    call_alloc: std.mem.Allocator,
     call: types.ToolCall,
     authorization: file_mutation_contract.FileExecutionAuthorization,
-) FileMutationApplyError!?ApplyRejection {
+) ?ApplyRejection {
     const prepared = authorization.prepared orelse {
         return .{ .reason = .binding_mismatch, .created_parent_residue = &.{} };
     };
@@ -427,27 +430,12 @@ pub fn verifyFreshness(
         return .{ .reason = .binding_mismatch, .created_parent_residue = &.{} };
     }
 
-    const residue_storage = try call_alloc.alloc(
-        CreatedParentResidue,
-        prepared.policy_targets.traversal_directories.len,
-    );
-    var created: [file_mutation_contract.max_file_target_components]CreatedParentRecord =
-        undefined;
-    var realized: [file_mutation_contract.max_file_target_components]file_mutation_contract.FileIdentity =
-        undefined;
-    var resources: ApplyResources = .{
-        .policy = prepared.policy_targets,
-        .created = &created,
-        .realized = &realized,
-        .residue_storage = residue_storage,
+    var parent = switch (verifyExistingTraversal(prepared.policy_targets)) {
+        .parent => |dir| dir,
+        .rejected => |reason| return .{ .reason = reason, .created_parent_residue = &.{} },
     };
-    defer resources.closeParent();
+    defer parent.close(io_mod.getIo());
 
-    if (realizeTraversal(&resources)) |reason| return switch (resources.reject(reason)) {
-        .rejected => |rejection| rejection,
-        .committed => unreachable,
-    };
-    const parent = resources.parent.?;
     const target_name = prepared.policy_targets.component(
         prepared.policy_targets.anchor.relative_components[
             prepared.policy_targets.anchor.relative_components.len - 1
@@ -461,16 +449,11 @@ pub fn verifyFreshness(
         null,
         null,
         null,
+        false,
     )) {
         .valid => null,
-        .stale => switch (resources.reject(.stale_preimage)) {
-            .rejected => |rejection| rejection,
-            .committed => unreachable,
-        },
-        .io_failure => switch (resources.reject(.io_failure)) {
-            .rejected => |rejection| rejection,
-            .committed => unreachable,
-        },
+        .stale => .{ .reason = .stale_preimage, .created_parent_residue = &.{} },
+        .io_failure => .{ .reason = .io_failure, .created_parent_residue = &.{} },
     };
 }
 
@@ -557,6 +540,7 @@ fn applyWithTestControls(
         null,
         null,
         null,
+        true,
     );
     const destination_permissions = switch (initial_preimage) {
         .valid => |permissions| permissions,
@@ -625,6 +609,7 @@ fn applyWithTestControls(
         destination_permissions,
         test_controls.ctx,
         test_controls.after_final_preimage_read,
+        true,
     )) {
         .valid => {},
         .stale => return resources.reject(.stale_preimage),
@@ -1037,6 +1022,67 @@ fn revalidateTraversal(resources: *ApplyResources) TraversalValidation {
     return .{ .parent = current };
 }
 
+fn verifyExistingTraversal(
+    policy: PolicyEvaluatedFileTargets,
+) union(enum) {
+    parent: std.Io.Dir,
+    rejected: ApplyRejectionReason,
+} {
+    const zio = io_mod.getIo();
+    var current = std.Io.Dir.openDirAbsolute(
+        zio,
+        policy.anchorPath(),
+        .{ .follow_symlinks = false },
+    ) catch |err| return .{
+        .rejected = if (pathStateChanged(err)) .traversal_changed else .io_failure,
+    };
+
+    const anchor_identity = pathing.directoryIdentity(current) catch {
+        current.close(zio);
+        return .{ .rejected = .io_failure };
+    };
+    if (!identityEql(anchor_identity, policy.anchor.identity)) {
+        current.close(zio);
+        return .{ .rejected = .traversal_changed };
+    }
+
+    for (policy.traversal_directories) |entry| {
+        const component = policy.component(
+            policy.anchor.relative_components[entry.component_index],
+        );
+        const expected_identity = switch (entry.state) {
+            .existing => |identity| identity,
+            .create => {
+                current.close(zio);
+                return .{ .rejected = .traversal_changed };
+            },
+        };
+        const next = current.openDir(
+            zio,
+            component,
+            .{ .follow_symlinks = false },
+        ) catch |err| {
+            current.close(zio);
+            return .{
+                .rejected = if (pathStateChanged(err)) .traversal_changed else .io_failure,
+            };
+        };
+        const actual_identity = pathing.directoryIdentity(next) catch {
+            next.close(zio);
+            current.close(zio);
+            return .{ .rejected = .io_failure };
+        };
+        if (!identityEql(actual_identity, expected_identity)) {
+            next.close(zio);
+            current.close(zio);
+            return .{ .rejected = .traversal_changed };
+        }
+        current.close(zio);
+        current = next;
+    }
+    return .{ .parent = current };
+}
+
 fn validatePreimage(
     parent: std.Io.Dir,
     target_name: []const u8,
@@ -1044,6 +1090,7 @@ fn validatePreimage(
     expected_permissions: ?std.Io.File.Permissions,
     test_control_ctx: ?*anyopaque,
     after_present_read: ?*const fn (?*anyopaque, std.Io.Dir, []const u8) anyerror!void,
+    require_writable: bool,
 ) PreimageValidation {
     const zio = io_mod.getIo();
     return switch (prepared.preimage) {
@@ -1059,11 +1106,21 @@ fn validatePreimage(
             break :blk .stale;
         },
         .present => |expected| blk: {
-            var file = parent.openFile(zio, target_name, .{
-                .allow_directory = false,
-                .follow_symlinks = false,
-                .resolve_beneath = true,
-            }) catch |err| break :blk if (pathStateChanged(err)) .stale else .io_failure;
+            const path_stat = parent.statFile(
+                zio,
+                target_name,
+                .{ .follow_symlinks = false },
+            ) catch |err| break :blk if (pathStateChanged(err)) .stale else .io_failure;
+            if (path_stat.kind != .file) break :blk .stale;
+
+            var file = io_mod.openExistingReadOnlyRegularFile(
+                parent,
+                target_name,
+                .no_follow,
+            ) catch |err| break :blk if (err == error.DurablePathUnsafe or pathStateChanged(err))
+                .stale
+            else
+                .io_failure;
             defer file.close(zio);
 
             const stat = file.stat(zio) catch break :blk .io_failure;
@@ -1077,7 +1134,7 @@ fn validatePreimage(
             const expected_identity = prepared.policy_targets.items[0].expected_identity orelse
                 break :blk .stale;
             if (!identityEql(actual_identity, expected_identity)) break :blk .stale;
-            if (stat.permissions.toMode() & 0o222 == 0) break :blk .io_failure;
+            if (require_writable and stat.permissions.toMode() & 0o222 == 0) break :blk .io_failure;
             if (expected_permissions) |permissions| {
                 if (stat.permissions.toMode() != permissions.toMode()) break :blk .stale;
             }
@@ -1444,6 +1501,9 @@ fn verifyAndReadPreimage(
             return .{ .semantic_failure = identity_changed_message };
         },
     };
+    if (builtin.is_test) {
+        if (after_target_stat_hook_for_test) |hook| hook(current_dir, target_name);
+    }
     const expected_identity = expected_target_identity orelse {
         return .{ .semantic_failure = identity_changed_message };
     };
@@ -1451,10 +1511,14 @@ fn verifyAndReadPreimage(
         return .{ .semantic_failure = "file mutation preparation failed: target is not a regular file" };
     }
 
-    var file = current_dir.openFile(zio, target_name, .{
-        .allow_directory = false,
-        .follow_symlinks = false,
-    }) catch |err| {
+    var file = io_mod.openExistingReadOnlyRegularFile(
+        current_dir,
+        target_name,
+        .no_follow,
+    ) catch |err| {
+        if (err == error.DurablePathUnsafe) {
+            return .{ .semantic_failure = identity_changed_message };
+        }
         if (operationalError(err)) |operational| return operational;
         return .{ .semantic_failure = identity_changed_message };
     };
@@ -2806,6 +2870,89 @@ test "prepare rejects an intermediate-directory retarget" {
     );
 }
 
+test "FXC-2288_U1: preimage read of a target swapped for a FIFO after the stat fails as changed without hanging" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const fifo_c = struct {
+        extern "c" fn mkfifoat(dirfd: c_int, path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    const SwapForFifo = struct {
+        fn run(dir: std.Io.Dir, name: []const u8) void {
+            dir.deleteFile(std.testing.io, name) catch @panic("FXC-2288_U1: deleting the target failed");
+            var name_z: [256:0]u8 = undefined;
+            @memcpy(name_z[0..name.len], name);
+            name_z[name.len] = 0;
+            if (fifo_c.mkfifoat(dir.handle, &name_z, 0o600) != 0) {
+                @panic("FXC-2288_U1: creating the FIFO failed");
+            }
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "target.txt",
+        .data = "same\n",
+    });
+    const root = try workspaceRoot(alloc, tmp);
+    defer alloc.free(root);
+    const target_path = try std.Io.Dir.path.join(alloc, &.{ root, "target.txt" });
+    defer alloc.free(target_path);
+    const target_z = try alloc.allocSentinel(u8, target_path.len, 0);
+    defer alloc.free(target_z);
+    @memcpy(target_z, target_path);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const call: types.ToolCall = .{
+        .id = "fxc2288-u1",
+        .name = "write_file",
+        .arguments_json = try writeArgumentsJson(arena, "target.txt", "same\n"),
+    };
+    const policy = try evaluatePolicy(arena, root, call);
+
+    var done_event: std.Io.Event = .unset;
+    var released_by_helper = std.atomic.Value(bool).init(false);
+    const Helper = struct {
+        const release_deadline_ms = 250;
+
+        fn releaseAfterDeadline(
+            event: *std.Io.Event,
+            released: *std.atomic.Value(bool),
+            fifo: [*:0]const u8,
+        ) void {
+            event.waitTimeout(io_mod.getIo(), .{ .duration = .{
+                .clock = .awake,
+                .raw = .fromMilliseconds(release_deadline_ms),
+            } }) catch |err| switch (err) {
+                error.Timeout => {
+                    released.store(true, .seq_cst);
+                    const fd = std.c.open(fifo, .{ .ACCMODE = .WRONLY }, @as(c_uint, 0));
+                    if (fd >= 0) _ = std.c.close(fd);
+                },
+                else => {},
+            };
+        }
+    };
+    const helper = try std.Thread.spawn(.{}, Helper.releaseAfterDeadline, .{
+        &done_event,
+        &released_by_helper,
+        target_z.ptr,
+    });
+    defer helper.join();
+    defer done_event.set(io_mod.getIo());
+
+    after_target_stat_hook_for_test = &SwapForFifo.run;
+    defer after_target_stat_hook_for_test = null;
+
+    try std.testing.expectEqualStrings(
+        identity_changed_message,
+        try expectSemanticFailure(arena, call, policy),
+    );
+    try std.testing.expect(!released_by_helper.load(.seq_cst));
+}
+
 test "prepare rejects a corrupted permission target proof" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3991,4 +4138,29 @@ test "apply commit handoff remains valid after the call owner is destroyed" {
         file_mutation_contract.Kind.write,
         committed_handoff.tracker.kind,
     );
+}
+
+test "2090_U4: verifyFreshness on absent target creates no parent directories and leaks nothing" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const call: types.ToolCall = .{
+        .id = "2090-u4",
+        .name = "write_file",
+        .arguments_json = try writeArgumentsJson(arena, "missing/sub/new.txt", "hello"),
+    };
+    const prepared = try prepareForApply(arena, root, call);
+    try std.testing.expect(std.meta.activeTag(prepared.prepared.preimage) == .absent);
+
+    const rejection = verifyFreshness(call, executionAuthorization(prepared));
+    try std.testing.expect(rejection != null);
+    try std.testing.expectEqual(ApplyRejectionReason.traversal_changed, rejection.?.reason);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(std.testing.io, "missing", .{}));
 }

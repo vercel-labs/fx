@@ -1,4 +1,5 @@
-//! Test controls for MCP owner spawning in `src/core/mcp_host/owner_client.zig`.
+//! Test controls for MCP owner lifecycle and client spawning in
+//! `src/core/mcp_host/owner.zig` and `src/core/mcp_host/owner_client.zig`.
 //! Tests set these hooks to drive in-process owner threads and inspect
 //! `Client.ensureReady` without wall-clock speed assumptions; outside test
 //! builds every field compiles to `void`.
@@ -33,6 +34,17 @@ pub var now_ms_hook: if (builtin.is_test) ?*const fn () i64 else void = if (buil
 /// Test builds only: overrides `Client.ensureReady`'s backoff sleep when set.
 pub var sleep_ms_hook: if (builtin.is_test) ?*const fn (pause_ms: u64) void else void = if (builtin.is_test) null else {};
 
+/// Test builds only: called in `owner.reapConnections` after a batch of left
+/// connections has had its tasks awaited, slot cleared, and state freed.
+pub var on_connections_reaped: if (builtin.is_test) ?*const fn (io: std.Io, reaped_count: usize) void else void = if (builtin.is_test) null else {};
+
+/// Test builds only: overrides `ownerLoop`'s `engine.next` poll timeout in ms.
+pub var poll_ms_override: if (builtin.is_test) ?u32 else void = if (builtin.is_test) null else {};
+
+/// Test builds only: where `ownerLoop` reports how many engine configs it
+/// holds, so a test can see each closed key leave.
+pub var held_configs: if (builtin.is_test) ?*std.atomic.Value(usize) else void = if (builtin.is_test) null else {};
+
 test "a test build starts with empty owner test hooks" {
     try std.testing.expect(spawn_hook == null);
     try std.testing.expect(on_listening_hook == null);
@@ -40,4 +52,7 @@ test "a test build starts with empty owner test hooks" {
     try std.testing.expect(on_ready_outcome == null);
     try std.testing.expect(now_ms_hook == null);
     try std.testing.expect(sleep_ms_hook == null);
+    try std.testing.expect(on_connections_reaped == null);
+    try std.testing.expect(poll_ms_override == null);
+    try std.testing.expect(held_configs == null);
 }

@@ -235,10 +235,15 @@ pub const Elements = struct {
     /// The next element, or null after the last one once the whole input
     /// has been checked.
     pub fn next(e: *Elements) DecodeError!?[]const u8 {
-        if ((e.scanner.peekNextTokenType() catch return error.InvalidJson) == .array_end) {
-            _ = try nextToken(&e.scanner);
-            if ((try nextToken(&e.scanner)) != .end_of_document) return error.InvalidJson;
-            return null;
+        switch (e.scanner.peekNextTokenType() catch return error.InvalidJson) {
+            .array_end => {
+                _ = try nextToken(&e.scanner);
+                if ((try nextToken(&e.scanner)) != .end_of_document) return error.InvalidJson;
+                return null;
+            },
+            // skipValue is unreachable at a closer or the end, so refuse them here.
+            .object_end, .end_of_document => return error.InvalidJson,
+            else => {},
         }
         const start = e.scanner.cursor;
         try skip(&e.scanner);
@@ -285,14 +290,19 @@ pub const Fields = struct {
     }
 };
 
-/// Whether the JSON array `array` holds the string `needle`. A string written
-/// with escapes never matches, and other elements are skipped.
+/// Whether the JSON array `array` holds the string `needle`, which is already
+/// decoded. An element matches by its decoded spelling, as a field's value does
+/// (`spells`): `"S\u0032\u0035\u0036"` holds `S256`. An element that is not a
+/// string, or holds an escape that is not valid or a lone surrogate, matches
+/// nothing. Every element is read, so an array that is not valid JSON is an
+/// error. An element is decoded only as far as it agrees with `needle`, so the
+/// work is bounded by the array's length and nothing is allocated.
 pub fn arrayHasString(array: []const u8, needle: []const u8) DecodeError!bool {
     var elements: Elements = undefined;
     try elements.init(array);
     var found = false;
     while (try elements.next()) |value| {
-        if (value.len == needle.len + 2 and value[0] == '"' and std.mem.eql(u8, value[1 .. value.len - 1], needle)) found = true;
+        if (!found and spells(value, needle)) found = true;
     }
     return found;
 }
@@ -1083,10 +1093,101 @@ test "finds a plain string in an array" {
     try testing.expect(try arrayHasString(list, "2026-07-28"));
     try testing.expect(try arrayHasString(list, "2025-11-25"));
     try testing.expect(!try arrayHasString(list, "2026-07"));
-    try testing.expect(!try arrayHasString("[\"2026\\u002d07-28\"]", "2026-07-28"));
     try testing.expect(!try arrayHasString("[]", "x"));
     try testing.expectError(error.NotAnArray, arrayHasString("{}", "x"));
     try testing.expectError(error.InvalidJson, arrayHasString("[\"x\"", "x"));
+}
+
+test "an array entry written with escapes holds the string its escapes spell" {
+    const spelled = [_]struct { []const u8, []const u8 }{
+        .{ "[\"2026\\u002d07-28\"]", "2026-07-28" },
+        .{ "[\"S\\u0032\\u0035\\u0036\"]", "S256" },
+        .{ "[\"n\\u006fne\"]", "none" },
+        .{ "[\"offline\\u005faccess\"]", "offline_access" },
+        .{ "[\"client_secret_p\\u006fst\"]", "client_secret_post" },
+        .{ "[\"a\\/b\"]", "a/b" },
+        .{ "[\"caf\\u00e9\"]", "caf\u{e9}" },
+        .{ "[\"\\ud83d\\ude00\"]", "\u{1f600}" },
+        // Another entry, of any kind, may come before it.
+        .{ "[7,null,{\"S256\":1},[\"S256\"],\"plain\",\"S\\u0032\\u0035\\u0036\"]", "S256" },
+    };
+    for (spelled) |case| try testing.expect(try arrayHasString(case[0], case[1]));
+
+    const not_spelled = [_]struct { []const u8, []const u8 }{
+        .{ "[\"S\\u0032\\u0035\"]", "S256" },
+        .{ "[\"S\\u0032\\u0035\\u0036x\"]", "S256" },
+        .{ "[\"S\\u0032\\u0035\\u0037\"]", "S256" },
+        .{ "[\"\\u0053\\u0032\\u0035\\u0036\"]", "s256" },
+        .{ "[\"n\\u006fne\"]", "no" },
+        // An escape is not decoded again: `\\u0032` is a backslash and then `u0032`.
+        .{ "[\"S\\\\u0032\\u0035\\u0036\"]", "S256" },
+        // A needle's own backslash is a character, not the start of an escape.
+        .{ "[\"S\\u0032\\u0035\\u0036\"]", "S\\u0032\\u0035\\u0036" },
+        // A NUL is a character, and does not end the string.
+        .{ "[\"S256\\u0000\"]", "S256" },
+        // Not strings.
+        .{ "[256,true,null,{\"x\":\"S256\"},[\"S256\"]]", "S256" },
+        .{ "[]", "S256" },
+    };
+    for (not_spelled) |case| try testing.expect(!try arrayHasString(case[0], case[1]));
+
+    // An escape that is not valid, or a lone surrogate, spoils the whole array: an error, never a match, even beside a
+    // plain entry.
+    for ([_][]const u8{
+        "[\"S\\u00zz56\"]",
+        "[\"S\\q56\"]",
+        "[\"S\\u003\"]",
+        "[\"S256\",\"\\x\"]",
+        "[\"\\ud800\"]",
+        "[\"\\udc00\"]",
+        "[\"S256\",\"\\ud800\\u0041\"]",
+    }) |bad| {
+        try testing.expectError(error.InvalidJson, arrayHasString(bad, "S256"));
+    }
+}
+
+test "a long array is read once, and an entry of escapes is decoded only as far as it agrees" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var list: std.Io.Writer.Allocating = .init(arena.allocator());
+    try list.writer.writeByte('[');
+    // Many long entries of the escape for `a`, none of which is `S256`, then one that is.
+    for (0..200) |_| {
+        try list.writer.writeByte('"');
+        for (0..100) |_| try list.writer.writeAll("\\u0061");
+        try list.writer.writeAll("\",");
+    }
+    try list.writer.writeAll("\"S\\u0032\\u0035\\u0036\"]");
+    try testing.expect(try arrayHasString(list.written(), "S256"));
+    try testing.expect(!try arrayHasString(list.written(), "S257"));
+}
+
+/// The number of elements `array` holds, or the first error `Elements` returns.
+fn countElements(array: []const u8) DecodeError!usize {
+    var elements: Elements = undefined;
+    try elements.init(array);
+    var count: usize = 0;
+    while (try elements.next()) |_| count += 1;
+    return count;
+}
+
+test "an array that closes with another bracket or ends early is refused, not a crash" {
+    const broken = [_][]const u8{ "[\"S256\"}", "[1}", "[}", "[[1}]", "[\"a\"", "[", "[\"a\"," };
+    for (broken) |array| {
+        try testing.expectError(error.InvalidJson, countElements(array));
+        try testing.expectError(error.InvalidJson, arrayHasString(array, "S256"));
+    }
+}
+
+test "a valid array gives each element's raw slice, nested values and escapes included" {
+    const array = "[[1,[2]],{\"k\":\"v\\u0041\"},\"e\\\"s\",true,null,-1.5e3]";
+    var elements: Elements = undefined;
+    try elements.init(array);
+    const expected = [_][]const u8{ "[1,[2]]", "{\"k\":\"v\\u0041\"}", "\"e\\\"s\"", "true", "null", "-1.5e3" };
+    for (expected) |want| try testing.expectEqualStrings(want, (try elements.next()).?);
+    try testing.expectEqual(@as(?[]const u8, null), try elements.next());
+    try testing.expectEqual(@as(usize, 0), try countElements("[]"));
+    try testing.expectEqual(@as(usize, 1), try countElements("[\"S256\"]"));
 }
 
 test "decodes notifications and 2025 server requests" {

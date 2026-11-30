@@ -35,7 +35,7 @@ import {
 } from "./conditional-guidance-oracle";
 import { expectPermissionModeContext } from "./permission-mode-context";
 import { completion as configuredCompletion, createConfiguredProviderFixture } from "./fixtures/chat-completions";
-import { childLines, childWork, compactionRecordPath, copyV1Fixture, holdChildAnswer, logLines, onlySessionId, rootSessionIds, savedSession, savedSessionIds, savedToolCallIds, savedText, savedToolResults, sessionDir, withoutConversionNotice } from "./saved-sessions";
+import { childLines, childWork, compactionRecordPath, copyV1Fixture, holdChildAnswer, logLines, onlySessionId, parseCompleteJsonlLines, rootSessionIds, savedSession, savedSessionIds, savedToolCallIds, savedText, savedToolResults, sessionDir, withoutConversionNotice } from "./saved-sessions";
 import { stdoutFrames } from "./render-lab/tape";
 import {
   fakeGatewayFinalText,
@@ -51,6 +51,7 @@ import {
   turnSettled,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
+import { ipv6LoopbackAvailable } from "./fixtures/shared-helpers";
 
 const MODEL = "openai/gpt-5.5";
 /** The frame every subagent report arrives in (`src/core/subagent/reports.zig`). */
@@ -189,8 +190,8 @@ function compactionRaceFixture(label: string) {
     /// Whether `racer`'s own log has committed its turn: its finish line to
     /// main's session comes next.
     childCommitted: () => savedSessionIds(root.home).some((id) => {
-      const log = readFileSync(join(sessionDir(root.home, id), "log.jsonl"), "utf8");
-      return JSON.parse(log.split("\n", 1)[0]!).role === "child" && log.includes('"kind":"turn_committed"');
+      const lines = parseCompleteJsonlLines(readFileSync(join(sessionDir(root.home, id), "log.jsonl"), "utf8"));
+      return lines[0]?.role === "child" && lines.some((line) => line.kind === "turn_committed");
     }),
     dispose: () => {
       held.dispose();
@@ -1057,9 +1058,9 @@ function writeMcpFixture(
   const readyPath = join(root.root, "mcp.ready");
   writeFileSync(
     scriptPath,
-    `const { appendFileSync, writeFileSync } = require("node:fs");
+    `const { appendFileSync, renameSync, writeFileSync } = require("node:fs");
 const callLogPath = process.env.FX_MCP_CALL_LOG;
-writeFileSync(process.env.FX_MCP_PID_PATH, String(process.pid));
+writeFileSync(process.env.FX_MCP_PID_PATH + ".tmp", String(process.pid));\nrenameSync(process.env.FX_MCP_PID_PATH + ".tmp", process.env.FX_MCP_PID_PATH);
 let buffer = Buffer.alloc(0);
 
 function send(message) {
@@ -1576,6 +1577,37 @@ describe("gateway stream lifecycle", () => {
       rmSync(root.root, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test.skipIf(!ipv6LoopbackAvailable())("FX_GATEWAY_BASE_URL at http://[::1]:<port> lists models and answers fx ask over the IPv6 loopback address", async () => {
+    const root = createFixtureRoot("ipv6-loopback-gateway");
+    const tracePath = join(root.root, "trace.log");
+    // The fake gateway listens on every local address, the IPv6 loopback one too.
+    const gateway = startGateway(() => fakeGatewayFinalText("IPV6_LOOPBACK_GATEWAY_REPLY"));
+    const port = new URL(gateway.baseUrl).port;
+    const onIpv6 = (url: string) => url.replace(`http://127.0.0.1:${port}`, `http://[::1]:${port}`);
+    const env = {
+      ...fixtureEnv(root, gateway, tracePath),
+      FX_GATEWAY_BASE_URL: onIpv6(gateway.baseUrl),
+      FX_GATEWAY_CHAT_URL: onIpv6(gateway.chatUrl),
+      FX_TEST_GATEWAY_CHAT_URL: onIpv6(gateway.chatUrl),
+    };
+    try {
+      const models = await runFx(["models", "--json"], { cwd: root.workspace, env, timeoutMs: 30_000 });
+      expect(models.stderr).toBe("");
+      expect(models.code).toBe(0);
+      expect(JSON.parse(models.stdout).ids).toContain(MODEL);
+      expect(gateway.modelRequests.map((request) => request.headers.get("host"))).toEqual([`[::1]:${port}`]);
+
+      const result = await runFx(["ask", "--json", "--no-save", "hello over the IPv6 loopback address"], { cwd: root.workspace, env, timeoutMs: 30_000 });
+      expect(result.stderr).toBe("");
+      expect(result.code).toBe(0);
+      expect(parseAskJson(result.stdout).output).toContain("IPV6_LOOPBACK_GATEWAY_REPLY");
+      expect(gateway.requests.map((request) => request.headers.get("host"))).toEqual([`[::1]:${port}`]);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   test("leading bang input reaches the gateway as an ordinary prompt", async () => {
     const root = createFixtureRoot("bang-prompt-routing");
@@ -5523,6 +5555,13 @@ describe("gateway stream lifecycle", () => {
       // A line break other than LF ends the request's own clause.
       ["indonesian-carriage-return", "Terjemahkan ke bahasa Korea\rThe lockfile is broken again."],
       ["indonesian-line-separator", "Terjemahkan ke bahasa Korea\u2028Why is the lockfile broken again?"],
+      // A closing quote mark after the full stop ends the quoted English sentence.
+      ["indonesian-after-quoted-english", "'The lockfile is broken again.' Terjemahkan ke bahasa Korea."],
+      // A request in another script that quotes far more English than it holds.
+      [
+        "chinese-quoting-long-english",
+        "请把下面的内容翻译成韩语。The lockfile is broken again and the build fails when you run it, so please check what changed in the last commit and tell me why it broke.",
+      ],
     ] as const) {
       const root = createFixtureRoot(`response-language-${label}`);
       const gateway = startGateway(() => fakeGatewayFinalText(translated));
@@ -8818,7 +8857,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     const pidPath = join(root.workspace, "active-command.pid");
     const command = [
       'trap "" TERM',
-      `printf "%s %s" "$$" "$PPID" > ${JSON.stringify(pidPath)}`,
+      // Written whole, so the poll below never reads an empty file.
+      `printf "%s %s" "$$" "$PPID" > ${JSON.stringify(`${pidPath}.tmp`)} && mv ${JSON.stringify(`${pidPath}.tmp`)} ${JSON.stringify(pidPath)}`,
       "while :; do sleep 1; done",
     ].join("; ");
     const gateway = startGateway(() =>

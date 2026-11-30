@@ -200,6 +200,12 @@ fn appendConfigDiagnosticChecks(
             try appendCheckOwnedStaticFix(checks, alloc, "config", .warn, detail, "fix, disable, or remove that mod, then run fx doctor again");
             continue;
         }
+        // The cause is an environment variable, not a settings file.
+        if (diagnostic.cause == .unsupported_proxy) {
+            const detail = try alloc.dupe(u8, diagnostic.message orelse "a proxy variable is not used");
+            try appendCheckOwnedStaticFix(checks, alloc, "env", .warn, detail, "set the proxy variable to an http:// URL, or unset it");
+            continue;
+        }
         const file = switch (diagnostic.layer) {
             .user => profile_paths.displayText("~/.fx/settings.json"),
             .project => ".fx.json",
@@ -345,6 +351,7 @@ fn causeRejectsLayer(cause: @FieldType(config_runtime.ConfigDiagnostic, "cause")
             .private_state_permissions_tightened,
             .reserved_provider_id,
             .mod_provider_problem,
+            .unsupported_proxy,
             => return false,
         }
     }
@@ -721,15 +728,24 @@ fn appendInstallCheck(checks: *std.ArrayList(Check), alloc: Allocator, version: 
         defer alloc.free(candidate);
         if (!pathExists(candidate)) continue;
         const real = io_mod.realpathAlloc(alloc, candidate) catch continue;
-        var known = std.mem.eql(u8, real, self_real);
-        for (seen.items) |item| known = known or std.mem.eql(u8, item, real);
-        if (known) {
-            alloc.free(real);
-            continue;
-        }
-        try seen.append(alloc, real);
-        try appendOtherFxCheck(checks, alloc, candidate);
+        try noteOtherFx(checks, alloc, &seen, self_real, candidate, real);
     }
+}
+
+/// Notes the fx at `candidate`, which resolves to `real`, unless that is the running fx (`self_real`) or one already
+/// noted. Takes `real`: it is freed, or kept in `seen`, which the caller frees.
+fn noteOtherFx(checks: *std.ArrayList(Check), alloc: Allocator, seen: *std.ArrayList([]u8), self_real: []const u8, candidate: []const u8, real: []u8) !void {
+    var known = std.mem.eql(u8, real, self_real);
+    for (seen.items) |item| known = known or std.mem.eql(u8, item, real);
+    if (known) {
+        alloc.free(real);
+        return;
+    }
+    seen.append(alloc, real) catch |err| {
+        alloc.free(real);
+        return err;
+    };
+    try appendOtherFxCheck(checks, alloc, candidate);
 }
 
 fn appendOtherFxCheck(checks: *std.ArrayList(Check), alloc: Allocator, candidate: []const u8) !void {
@@ -769,20 +785,23 @@ fn appendEnvChecks(
 fn appendSkillChecks(checks: *std.ArrayList(Check), alloc: Allocator, workspace_root: []const u8, root_policy: skill_contract.RootPolicy) !void {
     var loaded = try app_runtime_setup.loadSkills(alloc, workspace_root, root_policy);
     defer loaded.deinit(alloc);
-    for (loaded.diagnostics) |diagnostic| {
-        const why: struct { []const u8, []const u8 } = switch (diagnostic.scope) {
-            .root => .{ "could not be read, so some skills may be missing", "fix access to that folder" },
-            .candidate => switch (diagnostic.cause) {
-                .invalid_metadata => .{ "was skipped: its SKILL.md frontmatter is invalid", "use one safe name and a short description in its frontmatter" },
-                .linked_candidate_unavailable => .{ "was skipped: its link does not lead to a readable folder", "repair or remove the link" },
-                .unreadable => .{ "was skipped: SKILL.md cannot be read", "fix the file type or permissions of SKILL.md" },
-                .oversized => .{ "was skipped: its frontmatter is too large", "shorten its name and description" },
-            },
-        };
-        const place = try skillDiagnosticPlace(alloc, diagnostic);
-        defer alloc.free(place);
-        try appendCheckOwnedFix(checks, alloc, "skills", .warn, try alloc.print("{s} {s}", .{ place, why[0] }), try alloc.dupe(u8, why[1]));
-    }
+    for (loaded.diagnostics) |diagnostic| try appendSkillDiagnosticCheck(checks, alloc, diagnostic);
+}
+
+/// The warning for one skill file that discovery skips. Its fix is fixed text, so only the detail is allocated.
+fn appendSkillDiagnosticCheck(checks: *std.ArrayList(Check), alloc: Allocator, diagnostic: skill_runtime.SkillDiagnostic) !void {
+    const why: struct { []const u8, []const u8 } = switch (diagnostic.scope) {
+        .root => .{ "could not be read, so some skills may be missing", "fix access to that folder" },
+        .candidate => switch (diagnostic.cause) {
+            .invalid_metadata => .{ "was skipped: its SKILL.md frontmatter is invalid", "use one safe name and a short description in its frontmatter" },
+            .linked_candidate_unavailable => .{ "was skipped: its link does not lead to a readable folder", "repair or remove the link" },
+            .unreadable => .{ "was skipped: SKILL.md cannot be read", "fix the file type or permissions of SKILL.md" },
+            .oversized => .{ "was skipped: its frontmatter is too large", "shorten its name and description" },
+        },
+    };
+    const place = try skillDiagnosticPlace(alloc, diagnostic);
+    defer alloc.free(place);
+    try appendCheckOwnedStaticFix(checks, alloc, "skills", .warn, try alloc.print("{s} {s}", .{ place, why[0] }), why[1]);
 }
 
 /// The place a skill diagnostic names. A mod's skill names its mod, so the
@@ -813,16 +832,7 @@ fn appendModAssetChecks(checks: *std.ArrayList(Check), alloc: Allocator, home_fx
         alloc.free(profile_clashes);
     }
     for (profile_clashes) |clash| {
-        const mod_list = try joinNames(alloc, clash.mods);
-        defer alloc.free(mod_list);
-        try appendCheckOwnedFix(
-            checks,
-            alloc,
-            "profiles",
-            .warn,
-            try alloc.print("profile '{s}' is defined by multiple mods ({s}), so neither loads", .{ clash.name, mod_list }),
-            try alloc.dupe(u8, "disable or remove one of those mods, or define the profile in ~/.fx/agents"),
-        );
+        try appendModClashCheck(checks, alloc, "profiles", "profile", clash.name, clash.mods, "disable or remove one of those mods, or define the profile in ~/.fx/agents");
     }
 
     const theme_clashes = try shared_theme.findModClashesIn(alloc, user_themes, mods_dir);
@@ -831,16 +841,7 @@ fn appendModAssetChecks(checks: *std.ArrayList(Check), alloc: Allocator, home_fx
         alloc.free(theme_clashes);
     }
     for (theme_clashes) |clash| {
-        const mod_list = try joinNames(alloc, clash.mods);
-        defer alloc.free(mod_list);
-        try appendCheckOwnedFix(
-            checks,
-            alloc,
-            "themes",
-            .warn,
-            try alloc.print("theme '{s}' is defined by multiple mods ({s}), so neither loads", .{ clash.name, mod_list }),
-            try alloc.dupe(u8, "disable or remove one of those mods, or place the theme in ~/.fx/themes"),
-        );
+        try appendModClashCheck(checks, alloc, "themes", "theme", clash.name, clash.mods, "disable or remove one of those mods, or place the theme in ~/.fx/themes");
     }
 
     var profile_mcp: std.ArrayList(mcp_contract.McpServerConfig) = .empty;
@@ -863,17 +864,15 @@ fn appendModAssetChecks(checks: *std.ArrayList(Check), alloc: Allocator, home_fx
         alloc.free(mcp_clashes);
     }
     for (mcp_clashes) |clash| {
-        const mod_list = try joinNames(alloc, clash.mods);
-        defer alloc.free(mod_list);
-        try appendCheckOwnedFix(
-            checks,
-            alloc,
-            "mcp",
-            .warn,
-            try alloc.print("MCP server '{s}' is defined by multiple mods ({s}), so neither loads", .{ clash.server, mod_list }),
-            try alloc.dupe(u8, "disable or remove one of those mods, or define the server in ~/.fx/mcp.json"),
-        );
+        try appendModClashCheck(checks, alloc, "mcp", "MCP server", clash.server, clash.mods, "disable or remove one of those mods, or define the server in ~/.fx/mcp.json");
     }
+}
+
+/// One warning for a name that two or more mods define. `kind` starts its sentence and `fix` is not allocated.
+fn appendModClashCheck(checks: *std.ArrayList(Check), alloc: Allocator, name: []const u8, comptime kind: []const u8, subject: []const u8, mods: []const []u8, fix: []const u8) !void {
+    const mod_list = try joinNames(alloc, mods);
+    defer alloc.free(mod_list);
+    try appendCheckOwnedStaticFix(checks, alloc, name, .warn, try alloc.print(kind ++ " '{s}' is defined by multiple mods ({s}), so neither loads", .{ subject, mod_list }), fix);
 }
 
 fn joinNames(alloc: Allocator, items: []const []u8) ![]u8 {
@@ -1049,10 +1048,7 @@ fn appendMcpConfigCheck(
 fn appendMcpIssueChecks(checks: *std.ArrayList(Check), alloc: Allocator, issues: []const mcp_health.ConfigurationIssue) !void {
     for (issues) |issue| {
         if (issue.mod_name) |mod_name| {
-            const detail = try alloc.dupe(u8, issue.message);
-            errdefer alloc.free(detail);
-            const fix = try alloc.print("fix {s}/mods/{s}/mod.json, then run fx doctor again", .{ profile_paths.displayRoot(), mod_name });
-            try appendCheckOwnedFix(checks, alloc, "mcp_config", .fail, detail, fix);
+            try appendCheckPrintedFix(checks, alloc, "mcp_config", .fail, try alloc.dupe(u8, issue.message), "fix {s}/mods/{s}/mod.json, then run fx doctor again", .{ profile_paths.displayRoot(), mod_name });
         } else {
             const fix = if (issue.profile) profile_paths.displayText("fix ~/.fx/mcp.json, then run fx doctor again") else "fix .mcp.json, then run fx doctor again";
             try appendCheckOwnedStaticFix(checks, alloc, "mcp_config", .fail, try alloc.dupe(u8, issue.message), fix);
@@ -1446,6 +1442,19 @@ test "a config check that runs out of memory at any allocation leaks nothing, wh
     try std.testing.checkAllAllocationFailures(checks_oom_allocator, checkEveryConfigDiagnostic, .{});
 }
 
+test "an ignored proxy note names the variable in doctor, not a settings file" {
+    const alloc = std.testing.allocator;
+    var checks: std.ArrayList(Check) = .empty;
+    defer releaseChecks(alloc, &checks);
+    var note = "HTTPS_PROXY names a socks5 proxy, which fx does not support, so fx connects directly. Use an http:// proxy URL.".*;
+    try appendConfigDiagnosticChecks(&checks, alloc, &.{.{ .layer = .user, .cause = .unsupported_proxy, .message = &note }});
+    try std.testing.expectEqual(@as(usize, 1), checks.items.len);
+    try std.testing.expectEqualStrings("env", checks.items[0].name);
+    try std.testing.expectEqual(CheckStatus.warn, checks.items[0].status);
+    try std.testing.expectEqualStrings(&note, checks.items[0].detail);
+    try std.testing.expect(std.mem.find(u8, checks.items[0].fix.?, "settings.json") == null);
+}
+
 fn checkUnknownSettings(alloc: Allocator, path: []const u8) !void {
     var checks: std.ArrayList(Check) = .empty;
     defer releaseChecks(alloc, &checks);
@@ -1546,6 +1555,98 @@ test "the install check names another fx on PATH, with the fix" {
     try appendInstallCheck(&checks, alloc, "1.2.3", "stable");
     try std.testing.expectEqual(@as(usize, 2), checks.items.len);
     try std.testing.expectEqualStrings("remove the copy you do not use, so one fx is on PATH", checks.items[1].fix.?);
+}
+
+fn checkOtherFxNotes(alloc: Allocator) !void {
+    var checks: std.ArrayList(Check) = .empty;
+    defer releaseChecks(alloc, &checks);
+    var seen: std.ArrayList([]u8) = .empty;
+    defer {
+        for (seen.items) |item| alloc.free(item);
+        seen.deinit(alloc);
+    }
+    // The running fx, two others, and one of those again: only the two others are noted, and every path is freed once.
+    for ([_][]const u8{ "/opt/self/fx", "/opt/a/fx", "/opt/b/fx", "/opt/a/fx" }) |real| {
+        const owned = try alloc.dupe(u8, real);
+        try noteOtherFx(&checks, alloc, &seen, "/opt/self/fx", "/usr/local/bin/fx", owned);
+    }
+    try std.testing.expectEqual(@as(usize, 2), checks.items.len);
+    try std.testing.expectEqual(@as(usize, 2), seen.items.len);
+}
+
+test "the install check that runs out of memory at any allocation leaks none of the paths it resolved" {
+    try std.testing.checkAllAllocationFailures(checks_oom_allocator, checkOtherFxNotes, .{});
+}
+
+fn checkEverySkillDiagnostic(alloc: Allocator) !void {
+    var checks: std.ArrayList(Check) = .empty;
+    defer releaseChecks(alloc, &checks);
+    var count: usize = 0;
+    for ([_]skill_runtime.SkillDiagnosticScope{ .root, .candidate }) |scope| {
+        const causes = [_]skill_runtime.SkillDiagnosticCause{ .{ .invalid_metadata = .missing_name }, .linked_candidate_unavailable, .unreadable, .oversized };
+        for (causes) |cause| {
+            // A mod's skill names its mod, so the place is a second allocation before the detail.
+            const places = [_]struct { []const u8, skill_runtime.SkillSource }{
+                .{ "/h/.fx/skills/bad", .global_fx },
+                .{ "/h/.fx/mods/.store/glm-0123456789abcdef/skills/bad", .mod },
+            };
+            for (places) |place| {
+                try appendSkillDiagnosticCheck(&checks, alloc, .{ .path = place[0], .source = place[1], .scope = scope, .cause = cause });
+                count += 1;
+            }
+        }
+    }
+    try std.testing.expectEqual(count, checks.items.len);
+    try std.testing.expectEqualStrings("fix access to that folder", checks.items[0].fix.?);
+    try std.testing.expectEqualStrings("use one safe name and a short description in its frontmatter", checks.items[8].fix.?);
+    try std.testing.expectEqualStrings("shorten its name and description", checks.items[14].fix.?);
+    try std.testing.expectEqualStrings("mod glm: /h/.fx/mods/.store/glm-0123456789abcdef/skills/bad could not be read, so some skills may be missing", checks.items[1].detail);
+}
+
+test "the skill checks that run out of memory at any allocation leak nothing, whatever the diagnostic" {
+    try std.testing.checkAllAllocationFailures(checks_oom_allocator, checkEverySkillDiagnostic, .{});
+}
+
+fn checkEveryModClash(alloc: Allocator) !void {
+    var checks: std.ArrayList(Check) = .empty;
+    defer releaseChecks(alloc, &checks);
+    var alpha = "alpha".*;
+    var beta = "beta".*;
+    var mods = [_][]u8{ &alpha, &beta };
+    appendModClashCheck(&checks, alloc, "profiles", "profile", "dev", &mods, "disable or remove one of those mods, or define the profile in ~/.fx/agents") catch |err| return outOfMemory(err);
+    appendModClashCheck(&checks, alloc, "themes", "theme", "dusk", &mods, "disable or remove one of those mods, or place the theme in ~/.fx/themes") catch |err| return outOfMemory(err);
+    appendModClashCheck(&checks, alloc, "mcp", "MCP server", "web", mods[0..1], "disable or remove one of those mods, or define the server in ~/.fx/mcp.json") catch |err| return outOfMemory(err);
+    try std.testing.expectEqual(@as(usize, 3), checks.items.len);
+    try std.testing.expectEqualStrings("profile 'dev' is defined by multiple mods (alpha, beta), so neither loads", checks.items[0].detail);
+    try std.testing.expectEqualStrings("disable or remove one of those mods, or place the theme in ~/.fx/themes", checks.items[1].fix.?);
+    try std.testing.expectEqualStrings("MCP server 'web' is defined by multiple mods (alpha), so neither loads", checks.items[2].detail);
+}
+
+test "the mod clash checks that run out of memory at any allocation leak nothing, whatever the kind" {
+    try std.testing.checkAllAllocationFailures(checks_oom_allocator, checkEveryModClash, .{});
+}
+
+fn checkEveryMcpIssue(alloc: Allocator) !void {
+    var checks: std.ArrayList(Check) = .empty;
+    defer releaseChecks(alloc, &checks);
+    var plain = ".mcp.json server 'odd' was skipped: its \"type\" isn't valid.".*;
+    var profile = "~/.fx/mcp.json server 'odd' was skipped: invalid_json.".*;
+    var in_mod = "~/.fx/mods/alpha/mod.json server 'web' was skipped: fx won't send its Authorization header.".*;
+    var mod_name = "alpha".*;
+    const issues = [_]mcp_health.ConfigurationIssue{
+        .{ .message = &plain },
+        .{ .message = &profile, .profile = true },
+        .{ .message = &in_mod, .profile = true, .mod_name = &mod_name },
+    };
+    try appendMcpIssueChecks(&checks, alloc, &issues);
+    try std.testing.expectEqual(issues.len, checks.items.len);
+    try std.testing.expectEqualStrings(&in_mod, checks.items[2].detail);
+    try std.testing.expectEqualStrings("fix .mcp.json, then run fx doctor again", checks.items[0].fix.?);
+    try std.testing.expectEqualStrings("fix ~/.fx/mods/alpha/mod.json, then run fx doctor again", checks.items[2].fix.?);
+}
+
+test "the MCP issue checks that run out of memory at any allocation leak nothing, for a mod or not" {
+    try std.testing.checkAllAllocationFailures(checks_oom_allocator, checkEveryMcpIssue, .{});
 }
 
 fn checkBadEnv(alloc: Allocator, default_steps: usize) !void {

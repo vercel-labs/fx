@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
-import { logLines, onlySessionId, savedSession, savedText, savedToolCallIds, sessionDir } from "./saved-sessions";
+import { logLines, onlySessionId, parseCompleteJsonlLines, savedSession, savedText, savedToolCallIds, sessionDir } from "./saved-sessions";
 import { bearer, rotateFxLogin, startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
 
 // The shared tmux helper imports eval helpers; do not load repository dotenv files.
@@ -71,17 +71,13 @@ function shellQuote(value: string): string {
 
 /// A session log's conversation: what a close or a reopen leaves as it was,
 /// since the store adds only its own `closed` and `snapshot` lines then.
-function conversationLines(text: string): string[] {
-  return text.split("\n").filter(Boolean).filter((line) => !["closed", "snapshot"].includes(JSON.parse(line).kind));
+function conversationLines(text: string) {
+  return parseCompleteJsonlLines<{ kind?: string }>(text).filter((line) => !["closed", "snapshot"].includes(line.kind ?? ""));
 }
 
 /// The compactions a session log holds.
 function checkpoints(bytes: Buffer): number {
-  const text = bytes.toString();
-  const lastNewline = text.lastIndexOf("\n");
-  if (lastNewline < 0) return 0;
-  return text.slice(0, lastNewline).split("\n").filter(Boolean)
-    .map((line) => JSON.parse(line)).filter((line) => line.kind === "compacted").length;
+  return parseCompleteJsonlLines<{ kind?: string }>(bytes.toString()).filter((line) => line.kind === "compacted").length;
 }
 
 test("FXC-2052: checkpoints ignores a half-written last JSONL line", () => {
@@ -145,7 +141,12 @@ async function fixture(trigger: Trigger, outcome: Outcome = "success", longResum
     const seedRead = `seed-read-${ordinary + 1}`;
     if (phase === "seed" && !raw.includes(`"${seedRead}"`)) return fakeGatewayToolCall(seedRead, "read_file", { path: "seed-notes.txt" });
     ordinary++;
-    if (phase === "seed") return fakeGatewayFinalText(seedReply(ordinary));
+    // No usage: the resumed fx scales its size estimates by the last usage
+    // the session saved, and 3 input tokens would hide the seed's size.
+    if (phase === "seed") return fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: seedReply(ordinary) },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+    ]);
     if (phase === "attempt") {
       if (trigger === "overflow" && !overflowSent) {
         overflowSent = true;
@@ -822,8 +823,8 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
         }
         await terminal.waitForPane((pane) => hasEmptyComposer(pane) &&
           !/Compaction cancelled|Compacting|Thinking/.test(pane), 5000);
-        const interruptions = () => f.savedEvents().trim().split("\n")
-          .map((line) => JSON.parse(line)).filter((line) => line.kind === "item" && line.type === "interruption");
+        const interruptions = () => parseCompleteJsonlLines<{ kind?: string; type?: string; data: { reason?: string; cancellation_origin?: string } }>(f.savedEvents())
+          .filter((line) => line.kind === "item" && line.type === "interruption");
         await until(() => interruptions().length === 1, "durable cancellation", 5000);
         expect(interruptions()[0].data.reason).toBe("cancelled");
         // An ordinary cancellation leaves its origin out, which reads as "turn".
@@ -1052,9 +1053,13 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
       expect(source).toContain(`[Turn in progress]\n[User, this message stays in the conversation after the summary]\n${task}`);
 
       const log = join(sessionDir(home, onlySessionId(home)), "log.jsonl");
-      await until(() => readFileSync(log, "utf8").includes("\"turn_committed\""), "saved turn", 10_000);
-      const handoff = readFileSync(log, "utf8").trim().split("\n")
-        .map((line) => JSON.parse(line)).find((line) => line.kind === "compacted")?.data.summary ?? "";
+      await until(
+        () => parseCompleteJsonlLines<{ kind?: string }>(readFileSync(log, "utf8")).some((line) => line.kind === "turn_committed"),
+        "saved turn",
+        10_000,
+      );
+      const handoff = parseCompleteJsonlLines<{ kind?: string; data?: { summary?: string } }>(readFileSync(log, "utf8"))
+        .find((line) => line.kind === "compacted")?.data?.summary ?? "";
       expect(handoff.startsWith("fx-compactor-v1\n")).toBe(true);
       const state = JSON.parse(handoff.slice("fx-compactor-v1\n".length));
       // Only the turn in progress was compacted; its steering is kept exactly.

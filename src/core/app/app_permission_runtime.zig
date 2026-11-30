@@ -91,12 +91,12 @@ pub fn Runtime(comptime App: type) type {
         /// approvals on the instance. Test apps without instances keep
         /// them on the engine.
         const per_instance = own_mode_supported and
-            @hasField(AppAgent, "session_grants") and @hasField(AppAgent, "role");
+            agents.hasAgentField(App, "session_grants") and agents.hasAgentField(App, "role");
 
         /// Whether `agent` is a subagent, whose permission mode is its own.
         fn isSubagent(app: anytype, agent: anytype) bool {
             if (comptime !own_mode_supported) return false;
-            if (comptime @hasField(AppAgent, "role")) return agent.role == .subagent;
+            if (comptime agents.hasAgentField(App, "role")) return agent.role == .subagent;
             return agent != &app.main_agent;
         }
 
@@ -131,6 +131,14 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(@TypeOf(app.permission_state), "authority_mutex")) {
                 app.permission_state.authority_mutex.unlock(io_mod.getIo());
             }
+        }
+
+        /// Takes the authority lock only when it is free, and says whether it did.
+        fn tryLockAuthority(app: anytype) bool {
+            if (comptime @hasField(@TypeOf(app.permission_state), "authority_mutex")) {
+                return app.permission_state.authority_mutex.tryLock();
+            }
+            return true;
         }
 
         /// The permission mode of the agent on screen, for main-loop screen
@@ -184,6 +192,15 @@ pub fn Runtime(comptime App: type) type {
             lockAuthority(app);
             defer unlockAuthority(app);
             return types.dupePermissionGrantSlice(alloc, grantsLocked(app, agent));
+        }
+
+        /// As `copyGrants`, but never waits: null while another thread holds the
+        /// authority lock, so a crash report can say so instead of blocking
+        /// (`RULES.md` R2.3).
+        pub fn tryCopyGrants(app: anytype, agent: anytype, alloc: std.mem.Allocator) !?[]types.PermissionGrant {
+            if (!tryLockAuthority(app)) return null;
+            defer unlockAuthority(app);
+            return try types.dupePermissionGrantSlice(alloc, grantsLocked(app, agent));
         }
 
         /// `own`, a turn's list of approvals, followed by a copy of `agent`'s

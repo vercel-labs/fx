@@ -221,6 +221,10 @@ function startAuthFixture(
     registrationMethodJson?: string;
     /** The raw JSON text of `token_type` in the answers that carry tokens, such as `"Be\u0061rer"`; `null` leaves it out. */
     tokenTypeJson?: string | null;
+    /** The raw JSON text of the authorization server's `code_challenge_methods_supported`, such as `["S\\u0032\\u0035\\u0036"]`. */
+    pkceMethodsJson?: string;
+    /** The raw JSON text of the authorization server's `scopes_supported`, such as `["tools.read","offline\\u005faccess"]`. */
+    scopesSupportedJson?: string;
     /** The authorization server publishes no metadata, so a sign-in can't find where to go. */
     omitAuthorizationMetadata?: boolean;
     /** With `registration`, the registration endpoint refuses every client. */
@@ -296,6 +300,7 @@ function startAuthFixture(
   let protectedToolCalls = 0;
   let expectedChallenge = "";
   let expectedScope = "tools.read offline_access";
+  let requestedScope: string | null = null;
 
   // The answer that carries tokens; `tokenTypeJson` writes its `token_type` as raw text, which
   // JSON.stringify can't, since it never escapes a letter.
@@ -412,6 +417,17 @@ function startAuthFixture(
           authorization_response_iss_parameter_supported: true,
           ...(options.registration ? { registration_endpoint: `${origin}/register` } : {}),
         };
+        if (options.pkceMethodsJson !== undefined || options.scopesSupportedJson !== undefined) {
+          // Raw text, which JSON.stringify can't write for an escape, since it never escapes a letter.
+          let text = JSON.stringify(metadata);
+          if (options.pkceMethodsJson !== undefined) {
+            text = text.replace('"code_challenge_methods_supported":["S256"]', `"code_challenge_methods_supported":${options.pkceMethodsJson}`);
+          }
+          if (options.scopesSupportedJson !== undefined) {
+            text = text.replace('"scopes_supported":["tools.read","tools.call","offline_access"]', `"scopes_supported":${options.scopesSupportedJson}`);
+          }
+          return new Response(text, { headers: { "content-type": "application/json" } });
+        }
         if (options.authorizationMetadataContentType) {
           return new Response(JSON.stringify(metadata), {
             headers: {
@@ -427,6 +443,7 @@ function startAuthFixture(
         expect(url.searchParams.get("code_challenge_method")).toBe("S256");
         expectedChallenge = url.searchParams.get("code_challenge") ?? "";
         expectedScope = url.searchParams.get("scope") ?? "";
+        requestedScope = expectedScope;
         const redirect = new URL(url.searchParams.get("redirect_uri")!);
         redirect.searchParams.set("code", "fixture-code");
         redirect.searchParams.set(
@@ -571,6 +588,10 @@ function startAuthFixture(
     },
     get registrations() {
       return registrations;
+    },
+    /** The `scope` of the last authorization request, or null before one. */
+    get requestedScope() {
+      return requestedScope;
     },
     get refreshes() {
       return refreshes;
@@ -1382,6 +1403,18 @@ describe("MCP login", () => {
     expect(login.stderr).not.toContain("\u001b");
   }, 60_000);
 
+  // The description is the server's own text and is not checked for control bytes where it is read; the sign-in's
+  // words escape it where they are printed.
+  test("fx mcp login prints a control byte in the error description escaped, never raw", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { codeExchangeAnswer: { status: 400, body: '{"error":"invalid_grant","error_description":"bad\\u001b[31m and \\u007f and \\u0007"}' } });
+    const root = createRoot(auth);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.code).toBe(1);
+    for (const raw of ["\u001b", "\u007f", "\u0007"]) expect(login.stderr).not.toContain(raw);
+    expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (invalid_grant: bad\\x1b[31m and \\x7f and \\x07).\n");
+  }, 60_000);
+
   for (const [what, status, body] of [
     ["invalid_grant at 400", 400, '{"error":"invalid_\\u0067rant"}'],
     ["Slack's invalid_refresh_token at 200", 200, '{"ok":false,"error":"invalid_refresh_t\\u006fken"}'],
@@ -1422,6 +1455,51 @@ describe("MCP login", () => {
     expect(login.stdout).toContain("Signed in to fixture.");
     expect(auth.registrations).toBe(1);
   }, 60_000);
+
+  // A list in the authorization server's metadata may write an entry with a JSON escape too.
+  test("fx mcp login signs in when the server writes S256 with escapes", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { pkceMethodsJson: '["plain","S\\u0032\\u0035\\u0036"]' });
+    const root = createRoot(auth);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.stderr).toBe("");
+    expectExit0(login);
+    expect(login.stdout).toContain("Signed in to fixture.");
+    expect(auth.tokenExchanges).toBe(1);
+  }, 60_000);
+
+  for (const [what, methods] of [
+    ["only plain, spelled with an escape", '["pl\\u0061in"]'],
+    ["an escape that spells another method", '["S\\u0032\\u0035\\u0037"]'],
+    ["an escape that is not valid", '["S\\u00zz56"]'],
+  ] as const) {
+    test(`fx mcp login refuses a server whose code_challenge_methods_supported lists ${what}`, async () => {
+      upstream = startModernMcpHttpFixture("json");
+      auth = startAuthFixture(upstream.url, { pkceMethodsJson: methods });
+      const root = createRoot(auth);
+      const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+      expect(login.code).toBe(1);
+      expect(login.stdout).not.toContain("Signed in");
+      expect(auth.authorizationRequests).toBe(0);
+      expect(await statusOf(root)).not.toBe("saved_login");
+    }, 60_000);
+  }
+
+  for (const [when, scopes, asks] of [
+    ["when the server lists it with an escape", '["tools.read","tools.call","offline\\u005faccess"]', true],
+    ["when the server lists it plain", '["tools.read","tools.call","offline_access"]', true],
+    ["when the server does not list it", '["tools.read","tools.call"]', false],
+    ["when the server lists only another word, spelled with an escape", '["tools.read","offline\\u005faccess\\u0021"]', false],
+  ] as const) {
+    test(`fx mcp login ${asks ? "asks" : "does not ask"} for offline_access ${when}`, async () => {
+      upstream = startModernMcpHttpFixture("json");
+      auth = startAuthFixture(upstream.url, { scopesSupportedJson: scopes });
+      const root = createRoot(auth);
+      const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+      expectExit0(login);
+      expect(auth.requestedScope?.split(" ").includes("offline_access")).toBe(asks);
+    }, 60_000);
+  }
 
   // An access_token that is not a string is said not to be one; only a missing one is said to be missing.
   for (const [what, body, words] of [
@@ -4098,6 +4176,45 @@ describe("MCP login", () => {
     const call = sent.find((request) => request.body.includes('"tools/call"'));
     expect(call?.authorization).toBe(`Bearer ${ACCESS_REFRESHED}`);
     expect(auth.protectedToolCalls).toBe(1);
+  }, 60_000);
+
+  // The saved skew_ms is any i64 the file holds. Added to the clock with a plain +,
+  // the largest one aborted fx with "integer overflow" before its first request.
+  // JSON.stringify can't write 2^63 - 1, so the test puts the saved text in itself.
+  const showWithSavedSkew = async (skew: string) => {
+    upstream = startModernMcpHttpFixture("json");
+    const fixture = (auth = startAuthFixture(upstream.url));
+    const root = createRoot(fixture);
+    const store = seedV2Credential(root, fixture, { expires_at_ms: Date.now() + 3_600_000, skew_ms: 1 });
+    const text = readFileSync(store, "utf8");
+    expect(text).toContain('\\"skew_ms\\":1,');
+    writeFileSync(store, text.replace('\\"skew_ms\\":1,', `\\"skew_ms\\":${skew},`));
+    const show = await runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    return { show, store, fixture, mcpRequests: fixture.requests.filter((request) => request.path === "/mcp") };
+  };
+
+  test("a saved login whose skew_ms is the largest i64 doesn't abort fx; it is renewed before the first request", async () => {
+    const { show, store, fixture, mcpRequests } = await showWithSavedSkew("9223372036854775807");
+    expect(show.signal).toBeNull();
+    expect(show.stderr).not.toContain("integer overflow");
+    expect(show.code).toBe(0);
+    expect(JSON.parse(show.stdout).status).toBe("ready");
+    // Its expiry is an hour away, but a skew that large reaches it: due for renewal.
+    expect(fixture.refreshes).toBe(1);
+    expect(mcpRequests[0]?.authorization).toBe(`Bearer ${ACCESS_REFRESHED}`);
+    expect(readFileSync(store, "utf8")).toContain(REFRESH_ROTATED);
+  }, 60_000);
+
+  test("a saved login whose skew_ms is the smallest i64 doesn't abort fx; its token is used until it expires", async () => {
+    const { show, store, fixture, mcpRequests } = await showWithSavedSkew("-9223372036854775808");
+    expect(show.signal).toBeNull();
+    expect(show.stderr).not.toContain("integer overflow");
+    expect(show.code).toBe(0);
+    expect(JSON.parse(show.stdout).status).toBe("ready");
+    // A negative skew is no window before the expiry, which is an hour away.
+    expect(fixture.refreshes).toBe(0);
+    expect(mcpRequests[0]?.authorization).toBe(`Bearer ${ACCESS_INITIAL}`);
+    expect(readFileSync(store, "utf8")).toContain(REFRESH_INITIAL);
   }, 60_000);
 
   // Before, a shell that started before another terminal signed in logged out

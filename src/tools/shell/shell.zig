@@ -13,6 +13,7 @@ const quiet_notice = @import("../../core/execution/quiet_notice.zig");
 const mcp_call_bridge = @import("../../core/mcp_host/mcp_call_bridge.zig");
 const mcp_call_capability = @import("../../core/tooling/mcp_call_capability.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const testing_threads = @import("../../core/shared/testing_threads.zig");
 const self_exe = @import("../../core/shared/self_exe.zig");
 const mem_utils = @import("../../core/shared/mem_utils.zig");
 const pathing = @import("../../core/workspace/pathing.zig");
@@ -303,6 +304,7 @@ pub fn decode(
     if (try decode_input(ctx, args_json)) |input| return .{ .input = input };
     return .{ .failure = try requestCorrectionFor(
         ctx.allocator,
+        ctx.scratch_allocator,
         args_json,
         ctx.session_child_capability != null,
         runnerFieldOn(ctx),
@@ -456,11 +458,19 @@ fn effective_interact_yield_time(has_input: bool, requested_ms: u32) u32 {
 
 // Advisory only: none of these values enters the executable decode path.
 fn request_correction(alloc: Allocator, args_json: []const u8, supports_tty: bool) Allocator.Error![]u8 {
-    return requestCorrectionFor(alloc, args_json, supports_tty, false);
+    return requestCorrectionFor(alloc, alloc, args_json, supports_tty, false);
 }
 
-fn requestCorrectionFor(alloc: Allocator, args_json: []const u8, supports_tty: bool, runner_field: bool) Allocator.Error![]u8 {
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
+/// The caller owns the returned correction, allocated in `alloc`. The parse
+/// and the suggested retry are built in `scratch_alloc` and freed on return.
+fn requestCorrectionFor(
+    alloc: Allocator,
+    scratch_alloc: Allocator,
+    args_json: []const u8,
+    supports_tty: bool,
+    runner_field: bool,
+) Allocator.Error![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(scratch_alloc);
     defer mem_utils.deinit_arena(arena_state);
     const arena = arena_state.allocator();
     if (args_json.len > 16 * 1024) {
@@ -5273,6 +5283,116 @@ test "registered shell empty observation waits through one managed execution" {
     try std.testing.expect(replay == .available);
 }
 
+test "a shell correction parses in the scratch allocator and leaves only its text in the turn" {
+    var args: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer args.deinit();
+    try args.writer.writeAll("{\"action\":\"run\",\"bogus\":1,\"command\":\"");
+    for (0..12 * 1024 / "echo a\\n".len) |_| try args.writer.writeAll("echo a\\n");
+    try args.writer.writeAll("\"}");
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const correction = try requestCorrectionFor(turn.allocator(), std.testing.allocator, args.written(), false, false);
+    try std.testing.expect(std.mem.find(u8, correction, "bogus is not accepted for run.") != null);
+    try std.testing.expect(std.mem.find(u8, correction, "retry_with") == null);
+    // The parse of the 12 KiB command went back when the correction was made.
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
+test "shell validate checks a run in the scratch allocator and leaves the turn untouched" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const decoded = try decode(.{ .allocator = std.testing.allocator }, "{\"action\":\"run\",\"command\":\"printf done\",\"cwd\":\"/tmp\",\"profile\":\"clean\"}");
+    const input = decoded.input;
+    defer input.deinit(std.testing.allocator);
+    var scratch: testing_allocator.Counting = .{};
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const refusal = try validate(.{
+        .allocator = turn.allocator(),
+        .scratch_allocator = scratch.allocator(),
+        .workspace_root = "/tmp",
+    }, input);
+    try std.testing.expectEqual(@as(?[]u8, null), refusal);
+    try std.testing.expectEqual(@as(usize, 0), turn.requested_bytes);
+    try std.testing.expect(scratch.requested_bytes > 0);
+}
+
+/// The text of `result`, which must be a success. Any other result fails the
+/// test and shows what came back, instead of a union access that aborts the
+/// whole test binary.
+fn expectSuccessText(result: tool_dispatch.ToolResult) ![]const u8 {
+    switch (result) {
+        .success => |text| return text,
+        .failure => |text| std.debug.print("expected a success, got the failure: {s}\n", .{text}),
+        .rich => |rich| std.debug.print("expected a success, got a rich result: {s}\n", .{rich.text}),
+    }
+    return error.TestExpectedSuccess;
+}
+
+test "a shell run that goes on in the background keeps only its result in the turn" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    // The command runs through the installed fx binary (`self_exe.pathForReexec`).
+    try self_exe.requireInstalledForTest();
+    const alloc = std.testing.allocator;
+    var runtime = managed_execution.Runtime.init(alloc);
+    defer runtime.deinit();
+    var environment_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer environment_arena_state.deinit();
+    const environment = try commandEnvironment(environment_arena_state.allocator(), .{ .allocator = alloc, .workspace_root = "/tmp" }, .clean);
+    const command = "sleep 1; printf done";
+    const authority = command_admission.CommandExecutionAuthority{ .shell_allowed = .{
+        .fingerprint = .init(.{
+            .command = command,
+            .resolved_cwd = "/tmp",
+            .target_os = builtin.target.os.tag,
+            .environment = environment,
+        }),
+        .source = .yolo,
+    } };
+    const decoded = try decode(.{ .allocator = alloc }, "{\"action\":\"run\",\"command\":\"" ++ command ++ "\",\"cwd\":\"/tmp\",\"profile\":\"clean\",\"yield_time_ms\":0}");
+    const input = decoded.input;
+    defer input.deinit(alloc);
+
+    var scratch: testing_allocator.Counting = .{};
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const started = try call(.{
+        .allocator = turn.allocator(),
+        .scratch_allocator = scratch.allocator(),
+        .workspace_root = "/tmp",
+        .tool_call_id = "background-run",
+        .managed_executions = &runtime,
+        .execution_authority = .{ .run_command = authority },
+        .max_command_output_bytes = 4096,
+    }, input);
+    const body = try expectSuccessText(started);
+    try std.testing.expect(std.mem.find(u8, body, "\"state\":\"running\"") != null);
+    // The working folder, environment, and placement are built in the
+    // scratch; the turn keeps the result, well under 1 KiB.
+    try std.testing.expect(scratch.requested_bytes > 0);
+    try std.testing.expect(turn.requested_bytes < 1024);
+
+    // The command goes on after its call's scratch is gone, and its output
+    // still comes back whole.
+    var started_json = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer started_json.deinit();
+    const session_id = started_json.value.object.get("session_id").?.string;
+    const interact_arguments = try alloc.print("{{\"action\":\"interact\",\"session_id\":\"{s}\",\"yield_time_ms\":5000}}", .{session_id});
+    defer alloc.free(interact_arguments);
+    const interact = (try decode(.{ .allocator = alloc }, interact_arguments)).input;
+    defer interact.deinit(alloc);
+    const waited = try call(.{
+        .allocator = alloc,
+        .workspace_root = "/tmp",
+        .tool_call_id = "background-wait",
+        .managed_executions = &runtime,
+        .max_command_output_bytes = 4096,
+    }, interact);
+    defer waited.deinit(alloc);
+    const waited_body = try expectSuccessText(waited);
+    try std.testing.expect(std.mem.find(u8, waited_body, "\"state\":\"completed\"") != null);
+    try std.testing.expect(std.mem.find(u8, waited_body, "done") != null);
+}
+
 /// The setup the steering cancel tests share: the managed runtime, the
 /// shell tool, a clean command environment, and a steering wait that never
 /// ends, as when the user types while a command runs.
@@ -6005,7 +6125,7 @@ fn expectIndexedOutcome(result: SecondCall) !void {
     try std.testing.expectEqual(terminal_managed_observer.SyncOutcome.indexed, try result.outcome);
 }
 
-fn caseBeforeResidentRegistered(mode: StartMode) !void {
+fn caseBeforeResidentRegistered(mode: StartMode, starter: *testing_threads.Starter) !void {
     if (comptime builtin.target.os.tag == .wasi) return;
     var t: TtySteeringCancelTest = undefined;
     try t.init();
@@ -6015,14 +6135,21 @@ fn caseBeforeResidentRegistered(mode: StartMode) !void {
     defer StartGate.disarm();
     var start = StartCall{ .t = &t, .command = idle_command, .yield_ms = mode.yield_ms, .steered = mode.steered };
     defer start.deinit();
-    const start_thread = try std.Thread.spawn(.{}, StartCall.run, .{&start});
+    const start_thread = try starter.spawn(StartCall.run, .{&start});
     defer start_thread.join();
+    // A failed wait or second spawn must release the start before its join, and
+    // a steered case must put the yield flag back first, or the start waits out
+    // its steer yield.
+    errdefer {
+        if (mode.steered) t.yield_flag.store(true, .release);
+        StartGate.releaseAll();
+    }
     try StartGate.waitFor(&StartGate.held);
 
     // The record is on disk and the start waits before it registers its
     // resident. The second caller either finishes or holds a copy.
     var sync = SyncCall{ .t = &t, .named_id = unknown_terminal_id };
-    const sync_thread = try std.Thread.spawn(.{}, SyncCall.run, .{&sync});
+    const sync_thread = try starter.spawn(SyncCall.run, .{&sync});
     defer sync_thread.join();
     defer StartGate.releaseAll();
     try StartGate.waitFor(&StartGate.progress);
@@ -6184,11 +6311,25 @@ fn caseWideWindow(mode: StartMode) !void {
 }
 
 test "start in flight: a sync before the resident is registered opens no copy and the start survives" {
-    try caseBeforeResidentRegistered(plain_mode);
+    var starter: testing_threads.Starter = .{};
+    try caseBeforeResidentRegistered(plain_mode, &starter);
 }
 
 test "start in flight, steered: a sync before the resident is registered opens no copy and the start survives" {
-    try caseBeforeResidentRegistered(steered_mode);
+    var starter: testing_threads.Starter = .{};
+    try caseBeforeResidentRegistered(steered_mode, &starter);
+}
+
+test "a start in flight, plain or steered, joins inside the gate's wait when the sync cannot start" {
+    // The start waits out its steer yield unless the failed sync puts the yield
+    // flag back, so both modes must end inside the gate's own bounded wait.
+    for ([_]StartMode{ plain_mode, steered_mode }) |mode| {
+        var starter: testing_threads.Starter = .{ .fail_at = 1 };
+        const began = io_mod.milliTimestamp();
+        try std.testing.expectError(error.SystemResources, caseBeforeResidentRegistered(mode, &starter));
+        const elapsed_ms = io_mod.milliTimestamp() - began;
+        try std.testing.expect(elapsed_ms < StartGate.max_wait_ms);
+    }
 }
 
 test "start in flight: a sync before the slot is reserved finds nothing to inspect and succeeds" {

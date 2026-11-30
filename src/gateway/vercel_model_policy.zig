@@ -57,18 +57,12 @@ pub fn providerCompaction(model: []const u8) ?ProviderCompaction {
 }
 
 /// A reply `model` wrote keeps its reasoning only after the exact messages it
-/// was written after: the models whose provider writes compaction blocks.
-/// Hosts without provider compaction ask this too, so fx's own summary keeps
-/// no such reply after it.
-pub fn bindsReasoning(model: []const u8) bool {
-    return providerCompaction(model) != null;
-}
-
-/// `bindsReasoning` for a model id that a route other than the Gateway names
-/// its own way: with or without the `anthropic/` or `openai/` prefix, and in
-/// Anthropic's own `claude-opus-4-6` form, with a date after it or not. Codex
-/// and custom connections ask this, so fx's own summary keeps none of their
-/// bound replies after it.
+/// was written after: Claude 4.6 and later and GPT-6 and later, whose
+/// provider writes compaction blocks. A session can hold replies that any
+/// route wrote, so every route's stream asks this for every form a route
+/// names a model in: with or without the `anthropic/` or `openai/` prefix,
+/// and in Anthropic's own `claude-opus-4-6` form, with a date or another
+/// suffix after it or not. fx's own summary keeps no such reply after it.
 pub fn bindsReasoningAnyForm(model: []const u8) bool {
     const bare = withoutVendor(model);
     if (std.mem.startsWith(u8, bare, "claude-")) {
@@ -82,33 +76,61 @@ pub fn bindsReasoningAnyForm(model: []const u8) bool {
     return false;
 }
 
+/// `model` without the vendor prefix of its own family: "anthropic/" before
+/// "claude-" and "openai/" before "gpt-". Another vendor's prefix stays, so
+/// "openai/claude-opus-4.6" names no Claude model.
 fn withoutVendor(model: []const u8) []const u8 {
-    for ([_][]const u8{ "anthropic/", "openai/" }) |prefix| {
-        if (std.mem.startsWith(u8, model, prefix)) return model[prefix.len..];
+    for ([_][2][]const u8{ .{ "anthropic/", "claude-" }, .{ "openai/", "gpt-" } }) |vendor| {
+        const prefix = vendor[0];
+        const family = vendor[1];
+        if (std.mem.startsWith(u8, model, prefix) and std.mem.startsWith(u8, model[prefix.len..], family)) return model[prefix.len..];
     }
     return model;
 }
 
-/// "opus-4-6", "opus-4.6", "sonnet-4-5-20250929" and "3-7-sonnet" read 4.6,
-/// 4.6, 4.5 and 3.7: the first part that starts with a digit is the major
-/// version, and a part of one or two digits right after it is the minor. A
-/// date after the major, as in "opus-4-20250514", is not a minor.
+/// The most digits a minor version has. A longer number after the major, as
+/// in "opus-4-20250514", is a date.
+const max_minor_digits = 2;
+
+/// "opus-4-6", "opus-4.6", "opus-4-6@20260115", "opus-4-6:thinking",
+/// "sonnet-4-5-20250929" and "3-7-sonnet" read 4.6, 4.6, 4.6, 4.6, 4.5 and
+/// 3.7: the first part that starts with a digit holds the major version, and
+/// when it is only digits, the digits that start the next part are the minor.
 fn claudeVersionAnyForm(rest: []const u8) ?ModelVersion {
     var parts = std.mem.splitScalar(u8, rest, '-');
     while (parts.next()) |part| {
         if (part.len == 0 or !std.ascii.isDigit(part[0])) continue;
-        if (std.mem.findScalar(u8, part, '.') != null) return leadingVersion(part);
+        if (leadingDigits(part) < part.len) return leadingVersion(part);
         const major = std.fmt.parseUnsigned(u32, part, 10) catch return null;
         const next = parts.peek() orelse return .{ .major = major, .minor = 0 };
-        if (next.len == 0 or next.len > 2) return .{ .major = major, .minor = 0 };
-        const minor = std.fmt.parseUnsigned(u32, next, 10) catch return .{ .major = major, .minor = 0 };
+        const minor_end = leadingDigits(next);
+        if (minor_end == 0 or minor_end > max_minor_digits) return .{ .major = major, .minor = 0 };
+        const minor = std.fmt.parseUnsigned(u32, next[0..minor_end], 10) catch return null;
         return .{ .major = major, .minor = minor };
     }
     return null;
 }
 
+/// How many ASCII digits `text` starts with.
+fn leadingDigits(text: []const u8) usize {
+    var end: usize = 0;
+    while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
+    return end;
+}
+
 const first_claude_compaction: ModelVersion = .{ .major = 4, .minor = 6 };
 const first_gpt_compaction: ModelVersion = .{ .major = 6, .minor = 0 };
+
+/// Whether `model` takes a change of reasoning effort as a message in the
+/// conversation: GPT-6 and later. A change of the request's own `reasoning`
+/// drops its whole prompt cache and its earlier reasoning, so a session keeps
+/// its first effort there and sends each later change as an update (D106).
+pub fn effortUpdates(model: []const u8) bool {
+    const version = gptVersion(model) orelse return false;
+    return version.atLeast(first_gpt_effort_updates);
+}
+
+const first_gpt_effort_updates: ModelVersion = .{ .major = 6, .minor = 0 };
 
 const ModelVersion = struct {
     major: u32,
@@ -156,10 +178,19 @@ test "Claude 4.6 and later and GPT-6 and later compact through their provider" {
     }
     for ([_][]const u8{ "anthropic/claude-haiku-4.5", "anthropic/claude-opus-4.5", "anthropic/claude-sonnet-4.5", "anthropic/claude-sonnet", "anthropic/claude-", "openai/gpt-5.6-sol", "openai/gpt-5", "openai/gpt-oss-120b", "openai/gpt-", "zai/glm-5.3", "google/gemini-4-argon", "fixture/compaction" }) |model| {
         try std.testing.expectEqual(@as(?ProviderCompaction, null), providerCompaction(model));
-        try std.testing.expect(!bindsReasoning(model));
+        try std.testing.expect(!bindsReasoningAnyForm(model));
     }
-    try std.testing.expect(bindsReasoning("anthropic/claude-opus-5.1"));
-    try std.testing.expect(bindsReasoning("openai/gpt-6.1-sol"));
+    try std.testing.expect(bindsReasoningAnyForm("anthropic/claude-opus-5.1"));
+    try std.testing.expect(bindsReasoningAnyForm("openai/gpt-6.1-sol"));
+}
+
+test "only GPT-6 and later take effort changes as messages" {
+    for ([_][]const u8{ "openai/gpt-6", "openai/gpt-6-sol", "openai/gpt-6.1-sol", "openai/gpt-6.1-terra-fast", "openai/gpt-7" }) |model| {
+        try std.testing.expect(effortUpdates(model));
+    }
+    for ([_][]const u8{ "openai/gpt-5.5", "openai/gpt-5.6-sol", "openai/gpt-5", "openai/gpt-oss-120b", "openai/gpt-", "anthropic/claude-fable-5.2", "anthropic/claude-opus-4.8", "xai/gpt-6" }) |model| {
+        try std.testing.expect(!effortUpdates(model));
+    }
 }
 
 test "a route's own model ids bind their reasoning from Claude 4.6 and GPT-6 on, in every form" {
@@ -171,8 +202,176 @@ test "a route's own model ids bind their reasoning from Claude 4.6 and GPT-6 on,
     }
     // Every Gateway id gets the same answer in either form.
     for ([_][]const u8{ "anthropic/claude-opus-4.6", "anthropic/claude-haiku-5.5", "anthropic/claude-opus-5.5-batch", "anthropic/claude-sonnet-4.5", "openai/gpt-6.1-terra-fast", "openai/gpt-5.6-sol", "openai/gpt-oss-120b", "zai/glm-5.3" }) |model| {
-        try std.testing.expectEqual(bindsReasoning(model), bindsReasoningAnyForm(model));
+        try std.testing.expectEqual(providerCompaction(model) != null, bindsReasoningAnyForm(model));
     }
+}
+
+test "a Claude id reads the version before its suffix, and a date after the major is no minor" {
+    for ([_][]const u8{
+        "claude-opus-4-6@20260115",
+        "claude-opus-4-6:thinking",
+        "claude-opus-4-6[1m]",
+        "anthropic/claude-sonnet-4-6:thinking",
+        "claude-opus-4-7-20260301:thinking",
+        "claude-opus-4.6@20260115",
+        "claude-opus-4.6:thinking",
+        "claude-opus-4.6[1m]",
+        "claude-fable-5@20261001",
+        "claude-fable-5:thinking",
+        "claude-fable-5[1m]",
+        "claude-haiku-5-5[1m]",
+        "claude-opus-4-6-20260115",
+    }) |model| {
+        try std.testing.expect(bindsReasoningAnyForm(model));
+    }
+    for ([_][]const u8{
+        "claude-opus-4-5@20251101",
+        "claude-sonnet-4-5:thinking",
+        "claude-opus-4-1[1m]",
+        "claude-opus-4.5:thinking",
+        "claude-sonnet-4@20250514",
+        "claude-opus-4-20250514",
+        "claude-opus-4-20250514:thinking",
+        "claude-opus-4-123",
+        "claude-opus-4-",
+        "claude-opus-4-:thinking",
+        "claude-opus-4-@6",
+        "",
+        "claude-opus-99999999999-6",
+        "claude-opus-4294967296.6",
+        "claude-opus-4.99999999999",
+    }) |model| {
+        try std.testing.expect(!bindsReasoningAnyForm(model));
+    }
+    // A minor of two digits is still a minor.
+    try std.testing.expect(bindsReasoningAnyForm("claude-opus-4-10"));
+    try std.testing.expect(bindsReasoningAnyForm("claude-opus-5-99999999999"));
+}
+
+test "a vendor prefix counts only before its own family" {
+    for ([_][]const u8{ "openai/claude-opus-4.6", "openai/claude-opus-4-6", "anthropic/gpt-6", "anthropic/gpt-6.1-sol", "google/claude-opus-4.6", "xai/gpt-6" }) |model| {
+        try std.testing.expect(!bindsReasoningAnyForm(model));
+    }
+    for ([_][]const u8{ "anthropic/claude-opus-4.6", "anthropic/claude-opus-4-6", "openai/gpt-6", "openai/gpt-6.1-sol" }) |model| {
+        try std.testing.expect(bindsReasoningAnyForm(model));
+    }
+}
+
+test "every Gateway id binds its reasoning exactly when its provider compacts it" {
+    // The Gateway stream answers both questions, from these two policies, so
+    // the two never disagree for a Gateway id.
+    for ([_][]const u8{
+        "anthropic/claude-opus-4.6",    "anthropic/claude-sonnet-4.6", "anthropic/claude-opus-4.8-fast",  "anthropic/claude-haiku-5.5",
+        "anthropic/claude-fable-5",     "anthropic/claude-fable-5.2",  "anthropic/claude-opus-5.5-batch", "anthropic/claude-opus-5.1",
+        "anthropic/claude-opus-4.8",    "anthropic/claude-sonnet-5.5", "anthropic/claude-haiku-4.5",      "anthropic/claude-opus-4.5",
+        "anthropic/claude-sonnet-4.5",  "anthropic/claude-sonnet",     "anthropic/claude-",               "anthropic",
+        "openai/gpt-6-sol",             "openai/gpt-6.1-sol",          "openai/gpt-6.1-terra-fast",       "openai/gpt-7",
+        "openai/gpt-5.6-sol",           "openai/gpt-5.6-luna",         "openai/gpt-5.10",                 "openai/gpt-5.5-pro",
+        "openai/gpt-5.4",               "openai/gpt-5",                "openai/gpt-5.",                   "openai/gpt-4o",
+        "openai/gpt-oss-120b",          "openai/gpt-",                 "zai/glm-5.3",                     "google/gemini-4-argon",
+        "google/gemini-3-pro",          "google/gemini-3-flash",       "xai/grok-4",                      "spacexai/grok-4.7",
+        "alibaba/qwen3.8-max",          "alibaba/qwen3.7-plus",        "moonshotai/kimi-k3",              "moonshotai/kimi-k3-fast",
+        "deepseek/deepseek-v4.1-flash", "minimax/minimax-m3",          "amazon/nova-micro",               "amazon/nova-lite",
+        "amazon/nova-pro",              "amazon/nova-2-lite",          "amazon/nova",                     "amazon/titan-embed-text-v2",
+        "bedrock/anthropic.claude",     "fixture/compaction",          "openai/gpt-6",                    "openai/gpt-5.5",
+        "xai/gpt-6",
+    }) |model| {
+        try std.testing.expectEqual(providerCompaction(model) != null, bindsReasoningAnyForm(model));
+    }
+}
+
+/// The fuzzed bytes up to their first 0 byte are a model id, and the rest
+/// give a suffix. Their letters and digits also build a Gateway id.
+fn fuzzBindsReasoning(_: void, smith: *std.testing.Smith) anyerror!void {
+    var input: [96]u8 = undefined;
+    const bytes = input[0..@intCast(smith.slice(&input))];
+    const split = std.mem.findScalar(u8, bytes, 0) orelse bytes.len;
+    const model = bytes[0..split];
+    const rest = if (split < bytes.len) bytes[split + 1 ..] else "";
+
+    var buffer: [256]u8 = undefined;
+    try expectSameAnswerWithSuffix(model, rest);
+    for ([_][2][]const u8{ .{ "claude-", "anthropic/" }, .{ "gpt-", "openai/" } }, [_][]const u8{ "openai/", "anthropic/" }) |family, other_vendor| {
+        var id_buffer: [128]u8 = undefined;
+        const id = joined(&id_buffer, &.{ family[0], model });
+        const binds = bindsReasoningAnyForm(id);
+        try expectSameAnswerWithSuffix(id, rest);
+        // The vendor prefix of the id's own family changes nothing, and the
+        // other vendor's prefix names no model that binds.
+        try std.testing.expectEqual(binds, bindsReasoningAnyForm(joined(&buffer, &.{ family[1], id })));
+        try std.testing.expect(!bindsReasoningAnyForm(joined(&buffer, &.{ other_vendor, id })));
+    }
+
+    // A Gateway id gets the answer its provider's compaction policy gives.
+    var name_buffer: [16]u8 = undefined;
+    var digit_buffer: [24]u8 = undefined;
+    var word_buffer: [16]u8 = undefined;
+    const name = kept(&name_buffer, model, std.ascii.isLower);
+    const digits = kept(&digit_buffer, model, std.ascii.isDigit);
+    const word = kept(&word_buffer, rest, std.ascii.isLower);
+    const cut = if (digits.len == 0) 0 else 1 + rest.len % digits.len;
+    const major = if (digits.len == 0) "4" else digits[0..cut];
+    const minor = digits[cut..];
+    const dot: []const u8 = if (minor.len == 0) "" else ".";
+    const dash: []const u8 = if (word.len == 0) "" else "-";
+    for ([_][]const []const u8{
+        &.{ "anthropic/claude-", if (name.len == 0) "opus" else name, "-", major, dot, minor, dash, word },
+        &.{ "openai/gpt-", major, dot, minor, dash, word },
+    }) |parts| {
+        const id = joined(&buffer, parts);
+        try std.testing.expectEqual(providerCompaction(id) != null, bindsReasoningAnyForm(id));
+    }
+}
+
+/// A suffix such as ":thinking", "[1m]" or "@20260115" names the same model.
+fn expectSameAnswerWithSuffix(model: []const u8, rest: []const u8) !void {
+    var suffix_buffer: [97]u8 = undefined;
+    var suffix_len: usize = 1;
+    for (rest) |byte| {
+        if (byte == '-') continue;
+        suffix_buffer[suffix_len] = byte;
+        suffix_len += 1;
+    }
+    var buffer: [256]u8 = undefined;
+    const binds = bindsReasoningAnyForm(model);
+    for (":[@") |start| {
+        suffix_buffer[0] = start;
+        try std.testing.expectEqual(binds, bindsReasoningAnyForm(joined(&buffer, &.{ model, suffix_buffer[0..suffix_len] })));
+    }
+}
+
+/// `parts` one after another in `buffer`, which holds them all.
+fn joined(buffer: []u8, parts: []const []const u8) []const u8 {
+    var len: usize = 0;
+    for (parts) |part| {
+        @memcpy(buffer[len..][0..part.len], part);
+        len += part.len;
+    }
+    return buffer[0..len];
+}
+
+/// The bytes of `text` that `keep` accepts, as many as `buffer` holds.
+fn kept(buffer: []u8, text: []const u8, keep: fn (u8) bool) []const u8 {
+    var len: usize = 0;
+    for (text) |byte| {
+        if (len == buffer.len) break;
+        if (!keep(byte)) continue;
+        buffer[len] = byte;
+        len += 1;
+    }
+    return buffer[0..len];
+}
+
+test "a model id binds its reasoning the same way in every form on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzBindsReasoning, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "opus-4-6\x00thinking",
+            "claude-opus-4-20250514\x00[1m]",
+            "sonnet-4.5\x00-batch",
+            "opus-4294967296-6\x00@20260115",
+        }) ++ @import("fuzz_corpus").model_reasoning_binding.*),
+    });
 }
 
 /// Whether `model` takes OpenAI's `promptCacheOptions`: GPT-5.6 and later.

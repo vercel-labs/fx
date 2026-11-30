@@ -25,6 +25,7 @@ jobs:
   check-version:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       needed: ${{ steps.check.outputs.needed }}
       publish: ${{ steps.check.outputs.publish }}
@@ -185,6 +186,7 @@ jobs:
     if: needs.check-version.outputs.needed == 'true'
     name: Build macos-x86_64
     runs-on: macos-15-intel
+    timeout-minutes: 120
     environment: apple-signing
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -338,6 +340,7 @@ jobs:
     needs: [check-version, package-linux, build-macos-x86_64, sign-macos-arm64]
     if: needs.check-version.outputs.publish == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.validate_only)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     environment: release
     permissions:
       contents: write

@@ -41,6 +41,16 @@ const result_commit = @import("result_commit.zig");
 
 const Allocator = std.mem.Allocator;
 
+/// Backs the scratch of a helper that has no `DispatchContext.scratch_allocator`,
+/// such as a presentation helper's argument parse or the startup-file check
+/// of a finished call. Its callers often hold only the turn's arena, which
+/// frees nothing until the turn ends; this one frees when the helper returns,
+/// and is thread-safe. Tests use the leak-checking allocator.
+pub const presentation_scratch_allocator: Allocator = if (@import("builtin").is_test)
+    std.testing.allocator
+else
+    std.heap.c_allocator;
+
 pub const default_ignored_list_entries = [_][]const u8{
     ".git",
     ".zig-cache",
@@ -724,12 +734,11 @@ pub fn presentationForArgs(tool: Tool, args: std.json.ObjectMap) CallPresentatio
 }
 
 pub fn toolCallPresentation(
-    alloc: Allocator,
     registry: Registry,
     call: core_types.ToolCall,
 ) ?CallPresentation {
     const tool = registry.lookup(call.name) orelse return null;
-    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    var scratch_state = std.heap.ArenaAllocator.init(presentation_scratch_allocator);
     defer scratch_state.deinit();
     const args = tool_args.parseToolArgsObject(
         scratch_state.allocator(),
@@ -739,11 +748,10 @@ pub fn toolCallPresentation(
 }
 
 pub fn toolActivityKindForCall(
-    alloc: Allocator,
     registry: Registry,
     call: core_types.ToolCall,
 ) core_types.ToolActivityKind {
-    const presentation = toolCallPresentation(alloc, registry, call) orelse
+    const presentation = toolCallPresentation(registry, call) orelse
         return unregisteredActivityKind(call.name);
     return presentation.activity_kind;
 }

@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 
 const protocolVersion = "2026-07-28";
 const wireLogPath = process.env.FX_MCP_WIRE_LOG;
@@ -99,7 +99,11 @@ let subscriptionRequestId;
 const stalledRequestIds = new Set();
 let buffer = Buffer.alloc(0);
 
-if (pidPath) writeFileSync(pidPath, String(process.pid));
+// Written whole: the test polls for the file and reads it at once.
+if (pidPath) {
+  writeFileSync(`${pidPath}.tmp`, String(process.pid));
+  renameSync(`${pidPath}.tmp`, pidPath);
+}
 // Some servers keep running after their input closes, or ignore SIGTERM.
 if (process.env.FX_MCP_IGNORE_EOF === "1") setInterval(() => {}, 1 << 30);
 if (process.env.FX_MCP_IGNORE_TERM === "1") process.on("SIGTERM", () => {});
@@ -130,6 +134,23 @@ function writeEscapedKeys(line) {
     line = line.replaceAll(`"${key}":`, `"${escaped}":`);
   }
   return line;
+}
+
+// structured_copy_line: a result whose text repeats its structuredContent as JSON with other spacing, as the MCP spec
+// asks, on one stdout line FX_MCP_LINE_BYTES long or one byte shorter, so a test can put a result right under fx's
+// line limit.
+function structuredCopyLine(id) {
+  const reply = (blob) => ({
+    jsonrpc: "2.0",
+    id,
+    result: {
+      resultType: "complete",
+      content: [{ type: "text", text: `{ "blob": "${blob}" }` }],
+      structuredContent: { blob },
+    },
+  });
+  const emptyBytes = JSON.stringify(reply("")).length;
+  return reply("q".repeat(Math.floor((Number(process.env.FX_MCP_LINE_BYTES) - emptyBytes) / 2)));
 }
 
 function send(message) {
@@ -778,6 +799,10 @@ function handle(message) {
           structuredContent: { items, nextCursor },
         },
       });
+      return;
+    }
+    if (mode === "structured_copy_line") {
+      send(structuredCopyLine(message.id));
       return;
     }
     if (mode === "wrapped_text") {

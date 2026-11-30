@@ -217,6 +217,8 @@ pub const FakeCompletion = struct {
     omit_finish: bool = false,
     usage: types.Usage = .{},
     generation_id: ?[]const u8 = null,
+    /// The model the reply names, when it names one (`config/served_model.zig`).
+    served_model: ?[]const u8 = null,
     delivery_ambiguous: bool = false,
     cancel_before_output: bool = false,
     cancel_after_chunks: bool = false,
@@ -263,6 +265,10 @@ pub const FakeGateway = struct {
     /// A continued tail means history projection ended on an assistant
     /// message. Only tests of that repair may accept it.
     allow_assistant_tail_continuation: bool = false,
+    /// A provider compaction request sends the start of the conversation,
+    /// which ends on a reply; the compaction option is what it asks for.
+    /// Only tests that answer one with a block may accept it.
+    allow_compaction_reply_tail: bool = false,
 
     pub fn init(alloc: Allocator, completions: []const FakeCompletion) FakeGateway {
         return .{ .alloc = alloc, .completions = completions };
@@ -299,7 +305,9 @@ pub const FakeGateway = struct {
         const payload = request.prepared_request_body orelse
             try builtin_gateway.buildAgentRequest(alloc, request.data());
         defer if (request.prepared_request_body == null) alloc.free(payload);
-        try expectReplyablePromptTail(alloc, payload, self.allow_assistant_tail_continuation);
+        if (!(self.allow_compaction_reply_tail and request.purpose == .compaction)) {
+            try expectReplyablePromptTail(alloc, payload, self.allow_assistant_tail_continuation);
+        }
         try self.request_bodies.append(self.alloc, try self.alloc.dupe(u8, payload));
         try self.request_models.append(self.alloc, try self.alloc.dupe(u8, request.model));
         try self.request_api_keys.append(self.alloc, try self.alloc.dupe(u8, request.credential.secret() orelse ""));
@@ -392,6 +400,7 @@ pub const FakeGateway = struct {
                 .finish_reason_raw = types.ProviderFinishRaw.init(completion.finish_reason_raw),
                 .usage = completion.usage,
                 .generation_id = completion.generation_id,
+                .served_model = completion.served_model,
             },
         } };
     }
@@ -496,6 +505,8 @@ pub const FakeAgentRuntimeDeps = struct {
     /// Notices the core pushes as session notices, such as an effort the
     /// model does not offer. The CLI shows each one as a system notice.
     session_notices: std.ArrayList([]u8) = .empty,
+    /// The topic of each session notice, in the same order.
+    session_notice_topics: std.ArrayList([]u8) = .empty,
     interactive_notices: std.ArrayList(types.SemanticNotice) = .empty,
     context_notices: std.ArrayList([]u8) = .empty,
     route_recovery_statuses: std.ArrayList(types.RouteRecoveryStatus) = .empty,
@@ -630,6 +641,11 @@ pub const FakeAgentRuntimeDeps = struct {
     continue_on_need_user: ?*std.atomic.Value(bool) = null,
     /// Presses Esc (sets the flag) when a request waits for the user.
     cancel_on_need_user: ?*std.atomic.Value(bool) = null,
+    /// Asks for a compaction when a request is sent again, as a `/compact`
+    /// the person sends while it retries does: `runFakePrompt` points
+    /// `pending_compaction` at the running agent's `compaction_requested`.
+    compact_on_retrying: bool = false,
+    pending_compaction: ?*bool = null,
     /// Closes the sign-in (sets the flag) when a request waits for one.
     sign_in_closed_on_sign_in_wait: ?*std.atomic.Value(bool) = null,
     /// Records prompts handed back to the composer.
@@ -662,6 +678,9 @@ pub const FakeAgentRuntimeDeps = struct {
     out_of_credits_choices: []const runtime_deps.OutOfCreditsChoice = &.{},
     out_of_credits_index: usize = 0,
     out_of_credits_count: usize = 0,
+    /// The Gateway model a subagent's waiting request continues on, as the
+    /// view's picker chose it; taken once. Null: the request keeps its model.
+    continue_model: ?[]const u8 = null,
     /// Answers to the daily-limit picker, in order; past the end it cancels.
     daily_limit_choices: []const runtime_deps.DailyLimitChoice = &.{},
     daily_limit_index: usize = 0,
@@ -785,6 +804,7 @@ pub const FakeAgentRuntimeDeps = struct {
         freeStringList(self.alloc, &self.assistant_sources);
         freeStringList(self.alloc, &self.system_notices);
         freeStringList(self.alloc, &self.session_notices);
+        freeStringList(self.alloc, &self.session_notice_topics);
         freeStringList(self.alloc, &self.restored_prompts);
         for (self.interactive_notices.items) |notice| types.freeSemanticNotice(self.alloc, notice);
         self.interactive_notices.deinit(self.alloc);
@@ -906,6 +926,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .push_http_error = httpError,
             .refresh_gateway_credential = refreshGatewayCredential,
             .ask_out_of_credits = askOutOfCredits,
+            .continue_selection = if (self.continue_model != null) continueSelection else null,
             .ask_daily_limit = askDailyLimit,
             .save_recovery_record = if (self.enable_recovery_record) saveRecoveryRecord else null,
             .mark_turn_yielded = if (self.enable_turn_yield_marks) markTurnYielded else null,
@@ -1157,6 +1178,13 @@ pub const FakeAgentRuntimeDeps = struct {
         const end = self.restart_hold_end.?;
         if (end == .go_on) if (self.restart_yield_flag) |flag| flag.store(false, .seq_cst);
         return end;
+    }
+
+    fn continueSelection(raw: *anyopaque, alloc: Allocator) !?runtime_deps.CurrentSelection {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        const model = self.continue_model orelse return null;
+        self.continue_model = null;
+        return .{ .provider = .gateway, .model = try alloc.dupe(u8, model) };
     }
 
     fn askOutOfCredits(raw: *anyopaque) !runtime_deps.OutOfCreditsChoice {
@@ -1978,7 +2006,7 @@ pub const FakeAgentRuntimeDeps = struct {
             },
             .assistant_rendered => |text| text,
             .assistant_restarted => |text| text,
-            .operational => |text| text,
+            .operational, .turn_failure, .saved_reply => |text| text,
         };
         try self.texts.append(self.alloc, try self.alloc.dupe(u8, text));
         if (self.cancel_on_text) |flag| {
@@ -2028,8 +2056,9 @@ pub const FakeAgentRuntimeDeps = struct {
         try self.record("system_notice:{s}", .{text});
     }
 
-    fn sessionNotice(raw: *anyopaque, text: []const u8) !void {
+    fn sessionNotice(raw: *anyopaque, topic: []const u8, text: []const u8) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        try self.session_notice_topics.append(self.alloc, try self.alloc.dupe(u8, topic));
         try self.session_notices.append(self.alloc, try self.alloc.dupe(u8, text));
     }
 
@@ -2061,6 +2090,9 @@ pub const FakeAgentRuntimeDeps = struct {
             return error.TestRouteRecoveryPublicationFailed;
         }
         try self.route_recovery_statuses.append(self.alloc, status);
+        if (status.kind == .retrying and self.compact_on_retrying) {
+            if (self.pending_compaction) |pending| pending.* = true;
+        }
         if (status.kind == .need_user) {
             if (self.continue_on_need_user) |flag| flag.store(true, .seq_cst);
             if (self.cancel_on_need_user) |flag| flag.store(true, .seq_cst);
@@ -2312,6 +2344,8 @@ pub fn runFakePromptWithLifecycle(
     var agent: runtime_agent.Agent = .{};
     defer agent.deinit(hooks.alloc);
     try agent.restoreHistory(hooks.alloc, job.history);
+    hooks.pending_compaction = &agent.compaction_requested;
+    defer hooks.pending_compaction = null;
     try runtime_orchestrator.processAgentPrompt(
         &agent,
         &deps,

@@ -112,14 +112,18 @@
 //! - `subagents`: `open`, the open subagents; `turns_retained` and
 //!   `turns_total`, the subagent turns the bounded ring holds and the ones
 //!   started this session; `registry_error`, when a host's registry could
-//!   not be read; `unmatched_subagent_ids`, the `subagent_id`s in the
-//!   tool-call window whose turn the ring no longer holds. Then a `subagent`
+//!   not be read; `registry` {`status`: `skipped`, `reason`: `crash_report`}
+//!   in a crash report, which reads no registry, so each `activity` and
+//!   `last_outcome` is `unknown`; `unmatched_subagent_ids`, the
+//!   `subagent_id`s in the tool-call window whose turn the ring no longer
+//!   holds. Then a `subagent`
 //!   per open subagent, in the order they started, and per other subagent
 //!   session with retained turns, such as a closed one: `open`, `name` (left
 //!   out for a one-off), `session_id`, the name of its folder in the session
 //!   store, `profile`, `state` (what the agent list says: `needs_approval`,
 //!   `has_question`, `needs_you`, `working`, `finished`, `failed`,
-//!   `stopped`, or `idle`),
+//!   `stopped`, or `idle`; `unavailable` in a crash report while its worker
+//!   lock was busy),
 //!   `activity` (its host's work phase: `idle`, `running`,
 //!   `awaiting_approval`, `interrupted`, `finished`, `closing`, or `unknown`
 //!   when its host's registry has no entry for it), `last_outcome`
@@ -151,8 +155,12 @@
 //!   `turns_evicted`. Then a `network_turn` per retained turn: `turn_id`,
 //!   `calls`, `errors`, `subagent_calls`, `total_ms`, `first_started_at`.
 //!   Then a `network_call` per retained call, oldest first: `at`, `model`,
-//!   `kind`, `source`, `error`, `status`, `duration_ms`, `response_bytes`,
-//!   `input_tokens`, `output_tokens`, `web_search_requests` (web search calls
+//!   `kind` (`gateway` for every model call, whatever its provider, or
+//!   `web_search` or `web_fetch_target`), `provider` (model calls only: the
+//!   provider the call went to, `gateway`, `codex`, `grok`, `google`, or a
+//!   custom connection's id), `source`, `error`, `status`, `duration_ms`,
+//!   `response_bytes`, `input_tokens`, `output_tokens`, `web_search_requests`
+//!   (web search calls
 //!   only), `stop_reason`, `provider_stop_reason`, `turn_id`, `step_id`, and
 //!   the masked `gateway_error`, `gateway_schema`, and `request_shape`. A
 //!   gateway call that got a provider result also has `generation_id` (the
@@ -256,7 +264,9 @@
 //!   `args_omitted_bytes` or `result_omitted_bytes`. A `web_fetch` call has no
 //!   arguments or result.
 //! - `permissions`: `grants`; then a `permission_grant` per grant: `tool`,
-//!   `target`.
+//!   `target` (masked). A crash report whose authority lock was busy writes
+//!   `status` (`unavailable`) and `reason` (`lock_busy`) in place of `grants`,
+//!   and no `permission_grant`.
 //! - `auto_reviews`: the auto-mode safety reviews this session. `reviews`
 //!   counts the reviews fx made or tried, `outcomes` {`clear`, `caution`,
 //!   `unavailable`, `held`, `error`} splits them, and `reused` counts the
@@ -311,7 +321,9 @@
 //! - `runtime_context`: `term`, `term_program`, `lang` (each left out when
 //!   unset), `tmux`, `cmux`, `mcp_servers`; then an `mcp_server` per server:
 //!   `name`, `state`, `transport`, `tools`, `signed_in`, `needs_login`,
-//!   `error` (masked).
+//!   `error` (masked). A crash report does not wait for fx to read the saved
+//!   MCP logins, so before it has, `signed_in` is false for every server; the
+//!   `mcp_server` problems read the statuses the same way.
 //! - `mcp_sign_ins`: `retained`, `dropped`, and `capacity`: how MCP sign-ins
 //!   ended in this process, kept in a bounded ring that drops the oldest event
 //!   and counts it. Then an `mcp_sign_in_event` per retained event, oldest
@@ -508,6 +520,16 @@ const Records = struct {
         if (value.len > 0) try self.masked(name, value);
     }
 
+    /// A tool payload masked as `maskToolText` masks it.
+    fn maskedTool(self: *Records, name: []const u8, value: []const u8) !void {
+        try self.text(name, try maskToolText(self.arena, value));
+    }
+
+    /// A masked tool payload that is left out when it is empty.
+    fn optionalMaskedTool(self: *Records, name: []const u8, value: []const u8) !void {
+        if (value.len > 0) try self.maskedTool(name, value);
+    }
+
     fn number(self: *Records, name: []const u8, value: anytype) !void {
         // Text goes through `text`, which makes it valid UTF-8.
         comptime std.debug.assert(@typeInfo(@TypeOf(value)) == .int or @typeInfo(@TypeOf(value)) == .comptime_int);
@@ -572,6 +594,7 @@ fn validUtf8(arena: std.mem.Allocator, value: []const u8) ![]const u8 {
 }
 
 pub fn formatUtc(buf: []u8, ms: i64) ![]const u8 {
+    if (ms < 0 or ms > local_time.max_timestamp_ms) return error.TimestampOutOfRange;
     const secs: u64 = @intCast(@divFloor(ms, 1000));
     const ms_part: u64 = @intCast(@mod(ms, 1000));
     const epoch_secs: std.time.epoch.EpochSeconds = .{ .secs = secs };
@@ -638,8 +661,7 @@ fn buildReport(app: anytype, fatal: ?anyerror) !BuiltTrace {
     // Only the UI loop thread writes the history; workers read copies, so this read needs no lock.
     const history = agent.session.agent.history.items;
     const permission_view = app_permission_runtime.Runtime(App).viewOf(app, agent);
-    // A copy: a subagent's worker can add approvals while the report is built.
-    const permission_grants = try app_permission_runtime.Runtime(App).copyGrants(app, agent, arena);
+    const permission_grants = try grantsForReport(app, agent, arena, fatal != null);
     // Taken once, so the failed calls and the shell record agree.
     const shell_view = try arena.create(shell_snapshot.TraceView);
     shell_view.* = shell_snapshot.processOwner().traceView();
@@ -655,7 +677,7 @@ fn buildReport(app: anytype, fatal: ?anyerror) !BuiltTrace {
     try writeCompaction(r);
     try writeInterruptedTurn(r, history);
     try writeSessionTitle(r, app);
-    try writeSubagents(r, app);
+    try writeSubagents(r, app, fatal != null);
     try writeNetwork(r);
     try writeModelCatalog(r, app);
     try writeSignIn(r);
@@ -665,7 +687,7 @@ fn buildReport(app: anytype, fatal: ?anyerror) !BuiltTrace {
     try writeGit(r, app.workspace_root, fatal != null);
     try writeSettings(r, app.workspace_root);
     try writeSkills(r, app);
-    try writeRuntimeContext(r, app);
+    try writeRuntimeContext(r, app, fatal != null);
     try writeMcpSignIns(r, app);
     try writeShell(r, shell_view, shell_resolver.configuredLoginShellInto(try arena.alloc(u8, std.Io.Dir.max_path_bytes)));
     // Prepared first: masking the transcript collects the secrets the visible rows need.
@@ -1001,7 +1023,7 @@ noinline fn writeProblems(r: *Records, app: anytype, crash_report: bool) !void {
     try writeOsErrorProblems(p);
     try writeToolProblems(p);
     try writeCompactionProblems(p);
-    try writeMcpHostProblems(p, app);
+    try writeMcpHostProblems(p, app, crash_report);
     try writeModelCatalogProblems(p);
     try writeSignInProblems(p);
     try writeOutputLimitProblems(p);
@@ -1138,11 +1160,21 @@ fn writeCompactionProblems(p: *Records) !void {
     }
 }
 
+/// The MCP servers' statuses for the report, or null with no MCP host. A
+/// crash report does not wait for the saved logins to be read, which can wait
+/// on the Keychain, so until they are read every server reads as not signed
+/// in (`RULES.md` R2.3). It reads none from an app without that read.
+fn mcpStatusesForReport(app: anytype, alloc: std.mem.Allocator, crash_report: bool) @TypeOf(app.mcpHostStatuses(alloc)) {
+    if (!crash_report) return app.mcpHostStatuses(alloc);
+    if (comptime !@hasDecl(@TypeOf(app.*), "mcpHostStatusesNow")) return null;
+    return app.mcpHostStatusesNow(alloc);
+}
+
 /// The MCP servers that need someone to act: down, retrying, missing a
 /// variable, or waiting for a login.
-fn writeMcpHostProblems(p: *Records, app: anytype) !void {
+fn writeMcpHostProblems(p: *Records, app: anytype, crash_report: bool) !void {
     if (comptime !@hasDecl(@TypeOf(app.*), "mcpHostStatuses")) return;
-    const statuses = (try app.mcpHostStatuses(p.arena)) orelse return;
+    const statuses = (try mcpStatusesForReport(app, p.arena, crash_report)) orelse return;
     for (statuses) |s| {
         const issue: McpIssue = switch (s.state) {
             .failed => .failed,
@@ -1523,7 +1555,7 @@ fn writeInterruptedTurn(r: *Records, history: []const types.HistoryTurn) !void {
     if (entry.tool_call) |call| {
         try r.text("in_flight_tool", traceToolDisplayName(call.name));
         if (call.arguments_json.len > 0) {
-            try r.masked("in_flight_args", call.arguments_json[0..text_utils.secretSafePrefixLen(call.arguments_json, tool_args_max_bytes)]);
+            try r.maskedTool("in_flight_args", call.arguments_json[0..text_utils.secretSafePrefixLen(call.arguments_json, tool_args_max_bytes)]);
             try r.number("in_flight_args_bytes", call.arguments_json.len);
         }
     }
@@ -1586,6 +1618,8 @@ const SubagentsInput = struct {
     registry: []const subagent_tool_host.Runtime.TraceChild = &.{},
     /// Set when a host's registry could not be read.
     registry_error: ?anyerror = null,
+    /// Set in a crash report, which reads no registry.
+    registry_skipped: bool = false,
     /// The retained subagent turns, oldest first.
     turns: []const diagnostics.SubagentTurn = &.{},
     turns_total: u64 = 0,
@@ -1595,27 +1629,33 @@ const SubagentsInput = struct {
 
 /// Each subagent with what the agent list and its host's registry say of
 /// it, and its newest turns, so the `subagent_id` of a tool or network call
-/// names one subagent.
-fn writeSubagents(r: *Records, app: anytype) !void {
+/// names one subagent. A crash report reads no host's registry: its locks
+/// guard a disk read that another thread can hold while the save waits
+/// (`RULES.md` R2.3).
+fn writeSubagents(r: *Records, app: anytype, crash_report: bool) !void {
     const App = @TypeOf(app.*);
     var input: SubagentsInput = .{};
     if (comptime @hasField(App, "child_agents")) {
         var rows: std.ArrayList(app_agents_runtime.TraceRow) = .empty;
-        try app_agents_runtime.Runtime(App).traceRows(app, r.arena, &rows);
+        try app_agents_runtime.Runtime(App).traceRows(app, r.arena, &rows, crash_report);
         input.rows = rows.items;
-        var hosts: std.ArrayList(*subagent_tool_host.Runtime) = .empty;
-        var registry: std.ArrayList(subagent_tool_host.Runtime.TraceChild) = .empty;
-        for (rows.items) |row| {
-            const host = row.host orelse continue;
-            if (std.mem.findScalar(*subagent_tool_host.Runtime, hosts.items, host) != null) continue;
-            try hosts.append(r.arena, host);
-            const listing = host.traceChildren(r.arena) catch |err| {
-                input.registry_error = err;
-                continue;
-            };
-            try registry.appendSlice(r.arena, listing);
+        if (crash_report) {
+            input.registry_skipped = true;
+        } else {
+            var hosts: std.ArrayList(*subagent_tool_host.Runtime) = .empty;
+            var registry: std.ArrayList(subagent_tool_host.Runtime.TraceChild) = .empty;
+            for (rows.items) |row| {
+                const host = row.host orelse continue;
+                if (std.mem.findScalar(*subagent_tool_host.Runtime, hosts.items, host) != null) continue;
+                try hosts.append(r.arena, host);
+                const listing = host.traceChildren(r.arena) catch |err| {
+                    input.registry_error = err;
+                    continue;
+                };
+                try registry.appendSlice(r.arena, listing);
+            }
+            input.registry = registry.items;
         }
-        input.registry = registry.items;
     }
     const turns = try r.arena.alloc(diagnostics.SubagentTurn, diagnostics.subagent_turn_capacity);
     input.turns = turns[0..diagnostics.snapshotSubagentTurns(turns)];
@@ -1631,6 +1671,12 @@ fn writeSubagentRecords(r: *Records, input: SubagentsInput) !void {
     try r.number("turns_retained", input.turns.len);
     try r.number("turns_total", input.turns_total);
     if (input.registry_error) |err| try r.text("registry_error", @errorName(err));
+    if (input.registry_skipped) {
+        try r.beginObject("registry");
+        try r.text("status", "skipped");
+        try r.text("reason", "crash_report");
+        try r.endObject();
+    }
     var unmatched = false;
     for (input.calls, 0..) |call, index| {
         if (call.subagent_id == 0 or findSubagentTurn(input.turns, call.subagent_id) != null) continue;
@@ -1781,6 +1827,7 @@ fn writeNetworkCallFields(r: *Records, call: *const diagnostics.NetworkCall) !vo
     try r.time("at", call.started_at_ms);
     try r.text("model", call.model());
     try r.text("kind", @tagName(call.kind));
+    try r.optionalText("provider", call.providerName());
     try r.source(call.subagent_id);
     try r.optionalText("error", call.errorName());
     if (call.status != 0) try r.number("status", call.status);
@@ -2265,11 +2312,11 @@ fn isTraceWordSeparator(byte: u8) bool {
 /// the kept bytes, `<name>_omitted_bytes` and `<name>_tail` (masked).
 fn writeKeptText(r: *Records, comptime name: []const u8, kept: *const diagnostics.KeptText) !void {
     if (kept.total_bytes == 0) return;
-    try r.masked(name, kept.head());
+    try r.maskedTool(name, kept.head());
     try r.number(name ++ "_bytes", kept.total_bytes);
     if (kept.omittedBytes() == 0) return;
     try r.number(name ++ "_omitted_bytes", kept.omittedBytes());
-    try r.optionalMasked(name ++ "_tail", kept.tail());
+    try r.optionalMaskedTool(name ++ "_tail", kept.tail());
 }
 
 /// Writes `<name>` (masked), `<name>_bytes`, and `<name>_omitted_bytes` when
@@ -2327,14 +2374,32 @@ fn firstUsefulPreviewLine(text: []const u8) []const u8 {
     return text;
 }
 
-fn writePermissions(r: *Records, grants: []const types.PermissionGrant) !void {
+/// A copy of `agent`'s session approvals for the report, since a subagent's
+/// worker can add one while the report is built. A crash report copies them
+/// only while the authority lock is free, so the save never waits on it
+/// (`RULES.md` R2.3). Null means they are unavailable.
+fn grantsForReport(app: anytype, agent: anytype, arena: std.mem.Allocator, crash_report: bool) !?[]types.PermissionGrant {
+    const Permission = app_permission_runtime.Runtime(@TypeOf(app.*));
+    if (crash_report) return Permission.tryCopyGrants(app, agent, arena);
+    return try Permission.copyGrants(app, agent, arena);
+}
+
+/// Writes the `permissions` record and a `permission_grant` per grant. Null
+/// grants, from a crash report whose authority lock was busy, are written as
+/// unavailable.
+fn writePermissions(r: *Records, grants: ?[]const types.PermissionGrant) !void {
     try r.begin("permissions");
-    try r.number("grants", grants.len);
+    const listed = grants orelse {
+        try r.text("status", "unavailable");
+        try r.text("reason", "lock_busy");
+        return r.end();
+    };
+    try r.number("grants", listed.len);
     try r.end();
-    for (grants) |grant| {
+    for (listed) |grant| {
         try r.begin("permission_grant");
         try r.text("tool", traceToolDisplayName(grant.tool_name));
-        try r.text("target", grant.target_path);
+        try r.masked("target", grant.target_path);
         try r.end();
     }
 }
@@ -2616,7 +2681,7 @@ fn writeSkillRecords(
     }
 }
 
-fn writeRuntimeContext(r: *Records, app: anytype) !void {
+fn writeRuntimeContext(r: *Records, app: anytype, crash_report: bool) !void {
     try r.begin("runtime_context");
     if (io_mod.getenv("TERM")) |value| try r.text("term", value);
     if (io_mod.getenv("TERM_PROGRAM")) |value| try r.text("term_program", value);
@@ -2627,7 +2692,7 @@ fn writeRuntimeContext(r: *Records, app: anytype) !void {
         try r.number("mcp_servers", 0);
         return r.end();
     }
-    const statuses = (try app.mcpHostStatuses(r.arena)) orelse &.{};
+    const statuses = (try mcpStatusesForReport(app, r.arena, crash_report)) orelse &.{};
     try r.number("mcp_servers", statuses.len);
     try r.end();
     for (statuses) |s| {
@@ -3238,7 +3303,7 @@ pub fn writeFile(alloc: std.mem.Allocator, contents: []const u8) ![]u8 {
     const tmp_dir = io_mod.getenv("TMPDIR") orelse "/tmp";
     const trimmed = std.mem.trimEnd(u8, tmp_dir, "/");
     const now_ms = io_mod.milliTimestamp();
-    const now_secs: i64 = @max(@divFloor(now_ms, 1000), 0);
+    const now_secs: i64 = std.math.clamp(@divFloor(now_ms, 1000), 0, @divFloor(local_time.max_timestamp_ms, 1000));
     const epoch_secs: std.time.epoch.EpochSeconds = .{ .secs = @intCast(now_secs) };
     const day_seconds = epoch_secs.getDaySeconds();
     const year_day = epoch_secs.getEpochDay().calculateYearDay();
@@ -4043,6 +4108,13 @@ test "trace time to the minute reads as a UTC clock time" {
     try std.testing.expectEqualStrings("2023-11-14 22:13 UTC", try formatUtcMinute(&buf, 1_700_000_000_123));
 }
 
+test "formatUtc refuses a time outside 1970 to 9999 instead of panicking" {
+    var buf: [40]u8 = undefined;
+    try std.testing.expectError(error.TimestampOutOfRange, formatUtc(&buf, -1));
+    try std.testing.expectError(error.TimestampOutOfRange, formatUtc(&buf, std.math.maxInt(i64)));
+    try std.testing.expectEqualStrings("9999-12-31T23:59:59.999Z", try formatUtc(&buf, local_time.max_timestamp_ms));
+}
+
 test "trace last crash record shows a crash one hour old" {
     var buf: [8192]u8 = undefined;
     const crash_at = crash_test_now_ms - 60 * 60 * 1000;
@@ -4580,6 +4652,17 @@ test "trace transcript masks a secret that a line break splits" {
             .body = "Saved key " ++ api_head ++ "\n" ++ api_tail ++ " ok",
             .visibility = .compact_and_full,
         } },
+        // A secret that starts the line after a whole one keeps its prefix.
+        .{ .raw_bytes = .{ .id = 6, .bytes = "Two keys " ++ api_head ++ "\n  Bearer LEAKADJBEARER444TOKEN ok" } },
+        .{ .raw_bytes = .{ .id = 7, .bytes = "Two keys " ++ api_head ++ "\n  API_KEY='LEAKQUOTED888PASS' ok" } },
+        .{ .raw_bytes = .{ .id = 8, .bytes = api_head ++ "\nBearer HEADPART1234567890\nLEAKCHAIN555 end" } },
+        // A code block draws a rule before each line.
+        .{ .assistant_code_block = .{ .id = 9, .block = .{
+            .language = @constCast("sh"),
+            .code = @constCast("token = " ++ api_head ++ "\n" ++ api_tail ++ "LEAKCODE\n"),
+        } } },
+        // A token longer than a kilobyte, as an OIDC token can be.
+        .{ .raw_bytes = .{ .id = 10, .bytes = "Authorization: Bearer " ++ text_utils.repeat("J", 1100) ++ "\nLEAKLONGJWT333 ok" } },
     };
     const w = try TestWriter.create();
     defer w.destroy();
@@ -4605,6 +4688,14 @@ test "trace transcript masks a secret that a line break splits" {
         try std.testing.expect(std.mem.find(u8, own, "HEADPART") == null);
     }
     try std.testing.expect(std.mem.find(u8, try testString(try trace.nth("transcript_entry", 2), "text"), "Here is my key") != null);
+    try expectNotIn(w.out.written(), "LEAK");
+    try expectNotIn(w.out.written(), "BBBB");
+    try expectNotIn(w.out.written(), "JJJJ");
+    for ([_]usize{ 5, 6 }) |index| {
+        const text = try testString(try trace.nth("transcript_entry", index), "text");
+        try std.testing.expect(std.mem.find(u8, text, "Two keys") != null);
+        try std.testing.expect(std.mem.find(u8, text, " ok") != null);
+    }
 }
 
 test "trace transcript strips escapes, drops banner lines, masks secrets, and counts empty entries" {
@@ -5644,7 +5735,7 @@ test "trace subagent records read the turn ring and the tool-call window" {
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeSubagents(&w.records, &struct {}{});
+    try writeSubagents(&w.records, &struct {}{}, false);
 
     var trace = try w.trace();
     defer trace.deinit();
@@ -6055,6 +6146,21 @@ test "trace tool payloads mask a secret that a line break splits" {
     shell.setArgs("{\"command\":\"curl -H 'Authorization: Bearer HEADPART1234567890\\nLIVEQARGS2233' x\"}");
     shell.setResult("ok");
     diagnostics.recordToolCall(shell);
+    // A secret that starts the line after a whole one keeps its prefix, and a
+    // token longer than a kilobyte is still read whole.
+    const key = "sk-ant-api03-" ++ text_utils.repeat("A", 40);
+    for ([_][]const u8{
+        "{\"command\":\"true '" ++ key ++ "\\n  Bearer LIVEQREGSECOND9999'\"}",
+        "{\"command\":\"true \\\"" ++ key ++ "\\n  API_KEY='LIVEQREGQUOTED8888'\\\"\"}",
+        "{\"command\":\"curl -H 'Authorization: Bearer " ++ text_utils.repeat("J", 1100) ++ "\\nLIVEQLONGARG' x\"}",
+        "{\"command\":\"echo ok # " ++ key ++ "\\nBearer LIVEQNOINDENT9999\\nAPI_KEY='LIVEQNOINDENT8888'\"}",
+    }, 3002..) |args, started| {
+        var call: diagnostics.ToolCallMetric = .{ .started_at_ms = @intCast(started), .duration_ms = 1, .outcome = .succeeded };
+        call.setName("shell");
+        call.setArgs(args);
+        call.setResult("ok");
+        diagnostics.recordToolCall(call);
+    }
 
     const w = try TestWriter.create();
     defer w.destroy();
@@ -6292,6 +6398,7 @@ test "trace network calls keep web search counts, stop reasons, and schema diagn
     // A call whose reply reported no cache use and streamed nothing leaves
     // the three fields out.
     try expectAbsent(first, "cache_read_tokens");
+    try expectAbsent(first, "cache_write_tokens");
     try expectAbsent(first, "first_output_ms");
     const third = try trace.nth("network_call", 2);
     try std.testing.expectEqual(@as(i64, 400), try testInt(third, "status"));
@@ -6347,6 +6454,44 @@ test "trace network names the OS error behind a call that failed as Unexpected" 
     try std.testing.expectEqualStrings("os_error", try testString(newest, "kind"));
     try std.testing.expectEqualStrings("lookup", try testString(newest, "call"));
     try std.testing.expectEqualStrings("EINVAL", try testString(try trace.nth("problem", 1), "errno_name"));
+}
+
+test "trace network calls name their provider and keep the gateway kind" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+
+    var google: diagnostics.NetworkCall = .{ .started_at_ms = 1_000, .status = 403 };
+    google.setModel("gemini-4-hydrogen");
+    google.setProvider("google");
+    diagnostics.recordNetworkCall(google);
+    var gateway: diagnostics.NetworkCall = .{ .started_at_ms = 2_000, .status = 200 };
+    gateway.setModel("zai/glm-5.2-fast");
+    gateway.setProvider("gateway");
+    diagnostics.recordNetworkCall(gateway);
+    var search: diagnostics.NetworkCall = .{ .kind = .web_search, .started_at_ms = 3_000, .status = 200 };
+    search.setModel("gateway/native-search-worker");
+    diagnostics.recordNetworkCall(search);
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeNetwork(&w.records);
+    try writeNetworkProblems(&w.records);
+    var trace = try w.trace();
+    defer trace.deinit();
+
+    const first = try trace.nth("network_call", 0);
+    try std.testing.expectEqualStrings("gateway", try testString(first, "kind"));
+    try std.testing.expectEqualStrings("google", try testString(first, "provider"));
+    const second = try trace.nth("network_call", 1);
+    try std.testing.expectEqualStrings("gateway", try testString(second, "kind"));
+    try std.testing.expectEqualStrings("gateway", try testString(second, "provider"));
+    const third = try trace.nth("network_call", 2);
+    try std.testing.expectEqualStrings("web_search", try testString(third, "kind"));
+    try expectAbsent(third, "provider");
+    // The kept failure and its problem carry the same field.
+    try std.testing.expectEqualStrings("google", try testString(try trace.one("failed_network_call"), "provider"));
+    const problem_call = try testObject(try trace.one("problem"), "call");
+    try std.testing.expectEqualStrings("google", try testString(problem_call, "provider"));
 }
 
 test "trace network keeps a failed call after later calls fill the window" {
@@ -7031,6 +7176,31 @@ test "trace last shutdown reads a report or says why it cannot" {
     try std.testing.expectEqualStrings("exit", try testString(stages[2].object, "name"));
 }
 
+test "trace failed calls and in-flight arguments mask a secret that a line break splits" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    const key = "sk-ant-api03-" ++ text_utils.repeat("A", 40);
+    recordTraceTestRun(
+        "call_split",
+        "{\"action\":\"run\",\"command\":\"echo " ++ key ++ "\\nLEAKFAILARG777\"}",
+        "FAIL_OUT " ++ key ++ "\nLEAKFAILRES666\n",
+    );
+    const history = [_]types.HistoryTurn{.{ .interrupted = .{
+        .user = .{ .text = @constCast("go") },
+        .tool_call = .{ .id = "call_2", .name = "shell", .arguments_json = "{\"command\":\"echo " ++ key ++ "\\nLEAKINFLIGHT222\"}" },
+        .completed_tool_names = &.{},
+    } }};
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeToolCalls(&w.records, &.{}, null);
+    try writeInterruptedTurn(&w.records, &history);
+    var trace = try w.trace();
+    defer trace.deinit();
+    try std.testing.expectEqual(@as(usize, 1), trace.count("failed_tool_call"));
+    try expectNotIn(w.out.written(), "LEAK");
+    try expectNotIn(w.out.written(), "AAAA");
+}
+
 test "trace interrupted turn keeps the in-flight tool and masks its arguments" {
     var args_buf: [tool_args_max_bytes + 40]u8 = @splat('x');
     const secret = "{\"command\":\"PASSWORD=abcdefghijklmnop make\",\"pad\":\"";
@@ -7081,6 +7251,9 @@ test "trace permissions and MCP servers become records with errors masked" {
         pub fn mcpHostStatuses(self: *@This(), _: std.mem.Allocator) !?[]const Status {
             return self.statuses;
         }
+        pub fn mcpHostStatusesNow(self: *@This(), _: std.mem.Allocator) !?[]const Status {
+            return self.statuses;
+        }
     };
     var stub: StubApp = .{ .statuses = &.{
         .{ .name = "ok", .state = .ready, .transport = .http, .tools = 3, .signed_in = true, .needs_login = false },
@@ -7095,8 +7268,8 @@ test "trace permissions and MCP servers become records with errors masked" {
     const w = try TestWriter.create();
     defer w.destroy();
     try writePermissions(&w.records, &grants);
-    try writeRuntimeContext(&w.records, &stub);
-    try writeMcpHostProblems(&w.records, &stub);
+    try writeRuntimeContext(&w.records, &stub, false);
+    try writeMcpHostProblems(&w.records, &stub, false);
     var trace = try w.trace();
     defer trace.deinit();
     try expectNotIn(w.out.written(), "abcdefghijklmnop");
@@ -7136,10 +7309,33 @@ test "trace permissions and MCP servers become records with errors masked" {
     var no_host: NoHost = .{};
     const bare = try TestWriter.create();
     defer bare.destroy();
-    try writeRuntimeContext(&bare.records, &no_host);
+    try writeRuntimeContext(&bare.records, &no_host, false);
     var bare_trace = try bare.trace();
     defer bare_trace.deinit();
     try std.testing.expectEqual(@as(i64, 0), try testInt(try bare_trace.one("runtime_context"), "mcp_servers"));
+}
+
+test "trace permission grants mask the secrets in an always-approved command" {
+    const bearer = "TraceGrantBearer1234567890abcdef";
+    const api_key = "sk-ant-api03-TraceGrantKey1234567890abcdef";
+    const command = "curl -H 'Authorization: Bearer " ++ bearer ++ "' -H 'x-api-key: " ++ api_key ++ "' https://example.com";
+    const grants = [_]types.PermissionGrant{
+        .{ .tool_name = @constCast("shell"), .target_path = @constCast(command), .shell_epoch = 0 },
+    };
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writePermissions(&w.records, &grants);
+    var trace = try w.trace();
+    defer trace.deinit();
+
+    try expectNotIn(w.out.written(), bearer);
+    try expectNotIn(w.out.written(), api_key);
+    const grant = try trace.one("permission_grant");
+    try std.testing.expectEqualStrings("shell", try testString(grant, "tool"));
+    try std.testing.expectEqualStrings(
+        "curl -H 'Authorization: [redacted]' -H 'x-api-key: [redacted]' https://example.com",
+        try testString(grant, "target"),
+    );
 }
 
 test "trace lists how MCP sign-ins ended and names the newest reason for a server that needs a login" {
@@ -7155,6 +7351,9 @@ test "trace lists how MCP sign-ins ended and names the newest reason for a serve
         statuses: []const Status,
         events: sign_in_events.Snapshot,
         pub fn mcpHostStatuses(self: *@This(), _: std.mem.Allocator) !?[]const Status {
+            return self.statuses;
+        }
+        pub fn mcpHostStatusesNow(self: *@This(), _: std.mem.Allocator) !?[]const Status {
             return self.statuses;
         }
         pub fn mcpHostSignInEvents(self: *@This(), _: std.mem.Allocator) !sign_in_events.Snapshot {
@@ -7180,7 +7379,7 @@ test "trace lists how MCP sign-ins ended and names the newest reason for a serve
     const w = try TestWriter.create();
     defer w.destroy();
     try writeMcpSignIns(&w.records, &stub);
-    try writeMcpHostProblems(&w.records, &stub);
+    try writeMcpHostProblems(&w.records, &stub, false);
     try std.testing.expect(std.mem.find(u8, w.out.written(), "\x1b") == null);
     var trace = try w.trace();
     defer trace.deinit();
@@ -8060,6 +8259,146 @@ test "crash-mode problems do not wait while a worker holds its lock" {
     try std.testing.expect(problemOfKind(&trace, "active_turn") == null);
     const busy = problemOfKind(&trace, "worker_unavailable") orelse return error.TestExpectedWorkerUnavailable;
     try std.testing.expectEqualStrings("lock_busy", try testString(busy, "reason"));
+}
+
+test "crash-mode MCP records do not wait for saved logins to be read, and /trace still does" {
+    const Status = struct {
+        name: []const u8,
+        state: enum { ready, failed, retrying, missing_env, invalid_env, idle },
+        transport: enum { http, stdio },
+        tools: usize,
+        signed_in: bool,
+        needs_login: bool,
+        last_error: ?[]const u8 = null,
+        missing: ?[]const u8 = null,
+    };
+    const FakeApp = struct {
+        main_agent: struct {
+            worker: worker_runtime.WorkerRuntime = .{},
+            stream: struct { active: bool = false } = .{},
+            session: struct { agent: struct { history: std.ArrayList(types.HistoryTurn) = .empty } = .{} } = .{},
+        } = .{},
+        statuses: []const Status = &.{
+            .{ .name = "remote", .state = .idle, .transport = .http, .tools = 0, .signed_in = false, .needs_login = false },
+            .{ .name = "down", .state = .failed, .transport = .stdio, .tools = 0, .signed_in = false, .needs_login = false, .last_error = "it fell over" },
+        },
+        /// Set once the saved logins are read, as the MCP host's owner sets
+        /// `credentials_restored`.
+        credentials_restored: std.Io.Event = .unset,
+        waiting_reads: std.atomic.Value(u32) = .init(0),
+        immediate_reads: std.atomic.Value(u32) = .init(0),
+
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
+
+        /// Waits for the saved logins, as `mcp_host.Runtime.statuses` does.
+        pub fn mcpHostStatuses(self: *@This(), _: std.mem.Allocator) std.mem.Allocator.Error!?[]const Status {
+            _ = self.waiting_reads.fetchAdd(1, .monotonic);
+            self.credentials_restored.waitUncancelable(io_mod.getIo());
+            return self.statuses;
+        }
+
+        pub fn mcpHostStatusesNow(self: *@This(), _: std.mem.Allocator) std.mem.Allocator.Error!?[]const Status {
+            _ = self.immediate_reads.fetchAdd(1, .monotonic);
+            return self.statuses;
+        }
+    };
+    var app: FakeApp = .{};
+    defer app.agent().worker.deinit(std.testing.allocator);
+    const Probe = struct {
+        app: *FakeApp,
+        records: *TestWriter,
+        finished: std.Io.Event = .unset,
+        failure: ?anyerror = null,
+
+        fn report(self: *@This()) void {
+            defer self.finished.set(io_mod.getIo());
+            const r = &self.records.records;
+            writeProblems(r, self.app, true) catch |err| {
+                self.failure = err;
+                return;
+            };
+            writeRuntimeContext(r, self.app, true) catch |err| {
+                self.failure = err;
+            };
+        }
+    };
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var probe: Probe = .{ .app = &app, .records = w };
+    const reporter = try std.Thread.spawn(.{}, Probe.report, .{&probe});
+    const finished = testing_event.setInTime(&probe.finished);
+    app.credentials_restored.set(io_mod.getIo());
+    reporter.join();
+    if (!finished) return error.CrashReportWaitedForMcpLogins;
+    try std.testing.expect(probe.failure == null);
+    try std.testing.expectEqual(@as(u32, 0), app.waiting_reads.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 2), app.immediate_reads.load(.monotonic));
+
+    var trace = try w.trace();
+    defer trace.deinit();
+    try std.testing.expectEqual(@as(i64, 2), try testInt(try trace.one("runtime_context"), "mcp_servers"));
+    try std.testing.expect(!try testBool(try trace.nth("mcp_server", 0), "signed_in"));
+    const down = problemOfKind(&trace, "mcp_server") orelse return error.TestExpectedMcpProblem;
+    try std.testing.expectEqualStrings("failed", try testString(down, "issue"));
+    try std.testing.expectEqualStrings("down", try testString(down, "name"));
+
+    // `/trace` waits for the saved logins, so `signed_in` is settled.
+    const traced = try TestWriter.create();
+    defer traced.destroy();
+    try writeProblems(&traced.records, &app, false);
+    try writeRuntimeContext(&traced.records, &app, false);
+    try std.testing.expectEqual(@as(u32, 2), app.waiting_reads.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 2), app.immediate_reads.load(.monotonic));
+}
+
+test "MCP records build for an app with only the status read that waits, and a crash report reads none" {
+    const Status = struct {
+        name: []const u8,
+        state: enum { ready, failed, retrying, missing_env, invalid_env, idle },
+        transport: enum { http, stdio },
+        tools: usize,
+        signed_in: bool,
+        needs_login: bool,
+        last_error: ?[]const u8 = null,
+        missing: ?[]const u8 = null,
+    };
+    // A `/trace`-only stub: it has no `mcpHostStatusesNow`.
+    const StubApp = struct {
+        statuses: []const Status,
+        reads: usize = 0,
+
+        pub fn mcpHostStatuses(self: *@This(), _: std.mem.Allocator) !?[]const Status {
+            self.reads += 1;
+            return self.statuses;
+        }
+    };
+    var stub: StubApp = .{ .statuses = &.{
+        .{ .name = "down", .state = .failed, .transport = .stdio, .tools = 0, .signed_in = false, .needs_login = false, .last_error = "it fell over" },
+    } };
+    const traced = try TestWriter.create();
+    defer traced.destroy();
+    try writeRuntimeContext(&traced.records, &stub, false);
+    try writeMcpHostProblems(&traced.records, &stub, false);
+    var trace = try traced.trace();
+    defer trace.deinit();
+    try std.testing.expectEqual(@as(i64, 1), try testInt(try trace.one("runtime_context"), "mcp_servers"));
+    try std.testing.expectEqualStrings("down", try testString(try trace.one("mcp_server"), "name"));
+    try std.testing.expectEqualStrings("failed", try testString(try trace.one("problem"), "issue"));
+    try std.testing.expectEqual(@as(usize, 2), stub.reads);
+
+    // A crash report never calls the read that waits, so it lists no server.
+    const crashed = try TestWriter.create();
+    defer crashed.destroy();
+    try writeRuntimeContext(&crashed.records, &stub, true);
+    try writeMcpHostProblems(&crashed.records, &stub, true);
+    var crash_trace = try crashed.trace();
+    defer crash_trace.deinit();
+    try std.testing.expectEqual(@as(i64, 0), try testInt(try crash_trace.one("runtime_context"), "mcp_servers"));
+    try std.testing.expectEqual(@as(usize, 0), crash_trace.count("mcp_server"));
+    try std.testing.expectEqual(@as(usize, 0), crash_trace.count("problem"));
+    try std.testing.expectEqual(@as(usize, 2), stub.reads);
 }
 
 test "crash-mode git record is skipped and runs no git" {

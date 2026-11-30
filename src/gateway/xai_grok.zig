@@ -13,6 +13,7 @@ const responses_protocol = @import("responses_protocol.zig");
 const tool_call_ids = @import("tool_call_ids.zig");
 const sse_stream = @import("sse.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
+const vercel_model_policy = @import("vercel_model_policy.zig");
 
 const Allocator = std.mem.Allocator;
 const endpoint = "https://cli-chat-proxy.grok.com/v1/responses";
@@ -34,7 +35,21 @@ pub const agent_stream_provider = stream_provider.Provider{
     .stream_fn = streamCompletion,
     .build_request_fn = buildRequestForProvider,
     .project_replay_fn = responses_protocol.selectReplayParts,
+    // Grok's own replies bind nothing, but a session can keep Claude's or
+    // GPT's from before a switch, and fx's own summary here keeps none of them.
+    .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
 };
+
+test "Grok replies bind no reasoning, but the kept replies of Claude 4.6 and GPT-6 on do" {
+    // A session can hold replies other routes wrote before a switch to Grok.
+    for ([_][]const u8{ "grok-4.20", "grok-4.5", "xai/grok-4", "gemini-4-hydrogen", "claude-sonnet-4-5-20250929", "gpt-5.4-mini" }) |model| {
+        try std.testing.expect(!agent_stream_provider.bindsReasoning(model));
+    }
+    for ([_][]const u8{ "anthropic/claude-opus-4.6", "claude-opus-4-6", "claude-sonnet-4.6", "openai/gpt-6.1-sol", "gpt-6.1-sol" }) |model| {
+        try std.testing.expect(agent_stream_provider.bindsReasoning(model));
+    }
+    try std.testing.expect(agent_stream_provider.providerCompaction("anthropic/claude-opus-4.6") == null);
+}
 
 /// Rejects a model id that could not travel in a request header.
 pub fn validateModel(model: []const u8) !void {
@@ -829,30 +844,7 @@ fn writeTestErrorResponse(zio: std.Io, stream: std.Io.net.Stream, body_bytes: us
     try writer.interface.flush();
 }
 
-const XaiTestEnvironment = struct {
-    alloc: Allocator,
-    map: std.process.Environ.Map,
-
-    fn install(alloc: Allocator, responses_url: []const u8) !*@This() {
-        const self = try alloc.create(@This());
-        errdefer alloc.destroy(self);
-        self.* = .{
-            .alloc = alloc,
-            .map = std.process.Environ.Map.init(alloc),
-        };
-        errdefer self.map.deinit();
-        try self.map.put(e2e_endpoint_env, responses_url);
-        io_mod.setEnvironMap(&self.map);
-        return self;
-    }
-
-    fn deinit(self: *@This()) void {
-        io_mod.resetEnvironForTest();
-        self.map.deinit();
-        const alloc = self.alloc;
-        alloc.destroy(self);
-    }
-};
+const raw_answer_testing = @import("raw_answer_testing.zig");
 
 fn runXaiTestStream(deadline: ?std.Io.Clock.Timestamp) !stream_provider.Result {
     var delivery = stream_provider.DeliveryCertainty.init();
@@ -883,7 +875,7 @@ test "xAI Grok request deadline closes slow headers and stalled SSE" {
             .{fixture.port()},
         );
         defer std.testing.allocator.free(url);
-        const environment = try XaiTestEnvironment.install(std.testing.allocator, url);
+        const environment = try raw_answer_testing.Env.install(std.testing.allocator, &.{.{ e2e_endpoint_env, url }});
         defer environment.deinit();
 
         const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
@@ -911,7 +903,7 @@ test "xAI Grok agent stream closes a silent body as stalled so recovery restarts
     try fixture.start();
     const url = try std.testing.allocator.print("http://127.0.0.1:{d}/responses", .{fixture.port()});
     defer std.testing.allocator.free(url);
-    const environment = try XaiTestEnvironment.install(std.testing.allocator, url);
+    const environment = try raw_answer_testing.Env.install(std.testing.allocator, &.{.{ e2e_endpoint_env, url }});
     defer environment.deinit();
 
     var delivery = stream_provider.DeliveryCertainty.init();
@@ -957,7 +949,7 @@ test "xAI Grok error-body reader accepts the exact bound and replaces one beyond
             .{fixture.port()},
         );
         defer std.testing.allocator.free(url);
-        const environment = try XaiTestEnvironment.install(std.testing.allocator, url);
+        const environment = try raw_answer_testing.Env.install(std.testing.allocator, &.{.{ e2e_endpoint_env, url }});
         defer environment.deinit();
 
         var result = try runXaiTestStream(null);

@@ -32,6 +32,7 @@ import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewaySse,
+  fakeGatewayToolCall,
   startDynamicFakeGateway,
   startFakeGateway,
   tokenPassCatalog,
@@ -241,6 +242,27 @@ function snapshotTree(root: string): string[] {
   };
   visit(root, "");
   return entries;
+}
+
+// Resolves once `ready()` holds, checking again on each change in `dir`, and
+// rejects after `timeoutMs` with what it waited for.
+function untilChangeWithin(dir: string, ready: () => boolean, timeoutMs: number, waitedFor: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const deadline = AbortSignal.timeout(timeoutMs);
+    const watcher = watch(dir, () => {
+      if (ready()) settle();
+    });
+    const settle = (error?: Error) => {
+      watcher.close();
+      if (error) reject(error);
+      else resolve();
+    };
+    deadline.addEventListener("abort", () => settle(new Error(`Timed out after ${timeoutMs} ms waiting for ${waitedFor}`)), {
+      once: true,
+    });
+    watcher.on("error", settle);
+    if (ready()) settle();
+  });
 }
 
 function writeLegacySession(
@@ -803,7 +825,7 @@ describe("cli: closed output pipe", () => {
 
 describe("cli: closed terminal", () => {
   const PTY_HELPER = [
-    "import fcntl, json, os, pty, select, struct, subprocess, sys, termios, time",
+    "import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time",
     "ctty = sys.argv[1].endswith('+ctty')",
     "mode = sys.argv[1].split('+')[0]",
     "fx_bin = sys.argv[2]",
@@ -894,10 +916,16 @@ describe("cli: closed terminal", () => {
     "try:",
     "    rc = proc.wait(timeout=2.0)",
     "except subprocess.TimeoutExpired:",
-    "    proc.kill()",
+    "    try:",
+    "        os.killpg(proc.pid, signal.SIGKILL)",
+    "    except (ProcessLookupError, PermissionError):",
+    "        try:",
+    "            proc.kill()",
+    "        except ProcessLookupError:",
+    "            pass",
     "    rc = proc.wait(timeout=2.0)",
     "if err_master is not None:",
-    "    stderr_txt = drain(err_master).decode('utf-8', 'replace')",
+    "    stderr_txt = (bytes(buf) + drain(err_master)).decode('utf-8', 'replace')",
     "    os.close(err_master)",
     "else:",
     "    stderr_txt = open(stderr_path, encoding='utf-8', errors='replace').read()",
@@ -2792,6 +2820,249 @@ describe("cli: status", () => {
       }
     },
     TIMEOUT,
+  );
+});
+
+describe("cli: resumed token calibration", () => {
+  // Each `fx ask` is its own process, so a resumed one starts without the
+  // calibration the first one measured. It must take that calibration from the
+  // saved model call, or it compacts on fx's raw estimate.
+  test(
+    "fx ask --resume calibrates its first request from the saved calls and does not compact early",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace);
+      // The reply is about 153 KB of words, which fx estimates at about one
+      // token per 3.6 bytes. The fake reports one input token per 16 request
+      // bytes, so the measured count is far below the raw estimate.
+      const reply = "calibration words ".repeat(8_500);
+      const gateway = startDynamicFakeGateway(
+        (body) =>
+          fakeGatewaySse([
+            { type: "text-delta", id: "answer_1", delta: reply },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: { inputTokens: { total: Math.ceil(body.length / 16) }, outputTokens: { total: 10 } },
+            },
+          ]),
+        { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 200_000 }] },
+      );
+      const env = fxChildEnv({
+        HOME: home,
+        AI_GATEWAY_API_KEY: "resume-calibration-key",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_AUTO_COMPACT_PERCENT: "20",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      });
+      const ask = async (args: string[], prompt: string) => {
+        const proc = Bun.spawn([FX_BIN, "ask", "--json", "--auto", ...args, prompt], {
+          cwd: workspace,
+          env,
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+        expect(await proc.exited, stderr).toBe(0);
+        return JSON.parse(stdout) as { session_id: string };
+      };
+      try {
+        const first = await ask([], "CALIBRATION_FIRST Write the long reply.");
+        const beforeResume = gateway.requestCount();
+        await ask(["--resume", first.session_id], "CALIBRATION_SECOND Continue.");
+        expect(gateway.requestCount() - beforeResume).toBe(1);
+        // A compacted request carries its summary block. A plain turn compacts
+        // without a model call, so the resumed request is what shows it.
+        expect(gateway.requests.at(-1)!.body).not.toContain("compacted_conversation");
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    60_000,
+  );
+
+  // About 238 KB of words, which fx estimates at about 66,000 tokens. Sent
+  // without usage, so the turn after it starts uncalibrated.
+  const longReply = "alpha beta gamma ".repeat(14_000);
+  const refused = () =>
+    new Response(JSON.stringify({ error: { message: "request refused", type: "invalid_request_error" } }), {
+      status: 400,
+      headers: { "content-type": "application/json" },
+    });
+  const answer = (text: string, inputTokens?: number) =>
+    fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: text },
+      {
+        type: "finish",
+        finishReason: { unified: "stop", raw: "stop" },
+        ...(inputTokens === undefined ? {} : { usage: { inputTokens: { total: inputTokens }, outputTokens: { total: 5 } } }),
+      },
+    ]);
+  const readNote = (inputTokens: number) =>
+    fakeGatewaySse([
+      { type: "tool-call", toolCallId: "read_note_1", toolName: "read_file", input: { path: "note.txt" } },
+      {
+        type: "finish",
+        finishReason: { unified: "tool-calls", raw: "tool-calls" },
+        usage: { inputTokens: { total: inputTokens }, outputTokens: { total: 5 } },
+      },
+    ]);
+  const calibrationModels = {
+    models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 200_000, max_tokens: 8_192 }],
+  };
+
+  // Each run is its own `fx ask` process with its own trace of the
+  // compaction decisions, compacting at `percent` of the usable input.
+  function tracedAsk(home: string, gateway: { baseUrl: string; chatUrl: string }) {
+    const workspace = join(home, "workspace");
+    mkdirSync(workspace);
+    writeFileSync(join(workspace, "note.txt"), "a short note\n");
+    let runs = 0;
+    return async (percent: number, args: string[], prompt: string) => {
+      runs += 1;
+      const tracePath = join(home, `trace-${runs}.log`);
+      const env = fxChildEnv({
+        HOME: home,
+        AI_GATEWAY_API_KEY: "resume-calibration-key",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_AUTO_COMPACT_PERCENT: String(percent),
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "context_compaction",
+      });
+      const proc = Bun.spawn([FX_BIN, "ask", "--json", "--auto", ...args, prompt], {
+        cwd: workspace,
+        env,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+      const code = await proc.exited;
+      const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      return { code, stdout, stderr, trace };
+    };
+  }
+
+  // The provider's count the run's first request was calibrated with, as
+  // its compaction decision traces it: "null" when it had none.
+  const firstPriorInputTokens = (trace: string) => trace.match(/event=decision .*?prior_input_tokens=(\S+)/)?.[1];
+
+  test(
+    "fx ask --resume starts uncalibrated after a compaction that kept a turn and a failed request",
+    async () => {
+      const home = createIsolatedTestHome();
+      let phase: "long" | "kept" | "refuse" | "after" = "long";
+      const gateway = startDynamicFakeGateway((_body) => {
+        if (phase === "long") return answer(longReply);
+        if (phase === "kept") return answer("KEPT_TURN_REPLY", 60_000);
+        if (phase === "refuse") return refused();
+        return answer("AFTER_REPLY", 500);
+      }, calibrationModels);
+      const ask = tracedAsk(home, gateway);
+      try {
+        const first = await ask(80, [], "CALIBRATION_LONG Write the long reply.");
+        expect(first.code, first.stderr).toBe(0);
+        const sessionId = (JSON.parse(first.stdout) as { session_id: string }).session_id;
+        phase = "kept";
+        const kept = await ask(80, ["--resume", sessionId], "CALIBRATION_KEPT Reply briefly.");
+        expect(kept.code, kept.stderr).toBe(0);
+        // Measured at 60,000 tokens, the next request is past 25%: it
+        // compacts the long turn, keeps the short one, and is refused.
+        phase = "refuse";
+        const failed = await ask(25, ["--resume", sessionId], "CALIBRATION_REFUSED Go on.");
+        expect(failed.code, failed.stderr).not.toBe(0);
+        expect(failed.trace).toMatch(/event=committed .*removed_turns=1\b/);
+        phase = "after";
+        const resumed = await ask(80, ["--resume", sessionId], "CALIBRATION_AFTER Go on.");
+        expect(resumed.code, resumed.stderr).toBe(0);
+        const sent = gateway.requests.at(-1)!.body;
+        expect(sent).toContain("compacted_conversation");
+        expect(sent).toContain("KEPT_TURN_REPLY");
+        // The kept turn was measured before the compaction, so it does not
+        // calibrate the request after it.
+        expect(firstPriorInputTokens(resumed.trace), resumed.trace).toBe("null");
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    60_000,
+  );
+
+  type TracedRun = Awaited<ReturnType<ReturnType<typeof tracedAsk>>>;
+
+  // A turn that reads a note, measured high enough that its next request
+  // compacts the long turn and keeps this one whole, without asking a model
+  // for the summary. `next` answers that request; `check` gets the turn and
+  // the resumed run after it.
+  async function compactInsideTurn(next: () => Response, check: (turn: TracedRun, resumed: TracedRun) => void) {
+    const home = createIsolatedTestHome();
+    let phase: "long" | "turn" | "resume" = "long";
+    let turnRequests = 0;
+    const gateway = startDynamicFakeGateway((_body) => {
+      if (phase === "long") return answer(longReply);
+      if (phase === "resume") return answer("RESUMED_REPLY", 500);
+      turnRequests += 1;
+      return turnRequests === 1 ? readNote(170_000) : next();
+    }, calibrationModels);
+    const ask = tracedAsk(home, gateway);
+    try {
+      const first = await ask(80, [], "CALIBRATION_LONG Write the long reply.");
+      expect(first.code, first.stderr).toBe(0);
+      const sessionId = (JSON.parse(first.stdout) as { session_id: string }).session_id;
+      phase = "turn";
+      const turn = await ask(80, ["--resume", sessionId], "CALIBRATION_TOOL Read note.txt, then reply.");
+      expect(turn.trace).toMatch(/event=committed .*removed_turns=1\b/);
+      expect(turnRequests).toBe(2);
+      phase = "resume";
+      const resumed = await ask(80, ["--resume", sessionId], "CALIBRATION_RESUMED Go on.");
+      expect(resumed.code, resumed.stderr).toBe(0);
+      check(turn, resumed);
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }
+
+  test(
+    "fx ask --resume starts uncalibrated after a compaction inside a turn whose next request failed",
+    async () => {
+      await compactInsideTurn(refused, (turn, resumed) => {
+        expect(turn.code, turn.stderr).not.toBe(0);
+        // The turn's first request went out before the compaction, so it
+        // does not calibrate the request after it.
+        expect(firstPriorInputTokens(resumed.trace), resumed.trace).toBe("null");
+      });
+    },
+    60_000,
+  );
+
+  test(
+    "fx ask --resume calibrates from the request a turn sent after compacting",
+    async () => {
+      await compactInsideTurn(
+        () => answer("AFTER_COMPACTION_REPLY", 777),
+        (turn, resumed) => {
+          expect(turn.code, turn.stderr).toBe(0);
+          expect(firstPriorInputTokens(resumed.trace), resumed.trace).toBe("777");
+        },
+      );
+    },
+    60_000,
   );
 });
 
@@ -5730,6 +6001,195 @@ describe("cli: credits", () => {
   );
 
   test(
+    "fx ask --no-save starts on the saved Token Pass answer and leaves it as it was when the check answers otherwise or late",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-no-save-saved-token-pass-"));
+      const home = join(root, "home");
+      mkdirSync(home);
+      const savedPath = join(home, ".fx", "token-pass.json");
+      let tracePath = "";
+      const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+      const hasPass = () => Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } });
+      const noPass = () => Response.json({ balance: "5.00", token_pass: null });
+      // Each run sets how the credits check answers; a held answer is sent
+      // when the run's model request arrives, or after the run.
+      let credits: () => Response | Promise<Response> = hasPass;
+      const held: Array<() => void> = [];
+      const hold = (answer: () => Response) => () =>
+        new Promise<Response>((resolve) => held.push(() => resolve(answer())));
+      const releaseHeld = () => {
+        for (const send of held.splice(0)) send();
+      };
+      let lookupFinished: Promise<void> = Promise.resolve();
+      const gateway = startFakeGateway([
+        fakeGatewayFinalText("SAVING_ASK"),
+        async () => {
+          // fx chose the model before the check answered. Send the answer,
+          // and reply once the lookup has it, so the run takes it at its end.
+          releaseHeld();
+          lookupFinished = untilChangeWithin(
+            root,
+            () => trace().includes("[credits] lookup finished"),
+            10_000,
+            "`[credits] lookup finished` in the trace",
+          );
+          await lookupFinished.catch(() => {});
+          return fakeGatewayFinalText("NO_PASS_ASK");
+        },
+        fakeGatewayFinalText("LATE_ASK"),
+      ], {
+        usage: (url) => url.pathname === "/coding-agent/v1/credits" ? credits() : null,
+      });
+      try {
+        const ask = async (args: string[], answer: string) => {
+          tracePath = join(root, `${answer}.trace.log`);
+          const result = await runFx(["ask", "--json", ...args, "Which model answers?"], {
+            env: {
+              AI_GATEWAY_API_KEY: "fake-no-save-saved-answer-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              HOME: home,
+              FX_MODEL: undefined,
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+              FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+              FX_AUTO_UPGRADE: "0",
+              FX_TRACE_LOG: tracePath,
+              FX_TRACE_SCOPES: "credits,token_pass",
+            },
+            timeoutMs: TIMEOUT,
+          });
+          expect(result.code, result.stderr).toBe(0);
+          expect(result.stdout).toContain(answer);
+        };
+        const models = () => gateway.requests.map((request) => request.headers.get("ai-language-model-id"));
+
+        // A run that saves its session saves that the team has Token Pass.
+        await ask([], "SAVING_ASK");
+        expect(models()).toEqual(["deepseek/deepseek-v4.1-flash"]);
+        expect(Object.values(JSON.parse(readFileSync(savedPath, "utf8")).teams)).toEqual(["has_pass"]);
+        const savedBytes = readFileSync(savedPath);
+        const before = snapshotTree(home);
+
+        // The team lost Token Pass. The run starts on the saved answer, takes
+        // the check's answer, and saves nothing.
+        credits = hold(noPass);
+        await ask(["--no-save"], "NO_PASS_ASK");
+        await lookupFinished;
+        expect(models()[1]).toBe("deepseek/deepseek-v4.1-flash");
+        expect(trace()).toContain("check answered answer=no_pass");
+        expect(readFileSync(savedPath).equals(savedBytes)).toBe(true);
+        expect(snapshotTree(home)).toEqual(before);
+
+        // The check answers only after the run: the run neither waits for it
+        // nor saves anything. The trace, not a time limit, shows it did not
+        // wait.
+        credits = hold(noPass);
+        await ask(["--no-save"], "LATE_ASK");
+        releaseHeld();
+        expect(models()[2]).toBe("deepseek/deepseek-v4.1-flash");
+        expect(trace()).not.toContain("check wait started");
+        expect(trace()).toContain("check dropped reason=ask_finished");
+        expect(readFileSync(savedPath).equals(savedBytes)).toBe(true);
+        expect(snapshotTree(home)).toEqual(before);
+      } finally {
+        releaseHeld();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask --no-save leaves the saved Token Pass answer as it was when the credits check fails and the model list's marks answer",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-no-save-credits-down-"));
+      const home = join(root, "home");
+      mkdirSync(home);
+      const savedPath = join(home, ".fx", "token-pass.json");
+      let tracePath = "";
+      const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+      let creditsDown = false;
+      let creditsFailed = 0;
+      let lookupFinished: Promise<void> = Promise.resolve();
+      const gateway = startFakeGateway([
+        fakeGatewayFinalText("SAVING_ASK"),
+        async () => {
+          // Reply once the lookup has the 503, so it fails during the run.
+          lookupFinished = untilChangeWithin(
+            root,
+            () => trace().includes("[credits] lookup finished"),
+            10_000,
+            "`[credits] lookup finished` in the trace",
+          );
+          await lookupFinished.catch(() => {});
+          return fakeGatewayFinalText("CREDITS_DOWN_ASK");
+        },
+      ], {
+        // AI Gateway marks Token Pass models only for a team with a pass.
+        models: tokenPassCatalog(true),
+        usage: (url) => {
+          if (url.pathname !== "/coding-agent/v1/credits") return null;
+          if (!creditsDown) return Response.json({ balance: "5.00", token_pass: null });
+          creditsFailed += 1;
+          return new Response("unavailable", { status: 503 });
+        },
+      });
+      try {
+        const ask = async (args: string[], answer: string) => {
+          tracePath = join(root, `${answer}.trace.log`);
+          const result = await runFx(["ask", "--json", ...args, "Which model answers?"], {
+            env: {
+              AI_GATEWAY_API_KEY: "fake-no-save-credits-down-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              HOME: home,
+              FX_MODEL: undefined,
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+              FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+              FX_AUTO_UPGRADE: "0",
+              FX_TRACE_LOG: tracePath,
+              FX_TRACE_SCOPES: "credits,token_pass",
+            },
+            timeoutMs: TIMEOUT,
+          });
+          expect(result.code, result.stderr).toBe(0);
+          expect(result.stdout).toContain(answer);
+        };
+        const models = () => gateway.requests.map((request) => request.headers.get("ai-language-model-id"));
+
+        // A run that saves its session waits for the check, which says the
+        // team has no Token Pass, and saves that.
+        await ask([], "SAVING_ASK");
+        expect(models()).toEqual(["spacexai/grok-4.7"]);
+        expect(Object.values(JSON.parse(readFileSync(savedPath, "utf8")).teams)).toEqual(["no_pass"]);
+        const savedBytes = readFileSync(savedPath);
+        const before = snapshotTree(home);
+
+        // The credits check fails. The model list's marks say the team has
+        // Token Pass, so the run starts on the Token Pass default and saves
+        // nothing.
+        creditsDown = true;
+        await ask(["--no-save"], "CREDITS_DOWN_ASK");
+        await lookupFinished;
+        expect(creditsFailed).toBe(1);
+        expect(models()[1]).toBe("deepseek/deepseek-v4.1-flash");
+        expect(trace()).toContain("check answered answer=has_pass source=catalog");
+        expect(readFileSync(savedPath).equals(savedBytes)).toBe(true);
+        expect(snapshotTree(home)).toEqual(before);
+      } finally {
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "fx ask takes Token Pass from the model list's marks when the credits check fails",
     async () => {
       const home = createIsolatedTestHome();
@@ -5795,21 +6255,29 @@ describe("cli: credits", () => {
     "fx ask --model does not wait for a slow credits check before sending the first model request",
     async () => {
       const home = createIsolatedTestHome();
-      const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
-      let startedAt = 0;
-      let firstRequestMs: number | null = null;
+      const tracePath = join(home, "trace.log");
+      let creditsResponded = false;
+      let creditsRespondedAtFirstRequest: boolean | null = null;
+      let resolveCreditsGate: (() => void) | null = null;
+      const creditsGate = new Promise<void>((resolve) => {
+        resolveCreditsGate = resolve;
+      });
+      const releaseCredits = () => {
+        resolveCreditsGate?.();
+        resolveCreditsGate = null;
+      };
       const gateway = startDynamicFakeGateway(() => {
-        if (firstRequestMs === null) firstRequestMs = performance.now() - startedAt;
+        if (creditsRespondedAtFirstRequest === null) {
+          creditsRespondedAtFirstRequest = creditsResponded;
+        }
+        releaseCredits();
         return fakeGatewayFinalText("FAST_CREDITS_ASK");
       }, {
         usage: (url) => {
           if (url.pathname !== "/coding-agent/v1/credits") return null;
-          return new Promise<Response>((resolve) => {
-            const timer = setTimeout(() => {
-              pendingTimers.delete(timer);
-              resolve(Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } }));
-            }, 1_500);
-            pendingTimers.add(timer);
+          return creditsGate.then(() => {
+            creditsResponded = true;
+            return Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } });
           });
         },
       });
@@ -5824,23 +6292,28 @@ describe("cli: credits", () => {
           FX_GATEWAY_CHAT_URL: gateway.chatUrl,
           FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
           FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "token_pass",
         };
-        startedAt = performance.now();
         const result = await runFx(
           ["ask", "--json", "--no-save", "--model", FAKE_GATEWAY_MODEL, "Fast start?"],
           { env, timeoutMs: TIMEOUT },
         );
         expect(result.code, result.stderr).toBe(0);
         expect(result.stdout).toContain("FAST_CREDITS_ASK");
-        expect(firstRequestMs).not.toBeNull();
-        expect(firstRequestMs!).toBeLessThan(200);
+        expect(creditsRespondedAtFirstRequest).toBe(false);
+        const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        expect(trace).not.toContain("check wait ended without an answer");
+        expect(trace).not.toContain("first prompt sent before the check answered");
       } finally {
-        for (const timer of pendingTimers) clearTimeout(timer);
+        releaseCredits();
         gateway.stop();
         cleanupIsolatedTestHome(home);
       }
     },
-    TIMEOUT,
+    // Longer than runFx's own TIMEOUT, so the finally block always releases
+    // the held credits answer, even when fx never sends a chat request.
+    2 * TIMEOUT,
   );
 
   test.skipIf(!HAS_API_KEY)(
@@ -6729,6 +7202,174 @@ describe("cli: ask success", () => {
       }
     },
     60_000,
+  );
+
+  // GPT-6 loses the whole prompt cache when the request's own `reasoning`
+  // changes, so a session keeps its first effort there and sends each later
+  // change as an update message before that turn's user message (D106).
+  for (const family of [
+    { model: "openai/gpt-6.1-sol", updates: true },
+    { model: "anthropic/claude-fable-5.2", updates: false },
+  ]) {
+    test(
+      `fx ask --resume --effort on ${family.model} ${family.updates ? "keeps the first effort and extends the prompt" : "sends each turn's own effort"}`,
+      async () => {
+        const root = mkdtempSync(join(tmpdir(), "fx-e2e-ask-effort-updates-"));
+        const home = join(root, "home");
+        const workspace = join(root, "workspace");
+        const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("turn done"), {
+          models: [{
+            id: family.model,
+            type: "language",
+            tags: ["reasoning", "tool-use"],
+            context_window: 400_000,
+            max_tokens: 64_000,
+            reasoning_options: [{ type: "effort", values: ["low", "medium", "high", "xhigh"] }],
+          }],
+        });
+        try {
+          mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+          mkdirSync(workspace);
+          writeFileSync(join(home, ".fx", "settings.json"), `${JSON.stringify({ model: family.model, auto_upgrade: false })}\n`);
+          const env = {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "fake-effort-updates-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            FX_AUTO_UPGRADE: "0",
+          };
+          const ask = async (args: string[]) => {
+            const result = await runFx(["ask", "--json", "--auto", ...args], { cwd: realpathSync(workspace), env, timeoutMs: 60_000 });
+            expect(result.code).toBe(0);
+            return JSON.parse(result.stdout);
+          };
+          const first = await ask(["--effort", "low", "TURN 1 start."]);
+          const sessionId: string = first.session_id;
+          await ask(["--resume", sessionId, "--effort", "high", "TURN 2 more."]);
+          await ask(["--resume", sessionId, "--effort", "high", "TURN 3 again."]);
+
+          const bodies = gateway.requests.map((request) => JSON.parse(request.body) as { prompt: unknown[]; reasoning?: string });
+          expect(bodies).toHaveLength(3);
+          const updates = bodies.map((body) => body.prompt.filter((message) => JSON.stringify(message).includes("reasoningEffortUpdate")));
+          if (!family.updates) {
+            expect(bodies.map((body) => body.reasoning)).toEqual(["low", "high", "high"]);
+            expect(updates.flat()).toEqual([]);
+            return;
+          }
+          // Each request starts with the one before it, whole, and every
+          // request-level field stays the same, so the provider reads it all
+          // from its cache.
+          for (let index = 1; index < bodies.length; index += 1) {
+            const earlier = bodies[index - 1]!, later = bodies[index]!;
+            expect(later.prompt.slice(0, earlier.prompt.length)).toEqual(earlier.prompt);
+            expect({ ...later, prompt: null }).toEqual({ ...earlier, prompt: null });
+          }
+          expect(bodies.map((body) => body.reasoning)).toEqual(["low", "low", "low"]);
+          const update = { role: "system", content: "", providerOptions: { openai: { reasoningEffortUpdate: "high" } } };
+          expect(updates).toEqual([[], [update], [update]]);
+          // The update sits right before turn 2's message; turn 3 asked for
+          // the same effort, so it has none.
+          const third = bodies[2]!.prompt;
+          const at = third.findIndex((message) => JSON.stringify(message).includes("reasoningEffortUpdate"));
+          expect(JSON.stringify(third[at + 1])).toContain("TURN 2 more.");
+          expect(JSON.stringify(third[at - 1])).toContain("turn done");
+        } finally {
+          gateway.stop();
+          rmSync(root, { recursive: true, force: true });
+        }
+      },
+      120_000,
+    );
+  }
+
+  test(
+    "fx ask on GPT-6 sends a request again once without its effort update when the Gateway's fallback refuses it, and the next turn sends the update again (D106)",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-ask-effort-update-refused-"));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const model = "openai/gpt-6.1-sol";
+      // The 400 the AI Gateway returns when OpenAI fails and its fallback,
+      // which takes no effort update messages, answers instead.
+      const refusal = {
+        error: {
+          message: "Configuration updates are only supported by GPT-6 and later models",
+          type: "AI_UnsupportedFunctionalityError",
+          param: {
+            error: "Configuration updates are only supported by GPT-6 and later models",
+            statusCode: 400,
+            name: "AI_UnsupportedFunctionalityError",
+            message: "Configuration updates are only supported by GPT-6 and later models",
+            functionality: "Message-level reasoningEffortUpdate",
+            type: "AI_UnsupportedFunctionalityError",
+          },
+        },
+        providerMetadata: { gateway: { routing: { originalModelId: model, resolvedProvider: "openai", fallbacksAvailable: ["bedrock"] } } },
+      };
+      let outage = false;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (outage && body.includes("reasoningEffortUpdate")) return Response.json(refusal, { status: 400 });
+        return fakeGatewayFinalText("turn done");
+      }, {
+        models: [{
+          id: model,
+          type: "language",
+          tags: ["reasoning", "tool-use"],
+          context_window: 400_000,
+          max_tokens: 64_000,
+          reasoning_options: [{ type: "effort", values: ["low", "medium", "high", "xhigh"] }],
+        }],
+      });
+      try {
+        mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+        mkdirSync(workspace);
+        writeFileSync(join(home, ".fx", "settings.json"), `${JSON.stringify({ model, auto_upgrade: false })}\n`);
+        const env = {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-effort-update-refused-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_AUTO_UPGRADE: "0",
+        };
+        const ask = async (args: string[]) => {
+          const result = await runFx(["ask", "--json", "--auto", ...args], { cwd: realpathSync(workspace), env, timeoutMs: 60_000 });
+          return { code: result.code, json: result.code === 0 ? JSON.parse(result.stdout) : null, stderr: result.stderr };
+        };
+        const first = await ask(["--effort", "high", "TURN 1 start."]);
+        expect(first.code).toBe(0);
+        const sessionId: string = first.json.session_id;
+        outage = true;
+        const second = await ask(["--resume", sessionId, "--effort", "low", "TURN 2 lower."]);
+        // The status the recovery module shows for the request it sends again.
+        expect(second.stderr).toBe("[notice] Retrying without the effort change\n");
+        expect(second.code).toBe(0);
+        outage = false;
+        const third = await ask(["--resume", sessionId, "--effort", "low", "TURN 3 again."]);
+        expect(third.code).toBe(0);
+
+        const bodies = gateway.requests.map((request) => JSON.parse(request.body) as { prompt: unknown[]; reasoning?: string });
+        const updates = bodies.map((body) => body.prompt.filter((message) => JSON.stringify(message).includes("reasoningEffortUpdate")));
+        const update = { role: "system", content: "", providerOptions: { openai: { reasoningEffortUpdate: "low" } } };
+        // Turn 2's request goes out with the anchor and its update, is
+        // refused, and goes again once with the turn's own effort and no
+        // update. Turn 3 sends the anchor and turn 2's saved update again.
+        expect(bodies.map((body) => body.reasoning)).toEqual(["high", "high", "low", "high"]);
+        expect(updates).toEqual([[], [update], [], [update]]);
+        const fourth = bodies[3]!.prompt;
+        const at = fourth.findIndex((message) => JSON.stringify(message).includes("reasoningEffortUpdate"));
+        expect(JSON.stringify(fourth[at + 1])).toContain("TURN 2 lower.");
+        // The request sent again has the same messages, without the update.
+        expect(bodies[2]!.prompt).toEqual(bodies[1]!.prompt.filter((message) => !JSON.stringify(message).includes("reasoningEffortUpdate")));
+      } finally {
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    120_000,
   );
 
   test(
@@ -10024,4 +10665,284 @@ describe("cli: ask stream events", () => {
     },
     TIMEOUT,
   );
+});
+
+describe.skipIf(process.platform !== "linux")("fx ask on a revoked terminal, Linux", () => {
+  const mcpTool = "mcp_fixture_echo";
+
+  test("a revoked terminal at an MCP question ends the ask quietly with 129 and answers nothing", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    const dir = join(home, "pty");
+    mkdirSync(dir);
+    const library = join(dir, "stdin-eio-linux.so");
+    const built = Bun.spawnSync(["cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", join(import.meta.dirname, "fixtures", "stdin-eio-linux.c"), "-o", library, "-ldl"]);
+    expect(built.stderr.toString()).toBe("");
+    expect(built.exitCode).toBe(0);
+    const arm = join(dir, "stdin-eio.arm");
+    const record = join(dir, "stdin-eio.record");
+    const trace = join(home, "trace.log");
+    const wireLog = join(home, "mcp-wire.jsonl");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    writeFileSync(
+      join(home, ".fx", "mcp.json"),
+      JSON.stringify({
+        mcp: {
+          fixture: {
+            type: "local",
+            command: [process.execPath, join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs")],
+            enabled: true,
+            environment: {
+              FX_MCP_WIRE_LOG: wireLog,
+              FX_MCP_PID_PATH: join(home, "mcp.pid"),
+              FX_MCP_MODE: "mrtr_input_required",
+              FX_MCP_COMPACT_FIELD: JSON.stringify({
+                type: "string",
+                title: "Team",
+                oneOf: [
+                  { const: "design", title: "Design" },
+                  { const: "ops", title: "Operations" },
+                ],
+              }),
+              FX_STDIN_EIO_ARM: "/nonexistent-fx-mcp-eio",
+              LD_PRELOAD: "",
+            },
+          },
+        },
+      }),
+    );
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("select_mcp", "toolbox", { open: mcpTool }),
+      () => {
+        // The terminal fails from here on, when fx reads the question's answer.
+        writeFileSync(arm, "");
+        return fakeGatewayToolCall("call_mcp", "toolbox", { run: mcpTool, arguments: { text: "hello" } });
+      },
+      fakeGatewayFinalText("Team saved.\n"),
+    ]);
+    // The question needs a terminal on stdin, stdout and stderr, as fx ask asks for one only then.
+    mkdirSync(join(dir, "holder"));
+    mkdirSync(join(dir, "holder-err"));
+    const holder = await PtySession.launch({ bin: "/bin/sleep", args: ["600"], env: {}, cwd: home, dir: join(dir, "holder") });
+    const holderErr = await PtySession.launch({ bin: "/bin/sleep", args: ["600"], env: {}, cwd: home, dir: join(dir, "holder-err") });
+    try {
+      const ttyPath = readFileSync(join(dir, "holder", "tty"), "utf8").trim();
+      const errTtyPath = readFileSync(join(dir, "holder-err", "tty"), "utf8").trim();
+      const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" ask --auto --no-save "Choose the team." 0<"$2" 1>"$3" 2>"$3"', "sh", FX_BIN, ttyPath, errTtyPath], {
+        cwd: home,
+        env: fxChildEnv({
+          HOME: home,
+          FX_HOME: join(home, ".fx"),
+          AI_GATEWAY_API_KEY: "mcp-eio-key",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_PERMISSION_MODE: "auto",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_NO_OPEN_BROWSER: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          LD_PRELOAD: library,
+          FX_STDIN_EIO_ARM: arm,
+          FX_STDIN_EIO_RECORD: record,
+          FX_TRACE_LOG: trace,
+          FX_TRACE_SCOPES: "mcp",
+        }),
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        fx.kill("SIGKILL");
+      }, 45_000);
+      try {
+        const exitCode = await fx.exited;
+        expect(timedOut).toBe(false);
+        expect(exitCode).toBe(129);
+        expect(readFileSync(record, "utf8")).toContain("readv-eio");
+        expect(readFileSync(trace, "utf8")).toContain("MCP question not answered server=fixture err=TerminalHungUp");
+        expect(gateway.requests.length).toBe(2);
+      } finally {
+        clearTimeout(timer);
+      }
+    } finally {
+      await holder.dispose();
+      await holderErr.dispose();
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+
+  test("a revoked terminal at a 2025 elicitation ends the ask at once, cancels the tool, and asks nothing more", async () => {
+    const elicitTool = "mcp_elicit2025_ask_twice";
+    const home = realpathSync(createIsolatedTestHome());
+    const dir = join(home, "pty");
+    mkdirSync(dir);
+    const library = join(dir, "stdin-eio-linux.so");
+    const built = Bun.spawnSync(["cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", join(import.meta.dirname, "fixtures", "stdin-eio-linux.c"), "-o", library, "-ldl"]);
+    expect(built.stderr.toString()).toBe("");
+    expect(built.exitCode).toBe(0);
+    const arm = join(dir, "stdin-eio.arm");
+    const record = join(dir, "stdin-eio.record");
+    const trace = join(home, "trace.log");
+    const serverLog = join(home, "elicit-2025.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    writeFileSync(
+      join(home, ".fx", "mcp.json"),
+      JSON.stringify({
+        mcp: {
+          elicit2025: {
+            type: "local",
+            command: [process.execPath, join(import.meta.dirname, "fixtures", "mcp-elicit-2025-stdio.mjs")],
+            enabled: true,
+            environment: {
+              FX_MCP_ELICIT_LOG: serverLog,
+              FX_MCP_ELICIT_SLOW_MS: "30000",
+              FX_STDIN_EIO_ARM: "/nonexistent-fx-mcp-eio",
+              LD_PRELOAD: "",
+            },
+          },
+        },
+      }),
+    );
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("select_mcp", "toolbox", { open: elicitTool }),
+      () => {
+        // The terminal fails from here on, when fx reads the first question's answer.
+        writeFileSync(arm, "");
+        return fakeGatewayToolCall("call_mcp", "toolbox", { run: elicitTool, arguments: {} });
+      },
+      fakeGatewayFinalText("Done.\n"),
+    ]);
+    mkdirSync(join(dir, "holder"));
+    mkdirSync(join(dir, "holder-err"));
+    const holder = await PtySession.launch({ bin: "/bin/sleep", args: ["600"], env: {}, cwd: home, dir: join(dir, "holder") });
+    const holderErr = await PtySession.launch({ bin: "/bin/sleep", args: ["600"], env: {}, cwd: home, dir: join(dir, "holder-err") });
+    try {
+      const ttyPath = readFileSync(join(dir, "holder", "tty"), "utf8").trim();
+      const errTtyPath = readFileSync(join(dir, "holder-err", "tty"), "utf8").trim();
+      const started = Date.now();
+      const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" ask --auto --no-save "Run ask_twice." 0<"$2" 1>"$3" 2>"$3"', "sh", FX_BIN, ttyPath, errTtyPath], {
+        cwd: home,
+        env: fxChildEnv({
+          HOME: home,
+          FX_HOME: join(home, ".fx"),
+          AI_GATEWAY_API_KEY: "mcp-elicit2025-key",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_PERMISSION_MODE: "auto",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_NO_OPEN_BROWSER: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          LD_PRELOAD: library,
+          FX_STDIN_EIO_ARM: arm,
+          FX_STDIN_EIO_RECORD: record,
+          FX_TRACE_LOG: trace,
+          FX_TRACE_SCOPES: "mcp",
+        }),
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        fx.kill("SIGKILL");
+      }, 45_000);
+      try {
+        const exitCode = await fx.exited;
+        const elapsed = Date.now() - started;
+        expect(timedOut).toBe(false);
+        expect(exitCode).toBe(129);
+        // The tool would run for 30 s; fx must not wait for it.
+        expect(elapsed).toBeLessThan(15_000);
+        expect((readFileSync(record, "utf8").match(/readv-eio/g) || []).length).toBe(1);
+        expect((readFileSync(trace, "utf8").match(/MCP question not answered server=elicit2025 err=TerminalHungUp/g) || []).length).toBe(1);
+        // The server learns that the call was cancelled. The cancel can arrive after fx has exited.
+        const deadline = Date.now() + 10_000;
+        while (!(existsSync(serverLog) && readFileSync(serverLog, "utf8").includes("GOT_CANCEL")) && Date.now() < deadline) {
+          await Bun.sleep(50);
+        }
+        const serverLines = existsSync(serverLog) ? readFileSync(serverLog, "utf8") : "";
+        expect(serverLines).toContain("GOT_CANCEL");
+        expect(serverLines).not.toContain("RETURNING_SLOW_RESULT");
+      } finally {
+        clearTimeout(timer);
+      }
+    } finally {
+      await holder.dispose();
+      await holderErr.dispose();
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+});
+
+describe.skipIf(process.platform !== "linux")("fx ask prompt on a revoked terminal, Linux", () => {
+  test("fx ask --no-save with stdin revoked ends quietly with 129 and writes nothing to stderr", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    const dir = join(home, "pty");
+    mkdirSync(dir);
+    const library = join(dir, "stdin-eio-linux.so");
+    const built = Bun.spawnSync(["cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", join(import.meta.dirname, "fixtures", "stdin-eio-linux.c"), "-o", library, "-ldl"]);
+    expect(built.stderr.toString()).toBe("");
+    expect(built.exitCode).toBe(0);
+    const arm = join(dir, "stdin-eio.arm");
+    const record = join(dir, "stdin-eio.record");
+    const errPath = join(dir, "fx.stderr");
+    // The terminal is revoked from the start, so fx's stdin reads fail with EIO.
+    writeFileSync(arm, "");
+    const gateway = startFakeGateway([fakeGatewayFinalText("answer one\n")]);
+    mkdirSync(join(dir, "holder"));
+    const holder = await PtySession.launch({ bin: "/bin/sleep", args: ["600"], env: {}, cwd: home, dir: join(dir, "holder") });
+    try {
+      const ttyPath = readFileSync(join(dir, "holder", "tty"), "utf8").trim();
+      const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" ask --no-save 0<"$2" 2>"$3"', "sh", FX_BIN, ttyPath, errPath], {
+        cwd: home,
+        env: fxChildEnv({
+          HOME: home,
+          FX_HOME: join(home, ".fx"),
+          AI_GATEWAY_API_KEY: "stdin-eio-key",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_NO_OPEN_BROWSER: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          LD_PRELOAD: library,
+          FX_STDIN_EIO_ARM: arm,
+          FX_STDIN_EIO_RECORD: record,
+        }),
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "ignore",
+      });
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        fx.kill("SIGKILL");
+      }, 45_000);
+      try {
+        const exitCode = await fx.exited;
+        expect(timedOut).toBe(false);
+        expect(exitCode).toBe(129);
+        expect(readFileSync(errPath, "utf8")).toBe("");
+        expect(readFileSync(record, "utf8")).toContain("readv-eio");
+        expect(gateway.requests.length).toBe(0);
+      } finally {
+        clearTimeout(timer);
+      }
+    } finally {
+      await holder.dispose();
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
 });

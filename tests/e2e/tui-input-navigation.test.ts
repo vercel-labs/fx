@@ -20,6 +20,7 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  turnSettled,
 } from "./tmux-helpers";
 import {
   assertPaneContains,
@@ -246,11 +247,14 @@ async function setupMultilinePromptHistory(active: TmuxSession): Promise<void> {
   await active.sendKeys("M-Enter");
   await typeLiteral(active, "newer bottom");
   await active.sendKeys("Enter");
+  // Both replies say "history prompt complete", so the second reply is the one
+  // drawn after the newer prompt.
   await active.waitForPane(
     (pane) =>
       gateway?.requests.length === 2 &&
+      pane.lastIndexOf("history prompt complete") > pane.lastIndexOf("newer bottom") &&
       pane.includes("┃") &&
-      !pane.includes("Thinking"),
+      turnSettled(pane),
     READY_TIMEOUT,
   );
 }
@@ -892,6 +896,37 @@ tmuxTest(
       (position) => position.col === 2 + "draft".length,
       READY_TIMEOUT,
     );
+    expect(active.isAlive()).toBe(true);
+    expectCleanStderr();
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "double Esc clears a draft history browsing set aside behind the empty composer",
+  async () => {
+    const active = await startFx(80, 24, true);
+    await setupPromptHistory(active);
+    await typeLiteral(active, "browsed-draft");
+    await waitForActiveFooter(active, (footer) => footer === "┃ browsed-draft");
+
+    // Up recalls the last prompt over the draft, and Ctrl+U clears it, so
+    // history browsing holds the draft behind an empty composer.
+    await active.sendKeys("C-a");
+    await active.sendKeys("Up");
+    await waitForActiveFooter(active, (footer) => footer === "┃ zz-history");
+    await active.sendKeys("C-u");
+    await waitForActiveFooter(active, (footer) => footer.trim() === "┃");
+
+    await active.sendHexBytes(["1b"]);
+    await active.waitForText("esc again to clear", READY_TIMEOUT);
+    await active.sendHexBytes(["1b"]);
+    await active.waitForPane((pane) => !pane.includes("esc again to clear"), READY_TIMEOUT);
+
+    // Down has no draft left to bring back, so only the typed Z shows.
+    await active.sendKeys("Down");
+    await typeLiteral(active, "Z");
+    await waitForActiveFooter(active, (footer) => footer === "┃ Z");
     expect(active.isAlive()).toBe(true);
     expectCleanStderr();
   },

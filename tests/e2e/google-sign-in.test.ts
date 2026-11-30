@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { spawn as nodeSpawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   cleanupIsolatedTestHome,
@@ -945,3 +945,278 @@ tmuxTest(
   },
   60_000,
 );
+
+test("fx login google announces provider switch when changing from gateway and stays silent when already google", async () => {
+  const home = createIsolatedTestHome("fx-google-login-switch-notice-");
+  cleanups.push(() => cleanupIsolatedTestHome(home));
+  const google = startFakeGoogleOAuth({ email: "ultra@example.com", sub: "sub-switch-1" });
+  cleanups.push(() => google.stop());
+
+  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ provider: "gateway" }) + "\n", {
+    mode: 0o600,
+  });
+
+  const first = spawnFxLoginGoogle({ HOME: home, ...google.env });
+  expect((await fetch(await first.urlPromise, { redirect: "follow" })).status).toBe(200);
+  const firstResult = await first.closePromise;
+  expect(firstResult.code).toBe(0);
+  expect(firstResult.stderr).toBe("");
+  expect(firstResult.stdout).toContain(
+    "Google AI Pro or Ultra plan connected (ultra@example.com).\n" +
+      "Requests follow the Gemini API Unpaid Services Terms: https://ai.google.dev/gemini-api/terms#unpaid-services\n" +
+      "New chats now use Google with gemini-4-hydrogen. To go back, run fx provider gateway.\n",
+  );
+
+  // Re-running while settings.provider is already google prints nothing extra.
+  const second = spawnFxLoginGoogle({ HOME: home, ...google.env });
+  expect((await fetch(await second.urlPromise, { redirect: "follow" })).status).toBe(200);
+  const secondResult = await second.closePromise;
+  expect(secondResult.code).toBe(0);
+  expect(secondResult.stderr).toBe("");
+  expect(secondResult.stdout).toContain("Google AI Pro or Ultra plan connected (ultra@example.com).\n");
+  expect(secondResult.stdout).not.toContain("New chats now use");
+  expect(secondResult.stdout).not.toContain("To go back, run fx provider");
+}, TIMEOUT);
+
+const notEntitledBody = {
+  error: {
+    message:
+      "Using your Google AI plan in third-party apps requires an active Google AI Pro or Google AI Ultra subscription: https://one.google.com/settings?expand=upgrade",
+    code: "permission_denied",
+  },
+};
+
+const apiKeyInvalidBody = {
+  error: {
+    code: 400,
+    message: "API key not valid. Please pass a valid API key.",
+    status: "INVALID_ARGUMENT",
+    details: [
+      {
+        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+        reason: "API_KEY_INVALID",
+        domain: "googleapis.com",
+      },
+    ],
+  },
+};
+
+/// One Gemini reply that streams `text` and completes.
+function geminiTextReply(text: string): Response {
+  const id = "int_reply_1";
+  const events: Array<[string, unknown]> = [
+    ["interaction.created", {
+      event_type: "interaction.created",
+      interaction: { id, status: "in_progress", object: "interaction", model: "gemini-4-hydrogen" },
+    }],
+    ["step.start", { event_type: "step.start", index: 0, step: { type: "model_output" } }],
+    ["step.delta", { event_type: "step.delta", index: 0, delta: { type: "text", text } }],
+    ["step.stop", { event_type: "step.stop", index: 0 }],
+    ["interaction.completed", {
+      event_type: "interaction.completed",
+      interaction: { id, status: "completed", usage: { total_input_tokens: 12, total_output_tokens: 6 } },
+    }],
+    ["done", "[DONE]"],
+  ];
+  const body = events
+    .map(([name, data]) => `event: ${name}\ndata: ${typeof data === "string" ? data : JSON.stringify(data)}\n\n`)
+    .join("");
+  return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
+/// A Gemini server that answers each interaction with the next of
+/// `failures` while it fails, and with `reply` once `succeed` is called.
+/// It keeps every interaction body it was sent.
+function startScriptedGemini(failures: Array<() => Response>, reply: string) {
+  const bodies: string[] = [];
+  let failing = true;
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(request) {
+      const url = new URL(request.url);
+      if (request.method === "GET" && url.pathname === "/v1beta/models") {
+        return Response.json({ models: [{ name: "models/gemini-4-hydrogen", displayName: "Gemini 4 Hydrogen" }] });
+      }
+      bodies.push(await request.text());
+      if (!failing) return geminiTextReply(reply);
+      const next = failures.length > 1 ? failures.shift()! : failures[0]!;
+      return next();
+    },
+  });
+  return {
+    baseUrl: `http://127.0.0.1:${server.port}`,
+    bodies,
+    succeed() {
+      failing = false;
+    },
+    stop() {
+      server.stop(true);
+    },
+  };
+}
+
+type LogEntry = { kind: string; reason?: string };
+
+/// Every saved root session's log lines. A home with no saved session has
+/// none.
+function rootSessionLogs(home: string): LogEntry[][] {
+  const store = join(home, ".fx", "sessions", "v2");
+  if (!existsSync(store)) return [];
+  const logs: LogEntry[][] = [];
+  for (const name of readdirSync(store)) {
+    const path = join(store, name, "log.jsonl");
+    if (!existsSync(path)) continue;
+    const lines = readFileSync(path, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as LogEntry & { role?: string });
+    if (lines[0] && (lines[0] as { role?: string }).role === "child") continue;
+    logs.push(lines);
+  }
+  return logs;
+}
+
+/// What `fx` and `fx -c` would call an unfinished turn in `home`: one still
+/// open, or one a crash or a closed window ended.
+function unfinishedTurns(home: string): string[] {
+  const found: string[] = [];
+  for (const lines of rootSessionLogs(home)) {
+    const started = lines.filter((line) => line.kind === "turn_started").length;
+    const ended = lines.filter((line) => line.kind === "turn_committed" || line.kind === "turn_interrupted").length;
+    if (started > ended) found.push("open");
+    for (const line of lines) {
+      if (line.kind === "turn_interrupted" && (line.reason === "closed" || line.reason === "crash")) found.push(line.reason);
+    }
+  }
+  return found;
+}
+
+type AccountErrorCase = {
+  name: string;
+  /// Signs in to the Google plan, or uses a Gemini API key.
+  route: "plan" | "api-key";
+  failures: Array<() => Response>;
+  /// Text the account error shows, once the turn has ended on it.
+  notice: string;
+};
+
+const accountErrorCases: AccountErrorCase[] = [
+  {
+    name: "a plan 403",
+    route: "plan",
+    failures: [() => Response.json(notEntitledBody, { status: 403 })],
+    notice: "Upgrade: one.google.com",
+  },
+  {
+    name: "an invalid Gemini API key",
+    route: "api-key",
+    failures: [() => Response.json(apiKeyInvalidBody, { status: 400 })],
+    notice: "Google refused this Gemini API key",
+  },
+  {
+    name: "a plan 403 after a 503 retry",
+    route: "plan",
+    failures: [
+      () => Response.json({ error: { code: 503, message: "overloaded", status: "UNAVAILABLE" } }, { status: 503, headers: { "retry-after": "0" } }),
+      () => Response.json(notEntitledBody, { status: 403 }),
+    ],
+    notice: "Upgrade: one.google.com",
+  },
+];
+
+for (const scenario of accountErrorCases) {
+  tmuxTest(
+    `a clean exit after ${scenario.name} leaves no interrupted turn, and fx -c sends nothing again`,
+    async () => {
+      const home = createIsolatedTestHome("fx-google-account-exit-");
+      cleanups.push(() => cleanupIsolatedTestHome(home));
+      const copiedHome = createIsolatedTestHome("fx-google-account-exit-copy-");
+      cleanups.push(() => cleanupIsolatedTestHome(copiedHome));
+      const gateway = startFakeGateway([]);
+      cleanups.push(() => gateway.stop());
+      const google = startFakeGoogleOAuth({ email: "account-exit@example.com", sub: "sub-account-exit-1" });
+      cleanups.push(() => google.stop());
+      const gemini = startScriptedGemini([...scenario.failures], "Hello from Gemini");
+      cleanups.push(() => gemini.stop());
+
+      if (scenario.route === "plan") {
+        const login = spawnFxLoginGoogle({ HOME: home, ...google.env });
+        expect((await fetch(await login.urlPromise, { redirect: "follow" })).status).toBe(200);
+        expect((await login.closePromise).code).toBe(0);
+      } else {
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ provider: "google", model: "gemini-4-hydrogen" }));
+      }
+
+      const launch = async (fxHome: string, args: string, label: string) => {
+        const stderrPath = join(fxHome, `stderr-${label}.log`);
+        writeFileSync(stderrPath, "");
+        const session = await TmuxSession.create({
+          cmd: args ? `${FX_BIN} ${args}` : FX_BIN,
+          env: {
+            HOME: fxHome,
+            AI_GATEWAY_API_KEY: "test-gateway-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            GEMINI_API_KEY: scenario.route === "api-key" ? "AIzaSyFakeBadKey123456" : undefined,
+            FX_TEST_SKIP_ONBOARDING: "1",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            FX_TEST_GEMINI_BASE_URL: gemini.baseUrl,
+            FX_AUTO_UPGRADE: "0",
+            ...google.env,
+          },
+          stderrPath,
+          width: 110,
+          height: 30,
+        });
+        cleanups.push(() => session.kill());
+        await session.waitForComposer(TIMEOUT);
+        return { session, stderrPath };
+      };
+
+      const failedPrompt = "Trigger the account error";
+      const first = await launch(home, "", "first");
+      await first.session.sendText(failedPrompt);
+      await first.session.waitForPane((pane) => pane.replace(/\s+/g, " ").includes(scenario.notice), TIMEOUT);
+      await first.session.sendText("/exit");
+      await first.session.waitForSessionEnd(TIMEOUT);
+      expect(readFileSync(first.stderrPath, "utf8")).toBe("");
+
+      // The turn ended on the error, so the log has no turn that a later
+      // launch calls interrupted or sends again.
+      expect(unfinishedTurns(home)).toEqual([]);
+      cpSync(join(home, ".fx"), join(copiedHome, ".fx"), { recursive: true });
+      gemini.succeed();
+      const sentBefore = gemini.bodies.length;
+
+      // Plain fx points at no interrupted turn: by the time its own reply
+      // shows, the hint would have been written after the first frame.
+      const plain = await launch(copiedHome, "", "plain");
+      await plain.session.sendText("Say hello");
+      await plain.session.waitForText("Hello from Gemini", TIMEOUT);
+      expect(await plain.session.captureFullScrollback()).not.toContain("Interrupted turn");
+      expect(gemini.bodies.slice(sentBefore).filter((body) => body.includes(failedPrompt))).toEqual([]);
+      expect(readFileSync(plain.stderrPath, "utf8")).toBe("");
+      await plain.session.kill();
+
+      // fx -c opens the session with the failed message and sends nothing
+      // on its own: a resend would go out at launch, before the message
+      // typed after it.
+      const sentBeforeContinue = gemini.bodies.length;
+      const continued = await launch(home, "-c", "continue");
+      await continued.session.sendText("Say hello again");
+      await continued.session.waitForText("Hello from Gemini", TIMEOUT);
+      const scrollback = await continued.session.captureFullScrollback();
+      expect(scrollback).toContain(failedPrompt);
+      expect(scrollback).not.toContain("Resuming the interrupted request");
+      expect(scrollback).not.toContain("Interrupted turn");
+      const sentSinceContinue = gemini.bodies
+        .slice(sentBeforeContinue)
+        .filter((body) => !body.includes("Generate a short title"));
+      expect(sentSinceContinue.length).toBeGreaterThan(0);
+      expect(sentSinceContinue.filter((body) => !body.includes("Say hello again"))).toEqual([]);
+      expect(readFileSync(continued.stderrPath, "utf8")).toBe("");
+    },
+    90_000,
+  );
+}

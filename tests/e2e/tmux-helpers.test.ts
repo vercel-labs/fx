@@ -25,6 +25,8 @@ import {
   runFx,
 } from "../evals/eval-helpers";
 import { liveVercelChildEnv } from "../evals/live-vercel-runner";
+import { completion, createConfiguredProviderFixture, neverAnswers } from "./fixtures/chat-completions";
+import { parseCompleteJsonlLines } from "./saved-sessions";
 import { savedSessionIds, storeRoot } from "./saved-sessions";
 import {
   buildObservedCommand,
@@ -33,6 +35,7 @@ import {
   fakeGatewayToolCall,
   heldFakeGatewayFinalText,
   isVolatileTokenStatusRow,
+  lastComposerLine,
   localCreditsEnv,
   paneExitMatches,
   paneStatusFromTmux,
@@ -996,4 +999,396 @@ test("FXC-1250: turnSettled is false for every live turn row and true once settl
   for (const pane of settledPanes) {
     expect(turnSettled(pane)).toBe(true);
   }
+});
+
+// Exact JS replica of `wrappedStaticActivityLabel` (`src/ui/transcript/shimmer_runtime.zig`)
+// + `fitStatusLabel` (`src/ui/footer/render_input.zig`) so narrow-pane wrap tests match real panes.
+function wrapCut(text: string, maxWidth: number): string {
+  if (text.length <= maxWidth) return text;
+  const prefix = text.slice(0, maxWidth);
+  const lastSpace = Math.max(prefix.lastIndexOf(" "), prefix.lastIndexOf("\t"));
+  if (lastSpace > 0) return text.slice(0, lastSpace);
+  return prefix;
+}
+
+function wrapStaticActivityRow(
+  label: string,
+  cols: number,
+  options: { shortLabel?: string; preserveTrailingContext?: boolean; blinkOff?: boolean } = {},
+): string {
+  const chosen = options.shortLabel && cols > 0 && label.length > cols ? options.shortLabel : label;
+  const maxRows = 3;
+  let rendered = chosen;
+  if (chosen.length > cols) {
+    const prefix = chosen.slice(0, 2); // "• " or "⚠ " (2 columns)
+    const indent = "  ";
+    let remaining = chosen.slice(2);
+    const lines: string[] = [];
+    for (let row = 0; remaining.length > 0 && row < maxRows; row += 1) {
+      const available = Math.max(cols - 2, 1);
+      const lastRow = row + 1 === maxRows;
+      if (lastRow && remaining.length > available) {
+        const marker = cols >= 3 ? "..." : ".".repeat(cols);
+        const contentWidth = Math.max(available - marker.length, 0);
+        if (options.preserveTrailingContext) {
+          lines.push((row === 0 ? prefix : indent) + marker + remaining.slice(remaining.length - contentWidth));
+        } else {
+          const chunk = wrapCut(remaining, contentWidth) || remaining.slice(0, 1);
+          lines.push((row === 0 ? prefix : indent) + chunk + marker);
+        }
+        remaining = "";
+      } else {
+        const chunk = wrapCut(remaining, available) || remaining.slice(0, 1);
+        lines.push((row === 0 ? prefix : indent) + chunk);
+        remaining = remaining.slice(chunk.length).replace(/^[ \t]+/, "");
+      }
+    }
+    rendered = lines.join("\n");
+  }
+  if (options.blinkOff && rendered.startsWith("•")) {
+    return ` ${rendered.slice(1)}`;
+  }
+  return rendered;
+}
+
+test("FXC-2117: turnSettled is false for every recovery.zig live row across blink forms and narrow wraps", () => {
+  const reasons = [
+    "Offline",
+    "Connection lost",
+    "Unreadable reply",
+    "Gateway error",
+    "Gateway refused the login",
+    "Rate limited",
+    "Conversation too long",
+    "Retrying",
+  ];
+  const clocks = ["1s", "1m 12s", "1h 02m"];
+
+  const warningRows: Array<{ name: string; label: string; shortLabel?: string }> = [
+    { name: "waiting Offline (no attempt)", label: "⚠ Offline · next try in 12s" },
+    ...reasons.flatMap((reason) =>
+      clocks.map((clock) => ({
+        name: `waiting ${reason} (${clock})`,
+        label: `⚠ ${reason} · next try in ${clock} · attempt 2`,
+      }))
+    ),
+    {
+      name: "signInStatus polling",
+      label: "⚠ Sign-in expired · waiting 12s · trying again",
+      shortLabel: "⚠ Sign-in expired · waiting 12s",
+    },
+    {
+      name: "signInStatus waiting",
+      label: "⚠ Sign-in expired · waiting 1m 12s · next try in 4s",
+      shortLabel: "⚠ Sign-in expired · waiting 1m 12s",
+    },
+  ];
+
+  const retryingRows: Array<{ name: string; label: string }> = [
+    { name: "retrying compacting", label: "• Conversation too long · compacting, then retrying" },
+    { name: "retrying resuming", label: "• Resuming the interrupted request · attempt 2" },
+    { name: "retrying after_sign_in", label: "• Signed in · retrying · attempt 2" },
+    { name: "retrying after_user", label: "• Retrying · attempt 2" },
+    { name: "retrying after_content_filter", label: "• Blocked by the content filter · retrying (1/3)" },
+    { name: "retrying server no_fast", label: "• Gateway error · retrying without Fast · attempt 2" },
+    ...reasons.map((reason) => ({
+      name: `retrying ${reason}`,
+      label: `• ${reason} · retrying · attempt 2`,
+    })),
+  ];
+
+  const failures: Array<{ name: string; cols: number; blinkOff: boolean; rendered: string }> = [];
+
+  for (const row of warningRows) {
+    for (const cols of [80, 40, 32]) {
+      const rendered = wrapStaticActivityRow(row.label, cols, {
+        shortLabel: row.shortLabel,
+        preserveTrailingContext: true,
+      });
+      if (turnSettled(`${rendered}\n\n┃`)) {
+        failures.push({ name: row.name, cols, blinkOff: false, rendered });
+      }
+    }
+  }
+
+  for (const row of retryingRows) {
+    for (const cols of [80, 40, 32]) {
+      for (const blinkOff of [false, true]) {
+        const rendered = wrapStaticActivityRow(row.label, cols, {
+          preserveTrailingContext: false,
+          blinkOff,
+        });
+        if (turnSettled(`${rendered}\n\n┃`)) {
+          failures.push({ name: row.name, cols, blinkOff, rendered });
+        }
+      }
+    }
+  }
+
+  expect(failures).toEqual([]);
+});
+
+test("FXC-2117: turnSettled is true for recovery.zig stopped need-user and daily-limit rows across narrow wraps", () => {
+  const stoppedRows: Array<{ name: string; label: string; shortLabel?: string }> = [
+    { name: "dailyLimitStatus <60s", label: "⚠ Daily limit reached · resets in under a minute" },
+    { name: "dailyLimitStatus h+min", label: "⚠ Daily limit reached · resets in 2 h 15 min", shortLabel: "⚠ Daily limit reached" },
+    { name: "dailyLimitStatus h", label: "⚠ Daily limit reached · resets in 2 h" },
+    { name: "dailyLimitStatus min", label: "⚠ Daily limit reached · resets in 15 min" },
+    { name: "dailyLimitStatus bare", label: "⚠ Daily limit reached" },
+    { name: "needStatus sign_in", label: "⚠ Sign-in expired" },
+    { name: "needStatus quota", label: "⚠ Out of credits" },
+    {
+      name: "needStatus content_filter",
+      label: "⚠ Blocked by the content filter · press Esc and rephrase",
+      shortLabel: "⚠ Blocked by content filter · Esc, then rephrase",
+    },
+    { name: "needStatus rejected", label: "⚠ The provider rejected this request · press Esc" },
+    {
+      name: "needStatus too_long",
+      label: "⚠ Still too long after compacting · press Esc and shorten your message",
+      shortLabel: "⚠ Still too long · Esc, then shorten it",
+    },
+    {
+      name: "needStatus crash_loop",
+      label: "⚠ This request crashed fx twice · Enter to retry, Esc to cancel",
+      shortLabel: "⚠ Crashed fx twice · Enter retries, Esc cancels",
+    },
+    {
+      name: "needStatus stale",
+      label: "⚠ Interrupted more than a day ago · Enter to resume, Esc to cancel",
+      shortLabel: "⚠ Over a day old · Enter resumes, Esc cancels",
+    },
+  ];
+
+  const unexpectedUnsettled: Array<{ name: string; cols: number; rendered: string }> = [];
+  for (const row of stoppedRows) {
+    for (const cols of [80, 40, 32]) {
+      const rendered = wrapStaticActivityRow(row.label, cols, {
+        shortLabel: row.shortLabel,
+        preserveTrailingContext: true,
+      });
+      if (!turnSettled(`${rendered}\n\n┃`)) {
+        unexpectedUnsettled.push({ name: row.name, cols, rendered });
+      }
+    }
+  }
+  expect(unexpectedUnsettled).toEqual([]);
+});
+
+test("FXC-2117: turnSettled still settles on non-live terminal failure and finished recovery notices", () => {
+  const nonLiveTexts = [
+    "⚠ Network interrupted · stopped after 1 attempt\n\n┃",
+    "⚠ Network interrupted · OS error, see /trace · stopped after 3 attempts\n\n┃",
+    "⚠ Connection lost · stopped after 3 attempts\n\n┃",
+    "⚠ Connection lost · stream closed · stopped after 2 attempts\n\n┃",
+    "⚠ Response ended early · stopped after 3 attempts\n\n┃",
+    "⚠ Response ended early · stream interrupted · stopped after 1 attempt\n\n┃",
+    "⚠ Gateway stream timed out · stopped after 2 attempts\n\n┃",
+    "⚠ Provider unavailable · stopped after 3 attempts\n\n┃",
+    "⚠ Provider unavailable · HTTP 503 · no_available_providers: No providers are currently available · stopped after 4 attempts\n\n┃",
+    "⚠ Rate limited · stopped after 2 attempts\n\n┃",
+    "⚠ Rate limited · HTTP 429 · stopped after 3 attempts\n\n┃",
+    "⚠ Authentication expired · stopped after 1 attempt\n\n┃",
+    "⚠ Provider request limit reached · stopped after 1 attempt\n\n┃",
+    "⚠ Saved compaction · stopped after 1 attempt\n\n┃",
+    "⚠ blocked · content filter\n\n┃",
+    "⚠ blocked · content_filter: filtered · content filter\n\n┃",
+    "⚠ Response interrupted · partial output preserved\n\n┃",
+    "⚠ Tool state needs review · context preserved\n\n┃",
+    "⚠ Model response failed\n\n┃",
+    "⚠ Model response recovery ended\n\n┃",
+    "⚠ API access denied · HTTP 403 · Provider: wafer\n\n┃",
+    "⚠ Gateway error · HTTP 502\n\n┃",
+    "⚠ Your team has restricted access to this provider. Contact the owner of the account.\n\n┃",
+    "✓ Recovered · resumed after provider retry\n\n┃",
+    "  Blocked by the content filter. Change your request and send it again.\n\n┃",
+    "  Connection lost while inspecting the logs.\n\n┃",
+  ];
+  const unexpectedUnsettled = nonLiveTexts.filter((pane) => !turnSettled(pane));
+  expect(unexpectedUnsettled).toEqual([]);
+});
+
+test("FXC-2117: parseCompleteJsonlLines ignores a half-written trailing JSONL line", () => {
+  expect(parseCompleteJsonlLines("")).toEqual([]);
+  expect(parseCompleteJsonlLines('{"seq":1,"kind":"meta"}\n{"seq":2,"kind":"it')).toEqual([
+    { seq: 1, kind: "meta" },
+  ]);
+  expect(parseCompleteJsonlLines('{"seq":1,"kind":"meta"}\r\n{"seq":2,"kind":"item"}\r\n')).toEqual([
+    { seq: 1, kind: "meta" },
+    { seq: 2, kind: "item" },
+  ]);
+  expect(parseCompleteJsonlLines('{"seq":1,"kind":"meta"}\r\n{"seq":2,"kind":"it')).toEqual([
+    { seq: 1, kind: "meta" },
+  ]);
+  expect(parseCompleteJsonlLines('{"seq":1')).toEqual([]);
+});
+
+test("FXC-2279: turnSettled keeps without_effort_updates and cause_text live rows unsettled across 200/80/60/40/32 cols and blink forms while settling terminal rows", () => {
+  const widths = [200, 80, 60, 40, 32] as const;
+  const clocks = ["1s", "1m 12s", "1h 02m"] as const;
+  const causeText = "local did not send a first response within 500 ms; raise timeouts.first_response_ms";
+
+  const liveFailures: Array<{ name: string; cols: number; blinkOff: boolean; rendered: string }> = [];
+  for (const cols of widths) {
+    for (const blinkOff of [false, true]) {
+      const noEffort = wrapStaticActivityRow("• Retrying without the effort change", cols, {
+        preserveTrailingContext: false,
+        blinkOff,
+      });
+      if (turnSettled(`${noEffort}\n\n┃`)) {
+        liveFailures.push({ name: "without_effort_updates", cols, blinkOff, rendered: noEffort });
+      }
+
+      const causeRetry = wrapStaticActivityRow(`• ${causeText} · retrying · attempt 1`, cols, {
+        preserveTrailingContext: false,
+        blinkOff,
+      });
+      if (turnSettled(`${causeRetry}\n\n┃`)) {
+        liveFailures.push({ name: "retrying cause_text", cols, blinkOff, rendered: causeRetry });
+      }
+    }
+
+    for (const clock of clocks) {
+      const causeWait = wrapStaticActivityRow(`⚠ ${causeText} · next try in ${clock} · attempt 1`, cols, {
+        preserveTrailingContext: true,
+      });
+      if (turnSettled(`${causeWait}\n\n┃`)) {
+        liveFailures.push({ name: `waiting cause_text (${clock})`, cols, blinkOff: false, rendered: causeWait });
+      }
+    }
+  }
+  expect(liveFailures).toEqual([]);
+
+  const terminalRows = [
+    `⚠ ${causeText} for this connection in settings`,
+    `⚠ Gateway stream timed out · ${causeText} for this connection in settings · stopped after 2 attempts`,
+    `✗ Request failed: ${causeText} for this connection in settings`,
+    "⚠ Provider unavailable · stopped after 3 attempts",
+  ];
+  const unexpectedUnsettled: Array<{ row: string; cols: number; rendered: string }> = [];
+  for (const row of terminalRows) {
+    for (const cols of widths) {
+      const rendered = wrapStaticActivityRow(row, cols, { preserveTrailingContext: true });
+      if (!turnSettled(`${rendered}\n\n┃`)) {
+        unexpectedUnsettled.push({ row, cols, rendered });
+      }
+    }
+  }
+  expect(unexpectedUnsettled).toEqual([]);
+});
+
+test.skipIf(!tmuxAvailable())(
+  "FXC-2279: turnSettled stays false on a live first-response timeout row at 200 and 60 columns and settles once the turn ends",
+  async () => {
+    let calls = 0;
+    const f = createConfiguredProviderFixture((body) => {
+      calls += 1;
+      return calls <= 3 ? neverAnswers() : completion(body.model, "FIRST_RESPONSE_RECOVERED");
+    });
+    let tui: TmuxSession | null = null;
+    try {
+      f.settings.providers.local.timeouts = { first_response_ms: 500 };
+      f.save();
+      tui = await TmuxSession.create({ cwd: f.workspace, env: f.env, width: 200, height: 30 });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("hello");
+      await tui.sendKeys("Enter");
+
+      const widePane = await tui.waitForPane(
+        (pane) => /⚠ local did not send a first response within 500 ms; raise timeouts\.first_response_ms · next try in \d+s · attempt \d+/.test(pane),
+        20_000,
+      );
+      expect(turnSettled(widePane)).toBe(false);
+
+      await tui.resizeWindow(60, 30);
+      const narrowPane = await tui.waitForPane(
+        (pane) => /⚠ local did not send a first response within 500 ms; raise\s*\n\s*timeouts\.first_response_ms · next try in \d+s · attempt \d+/.test(pane),
+        20_000,
+      );
+      expect(turnSettled(narrowPane)).toBe(false);
+
+      await tui.waitForReplyAndTurnEnd("FIRST_RESPONSE_RECOVERED", 30_000);
+      const settledPane = await tui.capturePane();
+      expect(turnSettled(settledPane)).toBe(true);
+      expect(calls).toBe(4);
+    } finally {
+      await tui?.kill();
+      f.close();
+    }
+  },
+  60_000,
+);
+
+test("FXC-2279: turnSettled stays true when a finished reply quotes live waiting or retrying suffix text", () => {
+  const c2Pane200 = [
+    "𝒇x v0.0.18 · Run /help for commands",
+    "",
+    "┃ explain the status line",
+    "",
+    "  The status line said: local did not send a first response within 500 ms; raise timeouts.first_response_ms · retrying · attempt 2.",
+    "",
+    "  • local did not send a first response within 500 ms; raise timeouts.first_response_ms",
+    "  • ollama did not send a first response within 120 s; raise timeouts.first_response_ms for this connection in settings",
+    "",
+    "  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "  local did not send a first response within 500 ms; raise timeouts.first_response_ms · next try in 1s · attempt 1",
+    "",
+    "  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "",
+    "  QUOTE_DONE",
+    "",
+    "  0s (↑6 ↓3)",
+    "",
+    "┃",
+    "",
+    "ask · local-model",
+    "",
+  ].join("\n");
+
+  const c2Pane32 = [
+    "  retrying · attempt 2.",
+    "",
+    "  • local did not send a first",
+    "    response within 500 ms; raise",
+    "    timeouts.first_response_ms",
+    "  • ollama did not send a first",
+    "    response within 120 s; raise",
+    "    timeouts.first_response_ms",
+    "    for this connection",
+    "    in settings",
+    "",
+    "  ──────────────────────────────",
+    "  local did not send a first res",
+    "  ponse within 500 ms; raise tim",
+    "  eouts.first_response_ms · next",
+    "   try in 1s · attempt 1",
+    "",
+    "  ──────────────────────────────",
+    "",
+    "  QUOTE_DONE",
+    "",
+    "  0s (↑6 ↓3)",
+    "",
+    "┃",
+    "",
+    "ask · local-model",
+    "",
+  ].join("\n");
+
+  expect({
+    wide: turnSettled(c2Pane200),
+    narrow: turnSettled(c2Pane32),
+  }).toEqual({
+    wide: true,
+    narrow: true,
+  });
+});
+
+test("lastComposerLine returns the final unindented composer line or undefined", () => {
+  expect(lastComposerLine("")).toBeUndefined();
+  expect(lastComposerLine("• Ready\n  status\n❯ prompt\n")).toBeUndefined();
+  expect(lastComposerLine("┃ SWITCH_USER HIDDEN_FAIL_PROMPT\n\n  reply\n\n┃   ")).toBe("┃");
+  expect(lastComposerLine("┃ first   \r\n  body\r\n┃ second   \r\n")).toBe("┃ second");
+  expect(lastComposerLine("  ┃ item\n  ┃ second")).toBeUndefined();
+  expect(lastComposerLine("┃ search\n  ┃ item")).toBe("┃ search");
 });

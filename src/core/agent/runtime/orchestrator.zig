@@ -6,10 +6,14 @@ const skill_runtime = @import("../../skills/skill_runtime.zig");
 const skill_contract = @import("../../skills/skill_contract.zig");
 const skill_invocation = @import("../../skills/skill_invocation.zig");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
+// libfx's kernel loads no skills; its hosts send skills as instructions and host tools.
+const skills_built = !build_options.libfx_kernel;
 const agent_steps = @import("../../config/agent_steps.zig");
 const context_limits = @import("../../config/context_limits.zig");
 const model_capabilities = @import("../../config/model_capabilities.zig");
 const model_provider = @import("../../config/model_provider.zig");
+const served_model = @import("../../config/served_model.zig");
 const model_catalog = @import("../../gateway/model_catalog.zig");
 const types = @import("../../shared/types.zig");
 const history_range = @import("../../shared/history_range.zig");
@@ -57,6 +61,7 @@ const credential_renewal = @import("credential_renewal.zig");
 const runtime_lifecycle = @import("lifecycle.zig");
 const runtime_prompt_context = @import("prompt_context.zig");
 const runtime_context_state = @import("runtime_context.zig");
+const effort_anchor_state = @import("effort_anchor.zig");
 const compactor = @import("../../compactor/compactor.zig");
 const runtime_text_completion = @import("text_completion.zig");
 const compaction_activity = @import("../../output/compaction_activity.zig");
@@ -2976,17 +2981,11 @@ fn resolveLiveToolAuthority(
         debug_trace.logf("permission", "event=live_authority_target_failure call_id={s} tool_name={s} err={s}", .{ call.id, call.name, @errorName(err) });
         return .{ .tool_failure = failure };
     };
-    const command_call = try tooling_tool_admission.callUsesCommandAuthority(
+    const target_kind = try tooling_tool_admission.permissionTargetKindForCallWithRegistry(
         deps.tool_registry,
         arena,
         call,
     );
-    const target_kind = if (command_call)
-        tool_dispatch.PermissionTargetKind.command_cwd
-    else if (deps.tool_registry.lookup(call.name)) |tool|
-        tool.permission_target_kind
-    else
-        .none;
     return .{ .resolved = try provider.resolve(
         arena,
         call,
@@ -5317,6 +5316,23 @@ fn noteSettledCall(
     };
 }
 
+/// Tells the person that a custom connection's reply named another model,
+/// through the session notice path every host wires. Each host shows a
+/// notice once per session, so the same pair is not repeated. Runs before the
+/// record goes to the event queue, which may free it.
+fn noteServedModel(deps: *const AgentRuntimeDeps, record: types.ModelCallRecord) void {
+    const served = record.served_model orelse return;
+    const push = deps.push_session_notice orelse return;
+    const text = served_model.notice(std.heap.c_allocator, record.model, served) catch |err| {
+        debug_trace.logf("agent", "served model notice dropped err={s}", .{@errorName(err)});
+        return;
+    };
+    defer std.heap.c_allocator.free(text);
+    push(deps.ctx, served_model.notice_topic, text) catch |err| {
+        debug_trace.logf("agent", "served model notice dropped err={s}", .{@errorName(err)});
+    };
+}
+
 fn publishModelCall(deps: *const AgentRuntimeDeps, record: types.ModelCallRecord) void {
     const owned = types.dupeModelCallRecord(std.heap.c_allocator, record) catch |err| {
         debug_trace.logf("agent", "model call record dropped err={s} dropped=live_call_record", .{@errorName(err)});
@@ -5327,6 +5343,7 @@ fn publishModelCall(deps: *const AgentRuntimeDeps, record: types.ModelCallRecord
 
 /// Shows an owned call record in Ctrl+O, giving it to the event queue.
 fn publishHeldModelCall(deps: *const AgentRuntimeDeps, owned: types.ModelCallRecord) void {
+    noteServedModel(deps, owned);
     deps.push_event(deps.ctx, .{ .model_call = owned }) catch |err| {
         types.freeModelCallRecordStrings(std.heap.c_allocator, owned);
         debug_trace.logf("agent", "model call record publication failed err={s} dropped=live_call_record", .{@errorName(err)});
@@ -5334,15 +5351,25 @@ fn publishHeldModelCall(deps: *const AgentRuntimeDeps, owned: types.ModelCallRec
 }
 
 /// The record of a turn request that returned a result, cancelled when a
-/// stop was asked for while it streamed.
+/// stop was asked for while it streamed. It keeps the estimate of the request
+/// it measured, made on `history`, which a resumed process calibrates from.
 fn settledCallRecord(
-    provider: []const u8,
+    provider: *const model_provider.ProviderId,
     model: []const u8,
     started_ms: i64,
     result: *const runtime_gateway_step.StreamResult,
     cancel_flag: *const std.atomic.Value(bool),
+    request_cost: ?runtime_prompt_context.RequestCost,
+    history: []const HistoryTurn,
 ) types.ModelCallRecord {
-    return model_call_record.ofResult(provider, model, .turn, started_ms, io_mod.milliTimestamp(), result, cancel_flag.load(.seq_cst));
+    var record = model_call_record.ofResult(provider.label(), model, .turn, started_ms, io_mod.milliTimestamp(), result, cancel_flag.load(.seq_cst));
+    model_call_record.gateServedModel(&record, std.meta.activeTag(provider.*) == .configured);
+    if (request_cost) |cost| {
+        var estimate = runtime_prompt_context.estimateOf(cost);
+        estimate.compaction_count = runtime_agent.compactionCount(history);
+        record.request_estimate = estimate;
+    }
+    return record;
 }
 
 /// The turn's model call sink for requests made outside the step loop, such
@@ -5351,8 +5378,13 @@ const TurnModelCalls = struct {
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
 
-    fn sink(self: *TurnModelCalls, provider: []const u8) model_call_record.Sink {
-        return .{ .context = self, .record_fn = record, .provider = provider };
+    fn sink(self: *TurnModelCalls, provider: *const model_provider.ProviderId) model_call_record.Sink {
+        return .{
+            .context = self,
+            .record_fn = record,
+            .provider = provider.label(),
+            .custom_connection = std.meta.activeTag(provider.*) == .configured,
+        };
     }
 
     fn record(context: *anyopaque, value: types.ModelCallRecord) void {
@@ -5411,6 +5443,66 @@ fn discardCompletionProse(
     completed.completion.provider_state_json = if (selected) |value| value.parts_json else null;
 }
 
+/// A request that resumes the one a previous fx process left unfinished, as
+/// opposed to a turn that continues a yielded one. A resume's prompt is the
+/// resume prompt, so the prompt tells a yielded resume apart.
+fn isResumedRequest(job: QueuedPrompt) bool {
+    return job.recovery_resume != null and (job.continuation == null or session_runtime.isResumePrompt(job.prompt));
+}
+
+/// The history this turn's requests send: a resumed request leaves out the
+/// resumes a later one replaced. The projection, the turn's effort decision
+/// and the request's effort anchor all read this one (D106).
+fn sentHistory(job: QueuedPrompt) []const HistoryTurn {
+    return if (isResumedRequest(job)) session_runtime.withoutSupersededResumes(job.history) else job.history;
+}
+
+/// The options of the compaction request made from a step's own `options`.
+/// On a model that takes effort changes as messages, it names the session's
+/// first effort, the one a provider block saves as `reasoning_anchor`, even
+/// when the step names another: a lower-effort resend after a cut reply
+/// (FXC-1415), or a resend without the updates a fallback refused (D106).
+/// After such a refusal it sends no updates, as the compaction's own resend
+/// does (`text_completion.zig` compactWithProvider).
+fn compactionRequestOptions(
+    capabilities: model_capabilities.Capabilities,
+    options: model_capabilities.ResolvedProviderOptions,
+    effort_anchor: ?types.ReasoningEffort,
+    takes_effort_updates: bool,
+    updates_refused: bool,
+) model_capabilities.ResolvedProviderOptions {
+    const anchor = effort_anchor orelse return options;
+    if (!takes_effort_updates) return options;
+    var anchored = model_capabilities.withEffortUpdates(capabilities, options, anchor);
+    if (updates_refused) anchored.effort_updates = null;
+    return anchored;
+}
+
+test "a compaction request names the session's first effort, and sends no updates after a refusal" {
+    const effort = types.ReasoningEffort.literal;
+    const listed = [_]types.ReasoningEffort{ effort("low"), effort("medium"), effort("high") };
+    const capabilities: model_capabilities.Capabilities = .{ .reasoning_efforts = .fromSlice(&listed) };
+    const step: model_capabilities.ResolvedProviderOptions = .{ .reasoning = effort("low") };
+    const anchored = compactionRequestOptions(capabilities, step, effort("high"), true, false);
+    try std.testing.expectEqualStrings("high", anchored.reasoning.?.label());
+    try std.testing.expect(anchored.effort_updates != null);
+    const refused = compactionRequestOptions(capabilities, step, effort("high"), true, true);
+    try std.testing.expectEqualStrings("high", refused.reasoning.?.label());
+    try std.testing.expect(refused.effort_updates == null);
+    // No anchor, or a model that takes no updates, keeps the step's own options.
+    try std.testing.expectEqualStrings("low", compactionRequestOptions(capabilities, step, null, true, false).reasoning.?.label());
+    try std.testing.expectEqualStrings("low", compactionRequestOptions(capabilities, step, effort("high"), false, false).reasoning.?.label());
+}
+
+/// Whether `messages`, the part of the running turn a compaction kept, hold
+/// a step the model already answered.
+fn hasAssistantStep(messages: []const ChatMessage) bool {
+    for (messages) |message| {
+        if (message.role == .assistant) return true;
+    }
+    return false;
+}
+
 /// What a route's stream says binds, as the compactor asks it.
 const RouteBinds = struct {
     provider: agent_stream_provider.Provider,
@@ -5419,6 +5511,32 @@ const RouteBinds = struct {
         return self.provider.bindsReasoning(model);
     }
 };
+
+/// The model whose reasoning `provider`'s route binds in a raw turn fx's own
+/// summary kept in `history`, or null. A compaction of such a history
+/// summarizes every turn (`compactor.Request.fold_every_turn`), whether the
+/// next turn or `/compact` starts it.
+pub fn keptReasoningToRefold(arena: Allocator, provider: agent_stream_provider.Provider, history: []const types.HistoryTurn) !?[]const u8 {
+    const model = (try compactor.keptReasoningToRefold(arena, history, RouteBinds{ .provider = provider })) orelse return null;
+    compactor.traceLog(false, "kept turns after fx's summary hold reasoning that model={f} binds; fx compacts them first", .{text_utils.terminalSafe(model)});
+    return model;
+}
+
+/// Says why a turn ends before its first request: a PreCompact hook blocked
+/// the summary that the session's kept turns need before `model` can
+/// continue. Without it the request sends kept reasoning the model refuses
+/// after fx's old summary, and no reasoning is dropped to get around that.
+/// `model` comes from the saved session, so it is shown terminal-safe
+/// (R4.6). The reason is the turn's failure text, which ACP sends as an agent
+/// message (`tests/tla/acp/AcpNotices.tla` NoTurnEndingNotice).
+fn reportBlockedRefold(deps: *const AgentRuntimeDeps, arena: Allocator, model: []const u8) !void {
+    const shown = text_utils.terminalSafe(model);
+    debug_trace.logf("context_compaction", "turn stopped before its first request: a PreCompact hook blocked the summary that kept turns need model={f}", .{shown});
+    const reason = try arena.print("This session needs a new summary before {f} can continue; a PreCompact hook blocked it.", .{shown});
+    deps.pushTurnFailureWarning(reason) catch |err| {
+        debug_trace.logf("hooks", "blocked summary notice dropped: {s}", .{@errorName(err)});
+    };
+}
 
 fn projectEmptyHistoryReplay(
     arena: Allocator,
@@ -6832,18 +6950,23 @@ fn appendPermissionFeedbackAfterToolResult(
     }
 }
 
+/// A model that takes effort changes as messages needs its listed efforts at
+/// every turn, at the default effort too: the request's anchor and the turn's
+/// update are checked against them (D106).
 fn requiresResolvedRequestCapabilities(
     has_images: bool,
     vision_policy_needs_capabilities: bool,
     effort: types.ReasoningEffort,
     fast_mode: bool,
+    takes_effort_updates: bool,
     available: model_capabilities.Capabilities,
 ) bool {
     return has_images or
         available.context_window == null or
         (vision_policy_needs_capabilities and available.image_input_support == .unknown) or
         (!effort.isDefault() and !model_capabilities.reasoningEffortSupported(available, effort)) or
-        (fast_mode and !available.supports_fast_mode);
+        (fast_mode and !available.supports_fast_mode) or
+        (takes_effort_updates and available.reasoning_efforts.len == 0);
 }
 
 test "request capabilities resolve before capacity planning and Vision routing" {
@@ -6852,6 +6975,7 @@ test "request capabilities resolve before capacity planning and Vision routing" 
         true,
         .auto,
         false,
+        false,
         .{},
     ));
     try std.testing.expect(requiresResolvedRequestCapabilities(
@@ -6859,12 +6983,14 @@ test "request capabilities resolve before capacity planning and Vision routing" 
         false,
         .auto,
         false,
+        false,
         .{},
     ));
     try std.testing.expect(!requiresResolvedRequestCapabilities(
         false,
         true,
         .auto,
+        false,
         false,
         .{ .context_window = 128_000, .image_input_support = .non_native },
     ));
@@ -6873,6 +6999,7 @@ test "request capabilities resolve before capacity planning and Vision routing" 
         true,
         .auto,
         false,
+        false,
         .{ .context_window = 128_000, .image_input_support = .native },
     ));
     try std.testing.expect(!requiresResolvedRequestCapabilities(
@@ -6880,8 +7007,30 @@ test "request capabilities resolve before capacity planning and Vision routing" 
         false,
         .auto,
         false,
+        false,
         .{ .context_window = 128_000 },
     ));
+}
+
+/// A model that takes effort updates but still lists no efforts after the
+/// lookup, because the catalog failed or does not list it, gets no anchor and
+/// no update, so its requests leave out what the session saved (R3.8).
+fn traceUnsentEffortState(arena: Allocator, model: []const u8, history: []const types.HistoryTurn) Allocator.Error!void {
+    const state = (try effort_anchor_state.savedState(arena, history)) orelse return;
+    const anchor = if (state.anchor) |*named| named.label() else "none";
+    debug_trace.logf("agent", "effort state left out model={s} anchor={s} saved_updates={d} reason=the model lists no efforts after the capability lookup, so the request names no reasoning and sends no update", .{ model, anchor, state.updates });
+}
+
+test "request capabilities resolve at any effort for a model that takes effort updates but lists no efforts yet (D106)" {
+    const listed = [_]types.ReasoningEffort{ types.ReasoningEffort.literal("low"), types.ReasoningEffort.literal("high") };
+    const known_window: model_capabilities.Capabilities = .{ .context_window = 400_000 };
+    const known_efforts: model_capabilities.Capabilities = .{ .context_window = 400_000, .reasoning_efforts = .fromSlice(&listed) };
+    for ([_]types.ReasoningEffort{ .auto, types.ReasoningEffort.literal("low") }) |effort| {
+        try std.testing.expect(requiresResolvedRequestCapabilities(false, false, effort, false, true, known_window));
+        try std.testing.expect(!requiresResolvedRequestCapabilities(false, false, effort, false, true, known_efforts));
+    }
+    // Another model's default effort needs no efforts, as before.
+    try std.testing.expect(!requiresResolvedRequestCapabilities(false, false, .auto, false, false, known_window));
 }
 
 const PreparedSkills = struct {
@@ -7350,6 +7499,7 @@ fn processQueuedPromptInner(
         vision_fallback_available,
         config.effort,
         config.fast_mode,
+        deps.agent_stream_provider.effortUpdates(job.model),
         request_capabilities,
     )) {
         resolve_capabilities: while (true) {
@@ -7410,11 +7560,11 @@ fn processQueuedPromptInner(
             return;
         }
     }
-    var skill_section = try prepareSkillCatalog(arena, deps, config, request_capabilities.context_window);
-    defer if (skill_section) |*section| section.deinit(arena);
+    var skill_section: ?skill_runtime.BoundedPromptSection = if (skills_built) try prepareSkillCatalog(arena, deps, config, request_capabilities.context_window) else null;
+    defer if (skills_built) if (skill_section) |*section| section.deinit(arena);
     var explicit_section: ?skill_invocation.ExplicitPromptSection = null;
-    defer if (explicit_section) |*section| section.deinit(arena);
-    if (skill_section != null or config.skill_bindings.len > 0) {
+    defer if (skills_built) if (explicit_section) |*section| section.deinit(arena);
+    if (skills_built and (skill_section != null or config.skill_bindings.len > 0)) {
         explicit_section = load_explicit: while (true) {
             const prepared = skill_invocation.buildExplicitPromptSection(arena, config.skill_catalog, job.prompt, config.skill_bindings, config.context_limits, config.cancel_flag) catch |err| {
                 if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
@@ -7461,6 +7611,7 @@ fn processQueuedPromptInner(
             debug_trace.logf("skills", "explicit skill note queued index={d} bytes={d}", .{ explicit_note_index.?, section.text.len });
         }
     }
+    agent.restoreRequestTokenCalibration(job.history, job.model);
     const toolbox_menu = try toolboxMenu(arena, deps, config, agent, job, finalization, if (skill_section) |*section| section else null, request_capabilities.context_window, &within_turn_suffix);
     try appendStablePromptContext(arena, deps, config, toolbox_menu orelse if (skill_section) |section| section.text else null, &stable_prefix);
     // The session's start context, from SessionStart or SubagentStart, is the same in every request of the
@@ -7484,12 +7635,12 @@ fn processQueuedPromptInner(
     );
     // A resumed request continues the turn fx stopped, so the stopped turn is
     // projected without its abort note, as a steering continuation is, and
-    // superseded resumes are dropped. A turn that continues a yielded one
+    // superseded resumes are dropped. A turn that continues a stopped one
     // projects its history as that turn did, so it is a resumed request when
-    // the yielded turn was one. A resume's prompt is the resume prompt, so the
+    // the stopped turn was one. A resume's prompt is the resume prompt, so the
     // prompt tells us which.
-    const resumed_request = job.recovery_resume != null and (!job.continues_yielded_turn or session_runtime.isResumePrompt(job.prompt));
-    const resumed_history = if (resumed_request) session_runtime.withoutSupersededResumes(job.history) else job.history;
+    const resumed_request = isResumedRequest(job);
+    const resumed_history = sentHistory(job);
     if (job.delivery.isContinuation() or resumed_request) {
         try session_runtime.appendSteeringActiveContextHistoryChatMessages(
             arena,
@@ -7530,6 +7681,25 @@ fn processQueuedPromptInner(
             job.images = images;
         }
     }
+    // Every save of the turn carries the effort it asked for and the update
+    // it decided to send, the prompt's first one included, for a model that
+    // takes effort changes as messages (D106). The turn decides once, here,
+    // with the same listed efforts the request writer checks. A recovered
+    // turn keeps what its first attempt saved.
+    if (deps.agent_stream_provider.effortUpdates(job.model)) {
+        if (request_capabilities.reasoning_efforts.len == 0) try traceUnsentEffortState(arena, job.model, resumed_history);
+        const saved = if (job.recovery_checkpoint) |checkpoint| checkpoint.execution else null;
+        if (saved != null and saved.?.turn_effort != null) {
+            finalization.turn_effort = saved.?.turn_effort;
+            finalization.effort_update = saved.?.effort_update;
+        } else {
+            // Against the history this turn's requests send: a resume
+            // leaves out the one it replaces.
+            const decision = try effort_anchor_state.decide(arena, resumed_history, request_capabilities.reasoning_efforts.slice(), config.effort);
+            finalization.turn_effort = config.effort;
+            finalization.effort_update = decision.update;
+        }
+    }
     // Hook context and PostModelSwitch notes reach the model as one fx-own message after the prompt, saved as
     // steering at this boundary so the next request starts with it.
     if (try turnStartContext(arena, prompt_context, turn_hooks.takeSessionNotes(arena))) |text| {
@@ -7562,6 +7732,7 @@ fn processQueuedPromptInner(
         else
             job.prompt,
         .images = job.images,
+        .effort_update = finalization.effort_update,
     };
 
     var stop_state = CommonStopState{};
@@ -7614,6 +7785,24 @@ fn processQueuedPromptInner(
                 stop_state.retained_candidate,
                 stop_state.latest_partial,
                 &stop_state.terminal_materializing,
+            ) catch |secondary_err| {
+                if (deps.compaction_failure) |out| out.* = null;
+                return secondary_err;
+            };
+        } else if (err == error.CompactionBlockedByHook and
+            !stop_state.terminal_materializing and
+            finalization.state == .open)
+        {
+            runtime_finalization.finishFailureKeepingPrompt(
+                deps,
+                finalization,
+                arena,
+                job,
+                within_turn_suffix.items,
+                &summary_accumulator,
+                &finish_trace,
+                &stop_state.terminal_materializing,
+                "error",
             ) catch |secondary_err| {
                 if (deps.compaction_failure) |out| out.* = null;
                 return secondary_err;
@@ -8163,9 +8352,11 @@ pub fn compactionSize(agent: *const runtime_agent.Agent, capabilities: model_cap
 /// The one way context gets compacted: manual, automatic and provider-overflow
 /// compaction all come here. fx-compactor turns the raw conversation into a
 /// checkpoint; this saves it and reports progress. Null when there was
-/// nothing to compact. `alloc` owns the result.
+/// nothing to compact. `alloc` owns the result, and may be the turn's arena;
+/// `work` gives back what is freed with it, as `compactor.compact` needs.
 pub fn compactContext(
     alloc: Allocator,
+    work: Allocator,
     deps: *const AgentRuntimeDeps,
     request: ContextCompactionRequest,
 ) !?compactor.Result {
@@ -8180,7 +8371,7 @@ pub fn compactContext(
         .before_summary = request.before_summary,
     };
     if (progress.operation_id) |id| deps.compaction_activity.?.running(deps.ctx, id, .preparation);
-    return compactWithProgress(alloc, deps, request, &progress) catch |err| {
+    return compactWithProgress(alloc, work, deps, request, &progress) catch |err| {
         if (err == error.Cancelled) {
             compactor.traceEvent(trace_ctx, .transaction_failed, "stage={s} origin={s} err={s}", .{ @tagName(progress.stage), @tagName(request.activity_origin), @errorName(err) });
         } else {
@@ -8196,6 +8387,7 @@ pub fn compactContext(
 
 fn compactWithProgress(
     alloc: Allocator,
+    work: Allocator,
     deps: *const AgentRuntimeDeps,
     request: ContextCompactionRequest,
     progress: *CompactionProgress,
@@ -8205,7 +8397,7 @@ fn compactWithProgress(
     var compactor_request = request.compactor;
     compactor_request.progress = progress.interface();
     compactor_request.instructions = request.instructions;
-    var result = try compactor.compact(alloc, compactor_request) orelse {
+    var result = try compactor.compact(alloc, work, compactor_request) orelse {
         compactor.traceEvent(trace_ctx, .decision, "decision=no_op origin={s} reason=nothing_to_compact", .{@tagName(request.activity_origin)});
         if (progress.operation_id) |id| deps.compaction_activity.?.settle(deps.ctx, id, .{ .outcome = .no_op });
         return null;
@@ -8628,7 +8820,20 @@ test "compaction activity transaction settles only after publication and preserv
                 .trace_ctx = .{ .turn_id = 19 },
             },
         };
-        const result = compactContext(alloc, &deps, request);
+        // The first case runs as a turn does: the turn's arena keeps the
+        // result, and the summary works in an allocator that frees, which
+        // holds nothing once `compactContext` returns.
+        var turn_arena: std.heap.ArenaAllocator = .init(alloc);
+        defer turn_arena.deinit();
+        var work: testing_allocator.LiveBytes = .{ .child = alloc };
+        const result = if (case == 0)
+            compactContext(turn_arena.allocator(), work.allocator(), &deps, request)
+        else
+            compactContext(alloc, alloc, &deps, request);
+        if (case == 0) {
+            try std.testing.expect(work.peak > 0);
+            try std.testing.expectEqual(@as(usize, 0), work.live);
+        }
         if (case < 2) {
             var outcome = (try result).?;
             defer outcome.deinit();
@@ -8663,7 +8868,7 @@ test "compaction activity transaction settles only after publication and preserv
         deps.compaction_activity = null;
         provenance = null;
         host.cancel.store(true, .seq_cst);
-        try std.testing.expectError(error.Cancelled, compactContext(alloc, &deps, request));
+        try std.testing.expectError(error.Cancelled, compactContext(alloc, alloc, &deps, request));
         try std.testing.expect(provenance == null);
     }
 }
@@ -8772,8 +8977,7 @@ fn processQueuedPromptLoop(
     // A session saved with raw turns after fx's own summary whose reasoning
     // the route binds compacts them all before its first request
     // (`tests/tla/compaction/ProviderCompaction.tla` Refold).
-    var refold_kept = try compactor.keptReasoningToRefold(arena, compaction_history, RouteBinds{ .provider = deps.agent_stream_provider });
-    if (refold_kept) |model| compactor.traceLog(false, "kept turns after fx's summary hold reasoning that model={s} binds; the turn compacts them first", .{model});
+    var refold_kept = try keptReasoningToRefold(arena, deps.agent_stream_provider, compaction_history);
     var compacted_suffix_len: usize = 0;
     // Where the named skills' note sits in `within_turn_suffix` (D95).
     var explicit_note_index = skills.explicit_note_index;
@@ -8915,7 +9119,7 @@ fn processQueuedPromptLoop(
     for (config.initial_dynamic_tools) |tool| {
         selected_dynamic_tools.appendAssumeCapacity(tool);
     }
-    const current_user_effective = current_user_message;
+    var current_user_effective = current_user_message;
     const initial_pending_image_ids = try arena.alloc(usize, job.images.len);
     for (job.images, 0..) |attachment, index| initial_pending_image_ids[index] = attachment.id;
     if (initial_pending_image_ids.len > 0) {
@@ -8984,7 +9188,7 @@ fn processQueuedPromptLoop(
     // A turn that continues a yielded one sends the request the yield
     // stopped, so the recovery module shows no retry for it.
     var recovery_resume: ?types.RecoveryResume = if (job.recovery_resume) |resumed|
-        .{ .record = resumed.record, .stale = resumed.stale, .continues = job.continues_yielded_turn }
+        .{ .record = resumed.record, .stale = resumed.stale, .continues = job.continuation == .yielded }
     else
         null;
     // Whether this prompt has sent a request yet, for a host that stops the
@@ -9000,6 +9204,13 @@ fn processQueuedPromptLoop(
     );
     finalization.captured_runtime_context = runtime_context.captured;
     debug_trace.logf("context", "runtime context saved_copy={} known_update={}", .{ runtime_context.frozen != null, runtime_context.known_update != null });
+    // Every request names the session's first effort, and a later change
+    // rides as an update before its turn's message (D106).
+    // It reads the history the turn's decision read (`sentHistory`).
+    var effort_anchor: ?types.ReasoningEffort = if (finalization.turn_effort) |asked|
+        (try effort_anchor_state.sessionAnchor(arena, sentHistory(initial_job))) orelse asked
+    else
+        null;
     var step: usize = 0;
     agent_steps_loop: while (agent_steps.allowsStep(config.agent_step_limit, step)) : (step += 1) {
         // Each step is one reply, which the user's Stop hooks judge on its own. A steering or
@@ -9248,6 +9459,7 @@ fn processQueuedPromptLoop(
         }
 
         while (true) {
+            google_sign_in_required = false;
             if (reset_stream_for_next_attempt) {
                 try stream_ctx.beginRecoveryAttempt();
                 reset_stream_for_next_attempt = false;
@@ -9344,8 +9556,8 @@ fn processQueuedPromptLoop(
                     // connection fx could not make.
                     const failure = if (deps.model_catalog_failure) |catalog_failure| catalog_failure(deps.ctx) else null;
                     if (try catalogUnreachableImageLine(overlay_arena, failure, model_catalog.serviceName(job.provider))) |line| {
-                        try deps.push_text(deps.ctx, .{ .operational = line });
-                        try deps.push_text(deps.ctx, .{ .operational = "\n" });
+                        try deps.push_text(deps.ctx, .{ .turn_failure = line });
+                        try deps.push_text(deps.ctx, .{ .turn_failure = "\n" });
                     }
                     return error.ModelImageCapabilityUnavailable;
                 },
@@ -9502,7 +9714,7 @@ fn processQueuedPromptLoop(
                         try overlay_arena.print("{s}{s}", .{ sentence, custom_effort_hint })
                     else
                         sentence;
-                    try push(deps.ctx, notice);
+                    try push(deps.ctx, "effort", notice);
                 }
             }
             // Fast drops silently when the catalog cannot confirm support.
@@ -9534,6 +9746,21 @@ fn processQueuedPromptLoop(
                     try deps.push_text(deps.ctx, .{ .operational = "\n" });
                 }
             }
+            // The anchor and the saved updates go only to a model that takes
+            // effort changes as messages: a subagent's request can go on on
+            // another model after a wait (`applyContinuedSelection`), and that
+            // model gets its own effort (D106). A resend after a reply cut
+            // while it reasoned names its lower effort itself, so that effort
+            // applies; the next step names the anchor again. So does a
+            // request the recovery module sends again without its updates
+            // after a provider refused them.
+            const takes_effort_updates = deps.agent_stream_provider.effortUpdates(gateway_model);
+            if (effort_anchor) |anchor| if (resend_effort == null and takes_effort_updates and !request_recovery.send.no_effort_updates) {
+                provider_opts = model_capabilities.withEffortUpdates(request_capabilities, provider_opts, anchor);
+            };
+            var sent_effort_labels_buffer: [256]u8 = undefined;
+            var sent_effort_labels: std.Io.Writer = .fixed(&sent_effort_labels_buffer);
+            const sent_effort_updates = model_capabilities.sentEffortUpdates(provider_opts, request_messages, &sent_effort_labels);
             const tool_choice: types.ToolChoice = if (recovery_strategy == .reconcile_tool)
                 .none
             else if (configured_first_tool_choice_pending and vision_mode != .required)
@@ -9689,7 +9916,7 @@ fn processQueuedPromptLoop(
                     var turn_model_calls: TurnModelCalls = .{ .deps = deps, .finalization = finalization };
                     var summary_model: runtime_text_completion.CompactorCaller = .{
                         .observer = deps.observer,
-                        .model_calls = turn_model_calls.sink(job.provider.label()),
+                        .model_calls = turn_model_calls.sink(&job.provider),
                         .stream_provider = deps.agent_stream_provider,
                         .cooperative_transport_pulse = deps.cooperative_transport_pulse,
                         .provider = job.provider,
@@ -9708,7 +9935,11 @@ fn processQueuedPromptLoop(
                         // before it, so the provider has most of it cached.
                         // After an overflow it no longer fits, and before a
                         // refold it holds the reasoning the provider refuses.
-                        .conversation = if (overflow_pending or refold_kept != null) null else request_data,
+                        .conversation = if (overflow_pending or refold_kept != null) null else compaction_request: {
+                            var anchored = request_data;
+                            anchored.provider_options = compactionRequestOptions(request_capabilities, request_data.provider_options, effort_anchor, takes_effort_updates, request_recovery.send.no_effort_updates);
+                            break :compaction_request anchored;
+                        },
                         .renewal_deps = deps,
                     };
                     defer summary_model.deinit();
@@ -9718,10 +9949,18 @@ fn processQueuedPromptLoop(
                         deps.pushHookNotice(.warning, notice) catch |err| {
                             debug_trace.logf("hooks", "compaction block notice dropped: {s}", .{@errorName(err)});
                         };
+                        if (refold_kept) |model| {
+                            try reportBlockedRefold(deps, arena, model);
+                            return error.CompactionBlockedByHook;
+                        }
                     }
                     const compaction_started_ms = io_mod.milliTimestamp();
                     // A blocked compaction takes the path a null result takes: no summary, then the turn goes on, or fails when the overflow needed it.
-                    const compaction_result: anyerror!?compactor.Result = if (pre_compact.blocked_notice != null) @as(?compactor.Result, null) else compactContext(arena, deps, .{
+                    // The turn's arena keeps the result; the summary works in
+                    // the allocator under it, which frees as the summary goes,
+                    // so a compaction does not hold its working memory until
+                    // the turn ends.
+                    const compaction_result: anyerror!?compactor.Result = if (pre_compact.blocked_notice != null) @as(?compactor.Result, null) else compactContext(arena, std.heap.c_allocator, deps, .{
                         .activity_origin = if (overflow_pending) .provider_overflow else .automatic,
                         .failure_provenance = &compaction_failure,
                         .before_summary = source.hook(),
@@ -9745,6 +9984,8 @@ fn processQueuedPromptLoop(
                             else
                                 &.{},
                             .toolbox_menu = try agent.compactionToolboxMenu(arena, compaction_history),
+                            // The effort this compaction's request named.
+                            .reasoning_anchor = if (!takes_effort_updates) null else if (effort_anchor) |*anchor| anchor.label() else null,
                             .fold_every_turn = refold_kept != null,
                         },
                     });
@@ -9808,6 +10049,22 @@ fn processQueuedPromptLoop(
                         trace_count_after_compaction = true;
                         active_compaction_history_tail = compacted_messages.items[1..];
                         compaction_history = next_history;
+                        // The block does not keep the effort the turns it
+                        // replaced had set, so a turn with none of its own
+                        // steps after it decides again against the new
+                        // history (D106). One whose steps the block kept
+                        // keeps the bytes it sent them with, and runs at the
+                        // anchor when its update came from a removed turn,
+                        // which D106 accepts. A changed decision changes the turn's
+                        // saved effort piece, so its next save rewrites the
+                        // open turn whole (`session_adapter.zig`
+                        // streamedPrefix).
+                        if (finalization.turn_effort) |asked| if (!hasAssistantStep(within_turn_suffix.items[compacted_suffix_len..])) {
+                            const decision = try effort_anchor_state.decide(arena, next_history, request_capabilities.reasoning_efforts.slice(), asked);
+                            effort_anchor = decision.anchor;
+                            finalization.effort_update = decision.update;
+                            current_user_effective.effort_update = decision.update;
+                        };
                         if (try runtime_context.restartAfterSummary(arena, overlay_arena, next_history, within_turn_suffix.items[compacted_suffix_len..], current_runtime_context.items)) |restart| {
                             ephemeral_overlay.clearRetainingCapacity();
                             try ephemeral_overlay.appendSlice(overlay_arena, runtime_context.messages());
@@ -10210,7 +10467,7 @@ fn processQueuedPromptLoop(
                 return err;
             };
             stream_result_set = true;
-            noteSettledCall(deps, finalization, &held_live_call, stream_ctx.raw_text.items.len > 0, settledCallRecord(job.provider.label(), gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag));
+            noteSettledCall(deps, finalization, &held_live_call, stream_ctx.raw_text.items.len > 0, settledCallRecord(&job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history));
             const first_failure = streamFailure(stream_result);
             const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
             const auth_replay = auth_transition.decideAuthReplay(.{
@@ -10244,7 +10501,7 @@ fn processQueuedPromptLoop(
                     request_started_ms = replay_wait_started_ms;
                     var replay_hooks = modelRequestHooks(&user_hooks, job.permission_mode, deps);
                     stream_result = try streamMainCompletion(deps, arena, model_request, if (replay_hooks) |*turn_hooks| turn_hooks else null);
-                    noteSettledCall(deps, finalization, &held_live_call, stream_ctx.raw_text.items.len > 0, settledCallRecord(job.provider.label(), gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag));
+                    noteSettledCall(deps, finalization, &held_live_call, stream_ctx.raw_text.items.len > 0, settledCallRecord(&job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history));
                     debug_trace.eventf(
                         "auth",
                         "authenticated_request_replayed",
@@ -10533,6 +10790,36 @@ fn processQueuedPromptLoop(
                 }
             };
 
+            // When the model's own provider fails, the AI Gateway sends the
+            // request on to a fallback, and a fallback that takes no effort
+            // update messages refuses the whole request. The recovery module
+            // sends it again at once without them, naming the turn's own
+            // effort; the turn keeps the update it saved, and the next request
+            // sends it again. A send without updates that fails is an
+            // ordinary failure (`tests/tla/recovery/Recovery.tla`
+            // DropsUpdatesOnce).
+            if (response_failure) |failure| if (sent_effort_updates > 0 and failure.kind == .invalid_request and
+                !config.cancel_flag.load(.seq_cst) and
+                gateway_error_format.refusesEffortUpdates(arena, failure.detail orelse ""))
+            {
+                const send = try request_recovery.failed(.{ .kind = .rejected, .updates_refused = true });
+                if (send) |next| if (next.no_effort_updates) {
+                    debug_trace.logf("recovery", "effort updates dropped count={d} efforts={s} model={s} reason=the gateway's fallback refused them (HTTP 400 AI_UnsupportedFunctionalityError); the request goes again once with effort={s}", .{
+                        sent_effort_updates,
+                        sent_effort_labels.buffered(),
+                        gateway_model,
+                        step_effort.label(),
+                    });
+                    stream_result.deinit(arena);
+                    stream_result_set = false;
+                    // A refused request reached no model.
+                    recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
+                    reset_stream_for_next_attempt = true;
+                    continue;
+                };
+                debug_trace.logf("recovery", "effort update refusal kept count={d} reason=the recovery module sends no request without them", .{sent_effort_updates});
+            };
+
             // fx refreshed the login after a 401, or took the one another fx
             // had saved, and the gateway refused that one too. A sign-in
             // would not help, so on a host that can ask, the request waits
@@ -10608,6 +10895,7 @@ fn processQueuedPromptLoop(
                             stream_result.deinit(arena);
                             stream_result_set = false;
                             http_failure_notice_shown = false;
+                            google_sign_in_required = false;
                             // The resend uses the credential the sign-in stored.
                             if (kind == .sign_in) credential_reload_pending = true;
                             // A subagent's request continues on the model the
@@ -10636,6 +10924,7 @@ fn processQueuedPromptLoop(
                                 stream_result.deinit(arena);
                                 stream_result_set = false;
                                 http_failure_notice_shown = false;
+                                google_sign_in_required = false;
                                 recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
                                 reset_stream_for_next_attempt = true;
                                 continue;
@@ -10767,7 +11056,7 @@ fn processQueuedPromptLoop(
                             continue;
                         }
                         stream_ctx.drop_staged_response_language_candidate();
-                        try deps.pushWarningNotice(response_language_failure_notice);
+                        try deps.pushTurnFailureWarning(response_language_failure_notice);
                         finish_trace.finish("response_language_mismatch");
                         return error.ResponseLanguageMismatch;
                     },
@@ -10912,6 +11201,7 @@ fn processQueuedPromptLoop(
                                 &finish_trace,
                                 malformed_tool_call_failed_notice,
                                 "malformed_tool_call",
+                                null,
                             );
                             return;
                         }
@@ -11024,7 +11314,7 @@ fn processQueuedPromptLoop(
                     attempt_completion.tool_calls.len,
                 });
                 if (attempt_completion.provider_failure_cause == .non_retryable) {
-                    try deps.push_system_notice(deps.ctx, diagnostic.view());
+                    try deps.pushTurnFailureNotice(diagnostic.view());
                     restorePromptAfterTerminalFailure(deps, job, config);
                     const failed_assistant_source = stream_ctx.interruption_source_or("");
                     if (stop_state.retained_candidate == null and
@@ -11226,6 +11516,23 @@ fn processQueuedPromptLoop(
                 &stop_state.terminal_materializing,
                 "http_error",
             )) return;
+            // No resend can fix a failure the account must fix, so its turn
+            // ends on disk as failed, with the user's message. Left open, a
+            // later launch would call it interrupted and send it again
+            // (`tests/tla/recovery/Resume.tla` EndFail).
+            if (failure.needs_account_change) {
+                try runtime_interruption.persistFailedTurnOnce(
+                    deps,
+                    finalization,
+                    job,
+                    &interrupted_persisted,
+                    step_ctx,
+                    within_turn_suffix.items,
+                    &stop_state.terminal_materializing,
+                );
+                finish_trace.finish("http_error");
+                return;
+            }
             try finalization.finish(.failed, null, null);
             finish_trace.finish("http_error");
             return;
@@ -11275,6 +11582,8 @@ fn processQueuedPromptLoop(
                 finish_trace.finish("invalid_tool_finish");
                 return error.ModelError;
             },
+            // Only a finish passes these; a completion never has them.
+            .step_limited, .kept_failure => unreachable,
         }
         if (successful_vision_mode == .required and completion.tool_calls.len == 0) {
             try pushTerminalAutoRetryStatusIfNeeded(
@@ -11751,13 +12060,14 @@ fn processQueuedPromptLoop(
                     &finish_trace,
                     try emptyReplyNotice(arena, provider_reason, empty_reply_follow_up),
                     "empty_reply",
+                    null,
                 );
                 return;
             }
 
             if (stopGateClosed(lifecycle, stop_state, &user_hooks)) {
                 if (!has_content) {
-                    try deps.push_text(deps.ctx, .{ .operational = rendered });
+                    try deps.push_text(deps.ctx, .{ .saved_reply = rendered });
                 }
                 try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
 
@@ -11810,7 +12120,7 @@ fn processQueuedPromptLoop(
             stop_state.retained_candidate = history_text;
             stop_state.latest_partial = null;
             if (!has_content) {
-                try deps.push_text(deps.ctx, .{ .operational = rendered });
+                try deps.push_text(deps.ctx, .{ .saved_reply = rendered });
             }
             try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
 
@@ -14075,6 +14385,7 @@ fn processQueuedPromptLoop(
                 .presentation_group_id = stream_ctx.provisional_statuses.presentation_group_id,
             }) catch |err| blk: {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
+                if (err == error.TerminalHungUp) return error.TerminalHungUp;
                 if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) {
                     break :blk ToolExecutionResult{
                         .status = .failure,
@@ -14138,7 +14449,7 @@ fn processQueuedPromptLoop(
                 // A wait has no result to name whom it waited for, so the turn
                 // keeps the names its row showed (D102).
                 const cancelled_wait: ?types.CancelledWaitPresentation = if (!execution_is_command and
-                    try tooling_presentation.subagentRoster(arena, identity_call) == .working)
+                    try tooling_presentation.subagentRoster(identity_call) == .working)
                     .{ .waited_for = tool_display_target }
                 else
                     null;
@@ -14565,6 +14876,7 @@ fn processQueuedPromptLoop(
                 &finish_trace,
                 repeated_malformed_arguments_notice,
                 "repeated_malformed_tool_arguments",
+                null,
             );
             return;
         }
@@ -14589,6 +14901,7 @@ fn processQueuedPromptLoop(
                 &finish_trace,
                 repeated_terminal_validation_notice,
                 "terminal_validation_retry",
+                null,
             );
             return;
         }
@@ -14618,6 +14931,7 @@ fn processQueuedPromptLoop(
                 &finish_trace,
                 repeated_shell_execution_failure_notice,
                 "repeated_shell_execution_failure",
+                null,
             );
             return;
         }
@@ -14818,6 +15132,7 @@ fn processQueuedPromptLoop(
         &finish_trace,
         config.step_limit_notice,
         "step_limit",
+        .step_limited,
     );
 }
 
@@ -14832,9 +15147,10 @@ fn finishFailedTurnWithNotice(
     finish_trace: *PromptFinishTrace,
     notice: []const u8,
     trace_outcome: []const u8,
+    disposition: ?types.ProviderCompletionDisposition,
 ) !void {
-    try deps.push_text(deps.ctx, .{ .operational = notice });
-    try deps.push_text(deps.ctx, .{ .operational = "\n" });
+    try deps.push_text(deps.ctx, .{ .turn_failure = notice });
+    try deps.push_text(deps.ctx, .{ .turn_failure = "\n" });
     if (stop_state.retained_candidate != null) {
         const assistant_text = try runtime_finalization.stopTerminalText(
             arena,
@@ -14851,7 +15167,7 @@ fn finishFailedTurnWithNotice(
             summary_accumulator,
             assistant_text,
             .failed,
-            null,
+            disposition,
             finish_trace,
             trace_outcome,
             null,
@@ -14871,7 +15187,7 @@ fn finishFailedTurnWithNotice(
     } };
     types.setHistoryTurnSummary(&turn, completed_summary);
     try deps.propagate_history_turn(deps.ctx, turn);
-    try finalization.finish(.failed, null, .{
+    try finalization.finish(.failed, disposition, .{
         .turn = try types.dupeHistoryTurn(std.heap.c_allocator, turn),
         .summary = completed_summary,
     });
@@ -15177,6 +15493,7 @@ test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and
         &trace,
         "notice text",
         "failed_notice",
+        null,
     );
     try std.testing.expectEqual(@as(usize, 1), notice_fake.history_turns.items.len);
     try std.testing.expectEqual(@as(?u64, 64), notice_fake.history_turns.items[0].assistant.user.input_id);
@@ -15298,4 +15615,82 @@ test "file mutation execution freshness gives true reasons for host tools and de
         types.target_unavailable_tool_result_output,
         missing_reason.model_output,
     );
+}
+
+test "FXC-2262: resolveLiveToolAuthority resolves toolbox_lookup calls with target_kind none" {
+    const builtin_tools = @import("../../../builtins/tools.zig");
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Probe = struct {
+        hooks: support.FakeAgentRuntimeDeps,
+        seen_kinds: std.ArrayList(tool_dispatch.PermissionTargetKind) = .empty,
+
+        fn resolve(
+            raw: *anyopaque,
+            _: Allocator,
+            _: ToolCall,
+            _: []const u8,
+            _: []const u8,
+            target_kind: tool_dispatch.PermissionTargetKind,
+        ) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.seen_kinds.append(self.hooks.alloc, target_kind);
+            return .{
+                .authority = .{
+                    .generation = 1,
+                    .root_id = "root",
+                    .tools = &.{"shell"},
+                    .integrations = &.{},
+                    .rules = .{},
+                    .grants = &.{},
+                    .permission_mode = .ask,
+                },
+                .decision = .allow,
+            };
+        }
+    };
+
+    var probe = Probe{ .hooks = support.FakeAgentRuntimeDeps.init(alloc) };
+    defer probe.hooks.deinit();
+    defer probe.seen_kinds.deinit(alloc);
+    var deps = probe.hooks.deps();
+    deps.tool_registry = .{ .tools = &.{builtin_tools.shell} };
+    deps.live_tool_authority = .{ .context = &probe, .resolve_fn = Probe.resolve };
+
+    const plain_res = try resolveLiveToolAuthority(
+        &deps,
+        arena,
+        .{
+            .id = "call-run",
+            .name = "shell",
+            .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\"}",
+        },
+        "/tmp/workspace",
+        &.{},
+        "/tmp/workspace::echo hi",
+    );
+    try std.testing.expect(plain_res == .resolved);
+
+    const lookup_res = try resolveLiveToolAuthority(
+        &deps,
+        arena,
+        .{
+            .id = "call-lookup",
+            .name = "shell",
+            .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\"}",
+            .toolbox_lookup = .{ .permission = "terminal", .target = "*" },
+        },
+        "/tmp/workspace",
+        &.{},
+        "*",
+    );
+    try std.testing.expect(lookup_res == .resolved);
+
+    try std.testing.expectEqual(@as(usize, 2), probe.seen_kinds.items.len);
+    try std.testing.expectEqual(tool_dispatch.PermissionTargetKind.command_cwd, probe.seen_kinds.items[0]);
+    try std.testing.expectEqual(tool_dispatch.PermissionTargetKind.none, probe.seen_kinds.items[1]);
 }

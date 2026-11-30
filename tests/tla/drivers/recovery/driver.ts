@@ -31,8 +31,8 @@ type Edge = { to: string; label: string };
 type Graph = { states: Map<string, Model>; next: Map<string, Edge[]>; inits: string[] };
 type Op = Record<string, unknown> & { continues?: boolean };
 type Result = {
-  plan: { save: boolean; send: { compact: boolean; no_fast: boolean } | null; status: { kind: string; need: string | null } | null; finish: string | null } | null;
-  state: { phase: string; need: string | null; attempt: number; deaths: number; clean: boolean; flowing: boolean; streak: number; streak_kind: string | null };
+  plan: { save: boolean; send: { compact: boolean; no_fast: boolean; no_effort_updates: boolean } | null; status: { kind: string; need: string | null } | null; finish: string | null } | null;
+  state: { phase: string; need: string | null; attempt: number; deaths: number; clean: boolean; flowing: boolean; streak: number; streak_kind: string | null; no_effort_updates: boolean };
   disk: { ph: string; clean: boolean; deaths: number; need: string | null } | null;
   error: string | null;
 };
@@ -43,7 +43,7 @@ const MaxAttempt = 3; // Recovery.tla MaxAttempt
 const FilterResends = 3; // Recovery.tla FilterResends
 const Active = new Set(["working", "waiting", "need_user"]);
 // Steps after which the model has a send on the wire, when it has one.
-const Sends = new Set(["Init", "TimerFires", "SignInPoll", "UserActs", "Relaunch", "Continue", "Blocked"]);
+const Sends = new Set(["Init", "TimerFires", "SignInPoll", "UserActs", "Relaunch", "Continue", "Blocked", "Refused"]);
 
 function flag(name: string): boolean {
   return process.argv.includes(name);
@@ -152,6 +152,7 @@ function opsFor(label: string, s: Model): Op[] {
     case "SignInPoll":
       return s.attempt % 2 === 0 ? [{ op: "event", name: "sign_in_closed" }] : [{ op: "poll" }];
     case "Blocked": return [{ op: "failed", kind: "content_filter" }];
+    case "Refused": return [{ op: "failed", kind: "rejected", updates_refused: true }];
     case "HostEnds": return [{ op: "abandon" }];
     case "Drop": return [{ op: "failed", kind: "dropped" }];
     case "TimerFires": return [{ op: "wait" }];
@@ -163,7 +164,7 @@ function opsFor(label: string, s: Model): Op[] {
     case "UserCancels": return [{ op: "event", name: "user_cancel" }];
     case "UserActs": return [{ op: "event", name: "user_continue" }];
     case "NetDown": case "NetUp": case "GatewayBreak": case "GatewayHeal": case "NeedUserFault":
-    case "TroubleClears": case "FilterFault": case "FilterClears":
+    case "TroubleClears": case "FilterFault": case "FilterClears": case "RefusalFault": case "RefusalClears":
       return [];
     default:
       throw new Error(`no mapping for model action ${label}`);
@@ -294,6 +295,10 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
       // the user comes first. Every step that sends in the model sends here.
       const sent = own.some((result) => result.plan?.send);
       expect("send planned", Sends.has(step.label) && t.inflight, sent);
+      // A send leaves out the effort updates once the request dropped them,
+      // and only then (DropsUpdatesOnce).
+      const send = own.find((result) => result.plan?.send)?.plan?.send;
+      if (send) expect("send without effort updates", t.dropped, send.no_effort_updates);
 
       // The status line, which a new process starts without.
       if (step.label === "Init" || step.label === "Relaunch" || step.label === "Continue") shown = "clear";
@@ -323,6 +328,7 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
       expect("phase", t.phase, phaseOf(real.phase, tamper));
       expect("attempt", t.attempt, Math.min(real.attempt, MaxAttempt));
       expect("flowing", t.flowing, real.flowing);
+      expect("effort updates dropped", t.dropped, real.no_effort_updates);
       expect("abrupt deaths", t.seenDeaths, Math.min(real.deaths, options.faults));
       // The run of blocks is the module's streak while it counts blocks;
       // the model's saturates one past the resends.
@@ -386,8 +392,8 @@ if (options.selfCheck) {
     },
     {
       name: "shows the retry status on a resend while waiting for a sign-in",
-      target: "        .send = .{ .no_fast = state.flags.no_fast },\n        .status = show(state, signInStatus(state, now_ms)),",
-      planted: "        .send = .{ .no_fast = state.flags.no_fast },\n        .status = show(state, retryingStatus(state)),",
+      target: "        .send = .{ .no_fast = state.flags.no_fast, .no_effort_updates = state.no_effort_updates },\n        .status = show(state, signInStatus(state, now_ms)),",
+      planted: "        .send = .{ .no_fast = state.flags.no_fast, .no_effort_updates = state.no_effort_updates },\n        .status = show(state, retryingStatus(state)),",
     },
     {
       name: "never hands a resend's status back to the thinking row",
@@ -418,6 +424,16 @@ if (options.selfCheck) {
       name: "shows a turn it continues after a restart as a retry",
       target: "    if (start.continues) return sendPlanned(state, now_ms);\n",
       planted: "",
+    },
+    {
+      name: "sends the request again with the effort updates the provider refused",
+      target: "        .no_fast = state.flags.no_fast,\n        .no_effort_updates = state.no_effort_updates,\n    };",
+      planted: "        .no_fast = state.flags.no_fast,\n    };",
+    },
+    {
+      name: "asks the user when a provider refuses the effort updates",
+      target: ".rejected => if (failure.updates_refused and !state.no_effort_updates)",
+      planted: ".rejected => if (false and failure.updates_refused and !state.no_effort_updates)",
     },
     {
       name: "ignores the retry budget on a budgeted host",

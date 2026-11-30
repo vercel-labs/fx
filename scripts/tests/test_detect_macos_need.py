@@ -153,6 +153,7 @@ class DetectMacosNeedTests(unittest.TestCase):
 
         for path in (
             "scripts/detect-macos-need.sh",
+            "scripts/ci-diff-base.sh",
             "scripts/smoke-binary.sh",
             "tests/e2e/ci-run-files.sh",
             "tests/e2e/ci-shards.ts",
@@ -250,7 +251,8 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
             "pr_number": "42",
             "ref": "refs/pull/42/merge",
             "run_id": "9001",
-            "ignored": False,
+            "head_repo": "vercel-labs/fx",
+            "repository": "vercel-labs/fx",
         },
         {
             "name": "synchronize",
@@ -260,7 +262,8 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
             "pr_number": "42",
             "ref": "refs/pull/42/merge",
             "run_id": "9002",
-            "ignored": False,
+            "head_repo": "vercel-labs/fx",
+            "repository": "vercel-labs/fx",
         },
         {
             "name": "reopened",
@@ -270,27 +273,8 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
             "pr_number": "42",
             "ref": "refs/pull/42/merge",
             "run_id": "9003",
-            "ignored": False,
-        },
-        {
-            "name": "labeled ci:macos",
-            "event_name": "pull_request",
-            "action": "labeled",
-            "label": "ci:macos",
-            "pr_number": "42",
-            "ref": "refs/pull/42/merge",
-            "run_id": "9004",
-            "ignored": False,
-        },
-        {
-            "name": "labeled type: bug",
-            "event_name": "pull_request",
-            "action": "labeled",
-            "label": "type: bug",
-            "pr_number": "42",
-            "ref": "refs/pull/42/merge",
-            "run_id": "9005",
-            "ignored": True,
+            "head_repo": "vercel-labs/fx",
+            "repository": "vercel-labs/fx",
         },
         {
             "name": "workflow_dispatch",
@@ -298,9 +282,68 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
             "action": None,
             "label": None,
             "pr_number": None,
-            "ref": "refs/heads/main",
+            "ref": "refs/heads/fazxes/example",
             "run_id": "9006",
-            "ignored": False,
+            "head_repo": "vercel-labs/fx",
+            "repository": "vercel-labs/fx",
+        },
+        {
+            "name": "merge_group",
+            "event_name": "merge_group",
+            "action": None,
+            "label": None,
+            "pr_number": None,
+            "ref": "refs/heads/gh-readonly-queue/main/pr-42-abc123",
+            "run_id": "9009",
+            "head_repo": "vercel-labs/fx",
+            "repository": "vercel-labs/fx",
+        },
+    )
+
+    LABEL_CASES = (
+        {
+            "name": "labeled ci:macos same repo",
+            "action": "labeled",
+            "label": "ci:macos",
+            "pr_number": "42",
+            "ref": "refs/pull/42/merge",
+            "run_id": "9004",
+            "head_repo": "vercel-labs/fx",
+            "repository": "vercel-labs/fx",
+            "should_dispatch": True,
+        },
+        {
+            "name": "labeled type: maintenance",
+            "action": "labeled",
+            "label": "type: maintenance",
+            "pr_number": "42",
+            "ref": "refs/pull/42/merge",
+            "run_id": "9005",
+            "head_repo": "vercel-labs/fx",
+            "repository": "vercel-labs/fx",
+            "should_dispatch": False,
+        },
+        {
+            "name": "labeled type: bug",
+            "action": "labeled",
+            "label": "type: bug",
+            "pr_number": "42",
+            "ref": "refs/pull/42/merge",
+            "run_id": "9007",
+            "head_repo": "vercel-labs/fx",
+            "repository": "vercel-labs/fx",
+            "should_dispatch": False,
+        },
+        {
+            "name": "labeled ci:macos fork PR",
+            "action": "labeled",
+            "label": "ci:macos",
+            "pr_number": "42",
+            "ref": "refs/pull/42/merge",
+            "run_id": "9008",
+            "head_repo": "contributor/fx",
+            "repository": "vercel-labs/fx",
+            "should_dispatch": False,
         },
     )
 
@@ -367,6 +410,8 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                     "github.event.action": case["action"],
                     "github.event.label.name": case["label"],
                     "github.event.pull_request.number": case["pr_number"],
+                    "github.event.pull_request.head.repo.full_name": case.get("head_repo"),
+                    "github.repository": case.get("repository"),
                     "github.ref": case["ref"],
                     "github.run_id": case["run_id"],
                 }
@@ -374,17 +419,17 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                     raise AssertionError(f"unsupported identifier {name!r} in {expr!r}")
                 return mapping[name]
 
-            def parse_or() -> object:
-                left = parse_and()
+            def parse_or(branch_calls: set[str] | None = status_calls) -> object:
+                left = parse_and(branch_calls)
                 while (tok := peek()) == ("OP", "||"):
                     consume()
                     if truthy(left):
-                        # Short-circuit without skipping syntax validation? Evaluate
+                        # Short-circuit without skipping syntax validation: evaluate
                         # only when reachable; discard status calls from dead branches.
                         ignored_calls: set[str] = set()
                         parse_and(ignored_calls)
                     else:
-                        left = parse_and()
+                        left = parse_and(branch_calls)
                 return left
 
             def parse_and(branch_calls: set[str] | None = status_calls) -> object:
@@ -419,7 +464,7 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                     raise AssertionError(f"unexpected end of {expr!r}")
                 if tok[0] == "(":
                     consume("(")
-                    val = parse_or()
+                    val = parse_or(branch_calls)
                     consume(")")
                     return val
                 if tok[0] == "STR":
@@ -430,10 +475,10 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                         consume("(")
                         args: list[object] = []
                         if peek() != (")", ")"):
-                            args.append(parse_or())
+                            args.append(parse_or(branch_calls))
                             while peek() == (",", ","):
                                 consume(",")
-                                args.append(parse_or())
+                                args.append(parse_or(branch_calls))
                         consume(")")
                         if name == "always":
                             if branch_calls is not None:
@@ -482,7 +527,8 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         upstream_ok: bool = True,
     ) -> bool:
         status_calls: set[str] = set()
-        cond = bool(cls._eval_gha_value(raw_value, case, status_calls=status_calls))
+        expr = raw_value if "${{" in raw_value else f"${{{{ {raw_value} }}}}"
+        cond = bool(cls._eval_gha_value(expr, case, status_calls=status_calls))
         # GitHub Actions wraps `if:` in `success() && (...)` unless a status
         # check function such as `always()` is called.
         if not upstream_ok and "always" not in status_calls:
@@ -490,8 +536,8 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         return cond
 
     @staticmethod
-    def _workflow_lines() -> list[str]:
-        return (REPO_ROOT / ".github" / "workflows" / "macos.yml").read_text(encoding="utf-8").splitlines()
+    def _workflow_lines(name: str = "macos.yml") -> list[str]:
+        return (REPO_ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8").splitlines()
 
     @staticmethod
     def _job_lines(lines: list[str], job_id: str) -> list[str]:
@@ -504,7 +550,7 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                 in_job = True
                 continue
             if in_job:
-                if line.startswith("  ") and not line.startswith("    "):
+                if not line.startswith("    "):
                     break
                 collected.append(line)
         return collected
@@ -517,7 +563,7 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                 return line[len(prefix) :].strip()
         return None
 
-    def test_a_concurrency_group_isolates_ignored_label_events(self) -> None:
+    def test_a_concurrency_group_isolates_dispatch_from_pull_request_runs(self) -> None:
         lines = self._workflow_lines()
         code = [line for line in lines if line.strip() and not line.lstrip().startswith("#")]
         start = code.index("concurrency:")
@@ -525,75 +571,134 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         self.assertTrue(group_line.startswith("  group:"), group_line)
         group_expr = group_line.split(":", 1)[1].strip()
 
-        seen_ignored_groups: set[str] = set()
+        pr_groups: set[object] = set()
+        dispatch_groups: set[object] = set()
         for case in self.CASES:
             with self.subTest(case=case["name"]):
                 got = self._eval_gha_value(group_expr, case)
-                if case["ignored"]:
-                    self.assertNotEqual(f"macos-{case['pr_number'] or case['ref']}", got)
-                    self.assertEqual(f"macos-label-{case['run_id']}", got)
-                    seen_ignored_groups.add(str(got))
+                expected = f"macos-{case['pr_number'] or case['ref']}"
+                self.assertEqual(expected, got)
+                if case["event_name"] == "workflow_dispatch":
+                    dispatch_groups.add(got)
                 else:
-                    expected = f"macos-{case['pr_number'] or case['ref']}"
-                    self.assertEqual(expected, got)
-
-        other_ignored = dict(self.CASES[4], run_id="9999")
-        self.assertNotEqual(
-            self._eval_gha_value(group_expr, self.CASES[4]),
-            self._eval_gha_value(group_expr, other_ignored),
-        )
-        self.assertEqual(1, len(seen_ignored_groups))
+                    pr_groups.add(got)
+        # Dispatched ci:macos runs use refs/heads/<branch>, so they never share
+        # the pull request concurrency group and never cancel a running PR run.
+        self.assertTrue(pr_groups.isdisjoint(dispatch_groups))
 
     def test_b_cancel_in_progress_unchanged(self) -> None:
         lines = self._workflow_lines()
         code = [line for line in lines if line.strip() and not line.lstrip().startswith("#")]
         start = code.index("concurrency:")
-        self.assertEqual("  cancel-in-progress: ${{ github.event.action != 'labeled' }}", code[start + 2])
+        self.assertEqual("  cancel-in-progress: true", code[start + 2])
         self.assertFalse(code[start + 3].startswith(" "))
 
-    def test_c_detect_job_if_excludes_ignored_label_events(self) -> None:
+    def test_c_detect_job_runs_for_every_macos_workflow_event(self) -> None:
         lines = self._workflow_lines()
-        detect_if = self._job_field(lines, "detect", "if")
-        self.assertIsNotNone(detect_if, "detect job must have an if condition")
-        assert detect_if is not None
-
-        for case in self.CASES:
-            with self.subTest(case=case["name"]):
-                self.assertEqual(not bool(case["ignored"]), bool(self._eval_gha_value(detect_if, case)))
-
-    def test_d_summary_job_never_names_ignored_label_run_macos_arm64(self) -> None:
-        lines = self._workflow_lines()
-        summary_name = self._job_field(lines, "macos", "name")
-        summary_if = self._job_field(lines, "macos", "if")
-        self.assertIsNotNone(summary_name)
-        self.assertIsNotNone(summary_if)
-        assert summary_name is not None and summary_if is not None
-        # GitHub does not evaluate `${{ ... }}` in `jobs.<id>.name` for a skipped
-        # job, so keeping `name:` as an expression prevents a skipped run from
-        # emitting the literal `"macOS arm64"` check name.
-        self.assertTrue(summary_name.startswith("${{") and summary_name.endswith("}}"), summary_name)
-
-        for case in self.CASES:
-            with self.subTest(case=case["name"]):
-                name_val = self._eval_gha_value(summary_name, case)
-                if_val = self._eval_job_if(summary_if, case, upstream_ok=True)
-                cancelled_if_val = self._eval_job_if(summary_if, case, upstream_ok=False)
-                if case["ignored"]:
-                    self.assertNotEqual("macOS arm64", name_val)
-                    self.assertFalse(if_val)
-                    self.assertFalse(cancelled_if_val)
-                else:
-                    self.assertEqual("macOS arm64", name_val)
-                    self.assertTrue(if_val)
-                    self.assertTrue(cancelled_if_val)
-
-    def test_e_labeled_event_and_ci_macos_label_check_stay_intact(self) -> None:
-        lines = self._workflow_lines()
-        self.assertIn("    types: [opened, synchronize, reopened, labeled]", lines)
+        self.assertIsNone(self._job_field(lines, "detect", "if"))
         detect_lines = self._job_lines(lines, "detect")
         requested_lines = [line for line in detect_lines if line.lstrip().startswith("MACOS_REQUESTED:")]
         self.assertEqual(1, len(requested_lines), requested_lines)
         self.assertIn("ci:macos", requested_lines[0])
+
+    def test_d_summary_job_keeps_always_and_literal_macos_arm64_name(self) -> None:
+        lines = self._workflow_lines()
+        summary_name = self._job_field(lines, "macos", "name")
+        summary_if = self._job_field(lines, "macos", "if")
+        self.assertEqual("macOS arm64", summary_name)
+        self.assertIsNotNone(summary_if)
+        assert summary_name is not None and summary_if is not None
+
+        for case in self.CASES:
+            with self.subTest(case=case["name"]):
+                self.assertEqual("macOS arm64", self._eval_gha_value(summary_name, case))
+                self.assertTrue(self._eval_job_if(summary_if, case, upstream_ok=True))
+                self.assertTrue(self._eval_job_if(summary_if, case, upstream_ok=False))
+
+    def test_e_macos_workflow_never_triggers_on_labeled_events(self) -> None:
+        lines = self._workflow_lines("macos.yml")
+        self.assertIn("    types: [opened, synchronize, reopened]", lines)
+        self.assertNotIn("    types: [opened, synchronize, reopened, labeled]", lines)
+        self.assertIn("  merge_group:", lines)
+
+    def test_f_label_workflow_dispatches_only_for_ci_macos_on_same_repo(self) -> None:
+        lines = self._workflow_lines("macos-label.yml")
+        self.assertIn("    types: [labeled]", lines)
+        self.assertIn("  actions: write", lines)
+        self.assertIn("  contents: read", lines)
+        dispatch_if = self._job_field(lines, "dispatch", "if")
+        self.assertIsNotNone(dispatch_if, "dispatch job must have an if condition")
+        assert dispatch_if is not None
+
+        for case in self.LABEL_CASES:
+            with self.subTest(case=case["name"]):
+                self.assertEqual(
+                    bool(case["should_dispatch"]),
+                    self._eval_job_if(dispatch_if, case, upstream_ok=True),
+                )
+
+        dispatch_text = "\n".join(self._job_lines(lines, "dispatch"))
+        self.assertIn("gh workflow run macos.yml", dispatch_text)
+        self.assertIn("-R \"$GITHUB_REPOSITORY\"", dispatch_text)
+        self.assertIn("--ref \"$HEAD_REF\"", dispatch_text)
+
+    def test_g_eval_gha_value_discards_dead_branch_always_in_parens_and_args(self) -> None:
+        opened = self.CASES[0]
+        for expr in (
+            "${{ github.event.action == 'opened' || (github.event.action == 'reopened' || always()) }}",
+            "${{ github.event.action == 'synchronize' && (github.event.action == 'reopened' || always()) }}",
+            "${{ github.event.action == 'synchronize' && format('{0}', always()) }}",
+        ):
+            with self.subTest(expr=expr):
+                calls: set[str] = set()
+                _ = self._eval_gha_value(expr, opened, status_calls=calls)
+                self.assertEqual(set(), calls)
+                if "||" in expr and expr.startswith("${{ github.event.action == 'opened'"):
+                    self.assertFalse(self._eval_job_if(expr, opened, upstream_ok=False))
+
+        active_calls: set[str] = set()
+        self.assertTrue(
+            bool(
+                self._eval_gha_value(
+                    "${{ github.event.action == 'opened' && (github.event.action == 'reopened' || always()) }}",
+                    opened,
+                    status_calls=active_calls,
+                )
+            )
+        )
+        self.assertEqual({"always"}, active_calls)
+
+    def test_h_job_lines_stops_at_top_level_key_after_jobs(self) -> None:
+        lines = [
+            "jobs:",
+            "  detect:",
+            "    runs-on: ubuntu-24.04",
+            "    steps:",
+            "      - run: echo ok",
+            "env:",
+            "  GLOBAL_FLAG: '1'",
+        ]
+        self.assertEqual(
+            [
+                "    runs-on: ubuntu-24.04",
+                "    steps:",
+                "      - run: echo ok",
+            ],
+            self._job_lines(lines, "detect"),
+        )
+
+    def test_i_eval_job_if_evaluates_bare_expressions_without_brackets(self) -> None:
+        opened = self.CASES[0]
+        self.assertFalse(self._eval_job_if("github.event.action == 'synchronize'", opened, upstream_ok=True))
+        self.assertTrue(self._eval_job_if("github.event.action == 'opened'", opened, upstream_ok=True))
+        self.assertFalse(self._eval_job_if("github.event.action == 'opened'", opened, upstream_ok=False))
+        self.assertTrue(
+            self._eval_job_if(
+                "github.event.action == 'synchronize' || always()",
+                opened,
+                upstream_ok=False,
+            )
+        )
 
 
 if __name__ == "__main__":

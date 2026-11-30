@@ -385,6 +385,12 @@ fn initialFooterReservation(
     };
 }
 
+/// The footer's last row on screen. A short terminal can plan the hint row
+/// below the screen when a prompt keeps its minimum rows.
+fn lastFooterRowOnScreen(rows: FooterRows, terminal_rows: u16) u16 {
+    return @min(rows.hint, terminal_rows);
+}
+
 pub noinline fn planFooterPaint(shell: *TranscriptRuntime, input: FooterPlannerInput) FooterFramePlan {
     const cursor_row = plannerCursorRow(shell, input);
     const cursor_col = plannerCursorCol(shell, input);
@@ -437,7 +443,7 @@ pub noinline fn planFooterPaint(shell: *TranscriptRuntime, input: FooterPlannerI
     const activity_band = engine_paint_plan.activityBand(activity);
     const footer_band = engine_paint_plan.FrameBand{
         .top = rows.top,
-        .bottom = @min(rows.hint, shell.layout.rows),
+        .bottom = lastFooterRowOnScreen(rows, shell.layout.rows),
         .owner = .footer,
     };
     const gap_bands = reservedGapBands(shell.owned_top_row, transcript_band, activity_band, footer_band);
@@ -1060,8 +1066,15 @@ pub fn composeFooterFrame(
     frame.danger_status_visible = danger_status_visible;
     try pushFooterBandRow(alloc, &frame, plan, rows.hint, &hint_row);
 
-    frame.cursor = .{ .row = cursor_row, .col = cursor_col };
-    if (!input.input_visible) frame.cursor_visible = false;
+    if (input.input_visible) {
+        frame.cursor = .{ .row = cursor_row, .col = cursor_col };
+    } else {
+        // Phone terminal apps scroll the view only far enough to keep the
+        // cursor above the on-screen keyboard, so a hidden cursor waits on the
+        // footer's last row to keep the whole prompt in view.
+        frame.cursor = .{ .row = lastFooterRowOnScreen(rows, shell.layout.rows), .col = 1 };
+        frame.cursor_visible = false;
+    }
     return frame;
 }
 

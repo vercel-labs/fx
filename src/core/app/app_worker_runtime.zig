@@ -521,7 +521,7 @@ pub fn Runtime(comptime App: type) type {
         /// saved, so its commit gate stops waiting for it
         /// (`WorkerRuntime.acknowledgeFinishDropped`).
         pub fn acknowledgeDroppedFinish(agent: *AppAgent, reason: []const u8) void {
-            if (comptime @hasField(AppAgent, "worker") and
+            if (comptime agents.hasAgentField(App, "worker") and
                 @hasDecl(@TypeOf(agent.worker), "acknowledgeFinishDropped"))
             {
                 agent.worker.acknowledgeFinishDropped(reason);
@@ -1680,7 +1680,7 @@ pub fn Runtime(comptime App: type) type {
         /// would, and gives back the draft that `/effort` or the model picker
         /// set aside, so a failed prompt meets the person's real draft and
         /// never lands in a menu's query. True when one closed.
-        fn giveBackBorrowedComposer(app: *App) bool {
+        pub fn giveBackBorrowedComposer(app: *App) bool {
             if (comptime !@hasDecl(@TypeOf(app.input_runtime), "cancelEffortMenu")) return false;
             var closed = app.input_runtime.cancelEffortMenu(app.alloc, "failed_prompt_restored");
             if (comptime @hasField(@TypeOf(app.input_runtime), "usage_menu")) {
@@ -1702,7 +1702,10 @@ pub fn Runtime(comptime App: type) type {
                     query_menu = "model";
                 }
             }
-            if (comptime @hasDecl(App, "mcpHostMenuKey")) {
+            if (comptime @hasField(App, "mcp") and
+                @hasDecl(@TypeOf(app.mcp), "hostMenuActive") and
+                @hasDecl(@TypeOf(app.mcp), "closeHostMenu"))
+            {
                 if (app.mcp.hostMenuActive()) {
                     app.mcp.closeHostMenu();
                     query_menu = "mcp";

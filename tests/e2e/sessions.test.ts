@@ -18,6 +18,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -30,6 +31,7 @@ import {
   type FakeGatewayOptions,
   fakeGatewayFinalText,
   fakeGatewaySerializedToolCall,
+  fakeGatewaySse,
   fakeGatewayToolCall,
   fakeShellRun,
   heldFakeGatewayFinalText,
@@ -42,7 +44,7 @@ import {
   hasEmptyComposer,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
-import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, holdChildAnswer, type LogLine, logLines, onlySessionId, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, waitForRootTurnCommitted } from "./saved-sessions";
+import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, holdChildAnswer, type LogLine, logLines, onlySessionId, parseCompleteJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, waitForRootTurnCommitted } from "./saved-sessions";
 
 // The session store: every `fx ask` entry and exit, the files it writes, and the faults a real disk and a real
 // crash produce: kills mid-stream and mid-tool, a torn tail, a flipped
@@ -189,12 +191,8 @@ async function waitForCommits(fixture: Fixture, id: string, count: number, timeo
   let seen = 0;
   while (Date.now() < deadline) {
     if (existsSync(path)) {
-      const text = readFileSync(path, "utf8");
-      seen = text
-        .slice(0, text.lastIndexOf("\n") + 1)
-        .split("\n")
-        .filter(Boolean)
-        .filter((line) => JSON.parse(line).kind === "turn_committed").length;
+      seen = parseCompleteJsonlLines(readFileSync(path, "utf8"))
+        .filter((line) => line.kind === "turn_committed").length;
       if (seen >= count) return;
     }
     await Bun.sleep(50);
@@ -1090,7 +1088,13 @@ for (const userHeavy of [false, true]) {
         if (body.includes("compaction-read-1")) return fakeGatewayFinalText("READ_SAVED_TURN_DONE");
         return fakeGatewayToolCall("compaction-read-1", "read_tool_result", { request: { handle: "M1", query: "Assistant reference 7000:" } });
       }
-      return fakeGatewayFinalText(phase === "seed" ? assistant : "CONTINUED_FROM_COMMITTED_MEMORY");
+      if (phase !== "seed") return fakeGatewayFinalText("CONTINUED_FROM_COMMITTED_MEMORY");
+      // No usage: the resumed fx scales its size estimates by the last usage
+      // the session saved, and 3 input tokens would hide the seed's size.
+      return fakeGatewaySse([
+        { type: "text-delta", id: "answer_1", delta: assistant },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
     }, { models: [{ id: model, type: "language", tags: ["tool-use"], context_window: userHeavy ? 256_000 : 128_000, max_tokens: 8192 }] });
     const compactEnv = { ...env(fixture, gateway), FX_MODEL: model, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models` };
     const run = (args: string[], stdin?: string) =>
@@ -2030,6 +2034,50 @@ function pickerRows(pane: string, titles: readonly string[]): { title: string; a
   }
   return rows;
 }
+
+/// Gives v1 session `id` a symlink in its `terminal/` folder named `name`,
+/// which a conversion leaves out and names.
+function leaveOutNamed(fixture: Fixture, id: string, name: string) {
+  const terminal = join(fixture.home, ".fx", "sessions", id, "terminal");
+  mkdirSync(terminal, { recursive: true });
+  symlinkSync("/etc/hosts", join(terminal, name));
+}
+
+test("a v1 file name's escape bytes show as text in fx ask and fx sessions convert, and its JSON keeps the name", async () => {
+  // A name a v1 folder can hold: CSI, OSC with BEL, and a joined emoji.
+  const name = "bad\x1b[31m\x1b]999;owned\x07link \u{1f469}\u{200d}\u{1f4bb}";
+  const shown = "terminal/bad\\x1b[31m\\x1b]999;owned\\x07link \u{1f469}\u{200d}\u{1f4bb}";
+  const fixture = createFixture("fx-v2-convert-escapes-");
+  const jsonFixture = createFixture("fx-v2-convert-escapes-json-");
+  const gateway = replyToLatest([["CONVERT_ESCAPES_ASK", "CONVERT_ESCAPES_OK"]]);
+  try {
+    const [askId, convertId] = copyV1Fixture(fixture.home, "plain", 2, fixture.workspace);
+    for (const id of [askId!, convertId!]) leaveOutNamed(fixture, id, name);
+
+    const asked = await ask(fixture, gateway, ["--resume", askId!, "CONVERT_ESCAPES_ASK"]);
+    expect(asked.code).toBe(0);
+    expect(asked.stderr).toContain(`fx ask: This session was converted without ${shown} because it is not a file or folder.`);
+    expect(asked.stderr).not.toContain("\x1b");
+    expect(asked.stderr).not.toContain("\x07");
+
+    const text = await command(fixture, gateway, ["sessions", "convert"]);
+    expect(text.code).toBe(0);
+    expect(text.stdout).toContain(`${convertId}: converted without ${shown} because it is not a file or folder`);
+    expect(text.stdout).not.toContain("\x1b");
+    expect(text.stdout).not.toContain("\x07");
+
+    const [jsonId] = copyV1Fixture(jsonFixture.home, "plain", 1, jsonFixture.workspace);
+    leaveOutNamed(jsonFixture, jsonId!, name);
+    const json = await command(jsonFixture, gateway, ["sessions", "convert", "--json"]);
+    expect(json.code).toBe(0);
+    expect(json.stdout).not.toContain("\x1b");
+    expect(JSON.parse(json.stdout).left_out[0].file).toBe(`terminal/${name}`);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+    rmSync(jsonFixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT);
 
 test.skipIf(!tmuxAvailable())("opening a session from the picker and quitting without a turn keeps its age and place (D104)", async () => {
   const fixture = createFixture("fx-v2-picker-activity-");
@@ -7008,7 +7056,8 @@ function twoToolGateway(prefix: string, prompt: string, after: [string, string])
   const gateway = startDynamicFakeGateway(async (body) => {
     if (body.includes(after[0])) return fakeGatewayFinalText(after[1]);
     // The app resumes the turn the kill interrupted on its own.
-    if (body.includes("<session_resumed>")) return fakeGatewayFinalText(`${prefix}_RESUMED`);
+    // The resumed request carries the notice the model reads (continuation.zig resume_notice).
+    if (body.includes("Resuming from unexpected session interruption.")) return fakeGatewayFinalText(`${prefix}_RESUMED`);
     if (body.includes(prompt) && body.includes(`${prefix}_FIRST_TOOL_OUTPUT`)) {
       served();
       const input = JSON.stringify({ request: { yield_time_ms: 30_000, action: "run", command: "sleep 30" } });
@@ -7061,7 +7110,7 @@ test.skipIf(!tmuxAvailable())("an app killed while a tool runs answers that call
     // AutoResumes).
     await resumed.session.waitForText("APP_RESUMED", TIMEOUT);
     await resumed.session.waitForComposer(TIMEOUT);
-    expectToolKillRepaired(fixture, id, gateway.requests.find((request: any) => request.body.includes("<session_resumed>"))!.body, "APP");
+    expectToolKillRepaired(fixture, id, gateway.requests.find((request: any) => request.body.includes("Resuming from unexpected session interruption."))!.body, "APP");
     await resumed.session.sendText("After the app tool kill.");
     await resumed.session.waitForText("AFTER_APP_TOOL_KILL", TIMEOUT);
     await quitApp(resumed);
@@ -7411,10 +7460,41 @@ function gridComposerText(pane: string): string {
     .join("\n");
 }
 
+test("a prompt counts as accepted and not delivered only from a log line that ends in a newline", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-pending-prompt-"));
+  try {
+    const log = join(dir, "log.jsonl");
+    const prompt = "Grid token T309.";
+    const whole = '{"v":1,"seq":41,"ts":1,"kind":"input_accepted","id":41,"text":"Grid token T309.","crc":"00000000"}';
+    const delivered = '{"v":1,"seq":42,"ts":2,"kind":"input_delivered","id":41,"crc":"00000000"}';
+    const earlier = '{"v":1,"seq":40,"ts":0,"kind":"turn_committed","turn":3,"crc":"00000000"}\n';
+    // The record is on disk with its newline: the app restores it.
+    writeFileSync(log, `${earlier}${whole}\n`);
+    expect(hasPendingAcceptedPromptInLog(log, prompt)).toBe(true);
+    // Every byte but the newline: the app cuts it, so nothing is pending.
+    writeFileSync(log, `${earlier}${whole}`);
+    expect(hasPendingAcceptedPromptInLog(log, prompt)).toBe(false);
+    // Delivered, or another prompt: nothing is pending either.
+    writeFileSync(log, `${earlier}${whole}\n${delivered}\n`);
+    expect(hasPendingAcceptedPromptInLog(log, prompt)).toBe(false);
+    writeFileSync(log, `${earlier}${whole}\n`);
+    expect(hasPendingAcceptedPromptInLog(log, "Grid token T310.")).toBe(false);
+    expect(hasPendingAcceptedPromptInLog(join(dir, "none.jsonl"), prompt)).toBe(false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/// Whether the app will find `promptText` accepted and not delivered in the log. It reads what the app reads: a
+/// line counts once its newline is written, and bytes after the last newline are a torn tail that the app cuts when it
+/// opens the log (`Scanner` in log.zig). A full disk can stop a write one byte short, leaving the whole record
+/// without its newline.
 function hasPendingAcceptedPromptInLog(logPath: string, promptText: string): boolean {
   let lines: LogLine[];
   try {
-    lines = readFileSync(logPath, "utf8")
+    const text = readFileSync(logPath, "utf8");
+    lines = text
+      .slice(0, text.lastIndexOf("\n") + 1)
       .split("\n")
       .filter((line) => line.length > 0)
       .flatMap((line) => {
@@ -7441,9 +7521,492 @@ function hasPendingAcceptedPromptInLog(logPath: string, promptText: string): boo
   );
 }
 
+/// What a grid case saw, kept when one of its entries or checks fails, so a failure that shows only on one
+/// platform can be read afterwards. CI sets FX_E2E_ARTIFACT_DIR and uploads it after every shard, so a failed
+/// first try is kept even when its retry passes; elsewhere it goes under a folder of this run's own in the
+/// system temp folder, which is named on stderr. Each failure gets a folder of its own, so a retry's files never
+/// meet the first try's. Nothing is written for a case that passes, and nothing kept can replace the error the
+/// row failed with.
+type GridTrial = { row: string; name: string; started: number; trail: string[]; kept: boolean; dir?: string };
+
+let gridTrial: GridTrial | undefined;
+
+/// A fault begins. The timing runs on from the row's first fault, so a failure shows what the earlier faults cost.
+function startGridTrial(row: string, fault: string, entry: GridEntry) {
+  const key = `${row}-${entry}`;
+  if (gridTrial?.row !== key) gridTrial = { row: key, name: "", started: Date.now(), trail: [], kept: false };
+  gridTrial.name = `${row}-${fault}-${entry}`.replace(/[^A-Za-z0-9._-]+/g, "-");
+  gridTrial.kept = false;
+  gridTrial.dir = undefined;
+  noteGridTrial(`fault ${fault} begins`);
+}
+
+function noteGridTrial(line: string) {
+  if (gridTrial) gridTrial.trail.push(`+${Date.now() - gridTrial.started}ms ${line}`);
+}
+
+/// The folder every failure of this run goes under: FX_E2E_ARTIFACT_DIR, or else one made for this run.
+let gridFallbackBase: string | undefined;
+
+function gridArtifactBase(): string {
+  const named = process.env.FX_E2E_ARTIFACT_DIR;
+  if (named) return named;
+  gridFallbackBase ??= mkdtempSync(join(tmpdir(), "fx-grid-evidence-"));
+  return gridFallbackBase;
+}
+
+/// A folder name for a case, within the 255 bytes a name may have once `mkdtempSync` adds its own. A long case name
+/// keeps its start and a hash of the whole, and `trail.txt` holds the whole.
+function gridFolderName(name: string): string {
+  const room = 200;
+  if (name.length <= room) return name;
+  return `${name.slice(0, room - 13)}-${createHash("sha256").update(name).digest("hex").slice(0, 12)}`;
+}
+
+/// This failure's own folder, made when the first file is kept.
+function gridEvidenceDir(): string | undefined {
+  if (!gridTrial) return undefined;
+  if (gridTrial.dir === undefined) {
+    try {
+      const base = gridArtifactBase();
+      mkdirSync(base, { recursive: true });
+      gridTrial.dir = mkdtempSync(join(base, `${gridFolderName(gridTrial.name)}-`));
+      if (!process.env.FX_E2E_ARTIFACT_DIR) console.error(`grid evidence kept in ${gridTrial.dir}`);
+    } catch {
+      // Nowhere to keep the evidence. The error the row failed with is the one that matters.
+    }
+  }
+  return gridTrial.dir;
+}
+
+function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/// Keeps one file of the evidence, from `content` that has it at once. A step that fails is told in
+/// `<file>.failed.txt`, and never throws: the evidence is read after the row has failed, so it must not replace the
+/// row's own error. It is done when the call returns, so the row can delete its folders next.
+function keepGridFile(dir: string, file: string, content: () => string | Buffer) {
+  try {
+    writeFileSync(join(dir, file), content());
+  } catch (error) {
+    tellGridFailure(dir, file, error);
+  }
+}
+
+/// `keepGridFile` for content that takes a moment, such as a capture of the pane.
+async function keepGridFileLater(dir: string, file: string, content: () => string | Promise<string>) {
+  try {
+    writeFileSync(join(dir, file), await content());
+  } catch (error) {
+    tellGridFailure(dir, file, error);
+  }
+}
+
+function tellGridFailure(dir: string, file: string, error: unknown) {
+  try {
+    writeFileSync(join(dir, `${file}.failed.txt`), `${describeError(error)}\n`);
+  } catch {
+    // The folder itself cannot be written, so there is nowhere left to say so.
+  }
+}
+
+/// The app's screen at the moment its entry failed: what the pane showed, everything scrolled off it, and
+/// whether the app was still running. Only the process's state is listed, never its path or command line. When
+/// the app has already exited there is no process to list, so the file says how it ended.
+async function keepGridScreen(session: TmuxSession, token: string) {
+  const dir = gridEvidenceDir();
+  if (!dir) return;
+  await keepGridFileLater(dir, `${token}-pane.txt`, () => session.capturePane());
+  await keepGridFileLater(dir, `${token}-scrollback.txt`, () => session.captureFullScrollback());
+  await keepGridFileLater(dir, `${token}-process.txt`, () => {
+    try {
+      const pid = session.processPid();
+      const listed = Bun.spawnSync(["ps", "-o", "pid,stat,etime", "-p", String(pid)]);
+      // `ps` exits 1 for a process that has gone since the pid was read.
+      if (listed.exitCode !== 0) throw new Error(`ps exited ${listed.exitCode} for process ${pid}`);
+      return listed.stdout.toString();
+    } catch (error) {
+      return `no process: ${describeError(error)}\nrecorded exit status: ${session.recordedExitStatus() ?? "none"}\n`;
+    }
+  });
+}
+
+/// A folder's listing, `ls -lao`, which says why it can't be read when it can't.
+function listGridFolder(folder: string): string {
+  const listed = Bun.spawnSync(["ls", "-lao", folder]);
+  if (listed.exitCode !== 0) throw new Error(`ls exited ${listed.exitCode}: ${listed.stderr.toString().trim()}`);
+  return listed.stdout.toString();
+}
+
+/// The sessions in the case's store other than the one it started from: what a new session made. At most five.
+function gridNewSessions(c: GridCase): string[] {
+  try {
+    return readdirSync(storeRoot(c.fixture.home))
+      .filter((name) => /^[A-Za-z0-9_-]{12}$/.test(name) && name !== c.id)
+      .sort()
+      .slice(0, 5);
+  } catch {
+    return [];
+  }
+}
+
+/// Copies the folder `from` to `to` file by file, so one file that can't be read keeps back only itself: its error
+/// words may not name it, so each failure comes back as a line that starts with the path that failed.
+function copyGridFolder(from: string, to: string): string[] {
+  let names: string[];
+  try {
+    names = readdirSync(from);
+    mkdirSync(to, { recursive: true });
+  } catch (error) {
+    return [`${from}: ${describeError(error)}`];
+  }
+  const failed: string[] = [];
+  for (const name of names) {
+    const source = join(from, name);
+    try {
+      if (statSync(source).isDirectory()) failed.push(...copyGridFolder(source, join(to, name)));
+      else writeFileSync(join(to, name), readFileSync(source));
+    } catch (error) {
+      failed.push(`${source}: ${describeError(error)}`);
+    }
+  }
+  return failed;
+}
+
+/// The case's files after a failure: the timing so far, the error, the log and folder of the session it started
+/// from and of every other one in the store (a new session's), fx's last crash report when there is one, and the
+/// app's traces and stderr. Once per failure, and all of it kept when the call returns.
+function keepGridEvidence(c: GridCase, error: unknown) {
+  if (!gridTrial || gridTrial.kept) return;
+  gridTrial.kept = true;
+  const dir = gridEvidenceDir();
+  if (!dir) return;
+  const trial = gridTrial;
+  const root = storeRoot(c.fixture.home);
+  keepGridFile(dir, "trail.txt", () => `${trial.name}\n${trial.trail.join("\n")}\n`);
+  keepGridFile(dir, "error.txt", () => `${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
+  keepGridFile(dir, "log.jsonl", () => readFileSync(c.log));
+  keepGridFile(dir, "session-folder.txt", () => listGridFolder(join(root, c.id)));
+  keepGridFile(dir, "sessions-folder.txt", () => listGridFolder(root));
+  for (const id of gridNewSessions(c)) {
+    keepGridFile(dir, `new-${id}-log.jsonl`, () => readFileSync(join(root, id, "log.jsonl")));
+    keepGridFile(dir, `new-${id}-folder.txt`, () => listGridFolder(join(root, id)));
+  }
+  const crash = join(c.fixture.home, ".fx", "diagnostics", "last-crash.jsonl");
+  if (existsSync(crash)) keepGridFile(dir, "last-crash.jsonl", () => readFileSync(crash));
+  const failed = copyGridFolder(c.harness, join(dir, "harness"));
+  if (failed.length > 0) keepGridFile(dir, "harness.failed.txt", () => `${failed.join("\n")}\n`);
+}
+
+/// Runs `body` with FX_E2E_ARTIFACT_DIR naming a fresh folder, then puts the grid's own state back.
+async function withGridEvidenceFolder(body: (base: string) => Promise<void>) {
+  const base = mkdtempSync(join(tmpdir(), "fx-grid-evidence-test-"));
+  const saved = process.env.FX_E2E_ARTIFACT_DIR;
+  process.env.FX_E2E_ARTIFACT_DIR = join(base, "artifacts");
+  try {
+    await body(base);
+  } finally {
+    if (saved === undefined) delete process.env.FX_E2E_ARTIFACT_DIR;
+    else process.env.FX_E2E_ARTIFACT_DIR = saved;
+    gridTrial = undefined;
+    rmSync(base, { recursive: true, force: true });
+  }
+}
+
+test("the grid keeps the screen of an app that has exited, and the error the row failed with is the one that comes out", async () => {
+  await withGridEvidenceFolder(async (base) => {
+    startGridTrial("exited", "none", "app-id");
+    // fx has gone: its pane has no process, and the helper says so by throwing.
+    const exited = {
+      capturePane: async () => "the pane",
+      captureFullScrollback: async () => "the scrollback",
+      processPid: (): number => {
+        throw new Error("tmux pane process 4242 has 0 direct children");
+      },
+      recordedExitStatus: () => 7,
+    } as unknown as TmuxSession;
+    const original = new Error("app-id: the app neither showed its composer nor exited");
+    const thrown = await (async () => {
+      try {
+        throw original;
+      } catch (error) {
+        await keepGridScreen(exited, "T1");
+        throw error;
+      }
+    })().then(
+      () => undefined,
+      (error) => error,
+    );
+    expect(thrown).toBe(original);
+    const folders = readdirSync(join(base, "artifacts"));
+    expect(folders).toHaveLength(1);
+    const kept = (file: string) => readFileSync(join(base, "artifacts", folders[0]!, file), "utf8");
+    expect(kept("T1-pane.txt")).toBe("the pane");
+    expect(kept("T1-scrollback.txt")).toBe("the scrollback");
+    expect(kept("T1-process.txt")).toContain("tmux pane process 4242 has 0 direct children");
+    expect(kept("T1-process.txt")).toContain("recorded exit status: 7");
+
+    // A capture that fails is told in a file of its own, and the other files are still kept.
+    const broken = {
+      ...exited,
+      capturePane: async () => {
+        throw new Error("tmux: no such pane");
+      },
+    } as unknown as TmuxSession;
+    await keepGridScreen(broken, "T2");
+    expect(kept("T2-pane.txt.failed.txt")).toContain("tmux: no such pane");
+    expect(kept("T2-scrollback.txt")).toBe("the scrollback");
+  });
+});
+
+test("each failure of a grid case keeps its files in a folder of its own, also when the log is read-only", async () => {
+  await withGridEvidenceFolder(async (base) => {
+    const home = join(base, "home");
+    const id = "ABCDEFGHIJKL";
+    mkdirSync(join(storeRoot(home), id), { recursive: true });
+    const log = join(storeRoot(home), id, "log.jsonl");
+    const harness = join(base, "harness-source");
+    const c = { fixture: { root: base, home, workspace: base }, id, log, harness } as unknown as GridCase;
+    // Two failures of one case, as a failed try and CI's retry of it: the log is read-only at each.
+    for (const attempt of [1, 2]) {
+      if (existsSync(log)) chmodSync(log, 0o600);
+      writeFileSync(log, `log of try ${attempt}\n`);
+      chmodSync(log, 0o400);
+      rmSync(harness, { recursive: true, force: true });
+      mkdirSync(harness);
+      writeFileSync(join(harness, `stderr-T${attempt}.log`), `stderr of try ${attempt}\n`);
+      startGridTrial("crashed", "read-only", "app-id");
+      keepGridEvidence(c, new Error(`try ${attempt}`));
+    }
+    const artifacts = join(base, "artifacts");
+    const folders = readdirSync(artifacts);
+    expect(folders).toHaveLength(2);
+    for (const folder of folders) expect(folder.startsWith("crashed-read-only-app-id-")).toBe(true);
+    const seen = folders
+      .map((folder) => ({
+        error: readFileSync(join(artifacts, folder, "error.txt"), "utf8").split("\n")[0],
+        log: readFileSync(join(artifacts, folder, "log.jsonl"), "utf8"),
+        harness: readdirSync(join(artifacts, folder, "harness")),
+      }))
+      .sort((a, b) => a.log.localeCompare(b.log));
+    expect(seen).toEqual([
+      { error: "Error: try 1", log: "log of try 1\n", harness: ["stderr-T1.log"] },
+      { error: "Error: try 2", log: "log of try 2\n", harness: ["stderr-T2.log"] },
+    ]);
+  });
+});
+
+/// A case whose session `id` has a folder and a log in its own store, and a harness folder, all under `base`.
+function evidenceCase(base: string, id = "ABCDEFGHIJKL"): GridCase {
+  const home = join(base, "home");
+  mkdirSync(join(storeRoot(home), id), { recursive: true });
+  const log = join(storeRoot(home), id, "log.jsonl");
+  writeFileSync(log, "the log\n");
+  const harness = join(base, "harness-source");
+  mkdirSync(harness);
+  writeFileSync(join(harness, "stderr-T1.log"), "the stderr\n");
+  return { fixture: { root: base, home, workspace: base }, id, log, harness };
+}
+
+/// The one folder a failure kept its files in, under `base/artifacts`.
+function keptFolder(base: string): string {
+  const folders = readdirSync(join(base, "artifacts"));
+  expect(folders).toHaveLength(1);
+  return join(base, "artifacts", folders[0]!);
+}
+
+test("a grid failure with nowhere to keep evidence keeps none, and the error the row failed with is the one that comes out", async () => {
+  await withGridEvidenceFolder(async (base) => {
+    // FX_E2E_ARTIFACT_DIR names a regular file, so no folder can be made under it.
+    const blocker = join(base, "not-a-folder");
+    writeFileSync(blocker, "a file\n");
+    process.env.FX_E2E_ARTIFACT_DIR = blocker;
+    const c = evidenceCase(base);
+    const original = new Error("the row failed");
+    startGridTrial("blocked", "none", "app-id");
+    const session = { capturePane: async () => "pane", captureFullScrollback: async () => "scrollback", processPid: () => process.pid, recordedExitStatus: () => null } as unknown as TmuxSession;
+    const thrown = await (async () => {
+      try {
+        throw original;
+      } catch (error) {
+        await keepGridScreen(session, "T1");
+        keepGridEvidence(c, error);
+        throw error;
+      }
+    })().then(
+      () => undefined,
+      (error) => error,
+    );
+    expect(thrown).toBe(original);
+    expect(readFileSync(blocker, "utf8")).toBe("a file\n");
+    expect(gridTrial?.dir).toBeUndefined();
+  });
+});
+
+test("a grid failure keeps what it can when its log, its session folder or its harness is missing, and says what failed", async () => {
+  await withGridEvidenceFolder(async (base) => {
+    const c = evidenceCase(base);
+    rmSync(c.log);
+    rmSync(join(storeRoot(c.fixture.home), c.id), { recursive: true });
+    rmSync(c.harness, { recursive: true });
+    startGridTrial("missing", "none", "app-id");
+    keepGridEvidence(c, new Error("the row failed"));
+    const kept = keptFolder(base);
+    const text = (file: string) => readFileSync(join(kept, file), "utf8");
+    expect(text("log.jsonl.failed.txt")).toContain("ENOENT");
+    expect(text("log.jsonl.failed.txt")).toContain(c.log);
+    expect(text("session-folder.txt.failed.txt")).toContain("ls exited");
+    expect(text("harness.failed.txt")).toStartWith(`${c.harness}: `);
+    expect(text("harness.failed.txt")).toContain("ENOENT");
+    // The files that could be kept are kept beside the ones that could not.
+    expect(text("error.txt")).toContain("the row failed");
+    expect(text("trail.txt")).toContain("missing-none-app-id");
+    expect(existsSync(join(kept, "log.jsonl"))).toBe(false);
+    expect(existsSync(join(kept, "session-folder.txt"))).toBe(false);
+    expect(existsSync(join(kept, "harness"))).toBe(false);
+  });
+});
+
+test.skipIf(fileModesIgnored)("a grid failure's note on a harness it could not copy names the file that failed", async () => {
+  await withGridEvidenceFolder(async (base) => {
+    const c = evidenceCase(base);
+    const unreadable = join(c.harness, "trace-T1.log");
+    writeFileSync(unreadable, "the trace\n");
+    chmodSync(unreadable, 0o000);
+    try {
+      startGridTrial("unreadable", "none", "app-id");
+      keepGridEvidence(c, new Error("the row failed"));
+      const kept = keptFolder(base);
+      expect(readFileSync(join(kept, "harness.failed.txt"), "utf8")).toStartWith(`${unreadable}: `);
+      // The file that can't be read keeps back only itself.
+      expect(readFileSync(join(kept, "harness", "stderr-T1.log"), "utf8")).toBe("the stderr\n");
+      expect(existsSync(join(kept, "harness", "trace-T1.log"))).toBe(false);
+    } finally {
+      chmodSync(unreadable, 0o600);
+    }
+  });
+});
+
+test("a grid failure's process file says there is no process when ps finds none, and lists the process when fx is alive", async () => {
+  await withGridEvidenceFolder(async (base) => {
+    startGridTrial("process", "none", "app-id");
+    const session = (pid: number, status: number | null) =>
+      ({ capturePane: async () => "pane", captureFullScrollback: async () => "scrollback", processPid: () => pid, recordedExitStatus: () => status }) as unknown as TmuxSession;
+    // A pid that has gone since it was read: `ps` exits 1, and the file says how fx ended.
+    await keepGridScreen(session(2 ** 22 + 12345, 137), "GONE");
+    // No exit status was recorded.
+    await keepGridScreen(session(2 ** 22 + 12345, null), "UNKNOWN");
+    // A live process is listed by its state and age, never by its command line.
+    await keepGridScreen(session(process.pid, null), "ALIVE");
+    const kept = keptFolder(base);
+    const text = (file: string) => readFileSync(join(kept, file), "utf8");
+    expect(text("GONE-process.txt")).toContain("no process: ps exited 1 for process");
+    expect(text("GONE-process.txt")).toContain("recorded exit status: 137");
+    expect(text("UNKNOWN-process.txt")).toContain("recorded exit status: none");
+    expect(text("ALIVE-process.txt")).toContain(String(process.pid));
+    expect(text("ALIVE-process.txt")).not.toContain("no process");
+    expect(text("ALIVE-process.txt").split("\n")[0]).not.toContain("COMMAND");
+  });
+});
+
+test("a grid failure keeps the log and folder of a new session, the list of the store, and fx's last crash report when there is one", async () => {
+  await withGridEvidenceFolder(async (base) => {
+    const c = evidenceCase(base);
+    const root = storeRoot(c.fixture.home);
+    // A session the case created, beside the one it started from, and a folder that is no session.
+    mkdirSync(join(root, "NEWSESSION12"));
+    writeFileSync(join(root, "NEWSESSION12", "log.jsonl"), "the new log\n");
+    mkdirSync(join(root, "not-a-session"));
+    startGridTrial("new", "none", "app-id");
+    keepGridEvidence(c, new Error("the row failed"));
+    const first = keptFolder(base);
+    expect(readFileSync(join(first, "new-NEWSESSION12-log.jsonl"), "utf8")).toBe("the new log\n");
+    expect(readFileSync(join(first, "new-NEWSESSION12-folder.txt"), "utf8")).toContain("log.jsonl");
+    expect(readFileSync(join(first, "sessions-folder.txt"), "utf8")).toContain("NEWSESSION12");
+    expect(readFileSync(join(first, "log.jsonl"), "utf8")).toBe("the log\n");
+    expect(readdirSync(first).filter((name) => name.startsWith("new-"))).toHaveLength(2);
+    // No crash report, none kept.
+    expect(existsSync(join(first, "last-crash.jsonl"))).toBe(false);
+
+    mkdirSync(join(c.fixture.home, ".fx", "diagnostics"), { recursive: true });
+    writeFileSync(join(c.fixture.home, ".fx", "diagnostics", "last-crash.jsonl"), "the crash\n");
+    startGridTrial("new", "read-only", "app-id");
+    keepGridEvidence(c, new Error("the row failed again"));
+    const second = readdirSync(join(base, "artifacts")).map((name) => join(base, "artifacts", name)).find((dir) => dir !== first)!;
+    expect(readFileSync(join(second, "last-crash.jsonl"), "utf8")).toBe("the crash\n");
+  });
+});
+
+test("a grid failure with no FX_E2E_ARTIFACT_DIR keeps its files in a folder this run made, and says where", async () => {
+  const savedTmp = process.env.TMPDIR;
+  const savedErr = console.error;
+  const base = mkdtempSync(join(tmpdir(), "fx-grid-fallback-test-"));
+  const saidTo: string[] = [];
+  try {
+    await withGridEvidenceFolder(async (inner) => {
+      delete process.env.FX_E2E_ARTIFACT_DIR;
+      process.env.TMPDIR = base;
+      gridFallbackBase = undefined;
+      console.error = (line: string) => saidTo.push(line);
+      const c = evidenceCase(inner);
+      startGridTrial("fallback", "none", "app-id");
+      keepGridEvidence(c, new Error("the first failure"));
+      const runFolder = gridFallbackBase!;
+      expect(runFolder.startsWith(join(base, "fx-grid-evidence-"))).toBe(true);
+      expect(runFolder).not.toBe(join(base, "fx-grid-evidence"));
+      // Another failure of the same run goes under the same folder, in a folder of its own.
+      startGridTrial("fallback", "read-only", "app-id");
+      keepGridEvidence(c, new Error("the second failure"));
+      const kept = readdirSync(runFolder);
+      expect(kept).toHaveLength(2);
+      expect(readdirSync(base)).toEqual([basename(runFolder)]);
+      // `readdirSync` has no fixed order, and macOS lists these two folders the other way round from Linux.
+      expect([...saidTo].sort()).toEqual(kept.map((name) => `grid evidence kept in ${join(runFolder, name)}`).sort());
+    });
+  } finally {
+    console.error = savedErr;
+    if (savedTmp === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = savedTmp;
+    gridFallbackBase = undefined;
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("a grid case with a long name keeps its evidence in a shortened folder, and the whole name is in the trail", async () => {
+  await withGridEvidenceFolder(async (base) => {
+    const c = evidenceCase(base);
+    const row = "r".repeat(300);
+    startGridTrial(row, "none", "app-id");
+    keepGridEvidence(c, new Error("the row failed"));
+    const kept = keptFolder(base);
+    const folder = basename(kept);
+    expect(Buffer.byteLength(folder)).toBeLessThanOrEqual(255);
+    expect(folder.startsWith("r".repeat(100))).toBe(true);
+    // Two names that start alike but end differently get different folders.
+    expect(gridFolderName(`${row}-a`)).not.toBe(gridFolderName(`${row}-b`));
+    expect(readFileSync(join(kept, "trail.txt"), "utf8").split("\n")[0]).toBe(`${row}-none-app-id`);
+    expect(readFileSync(join(kept, "log.jsonl"), "utf8")).toBe("the log\n");
+  });
+});
+
 /// Enters the case through `entry` and asks for `token`. Under `limit`, the
 /// host runs with that file-size limit.
 async function gridEnter(entry: GridEntry, c: GridCase, gateway: any, token: string, limit?: number, previousToken?: string): Promise<GridAttempt> {
+  const began = Date.now();
+  const what = `entry ${token} by ${entry}, previous ${previousToken ?? "none"}`;
+  try {
+    const attempt = await gridEnterOnce(entry, c, gateway, token, limit, previousToken);
+    noteGridTrial(`${what}: ${attempt.entered ? "entered" : "refused"} in ${Date.now() - began}ms`);
+    return attempt;
+  } catch (error) {
+    noteGridTrial(`${what}: threw after ${Date.now() - began}ms`);
+    keepGridEvidence(c, error);
+    throw error;
+  }
+}
+
+async function gridEnterOnce(entry: GridEntry, c: GridCase, gateway: any, token: string, limit?: number, previousToken?: string): Promise<GridAttempt> {
   const prompt = `Grid token ${token}.`;
   const answer = `GRID_ANSWER_${token}`;
   const previousPrompt = previousToken !== undefined ? `Grid token ${previousToken}.` : undefined;
@@ -7471,7 +8034,8 @@ async function gridEnter(entry: GridEntry, c: GridCase, gateway: any, token: str
         acceptRestoredPrior &&
         pane.replace(/\s+/g, " ").includes(GRID_RESTORE_SINGULAR_NOTICE) &&
         gridComposerText(pane) === previousPrompt;
-      const session = await TmuxSession.create({ cmd, cwd: c.fixture.workspace, env: { ...env(c.fixture, gateway), NO_COLOR: "1" }, stderrPath, remainOnExit: true });
+      const traceLog = join(c.harness, `trace-${token}.log`);
+      const session = await TmuxSession.create({ cmd, cwd: c.fixture.workspace, env: { ...env(c.fixture, gateway), NO_COLOR: "1", FX_TRACE_LOG: traceLog, FX_TRACE_SCOPES: "session" }, stderrPath, remainOnExit: true });
       // The pane stays after fx exits, so its end is the exit status the
       // pane's wrapper records; tmux can mark the pane dead many seconds later.
       const exited = () => session.recordedExitStatus() !== null;
@@ -7519,6 +8083,9 @@ async function gridEnter(entry: GridEntry, c: GridCase, gateway: any, token: str
         await session.sendText("/quit");
         await exit("after /quit");
         return { entered: turn.includes(answer) && !/✗ |[Cc]ouldn't save/.test(turn), said: `${turn}\n${readFileSync(stderrPath, "utf8")}` };
+      } catch (error) {
+        await keepGridScreen(session, token);
+        throw error;
       } finally {
         await session.kill();
       }
@@ -7585,6 +8152,7 @@ async function gridRow(exit: GridExit, entry: GridEntry) {
   try {
     for (const fault of GRID_FAULTS) {
       const label = `${exit} / ${fault} / ${entry}`;
+      startGridTrial(exit, fault, entry);
       const c = gridCopy(base, fault === "full-disk" && REAL_FULL_DISK ? volume : under, under, fault);
       const token = `T${++gridTokens}`;
       const retry = `T${++gridTokens}`;
@@ -7678,6 +8246,9 @@ async function gridRow(exit: GridExit, entry: GridEntry) {
           if (exit === "crashed" || exit === "crashed-mid-tool") expect(reasons, label).toContain("crash");
           expect(logLines(c.fixture.home, c.id).map((line) => line.kind).at(-1), label).toBe("closed");
         }
+      } catch (error) {
+        keepGridEvidence(c, error);
+        throw error;
       } finally {
         await clear();
         if (holder) await holder.exited;
@@ -7704,6 +8275,7 @@ async function gridNewRow(entry: GridEntry) {
   try {
     for (const fault of ["none", "read-only", "full-disk"] as const) {
       const label = `new / ${fault} / ${entry}`;
+      startGridTrial("new", fault, entry);
       const c = gridCopy(base, fault === "full-disk" && REAL_FULL_DISK ? volume : under, under, fault);
       const root = storeRoot(c.fixture.home);
       const token = `T${++gridTokens}`;
@@ -7743,6 +8315,9 @@ async function gridNewRow(entry: GridEntry) {
         expect(created.length, label).toBeGreaterThan(0);
         for (const id of created) expectWholeLog(c.fixture, id);
         expect(readFileSync(c.log, "utf8"), label).not.toContain("Grid token");
+      } catch (error) {
+        keepGridEvidence(c, error);
+        throw error;
       } finally {
         clear();
         rmSync(c.fixture.root, { recursive: true, force: true });

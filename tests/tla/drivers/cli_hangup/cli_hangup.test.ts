@@ -69,7 +69,12 @@ const PTY_DRIVER = [
   "    err_master, err_slave = pty.openpty()",
   "def preexec():",
   "    os.setsid()",
-  "    os.dup2(slave, 0)",
+  "    if mode == 'immediate_null_in':",
+  "        null_in = os.open('/dev/null', os.O_RDONLY)",
+  "        os.dup2(null_in, 0)",
+  "        os.close(null_in)",
+  "    else:",
+  "        os.dup2(slave, 0)",
   "    os.dup2(slave, 1)",
   "    if err_slave is not None:",
   "        os.dup2(err_slave, 2)",
@@ -78,10 +83,10 @@ const PTY_DRIVER = [
   "        os.dup2(err_fd, 2)",
   "        if err_fd > 2: os.close(err_fd)",
   "    if slave > 2: os.close(slave)",
-  "    if mode != 'immediate': os.close(master)",
+  "    if not mode.startswith('immediate'): os.close(master)",
   "    if err_slave is not None and err_slave > 2: os.close(err_slave)",
   "    if err_master is not None: os.close(err_master)",
-  "if mode == 'immediate':",
+  "if mode.startswith('immediate'):",
   "    os.close(master)",
   "proc = subprocess.Popen([fx_bin] + argv, cwd=cwd, preexec_fn=preexec, close_fds=False)",
   "os.close(slave)",
@@ -97,7 +102,7 @@ const PTY_DRIVER = [
   "            chunks.append(d)",
   "        except OSError: break",
   "    return b''.join(chunks)",
-  "if mode == 'immediate':",
+  "if mode.startswith('immediate'):",
   "    pass",
   "elif mode == 'open':",
   "    buf = bytearray()",
@@ -193,7 +198,7 @@ async function loadGraphKeys(): Promise<Set<string>> {
 }
 
 async function runPty(opts: {
-  mode: "immediate" | "open" | "ask_stream" | "wait_needle" | "separate_err";
+  mode: "immediate" | "immediate_null_in" | "open" | "ask_stream" | "wait_needle" | "separate_err";
   argv: string[];
   cwd: string;
   env: Record<string, string>;
@@ -408,6 +413,69 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
         mark({ termState: "hung_up", phase: "done", errKind: "TerminalHungUp", errOnOpenTerm: false, hasCatch: false, outcome: "quiet_129", msgPrinted: "none" });
       } finally {
         grokIssuer.stop(true);
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    // 3b. A bare fx login on a terminal that hung up before it started ends
+    // quietly before its provider question, without starting the Vercel sign-in.
+    // Linux reports such a pty as not a terminal, which must not read as a pipe.
+    {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-login-")));
+      const home = join(root, "home");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      const issuerRequests: string[] = [];
+      const vercelIssuer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          issuerRequests.push(`${request.method} ${new URL(request.url).pathname}`);
+          return new Response("not found", { status: 404 });
+        },
+      });
+      try {
+        const closedLogin = await runPty({
+          mode: "immediate",
+          argv: ["login"],
+          cwd: root,
+          env: {
+            HOME: home,
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_OAUTH_ISSUER_URL: `http://127.0.0.1:${vercelIssuer.port}`,
+          },
+        });
+        expect(closedLogin).toEqual({ status: 129, stderr: "" });
+        expect(issuerRequests).toEqual([]);
+
+        // Input from /dev/null with output on the hung-up pty: the hang-up wins
+        // over the input not being a terminal.
+        const closedOutLogin = await runPty({
+          mode: "immediate_null_in",
+          argv: ["login"],
+          cwd: root,
+          env: {
+            HOME: home,
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_OAUTH_ISSUER_URL: `http://127.0.0.1:${vercelIssuer.port}`,
+          },
+        });
+        expect(closedOutLogin).toEqual({ status: 129, stderr: "" });
+        expect(issuerRequests).toEqual([]);
+
+        // Pasting a key needs the terminal too: one that hung up ends the
+        // command quietly instead of saying a terminal is required. The
+        // Gemini paste checks the terminal first; the AI Gateway paste stops
+        // earlier here, because the driver turns off stored keys.
+        const closedPaste = await runPty({
+          mode: "immediate",
+          argv: ["login", "google", "--api-key"],
+          cwd: root,
+          env: { HOME: home },
+        });
+        expect(closedPaste).toEqual({ status: 129, stderr: "" });
+        mark({ termState: "hung_up", phase: "done", errKind: "TerminalHungUp", errOnOpenTerm: false, hasCatch: false, outcome: "quiet_129", msgPrinted: "none" });
+      } finally {
+        vercelIssuer.stop(true);
         rmSync(root, { recursive: true, force: true });
       }
     }

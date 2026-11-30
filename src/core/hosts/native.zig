@@ -5,6 +5,8 @@ const native_secret_store = @import("native_secret_store.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const child_wait = @import("../shared/child_wait.zig");
+const poll_once = @import("../shared/poll_once.zig");
+const signal_storm = @import("../shared/testing_signal_storm.zig");
 
 pub const clipboard = host.Clipboard{
     .copy_fn = copyToClipboard,
@@ -95,10 +97,16 @@ fn writeClipboardText(
     }
 }
 
+/// Waits until `fd` takes more bytes or `remaining_ms` passes. A signal ends
+/// the wait early, and the caller works out the time left from the deadline
+/// again, so signals cannot stretch the copy past it ("native clipboard copy
+/// keeps its deadline while signals interrupt the wait for room").
 fn waitWritable(fd: std.posix.fd_t, remaining_ms: i64) !void {
     var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
-    const timeout_ms: i32 = @intCast(@min(remaining_ms, std.math.maxInt(i32)));
-    if (try std.posix.poll(&fds, timeout_ms) == 0) return error.WriteTimeout;
+    switch (poll_once.pollOnce(&fds, remaining_ms) catch return error.WriteFailed) {
+        .timed_out => return error.WriteTimeout,
+        .ready, .interrupted => {},
+    }
 }
 
 fn setNonBlocking(fd: std.posix.fd_t) !void {
@@ -556,13 +564,65 @@ test "native clipboard copy bounds a write that the helper never reads" {
     try std.testing.expectEqual(std.posix.E.CHILD, std.posix.errno(std.c.waitpid(pid, &status, std.c.W.NOHANG)));
 }
 
-test "native clipboard copy writes a large text in full to a helper that reads it" {
+test "native clipboard copy keeps its deadline while signals interrupt the wait for room" {
     const alloc = std.testing.allocator;
     const text = try alloc.alloc(u8, one_mebibyte_bytes);
     defer alloc.free(text);
     @memset(text, 'x');
 
-    try runClipboardCopy(&.{ "sh", "-c", "cat > /dev/null" }, testReadDeadline(5000), text);
+    var storm: signal_storm.Storm = .{};
+    try storm.start();
+    defer storm.stop();
+
+    const started_ms = io_mod.milliTimestamp();
+    try std.testing.expectError(error.CopyFailed, runClipboardCopy(
+        &.{ "sh", "-c", "exec sleep 5" },
+        testReadDeadline(500),
+        text,
+    ));
+    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    std.testing.expect(elapsed_ms < 1500) catch |err| {
+        std.debug.print("the copy took {d} ms against its 500 ms deadline\n", .{elapsed_ms});
+        return err;
+    };
+}
+
+test "native clipboard copy writes a large text in full to a helper that reads it" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const out_path = try std.Io.Dir.path.join(alloc, &.{ root, "copied.bin" });
+    defer alloc.free(out_path);
+    const text = try alloc.alloc(u8, one_mebibyte_bytes);
+    defer alloc.free(text);
+    for (text, 0..) |*byte, index| byte.* = @intCast(index % 251);
+
+    try runClipboardCopy(&.{ "sh", "-c", "cat > \"$1\"", "sh", out_path }, testReadDeadline(5000), text);
+
+    const copied = try tmp.dir.readFileAlloc(io, "copied.bin", alloc, .limited(one_mebibyte_bytes + 1));
+    defer alloc.free(copied);
+    try std.testing.expectEqualSlices(u8, text, copied);
+}
+
+test "native clipboard copy fails at once when the helper exits without reading" {
+    const alloc = std.testing.allocator;
+    const text = try alloc.alloc(u8, one_mebibyte_bytes);
+    defer alloc.free(text);
+    @memset(text, 'x');
+
+    const started_ms = io_mod.milliTimestamp();
+    try std.testing.expectError(
+        error.CopyFailed,
+        runClipboardCopy(&.{ "sh", "-c", "exit 0" }, testReadDeadline(5000), text),
+    );
+    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    std.testing.expect(elapsed_ms < 2000) catch |err| {
+        std.debug.print("the copy took {d} ms after the helper exited\n", .{elapsed_ms});
+        return err;
+    };
 }
 
 test "native clipboard copy delivers a large text in order to a helper that reads slowly" {
