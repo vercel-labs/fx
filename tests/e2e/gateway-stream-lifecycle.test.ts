@@ -1058,9 +1058,9 @@ function writeMcpFixture(
   const readyPath = join(root.root, "mcp.ready");
   writeFileSync(
     scriptPath,
-    `const { appendFileSync, writeFileSync } = require("node:fs");
+    `const { appendFileSync, renameSync, writeFileSync } = require("node:fs");
 const callLogPath = process.env.FX_MCP_CALL_LOG;
-writeFileSync(process.env.FX_MCP_PID_PATH, String(process.pid));
+writeFileSync(process.env.FX_MCP_PID_PATH + ".tmp", String(process.pid));\nrenameSync(process.env.FX_MCP_PID_PATH + ".tmp", process.env.FX_MCP_PID_PATH);
 let buffer = Buffer.alloc(0);
 
 function send(message) {

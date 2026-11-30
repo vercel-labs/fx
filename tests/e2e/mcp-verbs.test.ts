@@ -1014,7 +1014,8 @@ describe("/mcp in the shell", () => {
     const pids = new Set<number>();
     const killServers = () => {
       for (const path of [pidPath, projPid]) if (existsSync(path)) pids.add(Number(readFileSync(path, "utf8")));
-      for (const pid of pids) if (isRunning(pid)) process.kill(pid, "SIGKILL");
+      // pid 0 would name the test runner's own process group, so only a real pid is killed.
+      for (const pid of pids) if (Number.isSafeInteger(pid) && pid > 0 && isRunning(pid)) process.kill(pid, "SIGKILL");
     };
     const pidIn = (path: string) => (existsSync(path) ? Number(readFileSync(path, "utf8").trim() || "0") : 0);
     try {
@@ -1091,6 +1092,8 @@ describe("/mcp in the shell", () => {
       const startBy = Date.now() + 10_000;
       while (!existsSync(pidPath) && Date.now() < startBy) await Bun.sleep(5);
       const oldPid = Number(readFileSync(pidPath, "utf8"));
+      // pid 0 would name the test runner's own process group.
+      expect(Number.isSafeInteger(oldPid) && oldPid > 0).toBe(true);
       pids.add(oldPid);
 
       await tui.sendText("/mcp show s");
@@ -1107,7 +1110,7 @@ describe("/mcp in the shell", () => {
     } finally {
       await tui?.kill();
       tui = null;
-      for (const pid of pids) if (isRunning(pid)) process.kill(pid, "SIGKILL");
+      for (const pid of pids) if (Number.isSafeInteger(pid) && pid > 0 && isRunning(pid)) process.kill(pid, "SIGKILL");
     }
   }, 90_000);
 
