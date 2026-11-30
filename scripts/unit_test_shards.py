@@ -6,16 +6,24 @@ src/core/agent/runtime/assistant_stream.zig. `zig build test-fx` takes
 `-Dtest-filter` values and compiles only the tests whose names contain one of
 them, so each shard compiles about a third of the tests.
 
+Zig compiles a file's tests only when it reads the file, and in a filtered
+build the tests that reached a file may be filtered out. So
+src/unit_test_files.zig imports every file with named tests, and src/main.zig
+imports it from an unnamed test, which every shard keeps. The script writes
+that file, and `check` fails when it is out of date. Files whose tests run in
+another build are listed in OUTSIDE_FX_TESTS.
+
 The script groups the test files by folder, gives each group the filter of its
 path, and keeps groups whose filters can match each other's test names in the
 same shard, because a filter is a substring match and cannot be anchored. It
 then deals the groups to the shards, largest first, by their number of tests.
 The split comes from the source tree on every run, so a new folder needs no
-list entry, and every file with a named test belongs to exactly one shard.
+list entry, and every named test belongs to exactly one shard.
 
 Usage:
   python3 -m scripts.unit_test_shards filters <index> <count>
   python3 -m scripts.unit_test_shards check <count>
+  python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
 """
 
 from __future__ import annotations
@@ -27,20 +35,56 @@ from collections import defaultdict
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src"
+IMPORTS_FILE = "unit_test_files.zig"
+
+# Files with named tests that fx's own test binary does not build, each with
+# the build that runs them.
+OUTSIDE_FX_TESTS = {
+    "core/session_manager/api": "zig build test-session-manager",
+    "core/session_manager/catalog": "zig build test-session-manager",
+    "core/session_manager/fold": "zig build test-session-manager",
+    "core/session_manager/lock_wait": "zig build test-session-manager",
+    "core/session_manager/log": "zig build test-session-manager",
+    "core/session_manager/schema": "zig build test-session-manager",
+    "core/session_manager/session": "zig build test-session-manager",
+    "core/session_manager/storage": "zig build test-session-manager",
+    "core/session_manager/storage_fault": "zig build test-session-manager",
+    "core/session_manager/trace": "zig build test-session-manager",
+    "fuzz_seed": "its own module in zig build test",
+    "core/flight_recorder/gaps_fuzz": "the fuzz targets in src/fuzz_targets.zig",
+    "core/flight_recorder/reader_fuzz": "the fuzz targets in src/fuzz_targets.zig",
+    "core/flight_recorder/lab": "the flight-recorder-lab program",
+    "core/flight_recorder/lab_script": "the flight-recorder-lab program",
+    "core/mcp/mcp_json": "nothing: no file imports it",
+}
 
 # A named test: `test "description"` or `test identifier`.
-_NAMED_TEST = re.compile(r'^\s*test\s+(?:"|[A-Za-z_])', re.MULTILINE)
+_NAMED_TEST = re.compile(r'^\s*test\s+(?:"((?:[^"\\]|\\.)*)"|([A-Za-z_][A-Za-z0-9_]*))', re.MULTILINE)
+
+
+def _named_tests(path: pathlib.Path) -> list[str]:
+    text = path.read_text(encoding="utf-8", errors="replace")
+    return [described or identifier for described, identifier in _NAMED_TEST.findall(text)]
+
+
+def test_names(src: pathlib.Path = SRC) -> dict[str, list[str]]:
+    """Maps each file with named tests in fx's own test binary, as its path
+    from src/ without `.zig`, to its test descriptions."""
+    names = {}
+    for path in sorted(src.rglob("*.zig")):
+        namespace = path.relative_to(src).with_suffix("").as_posix()
+        if namespace in OUTSIDE_FX_TESTS:
+            continue
+        found = _named_tests(path)
+        if found:
+            names[namespace] = found
+    return names
 
 
 def test_files(src: pathlib.Path = SRC) -> dict[str, int]:
-    """Maps each file with named tests, as its path from src/ without `.zig`,
-    to its number of named tests."""
-    files = {}
-    for path in sorted(src.rglob("*.zig")):
-        count = len(_NAMED_TEST.findall(path.read_text(encoding="utf-8", errors="replace")))
-        if count:
-            files[path.relative_to(src).with_suffix("").as_posix()] = count
-    return files
+    """Maps each file with named tests in fx's own test binary to its number
+    of named tests."""
+    return {namespace: len(found) for namespace, found in test_names(src).items()}
 
 
 def group_of(namespace: str) -> str:
@@ -99,25 +143,53 @@ def plan(files: dict[str, int], count: int) -> list[list[str]]:
 
 
 def filters(files: dict[str, int], index: int, count: int) -> list[str]:
+    if count < 1:
+        raise ValueError("the shard count must be at least 1")
     if not 0 <= index < count:
         raise ValueError(f"the shard index must be from 0 to {count - 1}")
     return [filter_of(group) for group in plan(files, count)[index]]
 
 
-def problems(files: dict[str, int], count: int) -> list[str]:
-    """Lists every file whose tests no shard or more than one shard selects,
-    and every shard with no tests."""
+def problems(files: dict[str, int], count: int, names: dict[str, list[str]] | None = None) -> list[str]:
+    """Lists every test that no shard or more than one shard selects, and every
+    shard with no tests. Without `names`, it checks each file's test name
+    prefix only."""
     shard_filters = [[filter_of(g) for g in shard] for shard in plan(files, count)]
     found = []
     for namespace in files:
         prefix = test_name_prefix(namespace)
-        selecting = [i for i, shard in enumerate(shard_filters) if any(f in prefix for f in shard)]
-        if len(selecting) != 1:
-            found.append(f"src/{namespace}.zig: selected by shards {selecting}")
+        for description in (names or {}).get(namespace, [""]):
+            name = prefix + description
+            selecting = [i for i, shard in enumerate(shard_filters) if any(f in name for f in shard)]
+            if len(selecting) != 1:
+                found.append(f"src/{namespace}.zig: test {name!r} is selected by shards {selecting}")
     for index, shard in enumerate(shard_filters):
         if not shard:
             found.append(f"shard {index} has no tests")
     return found
+
+
+def imports_text(files: dict[str, int]) -> str:
+    """The text of src/unit_test_files.zig for `files`."""
+    lines = [
+        "//! Written by `python3 -m scripts.unit_test_shards imports`; do not edit.",
+        "//! Imports every file with named unit tests, so a test build that",
+        "//! filters by name still compiles each file's tests (scripts/unit_test_shards.py).",
+        "",
+        "test {",
+    ]
+    lines += [f'    _ = @import("{namespace}.zig");' for namespace in sorted(files)]
+    lines += ["}", ""]
+    return "\n".join(lines)
+
+
+def imports_problems(files: dict[str, int], src: pathlib.Path = SRC) -> list[str]:
+    path = src / IMPORTS_FILE
+    if not path.is_file():
+        return [f"src/{IMPORTS_FILE} is missing"]
+    if path.read_text(encoding="utf-8") != imports_text(files):
+        return [f"src/{IMPORTS_FILE} is out of date: run python3 -m scripts.unit_test_shards imports > src/{IMPORTS_FILE}"]
+    return []
 
 
 def main(argv: list[str]) -> int:
@@ -126,10 +198,15 @@ def main(argv: list[str]) -> int:
             print(f"-Dtest-filter={value}")
         return 0
     if len(argv) == 3 and argv[1] == "check":
-        found = problems(test_files(), int(argv[2]))
+        names = test_names()
+        files = {namespace: len(found) for namespace, found in names.items()}
+        found = imports_problems(files) + problems(files, int(argv[2]), names)
         for line in found:
             print(line, file=sys.stderr)
         return 1 if found else 0
+    if len(argv) == 2 and argv[1] == "imports":
+        sys.stdout.write(imports_text(test_files()))
+        return 0
     print(__doc__, file=sys.stderr)
     return 2
 

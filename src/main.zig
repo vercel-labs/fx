@@ -5974,6 +5974,9 @@ test "semantic code block preserves indentation on wrapped continuation rows" {
 }
 
 test {
+    // Every file with named tests, so a test build filtered by name still
+    // compiles them (scripts/unit_test_shards.py).
+    _ = @import("unit_test_files.zig");
     _ = @import("core/agent/runtime/journal.zig");
     _ = @import("acp/libfx_journal.zig");
     _ = @import("mcp/mcp.zig");

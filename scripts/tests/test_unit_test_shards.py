@@ -105,6 +105,48 @@ class UnitTestShardTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             shards.filters(files, -1, 2)
 
+    def test_a_zero_shard_count_is_refused_with_a_clear_message(self) -> None:
+        with self.assertRaisesRegex(ValueError, "at least 1"):
+            shards.filters({"core/one/file": 5}, 0, 0)
+
+    def test_a_description_that_another_shard_selects_is_a_problem(self) -> None:
+        files = {"core/one/file": 5, "core/two/file": 5}
+        plan = shards.plan(files, 2)
+        own = 0 if shards.group_of("core/one/file") in plan[0] else 1
+        other_filter = shards.filter_of(plan[1 - own][0])
+        names = {"core/one/file": [f"calls {other_filter}run"], "core/two/file": ["plain"]}
+        found = shards.problems(files, 2, names)
+        self.assertEqual(1, len(found), found)
+        self.assertIn("core/one/file.zig", found[0])
+        self.assertEqual([], shards.problems(files, 2, {"core/one/file": ["plain"], "core/two/file": ["plain"]}))
+
+    def test_the_imports_file_must_list_every_test_file(self) -> None:
+        files = {"core/one/file": 5, "tools/two/run": 3}
+        with tempfile.TemporaryDirectory() as tmp:
+            src = fake_src(pathlib.Path(tmp), files)
+            found = shards.test_files(src)
+            self.assertIn("is missing", shards.imports_problems(found, src)[0])
+            (src / shards.IMPORTS_FILE).write_text(shards.imports_text(found), encoding="utf-8")
+            self.assertEqual([], shards.imports_problems(found, src))
+            (src / "core/three").mkdir()
+            (src / "core/three/new.zig").write_text('test "new" {}\n', encoding="utf-8")
+            grown = shards.test_files(src)
+            self.assertIn("out of date", shards.imports_problems(grown, src)[0])
+        self.assertIn('    _ = @import("core/one/file.zig");\n', shards.imports_text(found))
+
+    def test_the_real_imports_file_is_current_and_skips_other_builds(self) -> None:
+        self.assertEqual([], shards.imports_problems(shards.test_files()))
+        text = (REPO_ROOT / "src" / shards.IMPORTS_FILE).read_text(encoding="utf-8")
+        for namespace in shards.OUTSIDE_FX_TESTS:
+            with self.subTest(namespace):
+                # A stale entry would hide a file's tests from every shard.
+                path = REPO_ROOT / "src" / f"{namespace}.zig"
+                self.assertTrue(path.is_file())
+                self.assertTrue(shards._named_tests(path))
+                self.assertNotIn(f'@import("{namespace}.zig")', text)
+        main = (REPO_ROOT / "src" / "main.zig").read_text(encoding="utf-8")
+        self.assertRegex(main, r'(?m)^test \{\n(?:    .*\n)*?    _ = @import\("unit_test_files\.zig"\);')
+
     def test_the_command_prints_build_options_and_checks_the_tree(self) -> None:
         printed = subprocess.run(
             [sys.executable, "-m", "scripts.unit_test_shards", "filters", "0", "3"],
