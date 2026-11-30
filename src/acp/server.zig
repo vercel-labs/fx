@@ -1919,15 +1919,30 @@ fn handleRequestCancellation(
     };
 }
 
-fn libfxSessionId(alloc: Allocator, msg: *const jsonrpc.Message) !std.json.Parsed(std.json.Value) {
+fn libfxSessionId(alloc: Allocator, msg: *const jsonrpc.Message) error{ InvalidLibfxParams, OutOfMemory }!std.json.Parsed(std.json.Value) {
     const raw = msg.params_raw orelse return error.InvalidLibfxParams;
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch
-        return error.InvalidLibfxParams;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidLibfxParams,
+    };
     if (parsed.value != .object) {
         parsed.deinit();
         return error.InvalidLibfxParams;
     }
     return parsed;
+}
+
+/// Answers `invalid` for libfx params that are not an object, and passes
+/// running out of memory on to the caller.
+fn writeLibfxParamsError(
+    state: *ServerState,
+    alloc: Allocator,
+    id: ?jsonrpc.RequestId,
+    err: error{ InvalidLibfxParams, OutOfMemory },
+    invalid: jsonrpc.RpcError,
+) !void {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    return state.writer.writeError(alloc, id, invalid);
 }
 
 fn activeLibfxSession(
@@ -1969,7 +1984,7 @@ fn handleKernelWithdraw(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
+    var parsed = libfxSessionId(alloc, msg) catch |err| return writeLibfxParamsError(state, alloc, msg.id, err, .{
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx withdraw params",
     });
@@ -2005,7 +2020,7 @@ fn handleKernelHandoff(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
+    var parsed = libfxSessionId(alloc, msg) catch |err| return writeLibfxParamsError(state, alloc, msg.id, err, .{
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx handoff params",
     });
@@ -2030,7 +2045,7 @@ fn handleKernelYield(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
+    var parsed = libfxSessionId(alloc, msg) catch |err| return writeLibfxParamsError(state, alloc, msg.id, err, .{
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx yield params",
     });
@@ -2223,7 +2238,7 @@ fn handleKernelCheckpoint(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
+    var parsed = libfxSessionId(alloc, msg) catch |err| return writeLibfxParamsError(state, alloc, msg.id, err, .{
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx checkpoint params",
     });
@@ -2257,7 +2272,7 @@ fn handleKernelRestore(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
+    var parsed = libfxSessionId(alloc, msg) catch |err| return writeLibfxParamsError(state, alloc, msg.id, err, .{
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx restore params",
     });
@@ -2321,7 +2336,7 @@ fn handleKernelJournalOpen(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
+    var parsed = libfxSessionId(alloc, msg) catch |err| return writeLibfxParamsError(state, alloc, msg.id, err, .{
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx journal params",
     });
@@ -2565,7 +2580,7 @@ fn handleKernelJournalImages(
         .code = ErrorCode.invalid_params,
         .message = "libfx journal images are too large",
     };
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, invalid);
+    var parsed = libfxSessionId(alloc, msg) catch |err| return writeLibfxParamsError(state, alloc, msg.id, err, invalid);
     defer parsed.deinit();
     const active = activeLibfxSession(state, parsed.value) orelse
         return state.writer.writeError(alloc, msg.id, .{
@@ -2625,7 +2640,7 @@ fn handleKernelSnapshot(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
+    var parsed = libfxSessionId(alloc, msg) catch |err| return writeLibfxParamsError(state, alloc, msg.id, err, .{
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx snapshot params",
     });
@@ -2713,7 +2728,7 @@ fn handleKernelFollowUp(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
+    var parsed = libfxSessionId(alloc, msg) catch |err| return writeLibfxParamsError(state, alloc, msg.id, err, .{
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx follow-up params",
     });
@@ -2748,7 +2763,7 @@ fn handleKernelSteer(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
+    var parsed = libfxSessionId(alloc, msg) catch |err| return writeLibfxParamsError(state, alloc, msg.id, err, .{
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx steer params",
     });
@@ -3187,8 +3202,10 @@ fn parseInitializeRequest(
     allow_libfx: bool,
 ) !InitializeRequest {
     const raw = params orelse return error.InvalidInitializeParams;
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch
-        return error.InvalidInitializeParams;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidInitializeParams,
+    };
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidInitializeParams;
 
@@ -3802,11 +3819,12 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         alloc,
         msg.params_raw,
         state.cfg.minimalKernel(),
-    ) catch {
-        return state.writer.writeError(alloc, msg.id, .{
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
             .message = "Invalid initialize params",
-        });
+        }),
     };
     defer request.deinit(alloc);
 
