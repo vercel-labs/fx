@@ -1,12 +1,12 @@
 // Checks that runner/driver.ts refuses a bare, empty, or flag-like --only, the
 // --only=<value> form, and a second --only, and writes no report when it does.
-// The stub binary only has to exist: the driver refuses the value before it
+// The stub binary logs its starts: the driver refuses the value before it
 // runs a fixture.
 //
 //   bun test ./tests/tla/drivers/runner/driver.test.ts
 
 import { expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loggingStub, runRefusal } from "../lib/refusal";
@@ -32,14 +32,13 @@ for (const [name, args, message] of REFUSALS) {
   test(`driver.ts refuses ${name} before it writes a report`, async () => {
     const root = mkdtempSync(join(tmpdir(), "fx-runner-driver-"));
     try {
-      const stub = join(root, "fx");
-      writeFileSync(stub, "stub\n");
+      const { bin, started } = loggingStub(root);
       const out = join(root, "out");
-      const run = await runRefusal(driver, args, { FX_BIN: stub, FX_TLA_OUT: out }, join(root, "driver.log"));
-      expect(run.exit).not.toBeNull();
-      expect(run.exit).not.toBe(0);
+      const run = await runRefusal(driver, args, { FX_BIN: bin, FX_TLA_OUT: out }, join(root, "driver.log"));
+      expect(run.exit).toBe(2);
       expect(run.output).toContain(message);
       expect(reports(out)).toEqual([]);
+      expect(existsSync(started)).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
