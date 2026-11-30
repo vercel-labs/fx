@@ -198,6 +198,18 @@ test("an ELF64 section header entry smaller than 64 bytes is refused", () => {
   assertRefuses(run(file, "short-entry.elf"), "an ELF section header is smaller than 64 bytes");
 });
 
+test("a WASM whose code section is cut short is refused with the unexpected-end message", () => {
+  // The section declares 10 payload bytes, and the file holds 4.
+  const file = Buffer.from([...WASM_HEADER, 10, 10, 1, 2, 0x00, 0x0b]);
+  assertRefuses(run(file, "cut-short.wasm"), "unexpected end of data");
+});
+
+test("a WASM with a bad version is refused with the unsupported-version message", () => {
+  const file = wasm(["core.agent.run"]);
+  file[4] = 2;
+  assertRefuses(run(file, "bad-version.wasm"), "is a wasm file of an unsupported version");
+});
+
 let failed = 0;
 for (const { name, body } of cases) {
   try {
