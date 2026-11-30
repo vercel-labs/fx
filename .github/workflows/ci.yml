@@ -1366,6 +1366,7 @@ jobs:
             ./agent-quality-matrix.test.ts \
             ./auto-permission-reliability.test.ts \
             ./eval-helpers.test.ts \
+            ./length-resend.test.ts \
             ./prompt-cache-ab.test.ts \
             ./shell-path-ab.test.ts \
             ./tool-schema-ab.test.ts \
