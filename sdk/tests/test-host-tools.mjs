@@ -129,3 +129,116 @@ try {
   server.closeAllConnections();
   await new Promise((resolveClose) => server.close(resolveClose));
 }
+
+// Unregistered built-in file mutation names fail as tool errors and keep the engine alive.
+let unregisteredRequests = 0;
+const unregisteredServer = createServer((request, response) => {
+  let body = "";
+  request.setEncoding("utf8");
+  request.on("data", (chunk) => { body += chunk; });
+  request.on("end", () => {
+    if (request.method === "GET") {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ object: "list", data: [{ id: "host/tool-model", type: "language", tags: ["tool-use"] }] }));
+      return;
+    }
+    unregisteredRequests += 1;
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    if (unregisteredRequests === 1) {
+      response.end([
+        'data: {"type":"tool-call","toolCallId":"u_1","toolName":"write_file","input":{"path":"/tmp/unregistered.txt","content":"hi"}}',
+        'data: {"type":"finish","finishReason":{"unified":"tool-calls","raw":"tool-calls"},"usage":{"inputTokens":{"total":1},"outputTokens":{"total":1}}}',
+        "data: [DONE]",
+        "",
+      ].join("\n\n"));
+      return;
+    }
+    if (unregisteredRequests === 2) {
+      assert.ok(body.includes("file mutation tool is not registered"), `write_file tool error did not reach the next model step: ${body}`);
+      response.end([
+        'data: {"type":"tool-call","toolCallId":"u_2","toolName":"edit_file","input":{"path":"/tmp/unregistered.txt"}}',
+        'data: {"type":"finish","finishReason":{"unified":"tool-calls","raw":"tool-calls"},"usage":{"inputTokens":{"total":2},"outputTokens":{"total":1}}}',
+        "data: [DONE]",
+        "",
+      ].join("\n\n"));
+      return;
+    }
+    if (unregisteredRequests === 3) {
+      assert.ok(body.includes("file mutation tool is not registered"), `edit_file tool error did not reach the next model step: ${body}`);
+      response.end([
+        'data: {"type":"text-delta","delta":"done"}',
+        'data: {"type":"finish","finishReason":{"unified":"stop","raw":"stop"},"usage":{"inputTokens":{"total":3},"outputTokens":{"total":1}}}',
+        "data: [DONE]",
+        "",
+      ].join("\n\n"));
+      return;
+    }
+    assert.equal(unregisteredRequests, 4);
+    response.end([
+      'data: {"type":"text-delta","delta":"still up"}',
+      'data: {"type":"finish","finishReason":{"unified":"stop","raw":"stop"},"usage":{"inputTokens":{"total":4},"outputTokens":{"total":1}}}',
+      "data: [DONE]",
+      "",
+    ].join("\n\n"));
+  });
+});
+await new Promise((resolveListen) => unregisteredServer.listen(0, "127.0.0.1", resolveListen));
+const { port: unregisteredPort } = unregisteredServer.address();
+
+let unregisteredAgent;
+try {
+  unregisteredAgent = await createFxEngine({
+    backend,
+    nativeAddon: addon,
+    ...(backend === "wasm" ? { wasm: await readFile(wasmPath) } : {}),
+    fetch,
+    apiKey: "host-tool-key",
+    gatewayChatUrl: `http://127.0.0.1:${unregisteredPort}/chat`,
+    model: "host/tool-model",
+    tools: [{
+      name: "lookup",
+      description: "Look up a value by key.",
+      inputSchema: {
+        type: "object",
+        properties: { key: { type: "string" } },
+        required: ["key"],
+        additionalProperties: false,
+      },
+      async execute(input) {
+        return `value:${input.key}`;
+      },
+    }],
+  });
+  const firstTurn = unregisteredAgent.prompt("call unregistered file tools");
+  const firstUpdates = [];
+  let firstText = "";
+  for await (const update of firstTurn) {
+    firstUpdates.push(update);
+    if (update.type === "text_delta") firstText += update.delta;
+  }
+  assert.equal((await firstTurn.result).stopReason, "end_turn");
+  assert.equal(firstText.trim(), "done");
+  const writeEnd = firstUpdates.find((event) => event.type === "tool_end" && event.name === "write_file");
+  const editEnd = firstUpdates.find((event) => event.type === "tool_end" && event.name === "edit_file");
+  assert.equal(writeEnd?.isError, true);
+  assert.equal(writeEnd?.content, "file mutation tool is not registered");
+  assert.equal(editEnd?.isError, true);
+  assert.equal(editEnd?.content, "file mutation tool is not registered");
+  assert.equal(unregisteredRequests, 3);
+
+  const secondTurn = unregisteredAgent.prompt("follow up");
+  let secondText = "";
+  for await (const update of secondTurn) {
+    if (update.type === "text_delta") secondText += update.delta;
+  }
+  assert.equal((await secondTurn.result).stopReason, "end_turn");
+  assert.equal(secondText.trim(), "still up");
+  assert.equal(unregisteredRequests, 4);
+  assert.equal(await unregisteredAgent.close(), undefined);
+  unregisteredAgent = null;
+  console.log(`${backend} unregistered file mutation error test passed`);
+} finally {
+  await unregisteredAgent?.close().catch(() => {});
+  unregisteredServer.closeAllConnections();
+  await new Promise((resolveClose) => unregisteredServer.close(resolveClose));
+}

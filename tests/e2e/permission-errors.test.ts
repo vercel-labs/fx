@@ -18,6 +18,7 @@ import {
   fakeGatewayPermissionDecision,
   fakeGatewayToolCall,
   fakeShellRun,
+  startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
@@ -450,4 +451,219 @@ describe("generic permission typed errors", () => {
     },
     TIMEOUT,
   );
+
+  describe("FXC-2262: subagent shell run, interact, and stop obey mixed terminal and bash rules in ask and auto modes", () => {
+    function toolResultText(body: string, callId: string): string | null {
+      const parsed = JSON.parse(body) as {
+        prompt?: Array<{ content?: unknown }>;
+      };
+      const part = (parsed.prompt ?? [])
+        .flatMap((m) => (Array.isArray(m.content) ? m.content : []) as Array<Record<string, unknown>>)
+        .find((p) => p.type === "tool-result" && p.toolCallId === callId);
+      if (!part) return null;
+      const out = part.output as { type?: string; value?: unknown } | undefined;
+      if (!out) return JSON.stringify(part);
+      return typeof out.value === "string" ? out.value : JSON.stringify(out);
+    }
+
+    type CaseSpec = {
+      name: string;
+      mode: "ask" | "auto";
+      rules: Record<string, unknown>;
+      steps: Array<{
+        id: string;
+        args: Record<string, unknown>;
+        assertResult: (text: string) => void;
+      }>;
+      expectedClassifiers: number;
+    };
+
+    const cases: CaseSpec[] = [
+      {
+        name: "ask deny terminal allow bash",
+        mode: "ask",
+        rules: { terminal: { "*": "deny" }, bash: { "*": "allow" } },
+        steps: [
+          {
+            id: "c1_run",
+            args: { action: "run", command: "printf fxc2262-ask-ok" },
+            assertResult: (t) => {
+              expect(t).toContain("fxc2262-ask-ok");
+              expect(t).not.toContain("Not executed");
+            },
+          },
+        ],
+        expectedClassifiers: 0,
+      },
+      {
+        name: "auto deny terminal allow bash",
+        mode: "auto",
+        rules: { terminal: { "*": "deny" }, bash: { "*": "allow" } },
+        steps: [
+          {
+            id: "c2_run",
+            args: { action: "run", command: "printf fxc2262-auto-ok" },
+            assertResult: (t) => {
+              expect(t).toContain("fxc2262-auto-ok");
+              expect(t).not.toContain("Not executed");
+            },
+          },
+        ],
+        expectedClassifiers: 0,
+      },
+      {
+        name: "ask allow terminal deny bash",
+        mode: "ask",
+        rules: { terminal: { "*": "allow" }, bash: { "*": "deny" } },
+        steps: [
+          {
+            id: "c3_run",
+            args: { action: "run", command: "printf must-not-run" },
+            assertResult: (t) => {
+              expect(t).toContain("Not executed");
+            },
+          },
+          {
+            id: "c3_interact",
+            args: { action: "interact", session_id: "missing-session", chars: "x\n" },
+            assertResult: (t) => {
+              expect(t).toContain("InvalidBackend");
+              expect(t).not.toContain("Not executed");
+            },
+          },
+          {
+            id: "c3_stop",
+            args: { action: "stop", session_id: "missing-session" },
+            assertResult: (t) => {
+              expect(t).toContain("ExecutionNotFound");
+              expect(t).not.toContain("Not executed");
+            },
+          },
+        ],
+        expectedClassifiers: 0,
+      },
+      {
+        name: "auto deny terminal unresolved bash",
+        mode: "auto",
+        rules: { terminal: { "*": "deny" } },
+        steps: [
+          {
+            id: "c4_run",
+            args: { action: "run", command: "printf fxc2262-reviewed" },
+            assertResult: (t) => {
+              expect(t).toContain("fxc2262-reviewed");
+              expect(t).not.toContain("Not executed");
+            },
+          },
+          {
+            id: "c4_interact",
+            args: { action: "interact", session_id: "missing-session", chars: "x\n" },
+            assertResult: (t) => {
+              expect(t).toContain("Not executed");
+            },
+          },
+          {
+            id: "c4_stop",
+            args: { action: "stop", session_id: "missing-session" },
+            assertResult: (t) => {
+              expect(t).toContain("Not executed");
+            },
+          },
+        ],
+        expectedClassifiers: 1,
+      },
+    ];
+
+    for (const spec of cases) {
+      test(
+        spec.name,
+        async () => {
+          const root = createIsolatedRoot("fx-b2262-subagent-shell-");
+          mkdirSync(join(root.home, ".fx", "agents", "runner"), { recursive: true });
+          writeFileSync(
+            join(root.home, ".fx", "settings.json"),
+            JSON.stringify({
+              sandbox: "none",
+              permission_mode: spec.mode,
+              permission: spec.rules,
+            }),
+          );
+          writeFileSync(
+            join(root.home, ".fx", "agents", "runner", "profile.json"),
+            JSON.stringify({ description: "Runs shell commands", tools: ["shell"] }),
+          );
+
+          const seen: Record<string, string> = {};
+          let releaseParent: (response: Response) => void = () => {};
+          const parentHold = new Promise<Response>((resolve) => {
+            releaseParent = resolve;
+          });
+          const gateway = startDynamicFakeGateway(
+            async (body) => {
+              if (body.includes("Subagent report (untrusted agent output")) {
+                return fakeGatewayFinalText("PARENT_DONE");
+              }
+              const isParent =
+                !body.includes("CHILD_SHELL_TASK") ||
+                body.includes('"toolCallId":"start_child"');
+              if (isParent) {
+                if (body.includes('"toolCallId":"start_child"')) return parentHold;
+                return fakeGatewayToolCall("start_child", "subagent", {
+                  request: {
+                    action: "message",
+                    agent: "runner",
+                    profile: "runner",
+                    message: "CHILD_SHELL_TASK",
+                  },
+                });
+              }
+              for (const step of spec.steps) {
+                const r = toolResultText(body, step.id);
+                if (r !== null) seen[step.id] = r;
+              }
+              for (const step of spec.steps) {
+                if (seen[step.id] === undefined) {
+                  return fakeGatewayToolCall(step.id, "shell", step.args);
+                }
+              }
+              releaseParent(fakeGatewayFinalText("PARENT_SENT"));
+              return fakeGatewayFinalText("CHILD_DONE");
+            },
+            { classifierDecision: "clear" },
+          );
+
+          try {
+            const result = await runFx(
+              [
+                "ask",
+                "--json",
+                ...(spec.mode === "auto" ? ["--auto"] : []),
+                "Delegate shell steps.",
+              ],
+              {
+                cwd: root.workspace,
+                env: {
+                  ...permissionEnv(root.home, gateway),
+                  FX_PERMISSION_MODE: spec.mode,
+                },
+                timeoutMs: TIMEOUT,
+              },
+            );
+            const parsed = parseFxJson(result);
+            expect(parsed.exit_code).toBe(0);
+            expect(gateway.classifierRequests).toHaveLength(spec.expectedClassifiers);
+            for (const step of spec.steps) {
+              expect(seen[step.id], `${spec.name} missing ${step.id}`).toBeDefined();
+              step.assertResult(seen[step.id]!);
+            }
+          } finally {
+            releaseParent(fakeGatewayFinalText("PARENT_ABORT"));
+            gateway.stop();
+            rmSync(root.root, { recursive: true, force: true });
+          }
+        },
+        TIMEOUT,
+      );
+    }
+  });
 });
