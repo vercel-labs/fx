@@ -2021,16 +2021,18 @@ pub fn Runtime(comptime App: type) type {
 
         fn clearDraftState(app: *App, agent: *AppAgent, reason: []const u8) void {
             // Clearing also ends history browsing, which drops the draft it set aside.
-            const browsed_draft_bytes = if (app.input_runtime.composer_history.draftView()) |draft| draft.text.len else 0;
+            const browsed = app.input_runtime.composer_history.draftView();
             debug_trace.logf(
                 "input",
-                "draft cleared reason={s} input_bytes={d} pasted_blocks={d} images={d} browsed_draft_bytes={d}",
+                "draft cleared reason={s} input_bytes={d} pasted_blocks={d} images={d} browsed_draft_bytes={d} browsed_pasted_blocks={d} browsed_images={d}",
                 .{
                     reason,
                     app.input_runtime.edit_state.input.items.len,
                     app.input_runtime.entities.pasted_blocks.items.len,
                     agent.pending_images.items.len,
-                    browsed_draft_bytes,
+                    if (browsed) |draft| draft.text.len else 0,
+                    if (browsed) |draft| draft.pasted_blocks.len else 0,
+                    if (browsed) |draft| draft.images.len else 0,
                 },
             );
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
@@ -11795,6 +11797,50 @@ test "app_input_runtime double Esc clears a draft history browsing set aside" {
     try std.testing.expectEqual(@as(?usize, null), app.input_runtime.composer_history.activeIndex());
     try std.testing.expect(app.input_runtime.composer_history.draftView() == null);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+}
+
+test "app_input_runtime double Esc traces the size and pasted blocks of the browsed draft it drops" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "browsed-clear.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try app.input_runtime.composer_history.installTextEntries(alloc, &.{"history entry"});
+    try app.input_runtime.textReplacementState().replace(alloc, "guarded draft");
+    try app.input_runtime.entities.pasted_blocks.append(alloc, .{
+        .id = 1,
+        .text = try alloc.dupe(u8, "secret pasted text"),
+        .line_count = 1,
+        .span = .{ .raw_start = 0, .raw_end = 7 },
+    });
+    try input_completion_runtime.CompletionRuntime(RoutingFakeApp).navigatePromptHistory(&app, app.agent(), -1);
+    try feedRoutingBytes(&app, "\x15");
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.composer_history.draftView().?.pasted_blocks.len);
+
+    try feedRoutingBytes(&app, "\x1b[27u");
+    try feedRoutingBytes(&app, "\x1b[27u");
+    try std.testing.expect(app.input_runtime.composer_history.draftView() == null);
+    debug_trace.shutdown();
+
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(
+        u8,
+        trace,
+        "draft cleared reason=double_escape input_bytes=0 pasted_blocks=0 images=0 browsed_draft_bytes=13 browsed_pasted_blocks=1 browsed_images=0",
+    ) != null);
+    try std.testing.expect(std.mem.find(u8, trace, "secret pasted text") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "guarded draft") == null);
 }
 
 test "app_input_runtime Ctrl+C over an empty composer leaves a draft history browsing set aside for Down" {
