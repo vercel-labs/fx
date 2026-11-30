@@ -6,6 +6,7 @@ const recovery = @import("../recovery/recovery.zig");
 const quiet_notice = @import("../execution/quiet_notice.zig");
 const json_decode = @import("json_decode.zig");
 const json_depth = @import("json_depth.zig");
+const tls_roots = @import("tls_roots.zig");
 
 pub const Layout = struct {
     rows: u16,
@@ -515,7 +516,8 @@ pub fn plainErrorText(raw: []const u8, buf: []u8) []const u8 {
         .{ "ConnectionTimedOut", "connection timed out" },
         .{ "ConnectionSetupTimedOut", "connection took too long to open" },
         .{ "TlsInitializationFailed", "couldn't make a secure connection" },
-        .{ "CertificateBundleLoadFailure", "couldn't load trusted certificates" },
+        .{ "CertificateBundleLoadFailure", tls_roots.load_failed_text },
+        .{ "SslCertFileUnusable", tls_roots.unusable_file_text },
         .{ "Timeout", "timed out" },
         .{ "StreamStalled", "stream stalled" },
         .{ "UnknownHostName", "cannot resolve host" },
@@ -549,6 +551,8 @@ pub fn plainErrorText(raw: []const u8, buf: []u8) []const u8 {
         // A write to fx's own stdout or stderr, which a command reports in
         // place of `WriteFailed` (`cli_surface.runIfRequested`).
         .{ "OutputWriteFailed", "couldn't write the output" },
+        // A turn that needed a new summary a PreCompact hook blocked.
+        .{ "CompactionBlockedByHook", "a hook blocked the summary this session needs" },
     };
     inline for (pairs) |pair| {
         if (std.mem.eql(u8, raw, pair[0])) return pair[1];
@@ -1672,6 +1676,10 @@ pub const RequestEstimate = struct {
     text_tokens: u64,
     estimated_input_tokens: u64,
     image_identity: ?[32]u8 = null,
+    /// How many compactions the request's conversation had been through. A
+    /// later compaction replaced what it measured. An estimate saved without
+    /// it counts as 0.
+    compaction_count: u64 = 0,
 };
 
 /// One settled model call, shown in Ctrl+O where it happened and never sent
@@ -1690,6 +1698,9 @@ pub const ModelCallRecord = struct {
     provider: []const u8,
     model: []const u8,
     served_by: ?[]const u8 = null,
+    /// The model that answered in place of the requested one, when a custom
+    /// connection's reply named a different model. Null otherwise.
+    served_model: ?[]const u8 = null,
     /// The gateway's generation id, or the provider's response id.
     generation_id: ?[]const u8 = null,
     /// The finish reason's name for a completed call.
@@ -1746,6 +1757,8 @@ pub fn dupeModelCallRecord(alloc: std.mem.Allocator, record: ModelCallRecord) !M
     errdefer alloc.free(copy.model);
     copy.served_by = try dupeOptionalText(alloc, record.served_by);
     errdefer if (copy.served_by) |text| alloc.free(text);
+    copy.served_model = try dupeOptionalText(alloc, record.served_model);
+    errdefer if (copy.served_model) |text| alloc.free(text);
     copy.generation_id = try dupeOptionalText(alloc, record.generation_id);
     errdefer if (copy.generation_id) |text| alloc.free(text);
     copy.finish = try dupeOptionalText(alloc, record.finish);
@@ -1761,7 +1774,7 @@ fn dupeOptionalText(alloc: std.mem.Allocator, text: ?[]const u8) !?[]const u8 {
 pub fn freeModelCallRecordStrings(alloc: std.mem.Allocator, record: ModelCallRecord) void {
     alloc.free(record.provider);
     alloc.free(record.model);
-    inline for (.{ record.served_by, record.generation_id, record.finish, record.failure }) |text| {
+    inline for (.{ record.served_by, record.served_model, record.generation_id, record.finish, record.failure }) |text| {
         if (text) |value| alloc.free(value);
     }
 }
@@ -2652,6 +2665,10 @@ pub const ModelCompletion = struct {
     /// gateway's routing finalProvider/resolvedProvider). Null when the
     /// provider did not report routing metadata.
     resolved_provider: ?[]const u8 = null,
+    /// Owned name of the model the reply said answered, from a custom
+    /// connection's reply (`config/served_model.zig` `fromReply`). Null when
+    /// the reply named none.
+    served_model: ?[]const u8 = null,
     /// Gateway-applied service tier. Null when the provider did not confirm it.
     service_tier: ?ProviderServiceTier = null,
     /// Gateway generation or resolved-model metadata was malformed or conflicting.

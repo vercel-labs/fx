@@ -153,6 +153,7 @@ pub const agent_stream_provider = agent_stream_provider_contract.Provider{
     .build_request_fn = buildAgentRequestForProvider,
     .project_replay_fn = vercel_protocol.selectReplayParts,
     .provider_compaction_fn = vercel_model_policy.providerCompaction,
+    .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
     .holds_compaction_block_fn = vercel_protocol.holdsCompactionBlock,
     .effort_updates_fn = vercel_model_policy.effortUpdates,
 };
@@ -384,14 +385,23 @@ fn finalizeAgentRequestBody(
     return identified;
 }
 
-test "the Gateway stream says which replies bind their reasoning from the policy that says which compact" {
-    // One policy answers both, so the two cannot disagree.
-    try std.testing.expect(agent_stream_provider.binds_reasoning_fn == null);
+test "the Gateway stream says which replies bind their reasoning in every form, as it says which compact for its own ids" {
+    // `vercel_model_policy` "every Gateway id binds its reasoning exactly when
+    // its provider compacts it" keeps the two answers equal for Gateway ids.
+    try std.testing.expect(agent_stream_provider.binds_reasoning_fn == &vercel_model_policy.bindsReasoningAnyForm);
     for ([_][]const u8{ "anthropic/claude-opus-5.1", "openai/gpt-6.1-sol", "google/gemini-3-pro", "anthropic/claude-sonnet-4.5", "xai/grok-4" }) |model| {
-        try std.testing.expectEqual(vercel_model_policy.bindsReasoning(model), agent_stream_provider.bindsReasoning(model));
+        try std.testing.expectEqual(agent_stream_provider.providerCompaction(model) != null, agent_stream_provider.bindsReasoning(model));
     }
     try std.testing.expect(agent_stream_provider.bindsReasoning("anthropic/claude-opus-5.1"));
     try std.testing.expect(!agent_stream_provider.bindsReasoning("google/gemini-3-pro"));
+    // A reply a custom connection or Codex wrote names its model its own way.
+    for ([_][]const u8{ "claude-opus-4-6", "claude-opus-4-6@20260115", "gpt-6.1-sol" }) |model| {
+        try std.testing.expect(agent_stream_provider.bindsReasoning(model));
+        try std.testing.expect(agent_stream_provider.providerCompaction(model) == null);
+    }
+    for ([_][]const u8{ "claude-sonnet-4-5-20250929", "gemini-4-hydrogen", "grok-4.20", "local-model" }) |model| {
+        try std.testing.expect(!agent_stream_provider.bindsReasoning(model));
+    }
 }
 
 test "configured credentials cannot authorize the Gateway transport" {
@@ -1122,6 +1132,13 @@ fn executeOAuthRequest(
         .alloc = alloc,
         .request = request,
     };
+    if (request.send_gate) |gate| return gateway_client.runBoundedSendGatedOperation(
+        oauth_transport.Response,
+        alloc,
+        gate,
+        deadline,
+        &operation,
+    );
     return gateway_client.runBoundedHttpOperation(
         oauth_transport.Response,
         alloc,
@@ -1147,7 +1164,7 @@ const OAuthHttpOperation = struct {
             break :blk extra_headers_buf[0..1];
         } else &.{};
 
-        var result = gateway_client.fetchOnOpenJobWithResponseHeaders(self.alloc, .{
+        var result = gateway_client.fetchOnOpenJobWithResponseHeaders(self.alloc, self.request.send_gate, .{
             .location = .{ .url = self.request.url },
             .method = switch (self.request.method) {
                 .get => .GET,
@@ -3866,8 +3883,12 @@ test "gateway catalog controls are explicit ordered and bounded" {
 test "an OAuth request stops at once when cancelled during a lookup that hangs" {
     const stuck_lookup_testing = @import("../gateway/stuck_lookup_testing.zig");
     var stuck = stuck_lookup_testing.StuckLookups.install();
-    defer gateway_client.waitForOwnClientOpenJobs() catch {};
-    defer stuck.deinit();
+    defer {
+        stuck.release();
+        // A job that is still open fails the test's leak check.
+        gateway_client.waitForOwnClientOpenJobs() catch {};
+        stuck.deinit();
+    }
     var cancel = std.atomic.Value(bool).init(false);
     const canceller = try stuck.cancelOnceStuck(&cancel);
     defer canceller.join();

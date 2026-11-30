@@ -35,9 +35,12 @@
 # must pass.
 #
 # provider-compaction-refold.cfg resumes sessions an older fx saved with m1's
-# turns kept raw after u1's summary: the next turn summarizes them again
-# before its first request. It must pass; mutation-refold-keeps-bound, a
-# repair that leaves them raw, must violate SentAfterRead.
+# turns kept raw after its own summary, the steps of the turn running then
+# among them: the next turn summarizes them again before its first request.
+# It must pass; mutation-refold-keeps-bound, a repair that leaves them raw,
+# mutation-refold-misses-open-turn, a resume that does not count the running
+# turn's kept steps, and mutation-blocked-refold-sends, a turn that sends its
+# step after a PreCompact hook blocked the repair, must violate SentAfterRead.
 #
 # provider-compaction-refold-effort.cfg runs the same with two efforts: the
 # repair drops the summarized turns' updates and the turn decides again, so
@@ -65,5 +68,7 @@ ProviderCompaction provider-compaction-mutation-summary-keeps-bound NoDroppedRea
 ProviderCompaction provider-compaction-mutation-resend-drops-more NoDroppedReasoning -deadlock
 ProviderCompaction provider-compaction-refold - -deadlock
 ProviderCompaction provider-compaction-mutation-refold-keeps-bound SentAfterRead -deadlock
+ProviderCompaction provider-compaction-mutation-refold-misses-open-turn SentAfterRead -deadlock
+ProviderCompaction provider-compaction-mutation-blocked-refold-sends SentAfterRead -deadlock
 ProviderCompaction provider-compaction-refold-effort - -deadlock
 VERDICTS

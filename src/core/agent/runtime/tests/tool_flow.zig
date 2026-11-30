@@ -8435,9 +8435,9 @@ test "a question's result is the user's answer, also when toolbox ran it" {
     const question = "{\"questions\":[{\"question\":\"Choose next step?\",\"options\":[{\"label\":\"Run tests\"},{\"label\":\"Stop\"}]}]}";
     var answering: User = .{ .answer = "Run tests" };
     var cancelling: User = .{ .answer = null };
-    const answered = try ask_user_question.executeWithRequester(arena, question, .{ .ctx = &answering, .response_alloc = arena, .request = User.request });
-    const cancelled = try ask_user_question.executeWithRequester(arena, question, .{ .ctx = &cancelling, .response_alloc = arena, .request = User.request });
-    const invalid = try ask_user_question.executeWithRequester(arena, "{\"questions\":", .{ .ctx = &answering, .response_alloc = arena, .request = User.request });
+    const answered = try ask_user_question.executeWithRequester(arena, arena, question, .{ .ctx = &answering, .response_alloc = arena, .request = User.request });
+    const cancelled = try ask_user_question.executeWithRequester(arena, arena, question, .{ .ctx = &cancelling, .response_alloc = arena, .request = User.request });
+    const invalid = try ask_user_question.executeWithRequester(arena, arena, "{\"questions\":", .{ .ctx = &answering, .response_alloc = arena, .request = User.request });
     try std.testing.expectEqualStrings("[{\"question\":\"Choose next step?\",\"answer\":\"Run tests\"}]", answered);
     try std.testing.expectEqualStrings(ask_user_question.cancel_sentinel, cancelled);
     try std.testing.expect(std.mem.startsWith(u8, invalid, "(ask_user_question: invalid arguments"));
@@ -11016,4 +11016,122 @@ test "2019_T3: applyInitialSessionGrants stores terminal grant for shell interac
     try std.testing.expectEqualStrings("terminal", local_grants.items[0].tool_name);
     try std.testing.expectEqual(@as(usize, 1), hooks.propagated_grants.items.len);
     try std.testing.expectEqualStrings("terminal", hooks.propagated_grants.items[0].tool_name);
+}
+
+test "2090_O1: orchestrator auto mode workspace reveal-once does not execute changed write without review" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    {
+        var f = try tmp.dir.createFile(std.testing.io, "workspace/secret.txt", .{});
+        defer f.close(std.testing.io);
+        try f.writeStreamingAll(std.testing.io, "same\n");
+    }
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    const calls = [_]ToolCall{toolCall("noop_ws_write", "write_file", "{\"path\":\"secret.txt\",\"content\":\"same\\n\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "matches" } }};
+
+    const FakeAutoClassifier = struct {
+        calls: usize = 0,
+        fn classify(
+            raw: *anyopaque,
+            review_alloc: std.mem.Allocator,
+            _: permission_auto_classifier.ReviewRequest,
+        ) anyerror!permission_auto_classifier.ParseOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return .{ .valid = .{
+                .risk = .high,
+                .decision = .caution,
+                .rationale = try review_alloc.dupe(u8, "held changed write"),
+            } };
+        }
+    };
+    var classifier = FakeAutoClassifier{};
+
+    var prompter = FileRevalidationPrompter{ .decisions = &.{.once} };
+    var worker: worker_runtime.WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const write_tools = [_]tool_dispatch.Tool{builtin_tools.write_file};
+    var admission = FileRevalidationAdmission{
+        .workspace_root = workspace,
+        .worker = &worker,
+        .prompter = &prompter,
+        .tools = &write_tools,
+        .auto_classifier = permission_auto_classifier.Classifier.withOverride(
+            @ptrCast(&classifier),
+            FakeAutoClassifier.classify,
+        ),
+    };
+    hooks.permission_request_override = .{
+        .context = &admission,
+        .request_fn = FileRevalidationAdmission.request,
+    };
+
+    var rules = [_]types.PermissionRule{.{
+        .permission = @constCast("read_file"),
+        .pattern = @constCast("*"),
+        .action = .ask,
+    }};
+    const AuthorityProvider = struct {
+        calls: usize = 0,
+        tmp_dir: *std.testing.TmpDir,
+        rules: []types.PermissionRule,
+        const tools = [_][]const u8{"write_file"};
+
+        fn resolve(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            _: ToolCall,
+            _: []const u8,
+            _: []const u8,
+            _: tool_dispatch.PermissionTargetKind,
+        ) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.calls == 2) {
+                var f = try self.tmp_dir.dir.createFile(std.testing.io, "workspace/secret.txt", .{ .truncate = true });
+                defer f.close(std.testing.io);
+                try f.writeStreamingAll(std.testing.io, "different\n");
+            }
+            const generation: u64 = switch (self.calls) {
+                1 => 1,
+                else => 2,
+            };
+            return .{
+                .authority = .{
+                    .generation = generation,
+                    .root_id = "root",
+                    .tools = &tools,
+                    .integrations = &.{},
+                    .rules = .{ .rules = self.rules },
+                    .grants = &.{},
+                    .permission_mode = .auto,
+                },
+                .decision = .ask,
+            };
+        }
+    };
+    var authority = AuthorityProvider{ .tmp_dir = &tmp, .rules = &rules };
+    hooks.live_tool_authority = .{ .context = &authority, .resolve_fn = AuthorityProvider.resolve };
+
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var job = fixture.job();
+    job.permission_mode = .auto;
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 1), prompter.prompts);
+    try std.testing.expect(classifier.calls >= 1);
+    try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
 }

@@ -12,6 +12,7 @@ pub const cache = @import("cache.zig");
 pub const view = @import("view.zig");
 pub const codex = @import("codex.zig");
 pub const grok = @import("grok.zig");
+const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -551,7 +552,8 @@ pub const Dashboard = struct {
         if (self.partial) |*p| p.owned.deinit();
         self.partial = null;
         if (self.entry) |*e| e.deinit();
-        self.entry = self.readCache(identity);
+        self.entry = null;
+        self.reloadEntryLocked();
     }
 
     fn dropSessionLocked(self: *Dashboard, reason: Unavailable) void {
@@ -572,18 +574,15 @@ pub const Dashboard = struct {
     fn reloadEntryLocked(self: *Dashboard) void {
         const s = self.session orelse return;
         var fresh = self.readCache(s.identity) orelse return;
-        const current = if (self.entry) |*e| e else {
-            self.entry = fresh;
-            return;
-        };
         const now = self.host.now_fn(self.host.ctx);
-        const merged = cache.own(self.gpa, s.identity, cache.merge(current.entry, fresh.entry, now)) catch {
-            current.deinit();
-            self.entry = fresh;
+        const base: cache.Entry = if (self.entry) |*e| e.entry else .{};
+        const merged = cache.own(self.gpa, s.identity, cache.merge(base, fresh.entry, now)) catch {
+            // Keep the existing in-memory entry (or null) on OOM so an unfiltered future-day cache never enters self.entry.
+            fresh.deinit();
             return;
         };
         fresh.deinit();
-        current.deinit();
+        if (self.entry) |*e| e.deinit();
         self.entry = merged;
     }
 
@@ -2765,4 +2764,199 @@ test "2065_U2: publishPartial filters future-day incoming finished when base is 
     var snap = try dashboard.snapshot(testing.allocator);
     defer snap.deinit();
     try testing.expect(snap.of(.days_7).empty());
+}
+
+test "2125_U1: reloadEntryLocked filters future-day disk cache when self.entry is null" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+
+    const day_ms = std.time.ms_per_day;
+    const day1_ms = 20736 * day_ms + 23 * std.time.ms_per_hour;
+    const day2_ms = 20737 * day_ms + 3 * std.time.ms_per_hour;
+
+    var day1_gw: FakeGateway = .{
+        .now_ms = day1_ms,
+        .status = 500,
+    };
+    var dashboard = Dashboard.init(testing.allocator, day1_gw.host(home));
+    defer dashboard.deinit();
+    // Open while no cache exists so self.entry starts null.
+    dashboard.open(api_key);
+    dashboard.waitForFetch();
+
+    // Another fx process writes a Day 2 cache entry while its clock is ahead.
+    const dot_fx = try std.Io.Dir.path.join(testing.allocator, &.{ home, ".fx" });
+    defer testing.allocator.free(dot_fx);
+    try std.Io.Dir.cwd().createDirPath(testing.io, dot_fx);
+    var dot_fx_dir = try std.Io.Dir.cwd().openDir(testing.io, dot_fx, .{});
+    defer dot_fx_dir.close(testing.io);
+    const identity = cache.identityOf(.api_key, api_key.bearer, "");
+    const future_week = [_]report.ModelRow{.{ .model = "provider/week-future", .totals = .{ .request_count = 4, .total_cost = 12.5 } }};
+    const future_month = [_]report.ModelRow{.{ .model = "provider/month-future", .totals = .{ .request_count = 15, .total_cost = 50.0 } }};
+    var stored = try cache.store(testing.allocator, testing.io, dot_fx_dir, identity, .{
+        .finished = .{
+            .day = report.utcDay(day2_ms),
+            .at_ms = day2_ms,
+            .days_7 = &future_week,
+            .month = &future_month,
+        },
+    }, day2_ms, null);
+    stored.deinit();
+
+    // First reopen/snapshot while clock is Day 1 must drop the future Day 2 finished entry.
+    var snap = try dashboard.snapshot(testing.allocator);
+    defer snap.deinit();
+    try testing.expect(snap.of(.days_7).empty());
+    try testing.expect(snap.of(.month).empty());
+    try testing.expect(!snap.of(.month).finished_current);
+    for (snap.of(.month).models) |row| {
+        try testing.expect(!std.mem.eql(u8, row.model, "provider/month-future"));
+    }
+}
+
+test "2125_U2: reloadEntryLocked out-of-memory fallback never stores unfiltered future-day cache" {
+    const base_alloc = testing_allocator.no_resize;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+
+    const day_ms = std.time.ms_per_day;
+    const day1_ms = 20736 * day_ms + 23 * std.time.ms_per_hour;
+    const day2_ms = 20737 * day_ms + 3 * std.time.ms_per_hour;
+
+    // Seed self.entry with Day 1 data (full Day 1 fetch succeeds so self.entry is populated).
+    var day1_gw: FakeGateway = .{
+        .now_ms = day1_ms,
+        .gateway_body_fn = cachedDaysBody,
+    };
+    var dashboard = Dashboard.init(base_alloc, day1_gw.host(home));
+    defer dashboard.deinit();
+    dashboard.open(api_key);
+    dashboard.waitForFetch();
+    try testing.expect(dashboard.entry != null);
+
+    // Overwrite the shared cache with a Day 2 entry containing a future month.
+    const dot_fx = try std.Io.Dir.path.join(base_alloc, &.{ home, ".fx" });
+    defer base_alloc.free(dot_fx);
+    var dot_fx_dir = try std.Io.Dir.cwd().openDir(testing.io, dot_fx, .{});
+    defer dot_fx_dir.close(testing.io);
+    const identity = cache.identityOf(.api_key, api_key.bearer, "");
+    const future_week = [_]report.ModelRow{.{ .model = "provider/week-future", .totals = .{ .request_count = 6, .total_cost = 22.5 } }};
+    const future_month = [_]report.ModelRow{.{ .model = "provider/month-future", .totals = .{ .request_count = 15, .total_cost = 50.0 } }};
+    var stored = try cache.store(base_alloc, testing.io, dot_fx_dir, identity, .{
+        .finished = .{
+            .day = report.utcDay(day2_ms),
+            .at_ms = day2_ms,
+            .days_7 = &future_week,
+            .month = &future_month,
+        },
+    }, day2_ms, null);
+    stored.deinit();
+
+    // Count exact allocations made by readCache so FailingAllocator fails inside cache.own.
+    var probe = std.testing.FailingAllocator.init(base_alloc, .{});
+    dashboard.gpa = probe.allocator();
+    if (dashboard.readCache(identity)) |p| {
+        var owned = p;
+        owned.deinit();
+    }
+    const read_allocs = probe.alloc_index;
+    try testing.expect(read_allocs > 0);
+
+    var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = read_allocs });
+    dashboard.gpa = failing.allocator();
+    {
+        dashboard.mutex.lockUncancelable(testing.io);
+        defer dashboard.mutex.unlock(testing.io);
+        dashboard.reloadEntryLocked();
+    }
+    dashboard.gpa = base_alloc;
+    try testing.expect(failing.has_induced_failure);
+
+    {
+        dashboard.mutex.lockUncancelable(testing.io);
+        defer dashboard.mutex.unlock(testing.io);
+        const fin = dashboard.entry.?.entry.finished.?;
+        try testing.expectEqual(report.utcDay(day1_ms), fin.day);
+        for (fin.month) |row| {
+            try testing.expect(!std.mem.eql(u8, row.model, "provider/month-future"));
+        }
+    }
+
+    // Null-entry reload under OOM also keeps self.entry null rather than storing unfiltered disk data.
+    var null_dash = Dashboard.init(base_alloc, day1_gw.host(home));
+    defer null_dash.deinit();
+    var null_day1_gw: FakeGateway = .{ .now_ms = day1_ms, .status = 500 };
+    null_dash.host = null_day1_gw.host(home);
+    null_dash.session = .{
+        .identity = identity,
+        .scope = .api_key,
+        .bearer = try base_alloc.dupe(u8, api_key.bearer),
+        .team = null,
+        .label = try base_alloc.dupe(u8, "test"),
+        .account_id = null,
+    };
+    var null_failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = read_allocs });
+    null_dash.gpa = null_failing.allocator();
+    {
+        null_dash.mutex.lockUncancelable(testing.io);
+        defer null_dash.mutex.unlock(testing.io);
+        null_dash.reloadEntryLocked();
+    }
+    null_dash.gpa = base_alloc;
+    try testing.expect(null_failing.has_induced_failure);
+    try testing.expect(null_dash.entry == null);
+}
+
+test "2236_U1: view.buildParts drops future-day finished entry when unwritable cache and Day 1 today HTTP 500 leave Day 2 in self.entry" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+
+    // Block ~/.fx/usage-cache with a regular file so Day 2 lives only in self.entry.
+    const dot_fx = try std.Io.Dir.path.join(testing.allocator, &.{ home, ".fx" });
+    defer testing.allocator.free(dot_fx);
+    try std.Io.Dir.cwd().createDirPath(testing.io, dot_fx);
+    var dot_fx_dir = try std.Io.Dir.cwd().openDir(testing.io, dot_fx, .{});
+    defer dot_fx_dir.close(testing.io);
+    const blocker = try dot_fx_dir.createFile(testing.io, cache.dir_name, .{});
+    blocker.close(testing.io);
+
+    const day_ms = std.time.ms_per_day;
+    const day1_ms = 20736 * day_ms + 23 * std.time.ms_per_hour;
+    const day2_ms = 20737 * day_ms + 3 * std.time.ms_per_hour;
+
+    var day2_gw: FakeGateway = .{
+        .now_ms = day2_ms,
+        .gateway_body_fn = cachedDaysBody,
+    };
+    var dashboard = Dashboard.init(testing.allocator, day2_gw.host(home));
+    defer dashboard.deinit();
+    dashboard.open(api_key);
+    dashboard.waitForFetch();
+
+    // Clock moves back to Day 1 and today fails with HTTP 500 so reloadEntryLocked returns early with Day 2 in self.entry.
+    var day1_gw: FakeGateway = .{
+        .now_ms = day1_ms,
+        .gateway_body_fn = cachedDaysBody,
+        .fail_match = "start_date=2026-10-10",
+        .fail_status = 500,
+    };
+    dashboard.host = day1_gw.host(home);
+    try testing.expect(dashboard.refresh());
+    dashboard.waitForFetch();
+
+    var snap = try dashboard.snapshot(testing.allocator);
+    defer snap.deinit();
+    try testing.expectEqual(Status{ .failed = .server }, snap.status);
+    try testing.expect(snap.of(.days_7).empty());
+    try testing.expect(snap.of(.month).empty());
+    try testing.expect(!snap.of(.month).finished_current);
+    for (snap.of(.month).models) |row| {
+        try testing.expect(!std.mem.eql(u8, row.model, "provider/month-cached"));
+    }
 }

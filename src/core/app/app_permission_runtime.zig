@@ -133,6 +133,14 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
+        /// Takes the authority lock only when it is free, and says whether it did.
+        fn tryLockAuthority(app: anytype) bool {
+            if (comptime @hasField(@TypeOf(app.permission_state), "authority_mutex")) {
+                return app.permission_state.authority_mutex.tryLock();
+            }
+            return true;
+        }
+
         /// The permission mode of the agent on screen, for main-loop screen
         /// code.
         pub fn currentMode(app: anytype) types.PermissionMode {
@@ -184,6 +192,15 @@ pub fn Runtime(comptime App: type) type {
             lockAuthority(app);
             defer unlockAuthority(app);
             return types.dupePermissionGrantSlice(alloc, grantsLocked(app, agent));
+        }
+
+        /// As `copyGrants`, but never waits: null while another thread holds the
+        /// authority lock, so a crash report can say so instead of blocking
+        /// (`RULES.md` R2.3).
+        pub fn tryCopyGrants(app: anytype, agent: anytype, alloc: std.mem.Allocator) !?[]types.PermissionGrant {
+            if (!tryLockAuthority(app)) return null;
+            defer unlockAuthority(app);
+            return try types.dupePermissionGrantSlice(alloc, grantsLocked(app, agent));
         }
 
         /// `own`, a turn's list of approvals, followed by a copy of `agent`'s

@@ -188,6 +188,10 @@ export type ProviderGatewayOptions = {
   compaction: (request: Observed) => CompactionReply;
   /** Called when a held compaction or step request arrives. */
   onHold?: (request: Observed) => void;
+  /** Whether this request's signatures and blocks are checked; always when
+   * unset. A test that makes a log as an older fx saved it turns the checks
+   * off while it does: replies are still signed and recorded. */
+  checksSignatures?: () => boolean;
 };
 
 export function startProviderGateway(options: ProviderGatewayOptions) {
@@ -223,7 +227,7 @@ export function startProviderGateway(options: ProviderGatewayOptions) {
     const kind: Observed["kind"] = isCompactionRequest(body) ? "compaction" : isFxSummaryRequest(body) ? "fx_summary" : "agent";
     const request: Observed = { index: observed.length, model, kind, body, signatures: [] };
     observed.push(request);
-    for (const [index, message] of binds ? body.prompt.entries() : []) {
+    for (const [index, message] of binds && (options.checksSignatures?.() ?? true) ? body.prompt.entries() : []) {
       const key = blockKeyOf(message);
       if (key !== null && blocks.get(key)?.family !== family.name) {
         edits.push(`request ${request.index}: block ${key} sent to ${model} at prompt.${index}`);

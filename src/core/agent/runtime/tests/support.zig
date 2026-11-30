@@ -217,6 +217,8 @@ pub const FakeCompletion = struct {
     omit_finish: bool = false,
     usage: types.Usage = .{},
     generation_id: ?[]const u8 = null,
+    /// The model the reply names, when it names one (`config/served_model.zig`).
+    served_model: ?[]const u8 = null,
     delivery_ambiguous: bool = false,
     cancel_before_output: bool = false,
     cancel_after_chunks: bool = false,
@@ -392,6 +394,7 @@ pub const FakeGateway = struct {
                 .finish_reason_raw = types.ProviderFinishRaw.init(completion.finish_reason_raw),
                 .usage = completion.usage,
                 .generation_id = completion.generation_id,
+                .served_model = completion.served_model,
             },
         } };
     }
@@ -496,6 +499,8 @@ pub const FakeAgentRuntimeDeps = struct {
     /// Notices the core pushes as session notices, such as an effort the
     /// model does not offer. The CLI shows each one as a system notice.
     session_notices: std.ArrayList([]u8) = .empty,
+    /// The topic of each session notice, in the same order.
+    session_notice_topics: std.ArrayList([]u8) = .empty,
     interactive_notices: std.ArrayList(types.SemanticNotice) = .empty,
     context_notices: std.ArrayList([]u8) = .empty,
     route_recovery_statuses: std.ArrayList(types.RouteRecoveryStatus) = .empty,
@@ -788,6 +793,7 @@ pub const FakeAgentRuntimeDeps = struct {
         freeStringList(self.alloc, &self.assistant_sources);
         freeStringList(self.alloc, &self.system_notices);
         freeStringList(self.alloc, &self.session_notices);
+        freeStringList(self.alloc, &self.session_notice_topics);
         freeStringList(self.alloc, &self.restored_prompts);
         for (self.interactive_notices.items) |notice| types.freeSemanticNotice(self.alloc, notice);
         self.interactive_notices.deinit(self.alloc);
@@ -1989,7 +1995,7 @@ pub const FakeAgentRuntimeDeps = struct {
             },
             .assistant_rendered => |text| text,
             .assistant_restarted => |text| text,
-            .operational => |text| text,
+            .operational, .turn_failure, .saved_reply => |text| text,
         };
         try self.texts.append(self.alloc, try self.alloc.dupe(u8, text));
         if (self.cancel_on_text) |flag| {
@@ -2039,8 +2045,9 @@ pub const FakeAgentRuntimeDeps = struct {
         try self.record("system_notice:{s}", .{text});
     }
 
-    fn sessionNotice(raw: *anyopaque, text: []const u8) !void {
+    fn sessionNotice(raw: *anyopaque, topic: []const u8, text: []const u8) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        try self.session_notice_topics.append(self.alloc, try self.alloc.dupe(u8, topic));
         try self.session_notices.append(self.alloc, try self.alloc.dupe(u8, text));
     }
 

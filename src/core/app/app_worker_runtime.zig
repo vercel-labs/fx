@@ -1680,7 +1680,7 @@ pub fn Runtime(comptime App: type) type {
         /// would, and gives back the draft that `/effort` or the model picker
         /// set aside, so a failed prompt meets the person's real draft and
         /// never lands in a menu's query. True when one closed.
-        fn giveBackBorrowedComposer(app: *App) bool {
+        pub fn giveBackBorrowedComposer(app: *App) bool {
             if (comptime !@hasDecl(@TypeOf(app.input_runtime), "cancelEffortMenu")) return false;
             var closed = app.input_runtime.cancelEffortMenu(app.alloc, "failed_prompt_restored");
             if (comptime @hasField(@TypeOf(app.input_runtime), "usage_menu")) {

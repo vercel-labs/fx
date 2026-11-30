@@ -107,7 +107,12 @@ def need_step_script() -> str:
         if line and not line.startswith(" " * 10):
             break
         script.append(line[10:])
-    return "\n".join(script) + "\n"
+    # The tests run the step in a throwaway repository, so it gets the
+    # script that names the diff base by its path in this checkout.
+    text = "\n".join(script) + "\n"
+    if "scripts/ci-diff-base.sh" not in text:
+        raise AssertionError("the need step no longer calls scripts/ci-diff-base.sh")
+    return text.replace("scripts/ci-diff-base.sh", str(REPO_ROOT / "scripts" / "ci-diff-base.sh"))
 
 
 def sets_fetch_depth_2(checkout: str) -> bool:
@@ -125,11 +130,11 @@ def shell_job_problems(workflow: str) -> list[str]:
     checkout = steps[0]
     # The step diffs the merge commit against its first parent, which a
     # depth-1 checkout leaves out.
-    if not re.match(r"uses: actions/checkout@v4[ \t]*(?:#.*)?$", checkout.splitlines()[0]):
+    if not re.match(r"uses: actions/checkout@v4(?:[ \t]+(?:#.*)?)?$", checkout.splitlines()[0]):
         problems.append("the first step is not the checkout")
     if not sets_fetch_depth_2(checkout):
         problems.append("the checkout does not set fetch-depth: 2")
-    if not re.search(r"^        id: need[ \t]*(?:#.*)?$", steps[1], re.MULTILINE):
+    if not re.search(r"^        id: need(?:[ \t]+(?:#.*)?)?$", steps[1], re.MULTILINE):
         problems.append("the second step is not the need step")
     later = steps[2:]
     if len(later) <= 5:
@@ -281,9 +286,13 @@ class ShellBenchmarkFilterTests(unittest.TestCase):
             with self.subTest(name):
                 self.assert_decision(self.write(f"src/tools/shell/{name}"), run=True)
 
-    def test_a_merge_queue_run_decides_like_its_pull_request(self) -> None:
-        self.assert_decision(self.write("docs/guide.md"), run=False, event="merge_group")
-        self.assert_decision(self.write("src/tools/shell/shell.zig"), run=True, event="merge_group")
+    def test_a_merge_queue_run_without_its_event_fails_the_step(self) -> None:
+        # A queue run diffs against the queue's base from the event, which
+        # scripts/tests/test_merge_group_base.py checks; without it the step
+        # must fail, not decide from the commit's first parent.
+        code, output, _ = self.decide(self.write("src/tools/shell/shell.zig"), event="merge_group")
+        self.assertNotEqual(0, code)
+        self.assertEqual("", output)
 
     def test_events_other_than_pull_request_always_run(self) -> None:
         for event in ("push", "schedule", "workflow_dispatch"):
@@ -325,6 +334,22 @@ class ShellBenchmarkFilterTests(unittest.TestCase):
             "the second step is not the need step",
             shell_job_problems(self.edited_job("id: need", "# id: need")),
         )
+
+    def test_the_step_checks_need_a_space_before_a_comment(self) -> None:
+        # YAML reads "#" glued to a value as part of the value, not a comment.
+        self.assertIn(
+            "the first step is not the checkout",
+            shell_job_problems(self.edited_job("uses: actions/checkout@v4", "uses: actions/checkout@v4#nospace")),
+        )
+        self.assertIn(
+            "the second step is not the need step",
+            shell_job_problems(self.edited_job("id: need", "id: need#nospace")),
+        )
+        self.assertEqual(
+            [],
+            shell_job_problems(self.edited_job("uses: actions/checkout@v4", "uses: actions/checkout@v4  # merge base")),
+        )
+        self.assertEqual([], shell_job_problems(self.edited_job("id: need", "id: need # decides the run")))
 
     @staticmethod
     def edited_job(old: str, new: str) -> str:

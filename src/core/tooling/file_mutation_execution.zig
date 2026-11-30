@@ -737,3 +737,359 @@ test "1998_U3: prepared no-op rejects stale file bytes changed on disk after pre
     defer alloc.free(after);
     try std.testing.expectEqualStrings("changed-on-disk\n", after);
 }
+
+test "2090_U2: prepared no-op target replaced with FIFO returns stale without hanging" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const io_mod = @import("../shared/io.zig");
+    const permissions = @import("../permissions/permissions.zig");
+    const fifo_c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "workspace/target.txt",
+        .data = "same\n",
+    });
+
+    var call_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer call_arena_state.deinit();
+    var result_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer result_arena_state.deinit();
+    const call_alloc = call_arena_state.allocator();
+    const result_alloc = result_arena_state.allocator();
+
+    const call: ToolCall = .{
+        .id = "2090-u2",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\"target.txt\",\"content\":\"same\\n\"}",
+    };
+    const mutation_input: file_mutation_contract.FileMutationInput = .{ .write = .{
+        .path = try call_alloc.dupe(u8, "target.txt"),
+        .content = try call_alloc.dupe(u8, "same\n"),
+    } };
+    var allow_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("edit"),
+        .pattern = @constCast("**"),
+        .action = .allow,
+    }};
+    const policy_targets = switch (try permissions.evaluateFileMutationTargets(
+        call_alloc,
+        workspace,
+        mutation_input,
+        .auto,
+        .{ .rules = &allow_rules },
+        &.{},
+        &.{},
+    )) {
+        .evaluated => |value| value,
+        .target_resolution_failure, .policy_denied => return error.TestExpectedAllowed,
+    };
+    const prepared = switch (try file_mutation.prepare(
+        call_alloc,
+        call,
+        mutation_input,
+        policy_targets,
+        .plain,
+    )) {
+        .prepared => |value| value,
+        .semantic_failure => return error.TestExpectedPrepared,
+    };
+    try std.testing.expect(file_mutation_contract.preparedMutationIsNoop(prepared));
+
+    try tmp.dir.deleteFile(io_mod.getIo(), "workspace/target.txt");
+    const target_path = try std.Io.Dir.path.join(call_alloc, &.{ workspace, "target.txt" });
+    const target_z = try call_alloc.allocSentinel(u8, target_path.len, 0);
+    @memcpy(target_z, target_path);
+    try std.testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(target_z.ptr, 0o600));
+
+    var done_event: std.Io.Event = .unset;
+    var released_by_helper = std.atomic.Value(bool).init(false);
+    const Helper = struct {
+        fn releaseAfterDeadline(
+            event: *std.Io.Event,
+            released: *std.atomic.Value(bool),
+            fifo: [*:0]const u8,
+        ) void {
+            event.waitTimeout(io_mod.getIo(), .{ .duration = .{
+                .clock = .awake,
+                .raw = .fromMilliseconds(250),
+            } }) catch |err| switch (err) {
+                error.Timeout => {
+                    released.store(true, .seq_cst);
+                    const fd = std.c.open(fifo, .{ .ACCMODE = .WRONLY }, @as(c_uint, 0));
+                    if (fd >= 0) _ = std.c.close(fd);
+                },
+                else => {},
+            };
+        }
+    };
+    const helper = try std.Thread.spawn(.{}, Helper.releaseAfterDeadline, .{
+        &done_event,
+        &released_by_helper,
+        target_z.ptr,
+    });
+    defer helper.join();
+
+    const result = try execute(.{
+        .call_allocator = call_alloc,
+        .result_allocator = result_alloc,
+        .call = call,
+        .authorization = .{
+            .input = mutation_input,
+            .policy_targets = policy_targets,
+            .prepared = prepared,
+        },
+    });
+    done_event.set(io_mod.getIo());
+
+    try std.testing.expect(!released_by_helper.load(.seq_cst));
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, result.status);
+    try std.testing.expect(std.mem.find(u8, result.model_output, "No changes") == null);
+}
+
+test "2090_U3: unchanged 0444 file no-op write after reveal-once succeeds with No changes" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const io_mod = @import("../shared/io.zig");
+    const permissions = @import("../permissions/permissions.zig");
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "external");
+    const external = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "external");
+    defer alloc.free(external);
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "external/readonly.txt",
+        .data = "same\n",
+        .flags = .{ .permissions = .fromMode(0o444) },
+    });
+    defer {
+        if (tmp.dir.openFile(io_mod.getIo(), "external/readonly.txt", .{})) |file| {
+            defer file.close(io_mod.getIo());
+            file.setPermissions(io_mod.getIo(), .fromMode(0o644)) catch {};
+        } else |_| {}
+    }
+    const ro_path = try std.Io.Dir.path.join(alloc, &.{ external, "readonly.txt" });
+    defer alloc.free(ro_path);
+
+    var call_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer call_arena_state.deinit();
+    var result_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer result_arena_state.deinit();
+    const call_alloc = call_arena_state.allocator();
+    const result_alloc = result_arena_state.allocator();
+
+    const call: ToolCall = .{
+        .id = "2090-u3",
+        .name = "write_file",
+        .arguments_json = try call_alloc.print("{{\"path\":\"{s}\",\"content\":\"same\\n\"}}", .{ro_path}),
+    };
+    const mutation_input: file_mutation_contract.FileMutationInput = .{ .write = .{
+        .path = ro_path,
+        .content = try call_alloc.dupe(u8, "same\n"),
+    } };
+    var allow_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("edit"),
+        .pattern = @constCast("**"),
+        .action = .allow,
+    }};
+    const policy_targets = switch (try permissions.evaluateFileMutationTargets(
+        call_alloc,
+        external,
+        mutation_input,
+        .ask,
+        .{ .rules = &allow_rules },
+        &.{},
+        &.{},
+    )) {
+        .evaluated => |value| value,
+        .target_resolution_failure, .policy_denied => return error.TestExpectedAllowed,
+    };
+    const prepared = switch (try file_mutation.prepare(
+        call_alloc,
+        call,
+        mutation_input,
+        policy_targets,
+        .plain,
+    )) {
+        .prepared => |value| value,
+        .semantic_failure => return error.TestExpectedPrepared,
+    };
+    try std.testing.expect(file_mutation_contract.preparedMutationIsNoop(prepared));
+
+    const result = try execute(.{
+        .call_allocator = call_alloc,
+        .result_allocator = result_alloc,
+        .call = call,
+        .authorization = .{
+            .input = mutation_input,
+            .policy_targets = policy_targets,
+            .prepared = prepared,
+            .read_disclosure_required = true,
+            .approval_intent = .equality_disclosure,
+        },
+    });
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
+    try std.testing.expect(std.mem.find(u8, result.model_output, "No changes to ") != null);
+}
+
+test "2090_U6: prepared no-op target deleted or replaced with symlink rejects as stale" {
+    const io_mod = @import("../shared/io.zig");
+    const permissions = @import("../permissions/permissions.zig");
+
+    const alloc = std.testing.allocator;
+    // Part A: deleted after preview
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+        defer alloc.free(workspace);
+        try tmp.dir.writeFile(io_mod.getIo(), .{
+            .sub_path = "workspace/target.txt",
+            .data = "same\n",
+        });
+
+        var call_arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer call_arena_state.deinit();
+        var result_arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer result_arena_state.deinit();
+        const call_alloc = call_arena_state.allocator();
+        const result_alloc = result_arena_state.allocator();
+
+        const call: ToolCall = .{
+            .id = "2090-u6-del",
+            .name = "write_file",
+            .arguments_json = "{\"path\":\"target.txt\",\"content\":\"same\\n\"}",
+        };
+        const mutation_input: file_mutation_contract.FileMutationInput = .{ .write = .{
+            .path = try call_alloc.dupe(u8, "target.txt"),
+            .content = try call_alloc.dupe(u8, "same\n"),
+        } };
+        var allow_rules = [_]types.PermissionRule{.{
+            .permission = @constCast("edit"),
+            .pattern = @constCast("**"),
+            .action = .allow,
+        }};
+        const policy_targets = switch (try permissions.evaluateFileMutationTargets(
+            call_alloc,
+            workspace,
+            mutation_input,
+            .auto,
+            .{ .rules = &allow_rules },
+            &.{},
+            &.{},
+        )) {
+            .evaluated => |value| value,
+            .target_resolution_failure, .policy_denied => return error.TestExpectedAllowed,
+        };
+        const prepared = switch (try file_mutation.prepare(
+            call_alloc,
+            call,
+            mutation_input,
+            policy_targets,
+            .plain,
+        )) {
+            .prepared => |value| value,
+            .semantic_failure => return error.TestExpectedPrepared,
+        };
+
+        try tmp.dir.deleteFile(io_mod.getIo(), "workspace/target.txt");
+        const result = try execute(.{
+            .call_allocator = call_alloc,
+            .result_allocator = result_alloc,
+            .call = call,
+            .authorization = .{
+                .input = mutation_input,
+                .policy_targets = policy_targets,
+                .prepared = prepared,
+            },
+        });
+        try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, result.status);
+        try std.testing.expect(std.mem.find(u8, result.model_output, "No changes") == null);
+    }
+
+    // Part B: replaced with a symlink after preview
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+        defer alloc.free(workspace);
+        try tmp.dir.writeFile(io_mod.getIo(), .{
+            .sub_path = "workspace/target.txt",
+            .data = "same\n",
+        });
+        try tmp.dir.writeFile(io_mod.getIo(), .{
+            .sub_path = "workspace/other.txt",
+            .data = "same\n",
+        });
+
+        var call_arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer call_arena_state.deinit();
+        var result_arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer result_arena_state.deinit();
+        const call_alloc = call_arena_state.allocator();
+        const result_alloc = result_arena_state.allocator();
+
+        const call: ToolCall = .{
+            .id = "2090-u6-sym",
+            .name = "write_file",
+            .arguments_json = "{\"path\":\"target.txt\",\"content\":\"same\\n\"}",
+        };
+        const mutation_input: file_mutation_contract.FileMutationInput = .{ .write = .{
+            .path = try call_alloc.dupe(u8, "target.txt"),
+            .content = try call_alloc.dupe(u8, "same\n"),
+        } };
+        var allow_rules = [_]types.PermissionRule{.{
+            .permission = @constCast("edit"),
+            .pattern = @constCast("**"),
+            .action = .allow,
+        }};
+        const policy_targets = switch (try permissions.evaluateFileMutationTargets(
+            call_alloc,
+            workspace,
+            mutation_input,
+            .auto,
+            .{ .rules = &allow_rules },
+            &.{},
+            &.{},
+        )) {
+            .evaluated => |value| value,
+            .target_resolution_failure, .policy_denied => return error.TestExpectedAllowed,
+        };
+        const prepared = switch (try file_mutation.prepare(
+            call_alloc,
+            call,
+            mutation_input,
+            policy_targets,
+            .plain,
+        )) {
+            .prepared => |value| value,
+            .semantic_failure => return error.TestExpectedPrepared,
+        };
+
+        try tmp.dir.deleteFile(io_mod.getIo(), "workspace/target.txt");
+        try tmp.dir.symLink(io_mod.getIo(), "other.txt", "workspace/target.txt", .{});
+        const result = try execute(.{
+            .call_allocator = call_alloc,
+            .result_allocator = result_alloc,
+            .call = call,
+            .authorization = .{
+                .input = mutation_input,
+                .policy_targets = policy_targets,
+                .prepared = prepared,
+            },
+        });
+        try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, result.status);
+        try std.testing.expect(std.mem.find(u8, result.model_output, "No changes") == null);
+    }
+}
