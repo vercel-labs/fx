@@ -1271,7 +1271,6 @@ fn expectCancelSeen(gated: *GatedCatalog) !void {
         gated.saw_cancel.waitTimeout(zio, deadline) catch |err| switch (err) {
             // A spurious wakeup also ends the wait, before the deadline.
             error.Timeout => if (started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds() >= test_load_wait_limit_ms) {
-                std.debug.print("the catalog fetch saw no cancel within {d} ms\n", .{test_load_wait_limit_ms});
                 return error.CatalogLoadNotCancelled;
             },
             error.Canceled => return err,
