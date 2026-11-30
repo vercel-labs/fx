@@ -1059,6 +1059,59 @@ fn fuzzGrace(_: void, smith: *testing.Smith) !void {
     }
 }
 
+test "a token endpoint's answer is read within the OAuth rules on fuzzed bytes and statuses" {
+    try testing.fuzz({}, fuzzOauthAnswers, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "{\"error\":\"invalid_grant\"}",
+            "{\"client_id\":\"c\",\"token_endpoint_auth_method\":\"none\"}",
+            "not json",
+        }) ++ @import("fuzz_corpus").mcp_oauth_answers.*),
+    });
+}
+
+test "every saved input of the OAuth answers target holds the length of the body it names, and the status that follows" {
+    // The target's first read is a 4-byte little-endian length and then that many bytes (`sliceWeightedBytes`), and its
+    // second is the status, which the fuzzer reads as 8 bytes (little-endian) whose value is an index into the statuses.
+    for (@import("fuzz_corpus").mcp_oauth_answers) |input| {
+        testing.expect(input.len >= 12 and std.mem.readInt(u32, input[0..4], .little) == input.len - 12 and std.mem.readInt(u64, input[input.len - 8 ..][0..8], .little) < 7) catch |err| {
+            std.debug.print("saved input {s}\n", .{input});
+            return err;
+        };
+    }
+}
+
+/// What a token endpoint's answer can make the engine say or do, whatever its bytes and status: every reader
+/// returns, `tokenFailure` shows an error code only when it is printable, and `refreshRefusal` refuses a refresh only
+/// with one of fx's own codes, at the status it was given and a status that can refuse, and with a code that
+/// `tokenFailure` shows too. `error_description` is not part of it: every surface that shows it escapes it.
+fn fuzzOauthAnswers(_: void, smith: *testing.Smith) anyerror!void {
+    const oauth = mcp.auth.oauth;
+    var buffer: [1024]u8 = undefined;
+    const body = buffer[0..smith.slice(&buffer)];
+    const statuses = [_]u16{ 200, 302, 400, 401, 429, 500, 503 };
+    const status = statuses[smith.valueRangeLessThan(u8, 0, statuses.len)];
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    _ = oauth.parseRegistration(a, body) catch |err| switch (err) {
+        error.Malformed => {},
+        error.OutOfMemory => return err,
+    };
+    const words = try oauth.tokenFailure(a, status, body);
+    // Every phrase of fx's own starts with "its "; anything else is the server's code, up to its description.
+    if (!std.mem.startsWith(u8, words, "its ")) {
+        for (words[0 .. std.mem.find(u8, words, ": ") orelse words.len]) |byte| try testing.expect(byte >= 0x20 and byte != 0x7f);
+    }
+    const refusal = oauth.refreshRefusal(status, body) orelse return;
+    try testing.expectEqual(status, refusal.status);
+    try testing.expect(status == 200 or (status >= 400 and status < 500 and status != 429));
+    var own = false;
+    for (oauth.refresh_refusals) |name| own = own or (refusal.code.ptr == name.ptr and refusal.code.len == name.len);
+    try testing.expect(own);
+    try testing.expect(std.mem.startsWith(u8, words, refusal.code));
+}
+
 test "a WWW-Authenticate challenge is read within its bounds on fuzzed bytes" {
     try testing.fuzz({}, fuzzChallenge, .{
         .corpus = &(@import("fuzz_seed").slices(.{
