@@ -4,6 +4,7 @@ const testing_listener = @import("../core/shared/testing_listener.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const secret = @import("../core/auth/secret.zig");
+const oauth_transport = @import("../core/auth/oauth_transport.zig");
 const agent_stream_provider = @import("../core/agent/stream_provider.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const local_address = @import("../core/shared/local_address.zig");
@@ -2706,8 +2707,52 @@ pub fn runBoundedHttpOperation(
     deadline: std.Io.Clock.Timestamp,
     operation: anytype,
 ) !Result {
+    return runBoundedCancelable(Result, alloc, .{ .flag = cancel_flag }, deadline, operation);
+}
+
+/// `runBoundedHttpOperation` for a refresh: a cancel ends the operation only
+/// until it starts to send. The operation claims the send with `beginSend`
+/// before its first byte is written.
+pub fn runBoundedSendGatedOperation(
+    comptime Result: type,
+    alloc: std.mem.Allocator,
+    gate: *oauth_transport.SendGate,
+    deadline: std.Io.Clock.Timestamp,
+    operation: anytype,
+) !Result {
+    return runBoundedCancelable(Result, alloc, .{ .gate = gate }, deadline, operation);
+}
+
+const BoundedCancel = union(enum) {
+    flag: *std.atomic.Value(bool),
+    gate: *oauth_transport.SendGate,
+
+    /// Whether a cancel ends the operation now, claiming the gate when it does.
+    fn ends(self: BoundedCancel) bool {
+        return switch (self) {
+            .flag => |flag| flag.load(.seq_cst),
+            .gate => |gate| gate.cancelBeforeSend(),
+        };
+    }
+
+    /// Whether a cancel has ended the operation, checked once it has returned.
+    fn ended(self: BoundedCancel) bool {
+        return switch (self) {
+            .flag => |flag| flag.load(.seq_cst),
+            .gate => |gate| gate.cancelled(),
+        };
+    }
+};
+
+fn runBoundedCancelable(
+    comptime Result: type,
+    alloc: std.mem.Allocator,
+    cancel: BoundedCancel,
+    deadline: std.Io.Clock.Timestamp,
+    operation: anytype,
+) !Result {
     input_loop_guard.noteNetworkRequest("bounded_http");
-    if (cancel_flag.load(.seq_cst)) {
+    if (cancel.ends()) {
         debug_trace.logf("stream", "bounded termination cause=cancellation phase=admission", .{});
         return error.Cancelled;
     }
@@ -2746,7 +2791,7 @@ pub fn runBoundedHttpOperation(
     var watch: BoundedRequestWatch = .{};
     var select_buffer: [2]Event = undefined;
     var select: std.Io.Select(Event) = .init(zio, &select_buffer);
-    select.concurrent(.watch, BoundedRequestWatch.run, .{ &watch, select.io, RequestCondition{ .cancel_flag = cancel_flag, .deadline = deadline } }) catch |err| {
+    select.concurrent(.watch, BoundedRequestWatch.run, .{ &watch, select.io, RequestCondition{ .cancel = cancel, .deadline = deadline } }) catch |err| {
         return err;
     };
     select.concurrent(.request, Runner.run, .{operation}) catch |err| {
@@ -2761,7 +2806,7 @@ pub fn runBoundedHttpOperation(
     switch (event) {
         .request => |request_result| {
             watch.finish(&select);
-            if (cancel_flag.load(.seq_cst)) {
+            if (cancel.ended()) {
                 debug_trace.logf("stream", "bounded termination cause=cancellation phase=request_result", .{});
                 var owned_result = request_result catch return error.Cancelled;
                 owned_result.deinit(alloc);
@@ -2776,7 +2821,7 @@ pub fn runBoundedHttpOperation(
                 debug_trace.logf("stream", "bounded termination cause=cancellation phase=control", .{});
                 return error.Cancelled;
             }
-            if (cancel_flag.load(.seq_cst)) {
+            if (cancel.ended()) {
                 debug_trace.logf("stream", "bounded termination cause=cancellation phase=deadline_cleanup", .{});
                 return error.Cancelled;
             }
@@ -2790,11 +2835,11 @@ pub fn runBoundedHttpOperation(
 /// passes. The request owner stops the watch with `finish` when the request
 /// wins, as `select_watch` explains.
 const RequestCondition = struct {
-    cancel_flag: *std.atomic.Value(bool),
+    cancel: BoundedCancel,
     deadline: std.Io.Clock.Timestamp,
 
     pub fn cancelled(condition: RequestCondition) bool {
-        return condition.cancel_flag.load(.seq_cst);
+        return condition.cancel.ends();
     }
 
     pub fn expired(condition: RequestCondition, io: std.Io) bool {
@@ -3019,8 +3064,11 @@ pub fn fetchWholeBodyOnOpenJob(options: std.http.Client.FetchOptions) !std.http.
 /// response headers when present. It does not check the body against
 /// Content-Length. Caller owns the returned slices and releases them with
 /// `OAuthFetchResult.deinit`.
+/// `send_gate`, when given, is claimed before the first byte is written: a
+/// cancel that won the gate first ends the call with `error.Cancelled`.
 pub fn fetchOnOpenJobWithResponseHeaders(
     alloc: std.mem.Allocator,
+    send_gate: ?*oauth_transport.SendGate,
     options: std.http.Client.FetchOptions,
 ) !OAuthFetchResult {
     std.debug.assert(options.redirect_behavior == .unhandled);
@@ -3028,6 +3076,7 @@ pub fn fetchOnOpenJobWithResponseHeaders(
     defer opened.deinit();
 
     const req = &opened.request;
+    if (send_gate) |gate| try gate.beginSend();
     try sendFetchRequest(req, options);
     var response = try req.receiveHead(&.{});
 
@@ -13817,14 +13866,95 @@ test "two hundred Esc presses during stuck unpooled lookups leave no job, client
     }
 }
 
+const GatedAnswer = struct {
+    value: u8,
+
+    fn deinit(_: *GatedAnswer, _: std.mem.Allocator) void {}
+};
+
+fn gatedTestDeadline() std.Io.Clock.Timestamp {
+    return std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(gateway_json_fetch_timeout_ms),
+    });
+}
+
+test "a gated operation stops at once when cancelled before its send" {
+    const Blocked = struct {
+        cancel: *std.atomic.Value(bool),
+        never_set: std.Io.Event = .unset,
+
+        fn run(self: *@This()) !GatedAnswer {
+            self.cancel.store(true, .seq_cst);
+            try self.never_set.wait(io_mod.getIo());
+            return .{ .value = 0 };
+        }
+    };
+    var cancel = std.atomic.Value(bool).init(false);
+    var gate: oauth_transport.SendGate = .{ .cancel_flag = &cancel };
+    var blocked: Blocked = .{ .cancel = &cancel };
+    const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    try std.testing.expectError(error.Cancelled, runBoundedSendGatedOperation(GatedAnswer, std.testing.allocator, &gate, gatedTestDeadline(), &blocked));
+    try std.testing.expect(elapsedMsSince(started) < 1_000);
+    try std.testing.expect(gate.cancelled());
+}
+
+test "a gated operation that has started to send returns its answer when cancelled" {
+    const Sent = struct {
+        cancel: *std.atomic.Value(bool),
+        gate: *oauth_transport.SendGate,
+
+        fn run(self: *@This()) !GatedAnswer {
+            try self.gate.beginSend();
+            self.cancel.store(true, .seq_cst);
+            return .{ .value = 7 };
+        }
+    };
+    var cancel = std.atomic.Value(bool).init(false);
+    var gate: oauth_transport.SendGate = .{ .cancel_flag = &cancel };
+    var sent: Sent = .{ .cancel = &cancel, .gate = &gate };
+    const answer = try runBoundedSendGatedOperation(GatedAnswer, std.testing.allocator, &gate, gatedTestDeadline(), &sent);
+    try std.testing.expectEqual(@as(u8, 7), answer.value);
+    try std.testing.expect(!gate.cancelled());
+}
+
+const GatedRefresh = struct {
+    gate: *oauth_transport.SendGate,
+
+    fn run(self: *@This()) !OAuthFetchResult {
+        return fetchOnOpenJobWithResponseHeaders(std.testing.allocator, self.gate, .{
+            .location = .{ .url = "https://refresh.stuck-lookup.test/oauth/token" },
+            .method = .POST,
+            .payload = "grant_type=refresh_token",
+            .redirect_behavior = .unhandled,
+        });
+    }
+};
+
+test "a refresh cancelled during a lookup that hangs before its send stops at once" {
+    const Fetch = struct {
+        fn run(_: @This(), cancel: *std.atomic.Value(bool)) !OAuthFetchResult {
+            var gate: oauth_transport.SendGate = .{ .cancel_flag = cancel };
+            var refresh: GatedRefresh = .{ .gate = &gate };
+            return runBoundedSendGatedOperation(OAuthFetchResult, std.testing.allocator, &gate, gatedTestDeadline(), &refresh);
+        }
+    };
+    const elapsed_ms = try cancelDuringStuckLookup(error.Cancelled, Fetch{});
+    try std.testing.expect(elapsed_ms < 1_000);
+}
+
 const stuck_lookup_testing = @import("stuck_lookup_testing.zig");
 
 /// Runs `fetch` while every lookup hangs, cancelling it once one does, and
 /// returns how long it took to give up.
 fn cancelDuringStuckLookup(comptime expected: anyerror, fetch: anytype) !i64 {
     var stuck = stuck_lookup_testing.StuckLookups.install();
-    defer waitForOwnClientOpenJobs() catch {};
-    defer stuck.deinit();
+    defer {
+        stuck.release();
+        // A job that is still open fails the test's leak check.
+        waitForOwnClientOpenJobs() catch {};
+        stuck.deinit();
+    }
     var cancel = std.atomic.Value(bool).init(false);
     const canceller = try stuck.cancelOnceStuck(&cancel);
     defer canceller.join();
@@ -13869,8 +13999,12 @@ test "a model catalog fetch stops at once when cancelled during a lookup that ha
 
 test "a model catalog fetch ends at its deadline during a lookup that hangs" {
     var stuck = stuck_lookup_testing.StuckLookups.install();
-    defer waitForOwnClientOpenJobs() catch {};
-    defer stuck.deinit();
+    defer {
+        stuck.release();
+        // A job that is still open fails the test's leak check.
+        waitForOwnClientOpenJobs() catch {};
+        stuck.deinit();
+    }
     var never_cancelled = std.atomic.Value(bool).init(false);
     const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
     try std.testing.expectError(error.Timeout, fetchGatewayJsonAtUrlCancellable(
