@@ -147,8 +147,10 @@ pub fn token(
     if (closing) return error.HelperFailed;
     const entry = try findOrCreateEntryLocked(connection.identity);
     // A waiter returns null when the run it woke for printed a token that a
-    // refusal dropped before the waiter took it. Each pass needs one more 401
-    // from some request, and each request replays at most once, so the loop ends.
+    // refusal or an expiry dropped before the waiter took it, so the loop asks
+    // again: it joins a run or starts one, as `tests/tla/configured_provider/
+    // ConfiguredAuth.tla` `Collect` models. The waiter's deadline and cancel
+    // flag end the loop when they are set.
     while (true) {
         expireIfNeededLocked(entry, io);
         if (try executePlanLocked(alloc, entry, io, connection, command_token.need(&entry.state), cancel_flag, deadline)) |lease| {
