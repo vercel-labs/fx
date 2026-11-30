@@ -23,6 +23,7 @@ import { startIdleDropProxy } from "./fixtures/idle-drop-proxy";
 import { startLegacyStreamableHttpFixture } from "./fixtures/mcp-legacy-remote";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { PtySession, revokeAvailable } from "./pty-session";
+import { Utf8Stream } from "./utf8-stream";
 import { stdoutFrames } from "./render-lab/tape";
 import {
   fakeGatewayFinalText,
@@ -137,16 +138,16 @@ async function readLoginAddress(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   tracePath: string,
   timeoutMs = 15_000,
-): Promise<{ address: string; stdout: string }> {
+): Promise<{ address: string; stdout: string; utf8: Utf8Stream }> {
   const started = performance.now();
-  const decoder = new TextDecoder();
+  const utf8 = new Utf8Stream();
   let stdout = "";
   for (;;) {
     const line = /^[^\n]*\/authorize\?[^\n]*(?=\n)/m.exec(stdout);
-    if (line) return { address: line[0].trim(), stdout };
+    if (line) return { address: line[0].trim(), stdout, utf8 };
     const chunk = await raceDeadline(reader.read(), timeoutMs - (performance.now() - started));
     if (chunk !== timedOut && !chunk.done) {
-      stdout += decoder.decode(chunk.value, { stream: true });
+      stdout += utf8.push(chunk.value);
       continue;
     }
     // A child that closed its stdout may still be running; give it a moment, then stop it so its stderr ends.
@@ -2118,8 +2119,7 @@ describe("MCP login", () => {
       stderr: "pipe",
     });
     const reader = child.stdout.getReader();
-    const decoder = new TextDecoder();
-    const { address, stdout: printed } = await readLoginAddress(child, reader, root.trace);
+    const { address, stdout: printed, utf8 } = await readLoginAddress(child, reader, root.trace);
     let stdout = printed;
     // The user approves in some other browser, which ends on the loopback address.
     const approved = await fetch(address, { redirect: "manual" });
@@ -2130,8 +2130,9 @@ describe("MCP login", () => {
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
-      stdout += decoder.decode(value);
+      stdout += utf8.push(value);
     }
+    stdout += utf8.end();
     expect(await child.exited).toBe(0);
     expect(await new Response(child.stderr).text()).toBe("");
     expect(stdout).toContain("paste the address");
@@ -2284,8 +2285,7 @@ describe("MCP login", () => {
     let silent: Awaited<ReturnType<typeof Bun.connect>> | undefined;
     try {
       const reader = child.stdout.getReader();
-      const decoder = new TextDecoder();
-      const { address, stdout: printed } = await readLoginAddress(child, reader, root.trace);
+      const { address, stdout: printed, utf8 } = await readLoginAddress(child, reader, root.trace);
       let stdout = printed;
       const port = Number(new URL(new URL(address).searchParams.get("redirect_uri")!).port);
       // A return with a state fx never made, from anything that can reach the
@@ -2301,8 +2301,9 @@ describe("MCP login", () => {
       while (true) {
         const { value, done } = await reader.read();
         if (done) break;
-        stdout += decoder.decode(value);
+        stdout += utf8.push(value);
       }
+      stdout += utf8.end();
       expect(await child.exited).toBe(0);
       expect(await new Response(child.stderr).text()).toBe("");
       expect(stdout).toContain("Signed in to fixture.");

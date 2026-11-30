@@ -7,6 +7,7 @@
 // check. "fault:", "crash:" and "stress:" tests drive the same commands at the
 // edges and past normal size, and are not checked by TLC.
 import { expect, test } from "bun:test";
+import { Utf8Stream } from "../../../e2e/utf8-stream";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -148,7 +149,7 @@ class Scenario {
       stdout: "pipe",
       stderr: "pipe",
     });
-    const decoder = new TextDecoder();
+    const utf8 = new Utf8Stream();
     const reader = child.stdout.getReader();
     let buffer = "";
     const readLine = async (): Promise<string> => {
@@ -156,7 +157,7 @@ class Scenario {
         // A session that never answers ends with the test's own timeout, and the `finally` stops it.
         const next = await reader.read();
         if (next.done) throw new Error("fx acp ended before it answered");
-        buffer += decoder.decode(next.value);
+        buffer += utf8.push(next.value);
       }
       const at = buffer.indexOf("\n");
       const line = buffer.slice(0, at);
