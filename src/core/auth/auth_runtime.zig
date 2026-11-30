@@ -394,8 +394,8 @@ fn optionalBytesEqual(left: ?[]const u8, right: ?[]const u8) bool {
 /// (tests/tla/session_title/SessionTitle.tla BackgroundNeverRefreshes). Null
 /// when nothing usable is stored, or when the stored sign-in belongs to
 /// another account or team, and the caller keeps the token it has. The caller
-/// owns the result. The read can wait for another fx process that holds the
-/// store's lock.
+/// owns the result. The read never waits for the store's lock: writers replace
+/// the login in one step, so it gets the login from before or after a write.
 pub fn readStoredCredential(alloc: Allocator, sign_in: SharedSignIn) Allocator.Error!?credentials.Credential {
     var stored = (credentials.loadStoredSource(alloc, sign_in.source) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;

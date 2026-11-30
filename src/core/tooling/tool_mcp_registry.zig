@@ -78,13 +78,15 @@ fn call(
     const runtime_context = ctx.mcp_ctx orelse return unsupported(ctx);
     const call_tool = ctx.mcp_call_tool orelse return unsupported(ctx);
     const input = erased.as(DynamicInput);
+    var options = ctx.mcp_call_options;
+    options.view = .model;
     var output = call_tool(
         runtime_context,
         ctx.allocator,
         ctx.tool_call_name,
         input.arguments_json,
         resultBytes(ctx),
-        ctx.mcp_call_options,
+        options,
     ) catch |err| {
         if (ctx.mcp_execution_error_sink) |sink| sink.* = err;
         return .{ .failure = try ctx.allocator.dupe(u8, "") };
@@ -330,5 +332,37 @@ fn callRecordingBytes(
 ) anyerror!?tool_mcp_runtime.CallResult {
     const seen: *usize = @ptrCast(@alignCast(raw));
     seen.* = max_bytes;
+    return .{ .model_output = try alloc.dupe(u8, "mcp ok") };
+}
+
+test "a model's MCP call asks for the model's view of the result" {
+    var seen: tool_mcp_runtime.ResultView = .as_sent;
+    const advertised = [_][]const u8{"mcp_fs_read"};
+    const runtime = tool_mcp_runtime.RuntimeCapabilities{ .context = @ptrCast(&seen), .call_tool = callRecordingView };
+    const tool = switch (resolve(&advertised, runtime, "mcp_fs_read")) {
+        .registered => |registered| registered,
+        else => return error.TestUnexpectedResult,
+    };
+    const tools = [_]tool_dispatch.Tool{tool};
+    const result = try tool_dispatch.dispatchAuthorizedToolCall(.{
+        .allocator = std.testing.allocator,
+        .tool_call_name = "mcp_fs_read",
+        .mcp_ctx = @ptrCast(&seen),
+        .mcp_call_tool = callRecordingView,
+    }, .{ .tools = tools[0..] }, .{ .id = "view-test", .name = "mcp_fs_read", .arguments_json = "{}" });
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqual(tool_mcp_runtime.ResultView.model, seen);
+}
+
+fn callRecordingView(
+    raw: *anyopaque,
+    alloc: Allocator,
+    _: []const u8,
+    _: []const u8,
+    _: usize,
+    options: tool_mcp_runtime.CallOptions,
+) anyerror!?tool_mcp_runtime.CallResult {
+    const seen: *tool_mcp_runtime.ResultView = @ptrCast(@alignCast(raw));
+    seen.* = options.view;
     return .{ .model_output = try alloc.dupe(u8, "mcp ok") };
 }
