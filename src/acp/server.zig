@@ -696,6 +696,26 @@ pub fn prepareCredentialForProvider(state: *ServerState, provider: model_provide
     };
 }
 
+/// The credential a new session on the server's provider takes, when opening
+/// another provider's saved chat, or switching a session to one, gave the
+/// server that provider's (`adoptServerCredential`); null when the server's
+/// credential is its provider's. The new session adopts it once it starts,
+/// so a `session/new` that fails leaves the active session's credential as
+/// it was. One that cannot be read is logged and left to the session's
+/// first prompt, which reports it. Caller owns the credential.
+pub fn newSessionCredential(state: *ServerState) Allocator.Error!?credentials.Credential {
+    {
+        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+        if (credentialMatchesProvider(state.credential_source, state.provider)) return null;
+    }
+    return prepareCredentialForProvider(state, state.provider) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        debug_trace.logf("acp", "event=new_session_credential_unavailable provider={t} err={s}", .{ state.provider, @errorName(err) });
+        return null;
+    };
+}
+
 test "a second initialize keeps the sandbox policy the first one loaded" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     var state: ServerState = undefined;
@@ -3312,11 +3332,12 @@ fn takeTokenPassAnswer(state: *ServerState) void {
 /// waits for the answer when nothing chose the model. Called once the
 /// request is checked, so a request that fails never waits, and once the
 /// session it replaces has ended its prompt. A catalog with Token Pass marks
-/// answers for the team, so the catalog comes first.
-pub fn awaitTokenPassForNewSession(state: *ServerState) model_capabilities.ResolveError!void {
+/// answers for the team, so the catalog comes first. `credential` is the one
+/// the new session takes (`newSessionCredential`), or null for the server's.
+pub fn awaitTokenPassForNewSession(state: *ServerState, credential: ?*const credentials.Credential) model_capabilities.ResolveError!void {
     if (comptime host_target.is_wasm) return;
     std.debug.assert(state.active_prompt == null);
-    try awaitFirstCatalogLoad(state);
+    try awaitFirstCatalogLoad(state, credential);
     settleTokenPassAnswer(state, if (state.token_pass_start != null) .wait else .take);
 }
 
@@ -3505,7 +3526,7 @@ test "ACP's reader waits for an unanswered Token Pass check only in a new sessio
     // A model that the profile or a flag chose does not wait on the answer.
     const start = state.token_pass_start;
     state.token_pass_start = null;
-    try awaitTokenPassForNewSession(state);
+    try awaitTokenPassForNewSession(state, null);
     try std.testing.expectEqual(@as(i64, 0), FakeAwakeClock.elapsedMs());
     state.token_pass_start = start;
 }
@@ -3521,7 +3542,7 @@ test "ACP session/new waits for an unanswered Token Pass check until the wait fr
     // The client lists its sessions first; on the fake clock this sleep
     // only moves the time on.
     io_mod.sleep(500 * std.time.ns_per_ms);
-    try awaitTokenPassForNewSession(state);
+    try awaitTokenPassForNewSession(state, null);
 
     try std.testing.expectEqual(token_pass_check.first_prompt_wait_ms, FakeAwakeClock.elapsedMs());
     try std.testing.expect(fixture.check().lookup.task != null);
@@ -3542,7 +3563,7 @@ test "ACP session/new takes a Token Pass answer that arrived after initialize an
     startTokenPassCheck(state, state.alloc, .compiled_default);
 
     fixture.answer();
-    try awaitTokenPassForNewSession(state);
+    try awaitTokenPassForNewSession(state, null);
 
     try std.testing.expectEqual(@as(i64, 0), FakeAwakeClock.elapsedMs());
     try std.testing.expectEqualStrings(token_pass.default_model, state.selected_model);
@@ -3565,7 +3586,7 @@ test "ACP session/new takes the catalog's Token Pass marks without waiting for t
         .{ .id = @constCast(token_pass.default_model), .model_type = @constCast("language"), .token_pass = true },
     };
     @import("../core/gateway/token_pass_team.zig").publishCatalog(&entries);
-    try awaitTokenPassForNewSession(state);
+    try awaitTokenPassForNewSession(state, null);
 
     try std.testing.expectEqual(@as(i64, 0), FakeAwakeClock.elapsedMs());
     try std.testing.expect(fixture.check().lookup.task != null);
@@ -3689,7 +3710,7 @@ test "ACP session/new wakes as soon as the Token Pass answer arrives, not at its
 
     // The credits reply comes 3 ms into the new session's wait.
     FakeAwakeClock.deliverAt(3, &fixture.credits.released, fixture.lookupDone());
-    try awaitTokenPassForNewSession(state);
+    try awaitTokenPassForNewSession(state, null);
 
     try std.testing.expectEqual(@as(i64, 3), FakeAwakeClock.elapsedMs());
     try std.testing.expectEqualStrings(token_pass.default_model, state.selected_model);
@@ -3722,7 +3743,7 @@ test "ACP session/new wakes on the Token Pass answer with the real clock" {
 
     const releaser = try std.Thread.spawn(.{}, HeldCredits.releaseOnceWaiting, .{ &fixture.credits, fixture.lookupSleepers(), 2 * token_pass_check.first_prompt_wait_ms });
     const started_ms = io_mod.awakeMilliTimestamp();
-    try awaitTokenPassForNewSession(state);
+    try awaitTokenPassForNewSession(state, null);
     const waited_ms = io_mod.awakeMilliTimestamp() - started_ms;
     releaser.join();
 
@@ -4050,29 +4071,37 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
 }
 
 /// The selected model's capabilities from `provider`'s catalog, loading it
-/// first if needed. A first load whose request cannot connect gives up after
-/// `gateway_provider.catalog_connect_wait_ms`, as `fx ask`'s does, so a
-/// dead network doesn't hold up the reply for the 20 to 30 seconds its DNS
-/// lookup or connect takes to fail (`CapabilityResolver.resolveWithin`).
+/// first if needed: when nothing loaded, or what loaded was for another
+/// provider or credential, such as the catalog an earlier `initialize` that
+/// failed loaded with another credential. A load whose request cannot
+/// connect gives up after `gateway_provider.catalog_connect_wait_ms`, as
+/// `fx ask`'s does, so a dead network doesn't hold up the reply for the 20
+/// to 30 seconds its DNS lookup or connect takes to fail
+/// (`CapabilityResolver.refreshWithin`).
 fn resolveSelectedModelCapabilities(
     state: *ServerState,
     provider: model_catalog.Provider,
 ) model_capabilities.ResolveError!model_capabilities.Capabilities {
     var cancel_flag = std.atomic.Value(bool).init(false);
-    return state.capability_resolver.resolveWithin(
+    const input = serverCatalogInput(state, &cancel_flag);
+    if (!state.capability_resolver.holdsCatalogFor(provider, input.access)) {
+        try state.capability_resolver.refreshWithin(state.alloc, provider, input, gateway_provider.catalog_connect_wait_ms);
+    }
+    return state.capability_resolver.resolve(
         state.alloc,
         provider,
-        serverCatalogInput(state, &cancel_flag),
+        input,
         state.selected_model,
         state.cfg.provider_set.select(state.provider).fallbackModelCapabilities(state.selected_model),
-        gateway_provider.catalog_connect_wait_ms,
     );
 }
 
 /// Whether `initialize`'s `--effort`, `--fast` or `ultrafast_mode` check
-/// reads the catalog: each does only for a value other than its default.
+/// reads the catalog: each does only for a value other than its default, and
+/// `ultrafast_mode` only on AI Gateway, since any other provider rejects it
+/// at once (`applyUltrafastOverride`).
 fn startupChecksReadCatalog(state: *const ServerState) bool {
-    if (state.ultrafast_mode or (state.cfg.fast_override orelse false)) return true;
+    if ((state.ultrafast_mode and state.provider == .gateway) or (state.cfg.fast_override orelse false)) return true;
     const raw = state.cfg.effort_override orelse return false;
     const effort = types.ReasoningEffort.parse(raw) orelse return false;
     return !effort.isDefault();
@@ -4100,11 +4129,18 @@ fn serverCatalogInput(state: *const ServerState, cancel_flag: ?*std.atomic.Value
 /// did before it stopped waiting. Bounded as
 /// `resolveSelectedModelCapabilities` says. Replies that list models wait on
 /// the same load through `refreshModelCatalogForOptions`. A libfx core loads
-/// no catalog at start.
-fn awaitFirstCatalogLoad(state: *ServerState) model_capabilities.ResolveError!void {
+/// no catalog at start. `credential`, when set, asks in place of the
+/// server's.
+fn awaitFirstCatalogLoad(state: *ServerState, credential: ?*const credentials.Credential) model_capabilities.ResolveError!void {
     if (!state.initialized or state.cfg.minimalKernel()) return;
     const provider = catalogProviderFor(state, state.provider) orelse return;
-    const input = serverCatalogInput(state, null);
+    var input = serverCatalogInput(state, null);
+    if (credential) |own| input.access = credentials.catalogAccessForCredentialAndAccount(
+        own.source,
+        own.token,
+        own.team_id orelse own.team_slug,
+        own.account_id,
+    );
     // A catalog loaded for another provider or access, such as a saved
     // chat's, does not answer for the server's own.
     if (state.capability_resolver.holdsCatalogFor(provider, input.access)) return;
@@ -4120,18 +4156,12 @@ fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mess
     state.effort = effort;
     if (effort.isDefault()) return true;
 
-    const bundle = state.cfg.provider_set.select(state.provider);
-    const fallback = bundle.fallbackModelCapabilities(state.selected_model);
-    var capabilities: model_capabilities.Capabilities = undefined;
-    if (state.capability_resolver.state == .idle) {
-        // `initialize` does not wait for the catalog's first load, and a
-        // libfx core starts none; explicit effort and fast overrides are the
-        // creation-time consumers that need it.
-        const catalog_provider = catalogProviderFor(state, state.provider) orelse return true;
-        capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
-    } else {
-        capabilities = state.capability_resolver.available(state.selected_model, fallback);
-    }
+    // A libfx core starts no catalog load, and a catalog an earlier
+    // `initialize` loaded can be another provider's or credential's; explicit
+    // effort and fast overrides are the creation-time consumers that need
+    // this one.
+    const catalog_provider = catalogProviderFor(state, state.provider) orelse return true;
+    const capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
     // A failed catalog lookup cannot name the supported set; the turn-time
     // capability check remains the backstop.
     if (state.capability_resolver.state == .failed) return true;
@@ -4227,17 +4257,10 @@ fn applyFastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messag
     state.fast_mode = fast;
     if (!fast) return true;
 
-    const bundle = state.cfg.provider_set.select(state.provider);
-    const fallback = bundle.fallbackModelCapabilities(state.selected_model);
-    var capabilities: model_capabilities.Capabilities = undefined;
-    if (state.capability_resolver.state == .idle) {
-        // Shares the effort override's one-shot catalog resolve: creation is
-        // the only point that can reject before any turn runs.
-        const catalog_provider = catalogProviderFor(state, state.provider) orelse return true;
-        capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
-    } else {
-        capabilities = state.capability_resolver.available(state.selected_model, fallback);
-    }
+    // Shares the effort override's catalog resolve: creation is the only
+    // point that can reject before any turn runs.
+    const catalog_provider = catalogProviderFor(state, state.provider) orelse return true;
+    const capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
     // A failed catalog lookup cannot confirm a fast path; the turn-time
     // capability gate remains the backstop.
     if (state.capability_resolver.state == .failed) return true;

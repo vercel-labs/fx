@@ -494,7 +494,12 @@ fn startV2Session(
     // The new session replaces the active one, so its prompt ends first and
     // the wait below holds no prompt's `session/cancel` or EOF.
     server.cancelAndReapActivePrompt(state);
-    try server.awaitTokenPassForNewSession(state);
+    // The new session runs on the server's provider, so it, and the catalog
+    // request the wait below makes, carry that provider's credential, not
+    // the one a saved chat or a switch to another provider left.
+    var own_credential = try server.newSessionCredential(state);
+    defer if (own_credential) |*credential| credential.deinit(state.alloc);
+    try server.awaitTokenPassForNewSession(state, if (own_credential) |*credential| credential else null);
     const v2 = session_adapter.Session.create(alloc, v2_store, workspace_root, .acp, .{
         .preferences = .{
             .provider = state.provider,
@@ -533,6 +538,7 @@ fn startV2Session(
         .v2 = v2,
         .model = model_copy,
         .provider = state.provider,
+        .credential = if (own_credential) |*credential| credential else null,
         .fast_mode = state.fast_mode,
         .ultrafast_mode = state.ultrafast_mode,
         .effort = state.effort,
