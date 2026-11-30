@@ -5523,6 +5523,13 @@ describe("gateway stream lifecycle", () => {
       // A line break other than LF ends the request's own clause.
       ["indonesian-carriage-return", "Terjemahkan ke bahasa Korea\rThe lockfile is broken again."],
       ["indonesian-line-separator", "Terjemahkan ke bahasa Korea\u2028Why is the lockfile broken again?"],
+      // A closing quote mark after the full stop ends the quoted English sentence.
+      ["indonesian-after-quoted-english", "'The lockfile is broken again.' Terjemahkan ke bahasa Korea."],
+      // A request in another script that quotes far more English than it holds.
+      [
+        "chinese-quoting-long-english",
+        "请把下面的内容翻译成韩语。The lockfile is broken again and the build fails when you run it, so please check what changed in the last commit and tell me why it broke.",
+      ],
     ] as const) {
       const root = createFixtureRoot(`response-language-${label}`);
       const gateway = startGateway(() => fakeGatewayFinalText(translated));
