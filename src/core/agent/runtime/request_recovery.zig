@@ -375,6 +375,16 @@ pub const RequestRecovery = struct {
         return !self.closed and self.record_live;
     }
 
+    /// Whether fx closed this request for a closed window, leaving its turn
+    /// open with a clean record for the next launch to resume
+    /// (`tests/tla/recovery/Resume.tla` Close).
+    pub fn isClosed(self: *RequestRecovery) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.closed;
+    }
+
     /// Reports a failed send. Returns the send the module asks for at once,
     /// which only compaction, a sign-in failure the user already answered, a
     /// blocked reply, and a refusal of the send's effort updates do. Any other kind makes the module wait or ask the user; the caller

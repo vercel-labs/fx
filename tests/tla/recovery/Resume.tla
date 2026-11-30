@@ -407,19 +407,23 @@ NeedFail(p) ==
     /\ faults' = faults + 1
     /\ UNCHANGED <<lock, wall, fate, answered, seen, stranded, up>>
 
-\* A failure no resend can fix, such as a Google account without the plan:
-\* the turn ends at once, with no wait (orchestrator.zig needsUserFailureKind),
-\* and the request is given up. Its turn ends in the log as failed, with the
-\* user's message, and its record goes with it (interruption.zig
+\* A failure that ends the turn with nothing more to send: one no resend can
+\* fix, such as a Google account without the plan or a refused key, which
+\* ends at once with no wait (orchestrator.zig needsUserFailureKind), or a
+\* failure on a host that cannot ask, or the user's choice at a wait that
+\* ends the turn, such as cancelling the out-of-credits card or switching
+\* models. The request is given up. Its turn ends in the log as failed, with
+\* the user's message, and its record goes with it (interruption.zig
 \* persistFailedTurnOnce). Planted defect fail_open: the turn stays open, as
 \* fx before this did, so a later launch reads it as interrupted.
 EndFail(p) ==
-    /\ ps[p].pc = "flight" /\ CanFault
+    /\ \/ ps[p].pc = "flight" /\ CanFault
+       \/ ps[p].pc = "need"
     /\ turn' = IF Bug = "fail_open" THEN turn
                ELSE [turn EXCEPT !.st = "failed", !.rec = NoRec]
     /\ fate' = [fate EXCEPT ![ps[p].req] = "cancel"]
     /\ ps' = [ps EXCEPT ![p] = Idle(ps[p].req)]
-    /\ faults' = faults + 1
+    /\ faults' = IF ps[p].pc = "flight" THEN faults + 1 ELSE faults
     /\ seen' = 0
     /\ UNCHANGED <<lock, wall, answered, stranded, up>>
 

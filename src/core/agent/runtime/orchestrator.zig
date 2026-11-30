@@ -4940,7 +4940,10 @@ fn persistRecoveryCheckpointWithAction(
     const projected = try finalization.persistedExecution(arena, execution);
     const user: types.UserTurn = .{ .text = @constCast(job.prompt), .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id };
     // Every completed piece reaches the session before the next request.
-    if (deps.append_turn_piece) |append| try append(deps.ctx, .{ .user = user, .execution = projected, .saved_execution = finalization.savedExecution(execution), .recovery_record = record });
+    if (deps.append_turn_piece) |append| {
+        try append(deps.ctx, .{ .user = user, .execution = projected, .saved_execution = finalization.savedExecution(execution), .recovery_record = record });
+        finalization.turn_saved = true;
+    }
     const effect = deps.recovery_checkpoint orelse return;
     try effect.set(deps.ctx, .{
         .turn_id = job.turn_id,
@@ -4970,6 +4973,7 @@ fn persistRecoveryCheckpointWithAction(
         .consumed_provider_attempts = consumed_attempts,
         .outstanding_reservation = outstanding_reservation,
     });
+    finalization.turn_saved = true;
     debug_trace.eventf(
         "agent",
         "recovery_checkpoint_set",
@@ -5149,6 +5153,7 @@ const CompactionSource = struct {
             .consumed_provider_attempts = self.consumed_attempts,
             .outstanding_reservation = false,
         });
+        self.finalization.turn_saved = true;
         compactor.traceEvent(self.trace_ctx, .source_checkpointed, "tool_steps={d} source_messages={d}", .{ execution.tool_steps.len, self.current_turn_messages.len });
     }
 };
@@ -6598,6 +6603,31 @@ fn restorePromptAfterTerminalFailure(
     }
 }
 
+/// Whether a turn that a failure ends with nothing else to save ends in the
+/// log as failed, with the user's message: some of it reached the log, and
+/// left open, a later launch would call it interrupted and send it again
+/// (`tests/tla/recovery/Resume.tla` EndFail). A request fx closed for a
+/// closed window keeps its turn open with a clean record for the next
+/// launch to resume (Close).
+fn endsSavedTurnAsFailed(finalization: *const TurnFinalizationGuard, request_closed: bool) bool {
+    return finalization.state == .open and finalization.turn_saved and !request_closed;
+}
+
+/// Whether a failed write, or one another fx now owns, is why the turn
+/// ended, so another write to end it cannot land either.
+fn sessionWriteFailure(err: anyerror) bool {
+    return switch (err) {
+        error.OutOfMemory,
+        error.CheckpointWriteFailed,
+        error.SessionPersistenceUncertain,
+        error.SessionWriterChanged,
+        error.SessionWriterParked,
+        error.SessionCommitFailed,
+        => true,
+        else => false,
+    };
+}
+
 // A cancelled or stall-stopped turn's durable checkpoint dies with it;
 // otherwise the next resume would auto-continue a turn that already stopped and
 // re-spend attempts on it. `why` names the stop in the trace. No-ops when no
@@ -7673,7 +7703,7 @@ fn processQueuedPromptInner(
         } else if (!stop_state.terminal_materializing and
             finalization.state == .open)
         {
-            _ = runtime_finalization.finishExecutionOnlyFailureIfNeeded(
+            const committed = runtime_finalization.finishExecutionOnlyFailureIfNeeded(
                 deps,
                 finalization,
                 arena,
@@ -7687,6 +7717,23 @@ fn processQueuedPromptInner(
                 if (deps.compaction_failure) |out| out.* = null;
                 return secondary_err;
             };
+            if (!committed and !sessionWriteFailure(err) and
+                endsSavedTurnAsFailed(finalization, finalization.request_closed))
+            {
+                // The turn's own error is what the caller reports; a save
+                // that fails here leaves the turn as it was, as before.
+                runtime_interruption.persistFailedTurnOnce(
+                    deps,
+                    finalization,
+                    job,
+                    &interrupted_persisted,
+                    finish_trace.ctx,
+                    within_turn_suffix.items,
+                    &stop_state.terminal_materializing,
+                ) catch |persist_err| {
+                    debug_trace.eventf("agent", "failed_turn_left_open", finish_trace.ctx, "err={s} persist_err={s}", .{ @errorName(err), @errorName(persist_err) });
+                };
+            }
         }
         return err;
     };
@@ -9288,6 +9335,9 @@ fn processQueuedPromptLoop(
         // reports `failed` first.
         defer request_recovery.deinit();
         errdefer request_recovery.endWithError();
+        // The caller ends a turn this step's error leaves; it reads here
+        // whether fx closed the request for a closed window.
+        errdefer finalization.request_closed = request_recovery.isClosed();
         const resumed = recovery_resume;
         recovery_resume = null;
         if (try request_recovery.start(route_fast_mode, resumed) == null) {
@@ -11367,11 +11417,7 @@ fn processQueuedPromptLoop(
                 &stop_state.terminal_materializing,
                 "http_error",
             )) return;
-            // No resend can fix a failure the account must fix, so its turn
-            // ends on disk as failed, with the user's message. Left open, a
-            // later launch would call it interrupted and send it again
-            // (`tests/tla/recovery/Resume.tla` EndFail).
-            if (failure.needs_account_change) {
+            if (endsSavedTurnAsFailed(finalization, request_recovery.isClosed())) {
                 try runtime_interruption.persistFailedTurnOnce(
                     deps,
                     finalization,
