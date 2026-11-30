@@ -162,6 +162,7 @@ const tool_runtime = @import("core/tooling/tool_runtime.zig");
 const web_fetch_runtime = @import("core/tooling/web_fetch_runtime.zig");
 const web_search_runtime = @import("core/tooling/web_search_runtime.zig");
 const worker_runtime = @import("core/agent/worker_runtime.zig");
+const continuation = @import("core/continuation/continuation.zig");
 const question_prompt = @import("core/agent/question_prompt.zig");
 const wait_card = @import("core/agent/wait_card.zig");
 const input_completion_runtime = @import("core/app/input_completion_runtime.zig");
@@ -1113,7 +1114,7 @@ const App = struct {
     pub fn takeUpgradeRelaunchRequest(
         self: *App,
     ) ?auto_upgrade.RelaunchRequest {
-        return self.upgrader.takeRelaunchRequest();
+        return UpgradeAppRuntime.takeRelaunchForExit(self);
     }
 
     /// Native interactive exit. Runs only the work whose effects outlive the
@@ -1794,36 +1795,19 @@ const App = struct {
         SessionAppRuntime.startPendingResume(self, agent);
     }
 
-    /// Queues the turn that resumes a request a previous fx process left
-    /// unfinished. `note` is what the model reads; the transcript shows a
-    /// resume line instead of a user card.
-    pub fn queueResumedRequest(self: *App, agent: *agents.Agent, note: []const u8, resumed: types.RecoveryResume) !bool {
-        // The turn's project instructions, as a prompt the user sends gets
-        // them (`enqueuePromptWithSkillBindings`): this runs in a fresh
-        // process, whose context snapshot is still empty.
-        try AgentAppRuntime.refreshProjectContext(self, agent);
-        var queued = try self.snapshotPrompt(agent, note, &.{}, null, null, 0, false);
-        errdefer releaseUnadmittedPrompt(agent, queued);
-        queued.recovery_resume = resumed;
-        try agent.worker.enqueuePrompt(std.heap.c_allocator, queued);
-        WorkerAppRuntime.syncState(
-            self,
-            agent,
-            app_callbacks.Bindings(App).worker_tool_lifecycle_presenter(agent),
-        );
-        return true;
-    }
-
-    /// Queues the turn that continues one a previous fx process stopped
-    /// between steps for an upgrade's restart. It goes on from `checkpoint`
-    /// as the same turn, so the model reads no note; the transcript shows the
+    /// Queues the turn that continues one a previous fx process stopped: one
+    /// that yielded between steps for an upgrade's restart, or one a crash or
+    /// a close stopped. It goes on from `checkpoint` as the same turn; the
+    /// model reads the resume notice in the checkpoint's steering, if the stop
+    /// left one, and no `<session_resumed>` note. The transcript shows the
     /// resume line instead of a user card. `resumed` lets the recovery module
-    /// ask first after two deaths or a day (`tests/tla/recovery/Resume.tla`).
-    pub fn queueYieldedTurn(
+    /// decide how the first request goes (`tests/tla/recovery/Resume.tla`).
+    pub fn queueContinuedTurn(
         self: *App,
         agent: *agents.Agent,
         checkpoint: *const session_codec.RecoveryCheckpoint,
         resumed: types.RecoveryResume,
+        kind: continuation.Stop,
     ) !void {
         // The same project instructions the turn sent before the restart, so
         // the prompt before each signed thinking block is unchanged. This runs
@@ -1832,7 +1816,7 @@ const App = struct {
         var queued = try self.snapshotPrompt(agent, checkpoint.user.text, &.{}, checkpoint, null, 0, false);
         errdefer releaseUnadmittedPrompt(agent, queued);
         queued.recovery_resume = resumed;
-        queued.continues_yielded_turn = true;
+        queued.continuation = kind;
         try agent.worker.enqueuePrompt(std.heap.c_allocator, queued);
         WorkerAppRuntime.syncState(
             self,
@@ -2775,11 +2759,6 @@ const App = struct {
         return self.model_cache.isFailed();
     }
 
-    /// Whether the loaded model catalog has an entry for `model`.
-    pub fn modelCatalogEntryLoaded(self: *App, model: []const u8) bool {
-        return self.model_cache.metadataForModel(model) != null;
-    }
-
     pub fn modelCacheFailure(self: *App) ?model_catalog.FailureCategory {
         return self.model_cache.downFailure();
     }
@@ -2796,11 +2775,17 @@ const App = struct {
 
     /// The capabilities of `model` under `agent`'s provider.
     pub fn resolvedModelCapabilitiesOf(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.Capabilities {
-        const bundle = self.providerSet().select(provider_runtime.providerOf(self, agent));
-        return model_capabilities.mergeCapabilities(
-            bundle.fallbackModelCapabilities(model),
-            self.model_cache.metadataForModel(model),
+        const provider = provider_runtime.providerOf(self, agent);
+        const bundle = self.providerSet().select(provider);
+        // Loading is read before the entry, so a catalog that lands in between shows as listed, which decides.
+        const loading = self.isModelCacheLoading();
+        var capabilities = model_capabilities.withUltrafastRule(
+            model_capabilities.mergeCapabilities(bundle.fallbackModelCapabilities(model), self.model_cache.metadataForModel(model)),
+            provider,
+            model,
         );
+        capabilities.catalog_loading = loading;
+        return capabilities;
     }
 
     pub fn resolveModelCapabilitiesForRequest(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
@@ -6026,6 +6011,7 @@ test {
     _ = @import("core/rex_rename/rex_rename.zig");
     _ = @import("core/app/personal_shortcut_runtime.zig");
     _ = @import("core/quiesce/quiesce.zig");
+    _ = @import("core/continuation/continuation.zig");
     _ = @import("napi_fetch_state.zig");
     _ = @import("core/config/model_provider.zig");
     _ = @import("core/config/configured_provider.zig");
@@ -6033,6 +6019,7 @@ test {
     _ = @import("gateway/chat_completions_protocol.zig");
     _ = @import("gateway/function_tools.zig");
     _ = @import("core/shared/json_depth.zig");
+    _ = @import("core/shared/net_proxy.zig");
     _ = provider_runtime;
     _ = @import("acp/prompt.zig");
     _ = @import("acp/server.zig");
@@ -9033,6 +9020,123 @@ test "a run of Backspace presses that edited the agent list's search never arms 
     try expectArmedFor(&app, second, "the byte 8 after the run ended with a key");
 }
 
+test "a mouse report, a Kitty key release, or a stray paste end in the agent list keeps the close that the first Delete or Backspace armed" {
+    const alloc = std.testing.allocator;
+    const Case = struct { name: []const u8, bytes: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "an SGR wheel report", .bytes = "\x1b[<64;10;5M" },
+        .{ .name = "an SGR pointer press", .bytes = "\x1b[<0;10;5M" },
+        .{ .name = "an SGR pointer drag", .bytes = "\x1b[<32;11;5M" },
+        .{ .name = "an SGR pointer release", .bytes = "\x1b[<0;11;5m" },
+        .{ .name = "a legacy X10 wheel report", .bytes = "\x1b[M`!!" },
+        .{ .name = "the Kitty release of Delete", .bytes = "\x1b[3;1:3~" },
+        .{ .name = "the Kitty release of Backspace", .bytes = "\x1b[127;1:3u" },
+        .{ .name = "a Kitty release of a letter", .bytes = "\x1b[97;1:3u" },
+        .{ .name = "the Kitty release of an unbound Alt+J", .bytes = "\x1b[106;3:3u" },
+        .{ .name = "a bracketed paste end with no paste", .bytes = "\x1b[201~" },
+    };
+    for ([_][]const u8{ "\x1b[3~", "\x7f" }) |delete| for (cases) |case| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(std.testing.io);
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.instances.agents_menu.deinit(alloc);
+        const runtime = App.AgentsAppRuntime;
+        const first = try addTestChildAgent(&app, "first");
+        _ = try addTestChildAgent(&app, "second");
+
+        try runtime.openMenu(&app);
+        _ = try runtime.moveMenu(&app, 1, 10);
+        try std.testing.expect(app.instances.agents_menu.highlight.agent == first);
+        try sendTerminalKey(&app, delete, 1);
+        try expectArmedFor(&app, first, "the first close key");
+        try sendTerminalBytes(&app, case.bytes);
+        try expectArmedFor(&app, first, case.name);
+        // It is not a key, so the next press is still the second.
+        try sendTerminalKey(&app, delete, 1);
+        try expectArmedFor(&app, null, "the second close key, which closes");
+        try std.testing.expect(runtime.menuActive(&app));
+    };
+}
+
+test "a run of Backspace presses that emptied the agent list's search goes on through a mouse report, a key release, or a stray paste end, and a named key that fx ignores ends it" {
+    const alloc = std.testing.allocator;
+    const backspace = "\x7f";
+    const Case = struct { name: []const u8, bytes: []const u8, ends_run: bool };
+    const cases = [_]Case{
+        .{ .name = "an SGR wheel report", .bytes = "\x1b[<64;10;5M", .ends_run = false },
+        .{ .name = "the Kitty release of Backspace", .bytes = "\x1b[127;1:3u", .ends_run = false },
+        .{ .name = "a bracketed paste end with no paste", .bytes = "\x1b[201~", .ends_run = false },
+        .{ .name = "an unbound Kitty Alt+J", .bytes = "\x1b[106;3u", .ends_run = true },
+        .{ .name = "F12", .bytes = "\x1b[24~", .ends_run = true },
+    };
+    for (cases) |case| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(std.testing.io);
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.instances.agents_menu.deinit(alloc);
+        const runtime = App.AgentsAppRuntime;
+        const first = try addTestChildAgent(&app, "first");
+        _ = try addTestChildAgent(&app, "second");
+        first.name = try alloc.dupe(u8, "reviewer");
+
+        try runtime.openMenu(&app);
+        _ = try runtime.moveMenu(&app, 1, 10);
+        try sendTerminalBytes(&app, "rev");
+        try sendTerminalKey(&app, backspace, 3);
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+        try sendTerminalKey(&app, backspace, 1);
+        try expectArmedFor(&app, null, "a Backspace past the emptied search");
+
+        try sendTerminalBytes(&app, case.bytes);
+        try sendTerminalKey(&app, backspace, 1);
+        // A key between ends the run, so this Backspace arms; anything else
+        // leaves the run going, so it still arms nothing.
+        try expectArmedFor(&app, if (case.ends_run) first else null, case.name);
+    }
+}
+
+test "a named key that fx ignores in the agent list ends the close that the first Delete armed" {
+    const alloc = std.testing.allocator;
+    const delete = "\x1b[3~";
+    const Case = struct { name: []const u8, bytes: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "an unbound Kitty Alt+J", .bytes = "\x1b[106;3u" },
+        .{ .name = "F12", .bytes = "\x1b[24~" },
+    };
+    for (cases) |case| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(std.testing.io);
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.instances.agents_menu.deinit(alloc);
+        const runtime = App.AgentsAppRuntime;
+        const first = try addTestChildAgent(&app, "first");
+        _ = try addTestChildAgent(&app, "second");
+
+        try runtime.openMenu(&app);
+        _ = try runtime.moveMenu(&app, 1, 10);
+        try sendTerminalKey(&app, delete, 1);
+        try expectArmedFor(&app, first, "the first Delete");
+        try sendTerminalBytes(&app, case.bytes);
+        try expectArmedFor(&app, null, case.name);
+        // The person pressed a key between the two, so the next Delete
+        // arms again and closes nothing.
+        try sendTerminalKey(&app, delete, 1);
+        try expectArmedFor(&app, first, "the Delete after it");
+    }
+}
+
 test "a run of forward Delete presses that edited the agent list's search never arms a close either, and Delete after a Backspace run arms as on any list" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -9889,6 +9993,42 @@ test "a /trace report lists the session approvals" {
     const built = try trace_report.build(app);
     defer alloc.free(built.bytes);
     try expectReportListsApproval(built.bytes);
+}
+
+test "a crash report masks the secrets in an always-approved command" {
+    const alloc = std.testing.allocator;
+    const Permission = app_permission_runtime.Runtime(App);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const test_home = try TestHome.install(alloc, home);
+    defer test_home.deinit();
+    var fixture: EndsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const app = &fixture.app;
+    const bearer = "CrashGrantBearer1234567890abcdef";
+    const api_key = "sk-ant-api03-CrashGrantKey1234567890abcdef";
+    const command = "curl -H 'Authorization: Bearer " ++ bearer ++ "' -H 'x-api-key: " ++ api_key ++ "' https://example.com";
+    try Permission.allowForSession(app, &app.main_agent, "shell", command, 0);
+    defer Permission.deinitSessionGrants(app, &app.main_agent);
+
+    const saved = try app.writeCrashReport(error.Unexpected);
+    defer alloc.free(saved.path);
+    const report = try readSavedCrashReport(alloc, saved.path);
+    defer alloc.free(report);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const records = try reportRecords(arena_state.allocator(), report);
+    const grant = try reportRecord(records, "permission_grant");
+    try std.testing.expectEqualStrings(
+        "curl -H 'Authorization: [redacted]' -H 'x-api-key: [redacted]' https://example.com",
+        try crashReportText(grant, "target"),
+    );
+    try std.testing.expect(std.mem.find(u8, report, bearer) == null);
+    try std.testing.expect(std.mem.find(u8, report, api_key) == null);
 }
 
 test "a crash report does not wait on a busy subagent host while the subagent's worker is free" {

@@ -2,6 +2,7 @@ const std = @import("std");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const io_mod = @import("../core/shared/io.zig");
 const host_target = @import("../core/hosts/target.zig");
+const json_depth = @import("../core/shared/json_depth.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -147,11 +148,85 @@ pub fn parseMessage(alloc: Allocator, line: []const u8) !Message {
     return msg;
 }
 
+/// The most arrays and objects one value may nest. std.json.Stringify aborts
+/// past this depth, so every value that came from outside is checked with
+/// `exceedsValueDepth` before it is stringified.
+pub const max_value_depth: usize = json_depth.stringify_max_depth;
+
+/// Whether `value` nests more than `max_value_depth` arrays or objects. The walk
+/// stops at the limit, so a deeper value is never followed past it.
+pub fn exceedsValueDepth(value: std.json.Value) bool {
+    return nestsBeyond(value, max_value_depth);
+}
+
+/// Whether `value` nests more than `levels` further arrays or objects.
+fn nestsBeyond(value: std.json.Value, levels: usize) bool {
+    switch (value) {
+        .array => |array| {
+            if (levels == 0) return true;
+            for (array.items) |item| {
+                if (nestsBeyond(item, levels - 1)) return true;
+            }
+            return false;
+        },
+        .object => |object| {
+            if (levels == 0) return true;
+            for (object.values()) |item| {
+                if (nestsBeyond(item, levels - 1)) return true;
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
+
 fn stringifyValueAlloc(alloc: Allocator, value: std.json.Value) ![]u8 {
+    if (exceedsValueDepth(value)) return error.NestingTooDeep;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try std.json.Stringify.value(value, .{}, &out.writer);
     return try out.toOwnedSlice();
+}
+
+/// The id of a request frame, for the answer to a frame that parseMessage
+/// refused. Null for a frame with no method, or with an id that is not a
+/// string or integer. A string id is allocated in `alloc`; free it with
+/// freeRequestId.
+pub fn requestIdOf(alloc: Allocator, line: []const u8) ?RequestId {
+    // parseMessage has already parsed this frame, so only an allocation
+    // failure can reach the parse error below, and then the answer has no id.
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, line, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const method = parsed.value.object.get("method") orelse return null;
+    if (method != .string or method.string.len == 0) return null;
+    const id = parsed.value.object.get("id") orelse return null;
+    return switch (id) {
+        .integer => |n| .{ .integer = n },
+        .string => |s| .{ .string = alloc.dupe(u8, s) catch return null },
+        else => null,
+    };
+}
+
+/// The method of a frame that parseMessage refused, when the frame is a
+/// notification: it names a method and has no id member. Null for a request,
+/// a response, and a frame whose shape cannot be read. The method is allocated
+/// in `alloc`; free it with `alloc.free`.
+pub fn refusedNotificationMethod(alloc: Allocator, line: []const u8) ?[]u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, line, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    if (parsed.value.object.get("id") != null) return null;
+    const method = parsed.value.object.get("method") orelse return null;
+    if (method != .string or method.string.len == 0) return null;
+    return alloc.dupe(u8, method.string) catch null;
+}
+
+pub fn freeRequestId(alloc: Allocator, id: RequestId) void {
+    switch (id) {
+        .string => |s| alloc.free(s),
+        else => {},
+    }
 }
 
 pub fn freeMessage(alloc: Allocator, msg: *Message) void {
@@ -159,12 +234,7 @@ pub fn freeMessage(alloc: Allocator, msg: *Message) void {
     if (msg.params_raw) |p| alloc.free(p);
     if (msg.result_raw) |p| alloc.free(p);
     if (msg.error_raw) |p| alloc.free(p);
-    if (msg.id) |id| {
-        switch (id) {
-            .string => |s| alloc.free(s),
-            else => {},
-        }
-    }
+    if (msg.id) |id| freeRequestId(alloc, id);
     msg.* = .{};
 }
 
@@ -881,6 +951,111 @@ test "parseMessage extracts params as raw json" {
     try std.testing.expect(std.mem.find(u8, msg.params_raw.?, "version") != null);
 }
 
+fn nestedArraysText(alloc: Allocator, levels: usize) ![]u8 {
+    const text = try alloc.alloc(u8, 2 * levels);
+    @memset(text[0..levels], '[');
+    @memset(text[levels..], ']');
+    return text;
+}
+
+fn nestedObjectsText(alloc: Allocator, levels: usize) ![]u8 {
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(alloc);
+    for (0..levels) |_| try text.appendSlice(alloc, "{\"a\":");
+    try text.append(alloc, '1');
+    for (0..levels) |_| try text.append(alloc, '}');
+    return text.toOwnedSlice(alloc);
+}
+
+test "parseMessage keeps params nested 256 levels deep, as arrays and as objects" {
+    const alloc = std.testing.allocator;
+    const arrays = try nestedArraysText(alloc, 256);
+    defer alloc.free(arrays);
+    const frame = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{s}}}", .{arrays});
+    defer alloc.free(frame);
+    var msg = try parseMessage(alloc, frame);
+    defer freeMessage(alloc, &msg);
+    try std.testing.expectEqualStrings(arrays, msg.params_raw.?);
+
+    const objects = try nestedObjectsText(alloc, 256);
+    defer alloc.free(objects);
+    const object_frame = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{s}}}", .{objects});
+    defer alloc.free(object_frame);
+    var object_msg = try parseMessage(alloc, object_frame);
+    defer freeMessage(alloc, &object_msg);
+    try std.testing.expectEqualStrings(objects, object_msg.params_raw.?);
+}
+
+test "parseMessage refuses params nested 257 levels deep, as arrays and as objects" {
+    const alloc = std.testing.allocator;
+    const arrays = try nestedArraysText(alloc, 257);
+    defer alloc.free(arrays);
+    const frame = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{s}}}", .{arrays});
+    defer alloc.free(frame);
+    try std.testing.expectError(error.NestingTooDeep, parseMessage(alloc, frame));
+
+    const objects = try nestedObjectsText(alloc, 257);
+    defer alloc.free(objects);
+    const object_frame = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{s}}}", .{objects});
+    defer alloc.free(object_frame);
+    try std.testing.expectError(error.NestingTooDeep, parseMessage(alloc, object_frame));
+}
+
+test "parseMessage refuses a result nested 257 levels deep" {
+    const alloc = std.testing.allocator;
+    const arrays = try nestedArraysText(alloc, 257);
+    defer alloc.free(arrays);
+    const frame = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{s}}}", .{arrays});
+    defer alloc.free(frame);
+    try std.testing.expectError(error.NestingTooDeep, parseMessage(alloc, frame));
+}
+
+test "parseMessage counts an error object as one level, so its data nests 255 levels deep at most" {
+    const alloc = std.testing.allocator;
+    const at_limit = try nestedArraysText(alloc, 255);
+    defer alloc.free(at_limit);
+    const kept = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{{\"code\":-1,\"message\":\"x\",\"data\":{s}}}}}", .{at_limit});
+    defer alloc.free(kept);
+    var msg = try parseMessage(alloc, kept);
+    defer freeMessage(alloc, &msg);
+    try std.testing.expect(msg.error_raw != null);
+
+    const above = try nestedArraysText(alloc, 256);
+    defer alloc.free(above);
+    const refused = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{{\"code\":-1,\"message\":\"x\",\"data\":{s}}}}}", .{above});
+    defer alloc.free(refused);
+    try std.testing.expectError(error.NestingTooDeep, parseMessage(alloc, refused));
+}
+
+test "refusedNotificationMethod names a notification and no other frame" {
+    const alloc = std.testing.allocator;
+    const params = try nestedArraysText(alloc, 300);
+    defer alloc.free(params);
+    const notification = try alloc.print("{{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{s}}}", .{params});
+    defer alloc.free(notification);
+    const method = refusedNotificationMethod(alloc, notification).?;
+    defer alloc.free(method);
+    try std.testing.expectEqualStrings("session/cancel", method);
+
+    const request = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/cancel\",\"params\":{s}}}", .{params});
+    defer alloc.free(request);
+    try std.testing.expect(refusedNotificationMethod(alloc, request) == null);
+    try std.testing.expect(refusedNotificationMethod(alloc, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"x\"}") == null);
+    try std.testing.expect(refusedNotificationMethod(alloc, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":[[[]]]}") == null);
+    try std.testing.expect(refusedNotificationMethod(alloc, "not json") == null);
+}
+
+test "requestIdOf reads the id of a request and of no other frame" {
+    const alloc = std.testing.allocator;
+    const request = requestIdOf(alloc, "{\"jsonrpc\":\"2.0\",\"id\":\"req-7\",\"method\":\"initialize\",\"params\":[[[]]]}").?;
+    defer freeRequestId(alloc, request);
+    try std.testing.expectEqualStrings("req-7", request.string);
+    try std.testing.expectEqual(@as(i64, 3), requestIdOf(alloc, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"x\"}").?.integer);
+    try std.testing.expect(requestIdOf(alloc, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}") == null);
+    try std.testing.expect(requestIdOf(alloc, "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\"}") == null);
+    try std.testing.expect(requestIdOf(alloc, "not json") == null);
+}
+
 test "parseMessage handles null id" {
     const alloc = std.testing.allocator;
     var msg = try parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"test\"}");
@@ -1080,6 +1255,7 @@ fn expectFuzzFrame(alloc: Allocator, smith: *std.testing.Smith) !void {
         defer freeMessage(alloc, &message);
         if (kind <= 1) try std.testing.expectEqualStrings(text.written(), message.method);
         if (kind >= 2) try std.testing.expect(message.isResponse());
+        if (requestIdOf(alloc, frame[0 .. frame.len - 1])) |read_id| freeRequestId(alloc, read_id);
     }
 }
 

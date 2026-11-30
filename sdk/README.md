@@ -76,7 +76,7 @@ A turn's result says how it ended:
 const { stopReason, usage, error } = await turn.result;
 ```
 
-`stopReason` is `end_turn`, `max_output_tokens`, `max_model_turns`, `refused` or `cancelled`. It's `error` when the turn failed, with the reason in `error`, and `unknown` when the process running it stopped before recording how it ended.
+`stopReason` is `end_turn`, `max_output_tokens`, `max_model_turns`, `refused` or `cancelled`. It's `error` when the turn failed, with the reason in `error`, and `unknown` when the process running it stopped before recording how it ended. A turn that stops at its step limit ends with `max_model_turns`. Earlier versions of libfx reported it as `refused`, so code that checks for `refused` to catch a step limit should check for `max_model_turns` too.
 
 ### Streaming to a browser
 

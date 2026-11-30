@@ -1147,16 +1147,18 @@ pub fn appendOnceFileMutationExecutionGrants(
     file_auth: file_mutation_contract.FileExecutionAuthorization,
     shell_epoch: u64,
 ) !void {
-    const once_grants: []const PermissionGrant = if (file_auth.read_disclosure_required and
+    // Prefer exact recorded approved_once_grants first (defense-in-depth so a
+    // .once execution never falls through to a wider directory grant_offer).
+    const once_grants: []const PermissionGrant = if (file_auth.approved_once_grants.len > 0)
+        file_auth.approved_once_grants
+    else if (file_auth.read_disclosure_required and
         file_auth.approval_intent == .equality_disclosure)
-    blk: {
-        if (file_auth.approved_once_grants.len > 0) break :blk file_auth.approved_once_grants;
-        break :blk try tooling_tool_admission.exactTargetReadGrants(
+        try tooling_tool_admission.exactTargetReadGrants(
             arena,
             file_auth.policy_targets,
             shell_epoch,
-        );
-    } else if (file_auth.grant_offer) |offer|
+        )
+    else if (file_auth.grant_offer) |offer|
         offer.grants
     else
         return;
@@ -1405,4 +1407,42 @@ test "turn file mutation denial state is local and does not retain approvals" {
     try std.testing.expect(root_denials.preservedOutcome(action_b) == null);
     try std.testing.expect(child_denials.preservedOutcome(action_a) == null);
     try std.testing.expect(child_denials.preservedOutcome(action_b) != null);
+}
+
+test "FXC-2336_U2: an equality-disclosure once with no recorded grants falls back to exact read grants" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const target_path = "/workspace/secret.txt";
+    const items = [_]file_mutation_contract.EvaluatedPermissionTarget{.{
+        .kind = .target,
+        .disposition = .target_entry,
+        .path_end = target_path.len,
+        .expected_identity = null,
+        .rule = .none,
+        .session_grant_allowed = false,
+    }};
+    // The fallback reads only the policy targets and the approval fields, never the input.
+    const file_auth: file_mutation_contract.FileExecutionAuthorization = .{
+        .input = undefined,
+        .policy_targets = .{
+            .canonical_target_path = target_path,
+            .anchor = .{
+                .scope = .workspace,
+                .path_end = "/workspace".len,
+                .identity = .{ .device = 0, .inode = 0, .kind = .directory },
+                .relative_components = &.{},
+            },
+            .traversal_directories = &.{},
+            .items = &items,
+            .prompt_required = true,
+        },
+        .read_disclosure_required = true,
+        .approval_intent = .equality_disclosure,
+    };
+    var grants: std.ArrayList(PermissionGrant) = .empty;
+    try appendOnceFileMutationExecutionGrants(arena_state.allocator(), &grants, file_auth, 7);
+    try std.testing.expectEqual(@as(usize, 1), grants.items.len);
+    try std.testing.expectEqualStrings("read", grants.items[0].tool_name);
+    try std.testing.expectEqualStrings(target_path, grants.items[0].target_path);
+    try std.testing.expectEqual(@as(u64, 7), grants.items[0].shell_epoch);
 }
