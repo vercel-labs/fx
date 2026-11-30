@@ -630,11 +630,40 @@ test "native clipboard copy keeps its deadline while signals interrupt the wait 
 
 test "native clipboard copy writes a large text in full to a helper that reads it" {
     const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const out_path = try std.Io.Dir.path.join(alloc, &.{ root, "copied.bin" });
+    defer alloc.free(out_path);
+    const text = try alloc.alloc(u8, one_mebibyte_bytes);
+    defer alloc.free(text);
+    for (text, 0..) |*byte, index| byte.* = @intCast(index % 251);
+
+    try runClipboardCopy(&.{ "sh", "-c", "cat > \"$1\"", "sh", out_path }, testReadDeadline(5000), text);
+
+    const copied = try tmp.dir.readFileAlloc(io, "copied.bin", alloc, .limited(one_mebibyte_bytes + 1));
+    defer alloc.free(copied);
+    try std.testing.expectEqualSlices(u8, text, copied);
+}
+
+test "native clipboard copy fails at once when the helper exits without reading" {
+    const alloc = std.testing.allocator;
     const text = try alloc.alloc(u8, one_mebibyte_bytes);
     defer alloc.free(text);
     @memset(text, 'x');
 
-    try runClipboardCopy(&.{ "sh", "-c", "cat > /dev/null" }, testReadDeadline(5000), text);
+    const started_ms = io_mod.milliTimestamp();
+    try std.testing.expectError(
+        error.CopyFailed,
+        runClipboardCopy(&.{ "sh", "-c", "exit 0" }, testReadDeadline(5000), text),
+    );
+    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    std.testing.expect(elapsed_ms < 2000) catch |err| {
+        std.debug.print("the copy took {d} ms after the helper exited\n", .{elapsed_ms});
+        return err;
+    };
 }
 
 test "native clipboard copy delivers a large text in order to a helper that reads slowly" {
