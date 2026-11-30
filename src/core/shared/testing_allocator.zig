@@ -161,3 +161,100 @@ test "ReleaseScan counts the blocks given back that still hold the needle" {
     try std.testing.expectEqual(@as(usize, 4), scan.released);
     try std.testing.expectEqual(@as(usize, 2), scan.holding);
 }
+
+/// A turn's arena for a tool call's test. Like the agent loop's, it frees
+/// nothing until `deinit`; it also counts the bytes it is asked for, so a test
+/// can check that a call left only its result there. Use it from one thread.
+pub const TurnArena = struct {
+    arena: std.heap.ArenaAllocator,
+    requested_bytes: usize = 0,
+
+    pub fn init() TurnArena {
+        return .{ .arena = .init(std.testing.allocator) };
+    }
+
+    pub fn deinit(self: *TurnArena) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    pub fn allocator(self: *TurnArena) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = turnAlloc,
+            .resize = turnResize,
+            .remap = turnRemap,
+            .free = turnFree,
+        } };
+    }
+
+    fn turnAlloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *TurnArena = @ptrCast(@alignCast(ctx));
+        self.requested_bytes += len;
+        return self.arena.allocator().rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn turnResize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *TurnArena = @ptrCast(@alignCast(ctx));
+        if (!self.arena.allocator().rawResize(memory, alignment, new_len, ret_addr)) return false;
+        self.requested_bytes += new_len -| memory.len;
+        return true;
+    }
+
+    fn turnRemap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *TurnArena = @ptrCast(@alignCast(ctx));
+        const moved = self.arena.allocator().rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        self.requested_bytes += new_len -| memory.len;
+        return moved;
+    }
+
+    fn turnFree(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *TurnArena = @ptrCast(@alignCast(ctx));
+        self.arena.allocator().rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "a turn arena counts what it is asked for and keeps it until deinit" {
+    var turn: TurnArena = .init();
+    defer turn.deinit();
+    const turn_alloc = turn.allocator();
+    const first = try turn_alloc.alloc(u8, 100);
+    turn_alloc.free(first);
+    _ = try turn_alloc.alloc(u8, 28);
+    try std.testing.expectEqual(@as(usize, 128), turn.requested_bytes);
+}
+
+/// `std.testing.allocator` that counts the bytes it gives out, so a test can
+/// see that a call used it, as its `ctx.scratch_allocator`, and still frees
+/// everything. Use it from one thread.
+pub const Counting = struct {
+    requested_bytes: usize = 0,
+
+    pub fn allocator(self: *Counting) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = countAlloc,
+            .resize = countResize,
+            .remap = countRemap,
+            .free = free,
+        } };
+    }
+
+    fn countAlloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        self.requested_bytes += len;
+        return std.testing.allocator.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn countResize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        if (!std.testing.allocator.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        self.requested_bytes += new_len -| memory.len;
+        return true;
+    }
+
+    fn countRemap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        const moved = std.testing.allocator.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        self.requested_bytes += new_len -| memory.len;
+        return moved;
+    }
+};

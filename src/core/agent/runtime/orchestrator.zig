@@ -14321,7 +14321,7 @@ fn processQueuedPromptLoop(
                 // A wait has no result to name whom it waited for, so the turn
                 // keeps the names its row showed (D102).
                 const cancelled_wait: ?types.CancelledWaitPresentation = if (!execution_is_command and
-                    try tooling_presentation.subagentRoster(arena, identity_call) == .working)
+                    try tooling_presentation.subagentRoster(identity_call) == .working)
                     .{ .waited_for = tool_display_target }
                 else
                     null;
