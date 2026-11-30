@@ -1389,6 +1389,22 @@ describe.each(OTHER_PROTOCOLS)("custom connection on $protocol", ({ protocol, fa
     } finally { f.close(); }
   }, 25000);
 
+  test("timeouts: a first response that never comes names the connection and its setting", async () => {
+    const f = protocolFixture(() => neverAnswers());
+    try {
+      connection(f).timeouts = { first_response_ms: 500 };
+      f.save();
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: { ...f.env, FX_TEST_RECOVERY_RETRY_BUDGET_MS: "3000" }, timeoutMs: 15000 });
+      expect(result.code).toBe(1);
+      const named = "local did not send a first response within 500 ms; raise timeouts.first_response_ms for this connection in settings";
+      // The retry wait is jittered, so the attempt count varies; the text is what is pinned.
+      const message: string = JSON.parse(result.stdout).recovery.message;
+      expect(message).toMatch(/^⚠ Network interrupted · .+ · stopped after \d+ attempts$/);
+      expect(message).toContain(` · ${named} · `);
+      expect(result.stderr).toContain(named);
+    } finally { f.close(); }
+  }, 25000);
+
   test("title and models: the title model names a saved session, and the server's model list joins the declared models", async () => {
     const f = protocolFixture(
       body => body.model === "title-model" ? fake.completion(body.model, "Renderer Loop Refactor") : fake.completion(body.model),

@@ -33,6 +33,8 @@ tests/
 │   └── render-lab/        rendering evidence tool
 ├── evals/                 model-backed evals, run only on request
 ├── fixtures/
+│   ├── response-language/ requests.json: the English and other-language requests that the
+│   │                      response language driver runs through fx ask
 │   └── v1-sessions/       sessions the v0.0.14 release saved, which the converter's tests copy;
 │                          generate.ts rebuilds them and manifest.json lists them
 ├── fuzz/
@@ -94,7 +96,7 @@ Every TLA+ spec, its TLC checker, the Bun drivers that walk code along a spec, a
 - When a change alters behavior that a spec models, update the spec in the same change and run its checker. CI runs the `sdk/`, `mcp/`, `mcp_host/`, `managed_execution/`, `transcript_window/`, `subagent/`, and `acp/` models, the session-write and live sessions models in `session/`, and their drivers on `main` and on pull requests that change the code they cover (`scripts/detect-ci-need.sh`), the `mcp_call/` model on `main` and on pull requests labeled `ci:tla-mcp-call`, the `recovery/`, `agent_runtime/`, `compaction_progress/`, `acp_eof/`, `web_fetch_dns/`, `terminal_hangup/`, `cli_hangup/`, and `tui_close/` models and their drivers on every pull request (`tui_close/` runs its `design-a`, `design-b`, `mutant-a-early-uninstall`, and `mutant-a-minimal-handler` configs, and its driver drives fx in tmux), the `TerminalLifecycle` design config of `terminal/` on every pull request (it has one terminal; `TerminalLifecycle-full` with two, the `ShellSnapshot` config and the planted mutants stay local), the `session_title/` model, without its driver, and the `hooks/` model, which has no driver, on every pull request; run the others yourself.
 - A new model, checker, or driver gets a row in `tests/tla/README.md`.
 - CI runs the `configured_provider/` model and its drivers only on pull requests labeled `ci:tla-configured-provider` and on a dispatch of `tla-configured-provider.yml`.
-- CI runs the `mods/` model and its driver on `main`, on pull requests labeled `ci:tla-mods`, and on a dispatch of `tla-mods.yml`.
+- CI runs the `mods/` models (`ModStore.tla`, `ModUse.tla`, and `ModServe.tla`) and all three driver walks (`mods-walk`, `use-walk`, and `serve-walk`) on `main`, on pull requests labeled `ci:tla-mods`, and on a dispatch of `tla-mods.yml`.
 
 ## Cite tests and specs from `src/`
 

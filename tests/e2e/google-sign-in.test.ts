@@ -11,6 +11,15 @@ import {
   REPO_ROOT,
   runFx,
 } from "../evals/eval-helpers";
+import {
+  functionCallReply,
+  isPermissionReviewRequest,
+  pendingCallSteps,
+  SKIP_THOUGHT_STEP,
+  textReply,
+  unsignedFunctionCallError,
+  unsignedFunctionCallResponse,
+} from "./gemini-review-fake";
 import { startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
 
 const HAS_TMUX = tmuxAvailable();
@@ -531,10 +540,8 @@ tmuxTest(
     await session.waitForComposer(TIMEOUT);
 
     await session.sendText("/provider");
-    await session.waitForPane(
-      (pane) => pane.includes("google · Google (AI Pro or Ultra plan, or Gemini API key)"),
-      TIMEOUT,
-    );
+    const providerList = await session.waitForPane((pane) => /^\s*google\s*$/m.test(pane), TIMEOUT);
+    expect(providerList).not.toContain("Gemini API key");
     await session.sendKeys("Down");
     await session.sendKeys("Down");
     await session.sendKeys("Down");
@@ -677,6 +684,92 @@ test("fx ask on Google plan route shows daily-limit CLI hints with fx login goog
   expect(combined).toContain("Or use a Gemini API key: fx login google --api-key.");
   expect(combined).not.toContain("one.google.com");
   expect(combined.toLowerCase()).not.toContain("upgrade");
+}, TIMEOUT);
+
+test("auto-mode safety review on the Google plan route asks gemini-4-hydrogen with the skip thought step", async () => {
+  const home = createIsolatedTestHome("fx-google-plan-review-");
+  cleanups.push(() => cleanupIsolatedTestHome(home));
+  const google = startFakeGoogleOAuth({ email: "review@example.com", sub: "sub-review-1" });
+  cleanups.push(() => google.stop());
+
+  const unsignedCalls: string[] = [];
+  const reviews: Array<{ path: string; authorization: string | null; body: any }> = [];
+  let turn = 0;
+  const geminiServer = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (request.method === "GET") {
+        return Response.json({
+          models: [{ name: "models/gemini-4-hydrogen", supportedGenerationMethods: ["generateContent"], thinking: true }],
+        });
+      }
+      const body = await request.json();
+      const unsigned = unsignedFunctionCallError(body);
+      if (unsigned) {
+        unsignedCalls.push(unsigned);
+        return unsignedFunctionCallResponse(unsigned);
+      }
+      if (isPermissionReviewRequest(body)) {
+        reviews.push({ path, authorization: request.headers.get("authorization"), body });
+        return functionCallReply({
+          model: body.model,
+          id: "int_plan_review_1",
+          callId: "call_plan_decision_1",
+          name: "permission_decision",
+          args: { decision: "clear", rationale: "The user asked for this file." },
+        });
+      }
+      if (typeof body.system_instruction === "string" && body.system_instruction.includes("Generate a short title")) {
+        return textReply(body.model, "int_plan_title", "Plan review");
+      }
+      turn += 1;
+      if (turn === 1) {
+        return functionCallReply({
+          model: body.model,
+          id: "int_plan_turn_1",
+          callId: "call_plan_shell_1",
+          name: "shell",
+          args: { action: "run", command: "sh -c 'echo plan-reviewed > proof.txt'" },
+          signature: "sig-plan-turn",
+        });
+      }
+      return textReply(body.model, "int_plan_turn_2", "The plan review cleared the command.");
+    },
+  });
+  cleanups.push(() => geminiServer.stop(true));
+
+  const login = spawnFxLoginGoogle({ HOME: home, ...google.env });
+  expect((await fetch(await login.urlPromise, { redirect: "follow" })).status).toBe(200);
+  expect((await login.closePromise).code).toBe(0);
+
+  const result = await runFx(
+    ["ask", "--provider", "google", "--permission-mode", "auto", "--no-save", "Create proof.txt"],
+    {
+      cwd: home,
+      env: {
+        HOME: home,
+        FX_TEST_GEMINI_BASE_URL: `http://127.0.0.1:${geminiServer.port}`,
+        ...google.env,
+      },
+      timeoutMs: TIMEOUT,
+    },
+  );
+
+  expect(unsignedCalls).toEqual([]);
+  expect(result.code).toBe(0);
+  expect(result.stdout).toContain("The plan review cleared the command.");
+  expect(readFileSync(join(home, "proof.txt"), "utf8").trim()).toBe("plan-reviewed");
+
+  expect(reviews).toHaveLength(1);
+  const review = reviews[0]!;
+  expect(review.path).toBe("/v1beta/interactions:createPerUserQuota");
+  expect(review.authorization?.startsWith("Bearer ")).toBe(true);
+  expect(review.body.model).toBe("gemini-4-hydrogen");
+  const { before, call } = pendingCallSteps(review.body);
+  expect(before).toEqual(SKIP_THOUGHT_STEP);
+  expect(call?.name).toBe("shell");
 }, TIMEOUT);
 
 tmuxTest(

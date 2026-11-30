@@ -1,13 +1,13 @@
 {
   "libfx": {
-    "packed": 4136000,
+    "packed": 4148000,
     "unpacked": 11592736
   },
   "fx-core.wasm": {
     "bytes": 2507736
   },
   "fx-term.wasm": {
-    "bytes": 4592000
+    "bytes": 4598000
   },
   "engine.js": {
     "gzip": 34600

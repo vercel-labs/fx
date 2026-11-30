@@ -458,11 +458,6 @@ const naming_arguments = [_]NamingArgument{
     .{ .tool = "read_file", .kind = .read, .field = "path" },
     .{ .tool = "grep_files", .kind = .search, .field = "pattern" },
     .{ .tool = "glob_files", .kind = .search, .field = "pattern" },
-    // fx's own web search, and the provider tools a row counts as one
-    // (`isWebSearchName` in src/ui/transcript/tool_group_projection.zig).
-    .{ .tool = "web_search", .kind = .search, .field = "query" },
-    .{ .tool = "web_search_preview", .kind = .search, .field = "query" },
-    .{ .tool = "google_search", .kind = .search, .field = "query" },
     .{ .tool = "shell", .kind = .run, .field = "command" },
     .{ .tool = "web_fetch", .kind = .fetch, .field = "url" },
     .{ .tool = "edit_file", .kind = .edit, .field = "path" },
@@ -501,11 +496,12 @@ fn namedCall(tool: []const u8, args: std.json.ObjectMap) ?types.OpenedRecord {
     return withTarget(naming.kind, tool_args.optionalStringArg(args, naming.field) orelse return null);
 }
 
-/// The argument that names a saved call of `tool`. A provider's own web
-/// search, such as AI Gateway's `exa_search`, is named by its query, as the
-/// search's own row is (`tool_presentation.isProviderSearchAlias`).
+/// The argument that names a saved call of `tool`. A web search, fx's own or
+/// a provider's, such as AI Gateway's `exa_search`, is named by its query, as
+/// the search's own row is (`tool_presentation.isWebSearchName` and
+/// `isProviderSearchAlias`).
 fn namingArgument(tool: []const u8) ?NamingArgument {
-    if (tool_presentation.isProviderSearchAlias(tool)) return .{ .tool = tool, .kind = .search, .field = "query" };
+    if (tool_presentation.isWebSearchName(tool) or tool_presentation.isProviderSearchAlias(tool)) return .{ .tool = tool, .kind = .search, .field = "query" };
     for (naming_arguments) |naming| if (std.mem.eql(u8, tool, naming.tool)) return naming;
     return null;
 }

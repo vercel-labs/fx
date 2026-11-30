@@ -114,6 +114,9 @@ for (const gatewayChatUrl of [
   "https://[redacted]@example.com/chat",
   "https://example.com/chat",
   "file:///tmp/socket",
+  "http://localhost/chat",
+  "http://127.0.0.1/chat",
+  "http://[::1]/chat",
 ]) {
   await assert.rejects(
     createFxEngine({ backend: "native", nativeAddon: realNativeAddon, apiKey: "loader-key", gatewayChatUrl }),

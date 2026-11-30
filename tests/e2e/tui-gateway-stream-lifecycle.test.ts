@@ -19,6 +19,7 @@ import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
+import { bearer, rotateFxLogin, signInFxLoginToTeam, startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { FX_BIN, fxChildEnv, REPO_ROOT } from "../evals/eval-helpers";
 import { closePanel, waitForPanel } from "./info-panel";
 import {
@@ -2798,7 +2799,21 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const paragraphFrame = grids.findIndex((grid) => grid.includes(renderedSentence));
       const toolFrame = grids.findIndex((grid) => grid.includes(toolMarker));
 
-      expect(prefixLengths).toEqual([renderedSentence.length]);
+      for (const grid of grids) {
+        expect(grid).not.toContain("**");
+        const prefixRow = grid
+          .split("\n")
+          .find((row) => row.startsWith("|  PACING_STREAM_SENTENCE"));
+        if (prefixRow) {
+          const visiblePrefix = prefixRow.slice(3).replace(/\|$/, "").trimEnd();
+          expect(renderedSentence.startsWith(visiblePrefix)).toBe(true);
+        }
+      }
+      expect(prefixLengths.length).toBeGreaterThan(0);
+      for (let index = 1; index < prefixLengths.length; index += 1) {
+        expect(prefixLengths[index]!).toBeGreaterThan(prefixLengths[index - 1]!);
+      }
+      expect(prefixLengths.at(-1)).toBe(renderedSentence.length);
       expect(paragraphFrame).toBeGreaterThanOrEqual(0);
       expect(toolFrame).toBeGreaterThanOrEqual(0);
       expect(paragraphFrame).toBeLessThan(toolFrame);
@@ -10538,6 +10553,162 @@ test.skipIf(!tmuxAvailable())("a ping slower than 15 seconds that reads the entr
   session = null;
   expect(readFileSync(stderr, "utf8")).toBe("");
 }, 120_000);
+
+type LoginPing = { token: string; status: number };
+
+// A Claude session on an fx login, warmed every 1.8 seconds. The gateway
+// answers the agent's requests, and `refusePing(token, home)` decides which
+// pings it refuses, as a gateway does with an access token a login replaced.
+async function startFxLoginWarmingSession(
+  name: string,
+  issue: (count: number) => string,
+  refusePing: (token: string, home: string) => Response | null,
+) {
+  root = realpathSync(mkdtempSync(join(tmpdir(), `fx-cache-warming-${name}-`)));
+  const home = join(root, "home"), workspace = join(root, "workspace");
+  const trace = join(root, "trace.log"), stderr = join(root, "stderr.log");
+  mkdirSync(join(home, ".fx"), { recursive: true }); mkdirSync(workspace);
+  writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model: WARM_MODEL, auto_upgrade: false }));
+  const issuer = startFakeIssuer({ refresh: issue });
+  writeFxLogin(home, issuer.issuerUrl, "launch-token");
+  const pings: LoginPing[] = [];
+  const host = startDynamicFakeGateway((body) => {
+    const ping = JSON.parse(body).maxOutputTokens === 1;
+    if (ping) {
+      // The gateway records each request before it answers.
+      const token = bearer(host.requests.at(-1)!.headers);
+      const refused = refusePing(token, home);
+      pings.push({ token, status: refused?.status ?? 200 });
+      if (refused) return refused;
+    }
+    return fakeGatewaySse([
+      ...(ping ? [] : [{ type: "text-delta", id: "answer_1", delta: "WARM_REPLY_DONE" }]),
+      {
+        type: "finish",
+        finishReason: ping ? { unified: "length", raw: "max_tokens" } : { unified: "stop", raw: "stop" },
+        usage: {
+          inputTokens: { total: 9_000, noCache: 0, cacheRead: ping ? PING_CACHE_READ : 1_000, cacheWrite: ping ? 0 : 8_000 },
+          outputTokens: { total: 1 },
+        },
+      },
+    ]);
+  }, {
+    models: [{
+      id: WARM_MODEL,
+      type: "language",
+      tags: ["explicit-caching", "reasoning", "tool-use"],
+      context_window: 1_000_000,
+      max_tokens: 64_000,
+      reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
+    }],
+    classifierDecision: "clear",
+  });
+  gateway = host;
+  session = await TmuxSession.create({
+    cwd: workspace, width: 120, height: 40, stderrPath: stderr, isolated: true, remainOnExit: true,
+    env: {
+      HOME: home, TMPDIR: root, FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1", FX_TEST_SKIP_ONBOARDING: "1",
+      FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: WARM_MODEL, FX_PERMISSION_MODE: "full-access",
+      FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl, FX_E2E_GATEWAY_CHAT_URL: host.chatUrl,
+      FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl, FX_OAUTH_CLIENT_ID: "test-client", FX_NO_OPEN_BROWSER: "1",
+      FX_TEST_CACHE_WARMING_TTL_MS: String(WARM_TTL_MS),
+      FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "cache_warming,agent,auth,gateway",
+    },
+  });
+  await session.waitForComposer();
+  return { issuer, trace, stderr, pings };
+}
+
+// The warmer copies the access token when a request arms it. Another fx can
+// renew the shared login meanwhile, and the gateway then refuses the copied
+// token: the ping takes the renewed login and is sent once more.
+test.skipIf(!tmuxAvailable())("a ping refused for a login another fx renewed is sent again with the renewed login and keeps warming", async () => {
+  const { issuer, trace, stderr, pings } = await startFxLoginWarmingSession("renewed-login", () => "unexpected-refresh", (token, home) => {
+    if (token !== "launch-token") return null;
+    rotateFxLogin(home, "rotated-token");
+    return unauthorized();
+  });
+  try {
+    await session!.sendText("warm this up");
+    await session!.waitForText("WARM_REPLY_DONE", TIMEOUT);
+    await waitForCondition(
+      () => pings.length >= 3 || readFileSync(trace, "utf8").includes("event=stopped"),
+      "three pings or a stop",
+      WARM_TTL_MS * 6,
+    );
+    expect(readFileSync(trace, "utf8")).not.toMatch(/event=stopped reason=failed/);
+    expect(pings.slice(0, 3)).toEqual([
+      { token: "launch-token", status: 401 },
+      { token: "rotated-token", status: 200 },
+      { token: "rotated-token", status: 200 },
+    ]);
+    // The login another fx stored was enough: nothing was refreshed.
+    expect(issuer.refreshes).toHaveLength(0);
+    await session!.sendText("/quit");
+    await waitForCondition(() => session!.paneStatus().dead, "fx exit");
+    expect(session!.paneStatus().status).toBe(0);
+    session = null;
+    expect(readFileSync(stderr, "utf8")).toBe("");
+  } finally {
+    issuer.stop();
+  }
+}, 60_000);
+
+// A ping only reads the login every fx shares and never renews it: only the
+// main turn does. When the store still holds the refused token, as for a login
+// that expired with no fx to renew it, warming stops and the next prompt
+// renews the login.
+test.skipIf(!tmuxAvailable())("a ping refused for a login no fx renewed stops warming without refreshing it", async () => {
+  const { issuer, trace, stderr, pings } = await startFxLoginWarmingSession(
+    "expired-login",
+    () => "unexpected-refresh",
+    (token) => token === "launch-token" ? unauthorized() : null,
+  );
+  try {
+    await session!.sendText("warm this up");
+    await session!.waitForText("WARM_REPLY_DONE", TIMEOUT);
+    await waitForCondition(() => readFileSync(trace, "utf8").includes("event=stopped"), "warming stops", WARM_TTL_MS * 6);
+    const log = readFileSync(trace, "utf8");
+    expect(log).toMatch(/event=credential_not_renewed reason=no_stored_replacement/);
+    expect(log).toMatch(/event=stopped reason=failed/);
+    expect(pings).toEqual([{ token: "launch-token", status: 401 }]);
+    expect(issuer.refreshes).toHaveLength(0);
+    await session!.sendText("/quit");
+    await waitForCondition(() => session!.paneStatus().dead, "fx exit");
+    expect(session!.paneStatus().status).toBe(0);
+    session = null;
+    expect(readFileSync(stderr, "utf8")).toBe("");
+  } finally {
+    issuer.stop();
+  }
+}, 60_000);
+
+// Another fx can sign in to another team. Its token must not carry this
+// session's pings, so warming stops instead.
+test.skipIf(!tmuxAvailable())("a ping refused after another fx signed in to another team does not send that team's login", async () => {
+  const { issuer, trace, stderr, pings } = await startFxLoginWarmingSession("other-team", () => "unexpected-refresh", (token, home) => {
+    if (token !== "launch-token") return null;
+    signInFxLoginToTeam(home, "other-team-token", "team-b");
+    return unauthorized();
+  });
+  try {
+    await session!.sendText("warm this up");
+    await session!.waitForText("WARM_REPLY_DONE", TIMEOUT);
+    await waitForCondition(() => readFileSync(trace, "utf8").includes("event=stopped"), "warming stops", WARM_TTL_MS * 6);
+    const log = readFileSync(trace, "utf8");
+    expect(log).toMatch(/event=credential_not_renewed reason=no_stored_replacement/);
+    expect(log).toMatch(/event=stopped reason=failed/);
+    expect(pings).toEqual([{ token: "launch-token", status: 401 }]);
+    expect(issuer.refreshes).toHaveLength(0);
+    await session!.sendText("/quit");
+    await waitForCondition(() => session!.paneStatus().dead, "fx exit");
+    expect(session!.paneStatus().status).toBe(0);
+    session = null;
+    expect(readFileSync(stderr, "utf8")).toBe("");
+  } finally {
+    issuer.stop();
+  }
+}, 60_000);
 
 test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visible on every frame across tool boundary, skill handoff, and queued order", async () => {
   root = realpathSync(mkdtempSync(join(tmpdir(), "fx-steer-visible-")));

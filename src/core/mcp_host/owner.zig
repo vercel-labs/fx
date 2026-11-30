@@ -16,6 +16,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
+const child_wait = @import("../shared/child_wait.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const tls_roots = @import("../shared/tls_roots.zig");
 const net_proxy = @import("../shared/net_proxy.zig");
@@ -2687,7 +2688,7 @@ test "a spawned owner writes the ready byte when stdout is a FIFO, then points s
     defer {
         if (child.id) |pid| {
             _ = std.c.kill(@intCast(pid), std.posix.SIG.TERM);
-            _ = std.c.waitpid(@intCast(pid), null, 0);
+            child_wait.reapBlocking(@intCast(pid));
         }
     }
     const out = child.stdout orelse return error.MissingStdoutPipe;
@@ -2789,7 +2790,7 @@ test "a server process spawned by the owner starts with the default SIGPIPE disp
     defer {
         if (child.id) |pid| {
             _ = std.c.kill(@intCast(pid), std.posix.SIG.TERM);
-            _ = std.c.waitpid(@intCast(pid), null, 0);
+            child_wait.reapBlocking(@intCast(pid));
         }
     }
     const out = child.stdout orelse return error.MissingStdoutPipe;
