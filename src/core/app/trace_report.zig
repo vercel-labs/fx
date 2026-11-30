@@ -260,9 +260,9 @@
 //!   `args_omitted_bytes` or `result_omitted_bytes`. A `web_fetch` call has no
 //!   arguments or result.
 //! - `permissions`: `grants`; then a `permission_grant` per grant: `tool`,
-//!   `target`. A crash report whose authority lock was busy writes `status`
-//!   (`unavailable`) and `reason` (`lock_busy`) in place of `grants`, and no
-//!   `permission_grant`.
+//!   `target` (masked). A crash report whose authority lock was busy writes
+//!   `status` (`unavailable`) and `reason` (`lock_busy`) in place of `grants`,
+//!   and no `permission_grant`.
 //! - `auto_reviews`: the auto-mode safety reviews this session. `reviews`
 //!   counts the reviews fx made or tried, `outcomes` {`clear`, `caution`,
 //!   `unavailable`, `held`, `error`} splits them, and `reused` counts the
@@ -2383,7 +2383,7 @@ fn writePermissions(r: *Records, grants: ?[]const types.PermissionGrant) !void {
     for (listed) |grant| {
         try r.begin("permission_grant");
         try r.text("tool", traceToolDisplayName(grant.tool_name));
-        try r.text("target", grant.target_path);
+        try r.masked("target", grant.target_path);
         try r.end();
     }
 }
@@ -7193,6 +7193,29 @@ test "trace permissions and MCP servers become records with errors masked" {
     var bare_trace = try bare.trace();
     defer bare_trace.deinit();
     try std.testing.expectEqual(@as(i64, 0), try testInt(try bare_trace.one("runtime_context"), "mcp_servers"));
+}
+
+test "trace permission grants mask the secrets in an always-approved command" {
+    const bearer = "TraceGrantBearer1234567890abcdef";
+    const api_key = "sk-ant-api03-TraceGrantKey1234567890abcdef";
+    const command = "curl -H 'Authorization: Bearer " ++ bearer ++ "' -H 'x-api-key: " ++ api_key ++ "' https://example.com";
+    const grants = [_]types.PermissionGrant{
+        .{ .tool_name = @constCast("shell"), .target_path = @constCast(command), .shell_epoch = 0 },
+    };
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writePermissions(&w.records, &grants);
+    var trace = try w.trace();
+    defer trace.deinit();
+
+    try expectNotIn(w.out.written(), bearer);
+    try expectNotIn(w.out.written(), api_key);
+    const grant = try trace.one("permission_grant");
+    try std.testing.expectEqualStrings("shell", try testString(grant, "tool"));
+    try std.testing.expectEqualStrings(
+        "curl -H 'Authorization: [redacted]' -H 'x-api-key: [redacted]' https://example.com",
+        try testString(grant, "target"),
+    );
 }
 
 test "trace lists how MCP sign-ins ended and names the newest reason for a server that needs a login" {
