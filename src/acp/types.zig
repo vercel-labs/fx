@@ -438,7 +438,7 @@ test "writeToolCall leaves out a rawInput nested 257 levels deep" {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try writeToolCall(&out.writer, "call_001", "read_file", "Reading file", .read, .pending, raw_input.value, .{});
-    try std.testing.expect(std.mem.indexOf(u8, out.writer.buffered(), "rawInput") == null);
+    try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "rawInput") == null);
     const frame = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
     defer frame.deinit();
 }
