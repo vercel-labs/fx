@@ -202,14 +202,23 @@ pub fn Runtime(comptime App: type) type {
 
         /// Whether Ctrl+G now would lose or cut off something, so the
         /// restart waits for idle instead of asking the turns to stop.
+        /// Prompts queued on `agent` do not count when the session keeps them
+        /// whole (`queuedWorkSurvivesRestart`): the turn takes them at its
+        /// step boundary before it stops and goes on with them after the
+        /// relaunch, and one left over comes back to the composer.
         fn restartBlocked(app: *App, agent: *AppAgent) bool {
-            return !nothingWaitsOnPerson(app, agent);
+            return !nothingElseWaitsOnPerson(app, agent) or !queuedWorkSurvivesRestart(agent);
         }
 
         /// What every idle restart waits for: nothing Ctrl+G would refuse
         /// for, no draft anywhere, no open menu, no agent waiting for an
-        /// answer, and no queued work elsewhere.
+        /// answer, and no queued work on `agent` or elsewhere.
         fn nothingWaitsOnPerson(app: *App, agent: *AppAgent) bool {
+            return nothingElseWaitsOnPerson(app, agent) and queuedPromptsNotice(agent) == null;
+        }
+
+        /// `nothingWaitsOnPerson` without `agent`'s own queue.
+        fn nothingElseWaitsOnPerson(app: *App, agent: *AppAgent) bool {
             if (upgradeUnavailableNotice(app, agent) != null) return false;
             if (hasDeferredSessionInput(app)) return false;
             if (menuOrPickerActive(app, agent)) return false;
@@ -223,10 +232,32 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
+        /// Whether `agent`'s queue comes back after the relaunch
+        /// (`WorkerRuntime.queuedWorkSurvivesRestart`). A prompt with an
+        /// image, a skill binding, or no saved record would come back without
+        /// it, or not at all, so it holds the restart until it runs.
+        fn queuedWorkSurvivesRestart(agent: *AppAgent) bool {
+            if (comptime agents.hasAgentField(App, "worker")) {
+                if (comptime @hasDecl(@TypeOf(agent.worker), "queuedWorkSurvivesRestart")) {
+                    return agent.worker.queuedWorkSurvivesRestart();
+                }
+            }
+            return queuedPromptsNotice(agent) == null;
+        }
+
+        fn queuedPromptsNotice(agent: *AppAgent) ?[]const u8 {
+            if (comptime agents.hasAgentField(App, "worker")) {
+                if (comptime @hasDecl(@TypeOf(agent.worker), "queuedPromptCount")) {
+                    if (agent.worker.queuedPromptCount() > 0) return "update is unavailable while prompts are queued";
+                }
+            }
+            return null;
+        }
+
         /// Writes why a host that cannot wait for its turns refuses Ctrl+G
         /// now, and returns whether it refused.
         fn writeRefusal(app: *App, agent: *AppAgent) !bool {
-            if (upgradeUnavailableNotice(app, agent)) |notice| {
+            if (upgradeUnavailableNotice(app, agent) orelse queuedPromptsNotice(agent)) |notice| {
                 try writeUpgradeNotice(app, .neutral, notice);
                 return true;
             }
@@ -453,10 +484,10 @@ pub fn Runtime(comptime App: type) type {
             // Relaunch), and fx exits once every turn holds or ends
             // (`collectUpgradeFacts`).
             if (comptime supportsYield(App)) {
-                // Queued prompts, a draft, a sent prompt, an open question or
-                // approval, or an open view would be lost or cut off by
-                // stopping now, so the turns go on and fx restarts once none
-                // is left (`finishWaitingRestart`).
+                // A draft, a sent prompt, an open question or approval, an
+                // open view, or prompts queued on another agent would be lost
+                // or cut off by stopping now, so the turns go on and fx
+                // restarts once none is left (`finishWaitingRestart`).
                 if (restartBlocked(app, agent)) {
                     app.upgrader.restart = .when_idle;
                     debug_trace.logf("upgrade", "event=restart_waits_for_idle reason=busy", .{});
@@ -511,13 +542,6 @@ pub fn Runtime(comptime App: type) type {
             // A host that stops turns between steps waits for them instead.
             if (comptime agents.hasAgentField(App, "stream") and !supportsYield(App)) {
                 if (agent.stream.active) return "update is unavailable until the response finishes";
-            }
-            if (comptime agents.hasAgentField(App, "worker")) {
-                if (comptime @hasDecl(@TypeOf(agent.worker), "queuedPromptCount")) {
-                    if (agent.worker.queuedPromptCount() > 0) {
-                        return "update is unavailable while prompts are queued";
-                    }
-                }
             }
             if (comptime agents.hasAgentField(App, "question_prompt")) {
                 if (agent.question_prompt.isActive()) return "update is unavailable while a question is open";
@@ -732,10 +756,16 @@ const TestUpgrader = struct {
 
 const TestWorker = struct {
     queued_count: usize = 0,
+    /// Whether the queue holds only prompts the session keeps whole.
+    queue_survives_restart: bool = true,
     shutdown_count: usize = 0,
 
     pub fn queuedPromptCount(self: *const TestWorker) usize {
         return self.queued_count;
+    }
+
+    pub fn queuedWorkSurvivesRestart(self: *const TestWorker) bool {
+        return self.queue_survives_restart;
     }
 
     fn requestShutdown(self: *TestWorker) void {
@@ -1110,6 +1140,46 @@ test "app_upgrade_runtime lets queued prompts elsewhere run before the restart, 
     Runtime(TestApp).collectUpgradeFacts(&app);
     try std.testing.expect(app.should_exit);
     try std.testing.expectEqual(@as(usize, 0), app.release_count);
+}
+
+test "app_upgrade_runtime stops the turns for prompts queued on the agent on screen, since the session keeps them" {
+    var app = TestApp{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    app.turn_running = true;
+    app.agent().worker.queued_count = 2;
+    var deps_state = TestDepsState{};
+    const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
+
+    try std.testing.expectEqual(ApplyOutcome.waiting, outcome);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.waiting, app.upgrader.restart);
+    try std.testing.expectEqual(@as(usize, 1), app.yield_request_count);
+    try std.testing.expect(app.agent().upgrade_handoff);
+
+    // The turn holds; the queue does not hold the release or the exit, since
+    // the session keeps the prompts.
+    app.turn_held = true;
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.releasing, app.upgrader.restart);
+    app.turn_running = false;
+    app.turn_held = false;
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expect(app.should_exit);
+}
+
+test "app_upgrade_runtime waits for idle when a prompt queued on screen would come back without its image" {
+    var app = TestApp{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    app.turn_running = true;
+    app.agent().worker.queued_count = 1;
+    app.agent().worker.queue_survives_restart = false;
+    var deps_state = TestDepsState{};
+    const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
+
+    try std.testing.expectEqual(ApplyOutcome.waiting, outcome);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.when_idle, app.upgrader.restart);
+    try std.testing.expectEqual(@as(usize, 0), app.yield_request_count);
 }
 
 test "app_upgrade_runtime validates then requests normal relaunch handoff" {
