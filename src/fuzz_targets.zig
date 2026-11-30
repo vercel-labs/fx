@@ -43,7 +43,6 @@ test {
     _ = @import("core/config/tool_placement.zig");
     _ = @import("core/gateway/token_pass_memory.zig");
     _ = @import("core/auth/chatgpt_oauth.zig");
-    _ = @import("core/auth/grok_oauth.zig");
     _ = @import("core/auth/subscription_session.zig");
     _ = @import("core/hooks_host/decoder_tests.zig");
     _ = @import("core/images/clipboard_read.zig");
@@ -66,7 +65,6 @@ test {
     _ = @import("core/mcp_host/wire_tests.zig");
     _ = @import("core/permissions/auto_classifier.zig");
     _ = @import("core/session/session_adapter.zig");
-    _ = @import("core/permissions/auto_classifier.zig");
     _ = @import("core/profiles/profiles.zig");
     _ = @import("core/profiles/started_with.zig");
     _ = @import("core/rex_rule/plan.zig");
