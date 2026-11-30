@@ -1494,7 +1494,8 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-unit-ReleaseSafe
+          # The build job saves this cache for the same ReleaseSafe fx build.
+          cache-key: ci-build-ReleaseSafe
 
       - name: Build
         run: zig build -Doptimize=ReleaseSafe

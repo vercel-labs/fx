@@ -14,8 +14,8 @@ with `imports` before each shard builds, so a new test file needs no update to
 the copy in git; the full `zig build test` reaches every file without it.
 `check` fails when the copy names a file that is gone, which breaks every
 test build, or a file without named tests, or imports anything outside its
-list, since the module boundary checks skip this file. Files whose tests run in another build are listed in
-OUTSIDE_FX_TESTS.
+list, since the module boundary checks skip this file. Files whose tests run
+in another build are listed in OUTSIDE_FX_TESTS.
 
 The script groups the test files by folder, gives each group the filter of its
 path, and keeps groups whose filters can match each other's test names in the
@@ -219,6 +219,16 @@ def imports_problems(src: pathlib.Path = SRC, files: dict[str, int] | None = Non
 
 
 def main(argv: list[str]) -> int:
+    try:
+        return run(argv)
+    except ValueError as error:
+        # A shard index or count that is not a number, or out of range.
+        print(f"error: {error}", file=sys.stderr)
+        print(__doc__, file=sys.stderr)
+        return 2
+
+
+def run(argv: list[str]) -> int:
     if len(argv) == 4 and argv[1] == "filters":
         for value in filters(test_files(), int(argv[2]), int(argv[3])):
             print(f"-Dtest-filter={value}")
