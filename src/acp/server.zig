@@ -915,8 +915,8 @@ const NewSessionCredentialFixture = struct {
 
 const two_remote_connections_settings =
     \\{"providers":{
-    \\"remote":{"protocol":"openai-chat-completions","base_url":"http://127.0.0.1:9/v1","auth":{"type":"bearer","env":"FX_TEST_REMOTE_KEY"}},
-    \\"other":{"protocol":"openai-chat-completions","base_url":"http://127.0.0.1:9/v1","auth":{"type":"bearer","env":"FX_TEST_OTHER_KEY"}}
+    \\"remote":{"protocol":"openai-chat-completions","base_url":"http://127.0.0.1:9/v1","auth":{"type":"bearer","env":"ACP_TEST_REMOTE_KEY"}},
+    \\"other":{"protocol":"openai-chat-completions","base_url":"http://127.0.0.1:9/v1","auth":{"type":"bearer","env":"ACP_TEST_OTHER_KEY"}}
     \\}}
 ;
 
@@ -981,8 +981,8 @@ test "newSessionCredential reads a configured provider's own key after another c
     try fixture.init(alloc);
     defer fixture.deinit(alloc);
     try fixture.writeSettings(two_remote_connections_settings);
-    try fixture.env.put("FX_TEST_REMOTE_KEY", "remote-secret");
-    try fixture.env.put("FX_TEST_OTHER_KEY", "other-secret");
+    try fixture.env.put("ACP_TEST_REMOTE_KEY", "remote-secret");
+    try fixture.env.put("ACP_TEST_OTHER_KEY", "other-secret");
     fixture.state.provider = model_provider.parse("remote").?;
     // Both connections' keys have the `.configured` source.
     try std.testing.expect(try selectCredentialForProvider(&fixture.state, model_provider.parse("other").?));
