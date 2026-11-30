@@ -173,6 +173,125 @@ describe.skipIf(process.platform !== "linux")("fx mod add on a revoked terminal,
   }, 60000);
 });
 
+/** A fixture's environment without the names it unsets, which it marks as undefined: the PTY wrapper's `env -i` takes only the set ones. */
+function definedEnv(env: Record<string, string | undefined>): Record<string, string> {
+  return Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined));
+}
+
+/** Runs `fx` with `args` on a PTY that the test hangs up before fx starts. A /bin/sh wrapper waits on a FIFO that the test writes after the hang-up, so fx's first use of the terminal finds it gone. With `stdoutPath`, fx's stdout goes to that file instead of the terminal. */
+async function runFxAfterHangUp(f: Fixture, name: string, args: string[], stdoutPath: string | null = null): Promise<{ exited: boolean; code: number | null; stderr: string; stdout: string }> {
+  const dir = join(f.home, "hung-up", name);
+  mkdirSync(dir, { recursive: true });
+  const gate = join(dir, "gate");
+  expect(spawnSync("mkfifo", [gate]).status).toBe(0);
+  const script = stdoutPath === null ? 'read _ <"$1"; shift; exec "$@"' : 'read _ <"$1"; out="$2"; shift 2; exec "$@" >"$out"';
+  const session = await PtySession.launch({
+    bin: "/bin/sh",
+    args: ["-c", script, "sh", gate, ...(stdoutPath === null ? [] : [stdoutPath]), FX_BIN, ...args],
+    // The fixture marks the names it unsets as undefined; the wrapper's `env -i` takes only the set ones.
+    env: definedEnv(f.env),
+    cwd: f.workspace,
+    dir,
+  });
+  try {
+    session.hangUp();
+    expect(spawnSync("/bin/sh", ["-c", 'printf go > "$1"', "sh", gate], { timeout: 10_000 }).status).toBe(0);
+    const exit = await session.waitForExit(45_000);
+    return {
+      exited: exit !== null,
+      code: exit?.code ?? null,
+      stderr: session.stderr(),
+      stdout: stdoutPath === null ? "" : readFileSync(stdoutPath, "utf8"),
+    };
+  } finally {
+    await session.dispose();
+  }
+}
+
+describe.skipIf(process.platform !== "linux")("fx mod on a terminal that hung up before the command, Linux", () => {
+  test("fx mod list with stdout on a hung-up terminal ends quietly with 129", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+      const result = await runFxAfterHangUp(f, "list", ["mod", "list"]);
+      expect(result.exited).toBe(true);
+      expect(result.code).toBe(129);
+      expect(result.stderr).toBe("");
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  test("fx mod add with stdin on a hung-up terminal ends quietly with 129 and installs nothing", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      const stdoutPath = join(f.home, "add.stdout");
+      writeFileSync(stdoutPath, "");
+      const result = await runFxAfterHangUp(f, "add", ["mod", "add", folder], stdoutPath);
+      expect(result.exited).toBe(true);
+      expect(result.code).toBe(129);
+      expect(result.stderr).not.toContain("Cannot confirm");
+      expect(result.stdout).toBe("");
+      expect(isModLink(f, "glm")).toBe(false);
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  test.each([
+    ["a single mod", ["mod", "update", "glm"]],
+    ["every mod", ["mod", "update"]],
+  ])("fx mod update of %s with stdin on a hung-up terminal ends quietly with 129 and keeps the version", async (_which, args) => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const base = "http://127.0.0.1:1/v1";
+      const folder = makeModFolder(f, "glm", glmManifest(base, ["bin/auth-v1"], "1.0.0"), { "bin/auth-v1": "#!/bin/sh\necho tok-1\n", "bin/auth-v2": "#!/bin/sh\necho tok-2\n" }, ["bin/auth-v1", "bin/auth-v2"]);
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+      // A changed sign-in command asks before it updates, so the update reads the terminal.
+      writeFile(folder, "mod.json", JSON.stringify(glmManifest(base, ["bin/auth-v2"], "2.0.0")));
+      const stdoutPath = join(f.home, "update.stdout");
+      writeFileSync(stdoutPath, "");
+      const result = await runFxAfterHangUp(f, "update", args, stdoutPath);
+      expect(result.exited).toBe(true);
+      expect(result.code).toBe(129);
+      expect(result.stderr).not.toContain("Cannot confirm");
+      expect(result.stdout).toBe("");
+      expect((await listJson(f)).mods[0]).toMatchObject({ version: "1.0.0" });
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+});
+
+describe("fx mod add on a live terminal", () => {
+  test.each([
+    ["y", 0, true],
+    ["n", 1, false],
+  ])("answering %s at the install question ends with the expected exit code and install state", async (answer, code, installed) => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      const dir = join(f.home, "live");
+      mkdirSync(dir, { recursive: true });
+      const session = await PtySession.launch({ bin: FX_BIN, args: ["mod", "add", folder], env: definedEnv(f.env), cwd: f.workspace, dir });
+      try {
+        // The answer waits in the terminal's input until fx reads the question.
+        session.write(`${answer}\r`);
+        const exit = await session.waitForExit(45_000);
+        expect(exit?.code).toBe(code);
+        expect(session.stderr()).toContain("Install glm? [y/N]");
+        expect(isModLink(f, "glm")).toBe(installed);
+      } finally {
+        await session.dispose();
+      }
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+});
+
 describe("fx mod add", () => {
   test("a folder installs as an enabled mod and records the folder as its source", async () => {
     const f = fixture(() => completion("glm-model", "unused"));

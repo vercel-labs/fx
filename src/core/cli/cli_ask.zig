@@ -5354,7 +5354,13 @@ fn promptRealPermissionApproval(
 ) !PermissionApprovalPromptResult {
     const zio = io_mod.getIo();
     const stdin_tty = std.Io.File.stdin().isTty(zio) catch false;
-    if (!stdin_tty) return .unavailable;
+    if (!stdin_tty) {
+        // Linux reports a pty whose other side closed as not a terminal, so it asks whether that terminal hung up.
+        if (comptime std_builtin.target.os.tag == .linux) {
+            if (ui_terminal.terminalInputGone(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
+        }
+        return .unavailable;
+    }
 
     try write_stderr(stderr_ctx, "fx wants to run:\n  ");
     try write_stderr(stderr_ctx, label);
