@@ -2,6 +2,7 @@
 
 Run from the skill folder: python3 -m unittest discover -s scripts
 """
+import errno
 import json
 import os
 import re
@@ -295,6 +296,105 @@ class WalkUnsearchable(unittest.TestCase):
         self.assertEqual(len(warnings), 1, warnings)
         self.assertIn("linked", warnings[0])
         self.assertIn("skipped a symbolic link", warnings[0])
+
+    def run_cli(self, script, *args):
+        return subprocess.run([sys.executable, os.path.join(ROOT, "scripts", script), *args],
+                              capture_output=True, text=True, timeout=60)
+
+    def test_command_line_symlink_into_unsearchable_folder_names_the_os_error(self):
+        locked = self.make("locked")
+        target = self.write("locked", "target.zig")
+        os.chmod(locked, 0o444)
+        self.skip_if_readable(locked)
+        link = os.path.join(self.tmp, "link.zig")
+        os.symlink(target, link)
+        files, errors, warnings = self.walk(link)
+        self.assertEqual(files, [])
+        self.assertEqual(len(errors), 1, errors)
+        self.assertTrue(errors[0].startswith(self.display(link) + ":"), errors)
+        self.assertIn(os.strerror(errno.EACCES), errors[0])
+        self.assertNotIn("pass the file it points to", errors[0])
+
+    def test_command_line_symlink_to_a_file_keeps_the_symlink_message(self):
+        target = self.write("a.zig")
+        link = os.path.join(self.tmp, "link.zig")
+        os.symlink(target, link)
+        files, errors, warnings = self.walk(link)
+        self.assertEqual(files, [])
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("is a symbolic link; pass the file it points to", errors[0])
+
+    def test_command_line_symlink_to_a_readable_folder_is_walked(self):
+        real = self.make("real")
+        self.write("real", "a.zig")
+        link = os.path.join(self.tmp, "link")
+        os.symlink(real, link)
+        files, errors, warnings = self.walk(link)
+        self.assertEqual(errors, [])
+        self.assertEqual([os.path.basename(f) for f in files], ["a.zig"])
+
+    def test_command_line_symlink_error_shows_control_bytes_in_the_name_escaped(self):
+        link = os.path.join(self.tmp, "gone\x1b[2J.zig")
+        os.symlink(os.path.join(self.tmp, "missing.zig"), link)
+        files, errors, warnings = self.walk(link)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertNotIn("\x1b", errors[0])
+        self.assertTrue(errors[0].startswith(self.display(link) + ":"), errors)
+        self.assertIn("\\x1b[2J", errors[0])
+
+    def test_dangling_command_line_symlink_names_the_missing_target(self):
+        link = os.path.join(self.tmp, "gone.zig")
+        os.symlink(os.path.join(self.tmp, "missing.zig"), link)
+        files, errors, warnings = self.walk(link)
+        self.assertEqual(files, [])
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn(os.strerror(errno.ENOENT), errors[0])
+        self.assertNotIn("pass the file it points to", errors[0])
+
+    def test_cli_names_an_unsearchable_folder_and_fails(self):
+        src = self.make("src")
+        self.write("src", "a.zig")
+        nox = self.make("src", "nox_link")
+        os.symlink(self.make("outside"), os.path.join(nox, "link"))
+        os.chmod(nox, 0o444)
+        self.skip_if_readable(nox)
+        for script, code in (("check_deprecated.py", 2), ("migrate.py", 1)):
+            with self.subTest(script=script):
+                result = self.run_cli(script, src)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn(self.display(nox), result.stderr)
+
+    def test_unsearchable_folder_with_a_subfolder_names_only_the_parent(self):
+        src = self.make("src")
+        locked = self.make("src", "locked")
+        self.write("src", "locked", "sub", "deep.zig")
+        os.chmod(locked, 0o444)
+        self.skip_if_readable(locked)
+        files, errors, warnings = self.walk(src)
+        self.assertEqual(files, [])
+        self.assertEqual(len(errors), 1, errors)
+        self.assertTrue(errors[0].startswith(self.display(locked) + ":"), errors)
+        self.assertNotIn(os.path.join(locked, "sub"), errors[0])
+
+    def test_empty_unsearchable_folder_is_an_error(self):
+        src = self.make("src")
+        locked = self.make("src", "locked")
+        os.chmod(locked, 0o444)
+        self.skip_if_readable(locked)
+        files, errors, warnings = self.walk(src)
+        self.assertEqual(files, [])
+        self.assertEqual(len(errors), 1, errors)
+        self.assertTrue(errors[0].startswith(self.display(locked) + ":"), errors)
+
+    def test_unsearchable_folder_passed_on_the_command_line_is_an_error(self):
+        locked = self.make("locked")
+        self.write("locked", "hidden.zig")
+        os.chmod(locked, 0o444)
+        self.skip_if_readable(locked)
+        files, errors, warnings = self.walk(locked)
+        self.assertEqual(files, [])
+        self.assertEqual(len(errors), 1, errors)
+        self.assertTrue(errors[0].startswith(self.display(locked) + ":"), errors)
 
 
 if __name__ == "__main__":
