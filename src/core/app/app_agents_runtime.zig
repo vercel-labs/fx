@@ -885,7 +885,7 @@ fn orderByListing(children: []*ChildAgent, listing: anytype) void {
 /// The app `agent` belongs to. A subagent records its app when the app
 /// creates it; main is the app's `main_agent` field, so it needs no record.
 pub fn appOf(comptime App: type, agent: *@FieldType(App, "main_agent")) *App {
-    if (comptime @hasField(@FieldType(App, "main_agent"), "app")) {
+    if (comptime agents.hasAgentField(App, "app")) {
         if (agent.app) |owner| return @ptrCast(@alignCast(owner));
     }
     return @alignCast(@fieldParentPtr("main_agent", agent));
