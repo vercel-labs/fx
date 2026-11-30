@@ -1670,8 +1670,10 @@ test "a swap test whose retired host is not gone in time and that has no process
     defer if (lease) |l| l.deinit();
     lease = t.state.leaseHost();
     t.swap();
-    // A damaged pid file names no process, so nothing is signalled.
-    try t.f.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "server.pid", .data = "-1" });
+    // A damaged pid file names no process, so nothing is signalled. It holds no number at all, so that even a broken
+    // `onePid` cannot turn it into a signal to the test's process group or to every process of the user.
+    try t.f.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "server.pid", .data = "not a pid" });
+    try std.testing.expectEqual(@as(?std.posix.pid_t, null), swapServerPid(&t.f));
     t.stop_limit_ms = 100;
 
     const ended = t.endHosts();
