@@ -43,7 +43,7 @@ const LOCAL_MENU_ACTIONS = [
   { name: "settingsOpen", command: "/settings", marker: "Settings" },
   { name: "modelOpen", command: "/model", marker: "models" },
   { name: "resumeOpen", command: "/resume", marker: "Sessions " },
-  { name: "mcpOpen", command: "/mcp", marker: "MCP servers  none yet" },
+  { name: "mcpOpen", command: "/mcp", marker: "no MCP servers." },
   { name: "usageOpen", command: "/usage", marker: "Usage: API key" },
   { name: "statuslineOpen", command: "/statusline", marker: "Status line" },
   { name: "workspaceOpen", command: "/workspace", marker: "Additional directories" },
