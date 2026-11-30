@@ -1192,8 +1192,10 @@ fn callHostTool(
     }
     const raw = response.result_json orelse
         return .{ .failure = try alloc.dupe(u8, "Host tool returned no result") };
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch
-        return .{ .failure = try alloc.dupe(u8, "Host tool returned an invalid result") };
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .failure = try alloc.dupe(u8, "Host tool returned an invalid result") },
+    };
     defer parsed.deinit();
     if (parsed.value != .object) {
         return .{ .failure = try alloc.dupe(u8, "Host tool returned an invalid result") };
@@ -2339,8 +2341,12 @@ fn parsePromptInputWithFirstImageId(
     attachments: ?host_attachments.Store,
 ) !ParsedPromptInput {
     if (first_image_id == 0) return error.InvalidImageId;
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params_json, .{}) catch
-        return .{ .text = try alloc.dupe(u8, "") };
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params_json, .{}) catch |err| switch (err) {
+        // Running out of memory never sends an empty prompt in place of the
+        // user's (R3.8).
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .text = try alloc.dupe(u8, "") },
+    };
     defer parsed.deinit();
 
     if (parsed.value != .object) return .{ .text = try alloc.dupe(u8, "") };
@@ -3130,7 +3136,11 @@ fn requestAcpPermission(
 ) anyerror!permission_request.OwnedPermissionResponse {
     var validated_arguments: std.Io.Writer.Allocating = .init(alloc);
     defer validated_arguments.deinit();
-    try writeValidatedToolArguments(alloc, &validated_arguments.writer, call.arguments_json);
+    writeValidatedToolArguments(alloc, &validated_arguments.writer, call.arguments_json) catch |err| return switch (err) {
+        // An allocating writer fails only when it runs out of memory.
+        error.WriteFailed => error.OutOfMemory,
+        else => err,
+    };
 
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     prompt_test_controls.pauseBeforePermissionInsert();
@@ -3196,9 +3206,11 @@ fn requestAcpPermission(
     return permission_request.OwnedPermissionResponse.init(alloc, decision, null);
 }
 
-fn writeValidatedToolArguments(alloc: Allocator, writer: *std.Io.Writer, arguments_json: []const u8) !void {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch
-        return error.InvalidToolArgumentsJson;
+fn writeValidatedToolArguments(alloc: Allocator, writer: *std.Io.Writer, arguments_json: []const u8) error{ InvalidToolArgumentsJson, OutOfMemory, WriteFailed }!void {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidToolArgumentsJson,
+    };
     defer parsed.deinit();
     try std.json.Stringify.value(parsed.value, .{}, writer);
 }
