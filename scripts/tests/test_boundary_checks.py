@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -289,6 +290,16 @@ class SessionManagerBoundaryTests(unittest.TestCase):
         self.assertEqual(2, result.returncode, result.stderr)
         self.assertIn(f"{ADAPTER} does not import the session manager", result.stderr)
 
+    def test_a_folder_name_that_fakes_the_adapter_line_stops_the_check(self) -> None:
+        # A colon in a path would let a file outside the adapter show as the
+        # adapter in the import list, and pass or fake the floor.
+        fake = "src/core/session/session_adapter.zig:1:1:src/core/session_manager"
+        self.tree.write(f"{fake}/evil.zig", 'const sm = @import("session_manager");\n')
+        self.tree.write("src/core/session/leak.zig", 'const evil = @import("session_adapter.zig:1:1:src/core/session_manager/evil.zig");\n')
+        result = self.tree.run(SESSION_MANAGER_CHECK)
+        self.assertEqual(2, result.returncode, result.stdout + result.stderr)
+        self.assertIn("a file path that a line cannot show", result.stderr)
+
     def test_the_check_stops_with_exit_2_when_the_import_list_fails(self) -> None:
         os.symlink(self.tree.root / "src/ui/render.zig", self.tree.root / "src/core/app/link.zig")
         result = self.tree.run(SESSION_MANAGER_CHECK)
@@ -314,6 +325,19 @@ class ZigImportsTests(unittest.TestCase):
         target = self.root / path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8")
+
+    def test_a_file_path_that_a_line_cannot_show_stops_it_with_exit_2(self) -> None:
+        # The file is the first field of each line, so a colon or a new line
+        # in its path could fake the fields after it.
+        for case, folder in {"a colon": "src/a:1:b", "a new line": "src/a\nsrc/b"}.items():
+            with self.subTest(case):
+                self.write(f"{folder}/c.zig", 'const std = @import("std");\n')
+                for args in (("src",), ("--edges", "src")):
+                    result = list_imports(self.root, *args)
+                    self.assertEqual(2, result.returncode, result.stdout + result.stderr)
+                    self.assertEqual("", result.stdout)
+                    self.assertIn("a file path that a line cannot show", result.stderr)
+                shutil.rmtree(self.root / folder.split("/")[0] / folder.split("/")[1])
 
     def test_lists_every_call_with_its_first_line_and_decoded_path(self) -> None:
         self.write(
