@@ -6593,3 +6593,138 @@ test "the busy check for a session not open reports running out of memory, not t
     try std.testing.expect(try answerUnknownSessionWhileBusy(&state, std.testing.allocator, &msg));
     try std.testing.expectEqual(@as(usize, 1), sink.frames);
 }
+
+/// Fails one allocation, the next after `failNext`, so a parse can run out of
+/// memory while the answer after it is still written.
+/// std.testing.FailingAllocator keeps failing once it starts, so that answer
+/// would fail too and hide the wrong one.
+const FailOnce = struct {
+    fail_at: ?usize = null,
+    count: usize = 0,
+
+    fn allocator(self: *FailOnce) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = allocate, .resize = Allocator.noResize, .remap = Allocator.noRemap, .free = free } };
+    }
+
+    fn failNext(self: *FailOnce) void {
+        self.fail_at = self.count;
+    }
+
+    fn allocate(raw: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const self: *FailOnce = @ptrCast(@alignCast(raw));
+        defer self.count += 1;
+        if (self.fail_at == self.count) return null;
+        return std.testing.allocator.rawAlloc(len, alignment, ret);
+    }
+
+    fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+        std.testing.allocator.rawFree(memory, alignment, ret);
+    }
+};
+
+/// A server with no session open, whose writer counts the frames it writes.
+const OomProbe = struct {
+    frames: usize = 0,
+    fail_once: FailOnce = .{},
+    state: ServerState = undefined,
+
+    fn init(self: *OomProbe) void {
+        self.state.writer = jsonrpc.Writer.initCallback(self, write);
+        self.state.cfg.minimal_kernel = false;
+        self.state.initialized = false;
+        self.state.active_session = null;
+    }
+
+    fn write(raw: ?*anyopaque, _: []const u8) !void {
+        const self: *OomProbe = @ptrCast(@alignCast(raw.?));
+        self.frames += 1;
+    }
+};
+
+test "ACP requests whose params run out of memory report it, not a protocol answer" {
+    var probe: OomProbe = .{};
+    probe.init();
+    const oom = probe.fail_once.allocator();
+    var msg: jsonrpc.Message = .{
+        .id = .{ .integer = 1 },
+        .params_raw = "{\"sessionId\":\"s1\",\"protocolVersion\":1,\"_meta\":{\"fx\":{\"steer\":true}}}",
+    };
+    var wrong: usize = 0;
+    inline for (.{
+        .{ "handleSteeringPrompt", handleSteeringPrompt },
+        .{ "requireActiveSessionTarget", requireActiveSessionTarget },
+        .{ "handleCloseSession", handleCloseSession },
+        .{ "handleSetConfigOption", handleSetConfigOption },
+        .{ "handleSetMode", handleSetMode },
+        .{ "handleInitialize", handleInitialize },
+        .{ "handleKernelWithdraw", handleKernelWithdraw },
+    }) |case| {
+        probe.fail_once.failNext();
+        const frames = probe.frames;
+        if (case[1](&probe.state, oom, &msg)) |found| {
+            std.debug.print("{s}: expected error.OutOfMemory, found {any}\n", .{ case[0], found });
+            wrong += 1;
+        } else |err| if (err != error.OutOfMemory) {
+            std.debug.print("{s}: expected error.OutOfMemory, found error.{s}\n", .{ case[0], @errorName(err) });
+            wrong += 1;
+        }
+        if (probe.frames != frames) {
+            std.debug.print("{s}: wrote an answer while out of memory\n", .{case[0]});
+            wrong += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "ACP notifications and permission answers that run out of memory are traced as dropped" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "oom-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "acp");
+
+    var probe: OomProbe = .{};
+    probe.init();
+    const oom = probe.fail_once.allocator();
+    probe.fail_once.failNext();
+    try std.testing.expect(!notificationTargetsActiveSession(&probe.state, oom, "{\"sessionId\":\"s1\"}"));
+    probe.fail_once.failNext();
+    handleRequestCancellation(&probe.state, oom, "{\"requestId\":1}");
+
+    var state = ServerState{
+        .alloc = oom,
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.initCallback(&probe, OomProbe.write),
+    };
+    defer state.pending_outbound.deinit(state.alloc);
+    const id = beginPermissionRequest(&state) orelse return error.TestExpectedEqual;
+    handleClientResponse(&state, alloc, &.{
+        .id = .{ .integer = @intCast(id) },
+        .result_raw = "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow_once\"}}",
+    });
+    probe.fail_once.failNext();
+    try std.testing.expectEqual(types.ToolPermissionDecision.deny, awaitPermissionDecision(&state, id));
+    debug_trace.shutdown();
+
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+    var missing: usize = 0;
+    for ([_][]const u8{
+        "event=session_notification_dropped bytes=18 err=OutOfMemory",
+        "event=cancel_request_dropped bytes=15 err=OutOfMemory",
+        "event=permission_answer_dropped bytes=58 err=OutOfMemory",
+    }) |line| {
+        if (std.mem.find(u8, trace, line) == null) {
+            std.debug.print("the trace has no line \"{s}\"\n", .{line});
+            missing += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), missing);
+}
