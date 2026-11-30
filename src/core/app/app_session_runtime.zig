@@ -1086,6 +1086,7 @@ pub fn Runtime(comptime App: type) type {
                     app.shell.cancelSessionScrollbackHandoff("geometry_changed");
                     releaseLiveSessionTransitionHold(app, agent);
                     debug_trace.logf("session", "event=live_session_transition_cancelled reason=scrollback_handoff_geometry_changed", .{});
+                    noteSwitchSaveFailure(app, agent);
                     if (comptime @hasDecl(App, "writeDomainNotice")) {
                         app.writeDomainNotice(.{
                             .topic = "session",
@@ -1120,6 +1121,7 @@ pub fn Runtime(comptime App: type) type {
             try giveUpScrollbackHandoff(app, reason);
             releaseLiveSessionTransitionHold(app, agent);
             debug_trace.logf("session", "event=live_session_transition_cancelled reason={s}", .{reason});
+            noteSwitchSaveFailure(app, agent);
             try app.writeDomainNotice(.{ .topic = "session", .tone = .warning, .body = notice }, true);
         }
 
@@ -3272,6 +3274,32 @@ pub fn Runtime(comptime App: type) type {
                     );
                 };
             }
+        }
+
+        /// Writes the notice for a finished turn's save failure. While a
+        /// session switch waits for the screen agent, the notice waits too:
+        /// the switch hands off only rows already painted and then clears the
+        /// transcript, so the new session shows it once instead, or the old
+        /// one does if the switch is cancelled.
+        pub fn writeFinishedSaveFailureNotice(app: *App, failure: anyerror) !void {
+            if (comptime agents.hasAgentField(App, "session_persistence") and
+                @hasField(@TypeOf(agents.screenAgentOf(app).session_persistence), "switch_deferred_save_failure"))
+            {
+                const persistence = &agents.screenAgentOf(app).session_persistence;
+                if (persistence.pending_live_session_policy != null) {
+                    if (persistence.switch_deferred_save_failure) |previous| {
+                        debug_trace.logf(
+                            "session",
+                            "save failure notice dropped kind=semantic_notice size=1 reason=superseded_switch save_err={s}",
+                            .{@errorName(previous)},
+                        );
+                    }
+                    persistence.switch_deferred_save_failure = failure;
+                    debug_trace.logf("session", "save failure notice deferred reason=pending_session_switch save_err={s}", .{@errorName(failure)});
+                    return;
+                }
+            }
+            try writeSaveFailureNotice(app, failure);
         }
 
         pub fn writeDroppedSaveFailureNotice(app: *App, failure: anyerror, reason: []const u8) void {
@@ -15548,4 +15576,47 @@ test "session switch keeps deferred save-failure notice on screen once after cle
     const chosen = try Runtime(SwitchSaveNoticeApp).submitForkMenu(&app, app.agent(), null);
     if (chosen) |text| app.alloc.free(text);
     try std.testing.expectEqual(@as(usize, 1), countTranscriptSaveFailureNotices(&app.shell));
+}
+
+test "a save failure that finishes while a session switch waits shows once after the switch, or in the old session if it is cancelled" {
+    const alloc = std.testing.allocator;
+    const app_callbacks = @import("app_callbacks.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try SwitchSaveNoticeApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(SwitchSaveNoticeApp).initializePersistence(&app, app.agent(), true);
+    try Runtime(SwitchSaveNoticeApp).beginFresh(&app, app.agent(), .later, null);
+    Runtime(SwitchSaveNoticeApp).enableSessionStores(&app, app.agent());
+    const Bindings = app_callbacks.Bindings(SwitchSaveNoticeApp);
+
+    // 1. /new arrived while the turn was open, so the switch waits. The
+    // reveal then finishes with a failed save before the switch applies.
+    app.agent().session_persistence.pending_live_session_policy = .carry_forward;
+    const finished = Bindings.finishPromptPresentation(&app, .{ .save_failure = error.FileTooBig });
+    try std.testing.expect(finished == .committed);
+    // The switch would clear a notice written now, so none is written yet.
+    try std.testing.expectEqual(@as(usize, 0), countTranscriptSaveFailureNotices(&app.shell));
+    try Runtime(SwitchSaveNoticeApp).settlePendingLiveSessionTransition(&app, app.agent());
+    try std.testing.expect(app.agent().session_persistence.pending_live_session_policy == null);
+    try std.testing.expectEqual(@as(usize, 1), countTranscriptSaveFailureNotices(&app.shell));
+
+    // 2. The waiting switch is cancelled: the old session keeps the notice.
+    const before = countTranscriptSaveFailureNotices(&app.shell);
+    app.agent().session_persistence.pending_live_session_policy = .carry_forward;
+    const finished_again = Bindings.finishPromptPresentation(&app, .{ .save_failure = error.FileTooBig });
+    try std.testing.expect(finished_again == .committed);
+    try std.testing.expectEqual(before, countTranscriptSaveFailureNotices(&app.shell));
+    try Runtime(SwitchSaveNoticeApp).cancelPendingLiveSessionForTimeout(&app, app.agent());
+    try std.testing.expectEqual(before + 1, countTranscriptSaveFailureNotices(&app.shell));
+    try std.testing.expect(app.agent().session_persistence.switch_deferred_save_failure == null);
 }
