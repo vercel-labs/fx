@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx, shellQuote } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -1971,7 +1971,6 @@ describe("remote setup in a terminal (AC-25)", () => {
   }, TIMEOUT * 3);
 
   test.skipIf(!tmuxAvailable())("AC-25: width 120 keeps the copy Reason line and the remote command output intact without garbling", async () => {
-    const shellQuote = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
     await withSetup({ teams: [teamWithSandbox(fakeTeam)] }, async (setup) => {
       await withSandboxFixture(
         [
@@ -2035,7 +2034,6 @@ describe("remote setup in a terminal (AC-25)", () => {
   }, TIMEOUT * 3);
 
   test.skipIf(!tmuxAvailable())("AC-25: width 80 keeps the copy Reason line and the remote command output intact without garbling", async () => {
-    const shellQuote = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
     await withSetup({ teams: [teamWithSandbox(fakeTeam)] }, async (setup) => {
       await withSandboxFixture(
         [
@@ -3136,7 +3134,7 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     git(repo, ["init", "-q"]);
     const marker = join(runRoot, "fsmonitor-marker");
     const script = join(runRoot, "fsmonitor.sh");
-    writeFileSync(script, `#!/bin/sh\necho ran > ${marker}\nexit 1\n`);
+    writeFileSync(script, `#!/bin/sh\necho ran > ${shellQuote(marker)}\nexit 1\n`);
     chmodSync(script, 0o755);
     git(repo, ["config", "core.fsmonitor", script]);
     const command = "git status >/dev/null 2>&1; true";

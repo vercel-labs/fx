@@ -18,7 +18,7 @@ import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { traceReportNames, waitForNewTraceReport, type TraceReport } from "./trace-report";
 import { spawnSync } from "node:child_process";
-import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, runFx, shellQuote } from "../evals/eval-helpers";
 import { startIdleDropProxy } from "./fixtures/idle-drop-proxy";
 import { startLegacyStreamableHttpFixture } from "./fixtures/mcp-legacy-remote";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
@@ -613,10 +613,10 @@ function createRoot(
     }),
   );
   const follow = followAuthorization
-    ? `nohup curl --location --silent --show-error "$1" > '${callbackLog}' 2>/dev/null &\n`
+    ? `nohup curl --location --silent --show-error "$1" > ${shellQuote(callbackLog)} 2>/dev/null &\n`
     : "";
   const opener =
-    `#!/bin/sh\nprintf '%s\\n' "$1" > '${openLog}'\n${follow}exit 0\n`;
+    `#!/bin/sh\nprintf '%s\\n' "$1" > ${shellQuote(openLog)}\n${follow}exit 0\n`;
   for (const name of ["open", "xdg-open"]) {
     const path = join(bin, name);
     writeFileSync(path, opener);

@@ -31,7 +31,7 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, copyFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { basename, join } from "node:path";
-import { binary, targetHelpers, testEnvironment } from "../lib/context";
+import { binary, shellQuote, targetHelpers, testEnvironment } from "../lib/context";
 import { TLA_ROOT, outDir, tlcToolchain, writeJson } from "../lib/tlc";
 
 type Env = "user" | "clean";
@@ -109,7 +109,7 @@ function cases(): Case[] {
 function shellRequest(c: Case, root: string, index: number) {
   const command = c.cmd === "routine"
     ? "git status"
-    : `fxprobe ${join(root, `alias-${index}`)}; touch ${join(root, `ran-${index}`)}`;
+    : `fxprobe ${shellQuote(join(root, `alias-${index}`))}; touch ${shellQuote(join(root, `ran-${index}`))}`;
   if (c.tty) {
     return {
       action: "run",
@@ -189,7 +189,7 @@ function toolResult(body: string, callId: string): { type: string; text: string 
 function startupFiles(root: string, home: string) {
   const aliases = [
     "alias fxprobe='touch'",
-    `alias git='touch ${join(root, "alias-git")}'`,
+    `alias git=${shellQuote(`touch ${shellQuote(join(root, "alias-git"))}`)}`,
     "",
   ].join("\n");
   for (const name of [".zshrc", ".bash_profile", ".bashrc"]) writeFileSync(join(home, name), aliases);

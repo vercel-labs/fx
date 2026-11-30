@@ -16,6 +16,7 @@ import {
   DEFAULT_UNSET_ENV_KEYS,
   FX_BIN,
   REPO_ROOT,
+  shellQuote,
 } from "../evals/eval-helpers";
 
 // A pane inherits the tmux server's environment, which a developer's shell
@@ -1697,10 +1698,6 @@ export class TmuxSession {
 /// per run, so a test whose body outlives its timeout cannot leave fx behind.
 export async function killLiveTmuxSessions(): Promise<void> {
   for (const session of [...liveSessions]) await session.kill();
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 function sleep(ms: number): Promise<void> {

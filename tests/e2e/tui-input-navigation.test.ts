@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, REPO_ROOT, runFx } from "../evals/eval-helpers";
+import { FX_BIN, REPO_ROOT, runFx, shellQuote } from "../evals/eval-helpers";
 import { closeStatusPanel, waitForStatusPanel } from "./info-panel";
 import {
   FAKE_GATEWAY_MODEL,
@@ -137,10 +137,6 @@ function expectCleanStderr(): void {
 
 async function typeLiteral(active: TmuxSession, text: string): Promise<void> {
   await active.sendKeys(`-l ${shellQuote(text)}`);
-}
-
-function shellQuote(text: string): string {
-  return `'${text.replace(/'/g, "'\\''")}'`;
 }
 
 function hexSeq(text: string): string[] {

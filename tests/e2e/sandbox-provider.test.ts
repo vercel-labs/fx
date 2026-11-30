@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runFx } from "../evals/eval-helpers";
+import { runFx, shellQuote } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -410,7 +410,7 @@ test(
       try {
         const argvFile = join(providerDir, "argv.txt");
         const provider = join(providerDir, "provider.sh");
-        writeFileSync(provider, `#!/bin/sh\nprintf '%s\\n' "$@" > '${argvFile}'\n`);
+        writeFileSync(provider, `#!/bin/sh\nprintf '%s\\n' "$@" > ${shellQuote(argvFile)}\n`);
         chmodSync(provider, 0o755);
         const config = JSON.stringify({
           provider: [provider],

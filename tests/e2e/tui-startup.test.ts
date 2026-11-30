@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, HAS_API_KEY } from "../evals/eval-helpers";
+import { FX_BIN, HAS_API_KEY, shellQuote } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -1464,10 +1464,6 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
 describe.skipIf(SKIP_TMUX)("tui: theme notifications", () => {
   const notificationsOff = "\x1b[?2031l";
   const notificationsOn = "\x1b[?2031h";
-
-  function shellQuote(value: string): string {
-    return `'${value.replace(/'/g, "'\\''")}'`;
-  }
 
   function notificationsOnAfterLastOff(bytes: string): boolean {
     const off = bytes.lastIndexOf(notificationsOff);

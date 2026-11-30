@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runFx } from "../evals/eval-helpers";
+import { runFx, shellQuote } from "../evals/eval-helpers";
 import {
   fakeGatewayFinalText,
   fakeGatewayToolCall,
@@ -90,7 +90,7 @@ function poisonedRepository(): Fixture {
     JSON.stringify({ auto_upgrade: false }),
   );
   const sentinel = join(base, "sentinel.sh");
-  writeFileSync(sentinel, `#!/bin/sh\necho "ran $0 $*" >> '${fixture.log}'\ncat\n`);
+  writeFileSync(sentinel, `#!/bin/sh\necho "ran $0 $*" >> ${shellQuote(fixture.log)}\ncat\n`);
   chmodSync(sentinel, 0o755);
   const hooks = join(base, "hooks");
   mkdirSync(hooks);

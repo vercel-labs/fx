@@ -27,6 +27,7 @@ import {
   HAS_API_KEY,
   REPO_ROOT,
   runFx,
+  shellQuote,
 } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
@@ -3653,7 +3654,7 @@ describe("cli: setup", () => {
         fakeCli,
         `#!/bin/sh
 set -eu
-printf '%s\\n' invoked > '${invocationLog}'
+printf '%s\\n' invoked > ${shellQuote(invocationLog)}
 exit 99
 `,
         { mode: 0o700 },

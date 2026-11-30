@@ -15,7 +15,7 @@ const {
   hasEmptyComposer, tmuxAvailable,
   turnSettled,
 } = await import("./tmux-helpers");
-const { HAS_API_KEY } = await import("../evals/eval-helpers");
+const { HAS_API_KEY, shellQuote } = await import("../evals/eval-helpers");
 
 const binary = resolve(import.meta.dir, "../../zig-out/bin/fx");
 const HEAD = "HISTORY_HEAD_29b7";
@@ -64,10 +64,6 @@ function withoutCompactionCallLines(full: string): string {
 
 type Trigger = "manual" | "auto" | "overflow" | "ordinary";
 type Outcome = "success" | "cancel" | "empty" | "provider-error";
-
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
-}
 
 /// A session log's conversation: what a close or a reopen leaves as it was,
 /// since the store adds only its own `closed` and `snapshot` lines then.
