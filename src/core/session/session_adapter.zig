@@ -6928,9 +6928,14 @@ noinline fn replay(
                     const ta = turn_arena.allocator();
                     if (std.mem.eql(u8, piece.type, running_type)) {
                         // Kept for the whole turn: copies, not views of the page.
-                        const call = try decodePiece(ta, .tool_call, try src.pieceData(ta, piece), .alloc_always);
-                        try running.append(ta, call.tool_call);
-                        if (copy_prompt and containsId(kept_copy.?.call_ids, call.tool_call.call_id)) open_kept = true;
+                        const decoded = try decodePiece(ta, .tool_call, try src.pieceData(ta, piece), .alloc_always);
+                        // The same depth rule the session builder applies, so a resumed call never holds arguments stringify cannot write.
+                        var call = decoded.tool_call;
+                        const saved = types.savedArguments(call.arguments_json, call.argument_integrity);
+                        call.arguments_json = saved.arguments_json;
+                        call.argument_integrity = saved.argument_integrity;
+                        try running.append(ta, call);
+                        if (copy_prompt and containsId(kept_copy.?.call_ids, call.call_id)) open_kept = true;
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, running_assistant_type)) {
@@ -11935,6 +11940,45 @@ test "a crash answers only the running calls its turn does not already hold" {
     try testing.expectEqualStrings("call_2", step.tool_calls[0].id);
     try testing.expectEqualStrings("call_2", step.tool_results[0].tool_call_id);
     try testing.expectEqualStrings(unfinished_tool_output, step.tool_results[0].output);
+}
+
+/// A running item whose call's arguments nest `depth` levels, the shape an older fx saved.
+fn nestedRunningPiece(alloc: Allocator, call_id: []const u8, depth: usize) ![]u8 {
+    const opening = try alloc.alloc(u8, depth - 1);
+    @memset(opening, '[');
+    const closing = try alloc.alloc(u8, depth - 1);
+    @memset(closing, ']');
+    return alloc.print("{{\"call_id\":\"{s}\",\"tool_name\":\"read_file\",\"arguments_json\":\"{{\\\"nest\\\":{s}{s}}}\"}}", .{ call_id, opening, closing });
+}
+
+test "a crash answers a running call saved past the stringify limit as malformed JSON" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const user_piece = try encodePiece(a, .{ .user = .{ .text = "deep call" } });
+    const deep_piece = try nestedRunningPiece(a, "call_deep", 257);
+    const imported = try t.store.manager.openImport(.{ .id = "1786460757753-deep", .workspace = "/w", .host = .ask, .created_ms = 1000 });
+    _ = try imported.appendAt(&.{
+        .turn_started,
+        .{ .item = .{ .type = "user", .data = user_piece } },
+        .{ .item = .{ .type = running_type, .data = deep_piece } },
+        .{ .turn_interrupted = .crash },
+    }, 2000);
+    try imported.publishImport();
+    imported.release();
+
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = "1786460757753-deep" }, "/w", .ask);
+    defer r.close();
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    const turn = restored.history[0].interrupted;
+    const call = turn.execution.tool_steps[0].tool_calls[0];
+    try testing.expectEqualStrings("call_deep", call.id);
+    try testing.expectEqualStrings("{}", call.arguments_json);
+    try testing.expectEqual(types.ToolArgumentIntegrity.malformed_json, call.argument_integrity);
 }
 
 fn countTitleSets(manager: *sm.Manager, id: []const u8) !usize {

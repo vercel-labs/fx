@@ -1280,6 +1280,10 @@ pub fn runWithTransport(
         defer alloc.free(line);
 
         var msg = jsonrpc.parseMessage(alloc, line) catch |err| {
+            if (err == error.NestingTooDeep) {
+                answerTooDeepFrame(&state, alloc, line) catch break;
+                continue;
+            }
             const code = switch (err) {
                 error.ParseError => ErrorCode.parse_error,
                 else => ErrorCode.invalid_request,
@@ -1319,6 +1323,25 @@ fn endOfInput(state: *ServerState) void {
     // (`tests/tla/acp_eof/AcpEof.tla` NoWaitAfterEof).
     closeOutboundOnEof(state);
     handleCancel(state, false);
+}
+
+/// Answers a frame whose value nests past the stringify limit. A request gets
+/// an Invalid Request that keeps its id, so the client can match it. A
+/// notification gets no answer, since JSON-RPC 2.0 forbids a reply to one, and
+/// a trace line records it. A frame with no readable id gets a null id.
+fn answerTooDeepFrame(state: *ServerState, alloc: Allocator, line: []const u8) !void {
+    if (jsonrpc.refusedNotificationMethod(alloc, line)) |method| {
+        defer alloc.free(method);
+        const shown = method[0..@min(method.len, 64)];
+        debug_trace.logf("acp", "too-deep notification dropped method={s} bytes={d} reason=nests deeper than {d} levels", .{ shown, line.len, jsonrpc.max_value_depth });
+        return;
+    }
+    const id = jsonrpc.requestIdOf(alloc, line);
+    defer if (id) |value| jsonrpc.freeRequestId(alloc, value);
+    try state.writer.writeError(alloc, id, .{
+        .code = ErrorCode.invalid_request,
+        .message = "Frame nests too deeply",
+    });
 }
 
 fn shouldRespondToMessage(msg: *const jsonrpc.Message) bool {

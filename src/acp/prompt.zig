@@ -1226,6 +1226,7 @@ fn hostToolArguments(
     const tool = for (tools) |tool| {
         if (std.mem.eql(u8, tool.name, name)) break tool;
     } else return arguments_json;
+    if (jsonrpc.exceedsValueDepth(tool.input_schema)) return arguments_json;
     const schema_json = try std.json.Stringify.valueAlloc(arena, tool.input_schema, .{});
     const repaired = (try mcp_tools.repairArgumentTypes(arena, schema_json, arguments_json)) orelse return arguments_json;
     for (repaired.fields) |field| {
@@ -1352,6 +1353,19 @@ test "a journal flush whose write fails leaves nothing in the outbound registry"
 
     try std.testing.expectError(error.JournalFlushFailed, flushJournal(&state, alloc, "session_1"));
     try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
+}
+
+test "host tool arguments are sent unchanged when the tool's schema nests 257 levels deep" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const text = try arena.allocator().alloc(u8, 2 * 257);
+    @memset(text[0..257], '[');
+    @memset(text[257..], ']');
+    const schema = try std.json.parseFromSlice(std.json.Value, arena.allocator(), text, .{});
+    const tools = [_]agent_stream_provider.DynamicFunctionTool{.{ .name = "count", .description = "", .input_schema = schema.value }};
+    const arguments = "{\"limit\":\"40\"}";
+    try std.testing.expectEqual(arguments.ptr, (try hostToolArguments(arena.allocator(), &tools, "count", arguments)).ptr);
 }
 
 test "host tool arguments are sent as the types the tool's schema names" {
@@ -3505,6 +3519,7 @@ fn writeValidatedToolArguments(alloc: Allocator, writer: *std.Io.Writer, argumen
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch
         return error.InvalidToolArgumentsJson;
     defer parsed.deinit();
+    if (jsonrpc.exceedsValueDepth(parsed.value)) return error.InvalidToolArgumentsJson;
     try std.json.Stringify.value(parsed.value, .{}, writer);
 }
 
@@ -5817,6 +5832,17 @@ test "mapToolKind maps surviving tools" {
     try std.testing.expectEqual(acp_types.ToolCallKind.read, mapToolKind("glob_files"));
     try std.testing.expectEqual(acp_types.ToolCallKind.other, mapToolKind("skill"));
     try std.testing.expectEqual(acp_types.ToolCallKind.other, mapToolKind("install_skill"));
+}
+
+test "ACP permission arguments nested 257 levels deep are refused, not written" {
+    const alloc = std.testing.allocator;
+    const text = try alloc.alloc(u8, 2 * 257);
+    defer alloc.free(text);
+    @memset(text[0..257], '[');
+    @memset(text[257..], ']');
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try std.testing.expectError(error.InvalidToolArgumentsJson, writeValidatedToolArguments(alloc, &out.writer, text));
 }
 
 test "ACP permission arguments are validated and reserialized before emission" {

@@ -12548,6 +12548,51 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "a model tool call whose arguments nest past the stringify limit fails as invalid JSON does",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-deep-arguments-");
+      const target = join(root.workspace, "never-written.txt");
+      const deepCallId = "acp_deep_1";
+      const deepPad = `${"[".repeat(600)}${"]".repeat(600)}`;
+      const deepArguments = `{"path":${JSON.stringify(target)},"content":"x","pad":${deepPad}}`;
+      const gateway = startFakeGateway([
+        fakeGatewaySerializedToolCall(deepCallId, "write_file", deepArguments, "ACP needs one detail."),
+        finalText("ACP recovered normally."),
+      ]);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+        });
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const result = await runPrompt(client, "Write the file with a deep argument.", TIMEOUT);
+
+        expect(result.promptResult.error).toBeUndefined();
+        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        expect(JSON.stringify(result.messages)).toContain("ACP recovered normally.");
+        expect(
+          result.messages.some(
+            (message: any) => message.method === "session/request_permission",
+          ),
+        ).toBe(false);
+        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.requests[1].body).toContain(`"toolCallId":"${deepCallId}"`);
+        expect(gateway.requests[1].body).toContain('"input":{}');
+        expect(gateway.requests[1].body).toContain("tool_execution_failed");
+        expect(gateway.requests[1].body).not.toContain(deepPad);
+        expect(existsSync(target)).toBe(false);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "missing API key returns JSON-RPC error on initialize",
     async () => {
       const root = createIsolatedRoot("fx-acp-missing-auth-");
@@ -12568,6 +12613,81 @@ describe("acp: model-independent", () => {
         expect(resp.error.message).not.toContain("fx setup");
         expect(resp.error.message).toContain("AI_GATEWAY_API_KEY");
         expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a frame whose params nest 600 levels deep gets an invalid request answer, and the next request still gets one",
+    async () => {
+      client = await AcpClient.create({
+        env: { AI_GATEWAY_API_KEY: "", VERCEL_OIDC_TOKEN: "" },
+      });
+      const deep = `${"[".repeat(600)}${"]".repeat(600)}`;
+      (client as any).proc.stdin!.write(`{"jsonrpc":"2.0","id":101,"method":"initialize","params":${deep}}\n`);
+      const refused = await readResponse(client, 101) as any;
+      expect(refused.error.code).toBe(-32600);
+      // Without a gateway key, initialize answers with an error; the answer still carries its id.
+      const next = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, 9999) as any;
+      expect(next.id).toBe(9999);
+      expect(client.closed).toBe(false);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a frame whose params nest 256 levels deep is answered, and the next request still gets one",
+    async () => {
+      client = await AcpClient.create({
+        env: { AI_GATEWAY_API_KEY: "", VERCEL_OIDC_TOKEN: "" },
+      });
+      const deep = `${"[".repeat(256)}${"]".repeat(256)}`;
+      (client as any).proc.stdin!.write(`{"jsonrpc":"2.0","id":101,"method":"initialize","params":${deep}}\n`);
+      const answered = await readResponse(client, 101) as any;
+      expect(answered.id).toBe(101);
+      // This frame is itself an initialize, so the next one answers that the connection already started.
+      const next = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, 9999) as any;
+      expect(next.id).toBe(9999);
+      expect(client.closed).toBe(false);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a notification whose params nest 600 levels deep gets no answer, and the next request gets its own",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-deep-notification-");
+      const tracePath = join(root.root, "trace.log");
+      try {
+        client = await AcpClient.create({
+          env: {
+            AI_GATEWAY_API_KEY: "",
+            VERCEL_OIDC_TOKEN: "",
+            HOME: root.home,
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "acp",
+          },
+        });
+        const deep = `${"[".repeat(600)}${"]".repeat(600)}`;
+        (client as any).proc.stdin!.write(`{"jsonrpc":"2.0","method":"session/cancel","params":${deep}}\n`);
+        client.send({
+          jsonrpc: "2.0",
+          id: 9999,
+          method: "initialize",
+          params: { protocolVersion: 1, clientCapabilities: {} },
+        });
+        // The first line fx writes must answer the request: a notification gets no reply.
+        const first = await client.readLine() as any;
+        expect(first.id).toBe(9999);
+        expect(client.closed).toBe(false);
+        expect(client.stderr).toBe("");
+        const trace = readFileSync(tracePath, "utf8");
+        expect(trace).toContain("too-deep notification dropped method=session/cancel");
+        expect(trace).not.toContain("[[[[");
       } finally {
         await client?.close();
         rmSync(root.root, { recursive: true, force: true });

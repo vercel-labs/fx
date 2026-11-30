@@ -3,6 +3,7 @@ const build_options = @import("build_options");
 const jsonrpc = @import("jsonrpc.zig");
 const core_types = @import("../core/shared/types.zig");
 const io_mod = @import("../core/shared/io.zig");
+const debug_trace = @import("../core/shared/debug_trace.zig");
 
 const Allocator = std.mem.Allocator;
 const writeJsonStr = jsonrpc.writeJsonStr;
@@ -251,8 +252,12 @@ pub fn writeToolCall(
     try w.writeAll(",\"status\":");
     try writeJsonStr(status.jsonString(), w);
     if (raw_input) |value| {
-        try w.writeAll(",\"rawInput\":");
-        try std.json.Stringify.value(value, .{}, w);
+        if (jsonrpc.exceedsValueDepth(value)) {
+            debug_trace.logf("acp", "tool call rawInput left out call_id={s} reason=nests deeper than {d} levels", .{ tool_call_id, jsonrpc.max_value_depth });
+        } else {
+            try w.writeAll(",\"rawInput\":");
+            try std.json.Stringify.value(value, .{}, w);
+        }
     }
     try writeToolCallMeta(w, meta);
     try w.writeAll("}");
@@ -447,6 +452,23 @@ test "writeAgentMessageChunk produces valid json" {
     try writeAgentMessageChunk(&out.writer, "message-1", "Hello world");
     const expected = "{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"message-1\",\"content\":{\"type\":\"text\",\"text\":\"Hello world\"}}";
     try std.testing.expectEqualStrings(expected, out.writer.buffered());
+}
+
+test "writeToolCall leaves out a rawInput nested 257 levels deep" {
+    const alloc = std.testing.allocator;
+    const text = try alloc.alloc(u8, 2 * 257);
+    defer alloc.free(text);
+    @memset(text[0..257], '[');
+    @memset(text[257..], ']');
+    var raw_input = try std.json.parseFromSlice(std.json.Value, alloc, text, .{});
+    defer raw_input.deinit();
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeToolCall(&out.writer, "call_001", "read_file", "Reading file", .read, .pending, raw_input.value, .{});
+    try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "rawInput") == null);
+    const frame = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
+    defer frame.deinit();
 }
 
 test "writeToolCall produces valid json" {
