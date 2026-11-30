@@ -413,27 +413,53 @@ pub fn freeCleanupNames(alloc: std.mem.Allocator, names: [][]u8) void {
     if (names.len > 0) alloc.free(names);
 }
 
-/// Takes ownership of `root` and `names`, freeing both with `alloc` once
-/// done. Runs best-effort store cleanup on a detached thread so callers on
-/// input, render, or runtime threads never wait on another fx's store lock.
-/// Logs under `"mods"` when the background job cannot start.
-pub fn collectDetached(alloc: std.mem.Allocator, root: []u8, names: [][]u8, ops: ModPins.Ops) void {
-    const job = alloc.create(CleanupJob) catch {
-        dropCleanup(alloc, root, names, "out of memory");
-        return;
-    };
-    job.* = .{ .alloc = alloc, .root = root, .names = names, .ops = ops };
-    if (comptime builtin.single_threaded) {
-        alloc.destroy(job);
-        dropCleanup(alloc, root, names, "threads are unavailable");
-        return;
+/// The store cleanup jobs one owner started. Each job runs as a task in a
+/// `std.Io.Group`, so callers on input, render, or runtime threads never wait
+/// on another fx's store lock. A job frees its own memory when it ends, and
+/// `deinit` waits for every job, so none outlives its owner or the allocator
+/// the owner gave it. The group must not move once a job has started.
+pub const CleanupGroup = struct {
+    group: std.Io.Group = .init,
+    /// The io that the started jobs run on; set by the first `start`.
+    io: ?std.Io = null,
+
+    /// Takes ownership of `root` and `names`, freeing both with `alloc` once
+    /// done. Logs under `"mods"` when the job cannot start.
+    pub fn start(self: *CleanupGroup, alloc: std.mem.Allocator, io: std.Io, root: []u8, names: [][]u8, ops: ModPins.Ops) void {
+        if (comptime builtin.single_threaded) {
+            dropCleanup(alloc, root, names, "threads are unavailable");
+            return;
+        }
+        const job = alloc.create(CleanupJob) catch {
+            dropCleanup(alloc, root, names, "out of memory");
+            return;
+        };
+        job.* = .{ .alloc = alloc, .root = root, .names = names, .ops = ops };
+        self.group.concurrent(io, CleanupJob.run, .{job}) catch {
+            job.release();
+            debug_trace.logf("mods", "mod cleanup not started: no task; the next change of the mod collects", .{});
+            return;
+        };
+        self.io = io;
     }
-    const thread = std.Thread.spawn(.{}, CleanupJob.run, .{job}) catch {
-        job.release();
-        debug_trace.logf("mods", "mod cleanup not started: thread unavailable; the next change of the mod collects", .{});
-        return;
-    };
-    thread.detach();
+
+    /// Waits until every started job has ended. A job waits at most for its
+    /// store lock deadline. If the owner is cancelled while it waits, `cancel`
+    /// ends that wait, and it still returns only after every job has run.
+    pub fn deinit(self: *CleanupGroup) void {
+        const io = self.io orelse return;
+        self.group.await(io) catch self.group.cancel(io);
+        self.io = null;
+    }
+};
+
+/// Store cleanup jobs that are running now. Tests read it to see whether an
+/// owner waited for its jobs.
+var running_jobs: std.atomic.Value(usize) = .init(0);
+
+pub fn cleanupJobsRunningForTest() usize {
+    if (!builtin.is_test) @compileError("cleanupJobsRunningForTest is for tests");
+    return running_jobs.load(.acquire);
 }
 
 const CleanupJob = struct {
@@ -449,7 +475,9 @@ const CleanupJob = struct {
     }
 
     fn run(job: *CleanupJob) void {
+        _ = running_jobs.fetchAdd(1, .acq_rel);
         collectNames(job.alloc, job.root, job.ops, job.names);
+        _ = running_jobs.fetchSub(1, .acq_rel);
         job.release();
     }
 };
@@ -820,6 +848,33 @@ test "ModPins releaseAndCollect frees an old index's pins and deletes only versi
     // Only alpha changed, so only alpha was collected.
     try std.testing.expectEqual(acquires_before + 1, lock_state.acquires);
     try std.testing.expectEqual(@as(usize, 0), old_index.pins.len);
+}
+
+test "CleanupGroup deinit returns after its job ends, and an unused group does nothing" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "mods");
+    const real = try tmp.dir.realPathFileAlloc(std.testing.io, "mods", alloc);
+    defer alloc.free(real);
+    const root = try alloc.dupe(u8, real);
+
+    var lock_state: TestLockState = .{};
+    const s = testStore(root, &lock_state);
+    const ops: ModPins.Ops = .{
+        .store_ops = s.ops,
+        .pin_ops = .{ .io = std.testing.io, .lock_deadline_ms = 20 },
+    };
+
+    var idle: CleanupGroup = .{};
+    idle.deinit();
+
+    const names = try alloc.alloc([]u8, 1);
+    names[0] = try alloc.dupe(u8, "alpha");
+    var group: CleanupGroup = .{};
+    group.start(alloc, std.testing.io, root, names, ops);
+    group.deinit();
+    try std.testing.expectEqual(@as(usize, 0), cleanupJobsRunningForTest());
 }
 
 test "ModPins releaseForCleanup releases at once and leaves the cleanup to collectNames" {
