@@ -1004,6 +1004,7 @@ fn expectFuzzFrame(alloc: Allocator, smith: *std.testing.Smith) !void {
         defer freeMessage(alloc, &message);
         if (kind <= 1) try std.testing.expectEqualStrings(text.written(), message.method);
         if (kind >= 2) try std.testing.expect(message.isResponse());
+        if (requestIdOf(alloc, frame[0 .. frame.len - 1])) |read_id| freeRequestId(alloc, read_id);
     }
 }
 
