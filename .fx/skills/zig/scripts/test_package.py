@@ -324,6 +324,24 @@ class WalkUnsearchable(unittest.TestCase):
         self.assertEqual(len(errors), 1, errors)
         self.assertIn("is a symbolic link; pass the file it points to", errors[0])
 
+    def test_command_line_symlink_to_a_readable_folder_is_walked(self):
+        real = self.make("real")
+        self.write("real", "a.zig")
+        link = os.path.join(self.tmp, "link")
+        os.symlink(real, link)
+        files, errors, warnings = self.walk(link)
+        self.assertEqual(errors, [])
+        self.assertEqual([os.path.basename(f) for f in files], ["a.zig"])
+
+    def test_command_line_symlink_error_shows_control_bytes_in_the_name_escaped(self):
+        link = os.path.join(self.tmp, "gone\x1b[2J.zig")
+        os.symlink(os.path.join(self.tmp, "missing.zig"), link)
+        files, errors, warnings = self.walk(link)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertNotIn("\x1b", errors[0])
+        self.assertTrue(errors[0].startswith(self.display(link) + ":"), errors)
+        self.assertIn("\\x1b[2J", errors[0])
+
     def test_dangling_command_line_symlink_names_the_missing_target(self):
         link = os.path.join(self.tmp, "gone.zig")
         os.symlink(os.path.join(self.tmp, "missing.zig"), link)
