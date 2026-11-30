@@ -777,7 +777,7 @@ pub fn Runtime(comptime App: type) type {
             // The open agent list takes every key first: the agent it shows
             // is a preview.
             if (ingress.event) |event| {
-                if (try routeAgentsMenuInput(app, event)) return ingress.replay_byte_after_routing;
+                if (try routeAgentsMenuInput(app, event, ingress.chord != null)) return ingress.replay_byte_after_routing;
             }
 
             // A chord the profile binds claims its key before the original
@@ -1184,23 +1184,16 @@ pub fn Runtime(comptime App: type) type {
             max_input_len: usize,
         ) !ResolvedEscapeRoute {
             const resolved = decoded;
-            // Mouse reports are not keys, so they leave every armed double
-            // press as it is.
+            // A semantic key, such as an arrow, Home, or Ctrl+T, ends every
+            // armed double press, as a typed key does, so Esc, Left, Esc keeps
+            // the draft. Esc ends only the Ctrl+C exit: it is the second press
+            // of its own two. Mouse reports are not keys, and a remapped byte
+            // or a paste marker is routed as its byte later, so they leave
+            // every armed press as it is.
             switch (resolved) {
                 .remapped_byte, .paste_start, .paste_end, .ignore, .mouse_wheel, .mouse_pointer => {},
-                else => disarmCtrlCExit(app, "semantic_action"),
-            }
-            // Any other semantic key stands down an armed interrupt.
-            switch (resolved) {
-                .remapped_byte, .paste_start, .paste_end, .ignore, .escape, .mouse_wheel, .mouse_pointer => {},
-                else => _ = disarmEscapeInterrupt(app, "semantic_action"),
-            }
-            // A key such as an arrow, Home, or Ctrl+T ends an armed double-Esc
-            // clear too, as a typed key does, so Esc, Left, Esc keeps the
-            // draft.
-            switch (resolved) {
-                .remapped_byte, .paste_start, .paste_end, .ignore, .escape, .mouse_wheel, .mouse_pointer => {},
-                else => if (disarmEscapeClear(app)) app.shell.render_requests.request(.footer),
+                .escape => disarmCtrlCExit(app, "semantic_action"),
+                else => endArmedPresses(app, "semantic_action"),
             }
 
             if (resolved == .escape) {
@@ -2340,14 +2333,18 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Whether `event` is a key press. A mouse report, a sequence fx
-        /// ignores, and a paste's byte are not, so none of them ends a run of
-        /// a close key that a stray report would otherwise break.
-        fn agentsMenuKeyPress(event: input_action.TerminalInputEvent) bool {
+        /// ignores, such as a Kitty key release, and a paste's byte are not,
+        /// so none of them ends a run of a close key that a stray report
+        /// would otherwise break. A named key that fx ignores, such as an
+        /// unbound Alt+J or F12, is one: `named_key` says its report named a
+        /// chord, as it does for the armed presses outside the list.
+        fn agentsMenuKeyPress(event: input_action.TerminalInputEvent, named_key: bool) bool {
             return switch (event) {
                 .paste_byte => false,
                 .raw => true,
                 .action => |decoded| switch (decoded.action) {
-                    .ignore, .mouse_wheel, .mouse_pointer => false,
+                    .ignore => named_key,
+                    .mouse_wheel, .mouse_pointer => false,
                     else => true,
                 },
             };
@@ -2399,12 +2396,16 @@ pub fn Runtime(comptime App: type) type {
         /// agent shown, and lands in its draft; mouse input passes through.
         /// Any other key does nothing, so none answers the prompt behind the
         /// list. Returns whether the list took `event`.
-        fn routeAgentsMenuInput(app: *App, event: input_action.TerminalInputEvent) !bool {
+        fn routeAgentsMenuInput(app: *App, event: input_action.TerminalInputEvent, named_key: bool) !bool {
             if (!agentsMenuActive(app)) return false;
             const agent = agents.screenAgentOf(app);
             const close_key = agentsMenuCloseKey(event);
-            if (close_key == null) disarmAgentsMenuClose(app);
-            if (agentsMenuKeyPress(event)) noteAgentsMenuKeyPress(app, close_key);
+            // Only a key press ends an armed close or a run: a mouse report or
+            // a Kitty key release, such as the first Delete's own, is not one.
+            if (agentsMenuKeyPress(event, named_key)) {
+                if (close_key == null) disarmAgentsMenuClose(app);
+                noteAgentsMenuKeyPress(app, close_key);
+            }
             switch (event) {
                 // A paste closes the list before its bytes arrive.
                 .paste_byte => return false,
@@ -9824,6 +9825,8 @@ fn expectSurfaceCtrlCEndsArmedExit(surface: ArmedExitSurface) !void {
     }
     armCtrlCExitForTest(&app.input_runtime, io_mod.milliTimestamp());
     armEscapeClearForTest(&app.input_runtime, io_mod.milliTimestamp());
+    app.input_runtime.gestures = gesture_state.pressEscapeInterrupt(app.input_runtime.gestures, io_mod.milliTimestamp()).next;
+    try std.testing.expect(app.input_runtime.gestures.escapeInterruptArmed());
 
     switch (surface) {
         .transcript_kitty => try feedRoutingBytes(&app, "\x1b[99;5u"),
@@ -9833,6 +9836,7 @@ fn expectSurfaceCtrlCEndsArmedExit(surface: ArmedExitSurface) !void {
     }
     try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
     try std.testing.expect(!app.input_runtime.gestures.escapeClearArmed());
+    try std.testing.expect(!app.input_runtime.gestures.escapeInterruptArmed());
     try std.testing.expect(!app.should_exit);
 }
 
@@ -9918,7 +9922,8 @@ test "an Alt chord that fx ignores ends an armed double-Esc clear or interrupt" 
 test "a mouse wheel or pointer report keeps every armed double press" {
     const alloc = std.testing.allocator;
     const esc = "\x1b[27u";
-    const reports = [_][]const u8{ "\x1b[<64;10;10M", "\x1b[<0;5;2M" };
+    // SGR wheel, pointer press, drag, and release, and a legacy X10 wheel.
+    const reports = [_][]const u8{ "\x1b[<64;10;10M", "\x1b[<0;5;2M", "\x1b[<32;6;2M", "\x1b[<0;6;2m", "\x1b[M`!!" };
 
     for (reports) |report| {
         var app = try RoutingFakeApp.init(alloc);
@@ -9937,6 +9942,8 @@ test "a mouse wheel or pointer report keeps every armed double press" {
         try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
         try feedRoutingBytes(&app, report);
         try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+        try std.testing.expect(app.should_exit);
     }
 
     for (reports) |report| {
