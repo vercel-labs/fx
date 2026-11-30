@@ -2107,6 +2107,9 @@ pub const StatusSnapshot = struct {
     /// The session modes ACP offers and the one a new session starts in,
     /// when the caller has a mode registry with modes.
     modes: ?SessionModes = null,
+    /// The slash commands ACP offers, so a client can show them before an
+    /// ACP session exists. Empty when omitted.
+    commands: []const SessionCommand = &.{},
     workspace_root: []const u8,
     /// The interactive shell's session, which only the `/status` panel
     /// shows. `fx status` runs outside any session and leaves it null.
@@ -2127,6 +2130,15 @@ pub const StatusSnapshot = struct {
     pub const SessionModes = struct {
         current: []const u8,
         all: []const mode_contract.ModeSpec,
+    };
+
+    pub const SessionCommand = struct {
+        name: []const u8,
+        description: []const u8,
+    };
+
+    pub const native_acp_commands = [_]SessionCommand{
+        .{ .name = "compact", .description = "Summarize context into a fresh window" },
     };
 
     pub const ShellSession = union(enum) {
@@ -2378,6 +2390,18 @@ pub const StatusSnapshot = struct {
                 try std.json.Stringify.value(mode.name, .{}, writer);
                 try writer.writeAll(",\"description\":");
                 try std.json.Stringify.value(mode.description, .{}, writer);
+                try writer.writeByte('}');
+            }
+            try writer.writeByte(']');
+        }
+        if (self.commands.len > 0) {
+            try writer.writeAll(",\"commands\":[");
+            for (self.commands, 0..) |command, index| {
+                if (index > 0) try writer.writeByte(',');
+                try writer.writeAll("{\"name\":");
+                try std.json.Stringify.value(command.name, .{}, writer);
+                try writer.writeAll(",\"description\":");
+                try std.json.Stringify.value(command.description, .{}, writer);
                 try writer.writeByte('}');
             }
             try writer.writeByte(']');
@@ -4563,6 +4587,30 @@ test "status JSON lists the session modes after the permission mode" {
     const plain = try snapshot.renderJson(std.testing.allocator);
     defer std.testing.allocator.free(plain);
     try std.testing.expect(std.mem.find(u8, plain, "\"modes\"") == null);
+}
+
+test "status JSON lists ACP slash commands when present and omits them when empty" {
+    var snapshot = StatusSnapshot{
+        .model = "provider/model",
+        .permission_mode = .auto,
+        .commands = &StatusSnapshot.native_acp_commands,
+        .workspace_root = "/tmp/fx",
+        .history_turns = 0,
+        .session_permission_grants = 0,
+        .agent_step_limit = 24,
+    };
+    const json = try snapshot.renderJson(std.testing.allocator);
+    defer std.testing.allocator.free(json);
+    try std.testing.expect(std.mem.find(
+        u8,
+        json,
+        "\"commands\":[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"}],\"workspace\":",
+    ) != null);
+
+    snapshot.commands = &.{};
+    const plain = try snapshot.renderJson(std.testing.allocator);
+    defer std.testing.allocator.free(plain);
+    try std.testing.expect(std.mem.find(u8, plain, "\"commands\"") == null);
 }
 
 test "config entries from the environment name their variable" {
