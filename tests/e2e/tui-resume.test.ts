@@ -6818,6 +6818,118 @@ for (const sent of ["prompt", "/new", "/launch"] as const) {
   );
 }
 
+// Ctrl+G while main waits on a subagent whose shell call runs a long loop.
+// The subagent cannot stop between steps until its call returns, so the
+// restart waits, but every prompt sent meanwhile goes out at once, with no
+// held notice, and fx restarts by itself once the loop ends.
+test.skipIf(!tmuxAvailable())(
+  "upgrade ctrl-g while a subagent runs a long shell loop sends each prompt at once and restarts after the loop",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-upgrade-ctrl-g-shell-loop-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const installDir = join(root, "install");
+    const stderrPath = join(root, "stderr.log");
+    const argvLogPath = join(root, "upgrade-argv.log");
+    const loopStarted = join(root, "loop-started");
+    const loopDone = join(root, "loop-done");
+    mkdirSync(home);
+    mkdirSync(workspace);
+    mkdirSync(installDir);
+    const workspaceRoot = realpathSync(workspace);
+    const installedFx = join(installDir, "fx");
+    copyFileSync(FX_BIN, installedFx);
+    chmodSync(installedFx, 0o755);
+
+    const loop = `touch ${shellQuote(loopStarted)}; while [ ! -f ${shellQuote(loopDone)} ]; do sleep 0.2; done; echo LOOP_DONE`;
+    const gateway = startDynamicFakeGateway(async (body) => {
+      // The subagent's own requests carry its task but not main's call.
+      if (body.includes("APP_TASK") && !body.includes('"main_app"')) {
+        if (!body.includes('"app_loop"')) return fakeShellRun("app_loop", loop, { yield_time_ms: 300_000, timeout_ms: 3_600_000 });
+        return fakeGatewayFinalText("APP_DONE");
+      }
+      if (body.includes("APP_DONE")) return fakeGatewayFinalText("MAIN_SAW_REPORT");
+      if (body.includes("LOOP_PROMPT_TWO")) return fakeGatewayFinalText("ANSWER_TWO");
+      if (body.includes("LOOP_PROMPT_ONE")) return fakeGatewayFinalText("ANSWER_ONE");
+      if (!body.includes('"main_app"')) {
+        return fakeGatewayToolCall("main_app", "subagent", { request: { action: "message", agent: "app", message: "APP_TASK" } });
+      }
+      if (!body.includes('"main_wait"')) return fakeGatewayToolCall("main_wait", "subagent", { request: { action: "wait" } });
+      return fakeGatewayFinalText("MAIN_DONE");
+    });
+    const release = startUpgradeServer(root, argvLogPath);
+    const relaunched = () => existsSync(argvLogPath) && readFileSync(argvLogPath, "utf8").includes("\t--upgrade-relaunch");
+    const heldNotices = (text: string) => ["send this after", "send it after the restart"].filter((notice) => text.includes(notice));
+
+    let active: TmuxSession | null = null;
+    try {
+      writeFileSync(stderrPath, "");
+      active = await TmuxSession.create({
+        cmd: shellQuote(installedFx),
+        cwd: workspaceRoot,
+        env: {
+          ...gatewayEnv(home, gateway),
+          FX_AUTO_UPGRADE: "1",
+          FX_TEST_UPGRADE_BASE_URL: release.baseUrl,
+          FX_TEST_UPGRADE_IDLE_QUIET_MS: "3600000",
+          FX_PERMISSION_MODE: "full-access",
+        },
+        stderrPath,
+        width: 110,
+        height: 32,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+
+      // Main waits on the subagent while its shell loop runs.
+      await active.sendText("UPGRADE_MAIN start app");
+      await waitForMarkerFile(loopStarted);
+      await active.waitForText("Waiting for app", TIMEOUT);
+      await active.sendHexBytes(["07"]);
+      await active.waitForText("restart pending · ctrl+g cancel", TIMEOUT);
+      const version = (await runFx(["--version"])).stdout.trim();
+
+      // Each prompt goes out at once while the loop still runs.
+      for (const [prompt, answer] of [["LOOP_PROMPT_ONE", "ANSWER_ONE"], ["LOOP_PROMPT_TWO", "ANSWER_TWO"]] as const) {
+        await active.sendText(prompt);
+        const pane = await active.waitForPane((text) => text.includes(answer) || heldNotices(text).length > 0, TIMEOUT);
+        expect(heldNotices(pane)).toEqual([]);
+        await active.waitForPane((text) => text.includes(answer) && hasEmptyComposer(text), TIMEOUT);
+      }
+      await active.waitForText("update ready · restarts when idle · ctrl+g cancels", TIMEOUT);
+      expect(existsSync(loopDone)).toBe(false);
+      expect(relaunched()).toBe(false);
+
+      // The loop ends, the subagent reports, and fx restarts on its own.
+      writeFileSync(loopDone, "");
+      await active.waitForText(`✓ fx has been updated to v${version} (notes)`, TIMEOUT);
+      expect(relaunched()).toBe(true);
+      expect(heldNotices(await active.captureFullScrollback())).toEqual([]);
+      const stderr = readFileSync(stderrPath, "utf8");
+      expect(stderr).not.toContain("relaunch failed");
+      expect(stderr).not.toContain("no validated resume handoff");
+
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+    } finally {
+      writeFileSync(loopDone, "");
+      if (active) {
+        try {
+          await active.sendText("/quit");
+        } catch {}
+        await active.kill();
+      }
+      release.stop();
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  UPGRADE_TIMEOUT * 2,
+);
+
 // Ctrl+G on the first instance asks it for the resume handoff while fx 2
 // works. Closing the first instance then, with `/close` (which also lets the
 // restart wait for idle) or with Delete twice in the agent list (which leaves
