@@ -4236,14 +4236,40 @@ fn terminateRemainingProcessGroup(pid: std.posix.pid_t) void {
     };
 }
 
+const GroupProbeResult = enum {
+    alive,
+    not_found,
+    permission_denied,
+    other_error,
+};
+
+fn processGroupAliveFromProbe(probe: GroupProbeResult, live_members: ?usize) bool {
+    return switch (probe) {
+        .alive => true,
+        .not_found => false,
+        .permission_denied => if (live_members) |count| count > 0 else true,
+        .other_error => true,
+    };
+}
+
 fn remainingProcessGroupAlive(process_group_id: ?std.posix.pid_t) bool {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return false;
     const pid = process_group_id orelse return false;
-    std.posix.kill(-pid, @fromBackingInt(@intCast(0))) catch |err| return switch (err) {
-        error.ProcessNotFound => false,
-        else => true,
+    const probe: GroupProbeResult = blk: {
+        std.posix.kill(-pid, @fromBackingInt(@intCast(0))) catch |err| break :blk switch (err) {
+            error.ProcessNotFound => .not_found,
+            error.PermissionDenied => .permission_denied,
+            else => .other_error,
+        };
+        break :blk .alive;
     };
-    return true;
+    // On macOS, kill(-pgid, 0) briefly returns EPERM right after wait4 reaps
+    // the group leader; settle it by counting live members in the group.
+    const live_members: ?usize = if (comptime builtin.target.os.tag == .macos)
+        if (probe == .permission_denied) process_tree.darwinProcessGroupLiveMemberCount(pid) else null
+    else
+        null;
+    return processGroupAliveFromProbe(probe, live_members);
 }
 
 fn cleanupChild(child: *std.process.Child) void {
@@ -7579,13 +7605,25 @@ test "collectSpawnedProcess aborts process group before reporting exit on drain 
     try std.testing.expectEqual(false, unwind.exited_while_alive);
 }
 
+test "processGroupAliveFromProbe settles PermissionDenied only when zero live group members remain" {
+    try std.testing.expectEqual(false, processGroupAliveFromProbe(.not_found, null));
+    try std.testing.expectEqual(false, processGroupAliveFromProbe(.not_found, 1));
+    try std.testing.expectEqual(false, processGroupAliveFromProbe(.permission_denied, 0));
+    try std.testing.expectEqual(true, processGroupAliveFromProbe(.permission_denied, 1));
+    try std.testing.expectEqual(true, processGroupAliveFromProbe(.permission_denied, null));
+    try std.testing.expectEqual(true, processGroupAliveFromProbe(.alive, null));
+    try std.testing.expectEqual(true, processGroupAliveFromProbe(.alive, 0));
+    try std.testing.expectEqual(true, processGroupAliveFromProbe(.other_error, 0));
+}
+
 test "ProcessObserver.abort terminates remaining process group even when waiter is already ready" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
+    // Keep stderr inherited by the background child so its EOF signals exit.
     var child = try std.process.spawn(io, .{
-        .argv = &.{ "/bin/sh", "-c", "sleep 30 >/dev/null 2>&1 & echo $!; exit 0" },
+        .argv = &.{ "/bin/sh", "-c", "sleep 30 >/dev/null & echo $!; exit 0" },
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
@@ -7593,6 +7631,7 @@ test "ProcessObserver.abort terminates remaining process group even when waiter 
     });
     const pgid = child.id.?;
     defer cleanupChild(&child);
+    // Best-effort test cleanup: the process group may already be gone.
     errdefer _ = std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
 
     var observer = try ProcessObserver.init(&child);
@@ -7603,6 +7642,7 @@ test "ProcessObserver.abort terminates remaining process group even when waiter 
     defer alloc.free(raw_pid);
     const trimmed_pid = std.mem.trim(u8, raw_pid, " \t\r\n");
     const bg_pid = try std.fmt.parseInt(std.posix.pid_t, trimmed_pid, 10);
+    // Best-effort test cleanup: the background child may already have exited.
     defer _ = std.posix.kill(bg_pid, std.posix.SIG.KILL) catch {};
 
     try observer.waiter.done.waitTimeout(io, .{ .duration = .{
@@ -7611,26 +7651,42 @@ test "ProcessObserver.abort terminates remaining process group even when waiter 
     } });
     try std.testing.expectEqual(true, observer.waiter.isReady());
     try std.testing.expectEqual(true, remainingProcessGroupAlive(pgid));
+    var pre_fds = [_]std.posix.pollfd{.{
+        .fd = observer.stderr.handle,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&pre_fds, 0));
 
     observer.abort(pgid);
 
-    var gone = false;
-    var attempt: usize = 0;
-    while (attempt < 200) : (attempt += 1) {
-        const bg_alive = blk: {
-            std.posix.kill(bg_pid, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
-                error.ProcessNotFound => break :blk false,
-                else => break :blk true,
-            };
-            break :blk true;
-        };
-        if (!bg_alive and !remainingProcessGroupAlive(pgid)) {
-            gone = true;
+    const bg_exit_eof_timeout_ms: i64 = 2_000;
+    const eof_deadline_ms = io_mod.milliTimestamp() + bg_exit_eof_timeout_ms;
+    var eof_reached = false;
+    while (true) {
+        const remaining_ms = eof_deadline_ms - io_mod.milliTimestamp();
+        if (remaining_ms <= 0) break;
+        var poll_fds = [_]std.posix.pollfd{.{
+            .fd = observer.stderr.handle,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        if (try std.posix.poll(&poll_fds, @intCast(remaining_ms)) == 0) break;
+        const revents = poll_fds[0].revents;
+        if ((revents & std.posix.POLL.IN) != 0) {
+            var buf: [64]u8 = undefined;
+            if (try std.posix.read(observer.stderr.handle, &buf) == 0) {
+                eof_reached = true;
+                break;
+            }
+            continue;
+        }
+        if ((revents & (std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+            eof_reached = true;
             break;
         }
-        io_mod.sleep(10 * std.time.ns_per_ms);
     }
-    try std.testing.expectEqual(true, gone);
+    try std.testing.expectEqual(true, eof_reached);
 }
 
 test "refreshForegroundTargetTree prunes exited short-lived children while keeping root" {

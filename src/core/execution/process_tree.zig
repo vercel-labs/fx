@@ -1268,6 +1268,34 @@ fn listMacOSProcessIds(alloc: Allocator, out: *std.ArrayList(std.posix.pid_t)) !
     }
 }
 
+/// Returns how many live (non-zombie) processes currently belong to macOS
+/// process group `pgid`, or null when the kernel group query fails.
+pub fn darwinProcessGroupLiveMemberCount(pgid: std.posix.pid_t) ?usize {
+    if (comptime builtin.target.os.tag != .macos) return null;
+    if (pgid <= 0) return null;
+    var pids: [64]c_int = undefined;
+    const bytes = Darwin.proc_listpids(
+        Darwin.proc_pgrp_only,
+        @intCast(pgid),
+        &pids,
+        @intCast(@sizeOf(@TypeOf(pids))),
+    );
+    if (bytes < 0) return null;
+    const count: usize = @intCast(@divTrunc(bytes, @sizeOf(c_int)));
+    if (count == 0) return 0;
+    const filled = @min(count, pids.len);
+    var live: usize = 0;
+    for (pids[0..filled]) |raw_pid| {
+        if (raw_pid <= 0) continue;
+        var info: Darwin.ProcBsdInfo = undefined;
+        const read_len = Darwin.proc_pidinfo(raw_pid, Darwin.proc_pid_bsd_info, 1, &info, @sizeOf(Darwin.ProcBsdInfo));
+        if (read_len != @sizeOf(Darwin.ProcBsdInfo)) continue;
+        if (info.pbi_status != Darwin.process_status_zombie) live += 1;
+    }
+    if (live == 0 and count > pids.len) return 1;
+    return live;
+}
+
 /// True when `pid` has exited, its parent has not collected it yet, and it
 /// started at the time the macOS identity token `token` names. The lookup that
 /// makes those tokens does not see an exited process that is still waiting to
@@ -3120,6 +3148,7 @@ const Darwin = struct {
     const proc_pid_bsd_info: c_int = 3;
     const proc_pid_fd_pipe_info: c_int = 6;
     const proc_pid_task_info: c_int = 4;
+    const proc_pgrp_only: u32 = 2;
     const rusage_info_v2: c_int = 2;
     const process_status_stopped: u32 = 4;
     const process_status_zombie: u32 = 5;
@@ -3254,6 +3283,13 @@ const Darwin = struct {
     ) c_int;
 
     extern "c" fn proc_listallpids(
+        buffer: ?*anyopaque,
+        buffersize: c_int,
+    ) c_int;
+
+    extern "c" fn proc_listpids(
+        @"type": u32,
+        typeinfo: u32,
         buffer: ?*anyopaque,
         buffersize: c_int,
     ) c_int;
