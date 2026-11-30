@@ -1094,7 +1094,8 @@ const GatedCatalog = struct {
     reports_connection: bool = true,
     released: std.atomic.Value(bool) = .init(false),
     calls: std.atomic.Value(usize) = .init(0),
-    saw_cancel: std.atomic.Value(bool) = .init(false),
+    /// Set once the fetch saw its cancel; a test waits on it.
+    saw_cancel: std.Io.Event = .unset,
     saw_credential: std.atomic.Value(bool) = .init(false),
 
     fn fetch(
@@ -1112,7 +1113,7 @@ const GatedCatalog = struct {
         const started = std.Io.Clock.Timestamp.now(zio, .awake);
         while (!self.released.load(.seq_cst)) {
             if (self.honors_cancel) if (input.cancel_flag) |flag| if (flag.load(.seq_cst)) {
-                self.saw_cancel.store(true, .seq_cst);
+                self.saw_cancel.set(zio);
                 return .{ .failure = .{ .category = .cancellation } };
             };
             if (started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds() >= gated_catalog_hold_limit_ms) {
@@ -1176,7 +1177,7 @@ test "a first catalog load that never connects answers from the fallback after i
     resolver_freed = true;
     try std.testing.expectEqual(@as(usize, 1), gated.calls.load(.seq_cst));
     try std.testing.expect(gated.saw_credential.load(.seq_cst));
-    try std.testing.expect(gated.saw_cancel.load(.seq_cst));
+    try std.testing.expect(gated.saw_cancel.isSet());
 }
 
 test "a first catalog load that connected is waited for past the wait and adopted" {
@@ -1191,7 +1192,7 @@ test "a first catalog load that connected is waited for past the wait and adopte
     const capabilities = try resolver.resolveWithin(alloc, gated.provider(), .{ .endpoint = "/v1/models" }, "provider/model", .{ .context_window = 1_000 }, 150);
     try std.testing.expectEqual(@as(?u32, 256_000), capabilities.context_window);
     try std.testing.expectEqual(CapabilityResolverState.ready, resolver.state);
-    try std.testing.expect(!gated.saw_cancel.load(.seq_cst));
+    try std.testing.expect(!gated.saw_cancel.isSet());
     try std.testing.expectEqual(@as(usize, 1), gated.calls.load(.seq_cst));
 }
 
@@ -1258,16 +1259,24 @@ test "a catalog load started before the first lookup returns at once, and the lo
     try std.testing.expect(resolver.pending_load == null);
 }
 
-/// Waits until `gated`'s fetch saw its cancel, for at most
-/// `test_load_wait_limit_ms`. Returns whether it did.
-fn cancelSeenForTest(gated: *const GatedCatalog) bool {
+/// Waits until `gated`'s fetch saw its cancel. Fails with
+/// `error.CatalogLoadNotCancelled` when it has not after
+/// `test_load_wait_limit_ms`.
+fn expectCancelSeen(gated: *GatedCatalog) !void {
     const zio = io_mod.getIo();
     const started = std.Io.Clock.Timestamp.now(zio, .awake);
-    while (!gated.saw_cancel.load(.seq_cst)) {
-        if (started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds() >= test_load_wait_limit_ms) return false;
-        io_mod.sleep(std.time.ns_per_ms);
+    const limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(test_load_wait_limit_ms), .clock = .awake } };
+    const deadline = limit.toDeadline(zio);
+    while (!gated.saw_cancel.isSet()) {
+        gated.saw_cancel.waitTimeout(zio, deadline) catch |err| switch (err) {
+            // A spurious wakeup also ends the wait, before the deadline.
+            error.Timeout => if (started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds() >= test_load_wait_limit_ms) {
+                std.debug.print("the catalog fetch saw no cancel within {d} ms\n", .{test_load_wait_limit_ms});
+                return error.CatalogLoadNotCancelled;
+            },
+            error.Canceled => return err,
+        };
     }
-    return true;
 }
 
 /// A provider other than the one an early load started for. Like every
@@ -1282,7 +1291,7 @@ fn otherInlineProvider(fake: *FakeCatalog) model_catalog.Provider {
 /// Checks that `early`'s load was cancelled and never adopted: the next
 /// refresh for its provider fetches again.
 fn expectEarlyLoadLeft(alloc: Allocator, resolver: *CapabilityResolver, early: *GatedCatalog, input: model_catalog.FetchInput) !void {
-    try std.testing.expect(cancelSeenForTest(early));
+    try expectCancelSeen(early);
     early.released.store(true, .seq_cst);
     try resolver.refreshWithin(alloc, early.provider(), input, 60_000);
     try std.testing.expectEqual(@as(usize, 2), early.calls.load(.seq_cst));
@@ -1391,7 +1400,7 @@ test "a cancelled wait for a first catalog load leaves the load for the next loo
     const capabilities = try resolver.resolveWithin(alloc, gated.provider(), input, "provider/model", .{}, 60_000);
     try std.testing.expectEqual(@as(?u32, 256_000), capabilities.context_window);
     try std.testing.expectEqual(@as(usize, 1), gated.calls.load(.seq_cst));
-    try std.testing.expect(!gated.saw_cancel.load(.seq_cst));
+    try std.testing.expect(!gated.saw_cancel.isSet());
 }
 
 test "loadWithin returns when the catalog load finishes, not at the next poll" {
@@ -1511,7 +1520,7 @@ test "a due catalog refresh that never connects keeps the catalog after its wait
     resolver.deinit(alloc);
     resolver_freed = true;
     try std.testing.expectEqual(@as(usize, 2), gated.calls.load(.seq_cst));
-    try std.testing.expect(gated.saw_cancel.load(.seq_cst));
+    try std.testing.expect(gated.saw_cancel.isSet());
 }
 
 test "a due catalog refresh that connected is waited for past the wait and adopted" {
@@ -1528,7 +1537,7 @@ test "a due catalog refresh that connected is waited for past the wait and adopt
     try resolver.refreshWithin(alloc, provider, .{ .endpoint = "/v1/models" }, 50);
     try std.testing.expectEqual(CapabilityResolverState.ready, resolver.state);
     try std.testing.expect(resolver.last_attempt_ms > due_since_ms);
-    try std.testing.expect(!gated.saw_cancel.load(.seq_cst));
+    try std.testing.expect(!gated.saw_cancel.isSet());
     try std.testing.expectEqual(@as(usize, 2), gated.calls.load(.seq_cst));
 }
 

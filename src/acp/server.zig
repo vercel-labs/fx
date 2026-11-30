@@ -4104,8 +4104,7 @@ fn serverCatalogInput(state: *const ServerState, cancel_flag: ?*std.atomic.Value
 fn awaitFirstCatalogLoad(state: *ServerState) model_capabilities.ResolveError!void {
     if (!state.initialized or state.cfg.minimalKernel()) return;
     const provider = catalogProviderFor(state, state.provider) orelse return;
-    var cancel_flag = std.atomic.Value(bool).init(false);
-    const input = serverCatalogInput(state, &cancel_flag);
+    const input = serverCatalogInput(state, null);
     // A catalog loaded for another provider or access, such as a saved
     // chat's, does not answer for the server's own.
     if (state.capability_resolver.holdsCatalogFor(provider, input.access)) return;
