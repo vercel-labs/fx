@@ -19,6 +19,7 @@ const io_mod = @import("io.zig");
 const debug_trace = @import("debug_trace.zig");
 const tls_roots = @import("tls_roots.zig");
 const net_connect = @import("net_connect.zig");
+const ipv6_loopback = @import("ipv6_loopback.zig");
 
 const HostName = std.Io.net.HostName;
 const Protocol = std.http.Client.Protocol;
@@ -314,22 +315,23 @@ pub fn connect(client: *std.http.Client, host: HostName, port: u16, protocol: Pr
 }
 
 /// Opens a request, as `std.http.Client.request` does, on a connection that
-/// follows the proxy rules of `connect`.
+/// follows the proxy rules of `connect`. A direct request goes through
+/// `ipv6_loopback.request`, so plain http to `[::1]` still opens.
 pub fn open(
     client: *std.http.Client,
     method: std.http.Method,
     uri: std.Uri,
     options: std.http.Client.RequestOptions,
 ) OpenError!std.http.Client.Request {
-    if (options.connection != null) return client.request(method, uri, options);
-    const protocol = Protocol.fromUri(uri) orelse return client.request(method, uri, options);
+    if (options.connection != null) return ipv6_loopback.request(client, method, uri, options);
+    const protocol = Protocol.fromUri(uri) orelse return ipv6_loopback.request(client, method, uri, options);
     var host_buf: [HostName.max_len]u8 = undefined;
-    const host = HostName.fromUri(uri, &host_buf) catch return client.request(method, uri, options);
+    const host = HostName.fromUri(uri, &host_buf) catch return ipv6_loopback.request(client, method, uri, options);
     const port = uri.port orelse defaultPort(protocol);
     const connection = switch (protocol) {
         .plain => if (plainNeedsDirect(client, host.bytes)) try connectPlainDirect(client, host, port) else null,
         .tls => if (tunnelRoute(host.bytes)) |route| try tunnel(client, route, host, port) else null,
-    } orelse return client.request(method, uri, options);
+    } orelse return ipv6_loopback.request(client, method, uri, options);
     var through = options;
     through.connection = connection;
     return client.request(method, uri, through) catch |err| {

@@ -8,9 +8,9 @@ import { FX_BIN, fxChildEnv, REPO_ROOT, runFx } from "../evals/eval-helpers";
 import { completion, neverAnswers, stallsAfterFirstChunk, toolCompletion, createConfiguredProviderFixture as fixture } from "./fixtures/chat-completions";
 import * as messagesFake from "./fixtures/anthropic-messages";
 import * as responsesFake from "./fixtures/responses";
-import { holdChildAnswer, logLines, rootSessionIds } from "./saved-sessions";
+import { holdChildAnswer, logLines, rootSessionIds, savedText } from "./saved-sessions";
 import { TmuxSession, reviewedActionEvidence, tmuxAvailable } from "./tmux-helpers";
-import { collectFiles, installCommandHelper, waitForCondition } from "./fixtures/shared-helpers";
+import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondition } from "./fixtures/shared-helpers";
 
 async function withReasoning(response: Response, ...deltas: Record<string, unknown>[]) {
   const prefix = deltas.map(delta => `data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}\n\n`).join("");
@@ -82,6 +82,29 @@ describe("configured providers", () => {
       expect(f.requests.every(request => request.authorization === null)).toBe(true);
     } finally { f.close(); }
   }, 45000);
+
+  test.skipIf(!ipv6LoopbackAvailable())("a connection whose base_url is http://[::1]:<port>/v1 answers fx ask over the IPv6 loopback address", async () => {
+    const f = fixture();
+    const hosts: string[] = [];
+    const server = Bun.serve({
+      hostname: "::1", port: 0,
+      async fetch(request) {
+        hosts.push(`${new URL(request.url).pathname} ${request.headers.get("host")}`);
+        return completion((await request.json() as any).model, "answered on [::1]");
+      },
+    });
+    try {
+      f.settings.providers.local.base_url = `http://[::1]:${server.port}/v1`;
+      f.save();
+      const result = await runFx(["ask", "--json", "--no-save", "hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      expect(result.stderr).toBe("");
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.stdout).output).toBe("answered on [::1]");
+      expect(hosts).toEqual([`/v1/chat/completions [::1]:${server.port}`]);
+      // Nothing went to the fixture's own server on 127.0.0.1.
+      expect(f.requests).toEqual([]);
+    } finally { server.stop(true); f.close(); }
+  }, 25000);
 
   test("reasoning-only completion after silent tools reaches the continuation request", async () => {
     let calls = 0;
@@ -1426,14 +1449,12 @@ describe.each(OTHER_PROTOCOLS)("custom connection on $protocol", ({ protocol, fa
   }, 45000);
 });
 
-// The bytes a real server sent, unedited (`fixtures/custom-endpoint-captures/`):
-// a tool call, then text, for each protocol.
 describe("fx's own summary on a connection whose model binds its reasoning", () => {
   // Claude signs its thinking for the exact messages it was written after.
   // The fake refuses a signed block sent after other messages, as Claude does,
-  // so no turn Claude signed may stay after fx's own summary unchanged.
-  test("an anthropic-messages connection keeps no turn whose thinking Claude signed after fx's summary", async () => {
-    const model = "claude-opus-4-6";
+  // so no turn Claude signed may stay after fx's own summary unchanged. Vertex,
+  // OpenRouter and the 1M context window name Claude 4.6 with a suffix.
+  for (const model of ["claude-opus-4-6", "claude-opus-4-6@20260115", "claude-opus-4-6:thinking", "claude-opus-4-6[1m]"]) test(`an anthropic-messages connection on ${model} keeps no turn whose thinking Claude signed after fx's summary`, async () => {
     const signature = /signature-t\d+/g;
     const firstPrefix = new Map<string, string>();
     const refused: string[] = [];
@@ -1486,6 +1507,8 @@ describe("fx's own summary on a connection whose model binds its reasoning", () 
   }, 240000);
 });
 
+// The bytes a real server sent, unedited (`fixtures/custom-endpoint-captures/`):
+// a tool call, then text, for each protocol.
 describe("replay: fx reads the replies a real local server sent", () => {
   const capture = (name: string) => new Response(readFileSync(join(REPO_ROOT, "tests/e2e/fixtures/custom-endpoint-captures", name)), { headers: { "content-type": "text/event-stream" } });
   test.each([
@@ -2719,4 +2742,118 @@ describe("outbound proxy", () => {
       expect(proxy.seen.heads.length > 0).toBe(true);
     } finally { proxy.close(); model.close(); f.close(); }
   }, 60000);
+
+// A custom connection's reply can name a model other than the one requested.
+// fx notices it once per session, and JSON and the saved session name the
+// model that answered.
+const servedNotice = (requested: string, served: string) => `requested model "${requested}", but the server answered with "${served}"`;
+
+describe("served model on openai-chat-completions", () => {
+  test("the notice shows once per session, and the JSON and the saved session name the model that answered", async () => {
+    const f = fixture(body => completion("served-model-AAA", `asked=${body.model}`));
+    try {
+      const first = await runFx(["ask", "--json", "say hello"], { cwd: f.workspace, env: f.env });
+      if (first.code !== 0) throw new Error(first.stdout + first.stderr);
+      const json = JSON.parse(first.stdout);
+      expect(json.model).toBe("local-model");
+      expect(json.served_model).toBe("served-model-AAA");
+      expect(occurrences(first.stderr, servedNotice("local-model", "served-model-AAA"))).toBe(1);
+      expect(savedText(f.home, json.session_id)).toContain("\"served_model\":\"served-model-AAA\"");
+
+      const second = await runFx(["ask", "--json", "--resume", json.session_id, "say again"], { cwd: f.workspace, env: f.env });
+      if (second.code !== 0) throw new Error(second.stdout + second.stderr);
+      expect(JSON.parse(second.stdout).served_model).toBe("served-model-AAA");
+      expect(second.stderr).not.toContain("but the server answered with");
+    } finally { f.close(); }
+  }, 30000);
+
+  test.each([
+    ["the requested model", (model: string) => model],
+    ["the requested model in other case", (model: string) => model.toUpperCase()],
+    ["a dated snapshot of the requested model", (model: string) => `${model}-2024-08-06`],
+  ])("a reply naming %s shows no notice and no served model", async (_label, answer) => {
+    const f = fixture(body => completion(answer(body.model), "local reply"));
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(JSON.parse(result.stdout).served_model).toBeUndefined();
+      expect(result.stderr).not.toContain("but the server answered with");
+    } finally { f.close(); }
+  });
+
+  test("a reply that names no model shows no notice and no served model", async () => {
+    const f = fixture(() => new Response(
+      `data: ${JSON.stringify({ id: "chat-none", choices: [{ index: 0, delta: { role: "assistant", content: "local reply" }, finish_reason: null }] })}\n\n` +
+        `data: ${JSON.stringify({ id: "chat-none", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
+      { headers: { "content-type": "text/event-stream" } },
+    ));
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(JSON.parse(result.stdout).served_model).toBeUndefined();
+      expect(result.stderr).not.toContain("but the server answered with");
+    } finally { f.close(); }
+  });
+
+  test("a served model name is bounded and shown terminal-safe", async () => {
+    const f = fixture(() => completion("evil\u001b[2Jname", "local reply"));
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      const json = JSON.parse(result.stdout);
+      expect(json.served_model).toContain("evil");
+      expect(json.served_model).not.toContain("\u001b");
+      expect(result.stderr).toContain("but the server answered with");
+      expect(result.stderr).not.toContain("\u001b");
+    } finally { f.close(); }
+  });
+
+  test("a reply naming another model of the same family is noticed", async () => {
+    const f = fixture(body => completion(`${body.model}-mini`, "local reply"));
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(JSON.parse(result.stdout).served_model).toBe("local-model-mini");
+      expect(occurrences(result.stderr, servedNotice("local-model", "local-model-mini"))).toBe(1);
+    } finally { f.close(); }
+  });
+
+  // The JSON names the model of the run's last model call only.
+  test.each([
+    ["a matching last call clears an earlier mismatch", "served-model-AAA", undefined],
+    ["a mismatched last call is reported after a matching one", undefined, "served-model-AAA"],
+  ])("served_model follows the last model call of a run: %s", async (_label, firstAnswer, lastAnswer) => {
+    let calls = 0;
+    const f = fixture(body => {
+      calls++;
+      const answer = calls === 1 ? firstAnswer ?? body.model : lastAnswer ?? body.model;
+      return calls === 1
+        ? toolCompletion(answer, "read_file", { path: "note.txt" })
+        : completion(answer, "read complete");
+    });
+    try {
+      writeFileSync(join(f.workspace, "note.txt"), "fixture contents");
+      const result = await runFx(["ask", "--json", "--no-save", "Read note.txt"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(f.requests).toHaveLength(2);
+      expect(JSON.parse(result.stdout).served_model).toBe(lastAnswer);
+      expect(occurrences(result.stderr, servedNotice("local-model", "served-model-AAA"))).toBe(1);
+    } finally { f.close(); }
+  }, 30000);
+});
+
+describe.each(OTHER_PROTOCOLS)("served model on $protocol", ({ protocol, fake }) => {
+  test("a reply naming another model is noticed once and reported in the JSON", async () => {
+    const f = fixture(undefined, { [fake.path]: () => fake.completion("served-model-CCC", "local reply") });
+    for (const name of ["local", "remote"] as const) connection(f, name).protocol = protocol;
+    f.save();
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      const json = JSON.parse(result.stdout);
+      expect(json.model).toBe("local-model");
+      expect(json.served_model).toBe("served-model-CCC");
+      expect(occurrences(result.stderr, servedNotice("local-model", "served-model-CCC"))).toBe(1);
+    } finally { f.close(); }
+  });
 });

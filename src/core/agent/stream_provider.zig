@@ -695,7 +695,7 @@ pub const Result = union(enum) {
                 copy.completed.ownership = .owned;
                 const dst = &copy.completed.completion;
                 const src = completed.completion;
-                const strings = .{ "content", "generation_id", "resolved_provider", "provider_failure_detail", "provider_state_json" };
+                const strings = .{ "content", "generation_id", "resolved_provider", "served_model", "provider_failure_detail", "provider_state_json" };
                 inline for (strings) |field| @field(dst, field) = null;
                 dst.tool_calls = &.{};
                 errdefer copy.deinit(alloc);
@@ -716,6 +716,7 @@ pub const Result = union(enum) {
                 if (completed.completion.content) |content| alloc.free(@constCast(content));
                 if (completed.completion.generation_id) |id| alloc.free(@constCast(id));
                 if (completed.completion.resolved_provider) |provider| alloc.free(@constCast(provider));
+                if (completed.completion.served_model) |model| alloc.free(@constCast(model));
                 types.freeToolCallSlice(alloc, @constCast(completed.completion.tool_calls));
                 if (completed.completion.provider_failure_detail) |detail| alloc.free(@constCast(detail));
                 if (completed.completion.provider_state_json) |state| alloc.free(@constCast(state));
@@ -839,22 +840,31 @@ pub const Provider = struct {
     /// Whose own on-demand compaction writes `model`'s compaction block
     /// through this provider; null when none does.
     provider_compaction_fn: ?*const fn (model: []const u8) ?model_capabilities.ProviderCompaction = null,
-    /// A reply `model` wrote through this provider keeps its reasoning only
-    /// after the exact messages it was written after. Set it only where
-    /// `provider_compaction_fn` is not: a provider that writes a model's
-    /// compaction blocks binds that model's reasoning (`bindsReasoning`).
+    /// A reply `model` wrote keeps its reasoning only after the exact
+    /// messages it was written after, for any model whose replies a session
+    /// on this provider may hold. A provider that also sets
+    /// `provider_compaction_fn` answers true for every model whose
+    /// compaction blocks it writes; unset, `bindsReasoning` reads that policy.
     binds_reasoning_fn: ?*const fn (model: []const u8) bool = null,
     /// A reply's provider replay parts hold one compaction block.
     holds_compaction_block_fn: ?*const fn (alloc: Allocator, parts_json: []const u8) bool = null,
+    /// `model` takes a change of reasoning effort as a message in the
+    /// conversation through this provider (D106).
+    effort_updates_fn: ?*const fn (model: []const u8) bool = null,
+
+    pub fn effortUpdates(self: Provider, model: []const u8) bool {
+        const takes = self.effort_updates_fn orelse return false;
+        return takes(model);
+    }
 
     pub fn providerCompaction(self: Provider, model: []const u8) ?model_capabilities.ProviderCompaction {
         const find = self.provider_compaction_fn orelse return null;
         return find(model);
     }
 
-    /// A reply `model` wrote through this provider keeps its reasoning only
-    /// after the exact messages it was written after, so fx's own summary
-    /// keeps no such reply.
+    /// A reply `model` wrote keeps its reasoning only after the exact
+    /// messages it was written after, for any model whose replies a session
+    /// on this provider may hold, so fx's own summary keeps no such reply.
     pub fn bindsReasoning(self: Provider, model: []const u8) bool {
         if (self.binds_reasoning_fn) |binds| return binds(model);
         return self.providerCompaction(model) != null;

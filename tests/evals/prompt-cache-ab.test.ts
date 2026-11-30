@@ -137,6 +137,109 @@ describe("prompt cache A/B helpers", () => {
     }
   });
 
+  test("the recording proxy flush waits for a delayed stream and records usage", async () => {
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      idleTimeout: 0,
+      fetch: () =>
+        new Response(
+          new ReadableStream({
+            async start(controller) {
+              const enc = new TextEncoder();
+              controller.enqueue(
+                enc.encode('data: {"type":"finish","usage":{"inputTokens":{"noCache":4,"cacheRead":8,"cacheWrite":2}}}\n\n'),
+              );
+              await Bun.sleep(100);
+              controller.close();
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        ),
+    });
+    const proxy = startRecordingProxy(`http://127.0.0.1:${upstream.port}`);
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    try {
+      const response = await fetch(`${proxy.url}/v4/ai/language-model`, {
+        method: "POST",
+        body: JSON.stringify({ prompt: [], tools: [] }),
+      });
+      reader = response.body!.getReader();
+      const first = await reader.read();
+      expect(first.done).toBe(false);
+      expect(new TextDecoder().decode(first.value)).toContain('"finish"');
+      await reader.cancel();
+      await proxy.flush();
+      expect(proxy.requests).toHaveLength(1);
+      expect(proxy.requests[0].usage).toEqual({ noCache: 4, cacheRead: 8, cacheWrite: 2 });
+    } finally {
+      await reader?.cancel().catch(() => {
+        // Client reader may already be closed when the test cleans up.
+      });
+      proxy.stop();
+      upstream.stop(true);
+    }
+  });
+
+  test("the recording proxy stop aborts in-flight outbound upstream fetches", async () => {
+    let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let resolveAborted!: () => void;
+    const aborted = new Promise<void>((resolve) => {
+      resolveAborted = resolve;
+    });
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      idleTimeout: 0,
+      fetch(req) {
+        req.signal.addEventListener("abort", () => resolveAborted(), { once: true });
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              streamController = controller;
+              controller.enqueue(new TextEncoder().encode('data: {"type":"stream-start"}\n\n'));
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
+    const proxy = startRecordingProxy(`http://127.0.0.1:${upstream.port}`);
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    try {
+      const response = await fetch(`${proxy.url}/v4/ai/language-model`, {
+        method: "POST",
+        body: JSON.stringify({ prompt: [], tools: [] }),
+      });
+      reader = response.body!.getReader();
+      const first = await reader.read();
+      expect(first.done).toBe(false);
+
+      proxy.stop();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const abortedWithinBound = await Promise.race([
+        aborted.then(() => true),
+        new Promise<false>((resolve) => {
+          timer = setTimeout(() => resolve(false), 1_000);
+        }),
+      ]);
+      if (timer !== undefined) clearTimeout(timer);
+      expect(abortedWithinBound).toBe(true);
+    } finally {
+      try {
+        // The stream may already be closed when stop() aborts the upstream request.
+        streamController?.close();
+      } catch {
+        // Already errored or closed after abort; safe to ignore during cleanup.
+      }
+      await reader?.cancel().catch(() => {
+        // Client reader may already be closed after upstream abort.
+      });
+      proxy.stop();
+      upstream.stop(true);
+    }
+  });
+
   test("the recording proxy flush returns at its bound when a stream stays open", async () => {
     let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
     const upstream = Bun.serve({
@@ -155,12 +258,13 @@ describe("prompt cache A/B helpers", () => {
         ),
     });
     const proxy = startRecordingProxy(`http://127.0.0.1:${upstream.port}`);
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     try {
       const response = await fetch(`${proxy.url}/v4/ai/language-model`, {
         method: "POST",
         body: JSON.stringify({ prompt: [], tools: [] }),
       });
-      const reader = response.body!.getReader();
+      reader = response.body!.getReader();
       const first = await reader.read();
       expect(first.done).toBe(false);
 
@@ -174,7 +278,12 @@ describe("prompt cache A/B helpers", () => {
     } finally {
       try {
         streamController?.close();
-      } catch {}
+      } catch {
+        // Stream may already be closed when upstream stops.
+      }
+      await reader?.cancel().catch(() => {
+        // Client reader may already be closed when the test cleans up.
+      });
       await proxy.flush(500);
       proxy.stop();
       upstream.stop(true);

@@ -179,7 +179,6 @@ pub const State = struct {
     ) OffsetSelection {
         var next = self;
         const max_offset = total_rows -| visible_rows;
-        const anchor_rows = resolve_bookmark_row(item_rows, next.anchor_entry_id);
         const offset = if (next.bookmark_pending) blk: {
             next.bookmark_pending = false;
             next.follow_tail = false;
@@ -197,10 +196,10 @@ pub const State = struct {
                 item_row +| @min(next.bookmark_intra_row, max_intra_row),
                 max_offset,
             );
-        } else if (next.anchor_pending and anchor_rows != null) blk: {
+        } else if (pending_anchor_row(next, item_rows)) |anchor_row| blk: {
             next.anchor_pending = false;
             next.follow_tail = false;
-            break :blk @min(anchor_rows.?, max_offset);
+            break :blk @min(anchor_row, max_offset);
         } else if (next.follow_tail)
             max_offset
         else
@@ -324,6 +323,13 @@ fn resolve_command_line_row(
         }
     }
     return if (preceding) |item| item.row else null;
+}
+
+/// Resolves the anchor only while it is pending: a settled anchor keeps its id,
+/// and scanning every row for it on each scroll frame would be wasted work.
+fn pending_anchor_row(state: State, item_rows: []const ItemRow) ?u32 {
+    if (!state.anchor_pending) return null;
+    return resolve_bookmark_row(item_rows, state.anchor_entry_id);
 }
 
 fn resolve_bookmark_row(item_rows: []const ItemRow, entry_id: ?u32) ?u32 {
@@ -502,6 +508,40 @@ test "transcript presentation pins the reading position to its entry for a rebui
     const kept = in_records.pin_reading_position(&with_records);
     try std.testing.expectEqualDeep(in_records, kept);
     try std.testing.expectEqual(@as(u32, 5), kept.select_visual_offset(20, 4, &with_records).offset);
+}
+
+test "transcript presentation moves to a pending anchor once and then keeps the scroll offset" {
+    const item_rows = [_]ItemRow{
+        .{ .entry_id = 1, .row = 0 },
+        .{ .entry_id = 2, .row = 6 },
+        .{ .entry_id = 3, .row = 12 },
+    };
+    const pending = State{
+        .depth = .full,
+        .scroll_rows = 1,
+        .follow_tail = false,
+        .anchor_entry_id = 2,
+        .anchor_pending = true,
+    };
+    const first = pending.select_visual_offset(40, 4, &item_rows);
+    try std.testing.expectEqual(@as(u32, 6), first.offset);
+    try std.testing.expect(!first.state.anchor_pending);
+    try std.testing.expectEqual(@as(?u32, 2), first.state.anchor_entry_id);
+
+    // The settled anchor keeps its id, but a later frame follows the scroll offset.
+    const scrolled = first.state.scroll(.up, 3);
+    const later = scrolled.select_visual_offset(40, 4, &item_rows);
+    try std.testing.expectEqual(@as(u32, 3), later.offset);
+
+    // A pending anchor that is not on the page leaves the scroll offset alone.
+    const missing = State{
+        .depth = .full,
+        .scroll_rows = 2,
+        .follow_tail = false,
+        .anchor_entry_id = 9,
+        .anchor_pending = true,
+    };
+    try std.testing.expectEqual(@as(u32, 2), missing.select_visual_offset(40, 4, &[_]ItemRow{}).offset);
 }
 
 test "transcript presentation snapshot round trips all state" {

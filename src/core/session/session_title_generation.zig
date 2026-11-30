@@ -26,9 +26,7 @@ pub const default_timeout_ms: u32 = 15_000;
 /// How long a turn that has ended still waits for its title before it
 /// cancels the call. The title runs alongside the whole turn, so only a
 /// call slower than the turn waits at all, and a stuck model call holds the
-/// turn's end for at most this long instead of `default_timeout_ms`. A read
-/// of the shared sign-in that waits for another fx process's lock can hold it
-/// longer, because cancelling does not interrupt that wait.
+/// turn's end for at most this long instead of `default_timeout_ms`.
 pub const after_turn_grace_ms: u32 = 2_000;
 const max_output_tokens: u32 = 128;
 const content_capture_limit: usize = 4 * 1024;
@@ -343,11 +341,11 @@ fn finish(alloc: Allocator, request: Request, sent: Sent) !Outcome {
 fn ignoreEvent(_: *anyopaque, _: stream_provider.Event) void {}
 
 /// One background title generation call with owned inputs. The model call is
-/// bounded by `default_timeout_ms`, and a read of the shared sign-in can also
-/// wait for another fx process that holds the store's lock, which cancelling
-/// does not interrupt. `destroy` cancels, joins, and frees, so it is safe
-/// before `spawn` returns and after completion. All fields are written before
-/// `done` is published and read after it (or after join).
+/// bounded by `default_timeout_ms`, and a read of the shared sign-in never
+/// waits for another fx process that holds the store's lock. `destroy`
+/// cancels, joins, and frees, so it is safe before `spawn` returns and after
+/// completion. All fields are written before `done` is published and read
+/// after it (or after join).
 pub const Task = struct {
     /// Terminal state of the attempt, readable once `done` is set.
     pub const Status = enum { pending, generated, unavailable };

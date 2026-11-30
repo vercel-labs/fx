@@ -55,10 +55,6 @@ pub const GatewayCallFacts = struct {
     first_output_ms: ?u32 = null,
 };
 
-pub fn recordGatewayCallMetric(model: []const u8, started_at_ms: i64, status: u16, response_bytes: u32, input_tokens: u32, output_tokens: u32, turn_id: u64, step_id: u64, subagent_id: u64, error_name: []const u8, terminal_stop_reason: []const u8) void {
-    recordGatewayCallMetricWithDiagnostics(model, started_at_ms, status, response_bytes, input_tokens, output_tokens, turn_id, step_id, subagent_id, error_name, terminal_stop_reason, .{}, .{});
-}
-
 pub fn recordGatewayCallMetricWithDiagnostics(
     model: []const u8,
     started_at_ms: i64,
@@ -364,9 +360,9 @@ test "gateway call metrics retain provider terminal stop reason" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
 
-    recordGatewayCallMetric("test/model", 0, 200, 12, 3, 4, 1, 1, 0, "", "stop");
-    recordGatewayCallMetric("test/model", 0, 200, 12, 3, 4, 1, 2, 0, "", "length");
-    recordGatewayCallMetric("test/model", 0, 200, 12, 3, 4, 1, 3, 0, "", "missing_provider_finish");
+    recordGatewayCallMetricWithDiagnostics("test/model", 0, 200, 12, 3, 4, 1, 1, 0, "", "stop", .{}, .{});
+    recordGatewayCallMetricWithDiagnostics("test/model", 0, 200, 12, 3, 4, 1, 2, 0, "", "length", .{}, .{});
+    recordGatewayCallMetricWithDiagnostics("test/model", 0, 200, 12, 3, 4, 1, 3, 0, "", "missing_provider_finish", .{}, .{});
 
     var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
     const count = diagnostics.snapshotNetworkCalls(&calls);

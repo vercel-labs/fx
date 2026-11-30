@@ -1010,6 +1010,30 @@ describe("modern MCP Streamable HTTP", () => {
     assertModernWire(fixture);
   }, 30_000);
 
+  test("fresh fx ask keeps a text copy that carries annotations or _meta as the server sent it", async () => {
+    fixture = startModernMcpHttpFixture("structured_duplicate_annotated");
+    const root = createRoot("structured-duplicate-annotated", fixture, 5_000, true);
+    gateway = startToolGateway("Structured annotated complete.");
+
+    const result = await runFx(
+      ["ask", "--json", "--auto", "--no-save", "Call the duplicate fixture."],
+      {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway),
+        timeoutMs: 20_000,
+      },
+    );
+
+    preserveHttpFailure("structured-duplicate-annotated", root, result, fixture, gateway);
+    expect(JSON.parse(result.stdout).output).toContain("Structured annotated complete.");
+    const sent = structuredDuplicateResult("structured_duplicate_annotated", `${MODERN_HTTP_TOOL_RESULT}:hello`)!;
+    // `structuredContent` holds none of an item's `annotations` or `_meta`, so neither item is a copy.
+    expect(toolResultText(gateway.requests[2]!.body, "call_mcp")).toBe(
+      JSON.stringify({ server: "fixture", tool: TOOL_NAME, result: { ...sent, isError: false } }),
+    );
+    assertModernWire(fixture);
+  }, 30_000);
+
   test("fresh fx ask gives the model an error result whole when its text repeats its structured content", async () => {
     fixture = startModernMcpHttpFixture("structured_duplicate_error");
     const root = createRoot("structured-duplicate-error", fixture, 5_000, true);

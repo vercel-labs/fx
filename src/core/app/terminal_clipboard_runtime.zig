@@ -243,6 +243,13 @@ pub fn Runtime(comptime App: type) type {
                 try dropPasteEvent(app, "decision_prompt");
                 return;
             }
+            // The sign-in code belongs to the open sign-in entry, so its paste
+            // keeps the entry open, as a bracketed paste does.
+            var sign_in_code_entry = false;
+            if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "signInCodeEntryActive")) {
+                sign_in_code_entry = app.auth.signInCodeEntryActive();
+            }
+            if (!sign_in_code_entry) app_input_runtime.Runtime(App).dismissActiveMenusThenRedraw(app, agent);
 
             const image_allowed = capture.owner == .composer and !paste_rt.composerBorrowedAsQuery(app);
             const mime = clipboard_protocol.pickPasteMime(event.mimes.items, image_allowed) orelse {
@@ -345,6 +352,8 @@ pub fn Runtime(comptime App: type) type {
 
 const TestStd = @import("std");
 const TestApprovalPrompt = @import("../permissions/approval_prompt.zig");
+const TestSessionAdapter = @import("../session/session_adapter.zig");
+const TestSessionRuntime = @import("app_session_runtime.zig");
 const TestAuthRuntime = @import("../auth/auth_runtime.zig");
 const TestClipboardProtocol = @import("../../ui/terminal/clipboard_protocol.zig");
 const TestCoreInputRuntime = @import("../input/runtime.zig");
@@ -368,6 +377,7 @@ const ClipboardTestFakeApp = struct {
         pending_images: TestStd.ArrayList(TestTypes.ImageAttachment) = .empty,
         question_prompt: TestQuestionPrompt.QuestionPrompt = .{},
         approval_prompt: TestApprovalPrompt.ApprovalPrompt = .{},
+        session_persistence: TestSessionRuntime.Persistence = .{},
     } = .{},
     next_image_id_counter: usize = 1,
     notice_count: usize = 0,
@@ -392,6 +402,7 @@ const ClipboardTestFakeApp = struct {
         self.auth.deinit(self.alloc);
         self.main_agent.question_prompt.deinit(self.alloc);
         self.main_agent.approval_prompt.deinit(self.alloc);
+        self.main_agent.session_persistence.deinit(self.alloc);
         for (self.main_agent.pending_images.items) |image| TestTypes.freeImageAttachment(self.alloc, image);
         self.main_agent.pending_images.deinit(self.alloc);
         self.notice_body.deinit(self.alloc);
@@ -476,6 +487,76 @@ test "terminal clipboard listing with text writes exact request and pastes reply
 
     try TestStd.testing.expectEqualStrings("pasted via 5522", app.input_runtime.edit_state.input.items);
     try TestStd.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
+}
+
+fn openTestForkMenu(app: *ClipboardTestFakeApp) !void {
+    const points = try app.alloc.alloc(TestSessionAdapter.Session.ForkPoint, 1);
+    points[0] = .{ .turn = 1, .prompt = try app.alloc.dupe(u8, "first") };
+    app.main_agent.session_persistence.fork_menu = .{ .points = points, .selected = 0 };
+}
+
+test "terminal clipboard text paste event closes an open auth picker and /fork list before it pastes" {
+    const alloc = TestStd.testing.allocator;
+    var app = ClipboardTestFakeApp{ .alloc = alloc };
+    defer app.deinit();
+    app.attachWriteSink();
+    app.auth.openPicker(alloc);
+    try openTestForkMenu(&app);
+    try TestStd.testing.expect(app.auth.pickerView().active);
+    try TestStd.testing.expect(app.main_agent.session_persistence.fork_menu.active());
+
+    try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
+    try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+    try TestStd.testing.expect(!app.auth.pickerView().active);
+    try TestStd.testing.expect(!app.main_agent.session_persistence.fork_menu.active());
+    try TestStd.testing.expect(app.terminal_input_runtime.terminal_clipboard_reader.pending());
+
+    deliverTestClipboardPacket(&app, "type=read:status=OK");
+    try deliverTestDataChunk(&app, "dGV4dC9wbGFpbg==", "pasted over menus");
+    deliverTestClipboardPacket(&app, "type=read:status=DONE");
+    try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+    try TestStd.testing.expectEqualStrings("pasted over menus", app.input_runtime.edit_state.input.items);
+}
+
+test "terminal clipboard image paste event closes an open auth picker and /fork list before it requests the image" {
+    const alloc = TestStd.testing.allocator;
+    var app = ClipboardTestFakeApp{ .alloc = alloc };
+    defer app.deinit();
+    app.attachWriteSink();
+    app.auth.openPicker(alloc);
+    try openTestForkMenu(&app);
+
+    try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "image/png");
+    try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+    try TestStd.testing.expect(!app.auth.pickerView().active);
+    try TestStd.testing.expect(!app.main_agent.session_persistence.fork_menu.active());
+    try TestStd.testing.expectEqualStrings(
+        "\x1b]5522;type=read:pw=c2VjcmV0MTIz:name=UGFzdGUgZXZlbnQ=;aW1hZ2UvcG5n\x1b\\",
+        app.writtenBytes(),
+    );
+}
+
+test "terminal clipboard paste event dropped at a question prompt leaves an open /fork list open" {
+    const alloc = TestStd.testing.allocator;
+    var app = ClipboardTestFakeApp{ .alloc = alloc };
+    defer app.deinit();
+    app.attachWriteSink();
+
+    const opts = [_]TestTypes.QuestionOption{
+        .{ .label = "Yes", .description = null },
+    };
+    const entries = [_]TestTypes.QuestionBatchEntry{
+        .{ .question = "Choose", .options = &opts },
+    };
+    try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+    try openTestForkMenu(&app);
+
+    try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
+    try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+
+    try TestStd.testing.expectEqualStrings("", app.writtenBytes());
+    try TestStd.testing.expect(app.main_agent.session_persistence.fork_menu.active());
+    try TestStd.testing.expectEqualStrings("this prompt doesn't take pasted text", app.notice_body.items);
 }
 
 test "terminal clipboard listing with image/png in composer requests image/png without DECRQM" {

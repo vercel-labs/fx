@@ -425,6 +425,11 @@ const Owner = struct {
             conn.stream.close(o.io);
             o.gpa.destroy(conn);
         }
+        if (comptime builtin.is_test) {
+            if (count > 0) {
+                if (owner_test_controls.on_connections_reaped) |hook| hook(o.io, count);
+            }
+        }
     }
 
     /// Marks the route table's part of this client's leave as applied, and ends
@@ -1016,7 +1021,8 @@ fn ownerLoop(owner: *Owner) void {
                 holdEvent(owner, &held, shell_event.*);
             }
         }
-        if (engine_value.next(poll_ms)) |maybe| {
+        const loop_poll_ms: u32 = if (comptime builtin.is_test) owner_test_controls.poll_ms_override orelse poll_ms else poll_ms;
+        if (engine_value.next(loop_poll_ms)) |maybe| {
             if (maybe) |event| {
                 stepEngineEvent(owner, &state, &engine_value, &scratch, event);
             }
@@ -1768,26 +1774,64 @@ test "an owner takes 300 connections in turn and still serves a new one" {
     var fixture: fake_server.Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
+    const reap_timeout_ms: i64 = 5_000;
+    const ReapSignal = struct {
+        var mutex: std.Io.Mutex = .init;
+        var cond: std.Io.Condition = .init;
+        var reaped_total: usize = 0;
+
+        fn onReaped(io: std.Io, reaped: usize) void {
+            mutex.lockUncancelable(io);
+            reaped_total += reaped;
+            cond.broadcast(io);
+            mutex.unlock(io);
+        }
+    };
+    ReapSignal.mutex.lockUncancelable(testing.io);
+    ReapSignal.reaped_total = 0;
+    ReapSignal.mutex.unlock(testing.io);
+    // Set hooks before starting the owner thread and clear them only after join.
+    owner_test_controls.on_connections_reaped = ReapSignal.onReaped;
+    owner_test_controls.poll_ms_override = 1;
+
     var stop = std.atomic.Value(bool).init(false);
     const thread = try std.Thread.spawn(.{}, serveThread, .{ testing.io, alloc, home, &stop });
     var joined = false;
-    defer if (!joined) {
-        stop.store(true, .release);
-        thread.join();
-    };
+    defer {
+        if (!joined) {
+            stop.store(true, .release);
+            thread.join();
+        }
+        owner_test_controls.on_connections_reaped = null;
+        owner_test_controls.poll_ms_override = null;
+    }
     const path = try socketPath(alloc, home);
     defer alloc.free(path);
     try waitForSocket(path);
 
     // More connections than the table holds: each one's state is freed and
     // its id used again once both its tasks ended and the leave was applied.
-    for (0..300) |_| {
+    for (0..300) |i| {
         var client = try TestClient.connect(path);
         defer client.close();
         try registerFor(&client, fixture.server);
         try client.send(.bye);
-        // The owner loop ends the tasks and applies the leave on its next turn.
-        try testing.io.sleep(.fromMilliseconds(30), .awake);
+        // Wait until the owner loop has ended both tasks, applied the leave, and freed the slot.
+        const expected = i + 1;
+        const reap_deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + reap_timeout_ms;
+        ReapSignal.mutex.lockUncancelable(testing.io);
+        defer ReapSignal.mutex.unlock(testing.io);
+        while (ReapSignal.reaped_total < expected) {
+            const now_ms = std.Io.Clock.awake.now(testing.io).toMilliseconds();
+            if (now_ms >= reap_deadline) return error.ConnectionNeverReaped;
+            ReapSignal.cond.waitTimeout(testing.io, &ReapSignal.mutex, .{ .duration = .{
+                .raw = .fromMilliseconds(reap_deadline - now_ms),
+                .clock = .awake,
+            } }) catch |err| switch (err) {
+                error.Timeout => return error.ConnectionNeverReaped,
+                error.Canceled => return err,
+            };
+        }
     }
 
     var client = try TestClient.connect(path);
