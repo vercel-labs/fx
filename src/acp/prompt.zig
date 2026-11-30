@@ -1221,16 +1221,22 @@ test "an elicitation/complete that runs out of memory is traced without its id" 
     var responder = AcpElicitationResponderContext{ .acp = &ctx, .tool_call_id = "call_1", .operation_cancel_flag = null };
 
     var fail_once: testing_allocator.FailOnce = .{};
-    var index: usize = 0;
-    while (true) : (index += 1) {
-        fail_once = .{};
-        fail_once.failAfter(index);
-        try responder.accepted_url_ids.append(arena, try arena.dupe(u8, "elicit-do-not-trace"));
-        finishAcpUrlElicitations(&responder, fail_once.allocator(), undefined, .completed);
-        if (fail_once.count <= index) break;
+    // Each filler length sweeps every allocation, so for some length each of the three writes runs out of memory.
+    var runs: usize = 0;
+    var filler: usize = 0;
+    while (filler <= server.elicitation_filler_max) : (filler += 1) {
+        var index: usize = 0;
+        while (true) : (index += 1) {
+            fail_once = .{};
+            fail_once.failAfter(index);
+            try responder.accepted_url_ids.append(arena, try server.elicitationIdWithFiller(arena, filler));
+            finishAcpUrlElicitations(&responder, fail_once.allocator(), undefined, .completed);
+            if (fail_once.count <= index) break;
+        }
+        runs += index;
     }
-    // Only the last run, which ran out of memory in no allocation, wrote the notification.
-    try std.testing.expectEqual(@as(usize, 1), probe.frames);
+    // Each length's last run ran out of memory in no allocation, so it wrote the notification.
+    try std.testing.expectEqual(server.elicitation_filler_max + 1, probe.frames);
 
     debug_trace.shutdown();
     var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
@@ -1238,7 +1244,7 @@ test "an elicitation/complete that runs out of memory is traced without its id" 
     const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
     defer alloc.free(trace);
     // Each run that ran out of memory dropped its notification, and traced it once.
-    try std.testing.expectEqual(index, try server.countTraceLines(alloc, trace_path, "event=elicitation_complete_dropped err=OutOfMemory"));
+    try std.testing.expectEqual(runs, try server.countTraceLines(alloc, trace_path, "event=elicitation_complete_dropped err=OutOfMemory"));
     try std.testing.expect(std.mem.find(u8, trace, "elicit-do-not-trace") == null);
 }
 

@@ -6811,6 +6811,21 @@ test "ACP notifications and permission answers that run out of memory are traced
 /// Text in each payload that a trace test drops; the trace must never hold it.
 const trace_sentinel = "do-not-trace";
 
+/// Filler bytes after the id in the elicitation/complete sweeps. The params
+/// writer first grows to 155 bytes; with std's 128-byte cache line, the `}`
+/// write first allocates at filler 117 (the buffer is exactly full) and the id
+/// write at 118. The bound adds a margin above 118.
+pub const elicitation_filler_max: usize = 128;
+
+/// An elicitation id made of the traced sentinel and `filler` more bytes. The caller owns it.
+pub fn elicitationIdWithFiller(alloc: Allocator, filler: usize) ![]u8 {
+    const head = "elicit-" ++ trace_sentinel;
+    const id = try alloc.alloc(u8, head.len + filler);
+    @memcpy(id[0..head.len], head);
+    @memset(id[head.len..], 'x');
+    return id;
+}
+
 /// How many times `line` appears in the trace at `path`. Call it after
 /// expectTraceLines, which ends the trace, so every line is in the file.
 pub fn countTraceLines(alloc: Allocator, path: []const u8, line: []const u8) !usize {
@@ -7061,17 +7076,23 @@ test "an elicitation/complete that runs out of memory is traced without its id" 
     var state: ServerState = undefined;
     state.alloc = fail_once.allocator();
     state.writer = jsonrpc.Writer.initCallback(&probe, Probe.write);
-    var index: usize = 0;
-    while (true) : (index += 1) {
-        fail_once = .{};
-        fail_once.failAfter(index);
-        const id = try alloc.dupe(u8, "elicit-" ++ trace_sentinel);
-        publishLegacyUrlCompletion(&state, id);
-        if (fail_once.count <= index) break;
+    // Each filler length sweeps every allocation, so for some length each of the three writes runs out of memory.
+    var runs: usize = 0;
+    var filler: usize = 0;
+    while (filler <= elicitation_filler_max) : (filler += 1) {
+        var index: usize = 0;
+        while (true) : (index += 1) {
+            fail_once = .{};
+            fail_once.failAfter(index);
+            const id = try elicitationIdWithFiller(alloc, filler);
+            publishLegacyUrlCompletion(&state, id);
+            if (fail_once.count <= index) break;
+        }
+        runs += index;
     }
-    // Only the last run, which ran out of memory in no allocation, wrote the notification.
-    try std.testing.expectEqual(@as(usize, 1), probe.frames);
+    // Each length's last run ran out of memory in no allocation, so it wrote the notification.
+    try std.testing.expectEqual(elicitation_filler_max + 1, probe.frames);
     try expectTraceLines(alloc, trace_path, &.{"event=elicitation_complete_dropped err=OutOfMemory"});
     // Every other run dropped its notification, at whichever step ran out of memory, so each wrote its own line.
-    try std.testing.expectEqual(index, try countTraceLines(alloc, trace_path, "event=elicitation_complete_dropped err=OutOfMemory"));
+    try std.testing.expectEqual(runs, try countTraceLines(alloc, trace_path, "event=elicitation_complete_dropped err=OutOfMemory"));
 }
