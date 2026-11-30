@@ -860,12 +860,22 @@ test "maskSecretsInto output is a prefix of maskSecrets with no secret body at e
 /// the brackets and separators of JSON and shell text end every such run,
 /// and so do bytes that are not ASCII, which no key or token holds.
 fn inSecretRun(c: u8) bool {
-    if (c >= 0x80 or std.ascii.isWhitespace(c)) return false;
-    return switch (c) {
-        '"', '\'', '`', '\\', ',', ';', '(', ')', '[', ']', '{', '}', '<', '>', '|' => false,
-        else => true,
-    };
+    return secret_run_bytes[c];
 }
+
+/// `inSecretRun` for each byte, looked up rather than tested, since masking
+/// asks it for every byte of a long run.
+const secret_run_bytes: [256]bool = blk: {
+    var table: [256]bool = undefined;
+    for (&table, 0..) |*entry, byte| {
+        const c: u8 = @intCast(byte);
+        entry.* = c < 0x80 and !std.ascii.isWhitespace(c) and switch (c) {
+            '"', '\'', '`', '\\', ',', ';', '(', ')', '[', ']', '{', '}', '<', '>', '|' => false,
+            else => true,
+        };
+    }
+    break :blk table;
+};
 
 /// The secret spans of a text in order, as `findSecretSpan` finds them. The
 /// masking walk and `SecretValues.collect` both use it, so they find the same
@@ -1360,20 +1370,32 @@ const secret_line_end_window_bytes = 2 * max_cut_short_secret_len;
 const secret_prefix_room_bytes = 64;
 
 /// Whether the last secret that masking finds near the end of `line` ends at
-/// its end. It reads the run of secret bytes that ends the line, up to
-/// `max_secret_lookback` bytes, so a token longer than its usual window, such
-/// as a long OIDC token after `Bearer `, still shows its prefix. Each call
-/// reads at most that run and a window, so a run of joins stays linear in the
-/// bytes it joins.
+/// its end. It reads the last `secret_line_end_window_bytes` of the line. When
+/// none ends there and the run of secret bytes that ends the line starts
+/// before that window, as a long OIDC token after `Bearer ` can, it also looks
+/// for the secret that holds the run where the run starts, up to
+/// `max_secret_lookback` bytes back: once, from `secret_prefix_room_bytes`
+/// before the run's start. So a long run costs one walk over it, not a search
+/// at each of its bytes.
 fn secretEndsLine(line: []const u8) bool {
-    var run_start = line.len;
-    const lowest = line.len -| max_secret_lookback;
-    while (run_start > lowest and inSecretRun(line[run_start - 1])) run_start -= 1;
-    const tail = line[@min(line.len -| secret_line_end_window_bytes, run_start -| secret_prefix_room_bytes)..];
+    const window_start = line.len -| secret_line_end_window_bytes;
+    const tail = line[window_start..];
     var spans: SecretSpans = .{ .text = tail };
     var last_end: ?usize = null;
     while (spans.next()) |span| last_end = span.prefix_end + span.value_len;
-    return last_end == tail.len;
+    if (last_end == tail.len) return true;
+    // A line no longer than the window was read whole.
+    if (window_start == 0) return false;
+    var run_start = line.len;
+    const lowest = line.len -| max_secret_lookback;
+    while (run_start > lowest and inSecretRun(line[run_start - 1])) run_start -= 1;
+    if (run_start >= window_start + secret_prefix_room_bytes) return false;
+    var at = run_start -| secret_prefix_room_bytes;
+    while (at <= run_start and at < line.len) : (at += 1) {
+        const span = findSecretSpan(line, at) orelse continue;
+        if (span.prefix_end + span.value_len == line.len) return true;
+    }
+    return false;
 }
 
 test "joinLinesInsideSecrets rebuilds a secret that a line break splits" {
