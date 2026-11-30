@@ -4472,6 +4472,53 @@ if (durabilityKind === "queue") {
 // A stream that hands out one byte per read, each after a turn of the event
 // loop, so a character arrives in pieces and two readers that read at once
 // take turns byte by byte.
+// A World whose read from line 1 hands over its first chunk cut inside the
+// first multi-byte character after that line, so a reader that falls back to
+// the start still holds the character's first byte when it does.
+function cutAfterLineOne(lines) {
+  const bytesFrom = (line) => encoder.encode(lines.slice(line).join(""));
+  return {
+    createRunId: () => "01TESTRUN00000000000000000",
+    createQueueHandler: () => async () => {},
+    queue: async () => ({ messageId: "m1" }),
+    streams: {
+      async get(_runId, _stream, from = 0) {
+        const full = bytesFrom(from);
+        const cut = from === 1 ? full.indexOf(0xc3) + 1 : full.length;
+        return new ReadableStream({
+          start(controller) {
+            controller.enqueue(full.subarray(0, cut));
+            if (cut < full.length) controller.enqueue(full.subarray(cut));
+            controller.close();
+          },
+        });
+      },
+    },
+  };
+}
+
+test("stream(cursor) after a line with no epoch reads from the start with its own decoder", async () => {
+  const lines = [
+    { type: "turn_start", messageId: "t1", epoch: 5 },
+    { type: "legacy_note", messageId: "t1" },
+    { type: "text_delta", messageId: "t1", epoch: 1, delta: "STALE_é" },
+    { type: "text_delta", messageId: "t1", epoch: 5, delta: "CURRENT_é" },
+  ].map((line) => JSON.stringify(line) + "\n");
+  const agent = createDurableAgentFactory({
+    harness: () => ({ open: async () => { throw new Error("unused"); } }),
+    defaultDurability: () => world(cutAfterLineOne(lines)),
+  })();
+  try {
+    const session = agent.session("wrun_01TESTRUN00000000000000000");
+    const fromStart = (await readLines(session.stream(0), 8, 100)).filter((event) => event.cursor > 2);
+    const fromTwo = await readLines(session.stream(2), 8, 100);
+    assert.deepEqual(fromTwo, fromStart, "a reconnect at cursor 2 shows what a read from the start shows after it");
+    assert.deepEqual(fromTwo.map((event) => event.delta), ["CURRENT_é"], "line 0 sets the rank, so the stale line stays hidden");
+  } finally {
+    await agent.close();
+  }
+});
+
 function oneByteAtATime(stream) {
   const reader = stream.getReader();
   let pending = new Uint8Array(0);
