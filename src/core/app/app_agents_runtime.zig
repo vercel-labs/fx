@@ -471,6 +471,19 @@ fn parentMayResend(need: @FieldType(types.RouteRecoveryStatus, "need")) bool {
     };
 }
 
+/// What the user reads when a subagent's message reaches an agent that stops
+/// for fx's restart (`noteMessageDroppedForRestart`). The message is gone
+/// either way, but a prompt or a second Ctrl+G can still put the restart off,
+/// so it never says fx restarts.
+const message_dropped_for_restart_notice = "a message from {s} came while fx waits to restart and was not delivered";
+
+test "the notice for a message dropped while fx waits to restart never says fx restarts" {
+    var buf: [128]u8 = undefined;
+    const text = try std.mem.print(&buf, message_dropped_for_restart_notice, .{"app"});
+    try std.testing.expectEqualStrings("a message from app came while fx waits to restart and was not delivered", text);
+    try std.testing.expect(std.mem.find(u8, text, "restarts without") == null);
+}
+
 test "a subagent's parent may send again only a refused or a day-old request" {
     try std.testing.expect(parentMayResend(.rejected));
     try std.testing.expect(parentMayResend(.stale));
@@ -3689,12 +3702,12 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Tells the user that a subagent's message came while fx waits to
-        /// restart and that fx restarts without it. The trace names its
-        /// size, never its text.
+        /// restart and was not delivered. The trace names its size, never
+        /// its text.
         fn noteMessageDroppedForRestart(app: *App, sender: []const u8, bytes: usize) !void {
             debug_trace.logf("upgrade", "event=held_work_dropped kind=message bytes={d} reason=upgrade_restart", .{bytes});
             if (comptime !@hasDecl(App, "writeDomainNotice")) return;
-            const body = try app.alloc.print("a message from {s} came while fx waits to restart, so fx restarts without it", .{sender});
+            const body = try app.alloc.print(message_dropped_for_restart_notice, .{sender});
             defer app.alloc.free(body);
             try app.writeDomainNotice(.{ .topic = "update", .tone = .neutral, .body = body }, true);
         }

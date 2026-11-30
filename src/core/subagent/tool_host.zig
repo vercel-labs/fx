@@ -4974,7 +4974,7 @@ test "a message to a child whose restart was asked is refused with its text and 
     worker.requestYield();
     const refused = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "more" } }, "call-1", null);
     try std.testing.expect(std.mem.find(u8, refused, "\"error_code\":\"child_restarting\"") != null);
-    try std.testing.expect(std.mem.find(u8, refused, "This subagent is pausing for an upgrade restart. Send again after the restart.") != null);
+    try std.testing.expect(std.mem.find(u8, refused, "fx asked this subagent to stop for an upgrade restart, so it cannot take a message now. Send it again later.") != null);
     try std.testing.expect(!runtime.hasWaitingMessage(child_id));
     try std.testing.expectEqual(@as(usize, 1), fixture.runs.load(.seq_cst));
 
@@ -9193,7 +9193,7 @@ test "every refusal the host returns tells the model what happened and what to d
     runtime.report_sink = .{ .context = null, .post_fn = postRestarting };
     const restarting = try callTool(runtime, arena, .{ .message = .{ .agent = "parent", .message = "done" } }, "call-11r", null);
     try checkRefusalSentence(&problems, "the parent restarts for an upgrade", "no_parent", restarting);
-    if (std.mem.find(u8, restarting, "restarting for an upgrade") == null) try problems.print(alloc, "the parent restarts for an upgrade: the refusal does not name the restart: {s}\n", .{restarting});
+    if (std.mem.find(u8, restarting, "stop for an upgrade restart") == null) try problems.print(alloc, "the parent restarts for an upgrade: the refusal does not name the restart: {s}\n", .{restarting});
     runtime.report_sink = sink;
 
     // A subagent that is being closed.

@@ -154,8 +154,11 @@ pub const AutoUpgrade = struct {
     restart: RestartWait = .none,
     /// Main loop only. A prompt sent while `restart` is `.releasing` was told
     /// it waits for the restart, so another Enter does not say it again
-    /// (`app_upgrade_runtime` `noteHeldPrompt`).
+    /// (`app_upgrade_runtime` `writeHeldPromptNotice`).
     held_prompt_noted: bool = false,
+    /// Main loop only. Ctrl+G pressed while `restart` is `.releasing` was told
+    /// the restart is under way, so another press does not say it again.
+    releasing_noted: bool = false,
     /// Main loop only. Timestamp of the last key press routed to the app.
     last_user_input_ms: ?i64 = null,
     /// Main loop only. Timestamp when `state` was first observed as `.ready`.
