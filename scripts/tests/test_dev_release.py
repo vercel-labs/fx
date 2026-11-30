@@ -9,6 +9,8 @@ import tempfile
 import textwrap
 import unittest
 
+from scripts.tests.workflow_text import comment_out, has_line
+
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 DEV_RELEASE_PATH = REPO_ROOT / ".github" / "workflows" / "dev-release.yml"
@@ -129,12 +131,6 @@ def job_key(job: str, key: str) -> str:
     return "" if match is None else match.group(1).strip()
 
 
-def has_line(text: str, line: str) -> bool:
-    """Whether `line` is a whole YAML line of `text`, maybe with a comment
-    after it; a commented-out line does not count."""
-    return re.search(rf"(?m)^[ \t]*{re.escape(line)}(?:[ \t]+(?:#.*)?)?$", text) is not None
-
-
 def needs(job: str) -> set[str]:
     value = job_key(job, "needs")
     return set(re.findall(r"[A-Za-z0-9_-]+", value))
@@ -173,17 +169,17 @@ class DevReleaseScheduleTests(unittest.TestCase):
         minutes = [int(value) for value in minute.split(",")]
         self.assertEqual(len(minutes), 2)
         self.assertEqual(minutes[1] - minutes[0], 30)
-        self.assertIn("workflow_dispatch:", triggers)
+        self.assertTrue(has_line(triggers, "workflow_dispatch:"))
 
     def test_runs_for_different_commits_overlap(self) -> None:
         concurrency = top_level_block(self.workflow, "concurrency")
         self.assertIn("github.sha", concurrency)
-        self.assertIn("cancel-in-progress: false", concurrency)
+        self.assertTrue(has_line(concurrency, "cancel-in-progress: false"))
 
     def test_the_gate_is_ci_in_dev_gate_mode(self) -> None:
         gate = self.jobs["gate"]
         self.assertEqual(job_key(gate, "uses"), "./.github/workflows/ci.yml")
-        self.assertRegex(job_key(gate, "with"), r"dev_gate: true")
+        self.assertTrue(has_line(job_key(gate, "with"), "dev_gate: true"))
         self.assertEqual(needs(gate), {"plan"})
 
     def test_publish_waits_for_the_gate_and_runs_only_from_the_schedule_on_main(self) -> None:
@@ -197,16 +193,16 @@ class DevReleaseScheduleTests(unittest.TestCase):
     def test_publishes_go_one_at_a_time(self) -> None:
         publish = self.jobs["publish"]
         concurrency = job_key(publish, "concurrency")
-        self.assertIn("group: dev-release-publish", concurrency)
-        self.assertIn("cancel-in-progress: false", concurrency)
+        self.assertTrue(has_line(concurrency, "group: dev-release-publish"))
+        self.assertTrue(has_line(concurrency, "cancel-in-progress: false"))
         # Gates can end out of order, so a newer commit's waiting publish must
         # not be replaced by an older one's.
-        self.assertIn("queue: max", concurrency)
+        self.assertTrue(has_line(concurrency, "queue: max"))
         self.assertNotIn("github.sha", concurrency)
 
     def test_publish_builds_and_names_the_commit_the_gate_tested(self) -> None:
         publish = self.jobs["publish"]
-        self.assertIn("RELEASE_SHA: ${{ github.sha }}", publish)
+        self.assertTrue(has_line(publish, "RELEASE_SHA: ${{ github.sha }}"))
         for name in ("build", "web", "publish"):
             self.assertNotRegex(self.jobs[name], r"ref: \$\{\{ (?!github\.sha)", name)
 
@@ -220,16 +216,16 @@ class DevReleaseScheduleTests(unittest.TestCase):
         decide = step_script(publish, "Decide whether the dev channel moves")
         self.assertIn('"$CHANNEL_SHA"', decide)
         self.assertNotIn("releases.fx.sh", decide)
-        self.assertIn("CHANNEL_SHA: ${{ steps.channel.outputs.sha }}", publish)
+        self.assertTrue(has_line(publish, "CHANNEL_SHA: ${{ steps.channel.outputs.sha }}"))
         self.assertLess(publish.index(CHANNEL_STEP), publish.index("Decide whether the dev channel moves"))
 
     def test_a_commented_out_permission_is_not_granted(self) -> None:
-        workflow = DEV_RELEASE_PATH.read_text(encoding="utf-8")
+        publish = jobs(DEV_RELEASE_PATH.read_text(encoding="utf-8"))["publish"]
         for scope in ("actions: read", "contents: read"):
             with self.subTest(scope):
-                broken = workflow.replace(f"      {scope}\n", f"      # {scope}\n", 1)
-                self.assertNotEqual(workflow, broken)
-                self.assertFalse(has_line(job_key(jobs(broken)["publish"], "permissions"), scope))
+                # Comment out the publish job's own line, not an earlier one.
+                broken = comment_out(publish, scope)
+                self.assertFalse(has_line(job_key(broken, "permissions"), scope))
 
     def test_publish_downloads_only_its_own_artifacts(self) -> None:
         own = artifact_names(self.workflow, "actions/upload-artifact@v4")
@@ -240,7 +236,7 @@ class DevReleaseScheduleTests(unittest.TestCase):
             self.assertFalse(name.startswith("dev-"), f"ci.yml artifact {name} would reach the dev publish")
         download = re.search(r"uses: actions/download-artifact@v4\n\s+with:\n((?:\s{10}.*\n)+)", self.jobs["publish"])
         self.assertIsNotNone(download)
-        self.assertIn("pattern: dev-*", download.group(1))
+        self.assertTrue(has_line(download.group(1), "pattern: dev-*"))
 
     def test_build_and_web_skip_when_the_plan_says_no(self) -> None:
         for name in ("gate", "build", "web"):

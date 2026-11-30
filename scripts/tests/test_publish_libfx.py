@@ -11,7 +11,7 @@ import tempfile
 import textwrap
 import unittest
 
-from scripts.tests.workflow_text import step_end, workflow_job
+from scripts.tests.workflow_text import has_line, step_end, workflow_job
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -178,8 +178,8 @@ class PublishQueueTests(unittest.TestCase):
         workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
         block = re.search(r"^concurrency:\n((?:  .*\n)+)", workflow, re.MULTILINE)
         self.assertIsNotNone(block)
-        self.assertIn("cancel-in-progress: false", block.group(1))
-        self.assertRegex(block.group(1), r"(?m)^  queue: max$")
+        self.assertTrue(has_line(block.group(1), "cancel-in-progress: false"))
+        self.assertTrue(has_line(block.group(1), "queue: max"))
 
 
 class WaitForPublishedPackagesTests(unittest.TestCase):

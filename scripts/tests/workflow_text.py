@@ -35,3 +35,19 @@ def workflow_job(workflow: str, name: str) -> str:
         raise AssertionError(f"the workflow has no {name} job")
     end = JOB_END.search(workflow, header.end())
     return workflow[header.end() : len(workflow) if end is None else end.start()]
+
+
+def has_line(text: str, line: str) -> bool:
+    """Whether `line` is a whole YAML line of `text`, maybe with a comment
+    after it. A commented-out line, a line with more text, and a `#` glued to
+    the value, which YAML reads as part of the value, do not count."""
+    return re.search(rf"(?m)^[ \t]*{re.escape(line)}(?:[ \t]+(?:#.*)?)?$", text) is not None
+
+
+def comment_out(text: str, line: str) -> str:
+    """`text` with the first whole-line copy of `line` commented out, keeping
+    its indent and any trailing comment, as a test's broken workflow."""
+    found = re.search(rf"(?m)^([ \t]*){re.escape(line)}((?:[ \t]+(?:#.*)?)?)$", text)
+    if found is None:
+        raise AssertionError(f"no whole line {line!r} to comment out")
+    return f"{text[: found.start()]}{found.group(1)}# {line}{found.group(2)}{text[found.end() :]}"
