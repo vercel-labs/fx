@@ -165,6 +165,8 @@ pub fn parseCallOutcome(
 /// Check the wire boundary only. The server owns its tool's semantic assertions.
 pub fn validateArguments(alloc: Allocator, arguments_json: []const u8, limits: Limits) Error!void {
     if (arguments_json.len > limits.max_argument_bytes) return error.InstanceLimitExceeded;
+    // A deep parse costs many times its bytes, and `checkValueBounds` refuses past 64 levels anyway.
+    if (json_depth.exceedsDepth(arguments_json, server_json_depth.max_server_json_depth)) return error.InstanceLimitExceeded;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{ .parse_numbers = false }) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return error.InvalidJson;
@@ -654,6 +656,53 @@ test "tool argument boundary leaves semantic validation to the server" {
     try std.testing.expectError(error.InvalidJson, validateArguments(std.testing.allocator, "[]", .{}));
     try std.testing.expectError(error.InvalidJson, validateArguments(std.testing.allocator, "{", .{}));
     try std.testing.expectError(error.InstanceLimitExceeded, validateArguments(std.testing.allocator, "{}", .{ .max_argument_bytes = 1 }));
+}
+
+/// `{"a":` and `levels` nested arrays, closed when `closed`: arguments `levels + 1` deep.
+fn nestedArguments(alloc: Allocator, levels: usize, closed: bool) ![]u8 {
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(alloc);
+    try text.appendSlice(alloc, "{\"a\":");
+    try text.appendNTimes(alloc, '[', levels);
+    if (closed) {
+        try text.appendNTimes(alloc, ']', levels);
+        try text.append(alloc, '}');
+    }
+    return text.toOwnedSlice(alloc);
+}
+
+test "tool arguments validate as before up to a server's depth limit, and past it are too deep whether or not they parse" {
+    const alloc = std.testing.allocator;
+    for ([_]struct { usize, bool, ?Error }{
+        // The object is one level and `checkValueBounds` takes 64 more.
+        .{ 64, true, null },
+        .{ 65, true, error.InstanceLimitExceeded },
+        .{ server_json_depth.max_server_json_depth - 1, true, error.InstanceLimitExceeded },
+        .{ server_json_depth.max_server_json_depth, true, error.InstanceLimitExceeded },
+        .{ 10, false, error.InvalidJson },
+        .{ server_json_depth.max_server_json_depth - 1, false, error.InvalidJson },
+        .{ server_json_depth.max_server_json_depth, false, error.InstanceLimitExceeded },
+    }) |case| {
+        const levels, const closed, const expected = case;
+        const arguments = try nestedArguments(alloc, levels, closed);
+        defer alloc.free(arguments);
+        if (expected) |err| {
+            try std.testing.expectError(err, validateArguments(alloc, arguments, .{}));
+        } else try validateArguments(alloc, arguments, .{});
+    }
+}
+
+test "tool arguments nested past a server's depth limit cost their check less memory than their own bytes" {
+    const alloc = std.testing.allocator;
+    // Within the 1 MiB the arguments may take; parsed, each level takes many times its two bytes.
+    const arguments = try nestedArguments(alloc, 500_000, true);
+    defer alloc.free(arguments);
+    var live: testing_allocator.LiveBytes = .{ .child = testing_allocator.no_resize };
+    try std.testing.expectError(error.InstanceLimitExceeded, validateArguments(live.allocator(), arguments, .{}));
+    if (live.peak > arguments.len) {
+        std.debug.print("the check held {d} bytes at most, over the arguments' {d}\n", .{ live.peak, arguments.len });
+        return error.TestPeakOverLimit;
+    }
 }
 
 test "tool call content rejects malformed payloads and enforces item limits" {

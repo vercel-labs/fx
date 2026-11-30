@@ -210,22 +210,28 @@ fn plain_text(item: std.json.Value) ?[]const u8 {
     return if (text == .string) text.string else null;
 }
 
-/// How many `{`, `[`, `,` and `:` a JSON text has outside its strings. Every
-/// text of one JSON value has the same counts, whatever its spacing, key order,
-/// or escapes. Each kind is counted apart because a parse costs more for some
-/// than for others: one sum lets a text trade the commas of a flat array for
-/// as many nested arrays, which cost several times as much.
+/// How many `{`, `[`, `,` and `:`, strings, and other values (numbers, `true`,
+/// `false`, and `null`) a JSON text has outside its strings. Every text of one
+/// JSON value has the same counts, whatever its spacing, key order, or escapes.
+/// With all of them equal, a parse of the text holds as many values, items, and
+/// entries as the value's did. Each is counted apart because a parse costs
+/// more for some than for others: one sum lets a text trade the commas of a
+/// flat array for as many nested arrays, and without the values, `[[0],[0]]`
+/// has the marks of `[[],[]]`.
 const StructureMarks = struct {
     objects: usize = 0,
     arrays: usize = 0,
     commas: usize = 0,
     colons: usize = 0,
+    strings: usize = 0,
+    scalars: usize = 0,
 };
 
 fn text_structure_marks(text: []const u8) StructureMarks {
     var marks: StructureMarks = .{};
     var quoted = false;
     var escaped = false;
+    var in_scalar = false;
     for (text) |byte| {
         if (quoted) {
             if (escaped) {
@@ -233,8 +239,16 @@ fn text_structure_marks(text: []const u8) StructureMarks {
             } else if (byte == '\\') {
                 escaped = true;
             } else if (byte == '"') quoted = false;
-        } else switch (byte) {
-            '"' => quoted = true,
+            continue;
+        }
+        const scalar_byte = is_scalar_byte(byte);
+        if (scalar_byte and !in_scalar) marks.scalars += 1;
+        in_scalar = scalar_byte;
+        switch (byte) {
+            '"' => {
+                quoted = true;
+                marks.strings += 1;
+            },
             '{' => marks.objects += 1,
             '[' => marks.arrays += 1,
             ',' => marks.commas += 1,
@@ -245,6 +259,16 @@ fn text_structure_marks(text: []const u8) StructureMarks {
     return marks;
 }
 
+/// Whether `byte`, outside a string, is part of a number, `true`, `false`, or
+/// `null`: anything but JSON's whitespace, punctuation, and quote. In valid
+/// JSON, each run of such bytes is one value.
+fn is_scalar_byte(byte: u8) bool {
+    return switch (byte) {
+        ' ', '\t', '\n', '\r', '{', '}', '[', ']', ',', ':', '"' => false,
+        else => true,
+    };
+}
+
 /// `text_structure_marks` of any text of `value`.
 fn value_structure_marks(value: std.json.Value) StructureMarks {
     var marks: StructureMarks = .{};
@@ -252,9 +276,9 @@ fn value_structure_marks(value: std.json.Value) StructureMarks {
     return marks;
 }
 
-/// One mark for each array and object, a colon for each entry, and a comma
-/// between items and between entries. It recurses as deep as `value`, which
-/// `server_json_depth.require` bounds.
+/// One mark for each array and object, a colon and a string for each entry's
+/// key, a comma between items and between entries, and one for each string or
+/// other value. It recurses as deep as `value`, which `server_json_depth.require` bounds.
 fn add_value_structure_marks(marks: *StructureMarks, value: std.json.Value) void {
     switch (value) {
         .array => |array| {
@@ -265,11 +289,13 @@ fn add_value_structure_marks(marks: *StructureMarks, value: std.json.Value) void
         .object => |object| {
             marks.objects += 1;
             marks.colons += object.count();
+            marks.strings += object.count();
             marks.commas += object.count() -| 1;
             var it = object.iterator();
             while (it.next()) |entry| add_value_structure_marks(marks, entry.value_ptr.*);
         },
-        else => {},
+        .string => marks.strings += 1,
+        .null, .bool, .integer, .float, .number_string => marks.scalars += 1,
     }
 }
 
@@ -1146,6 +1172,8 @@ test "a JSON text has the structure marks of its value, whatever its spacing, ke
         "{\"a\":{\"b\":[1,2,{\"c\":null}]},\"d\":\"\\\"]\\\\\"}",
         "{ \"d\" : \"\\\"]\\\\\" ,\n\t\"a\" : { \"b\" : [ 1 , 2 , { \"c\" : null } ] } }",
         "[\"\\\\\",\"\\u005b\",\"a,b:c\",\"\\\"\",true]",
+        " [ -1.5e+3 , true,false , null ,\"x\" , 0 ] ",
+        "{\"a\":-0,\"\":[1e5,\"\"],\"b\":\"c\"}",
         text_utils.repeat("[", 50) ++ text_utils.repeat("]", 50),
     }) |text| {
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, text, .{ .parse_numbers = false });
@@ -1225,24 +1253,16 @@ fn nested_arrays_json(alloc: Allocator, marks: usize, chain_levels: usize) ![]u8
     return out.toOwnedSlice();
 }
 
-/// An array of `items` zeros: as many structure marks as items.
-fn flat_array_json(alloc: Allocator, items: usize) ![]u8 {
+/// An array of `count` copies of the JSON `item`.
+fn array_of_json(alloc: Allocator, item: []const u8, count: usize) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     const writer = &out.writer;
-    try writer.writeAll("[0");
-    for (1..items) |_| try writer.writeAll(",0");
-    try writer.writeByte(']');
-    return out.toOwnedSlice();
-}
-
-/// An array of `objects` objects `{"":0}`: three structure marks for each object.
-fn objects_array_json(alloc: Allocator, objects: usize) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-    const writer = &out.writer;
-    try writer.writeAll("[{\"\":0}");
-    for (1..objects) |_| try writer.writeAll(",{\"\":0}");
+    try writer.writeByte('[');
+    for (0..count) |index| {
+        if (index > 0) try writer.writeByte(',');
+        try writer.writeAll(item);
+    }
     try writer.writeByte(']');
     return out.toOwnedSlice();
 }
@@ -1254,22 +1274,23 @@ fn expect_text_kept_at_a_command_views_cost(text: []const u8, structured_json: [
     try expect_kept_at_a_command_views_cost(response);
 }
 
-/// About a million structure marks, as the shapes below trade them.
+/// About a million brackets, commas, and colons in all, as the shapes below trade them.
 const traded_marks = 1_000_000;
 
-test "a text of nested arrays with as many structure marks as a flat structured array costs the model's view no more memory than a command's" {
+test "a text of nested arrays with the count of brackets, commas, and colons of a flat structured array costs the model's view no more memory than a command's" {
     const alloc = std.testing.allocator;
     // With the outer array, the text is as deep as a server may send.
     const text = try nested_arrays_json(alloc, traded_marks, server_json_depth.max_server_json_depth - 1);
     defer alloc.free(text);
-    const structured = try flat_array_json(alloc, traded_marks);
+    // As many structure marks as items.
+    const structured = try array_of_json(alloc, "0", traded_marks);
     defer alloc.free(structured);
     try expect_text_kept_at_a_command_views_cost(text, structured);
 }
 
-test "a flat text with as many structure marks as structured nested arrays costs the model's view no more memory than a command's" {
+test "a flat text with the count of brackets, commas, and colons of structured nested arrays costs the model's view no more memory than a command's" {
     const alloc = std.testing.allocator;
-    const text = try flat_array_json(alloc, traded_marks);
+    const text = try array_of_json(alloc, "0", traded_marks);
     defer alloc.free(text);
     // `result` is one level, so the structured content may be one level less deep than the text.
     const structured = try nested_arrays_json(alloc, traded_marks, server_json_depth.max_server_json_depth - 2);
@@ -1277,12 +1298,22 @@ test "a flat text with as many structure marks as structured nested arrays costs
     try expect_text_kept_at_a_command_views_cost(text, structured);
 }
 
-test "a text of objects with as many structure marks as a flat structured array costs the model's view no more memory than a command's" {
+test "a text of objects with the count of brackets, commas, and colons of a flat structured array costs the model's view no more memory than a command's" {
     const alloc = std.testing.allocator;
+    // Three structure marks for each object.
     const objects = traded_marks / 3;
-    const text = try objects_array_json(alloc, objects);
+    const text = try array_of_json(alloc, "{\"\":0}", objects);
     defer alloc.free(text);
-    const structured = try flat_array_json(alloc, 3 * objects);
+    const structured = try array_of_json(alloc, "0", 3 * objects);
+    defer alloc.free(structured);
+    try expect_text_kept_at_a_command_views_cost(text, structured);
+}
+
+test "a text of single-item arrays with as many arrays and commas as structured empty arrays costs the model's view no more memory than a command's" {
+    const alloc = std.testing.allocator;
+    const text = try array_of_json(alloc, "[0]", traded_marks);
+    defer alloc.free(text);
+    const structured = try array_of_json(alloc, "[]", traded_marks);
     defer alloc.free(structured);
     try expect_text_kept_at_a_command_views_cost(text, structured);
 }
