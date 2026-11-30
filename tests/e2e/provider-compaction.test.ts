@@ -1315,6 +1315,32 @@ describe("provider compaction", () => {
     });
   }, 240_000);
 
+  test.skipIf(!tmuxAvailable())("a manual /compact that finds nothing to compact after a switch settles the earlier /compact, so the next turn sends the conversation as it was", async () => {
+    // On Claude, /compact waits for the next message. After a switch to
+    // Gemini, /compact finds one short turn, nothing to compact, and answers
+    // that request: the next turn compacts nothing.
+    const claude = FAMILIES.anthropic.model, gemini = "google/gemini-3-pro";
+    const models = [claude, gemini].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
+    await withTerminal(claude, { models }, async (terminal, { observed, counts, edits }) => {
+      await runTurns(terminal, 1, 1);
+      await terminal.sendText("/compact");
+      await terminal.waitForText("Context will be compacted before your next message.", 15_000);
+      await terminal.waitForStableComposer(10_000);
+      await switchModel(terminal, gemini);
+      await terminal.sendText("/compact");
+      await terminal.waitForText("No context to compact.", 15_000);
+      await terminal.waitForStableComposer(10_000);
+      const before = observed.length, fxBefore = counts.fx;
+      await runTurns(terminal, 2, 2);
+      expect(counts.provider).toBe(0);
+      expect(counts.fx).toBe(fxBefore);
+      const second = agentRequestFor(observed, before, 2)!;
+      expect(second.prompt.some(isFxSummary)).toBe(false);
+      expect(JSON.stringify(conversationOf(second))).toContain("TURN 1");
+      expect(edits).toEqual([]);
+    });
+  }, 240_000);
+
   test.skipIf(!tmuxAvailable())("a manual /compact between turns with fx's summary lets the next turn capture the current turn context, and the turn after sends it unchanged", async () => {
     // Neither model has provider compaction, so /compact writes fx's summary
     // at once and saves no copy with it. Nothing is sent between the summary
