@@ -462,7 +462,7 @@ pub const ServerState = struct {
         self.ending = true;
         // Terminals end with this process. Ending them first also releases
         // an active prompt waiting on one.
-        self.terminal_client.closeOwnedTerminals();
+        if (self.cfg.allowsNativeTools()) self.terminal_client.closeOwnedTerminals();
         reapActivePrompt(self, true);
         // After the prompt's thread, which can wait on the check.
         if (self.token_pass_run) |*check| check.finish(self.alloc, "shutdown");
@@ -472,8 +472,10 @@ pub const ServerState = struct {
         // `fx ask`. A prompt that is still running, or a `session/cancel` that left one at work, can leave a
         // subagent inside a command here.
         disableSubagentHost(self);
-        self.managed_executions.deinit();
-        self.terminal_client.deinit();
+        if (self.cfg.allowsNativeTools()) {
+            self.managed_executions.deinit();
+            self.terminal_client.deinit();
+        }
         closeActiveSession(self) catch |err| {
             debug_trace.logf(
                 "session",
@@ -502,7 +504,7 @@ pub const ServerState = struct {
         if (self.selected_model.len > 0) self.alloc.free(self.selected_model);
         if (self.configured_model.len > 0) self.alloc.free(self.configured_model);
         self.permission_rules.deinit(self.alloc);
-        self.skills.deinit(self.alloc);
+        if (!self.cfg.minimalKernel()) self.skills.deinit(self.alloc);
         self.context_snapshot.deinit(self.alloc);
         self.worker.deinit(std.heap.c_allocator);
         for (self.report_calls.items) |*call| call.deinit(std.heap.c_allocator);
@@ -1032,6 +1034,7 @@ fn destroyActiveSession(state: *ServerState) void {
 }
 
 pub fn enableSubagentHost(state: *ServerState) void {
+    if (!state.cfg.allowsNativeTools()) return;
     disableSubagentHost(state);
     const active = if (state.active_session) |*session| session else return;
     const v2 = active.v2 orelse return;
@@ -1209,6 +1212,8 @@ fn resolveSubagentAuthority(
 /// Joins the child threads before the session they append to can close
 /// (`tests/tla/session_manager/Wiring.tla` ParentOutlivesChildren).
 pub fn disableSubagentHost(state: *ServerState) void {
+    // The host is never created when native tools are off, so nothing is left to free.
+    if (!state.cfg.allowsNativeTools()) return;
     if (state.subagent_host) |host| {
         host.deinit();
         state.subagent_host = null;
