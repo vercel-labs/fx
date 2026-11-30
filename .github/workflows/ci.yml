@@ -132,7 +132,7 @@ jobs:
       # Every driver reads TLC's output through tests/tla/drivers/lib/, so its
       # tests run on every pull request.
       - name: Test the code the TLA+ drivers share
-        run: bun test ./tests/tla/drivers/lib/
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/lib/
 
       - name: Check CLI shape
         run: python3 -m scripts.check_cli_shape
