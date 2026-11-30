@@ -10,6 +10,7 @@ const configured_provider = @import("../config/configured_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const secret = @import("secret.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 
 const expiry_margin_s: i64 = 60;
 const wait_poll_ms: i64 = 25;
@@ -509,7 +510,10 @@ fn freeHeaders(alloc: std.mem.Allocator, headers: []command_helper.Header) void 
 fn dupeArgv(alloc: std.mem.Allocator, argv: []const []const u8) std.mem.Allocator.Error![][]u8 {
     const copy = try alloc.alloc([]u8, argv.len);
     var filled: usize = 0;
-    errdefer freeArgv(alloc, copy[0..filled]);
+    errdefer {
+        for (copy[0..filled]) |arg| alloc.free(arg);
+        alloc.free(copy);
+    }
     for (argv) |arg| {
         copy[filled] = try alloc.dupe(u8, arg);
         filled += 1;
@@ -520,6 +524,19 @@ fn dupeArgv(alloc: std.mem.Allocator, argv: []const []const u8) std.mem.Allocato
 fn freeArgv(alloc: std.mem.Allocator, argv: [][]u8) void {
     for (argv) |arg| alloc.free(arg);
     alloc.free(argv);
+}
+
+test "dupeArgv frees what it copied when an allocation fails" {
+    const Check = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const argv = [_][]const u8{ "helper", "--profile", "work", "" };
+            const copy = try dupeArgv(alloc, &argv);
+            defer freeArgv(alloc, copy);
+            try std.testing.expectEqualStrings("--profile", copy[1]);
+            try std.testing.expectEqualStrings("work", copy[2]);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Check.run, .{});
 }
 
 /// Stops every run, clears every entry, and lets helpers start again. Tests

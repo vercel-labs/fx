@@ -32,6 +32,7 @@ import {
   turnSettled,
 } from "./tmux-helpers";
 import { stdoutFrames } from "./render-lab/tape";
+import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { logLines, onlySessionId } from "./saved-sessions";
 
 const SKIP = !tmuxAvailable();
@@ -3863,6 +3864,80 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       await session.resizeWindow(120, 40);
       expect(await expectAnsweredBlock("resumed, then resized to 120", 120)).toEqual(wide);
       await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/trace masks long secrets typed as question answers, also where the screen wraps them",
+    async () => {
+      const apiKey = "sk-ant-api03-" + "A".repeat(70) + "LEAKED_API_TAIL_987654321";
+      const bearerAnswer =
+        "Please configure the staging webhook using Authorization: Bearer LEAKED_BEARER_SECRET_VALUE_987654";
+      const handled = "secret answers recorded";
+      const traceDir = mkdtempSync(join(tmpdir(), "fx-decision-trace-"));
+      try {
+        const ctx = await launchScenario(
+          [
+            outerToolCalls([
+              {
+                id: "secret_answers_1",
+                name: "ask_user_question",
+                input: {
+                  questions: [
+                    { question: "Paste the staging API key?", options: [{ label: "Skip" }, { label: "Use default" }] },
+                    { question: "How should the webhook authenticate?", options: [{ label: "None" }, { label: "Basic" }] },
+                  ],
+                },
+              },
+            ]),
+            outerText(handled),
+          ],
+          "input",
+          { TMPDIR: traceDir },
+        );
+        await ctx.session.sendText("Configure the staging webhook.");
+        for (const [label, question, answer] of [
+          ["api key", "Paste the staging API key?", apiKey],
+          ["bearer token", "How should the webhook authenticate?", bearerAnswer],
+        ] as const) {
+          await waitForQuestionPane(ctx.session, `${label} question`, (value) => value.includes(question));
+          await ctx.session.sendLiteralText("3");
+          await waitForQuestionPane(ctx.session, `${label} freeform`, (value) =>
+            hasQuestionSelection(value, 3, ""),
+          );
+          await ctx.session.sendLiteralText(answer);
+          await ctx.session.sendKeys("Enter");
+        }
+        await ctx.session.waitForText(handled, TIMEOUT);
+
+        // At 80 columns the screen wraps the key across rows, so the visible
+        // rows hold pieces of it that only whole-value masking catches.
+        await ctx.session.resizeWindow(80, 30);
+        await waitForGridState(ctx.session, "answers at 80 columns", (rows) =>
+          rows.some((row) => row.includes(handled)),
+        );
+        const before = new Set(traceReportNames(traceDir));
+        await ctx.session.sendText("/trace");
+        const report = await waitForNewTraceReport(traceDir, before, TIMEOUT);
+
+        const answered = report.all("transcript_entry").filter((record) => record.kind === "question_answers");
+        expect(answered).toHaveLength(1);
+        const text = String(answered[0]!.text);
+        expect(text).toContain("Paste the staging API key?");
+        expect(text).toContain("How should the webhook authenticate?");
+        expect(text.split("[redacted]").length - 1).toBeGreaterThanOrEqual(2);
+        const rendererState = report.one("renderer_state") as {
+          shadow_grid?: { visible_rows?: Array<{ text?: string }> };
+        };
+        const visibleRows = rendererState.shadow_grid?.visible_rows ?? [];
+        expect(visibleRows.some((row) => String(row.text ?? "").includes("How should the webhook"))).toBe(true);
+        // No part of either secret reaches any record, the visible rows included.
+        for (const piece of ["LEAKED", "sk-ant-api03-"]) expect(report.text).not.toContain(piece);
+        await assertProcessAliveAndClean(ctx);
+      } finally {
+        rmSync(traceDir, { recursive: true, force: true });
+      }
     },
     TIMEOUT,
   );
