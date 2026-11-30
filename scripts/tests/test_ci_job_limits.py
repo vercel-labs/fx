@@ -8,6 +8,7 @@ the image's glibc.
 
 from __future__ import annotations
 
+import fnmatch
 import pathlib
 import re
 import unittest
@@ -27,6 +28,21 @@ def job_key(job: str, key: str) -> str | None:
     return None if found is None else found.group(1)
 
 
+FX_BUILD = "fx-linux-x86_64"
+
+
+def downloads_fx_build(job: str) -> bool:
+    """Whether a step of `job` names the fx build, as an artifact name or a
+    download pattern, quoted or not, with or without a trailing comment."""
+    for key, value in re.findall(r"(?m)^\s+(name|pattern):[ \t]*(.+?)[ \t]*$", job):
+        value = re.sub(r"[ \t]+#.*$", "", value).strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if (key == "name" and value == FX_BUILD) or (key == "pattern" and fnmatch.fnmatchcase(FX_BUILD, value)):
+            return True
+    return False
+
+
 def problems(workflow: str) -> list[str]:
     found = []
     all_jobs = jobs(workflow)
@@ -35,7 +51,7 @@ def problems(workflow: str) -> list[str]:
         limit = job_key(job, "timeout-minutes")
         if limit is None or not limit.isdigit() or int(limit) < 1:
             found.append(f"{name} has no timeout-minutes")
-        if name != "build" and re.search(r"(?m)^\s+name: fx-linux-x86_64[ \t]*$", job):
+        if name != "build" and downloads_fx_build(job):
             image = job_key(job, "runs-on")
             if image != build_image:
                 found.append(f"{name} downloads fx-linux-x86_64 on {image}, not on build's {build_image}")
@@ -61,6 +77,23 @@ class CiJobLimitTests(unittest.TestCase):
         end = workflow.index("runs-on: ubuntu-24.04", start)
         broken = workflow[:end] + "runs-on: ubuntu-latest" + workflow[end + len("runs-on: ubuntu-24.04") :]
         self.assertIn("drivers downloads fx-linux-x86_64 on ubuntu-latest, not on build's ubuntu-24.04", problems(broken))
+
+    def test_an_fx_download_written_another_way_is_found(self) -> None:
+        workflow = CI.read_text(encoding="utf-8")
+        start = workflow.index("\n  drivers:\n")
+        image = workflow.index("runs-on: ubuntu-24.04", start)
+        moved = workflow[:image] + "runs-on: ubuntu-latest" + workflow[image + len("runs-on: ubuntu-24.04") :]
+        name = moved.index("          name: fx-linux-x86_64\n", start)
+        line = "          name: fx-linux-x86_64\n"
+        for written in (
+            '          name: "fx-linux-x86_64"\n',
+            "          name: 'fx-linux-x86_64'\n",
+            "          name: fx-linux-x86_64  # the shared build\n",
+            "          pattern: fx-linux-*\n",
+        ):
+            with self.subTest(written.strip()):
+                broken = moved[:name] + written + moved[name + len(line) :]
+                self.assertIn("drivers downloads fx-linux-x86_64 on ubuntu-latest, not on build's ubuntu-24.04", problems(broken))
 
     def test_the_build_job_still_makes_the_fx_build(self) -> None:
         build = jobs(CI.read_text(encoding="utf-8"))["build"]
