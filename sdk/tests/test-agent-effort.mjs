@@ -218,4 +218,62 @@ async function runPrompt(agent) {
   assert.match(JSON.stringify(last.content), /second turn/);
 }
 
+// A GPT-6 session restored at the model's default effort still names its
+// first effort and sends its saved updates, though no option asks for the
+// catalog: the turn looks up the efforts the model lists (D106).
+for (const restoredModel of ["openai/gpt-6.1-sol", { id: "openai/gpt-6.1-sol", effort: "auto" }]) {
+  const model = "openai/gpt-6.1-sol";
+  const label = typeof restoredModel === "string" ? "a plain model id" : `effort ${restoredModel.effort}`;
+  const gateway = mockGateway();
+  const gptCatalog = {
+    object: "list",
+    data: [{ id: model, type: "language", tags: ["reasoning"], reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }] }],
+  };
+  let catalogFetches = 0;
+  const fetch = (url, init = {}) => {
+    if (String(init.method ?? "GET").toUpperCase() !== "GET") return gateway.fetch(url, init);
+    catalogFetches += 1;
+    return Promise.resolve(Response.json(gptCatalog));
+  };
+  const runTurn = async (checkpoint, modelOption, text) => {
+    const agent = await createFxEngine({ ...baseOptions, fetch, ...(checkpoint ? { checkpoint } : {}), model: modelOption });
+    for await (const _ of agent.prompt(text)) {}
+    const saved = await agent.checkpoint();
+    await agent.close();
+    return saved;
+  };
+  const isUpdate = (message) => message.role === "system" && message.providerOptions?.openai?.reasoningEffortUpdate !== undefined;
+  const updatesOf = (body) => body.prompt.filter(isUpdate).map((message) => message.providerOptions.openai.reasoningEffortUpdate);
+  const expectUpdateBeforeLastMessage = (body, effort, text) => {
+    assert.deepEqual(body.prompt.at(-2), { role: "system", content: "", providerOptions: { openai: { reasoningEffortUpdate: effort } } }, `${label}: the ${effort} update comes right before the turn's message`);
+    assert.equal(body.prompt.at(-1).role, "user");
+    assert.match(JSON.stringify(body.prompt.at(-1).content), new RegExp(text));
+  };
+
+  const first = await runTurn(null, { id: model, effort: "high" }, "first turn");
+  const second = await runTurn(first, { id: model, effort: "low" }, "second turn");
+  const fetchesBeforeThird = catalogFetches;
+  const third = await runTurn(second, restoredModel, "third turn");
+  const fetchesForThird = catalogFetches - fetchesBeforeThird;
+
+  assert.equal(gateway.state.chatBodies.length, 3);
+  const [, secondBody, thirdBody] = gateway.state.chatBodies;
+  assert.equal(thirdBody.reasoning, "high", `${label}: the restored turn keeps the session's first effort`);
+  assert.deepEqual(updatesOf(thirdBody), ["low", "medium"], `${label}: the saved update, then the default's`);
+  // The earlier turns go as they went: the second turn's request is the start
+  // of the third's, its low update included.
+  assert.deepEqual(thirdBody.prompt.slice(0, secondBody.prompt.length), secondBody.prompt, `${label}: the earlier requests are sent unchanged`);
+  expectUpdateBeforeLastMessage(thirdBody, "medium", "third turn");
+  const thirdJson = new TextDecoder().decode(new Uint8Array(third));
+  assert.match(thirdJson, /"effort_update":"medium"/, `${label}: the new checkpoint saves the medium update`);
+  assert.ok(fetchesForThird > 0, `${label}: the restored turn looks up the model's efforts`);
+
+  await runTurn(third, { id: model, effort: "high" }, "fourth turn");
+  const fourthBody = gateway.state.chatBodies[3];
+  assert.equal(fourthBody.reasoning, "high");
+  assert.deepEqual(updatesOf(fourthBody), ["low", "medium", "high"], `${label}: a later turn keeps every earlier update`);
+  assert.deepEqual(fourthBody.prompt.slice(0, thirdBody.prompt.length), thirdBody.prompt, `${label}: the third turn's request is the start of the fourth's`);
+  expectUpdateBeforeLastMessage(fourthBody, "high", "fourth turn");
+}
+
 console.log(`${backend} agent effort support passed`);
