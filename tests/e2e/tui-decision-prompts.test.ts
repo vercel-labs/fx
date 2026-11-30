@@ -12,7 +12,7 @@ import {
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { FX_BIN, runFx, shellQuote } from "../evals/eval-helpers";
 import {
   findFooterBlocks,
   isDividerRow,
@@ -707,7 +707,7 @@ async function launchScenario(
   writeFileSync(stderrPath, "");
 
   session = await TmuxSession.create({
-    cmd: `env -u VERCEL_OIDC_TOKEN ${FX_BIN} 2>${stderrPath}`,
+    cmd: `env -u VERCEL_OIDC_TOKEN ${shellQuote(FX_BIN)} 2>${shellQuote(stderrPath)}`,
     cwd: root.workspace,
     env: definedStringEnv(fakeGatewayEnv(root, gateway, {
       FX_TRACE_LOG: tracePath,
@@ -883,7 +883,7 @@ async function resumeLastSession(ctx: Awaited<ReturnType<typeof launchScenario>>
   expect(await ctx.session.waitForSessionEnd(TIMEOUT)).toBe(true);
   await ctx.session.kill();
   return TmuxSession.create({
-    cmd: `env -u VERCEL_OIDC_TOKEN ${FX_BIN} --resume last 2>${ctx.stderrPath}`,
+    cmd: `env -u VERCEL_OIDC_TOKEN ${shellQuote(FX_BIN)} --resume last 2>${shellQuote(ctx.stderrPath)}`,
     cwd: ctx.root.workspace,
     env: definedStringEnv(fakeGatewayEnv(ctx.root, ctx.gateway)),
     width: 120,

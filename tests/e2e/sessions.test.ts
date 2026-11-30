@@ -7262,7 +7262,7 @@ function attachDiskImage(image: string, mountpoint: string) {
 }
 
 function fillDisk(mountpoint: string) {
-  Bun.spawnSync(["/bin/sh", "-c", `head -c 100000000 /dev/zero > '${mountpoint}/.filler' 2>/dev/null; true`]);
+  Bun.spawnSync(["/bin/sh", "-c", `head -c 100000000 /dev/zero > ${shellQuote(join(mountpoint, ".filler"))} 2>/dev/null; true`]);
 }
 
 type GridAttempt = { entered: boolean; said: string };
