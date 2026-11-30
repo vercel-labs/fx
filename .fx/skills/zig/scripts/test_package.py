@@ -5,7 +5,9 @@ Run from the skill folder: python3 -m unittest discover -s scripts
 import json
 import os
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -182,6 +184,117 @@ class Package(unittest.TestCase):
                 if name.endswith((".md", ".py", ".json", ".yaml", ".zig")) and name != "test_package.py":
                     out.append(os.path.relpath(os.path.join(root, name), ROOT))
         return out
+
+
+def can_still_read(folder):
+    """True when this process can still look inside the folder, so a permission test would prove nothing."""
+    try:
+        os.lstat(os.path.join(folder, "."))
+        return True
+    except OSError:
+        return False
+
+
+class WalkUnsearchable(unittest.TestCase):
+    """zig_files names a folder it cannot search in errors, and skips no entry in silence.
+
+    Run with the capabilities dropped, so root cannot read a 0000 or 0444 path:
+      setpriv --inh-caps=-all --bounding-set=-all --ambient-caps=-all python3 -m unittest discover -s scripts
+    Where this process can still read the path, a case skips rather than passes.
+    """
+
+    def setUp(self):
+        from zig_source import display, zig_files
+        self.display, self.zig_files = display, zig_files
+        self.tmp = tempfile.mkdtemp()
+        self.folders = []
+        self.addCleanup(self.cleanup)
+
+    def cleanup(self):
+        for folder in self.folders:
+            os.chmod(folder, 0o755)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def make(self, *parts, mode=0o755):
+        path = os.path.join(self.tmp, *parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self.folders.append(path)
+        os.makedirs(path, exist_ok=True)
+        os.chmod(path, mode)
+        return path
+
+    def write(self, *parts):
+        path = os.path.join(self.tmp, *parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("const x = 1;\n")
+        return path
+
+    def walk(self, path):
+        errors, warnings = [], []
+        files = sorted(self.zig_files([path], errors, warnings))
+        return files, errors, warnings
+
+    def skip_if_readable(self, folder):
+        if can_still_read(folder):
+            self.skipTest("this process can still read the folder; run with the capabilities dropped (see the class docstring)")
+
+    def test_folder_listed_but_not_searched_is_an_error(self):
+        src = self.make("src")
+        a = self.write("src", "a.zig")
+        locked = self.make("src", "locked")
+        self.write("src", "locked", "hidden.zig")
+        os.chmod(locked, 0o444)
+        self.skip_if_readable(locked)
+        files, errors, warnings = self.walk(src)
+        self.assertEqual(files, [a])
+        self.assertEqual(len(errors), 1, errors)
+        self.assertTrue(errors[0].startswith(self.display(locked) + ":"), errors)
+
+    def test_folder_listed_with_only_a_link_is_an_error(self):
+        src = self.make("src")
+        a = self.write("src", "a.zig")
+        outside = self.make("outside")
+        self.write("outside", "x.zig")
+        nox = self.make("src", "nox_link")
+        os.symlink(outside, os.path.join(nox, "link"))
+        os.chmod(nox, 0o444)
+        self.skip_if_readable(nox)
+        files, errors, warnings = self.walk(src)
+        self.assertEqual(files, [a])
+        self.assertEqual(len(errors), 1, errors)
+        self.assertTrue(errors[0].startswith(self.display(nox) + ":"), errors)
+        self.assertEqual(warnings, [])
+
+    def test_unreadable_zig_file_in_a_searchable_folder_fails_the_check(self):
+        src = self.make("src")
+        self.write("src", "a.zig")
+        secret = self.write("src", "secret.zig")
+        os.chmod(secret, 0o000)
+        try:
+            with open(secret, "rb"):
+                pass
+            self.skipTest("this process can still read the file; run with the capabilities dropped (see the class docstring)")
+        except OSError:
+            pass
+        result = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "check_deprecated.py"), src],
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("secret.zig", result.stderr)
+
+    def test_searchable_folder_keeps_its_link_warning_and_skip_dirs(self):
+        src = self.make("src")
+        a = self.write("src", "a.zig")
+        outside = self.make("outside")
+        self.write("outside", "x.zig")
+        os.symlink(outside, os.path.join(src, "linked"))
+        self.write("src", "node_modules", "skipped.zig")
+        files, errors, warnings = self.walk(src)
+        self.assertEqual(files, [a])
+        self.assertEqual(errors, [])
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn("linked", warnings[0])
+        self.assertIn("skipped a symbolic link", warnings[0])
 
 
 if __name__ == "__main__":
