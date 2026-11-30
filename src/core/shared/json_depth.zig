@@ -47,7 +47,7 @@ pub fn exceedsDepth(text: []const u8, max: usize) bool {
 /// keeps the check cheap when fx loads a session.
 fn stringEnd(text: []const u8, start: usize) usize {
     var from = start;
-    while (std.mem.indexOfScalarPos(u8, text, from, '"')) |quote| {
+    while (std.mem.findScalarPos(u8, text, from, '"')) |quote| {
         var backslashes: usize = 0;
         while (quote - backslashes > start and text[quote - backslashes - 1] == '\\') backslashes += 1;
         if (backslashes % 2 == 0) return quote;
