@@ -2426,9 +2426,11 @@ test "sign-in cancellation notifies failure without saving" {
     try std.testing.expectEqual(@as(usize, 1), state.finish_count);
 }
 
-/// Answers the team list as a server error, or fails the request with `err`.
+/// Answers the team list as a server error, or as a 200 with `accepted_body`,
+/// or fails the request with `err`.
 const FailingTeamsTransport = struct {
     err: ?anyerror = null,
+    accepted_body: ?[]const u8 = null,
 
     fn provider(self: *FailingTeamsTransport) oauth_transport.Provider {
         return .{ .context = self, .execute_fn = execute };
@@ -2437,6 +2439,7 @@ const FailingTeamsTransport = struct {
     fn execute(raw: ?*anyopaque, alloc: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
         const self: *FailingTeamsTransport = @ptrCast(@alignCast(raw.?));
         if (self.err) |err| return err;
+        if (self.accepted_body) |body| return .{ .disposition = .accepted, .body = try alloc.dupe(u8, body) };
         return .{ .disposition = .rejected, .body = try alloc.dupe(u8, "") };
     }
 };
@@ -2451,6 +2454,22 @@ test "a sign-in whose team list fails does not complete" {
     try std.testing.expectError(error.Cancelled, completeSignIn(null, alloc, cancelled.provider(), "https://vercel.test", "client", &token));
     var out_of_memory: FailingTeamsTransport = .{ .err = error.OutOfMemory };
     try std.testing.expectError(error.OutOfMemory, completeSignIn(null, alloc, out_of_memory.provider(), "https://vercel.test", "client", &token));
+}
+
+test "a sign-in whose team request fails in the transport fails as a team request failure" {
+    const alloc = std.testing.allocator;
+    var token = try testTokenSet(alloc);
+    defer token.deinit(alloc);
+    var failed_request: FailingTeamsTransport = .{ .err = error.OAuthRequestFailed };
+    try std.testing.expectError(error.TeamRequestFailed, completeSignIn(null, alloc, failed_request.provider(), "https://vercel.test", "client", &token));
+}
+
+test "a sign-in whose team list is not valid JSON fails as a team request failure" {
+    const alloc = std.testing.allocator;
+    var token = try testTokenSet(alloc);
+    defer token.deinit(alloc);
+    var malformed: FailingTeamsTransport = .{ .accepted_body = "{\"teams\":[" };
+    try std.testing.expectError(error.TeamRequestFailed, completeSignIn(null, alloc, malformed.provider(), "https://vercel.test", "client", &token));
 }
 
 fn countSave(raw: ?*anyopaque, _: Allocator, _: SignInCompletion) !void {
