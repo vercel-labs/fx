@@ -1081,6 +1081,129 @@ test "a permission request whose write fails leaves nothing in the outbound regi
     try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
 }
 
+test "a host tool request that runs out of memory before it is written reports it and frees its slot" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Answers the request once it is written, so a run without an
+    // out-of-memory failure finishes. The answer uses the arena.
+    const Host = struct {
+        state: *server.ServerState,
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (std.mem.find(u8, frame, "\"libfx/tool_call\"") == null) return;
+            const result = try self.state.alloc.dupe(u8, "{\"content\":\"done\"}");
+            self.state.outbound_mutex.lockUncancelable(io_mod.getIo());
+            defer self.state.outbound_mutex.unlock(io_mod.getIo());
+            var pending = self.state.pending_outbound.valueIterator();
+            pending.next().?.response = .{ .result_json = result };
+        }
+    };
+    var fail_once: testing_allocator.FailOnce = .{};
+    const alloc = fail_once.allocator();
+    var wrong: usize = 0;
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        fail_once = .{};
+        fail_once.failAfter(index);
+        var state = try initTestAcpState(arena, "/tmp/workspace", .ask);
+        defer state.deinit();
+        var answerer: Host = .{ .state = &state };
+        state.writer = jsonrpc.Writer.initCallback(&answerer, Host.write);
+        const result = callHostTool(&state, alloc, "todo", "call_1", "{}", 1024, null);
+        const triggered = fail_once.count > index;
+        if (triggered and testing_allocator.notOutOfMemory("callHostTool", result)) wrong += 1;
+        if (result) |found| found.deinit(alloc) else |_| {}
+        if (state.pending_outbound.count() != 0) wrong += 1;
+        if (!triggered) break;
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "permission params that run out of memory report it, not a write failure" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fail_once: testing_allocator.FailOnce = .{};
+    const alloc = fail_once.allocator();
+    const call: ToolCall = .{ .id = "call_1", .name = "shell", .arguments_json = "{\"command\":\"ls\"}" };
+    var wrong: usize = 0;
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        fail_once = .{};
+        fail_once.failAfter(index);
+        var state = try initTestAcpState(arena, "/tmp/workspace", .ask);
+        defer state.deinit();
+        state.writer = jsonrpc.Writer.initCallback(null, failPermissionRequestFrame);
+        var ctx = AcpContext{ .alloc = arena, .state = &state, .session_id = "session_1" };
+        defer ctx.deinitPublishedToolCalls();
+        // Publishes the call's card first, so every failure below lands in the
+        // request's own writes, not in the card's (a path outside this check).
+        _ = try ctx.sendToolCallPending(arena, call);
+        const result = requestAcpPermission(&ctx, alloc, .{ .label = "run a command" }, call, null, null);
+        const triggered = fail_once.count > index;
+        if (triggered and testing_allocator.notOutOfMemory("requestAcpPermission", result)) wrong += 1;
+        if (result) |found| {
+            var owned = found;
+            owned.deinit();
+        } else |_| {}
+        if (state.pending_outbound.count() != 0) wrong += 1;
+        if (!triggered) break;
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "an elicitation/complete that runs out of memory is traced without its id" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "elicitation-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "acp");
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Probe = struct {
+        frames: usize = 0,
+        fn write(raw: ?*anyopaque, _: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.frames += 1;
+        }
+    };
+    var probe: Probe = .{};
+    var state = try initTestAcpState(arena, "/tmp/workspace", .ask);
+    defer state.deinit();
+    state.writer = jsonrpc.Writer.initCallback(&probe, Probe.write);
+    var ctx = AcpContext{ .alloc = arena, .state = &state, .session_id = "session_1" };
+    defer ctx.deinitPublishedToolCalls();
+    var responder = AcpElicitationResponderContext{ .acp = &ctx, .tool_call_id = "call_1", .operation_cancel_flag = null };
+
+    var fail_once: testing_allocator.FailOnce = .{};
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        fail_once = .{};
+        fail_once.failAfter(index);
+        try responder.accepted_url_ids.append(arena, try arena.dupe(u8, "elicit-do-not-trace"));
+        finishAcpUrlElicitations(&responder, fail_once.allocator(), undefined, .completed);
+        if (fail_once.count <= index) break;
+    }
+    // Only the last run, which ran out of memory in no allocation, wrote the notification.
+    try std.testing.expectEqual(@as(usize, 1), probe.frames);
+
+    debug_trace.shutdown();
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "event=elicitation_complete_dropped err=OutOfMemory") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "elicit-do-not-trace") == null);
+}
+
 test "a journal flush whose write fails leaves nothing in the outbound registry" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1169,11 +1292,12 @@ fn callHostTool(
         .{ .integer = @intCast(outbound_id) },
         "libfx/tool_call",
         params.written(),
-    ) catch {
+    ) catch |err| {
         // The client never got the request, so no answer comes. Forget it
         // here: the errdefer above runs only on an error return, and a
         // leftover entry would keep one of the outbound slots for good.
         server.discardOutboundRequest(state, outbound_id);
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{ .failure = try alloc.dupe(u8, "Host tool request failed") };
     };
 
@@ -3166,25 +3290,26 @@ fn requestAcpPermission(
 
     var params: std.Io.Writer.Allocating = .init(alloc);
     defer params.deinit();
-    try params.writer.writeAll("{\"sessionId\":");
-    try jsonrpc.writeJsonStr(ctx.session_id, &params.writer);
-    try params.writer.writeAll(",\"toolCall\":{\"toolCallId\":");
-    try jsonrpc.writeJsonStr(tool_call_id, &params.writer);
-    try params.writer.writeAll(",\"name\":");
-    try jsonrpc.writeJsonStr(acpToolName(call.name), &params.writer);
-    try params.writer.writeAll(",\"title\":");
-    try jsonrpc.writeJsonStr(request.label, &params.writer);
-    try params.writer.writeAll(",\"kind\":");
-    try jsonrpc.writeJsonStr(mapToolKind(call.name).jsonString(), &params.writer);
-    try params.writer.writeAll(",\"status\":\"pending\",\"rawInput\":");
-    try params.writer.writeAll(validated_arguments.written());
-    try params.writer.writeAll("},\"options\":[");
-    try writePermissionOption(&params.writer, "allow_once", "Allow once", "allow_once");
-    try params.writer.writeByte(',');
-    try writePermissionOption(&params.writer, "allow_always", "Allow for this session", "allow_always");
-    try params.writer.writeByte(',');
-    try writePermissionOption(&params.writer, "reject_once", "Reject", "reject_once");
-    try params.writer.writeAll("]}");
+    // An allocating writer fails only when it runs out of memory.
+    params.writer.writeAll("{\"sessionId\":") catch return error.OutOfMemory;
+    jsonrpc.writeJsonStr(ctx.session_id, &params.writer) catch return error.OutOfMemory;
+    params.writer.writeAll(",\"toolCall\":{\"toolCallId\":") catch return error.OutOfMemory;
+    jsonrpc.writeJsonStr(tool_call_id, &params.writer) catch return error.OutOfMemory;
+    params.writer.writeAll(",\"name\":") catch return error.OutOfMemory;
+    jsonrpc.writeJsonStr(acpToolName(call.name), &params.writer) catch return error.OutOfMemory;
+    params.writer.writeAll(",\"title\":") catch return error.OutOfMemory;
+    jsonrpc.writeJsonStr(request.label, &params.writer) catch return error.OutOfMemory;
+    params.writer.writeAll(",\"kind\":") catch return error.OutOfMemory;
+    jsonrpc.writeJsonStr(mapToolKind(call.name).jsonString(), &params.writer) catch return error.OutOfMemory;
+    params.writer.writeAll(",\"status\":\"pending\",\"rawInput\":") catch return error.OutOfMemory;
+    params.writer.writeAll(validated_arguments.written()) catch return error.OutOfMemory;
+    params.writer.writeAll("},\"options\":[") catch return error.OutOfMemory;
+    writePermissionOption(&params.writer, "allow_once", "Allow once", "allow_once") catch return error.OutOfMemory;
+    params.writer.writeByte(',') catch return error.OutOfMemory;
+    writePermissionOption(&params.writer, "allow_always", "Allow for this session", "allow_always") catch return error.OutOfMemory;
+    params.writer.writeByte(',') catch return error.OutOfMemory;
+    writePermissionOption(&params.writer, "reject_once", "Reject", "reject_once") catch return error.OutOfMemory;
+    params.writer.writeAll("]}") catch return error.OutOfMemory;
 
     try ctx.state.writer.writeRequest(
         alloc,
@@ -4705,14 +4830,19 @@ fn finishAcpUrlElicitations(
         if (outcome == .completed) {
             var params: std.Io.Writer.Allocating = .init(alloc);
             defer params.deinit();
-            params.writer.writeAll("{\"elicitationId\":") catch continue;
-            std.json.Stringify.value(id, .{}, &params.writer) catch continue;
-            params.writer.writeByte('}') catch continue;
-            responder.acp.state.writer.writeNotification(
-                alloc,
-                "elicitation/complete",
-                params.writer.buffered(),
-            ) catch {};
+            // An allocating writer fails only when it runs out of memory. The
+            // id is freed below either way.
+            const sent: anyerror!void = blk: {
+                params.writer.writeAll("{\"elicitationId\":") catch break :blk error.OutOfMemory;
+                std.json.Stringify.value(id, .{}, &params.writer) catch break :blk error.OutOfMemory;
+                params.writer.writeByte('}') catch break :blk error.OutOfMemory;
+                break :blk responder.acp.state.writer.writeNotification(
+                    alloc,
+                    "elicitation/complete",
+                    params.writer.buffered(),
+                );
+            };
+            sent catch |err| server.traceDroppedElicitationComplete(err);
         }
         responder.acp.state.alloc.free(id);
     }
