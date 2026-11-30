@@ -1268,6 +1268,12 @@ fn listMacOSProcessIds(alloc: Allocator, out: *std.ArrayList(std.posix.pid_t)) !
     }
 }
 
+fn darwinGroupMemberIsLive(read: PidInfoRead, pbi_status: u32) bool {
+    if (read.len <= 0) return read.errno != .SRCH;
+    if (read.len != @as(c_int, @sizeOf(Darwin.ProcBsdInfo))) return true;
+    return pbi_status != Darwin.process_status_zombie;
+}
+
 /// Returns how many live (non-zombie) processes currently belong to macOS
 /// process group `pgid`, or null when the kernel group query fails.
 pub fn darwinProcessGroupLiveMemberCount(pgid: std.posix.pid_t) ?usize {
@@ -1287,13 +1293,21 @@ pub fn darwinProcessGroupLiveMemberCount(pgid: std.posix.pid_t) ?usize {
     var live: usize = 0;
     for (pids[0..filled]) |raw_pid| {
         if (raw_pid <= 0) continue;
-        var info: Darwin.ProcBsdInfo = undefined;
-        const read_len = Darwin.proc_pidinfo(raw_pid, Darwin.proc_pid_bsd_info, 1, &info, @sizeOf(Darwin.ProcBsdInfo));
-        if (read_len != @sizeOf(Darwin.ProcBsdInfo)) continue;
-        if (info.pbi_status != Darwin.process_status_zombie) live += 1;
+        var info: Darwin.ProcBsdInfo = std.mem.zeroes(Darwin.ProcBsdInfo);
+        const read = SystemLibproc.pidInfoArg(raw_pid, Darwin.proc_pid_bsd_info, 1, std.mem.asBytes(&info));
+        if (darwinGroupMemberIsLive(read, info.pbi_status)) live += 1;
     }
     if (live == 0 and count > pids.len) return 1;
     return live;
+}
+
+test "FXC-2150: darwinGroupMemberIsLive treats EPERM and running as live and ESRCH and zombie as not live" {
+    const full: c_int = @sizeOf(Darwin.ProcBsdInfo);
+    try std.testing.expect(!darwinGroupMemberIsLive(.{ .len = 0, .errno = .SRCH }, 0));
+    try std.testing.expect(darwinGroupMemberIsLive(.{ .len = 0, .errno = .PERM }, 0));
+    try std.testing.expect(darwinGroupMemberIsLive(.{ .len = 0, .errno = .NOMEM }, 0));
+    try std.testing.expect(!darwinGroupMemberIsLive(.{ .len = full, .errno = .SUCCESS }, Darwin.process_status_zombie));
+    try std.testing.expect(darwinGroupMemberIsLive(.{ .len = full, .errno = .SUCCESS }, 2));
 }
 
 /// True when `pid` has exited, its parent has not collected it yet, and it
@@ -2918,9 +2932,13 @@ const PidInfoRead = struct {
 
 const SystemLibproc = struct {
     fn pidInfo(pid: std.posix.pid_t, flavor: c_int, buffer: []u8) PidInfoRead {
-        const len = Darwin.proc_pidinfo(pid, flavor, 0, buffer.ptr, @intCast(buffer.len));
+        return pidInfoArg(pid, flavor, 0, buffer);
+    }
+
+    fn pidInfoArg(pid: std.posix.pid_t, flavor: c_int, arg: u64, buffer: []u8) PidInfoRead {
+        const len = Darwin.proc_pidinfo(pid, flavor, arg, buffer.ptr, @intCast(buffer.len));
         // Read at once: nothing else may run between the call and this read.
-        const errno: std.c.E = if (len == 0) @fromBackingInt(@intCast(std.c._errno().*)) else .SUCCESS;
+        const errno: std.c.E = if (len <= 0) @fromBackingInt(@intCast(std.c._errno().*)) else .SUCCESS;
         return .{ .len = len, .errno = errno };
     }
 };
