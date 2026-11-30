@@ -924,7 +924,6 @@ pub fn Runtime(comptime App: type) type {
                 try warnNonDurable(app, "session creation failed", err);
                 return;
             };
-            agent.session_persistence.degraded_warning_emitted = false;
         }
 
         /// The preferences `agent`'s JS-host session has saved, or null when
@@ -6416,6 +6415,9 @@ pub fn Runtime(comptime App: type) type {
             agent.session_persistence.resumed_archive_boundary = null;
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
+            // The degraded warning is about this session: the next one that
+            // opens, new, resumed, forked, or picked, warns again.
+            agent.session_persistence.degraded_warning_emitted = false;
             discardAnyPendingCancelledCommand(app, agent, "writable_session_close");
             if (comptime runtime_profile.allows(App, .durable_sessions)) {
                 agent.session_persistence.pending_input_restore.onSessionClosed();
@@ -15490,4 +15492,49 @@ test "app_session_runtime says again that persistence is degraded when the warni
     try Runtime(FakeApp).warnDegraded(&app, &app.main_agent, error.DiskQuota);
     try std.testing.expectEqual(@as(usize, 1), app.notices);
     try std.testing.expect(app.main_agent.session_persistence.degraded_warning_emitted);
+}
+
+test "app_session_runtime warns again about degraded persistence after resuming another session" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var writer = try TestApp.init(alloc, paths.workspace);
+    defer writer.deinit();
+    try configureTestPreferences(&writer);
+    try Runtime(TestApp).initializePersistence(&writer, (&writer).agent(), true);
+    try Runtime(TestApp).beginFresh(&writer, (&writer).agent(), .later, null);
+    const v2 = writer.agent().session_persistence.v2.?;
+    try v2.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("turn one") },
+        .assistant = @constCast("done"),
+    } }, types.ConversationLanguage.default());
+    const sid = try alloc.dupe(u8, v2.id());
+    defer alloc.free(sid);
+    Runtime(TestApp).closeWritableSession(&writer, (&writer).agent());
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    try Runtime(TestApp).warnDegraded(&app, (&app).agent(), error.DiskQuota);
+    try std.testing.expect(app.agent().session_persistence.degraded_warning_emitted);
+
+    const reopened = try session_adapter.Session.resumeSession(alloc, app.agent().session_persistence.v2_store.?, .{ .id = sid }, paths.workspace, .app);
+    try Runtime(TestApp).installResumedV2Session(&app, (&app).agent(), reopened, .session);
+    try std.testing.expect(!app.agent().session_persistence.degraded_warning_emitted);
+
+    const before = app.notices.items.len;
+    try Runtime(TestApp).warnDegraded(&app, (&app).agent(), error.DiskQuota);
+    try std.testing.expectEqual(before + 1, app.notices.items.len);
+
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    try std.testing.expect(!app.agent().session_persistence.degraded_warning_emitted);
 }
