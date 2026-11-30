@@ -1566,7 +1566,7 @@ pub fn handlePrompt(
     captured_permission_mode: PermissionMode,
     usage_total: *types.Usage,
 ) !TerminalOutcome {
-    return handlePromptWithInputId(state, alloc, msg, captured_mode, captured_permission_mode, usage_total, null);
+    return handlePromptWithInputId(state, alloc, msg, captured_mode, captured_permission_mode, usage_total, null, null);
 }
 
 fn withdrawUnusedV2Input(session: *server.ActiveSessionState, maybe_id: ?u64) void {
@@ -1609,8 +1609,7 @@ pub fn isManualCompactParams(
     const prompt_arr = obj.get("prompt") orelse return false;
     if (prompt_arr != .array or prompt_arr.array.items.len == 0) return false;
 
-    var buf: ["/compact".len]u8 = undefined;
-    var len: usize = 0;
+    var matched = false;
     for (prompt_arr.array.items) |block| {
         if (block != .object) return false;
         const kind = block.object.get("type") orelse return false;
@@ -1619,16 +1618,21 @@ pub fn isManualCompactParams(
         if (content != .string) return false;
         const trimmed = std.mem.trim(u8, content.string, " \t\r\n");
         if (trimmed.len == 0) continue;
-        if (len > 0) {
-            if (len + 1 > buf.len) return false;
-            buf[len] = '\n';
-            len += 1;
-        }
-        if (len + trimmed.len > buf.len) return false;
-        @memcpy(buf[len..][0..trimmed.len], trimmed);
-        len += trimmed.len;
+        if (matched or !std.mem.eql(u8, trimmed, "/compact")) return false;
+        matched = true;
     }
-    return std.mem.eql(u8, buf[0..len], "/compact");
+    return matched;
+}
+
+fn noContextToCompactOutcome(session: *server.ActiveSessionState) TerminalOutcome {
+    if (session.session_rt.agent.compaction_requested) {
+        debug_trace.logf("agent", "dropping the requested compaction: /compact found nothing to compact", .{});
+        session.session_rt.agent.compaction_requested = false;
+    }
+    return .{ .rpc_error = .{
+        .code = ErrorCode.invalid_request,
+        .message = "No context to compact.",
+    } };
 }
 
 fn disarmManualCompactWarmer(raw_ctx: *anyopaque) anyerror!void {
@@ -1666,14 +1670,7 @@ fn handleManualCompact(
 ) !TerminalOutcome {
     if (session.cancel_flag.load(.seq_cst)) return .{ .stop_reason = .cancelled };
     if (session.session_rt.historyLen() == 0) {
-        if (session.session_rt.agent.compaction_requested) {
-            debug_trace.logf("agent", "dropping the requested compaction: /compact found nothing to compact", .{});
-            session.session_rt.agent.compaction_requested = false;
-        }
-        return .{ .rpc_error = .{
-            .code = ErrorCode.invalid_request,
-            .message = "No context to compact.",
-        } };
+        return noContextToCompactOutcome(session);
     }
 
     session.pending_prompt_id = msg.id;
@@ -1819,14 +1816,7 @@ fn handleManualCompact(
         return .{ .stop_reason = .end_turn };
     }
     if (session.cancel_flag.load(.seq_cst)) return .{ .stop_reason = .cancelled };
-    if (session.session_rt.agent.compaction_requested) {
-        debug_trace.logf("agent", "dropping the requested compaction: /compact found nothing to compact", .{});
-        session.session_rt.agent.compaction_requested = false;
-    }
-    return .{ .rpc_error = .{
-        .code = ErrorCode.invalid_request,
-        .message = "No context to compact.",
-    } };
+    return noContextToCompactOutcome(session);
 }
 
 pub fn handlePromptWithInputId(
@@ -1837,6 +1827,7 @@ pub fn handlePromptWithInputId(
     captured_permission_mode: PermissionMode,
     usage_total: *types.Usage,
     v2_input_id: ?u64,
+    preclassified_manual_compact: ?bool,
 ) !TerminalOutcome {
     const session = if (state.active_session) |*active| active else return .{
         .rpc_error = no_active_session_rpc_error,
@@ -1970,7 +1961,9 @@ pub fn handlePromptWithInputId(
         };
     }
 
-    if (try isManualCompactParams(state, session, alloc, msg.params_raw)) {
+    const is_manual_compact = preclassified_manual_compact orelse
+        try isManualCompactParams(state, session, alloc, msg.params_raw);
+    if (is_manual_compact) {
         withdrawUnusedV2Input(session, unused_v2_input_id);
         unused_v2_input_id = null;
         return handleManualCompact(state, alloc, msg, session, captured_mode, captured_permission_mode, &prompt_input, usage_total);

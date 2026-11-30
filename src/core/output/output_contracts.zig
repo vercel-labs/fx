@@ -2395,16 +2395,8 @@ pub const StatusSnapshot = struct {
             try writer.writeByte(']');
         }
         if (self.commands.len > 0) {
-            try writer.writeAll(",\"commands\":[");
-            for (self.commands, 0..) |command, index| {
-                if (index > 0) try writer.writeByte(',');
-                try writer.writeAll("{\"name\":");
-                try std.json.Stringify.value(command.name, .{}, writer);
-                try writer.writeAll(",\"description\":");
-                try std.json.Stringify.value(command.description, .{}, writer);
-                try writer.writeByte('}');
-            }
-            try writer.writeByte(']');
+            try writer.writeAll(",\"commands\":");
+            try std.json.Stringify.value(self.commands, .{}, writer);
         }
         try writer.writeAll(",\"workspace\":");
         try std.json.Stringify.value(self.workspace_root, .{}, writer);

@@ -2975,6 +2975,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
         active.permission_mode,
         &active.usage,
         if (comptime has_v2_session_store) active.v2_input_id else null,
+        !active.accepts_steering,
     ) catch |err| .{
         .rpc_error = .{
             .code = ErrorCode.internal_error,

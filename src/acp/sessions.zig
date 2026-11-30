@@ -2218,16 +2218,7 @@ fn writeAvailableCommandsArray(w: *std.Io.Writer, state: *const server.ServerSta
         try w.writeAll("[]");
         return;
     }
-    try w.writeByte('[');
-    for (output_contracts.StatusSnapshot.native_acp_commands, 0..) |command, index| {
-        if (index > 0) try w.writeByte(',');
-        try w.writeAll("{\"name\":");
-        try writeJsonStr(command.name, w);
-        try w.writeAll(",\"description\":");
-        try writeJsonStr(command.description, w);
-        try w.writeByte('}');
-    }
-    try w.writeByte(']');
+    try std.json.Stringify.value(output_contracts.StatusSnapshot.native_acp_commands, .{}, w);
 }
 
 fn sendAvailableCommandsForState(state: *server.ServerState, alloc: Allocator, session_id: []const u8) !void {
