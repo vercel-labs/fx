@@ -11063,7 +11063,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "prompt before session creation returns the canonical no-session error",
+    "prompt naming a session before any session is open answers -32002 with that id",
     async () => {
       const root = createIsolatedRoot("fx-acp-prompt-without-session-");
       try {
@@ -11095,8 +11095,9 @@ describe("acp: model-independent", () => {
           jsonrpc: "2.0",
           id: 2,
           error: {
-            code: -32602,
-            message: "No active session",
+            code: -32002,
+            message: "Session is not active",
+            data: { sessionId: "missing-session" },
           },
         });
         expect(client.stderr).toBe("");
@@ -11146,9 +11147,10 @@ describe("acp: model-independent", () => {
         ] as const) {
           const response = await client.request(method, params, id) as any;
           expect(response.error).toMatchObject({
-            code: -32602,
+            code: -32002,
             message: "Session is not active",
           });
+          expect(response.error.data).toEqual({ sessionId: staleSessionId });
         }
 
         const promptId = 7;
@@ -11163,10 +11165,135 @@ describe("acp: model-independent", () => {
         });
         const promptResponse = await readResponse(client, promptId);
         expect(promptResponse.error).toMatchObject({
-          code: -32602,
+          code: -32002,
           message: "Session is not active",
         });
+        expect(promptResponse.error.data).toEqual({ sessionId: staleSessionId });
         expect(gateway.requests).toHaveLength(0);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "session-targeted requests that name a session not open answer -32002 with that id",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-unknown-session-target-");
+      const gateway = startFakeGateway([]);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2);
+        await client.readLine();
+        const unknownSessionId = "never-opened-session";
+
+        for (const [id, method, params] of [
+          [3, "session/prompt", { sessionId: unknownSessionId, prompt: [{ type: "text", text: "hello" }] }],
+          [4, "session/set_mode", { sessionId: unknownSessionId, modeId: "auto" }],
+          [5, "session/set_config_option", { sessionId: unknownSessionId, configId: "mode", value: "auto" }],
+          [6, "session/close", { sessionId: unknownSessionId }],
+        ] as const) {
+          const response = await client.request(method, params, id) as any;
+          expect(response.error).toEqual({
+            code: -32002,
+            message: "Session is not active",
+            data: { sessionId: unknownSessionId },
+          });
+        }
+        expect(gateway.requests).toHaveLength(0);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a session-targeted request that names no session still answers -32602",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-missing-session-id-");
+      const gateway = startFakeGateway([]);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const noSession = await client.request(
+          "session/prompt",
+          { prompt: [{ type: "text", text: "hello" }] },
+          2,
+        ) as any;
+        expect(noSession.error).toEqual({ code: -32602, message: "No active session" });
+
+        await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 3);
+        await client.readLine();
+
+        // The client fills in the open session's id only when a field is absent,
+        // so an empty sessionId sends a request that names no session.
+        for (const [id, method, params] of [
+          [4, "session/prompt", { sessionId: "", prompt: [{ type: "text", text: "hello" }] }],
+          [5, "session/set_mode", { sessionId: "", modeId: "auto" }],
+        ] as const) {
+          const response = await client.request(method, params, id) as any;
+          expect(response.error).toEqual({ code: -32602, message: "Missing sessionId" });
+        }
+        expect(gateway.requests).toHaveLength(0);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "session/cancel for a session that is not open gets no answer",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-cancel-unknown-session-");
+      const gateway = startFakeGateway([]);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+        await client.readLine();
+        const activeSessionId = created.result.sessionId as string;
+
+        client.send({
+          jsonrpc: "2.0",
+          method: "session/cancel",
+          params: { sessionId: "never-opened-session" },
+        });
+        client.send({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "session/set_mode",
+          params: { sessionId: activeSessionId, modeId: "auto" },
+        });
+        const seen: any[] = [];
+        for (;;) {
+          const message = await client.readLine(3_000) as any;
+          seen.push(message);
+          if (message.id === 3) break;
+        }
+        expect(seen.filter((message) => message.error !== undefined)).toEqual([]);
+        expect(seen[seen.length - 1]).toEqual({ jsonrpc: "2.0", id: 3, result: null });
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -12342,6 +12469,135 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+
+  test(
+    "while a prompt runs, requests naming a session not open answer -32002 with that id",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-busy-unknown-session-");
+      const heldResponse = deferred<Response>();
+      const gateway = startFakeGateway([() => heldResponse.promise]);
+      let other: AcpClient | null = null;
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const closed = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+        await client.readLine();
+        const closedSessionId = closed.result.sessionId as string;
+        expect((await client.request("session/close", { sessionId: closedSessionId }, 3) as any).error).toBeUndefined();
+        const open = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 4) as any;
+        await client.readLine();
+        const openSessionId = open.result.sessionId as string;
+
+        client.send({
+          jsonrpc: "2.0",
+          id: 5,
+          method: "session/prompt",
+          params: { sessionId: openSessionId, prompt: [{ type: "text", text: "Wait for the held response." }] },
+        });
+        await waitForCondition(
+          "the prompt Gateway request",
+          () => gateway.requests.length === 1,
+        );
+
+        other = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+        });
+        const otherSessionId = await startAutoSession(other);
+
+        const notOpen = [
+          ["never-opened-session", "unknown"],
+          [closedSessionId, "closed"],
+          [otherSessionId, "another connection's"],
+        ] as const;
+        let id = 6;
+        for (const [sessionId] of notOpen) {
+          for (const [method, params] of [
+            ["session/prompt", { sessionId, prompt: [{ type: "text", text: "hello" }] }],
+            ["session/set_config_option", { sessionId, configId: "provider", value: "codex" }],
+          ] as const) {
+            const response = await client.request(method, params, id++) as any;
+            expect(response.error).toEqual({
+              code: -32002,
+              message: "Session is not active",
+              data: { sessionId },
+            });
+          }
+        }
+        expect(gateway.requests).toHaveLength(1);
+
+        heldResponse.resolve(finalText("held prompt complete"));
+        const prompt = await readResponse(client, 5);
+        expect(prompt.error).toBeUndefined();
+        expect(prompt.result.stopReason).toBe("end_turn");
+        expect(client.stderr).toBe("");
+      } finally {
+        heldResponse.resolve(finalText("held prompt cleanup"));
+        await other?.close();
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "while a prompt runs, requests naming the open session keep the busy answer",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-busy-open-session-");
+      const heldResponse = deferred<Response>();
+      const gateway = startFakeGateway([() => heldResponse.promise]);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+        });
+        const openSessionId = await startAutoSession(client);
+        sendPrompt(client, 96, "Wait for the held response.");
+        await waitForCondition(
+          "the prompt Gateway request",
+          () => gateway.requests.length === 1,
+        );
+
+        client.send({
+          jsonrpc: "2.0",
+          id: 97,
+          method: "session/prompt",
+          params: { sessionId: openSessionId, prompt: [{ type: "text", text: "hello" }] },
+        });
+        expect((await readResponse(client, 97)).error).toEqual({
+          code: -32600,
+          message: "Prompt already in progress",
+        });
+
+        client.send({
+          jsonrpc: "2.0",
+          id: 98,
+          method: "session/set_config_option",
+          params: { sessionId: openSessionId, configId: "provider", value: "codex" },
+        });
+        expect((await readResponse(client, 98)).error).toEqual({
+          code: -32600,
+          message: "Prompt already in progress",
+        });
+
+        heldResponse.resolve(finalText("held prompt complete"));
+        const prompt = await readResponse(client, 96);
+        expect(prompt.error).toBeUndefined();
+        expect(client.stderr).toBe("");
+      } finally {
+        heldResponse.resolve(finalText("held prompt cleanup"));
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
 
   test(
     "running prompt rejects non-cancel requests",

@@ -48,6 +48,7 @@ fn writeOneLine(w: *std.Io.Writer, json: []const u8) !void {
 
 pub const ErrorCode = struct {
     pub const request_frame_too_large: i64 = -32000;
+    pub const resource_not_found: i64 = -32002;
     pub const parse_error: i64 = -32700;
     pub const invalid_request: i64 = -32600;
     pub const method_not_found: i64 = -32601;
@@ -82,6 +83,8 @@ pub const RpcError = struct {
         model: []const u8,
         capability: []const u8,
     } = null,
+    /// The session a request named, sent as `data.sessionId` for -32002.
+    session_id: ?[]const u8 = null,
 };
 
 pub fn parseMessage(alloc: Allocator, line: []const u8) !Message {
@@ -272,6 +275,10 @@ pub const Writer = struct {
                         try writeJsonStr(data.model, w);
                         try w.writeAll(",\"capability\":");
                         try writeJsonStr(data.capability, w);
+                        try w.writeByte('}');
+                    } else if (response.err.session_id) |session_id| {
+                        try w.writeAll(",\"data\":{\"sessionId\":");
+                        try writeJsonStr(session_id, w);
                         try w.writeByte('}');
                     }
                     try w.writeAll("}}\n");

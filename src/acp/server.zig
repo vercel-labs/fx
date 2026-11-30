@@ -186,11 +186,17 @@ const SessionTargetDecision = enum {
     mismatch,
 };
 
+/// `mismatch` is a session the request names that this connection does not
+/// have open. It answers -32002; a request that names no session answers -32602.
 fn decideSessionTarget(active_session_id: ?[]const u8, supplied: ?std.json.Value) SessionTargetDecision {
-    const active = active_session_id orelse return .inactive;
-    const value = supplied orelse return .missing;
-    if (value != .string or value.string.len == 0) return .missing;
-    return if (std.mem.eql(u8, active, value.string)) .exact else .mismatch;
+    const named = namedSessionId(supplied) orelse return if (active_session_id == null) .inactive else .missing;
+    const active = active_session_id orelse return .mismatch;
+    return if (std.mem.eql(u8, active, named)) .exact else .mismatch;
+}
+
+fn namedSessionId(supplied: ?std.json.Value) ?[]const u8 {
+    const value = supplied orelse return null;
+    return if (value == .string and value.string.len > 0) value.string else null;
 }
 
 pub const Config = acp_runner.Config;
@@ -1816,6 +1822,10 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         });
     }
 
+    if ((method == .session_prompt or method == .session_set_config_option) and state.active_prompt != null) {
+        if (try answerUnknownSessionWhileBusy(state, alloc, msg)) return;
+    }
+
     if (method == .session_prompt and state.active_prompt != null) {
         return handleSteeringPrompt(state, alloc, msg);
     }
@@ -2910,17 +2920,24 @@ fn writeSessionTargetError(
     alloc: Allocator,
     id: ?jsonrpc.RequestId,
     decision: SessionTargetDecision,
+    named: ?[]const u8,
 ) !void {
-    const message: []const u8 = switch (decision) {
+    switch (decision) {
         .exact => return,
-        .inactive => "No active session",
-        .missing => "Missing sessionId",
-        .mismatch => "Session is not active",
-    };
-    try state.writer.writeError(alloc, id, .{
-        .code = ErrorCode.invalid_params,
-        .message = message,
-    });
+        .inactive => try state.writer.writeError(alloc, id, .{
+            .code = ErrorCode.invalid_params,
+            .message = "No active session",
+        }),
+        .missing => try state.writer.writeError(alloc, id, .{
+            .code = ErrorCode.invalid_params,
+            .message = "Missing sessionId",
+        }),
+        .mismatch => try state.writer.writeError(alloc, id, .{
+            .code = ErrorCode.resource_not_found,
+            .message = "Session is not active",
+            .session_id = named,
+        }),
+    }
 }
 
 fn requireParsedActiveSessionTarget(
@@ -2931,8 +2948,25 @@ fn requireParsedActiveSessionTarget(
 ) !bool {
     const decision = parsedSessionTargetDecision(state, root);
     if (decision == .exact) return true;
-    try writeSessionTargetError(state, alloc, id, decision);
+    try writeSessionTargetError(state, alloc, id, decision, namedSessionIdOf(root));
     return false;
+}
+
+fn namedSessionIdOf(root: std.json.Value) ?[]const u8 {
+    if (root != .object) return null;
+    return namedSessionId(root.object.get("sessionId"));
+}
+
+/// While a prompt runs, a request that names a session this connection does not
+/// have open answers -32002 before the busy answer. A request that names the open
+/// session, or none, keeps the busy answer. Params that do not parse keep it too.
+fn answerUnknownSessionWhileBusy(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Message) !bool {
+    const params = msg.params_raw orelse return false;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsedSessionTargetDecision(state, parsed.value) != .mismatch) return false;
+    try writeSessionTargetError(state, alloc, msg.id, .mismatch, namedSessionIdOf(parsed.value));
+    return true;
 }
 
 fn requireActiveSessionTarget(
@@ -4555,13 +4589,15 @@ fn handleCloseSession(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messa
             .message = "Missing sessionId",
         });
     const active = if (state.active_session) |*session| session else return state.writer.writeError(alloc, msg.id, .{
-        .code = ErrorCode.invalid_params,
+        .code = ErrorCode.resource_not_found,
         .message = "Session is not active",
+        .session_id = session_id,
     });
     if (!std.mem.eql(u8, active.session_id, session_id)) {
         return state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_params,
+            .code = ErrorCode.resource_not_found,
             .message = "Session is not active",
+            .session_id = session_id,
         });
     }
 
@@ -6932,4 +6968,13 @@ test "eb03: $/cancel_request traces unqueued steering cancellation" {
     const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "event=cancel_steering_not_queued") != null);
+}
+
+test "a session-targeted request that names a session not open is a mismatch" {
+    const named_unknown = std.json.Value{ .string = "never-opened" };
+    try std.testing.expectEqual(SessionTargetDecision.mismatch, decideSessionTarget(null, named_unknown));
+    try std.testing.expectEqual(SessionTargetDecision.mismatch, decideSessionTarget("s1", named_unknown));
+    try std.testing.expectEqual(SessionTargetDecision.exact, decideSessionTarget("s1", std.json.Value{ .string = "s1" }));
+    try std.testing.expectEqual(SessionTargetDecision.missing, decideSessionTarget("s1", null));
+    try std.testing.expectEqual(SessionTargetDecision.inactive, decideSessionTarget(null, null));
 }
