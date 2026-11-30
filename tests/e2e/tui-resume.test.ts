@@ -6684,8 +6684,10 @@ for (const sent of ["prompt", "/new", "/launch"] as const) {
 // restart wait for idle) or with Delete twice in the agent list (which leaves
 // it waiting for fx 2's turn), must not leave its handoff behind: fx restarts
 // into fx 2, the instance still open, whether the closed one saved a turn or
-// not.
-for (const closed of ["saved /close", "pristine /close", "saved delete"] as const) {
+// not. With three instances, the working one is fx 3 and closing the first
+// shows fx 2, which never saved a turn: the restart asks fx 2, and fx still
+// restarts into fx 3, the open instance that saved one.
+for (const closed of ["saved /close", "pristine /close", "saved delete", "three /close", "three delete"] as const) {
   test.skipIf(!tmuxAvailable())(
     `upgrade ctrl-g after closing the instance that asked for it (${closed}) restarts into the instance still open`,
     async () => {
@@ -6738,29 +6740,41 @@ for (const closed of ["saved /close", "pristine /close", "saved delete"] as cons
           await active.waitForReplyAndTurnEnd("FIRST_INSTANCE_REPLY", TIMEOUT);
         }
 
-        // fx 2 starts a turn that keeps working.
+        // fx 2 starts a turn that keeps working. With three instances, fx 2
+        // stays empty and fx 3 does the work.
+        const three = closed.startsWith("three");
         await active.sendText("/launch");
         await active.waitForPane((pane) => pane.includes("fx 2"), TIMEOUT);
+        if (three) {
+          await active.sendText("/launch");
+          await active.waitForPane((pane) => pane.includes("fx 3"), TIMEOUT);
+        }
         await active.sendText("SECOND_INSTANCE_WORK");
         await secondAskedModel;
 
         // Back on the first instance, Ctrl+G asks it for the handoff and
-        // waits for fx 2's turn.
+        // waits for the working instance's turn.
         await active.sendKeys("C-x");
         await active.waitForText("enter switch", TIMEOUT);
         await active.sendKeys("Up");
+        if (three) await active.sendKeys("Up");
         await active.sendKeys("Enter");
         await active.waitForPane((pane) => !pane.includes("enter switch") && !pane.includes("SECOND_INSTANCE_WORK"), TIMEOUT);
         await active.sendHexBytes(["07"]);
         await active.waitForText("restart pending · ctrl+g cancel", TIMEOUT);
 
-        if (closed === "saved delete") {
+        if (closed.endsWith("delete")) {
           await active.sendKeys("C-x");
           await active.waitForText("delete close", TIMEOUT);
           await active.sendKeys("BSpace");
           await active.waitForText("press delete again to close this instance", TIMEOUT);
           await active.sendKeys("BSpace");
-          await active.waitForPane((pane) => pane.includes("esc back") && !pane.includes("delete close"), TIMEOUT);
+          // With three instances, fx 2 can still be closed, so the list
+          // still offers Delete.
+          await active.waitForPane(
+            (pane) => pane.includes("esc back") && !pane.includes("press delete again") && (three || !pane.includes("delete close")),
+            TIMEOUT,
+          );
           await active.sendKeys("Escape");
           await active.waitForPane((pane) => !pane.includes("esc back"), TIMEOUT);
           await active.waitForText("restart pending · ctrl+g cancel", TIMEOUT);
@@ -6770,7 +6784,8 @@ for (const closed of ["saved /close", "pristine /close", "saved delete"] as cons
         }
         expect(existsSync(argvLogPath)).toBe(false);
 
-        // fx 2's turn ends, and fx restarts into fx 2's conversation.
+        // The working instance's turn ends, and fx restarts into its
+        // conversation.
         releaseSecond();
         await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
         expect(readFileSync(argvLogPath, "utf8")).toContain("\t--upgrade-relaunch");
