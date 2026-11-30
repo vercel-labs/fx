@@ -15,7 +15,10 @@ export function loggingStub(root: string, dir = root): { bin: string; started: s
   return { bin, started };
 }
 
-/// Quotes a path for sh, as shellQuote in context.ts does. This file keeps its own copy, because importing context.ts makes a temp folder.
+/// The one shellQuote for the drivers: POSIX single quotes, so a path with `$`, a
+/// backquote, or `'` reaches sh as one word. It lives in this file, not in
+/// context.ts, because context.ts makes a temp folder when it loads and this
+/// file must load without it. context.ts re-exports it.
 export function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }

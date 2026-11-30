@@ -4,7 +4,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { binary, targetHelpers } from "../lib/context";
+import { binary, shellQuote, targetHelpers } from "../lib/context";
 import { styleOfWord, type Calibration } from "./screen";
 
 // A prompt without letters: fx infers no expected response language from it
@@ -29,10 +29,6 @@ type TmuxLike = {
 };
 
 export type Streamed = { captures: string[]; stderr: string };
-
-function shellQuote(value: string): string {
-  return `'${value.replaceAll("'", "'\\''")}'`;
-}
 
 function askCommand(): string {
   const fx = [binary, "ask", "--auto", "--no-save", PROMPT].map(shellQuote).join(" ");
