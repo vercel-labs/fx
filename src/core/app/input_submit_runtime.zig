@@ -389,7 +389,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                     finishPendingSubmissionFailure(app, agent, err);
                     return;
                 };
-                if (readiness == .pending) return;
+                if (readiness == .pending and skillRefreshStillHolds(pending)) return;
             }
 
             // A setting change waits for its hooks (R2.1). The prompt waits with it, and nothing starts. The turn-start hold
@@ -595,6 +595,26 @@ pub fn SubmitRuntime(comptime App: type) type {
                 .{ reason, @tagName(pending.phase) },
             );
             pending.deinit(app.alloc);
+        }
+
+        /// Whether a prompt whose skill refresh has not finished keeps
+        /// waiting for it. Past the limit, the prompt goes with the catalog
+        /// fx already has, and the refresh goes on in the background.
+        fn skillRefreshStillHolds(pending: *PendingSubmission) bool {
+            const now_ms = io_mod.awakeMilliTimestamp();
+            const started_ms = pending.skill_refresh_wait_started_ms orelse {
+                pending.skill_refresh_wait_started_ms = now_ms;
+                return true;
+            };
+            if (submission_state.waitsForSkillRefresh(started_ms, now_ms)) return true;
+            debug_trace.eventf(
+                "input",
+                "pending_prompt_skill_refresh_skipped",
+                .{ .turn_id = pending.draft.turn_id },
+                "generation={d} waited_ms={d} limit_ms={d} reason=refresh_not_finished sent_with=current_catalog",
+                .{ pending.skill_refresh_generation orelse 0, now_ms - started_ms, submission_state.skill_refresh_wait_ms },
+            );
+            return false;
         }
 
         fn adoptPendingSubmission(app: *App, agent: *AppAgent) !void {
@@ -2643,6 +2663,31 @@ test "pending submission waits for its skill catalog generation before queueing"
     try std.testing.expect(!app.agent().worker.held);
     try std.testing.expectEqual(@as(usize, 1), app.credential_checks);
     try std.testing.expectEqual(@as(usize, 1), app.finalization_count);
+}
+
+test "pending submission goes with the current skill catalog when its refresh passes the limit" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try pendingLifecycleFake(std.testing.allocator, 503);
+    defer app.deinit();
+    app.skill_refresh = .pending;
+
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
+    try std.testing.expect(app.agent().worker.held);
+    try std.testing.expectEqual(@as(usize, 0), app.finalization_count);
+
+    // The refresh never finishes. Move the start of the wait back by the
+    // limit instead of sleeping (R7.3).
+    const pending = &app.agent().submission.pending.?;
+    const started_ms = pending.skill_refresh_wait_started_ms orelse io_mod.awakeMilliTimestamp();
+    pending.skill_refresh_wait_started_ms = started_ms - submission_state.skill_refresh_wait_ms;
+
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expect(!app.agent().worker.held);
+    try std.testing.expectEqual(@as(usize, 1), app.finalization_count);
+    try std.testing.expectEqual(@as(usize, 0), app.notice_count);
 }
 
 test "post-ack finalization failure leaves notice and consumes pending owner" {
