@@ -510,7 +510,8 @@ fn tunnelAddress(port: u16) !net.IpAddress {
 
 test "a connect to the tunnel host with no tunnel kept is refused and never connects" {
     if (comptime !supported) return error.SkipZigTest;
-    const io = wrap(testing.io);
+    // The process Io: on macOS `wrap` sits on the Darwin process adapter.
+    const io = io_mod.getIo();
     // Port 9 would be the discard service on a host that answered.
     const address = try tunnelAddress(9);
     try testing.expectError(error.ConnectionRefused, address.connect(io, .{ .mode = .stream }));
@@ -518,7 +519,8 @@ test "a connect to the tunnel host with no tunnel kept is refused and never conn
 
 test "a kept tunnel socket goes to exactly one connect" {
     if (comptime !supported) return error.SkipZigTest;
-    const io = wrap(testing.io);
+    // The process Io: on macOS `wrap` sits on the Darwin process adapter.
+    const io = io_mod.getIo();
     var server = try loopback(0).listen(io, .{});
     defer server.deinit(io);
     const client = try connect(io, &server.socket.address, .{ .mode = .stream });
@@ -563,7 +565,8 @@ test "tunnels kept and taken from several threads at once each reach their own t
 
 test "a tunnel socket no connect took is closed by dropTunnel" {
     if (comptime !supported) return error.SkipZigTest;
-    const io = wrap(testing.io);
+    // The process Io: on macOS `wrap` sits on the Darwin process adapter.
+    const io = io_mod.getIo();
     var server = try loopback(0).listen(io, .{});
     defer server.deinit(io);
     const client = try connect(io, &server.socket.address, .{ .mode = .stream });
