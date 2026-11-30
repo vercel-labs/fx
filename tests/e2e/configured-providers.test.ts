@@ -1388,6 +1388,22 @@ describe.each(OTHER_PROTOCOLS)("custom connection on $protocol", ({ protocol, fa
     } finally { f.close(); }
   }, 25000);
 
+  test("timeouts: a first response that never comes names the connection and its setting", async () => {
+    const f = protocolFixture(() => neverAnswers());
+    try {
+      connection(f).timeouts = { first_response_ms: 500 };
+      f.save();
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: { ...f.env, FX_TEST_RECOVERY_RETRY_BUDGET_MS: "3000" }, timeoutMs: 15000 });
+      expect(result.code).toBe(1);
+      const named = "local did not send a first response within 500 ms; raise timeouts.first_response_ms for this connection in settings";
+      // The retry wait is jittered, so the attempt count varies; the text is what is pinned.
+      const message: string = JSON.parse(result.stdout).recovery.message;
+      expect(message).toMatch(/^⚠ Network interrupted · .+ · stopped after \d+ attempts$/);
+      expect(message).toContain(` · ${named} · `);
+      expect(result.stderr).toContain(named);
+    } finally { f.close(); }
+  }, 25000);
+
   test("title and models: the title model names a saved session, and the server's model list joins the declared models", async () => {
     const f = protocolFixture(
       body => body.model === "title-model" ? fake.completion(body.model, "Renderer Loop Refactor") : fake.completion(body.model),
@@ -1409,14 +1425,12 @@ describe.each(OTHER_PROTOCOLS)("custom connection on $protocol", ({ protocol, fa
   }, 45000);
 });
 
-// The bytes a real server sent, unedited (`fixtures/custom-endpoint-captures/`):
-// a tool call, then text, for each protocol.
 describe("fx's own summary on a connection whose model binds its reasoning", () => {
   // Claude signs its thinking for the exact messages it was written after.
   // The fake refuses a signed block sent after other messages, as Claude does,
-  // so no turn Claude signed may stay after fx's own summary unchanged.
-  test("an anthropic-messages connection keeps no turn whose thinking Claude signed after fx's summary", async () => {
-    const model = "claude-opus-4-6";
+  // so no turn Claude signed may stay after fx's own summary unchanged. Vertex,
+  // OpenRouter and the 1M context window name Claude 4.6 with a suffix.
+  for (const model of ["claude-opus-4-6", "claude-opus-4-6@20260115", "claude-opus-4-6:thinking", "claude-opus-4-6[1m]"]) test(`an anthropic-messages connection on ${model} keeps no turn whose thinking Claude signed after fx's summary`, async () => {
     const signature = /signature-t\d+/g;
     const firstPrefix = new Map<string, string>();
     const refused: string[] = [];
@@ -1469,6 +1483,8 @@ describe("fx's own summary on a connection whose model binds its reasoning", () 
   }, 240000);
 });
 
+// The bytes a real server sent, unedited (`fixtures/custom-endpoint-captures/`):
+// a tool call, then text, for each protocol.
 describe("replay: fx reads the replies a real local server sent", () => {
   const capture = (name: string) => new Response(readFileSync(join(REPO_ROOT, "tests/e2e/fixtures/custom-endpoint-captures", name)), { headers: { "content-type": "text/event-stream" } });
   test.each([

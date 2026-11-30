@@ -14,17 +14,36 @@
 #   mutation-whole-forgets-task    the whole-turn compaction drops its message   TaskKept
 #   mutation-keeps-foreign-reasoning  another model's steps keep their reasoning
 #                                  after a block                                 NoDroppedReasoning
+#   mutation-kept-redecide         a commit decides the kept turns' updates
+#                                  again                                         FinishedUpdatesStay
+#   mutation-ignores-block         a turn decides as if a block kept the effort
+#                                  its turns set                                 RunsAsAsked
 #   mutation-summary-keeps-bound   fx's summary on a model with no bound reasoning
 #                                  keeps another model's bound turns raw          NoDroppedReasoning
+#   mutation-resend-drops-more     a compaction request sent again without its
+#                                  updates also drops an earlier message           NoDroppedReasoning
+#
+# provider-compaction-effort.cfg is the design with effort changes between
+# turns (D106): each turn saves the update it decided, and a turn whose first
+# request compacts with none of its steps kept decides again. Update messages
+# bind no reasoning (measured live, round 12), so a compaction request that a
+# fallback refuses for its updates goes once more without them.
+# provider-compaction-effort-switch.cfg checks it across model switches.
 #
 # provider-compaction-unbound.cfg adds such a model, u1, to the design: its
 # summaries keep the newest turns only when none holds m1's reasoning. It
 # must pass.
 #
 # provider-compaction-refold.cfg resumes sessions an older fx saved with m1's
-# turns kept raw after u1's summary: the next turn summarizes them again
-# before its first request. It must pass; mutation-refold-keeps-bound, a
-# repair that leaves them raw, must violate SentAfterRead.
+# turns kept raw after its own summary, the steps of the turn running then
+# among them: the next turn summarizes them again before its first request.
+# It must pass; mutation-refold-keeps-bound, a repair that leaves them raw,
+# and mutation-refold-misses-open-turn, a resume that does not count the
+# running turn's kept steps, must violate SentAfterRead.
+#
+# provider-compaction-refold-effort.cfg runs the same with two efforts: the
+# repair drops the summarized turns' updates and the turn decides again, so
+# it must pass RunsAsAsked and FinishedUpdatesStay too.
 #
 # Usage: ./check.sh [config ...]
 set -eu
@@ -39,8 +58,15 @@ ProviderCompaction provider-compaction-mutation-fallback-keeps NoDroppedReasonin
 ProviderCompaction provider-compaction-mutation-switch-sends-block Readable -deadlock
 ProviderCompaction provider-compaction-mutation-whole-forgets-task TaskKept -deadlock
 ProviderCompaction provider-compaction-mutation-keeps-foreign-reasoning NoDroppedReasoning -deadlock
+ProviderCompaction provider-compaction-effort - -deadlock
+ProviderCompaction provider-compaction-effort-switch - -deadlock
+ProviderCompaction provider-compaction-mutation-kept-redecide FinishedUpdatesStay -deadlock
+ProviderCompaction provider-compaction-mutation-ignores-block RunsAsAsked -deadlock
 ProviderCompaction provider-compaction-unbound - -deadlock
 ProviderCompaction provider-compaction-mutation-summary-keeps-bound NoDroppedReasoning -deadlock
+ProviderCompaction provider-compaction-mutation-resend-drops-more NoDroppedReasoning -deadlock
 ProviderCompaction provider-compaction-refold - -deadlock
 ProviderCompaction provider-compaction-mutation-refold-keeps-bound SentAfterRead -deadlock
+ProviderCompaction provider-compaction-mutation-refold-misses-open-turn SentAfterRead -deadlock
+ProviderCompaction provider-compaction-refold-effort - -deadlock
 VERDICTS

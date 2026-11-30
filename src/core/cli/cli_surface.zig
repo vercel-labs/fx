@@ -51,6 +51,7 @@ const pending_revocation = @import("../auth/pending_revocation.zig");
 const oauth = @import("../auth/oauth.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
+const provider_picker_catalog = @import("../auth/provider_picker_catalog.zig");
 const gemini_api_key = @import("../auth/gemini_api_key.zig");
 const google_gemini_models = @import("../../gateway/google_gemini_models.zig");
 const secret = @import("../auth/secret.zig");
@@ -349,6 +350,32 @@ fn parseLoginArgs(rest: []const [:0]const u8) error{ InvalidLoginProviderArgs, A
     return parsed;
 }
 
+/// The provider `fx login` signs in to. With none named, fx asks in a terminal,
+/// as `/login` does in the TUI. `--api-key`, pipes, and scripts keep Vercel,
+/// so a run with no terminal never waits on the question (R5.2). Null when
+/// the person leaves the question without a choice.
+fn loginProvider(alloc: Allocator, deps: RunDeps, args: LoginArgs) !?model_provider.ProviderId {
+    if (args.provider) |provider| return provider;
+    if (args.api_key) return .gateway;
+    return switch (try deps.pick_login_provider(deps.setup_ctx, alloc)) {
+        .no_terminal => .gateway,
+        .cancelled => null,
+        .chosen => |provider| provider,
+    };
+}
+
+fn pickLoginProviderDefault(_: ?*anyopaque, alloc: Allocator) !LoginProviderChoice {
+    if (builtin.is_test) return .no_terminal;
+    var slugs: [provider_picker_catalog.max_provider_options][]const u8 = undefined;
+    const count = provider_picker_catalog.providerOptions(&slugs);
+    const picked = login_flow.pickRow(alloc, "Select a provider to sign in to:\n", slugs[0..count], 0) catch |err| switch (err) {
+        error.NotATerminal => return .no_terminal,
+        else => return err,
+    };
+    const index = picked orelse return .cancelled;
+    return .{ .chosen = provider_catalog.parse(slugs[index]).? };
+}
+
 const LogoutArgs = struct {
     provider: ?model_provider.ProviderId = null,
     disconnect: bool = false,
@@ -523,6 +550,12 @@ const LoadStartupStatusWithAuthModeFn = *const fn (Allocator, host.SecretStore, 
 const EnvironMapFn = *const fn (?*anyopaque) ?*const std.process.Environ.Map;
 const ReadMaskedKeyFn = *const fn (?*anyopaque, Allocator, WriteFn, ?*anyopaque) anyerror![]u8;
 const SetupTerminalAvailableFn = *const fn (?*anyopaque) bool;
+const LoginProviderChoice = union(enum) {
+    no_terminal,
+    cancelled,
+    chosen: model_provider.ProviderId,
+};
+const PickLoginProviderFn = *const fn (?*anyopaque, Allocator) anyerror!LoginProviderChoice;
 const StoreGeminiInteractiveFn = *const fn (?*anyopaque) host.SecretStoreWriteError!bool;
 const RunDeps = struct {
     stdout_ctx: ?*anyopaque = null,
@@ -544,6 +577,7 @@ const RunDeps = struct {
     environ_map: EnvironMapFn = environMapDefault,
     read_masked_key: ReadMaskedKeyFn = readMaskedKeyDefault,
     setup_terminal_available: SetupTerminalAvailableFn = setupTerminalAvailableDefault,
+    pick_login_provider: PickLoginProviderFn = pickLoginProviderDefault,
     store_gemini_interactive: StoreGeminiInteractiveFn = storeGeminiInteractiveDefault,
     stdout_is_tty: ?bool = null,
 };
@@ -1437,6 +1471,7 @@ fn writeProviderLoginFailure(alloc: Allocator, deps: RunDeps, provider: model_pr
         error.ClientIdMissing => "missing FX_OAUTH_CLIENT_ID; configure the fx Vercel App client id first",
         error.AccessDenied, error.ChatGptAuthorizationFailed, error.GrokAuthorizationFailed => "authorization denied",
         error.ExpiredToken, error.LoginTimedOut, error.ChatGptLoginTimedOut, error.GrokLoginTimedOut => "authorization expired; run fx login again",
+        error.TeamRequestFailed => "Vercel teams could not be loaded; the current credential is unchanged",
         else => "failed to sign in",
     });
 }
@@ -1916,7 +1951,10 @@ fn runNonInteractiveWithDeps(
                 try writeHostManagedAuthResult(deps);
                 return .handled_success;
             }
-            const login_provider = login_args.provider orelse .gateway;
+            const login_provider = try loginProvider(alloc, deps, login_args) orelse {
+                try writeStderr(deps, "fx login: no provider selected\n");
+                return .handled_failure;
+            };
             if (login_args.api_key) {
                 const saved = if (login_provider == .google)
                     try runGeminiPasteSetup(alloc, deps, "fx login google")
@@ -2578,7 +2616,7 @@ fn runNonInteractiveWithDeps(
             const upgrade_runtime = @import("../upgrade/upgrade_runtime.zig");
             var rejected_channel: ?[]const u8 = null;
             const opts = parseUpgradeArgs(rest, &rejected_channel) catch |err| {
-                if (rejected_channel) |value| if (!argsContainJson(rest)) {
+                if (rejected_channel) |value| if (!argsContainJson(.upgrade, rest)) {
                     const line = try alloc.print("fx upgrade: invalid value for --channel: {f}\n", .{text_utils.terminalSafe(value)});
                     defer alloc.free(line);
                     try writeStderr(deps, line);
@@ -2668,13 +2706,13 @@ fn runNonInteractiveWithDeps(
             var problem: ?[]const u8 = null;
             const opts = cli_config.parseArgs(rest, &unknown_key, &problem) catch |err| {
                 if (problem) |text| {
-                    if (argsContainJson(rest)) {
+                    if (argsContainJson(.config, rest)) {
                         try writeJsonCommandFailure(alloc, deps, "config", err, text);
                         return usage_failure;
                     }
                     try writeStderrLine(alloc, deps, "fx config: {s}\n", text);
                 }
-                if (!argsContainJson(rest)) {
+                if (!argsContainJson(.config, rest)) {
                     if (unknown_key) |part| {
                         const message = try settings_messages.formatUnknownPath(alloc, part);
                         defer alloc.free(message);
@@ -3624,7 +3662,7 @@ const DepsWriter = struct {
             .stderr => writeStderr(self.deps, bytes),
         };
         written catch |err| {
-            self.failure = err;
+            if (!self.hungUp()) self.failure = err;
             return error.WriteFailed;
         };
     }
@@ -3664,6 +3702,24 @@ test "a deps writer whose pipe broke is not a hang-up" {
     var writer: DepsWriter = .init(.{ .write_stdout = writeStdoutBrokenPipe }, .stdout, &buffer);
     try std.testing.expectError(error.WriteFailed, writer.emit("hello"));
     try std.testing.expect(!writer.hungUp());
+}
+
+var deps_writer_calls: usize = 0;
+
+fn writeStdoutHangUpThenBrokenPipe(_: ?*anyopaque, _: []const u8) anyerror!void {
+    deps_writer_calls += 1;
+    if (deps_writer_calls == 1) return error.TerminalHungUp;
+    return error.BrokenPipe;
+}
+
+test "a deps writer keeps a hang-up when a later write breaks" {
+    deps_writer_calls = 0;
+    var buffer: [64]u8 = undefined;
+    var writer: DepsWriter = .init(.{ .write_stdout = writeStdoutHangUpThenBrokenPipe }, .stdout, &buffer);
+    try std.testing.expectError(error.WriteFailed, writer.emit("hello"));
+    try std.testing.expectError(error.WriteFailed, writer.emit("again"));
+    try std.testing.expectEqual(@as(usize, 2), deps_writer_calls);
+    try std.testing.expect(writer.hungUp());
 }
 
 const McpCliAuthorization = struct {
@@ -3733,7 +3789,7 @@ fn writeUsageOrJsonError(
     err: anyerror,
     args: anytype,
 ) !void {
-    if (argsContainJson(args)) {
+    if (argsContainJson(usage_kind, args)) {
         if (try flagProblem(alloc, usage_kind, args)) |problem| {
             defer alloc.free(problem);
             return writeJsonCommandFailure(alloc, deps, output_kind, err, problem);
@@ -3849,7 +3905,7 @@ fn writeWorkspaceCommandError(
     args: []const [:0]const u8,
     err: anyerror,
 ) !void {
-    if (!argsContainJson(args)) {
+    if (!argsContainJson(.workspace, args)) {
         if (output_contracts.workspaceErrorMessage(err)) |message| {
             try writeStderr(deps, "fx workspace: ");
             try writeStderr(deps, message);
@@ -3883,7 +3939,7 @@ fn writeWorkspaceIndeterminateError(
         .previous => "settings durability is uncertain; reloaded settings match the previous state, so the update was not applied",
         .unconfirmed => "settings durability is uncertain; reloaded settings match neither the requested nor previous state",
     };
-    if (!argsContainJson(args)) {
+    if (!argsContainJson(.workspace, args)) {
         try writeStderr(deps, "fx workspace: ");
         try writeStderr(deps, message);
         try writeStderr(deps, "\n");
@@ -3898,11 +3954,21 @@ fn writeWorkspaceIndeterminateError(
     try writeJsonLine(deps, out.writer.buffered());
 }
 
-fn argsContainJson(args: anytype) bool {
-    for (args) |arg| {
-        if (std.mem.eql(u8, arg, "--json")) return true;
-    }
-    return false;
+fn argsContainJson(kind: TopLevelKind, args: []const [:0]const u8) bool {
+    const docs = parsedOptions(kind) orelse return false;
+    return cli_flags.hasJsonFlag(switch (kind) {
+        .session, .config => .initDashOperands(docs, args),
+        else => .init(docs, args),
+    });
+}
+
+test "argsContainJson uses cli_flags and skips flag values and operands after --" {
+    try std.testing.expect(!argsContainJson(.upgrade, &.{ "--channel", "--json" }));
+    try std.testing.expect(argsContainJson(.upgrade, &.{ "--channel", "dev", "--json" }));
+    try std.testing.expect(!argsContainJson(.upgrade, &.{ "--", "--json" }));
+    try std.testing.expect(!argsContainJson(.sessions, &.{ "--cursor", "--json" }));
+    try std.testing.expect(argsContainJson(.config, &.{ "list", "--json" }));
+    try std.testing.expect(!argsContainJson(.config, &.{ "set", "model", "--", "--json" }));
 }
 
 fn workflowLanguagePlaceholder() types.ConversationLanguage {
@@ -7404,6 +7470,37 @@ test "login arguments take one provider and --api-key only for vercel and google
     try std.testing.expectError(error.InvalidLoginProviderArgs, parseLoginArgs(&.{"--bogus"}));
 }
 
+test "fx login asks for a provider only when none is named and no key is pasted" {
+    var capture = CaptureOutput.init(std.testing.allocator);
+    defer capture.deinit();
+    const deps = capture.deps();
+
+    capture.login_choice = .{ .chosen = .grok };
+    try std.testing.expectEqual(model_provider.ProviderId.codex, (try loginProvider(std.testing.allocator, deps, .{ .provider = .codex })).?);
+    try std.testing.expectEqual(model_provider.ProviderId.gateway, (try loginProvider(std.testing.allocator, deps, .{ .api_key = true })).?);
+    try std.testing.expectEqual(@as(usize, 0), capture.login_pick_calls);
+
+    try std.testing.expectEqual(model_provider.ProviderId.grok, (try loginProvider(std.testing.allocator, deps, .{})).?);
+    capture.login_choice = .no_terminal;
+    try std.testing.expectEqual(model_provider.ProviderId.gateway, (try loginProvider(std.testing.allocator, deps, .{})).?);
+    capture.login_choice = .cancelled;
+    try std.testing.expect((try loginProvider(std.testing.allocator, deps, .{})) == null);
+    try std.testing.expectEqual(@as(usize, 3), capture.login_pick_calls);
+}
+
+test "fx login stops without signing in when the provider question is left" {
+    var capture = CaptureOutput.init(std.testing.allocator);
+    defer capture.deinit();
+    capture.login_choice = .cancelled;
+
+    const result = try runIfRequestedWithDeps(std.testing.allocator, &.{"login"}, testConfig(), capture.deps());
+
+    try std.testing.expectEqual(RunResult.handled_failure, result);
+    try std.testing.expectEqual(@as(usize, 1), capture.login_pick_calls);
+    try std.testing.expectEqualStrings("", capture.stdout.written());
+    try std.testing.expectEqualStrings("fx login: no provider selected\n", capture.stderr.written());
+}
+
 fn putGeminiTestHome(environ: *std.process.Environ.Map, home: []const u8) !void {
     try environ.put("HOME", home);
     try environ.put("PATH", "");
@@ -8568,6 +8665,8 @@ const CaptureOutput = struct {
     setup_terminal: bool = true,
     gemini_interactive: bool = false,
     gemini_interactive_calls: usize = 0,
+    login_choice: LoginProviderChoice = .no_terminal,
+    login_pick_calls: usize = 0,
 
     fn init(alloc: Allocator) CaptureOutput {
         return .{
@@ -8592,6 +8691,7 @@ const CaptureOutput = struct {
             .status_hooks = statusHooksNotChecked,
             .summarize_hooks = summarizeHooksNone,
             .setup_terminal_available = captureSetupTerminalAvailable,
+            .pick_login_provider = capturePickLoginProvider,
             .store_gemini_interactive = captureStoreGeminiInteractive,
         };
     }
@@ -8621,6 +8721,12 @@ fn captureStderr(ctx: ?*anyopaque, text: []const u8) !void {
 fn captureSetupTerminalAvailable(ctx: ?*anyopaque) bool {
     const capture: *CaptureOutput = @ptrCast(@alignCast(ctx.?));
     return capture.setup_terminal;
+}
+
+fn capturePickLoginProvider(ctx: ?*anyopaque, _: Allocator) !LoginProviderChoice {
+    const capture: *CaptureOutput = @ptrCast(@alignCast(ctx.?));
+    capture.login_pick_calls += 1;
+    return capture.login_choice;
 }
 
 fn captureStoreGeminiInteractive(ctx: ?*anyopaque) host.SecretStoreWriteError!bool {

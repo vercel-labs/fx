@@ -11,6 +11,8 @@ import tempfile
 import textwrap
 import unittest
 
+from scripts.tests.workflow_text import JOB_END, workflow_job, workflow_step
+
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "sign-and-notarize-macos.sh"
@@ -41,26 +43,16 @@ SECRET_NAMES = (
 LIBFX_PUBLISH_STEP_NAME = "      - name: Publish the verified archive with npm trusted publishing\n"
 
 
-# A step ends at the next step line, named or not (`- run:`, `- uses:`, or a
-# bare `-`), or at the next job header.
-WORKFLOW_STEP_END = re.compile(r"\n      -(?: |\n)|\n  [A-Za-z0-9_-]+:\n")
-
-
-def workflow_step(workflow: str, name_line: str) -> str:
-    """Return the text of the step that starts with `name_line`, up to the next
-    step or the end of its job."""
-    body = workflow.split(name_line, 1)[1]
-    end = WORKFLOW_STEP_END.search(body)
-    return body if end is None else body[: end.start()]
-
-
 def insert_after_libfx_publish_step(workflow: str, step: str) -> str:
     """Return the workflow with `step` added as the publish job's last step,
     right after the npm publish step, which ends that job."""
-    job_start = workflow.index("\n  publish:\n")
-    next_job = re.search(r"\n  [A-Za-z0-9_-]+:\n", workflow[job_start + 1 :])
-    job_end = len(workflow) if next_job is None else job_start + 1 + next_job.start() + 1
-    return workflow[:job_end] + step + workflow[job_end:]
+    body_start = workflow.index("\n  publish:\n") + len("\n  publish:\n")
+    next_job = JOB_END.search(workflow, body_start)
+    job_end = len(workflow) if next_job is None else next_job.start()
+    before = workflow[:job_end]
+    if before and not before.endswith("\n"):
+        before += "\n"
+    return before + step + workflow[job_end:]
 
 
 GOOGLE_CLIENT_SECRET_ONLY = (
@@ -565,7 +557,8 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         check_job = release.split("  check-version:\n", 1)[1].split(
             "\n  build-linux-aarch64:", 1
         )[0]
-        check_script = textwrap.dedent(check_job.split("        run: |\n", 1)[1])
+        check_step = workflow_step(check_job, "      - name: Check if release needed\n")
+        check_script = textwrap.dedent(check_step.split("        run: |\n", 1)[1])
         # A push starts a release only when it changes the version; a later
         # push under the same version skips, and a manual run still releases.
         for event, validate, tag_exists, previous, expected_needed, expected_publish in (
@@ -655,10 +648,8 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
         publish_libfx = PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
 
-        release_job = release.split("  release:\n", 1)[1]
-        npm_publish_job = re.split(
-            r"\n  [A-Za-z0-9_-]+:\n", publish_libfx.split("\n  publish:\n", 1)[1], maxsplit=1
-        )[0]
+        release_job = workflow_job(release, "release")
+        npm_publish_job = workflow_job(publish_libfx, "publish")
 
         self.assertIn("environment: release", release_job)
         self.assertIn(
@@ -683,29 +674,71 @@ class MacosSigningWorkflowTests(unittest.TestCase):
             "        run: echo two\n"
             "      -\n"
             "        run: echo bare\n"
+            "      - name: Empty\n"
             "      - name: Third\n"
             "        run: echo three\n"
             "  two:\n"
             "    steps:\n"
+            "      - name: Empty last\n"
+            "  three:\n"
+            "    steps:\n"
+            "      - name: Before a header with a trailing space\n"
+            "        run: echo spaced\n"
+            "  four: \n"
+            "    steps:\n"
+            "      - name: Before a header with a comment\n"
+            "        run: echo commented\n"
+            "  five:  # the last job\n"
+            "    steps:\n"
             "      - name: Last\n"
-            "        run: echo last"
+            "        run: echo last\n"
+            "env:\n"
+            "  GLOBAL: value\n"
         )
         for name, expected in (
-            ("First", "        run: echo one"),
-            ("Second", "        run: echo two"),
-            ("Third", "        run: echo three"),
-            ("Last", "        run: echo last"),
+            ("First", "        run: echo one\n"),
+            ("Second", "        run: echo two\n"),
+            ("Empty", ""),
+            ("Third", "        run: echo three\n"),
+            ("Empty last", ""),
+            ("Before a header with a trailing space", "        run: echo spaced\n"),
+            ("Before a header with a comment", "        run: echo commented\n"),
+            ("Last", "        run: echo last\n"),
         ):
             with self.subTest(step=name):
                 self.assertEqual(expected, workflow_step(workflow, f"      - name: {name}\n"))
 
-    def test_insert_after_libfx_publish_step_works_when_publish_is_the_last_job(self) -> None:
-        workflow = "jobs:\n  publish:\n    steps:\n      - name: Publish\n        run: echo publish\n"
-
-        self.assertEqual(
-            workflow + "      - run: echo done\n",
-            insert_after_libfx_publish_step(workflow, "      - run: echo done\n"),
+    def test_workflow_job_ends_at_the_next_job_header_or_top_level_key(self) -> None:
+        workflow = (
+            "jobs:\n"
+            "  one:\n"
+            "    runs-on: ubuntu-latest\n"
+            "  two: \n"
+            "    runs-on: macos-latest\n"
+            "  three:  # the last job\n"
+            "    runs-on: windows-latest\n"
+            "env:\n"
+            "  GLOBAL: value\n"
         )
+        for name, expected in (
+            ("one", "    runs-on: ubuntu-latest\n"),
+            ("two", "    runs-on: macos-latest\n"),
+            ("three", "    runs-on: windows-latest\n"),
+        ):
+            with self.subTest(job=name):
+                self.assertEqual(expected, workflow_job(workflow, name))
+
+    def test_insert_after_libfx_publish_step_works_when_publish_is_the_last_job(self) -> None:
+        job = "jobs:\n  publish:\n    steps:\n      - name: Publish\n        run: echo publish"
+        step = "      - run: echo done\n"
+        for name, workflow, expected in (
+            ("ends with a newline", job + "\n", job + "\n" + step),
+            ("ends without a newline", job, job + "\n" + step),
+            ("a top-level key follows", job + "\nenv:\n  GLOBAL: value\n", job + "\n" + step + "env:\n  GLOBAL: value\n"),
+            ("a job header with a trailing space follows", job + "\n  later: \n", job + "\n" + step + "  later: \n"),
+        ):
+            with self.subTest(workflow=name):
+                self.assertEqual(expected, insert_after_libfx_publish_step(workflow, step))
 
     def test_libfx_publish_guard_lets_only_stable_publish_a_tag_other_than_dev(
         self,
@@ -738,9 +771,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
             )
 
     def assert_libfx_publish_step_is_guarded(self, publish_libfx: str) -> None:
-        publish_job = re.split(
-            r"\n  [A-Za-z0-9_-]+:\n", publish_libfx.split("\n  publish:\n", 1)[1], maxsplit=1
-        )[0]
+        publish_job = workflow_job(publish_libfx, "publish")
         publish_step = workflow_step(publish_job, LIBFX_PUBLISH_STEP_NAME)
         _, step_script = publish_step.split("        run: |\n", 1)
 
@@ -919,9 +950,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
 class LinuxReleaseWorkflowTests(unittest.TestCase):
     def release_job(self, name: str) -> str:
         release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
-        return re.split(
-            r"\n  (?=\S)", release.split(f"\n  {name}:\n", 1)[1], maxsplit=1
-        )[0]
+        return workflow_job(release, name)
 
     def test_release_ships_the_qualified_pgso_candidate_for_each_linux_target(self) -> None:
         release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
@@ -986,9 +1015,7 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
                 evidence = workflow_step(aggregate, "      - name: Upload evidence\n")
                 self.assertIn("        id: upload\n", evidence)
                 self.assertIn("          path: ${{ runner.temp }}/fx-pgso-aggregate\n", evidence)
-                logs = workflow.split("      - name: Upload unit test logs\n", 1)[1].split(
-                    "\n  seed:\n", 1
-                )[0]
+                logs = workflow_step(workflow, "      - name: Upload unit test logs\n")
                 self.assertIn("if: always()", logs)
                 self.assertIn("path: ${{ runner.temp }}/fx-pgso-unit-tests/logs\n", logs)
                 self.assertNotIn("id: upload", logs)

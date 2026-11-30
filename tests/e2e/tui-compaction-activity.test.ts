@@ -77,9 +77,19 @@ function conversationLines(text: string): string[] {
 
 /// The compactions a session log holds.
 function checkpoints(bytes: Buffer): number {
-  return bytes.toString().trim().split("\n").filter(Boolean)
+  const text = bytes.toString();
+  const lastNewline = text.lastIndexOf("\n");
+  if (lastNewline < 0) return 0;
+  return text.slice(0, lastNewline).split("\n").filter(Boolean)
     .map((line) => JSON.parse(line)).filter((line) => line.kind === "compacted").length;
 }
+
+test("FXC-2052: checkpoints ignores a half-written last JSONL line", () => {
+  expect(checkpoints(Buffer.from('{"kind":"compacted"}\n{"kind":"turn","text":"half'))).toBe(1);
+  expect(checkpoints(Buffer.from('{"kind":"turn","text":"half'))).toBe(0);
+  expect(checkpoints(Buffer.from('{"kind":"compacted"}\n{"kind":"compacted"}\n'))).toBe(2);
+  expect(checkpoints(Buffer.from(""))).toBe(0);
+});
 
 async function until(predicate: () => boolean, label: string, timeout = 20_000) {
   const deadline = Date.now() + timeout;
@@ -135,7 +145,12 @@ async function fixture(trigger: Trigger, outcome: Outcome = "success", longResum
     const seedRead = `seed-read-${ordinary + 1}`;
     if (phase === "seed" && !raw.includes(`"${seedRead}"`)) return fakeGatewayToolCall(seedRead, "read_file", { path: "seed-notes.txt" });
     ordinary++;
-    if (phase === "seed") return fakeGatewayFinalText(seedReply(ordinary));
+    // No usage: the resumed fx scales its size estimates by the last usage
+    // the session saved, and 3 input tokens would hide the seed's size.
+    if (phase === "seed") return fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: seedReply(ordinary) },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+    ]);
     if (phase === "attempt") {
       if (trigger === "overflow" && !overflowSent) {
         overflowSent = true;

@@ -242,13 +242,22 @@ def preexec():
 proc = subprocess.Popen([fx_bin], cwd=cwd, preexec_fn=preexec, close_fds=False)
 os.close(slave)
 
+def kill_process_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+
 def wait_bytes(needle):
     buf = bytearray()
     deadline = time.monotonic() + 15.0
     while True:
         rem = deadline - time.monotonic()
         if rem <= 0:
-            proc.kill()
+            kill_process_group(proc)
             proc.wait(timeout=4)
             raise TimeoutError(f"timeout waiting for {needle!r} in mode={mode}")
         r, _, _ = select.select([master], [], [], min(rem, 0.2))
@@ -289,7 +298,7 @@ elif mode in ("turn_close_no_sighup", "turn_close_with_sighup", "turn_sighup_dir
     deadline = time.monotonic() + 15.0
     while not os.path.exists(ready_path):
         if time.monotonic() > deadline:
-            proc.kill()
+            kill_process_group(proc)
             proc.wait(timeout=4)
             raise TimeoutError("timeout waiting for fake gateway request")
         r, _, _ = select.select([master], [], [], 0.02)
@@ -320,7 +329,12 @@ if master >= 0:
     os.close(master)
     master = -1
 
-rc = proc.wait(timeout=10)
+try:
+    rc = proc.wait(timeout=10)
+except subprocess.TimeoutExpired:
+    kill_process_group(proc)
+    proc.wait(timeout=4)
+    raise
 sig = -rc if rc < 0 else (rc - 128 if rc >= 128 else None)
 print(json.dumps({"exitCode": rc, "signal": sig}))
 `;

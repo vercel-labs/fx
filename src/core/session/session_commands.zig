@@ -810,7 +810,14 @@ pub fn Commands(comptime App: type) type {
             }, true);
         }
 
+        const ultrafast_unavailable_notice = "This model does not come with an Ultrafast mode.";
+
         fn writeUltrafastStatus(app: *App, agent: *AppAgent) !void {
+            if (!model_capabilities.resolveForApp(App, app, provider_runtime.modelOf(app, agent)).supports_ultrafast_mode) {
+                try app.writeDomainNotice(.{ .topic = "ultrafast", .tone = .neutral, .body = ultrafast_unavailable_notice }, true);
+                app.shell.render_requests.request(.footer);
+                return;
+            }
             try app.writeDomainNotice(.{
                 .topic = "ultrafast",
                 .tone = .neutral,
@@ -939,11 +946,7 @@ pub fn Commands(comptime App: type) type {
             const capabilities = model_capabilities.resolveForApp(App, app, provider_runtime.modelOf(app, agent));
             if (enabled and !capabilities.supports_ultrafast_mode) {
                 if (announce) {
-                    try app.writeDomainNotice(.{
-                        .topic = "ultrafast",
-                        .tone = .warning,
-                        .body = "Ultrafast mode is unavailable for this model and may increase cost.",
-                    }, true);
+                    try app.writeDomainNotice(.{ .topic = "ultrafast", .tone = .neutral, .body = ultrafast_unavailable_notice }, true);
                 }
                 app.shell.render_requests.request(.footer);
                 return;
@@ -3292,6 +3295,37 @@ test "session_commands rejects invalid ultrafast payloads without changing the r
 
     try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
     try expectTranscriptContains(&app, "usage: /ultrafast [on|off|status]");
+}
+
+test "session_commands /ultrafast on a model without Ultrafast says so once instead of a request state" {
+    const alloc = std.testing.allocator;
+    const unavailable = "* ultrafast: This model does not come with an Ultrafast mode.";
+    for ([_][]const u8{ "", "status", "on" }) |payload| {
+        var app = try FakeApp.init(alloc, "/tmp/workspace", "google/gemini-4-neon");
+        defer app.deinit();
+
+        try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), payload);
+
+        try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+        try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), unavailable));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "ultrafast:"));
+        try std.testing.expect(std.mem.find(u8, app.text(), "requested") == null);
+    }
+}
+
+test "session_commands /ultrafast status on a model with Ultrafast keeps the request state" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer app.deinit();
+    const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("xhigh")};
+    app.setGatewayControls("openai/gpt-6-astra", &efforts, true);
+    app.gateway_metadata.supports_ultrafast_mode = true;
+
+    try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), "status");
+
+    try expectTranscriptContains(&app, "* ultrafast: requested: off");
+    try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
 }
 
 test "session_commands toggleFast reports unsupported model and redraws footer" {

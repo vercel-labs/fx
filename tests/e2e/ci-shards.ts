@@ -123,25 +123,64 @@ export function selectShard(plan: ShardPlan, shardIndex: number): string[] {
   return plan.shards[shardIndex]!;
 }
 
-function integerArgument(args: string[], name: string): number {
-  const index = args.indexOf(name);
-  if (index < 0 || index + 1 >= args.length) throw new Error(`missing ${name}`);
-  const value = Number(args[index + 1]);
-  if (!Number.isSafeInteger(value)) throw new Error(`invalid ${name}: ${args[index + 1]}`);
+type ParsedArgs = {
+  shardCount: number;
+  shardIndex: number;
+  weightsPath?: string;
+  listPath?: string;
+};
+
+function parseIntegerFlag(flag: string, raw: string): number {
+  const value = /^\d+$/.test(raw) ? Number(raw) : NaN;
+  if (!Number.isSafeInteger(value)) throw new Error(`invalid ${flag}: ${raw}`);
   return value;
 }
 
-function optionalArgument(args: string[], name: string): string | undefined {
-  const index = args.indexOf(name);
-  if (index < 0) return undefined;
-  if (index + 1 >= args.length) throw new Error(`missing ${name} value`);
-  return args[index + 1];
+function parseArgs(args: string[]): ParsedArgs {
+  let shardCountRaw: string | undefined;
+  let shardIndexRaw: string | undefined;
+  let weightsPath: string | undefined;
+  let listPath: string | undefined;
+
+  for (let index = 0; index < args.length; index += 1) {
+    const flag = args[index]!;
+    if (
+      flag !== "--shard-count" &&
+      flag !== "--shard-index" &&
+      flag !== "--weights" &&
+      flag !== "--only"
+    ) {
+      throw new Error(`unknown argument: ${flag}`);
+    }
+    if (index + 1 >= args.length) {
+      throw new Error(`missing ${flag} value`);
+    }
+    const value = args[index + 1]!;
+    index += 1;
+    if (flag === "--shard-count") {
+      if (shardCountRaw !== undefined) throw new Error(`duplicate argument: ${flag}`);
+      shardCountRaw = value;
+    } else if (flag === "--shard-index") {
+      if (shardIndexRaw !== undefined) throw new Error(`duplicate argument: ${flag}`);
+      shardIndexRaw = value;
+    } else if (flag === "--weights") {
+      if (weightsPath !== undefined) throw new Error(`duplicate argument: ${flag}`);
+      weightsPath = value;
+    } else {
+      if (listPath !== undefined) throw new Error(`duplicate argument: ${flag}`);
+      listPath = value;
+    }
+  }
+
+  if (shardCountRaw === undefined) throw new Error("missing --shard-count");
+  if (shardIndexRaw === undefined) throw new Error("missing --shard-index");
+  const shardCount = parseIntegerFlag("--shard-count", shardCountRaw);
+  const shardIndex = parseIntegerFlag("--shard-index", shardIndexRaw);
+  return { shardCount, shardIndex, weightsPath, listPath };
 }
 
 function run(args: string[]): void {
-  const shardCount = integerArgument(args, "--shard-count");
-  const shardIndex = integerArgument(args, "--shard-index");
-  const weightsPath = optionalArgument(args, "--weights");
+  const { shardCount, shardIndex, weightsPath, listPath } = parseArgs(args);
   let manifest: unknown = JSON.parse(
     readFileSync(
       weightsPath !== undefined
@@ -153,7 +192,6 @@ function run(args: string[]): void {
   let discovered = readdirSync(import.meta.dir, { withFileTypes: true })
     .filter((entry) => entry.isFile() && entry.name.endsWith(".test.ts"))
     .map((entry) => entry.name);
-  const listPath = optionalArgument(args, "--only");
   if (listPath !== undefined) {
     const list = JSON.parse(readFileSync(resolve(import.meta.dir, listPath), "utf8"));
     const restricted = restrictToFiles(discovered, manifest, list);

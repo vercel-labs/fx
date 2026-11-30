@@ -11,6 +11,8 @@ import tempfile
 import textwrap
 import unittest
 
+from scripts.tests.workflow_text import step_end, workflow_job
+
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "publish-libfx.yml"
@@ -113,10 +115,7 @@ path.write_text(str(count + 1))
 
 def verify_job(workflow: str | None = None) -> str:
     workflow = WORKFLOW_PATH.read_text(encoding="utf-8") if workflow is None else workflow
-    job = workflow.split("\n  verify-published:\n", 1)
-    if len(job) != 2:
-        raise AssertionError("publish-libfx.yml has no verify-published job")
-    return job[1]
+    return workflow_job(workflow, "verify-published")
 
 
 def view_call(script: str) -> str:
@@ -157,8 +156,7 @@ def wait_step_sets_npm_config(workflow: str) -> bool:
     job = verify_job(workflow)
     header = job[:job.index("\n    steps:\n")]
     start = job.index(f"- name: {WAIT_STEP}\n")
-    end = job.find("\n      - ", start + 1)
-    step = job[start:] if end == -1 else job[start:end]
+    step = job[start : step_end(job, start + len(f"- name: {WAIT_STEP}\n"))]
     parts = (top.group(1) if top else "", header, step)
     return any("npm_config_" in part.lower() for part in parts)
 
@@ -331,7 +329,7 @@ class WaitForPublishedPackagesTests(unittest.TestCase):
         workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
         self.assertFalse(wait_step_sets_npm_config(workflow))
         start = workflow.index(f"- name: {WAIT_STEP}\n")
-        end = workflow.find("\n      - ", start + 1) + 1
+        end = step_end(workflow, start + len(f"- name: {WAIT_STEP}\n"))
         setting = 'NPM_CONFIG_PREFER_OFFLINE: "true"\n'
         run_start = workflow.index("set -euo pipefail\n", start) + len("set -euo pipefail\n")
         planted = {
@@ -344,8 +342,24 @@ class WaitForPublishedPackagesTests(unittest.TestCase):
             with self.subTest(where=where):
                 self.assertNotEqual(text, workflow)
                 self.assertTrue(wait_step_sets_npm_config(text), f"{where} counts")
-        unnamed_next = workflow[:end] + "      - uses: actions/setup-node@v4\n        env:\n          " + setting + workflow[end:]
-        self.assertFalse(wait_step_sets_npm_config(unnamed_next), "a later step's env: does not count")
+        later_steps = {
+            "an unnamed step": "      - uses: actions/setup-node@v4\n",
+            "a bare-dash step": "      -\n        uses: actions/setup-node@v4\n",
+        }
+        for kind, step in later_steps.items():
+            with self.subTest(later_step=kind):
+                planted_later = workflow[:end] + step + "        env:\n          " + setting + workflow[end:]
+                self.assertFalse(wait_step_sets_npm_config(planted_later), f"{kind}'s env: does not count")
+        # When the wait step is the last step of its job, what follows it is not part of it.
+        after_the_job = {
+            "a job header": "  later-job:\n    env:\n      " + setting,
+            "a job header with a trailing space": "  later-job: \n    env:\n      " + setting,
+            "a top-level key": "concurrency:\n  group: npm_config_prefer_offline\n",
+        }
+        for kind, text in after_the_job.items():
+            with self.subTest(after_the_job=kind):
+                planted_after = workflow[:end] + text + workflow[end:]
+                self.assertFalse(wait_step_sets_npm_config(planted_after), f"{kind} after the wait step does not count")
 
     def test_the_wait_step_keeps_npm_errors_in_its_own_temp_file(self) -> None:
         self.assertNotIn("/tmp/", self.script, "a fixed /tmp path is shared with every other run on the machine")

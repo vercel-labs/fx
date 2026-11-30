@@ -869,10 +869,10 @@ fn foldedChild(child: sm.Child) Child {
 
 /// The newest spawn in `children` that goes by `name`, closed for good or
 /// not, so a closed subagent's turns stay readable. Null when none does.
-fn newestNamed(scratch: Allocator, children: []const sm.Child, name: []const u8) ?sm.Child {
+fn newestNamed(scratch: Allocator, children: []const sm.Child, name: []const u8) Allocator.Error!?sm.Child {
     var best: ?sm.Child = null;
     for (children) |child| {
-        const own = child_state.foldedName(scratch, foldedChild(child)) orelse continue;
+        const own = (try child_state.foldedName(scratch, foldedChild(child))) orelse continue;
         if (!std.mem.eql(u8, own, name)) continue;
         if (best == null or child.seq > best.?.seq) best = child;
     }
@@ -881,12 +881,12 @@ fn newestNamed(scratch: Allocator, children: []const sm.Child, name: []const u8)
 
 /// Whether a spawn in `children` that goes by `name` and is not closed for
 /// good is newer than `seq`.
-fn newerOpenNamed(scratch: Allocator, children: []const sm.Child, name: []const u8, seq: u64) bool {
+fn newerOpenNamed(scratch: Allocator, children: []const sm.Child, name: []const u8, seq: u64) Allocator.Error!bool {
     for (children) |child| {
         if (child.seq <= seq) continue;
         const entry = foldedChild(child);
         if (child_state.foldedClosed(entry)) continue;
-        const own = child_state.foldedName(scratch, entry) orelse continue;
+        const own = (try child_state.foldedName(scratch, entry)) orelse continue;
         if (std.mem.eql(u8, own, name)) return true;
     }
     return false;
@@ -901,8 +901,8 @@ fn liveAgents(store: *Store, arena: Allocator, scratch: Allocator, parent: []con
     for (children) |child| {
         const entry = foldedChild(child);
         if (child_state.foldedClosed(entry)) continue;
-        const name = child_state.foldedName(scratch, entry) orelse continue;
-        if (newerOpenNamed(scratch, children, name, child.seq)) continue;
+        const name = (try child_state.foldedName(scratch, entry)) orelse continue;
+        if (try newerOpenNamed(scratch, children, name, child.seq)) continue;
         const address = try std.mem.concat(arena, u8, &.{ parent, "/", name });
         var nested: []const session_store.LiveAgent = &.{};
         if (depth < max_agent_depth) {
@@ -1010,7 +1010,7 @@ pub fn resolveAgent(store: *Store, arena: Allocator, address: AgentAddress) !Age
     var parent: []const u8 = address.root;
     for (address.names(), 0..) |name, index| {
         const children = peeked.state.children.items;
-        const child = newestNamed(arena, children, name) orelse
+        const child = (try newestNamed(arena, children, name)) orelse
             return .{ .missing = .{ .parent = parent, .name = name, .names = try agentNames(arena, children) } };
         if (index + 1 == address.depth) return .{ .found = child.id };
         parent = try std.mem.concat(arena, u8, &.{ parent, "/", name });
@@ -1029,7 +1029,7 @@ fn agentNames(arena: Allocator, children: []const sm.Child) ![]const []const u8 
     for (children) |child| {
         const entry = foldedChild(child);
         if (child_state.foldedClosed(entry)) continue;
-        const name = child_state.foldedName(arena, entry) orelse continue;
+        const name = (try child_state.foldedName(arena, entry)) orelse continue;
         for (out.items) |known| {
             if (std.mem.eql(u8, known, name)) break;
         } else try out.append(arena, name);
@@ -3937,8 +3937,11 @@ pub const Session = struct {
     }
 
     /// How many of `encoded` the open turn already holds. A streamed piece
-    /// that differs from the final turn is a bug; the stale turn is closed
-    /// as superseded and the whole turn is written afresh, never mixed.
+    /// that differs from the final turn is a bug, except one case: a turn
+    /// that decided its effort again after a compaction inside it changes
+    /// its saved `turn_effort` piece (D106). Either way the stale turn is
+    /// closed as superseded and the whole turn is written afresh, never
+    /// mixed, so the trace line names it a mismatch.
     /// `phase` and `results`, the rebuild's tool result count, only name
     /// the decision in the session trace, which the driver of
     /// `tests/tla/session/TurnStreamTrace.tla` replays.
@@ -6334,9 +6337,10 @@ fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, nu
     }
     var sink: RestoreSink = .{ .alloc = alloc, .history = &history, .numbers = numbers };
     var replay_sink = ReplaySink.init(&sink);
-    replay_sink.passed_skip = &sink.passed_compaction;
+    var kept: KeptTurns = .{ .keep_from_turn = keep_from_turn, .keep_tool_steps = covered.tool_steps };
+    replay_sink.kept = &kept;
     try replay(src, alloc, sa, from, skip_offset, replay_sink);
-    if (skip_offset != null) history.items[0].compacted_summary.kept_turns = sink.kept_turns;
+    if (skip_offset != null) history.items[0].compacted_summary.kept_turns = kept.count;
     if (numbers) |n| n.trim.* = .{};
     // The cut covers steps of the turn the compaction names. A turn
     // superseded after the cut and written again afresh, as fx wrote one
@@ -6411,10 +6415,6 @@ const RestoreSink = struct {
     /// The log turn the first restored turn came from.
     first_turn: ?u64 = null,
     restored_any: bool = false,
-    /// Whether reading passed the newest compaction's line.
-    passed_compaction: bool = false,
-    /// The turns restored before that line: the ones the compaction kept.
-    kept_turns: usize = 0,
 
     fn turn(sink: *RestoreSink, value: types.HistoryTurn, number: ?u64) !void {
         errdefer types.freeHistoryTurn(sink.alloc, value);
@@ -6422,7 +6422,6 @@ const RestoreSink = struct {
         if (sink.numbers) |n| try n.list.append(n.alloc, number);
         if (!sink.restored_any) sink.first_turn = number;
         sink.restored_any = true;
-        if (!sink.passed_compaction) sink.kept_turns += 1;
         sink.history.appendAssumeCapacity(value);
     }
 
@@ -6512,9 +6511,9 @@ const ReplaySink = struct {
     /// Set when reading stopped at a damaged line, so the turns after it
     /// are missing. Null when the caller does not need to know.
     damaged: ?*bool = null,
-    /// Set when reading passes the skipped line, so the turns after it were
-    /// written after it. Null when the caller does not need to know.
-    passed_skip: ?*bool = null,
+    /// Counts the turns the skipped compaction kept. Null when the caller
+    /// does not need to know.
+    kept: ?*KeptTurns = null,
 
     fn init(sink: anytype) ReplaySink {
         const SinkPtr = @TypeOf(sink);
@@ -6541,17 +6540,65 @@ const ReplaySink = struct {
     }
 };
 
+/// The turns the compaction `replay` skips kept raw after its summary: the
+/// ones whose records began before its line and still hold a step from
+/// before it. A turn that ended before the line counts. A turn still open at
+/// the line counts when it had more steps before it than the compaction
+/// covered: `keep_tool_steps` of the turn `keep_from_turn` names, which the
+/// restore leaves out (D87), and none of any later turn. Its steps before the
+/// line are the finished ones and the one whose calls were saved running:
+/// that step's reply came before the compaction, though its finished pieces
+/// may be saved after the line. So a turn that saved only its message, or
+/// only steps the summary took, holds nothing from before the summary and
+/// does not count, though the compaction kept its message. Turns that began
+/// after the line are never kept ones.
+const KeptTurns = struct {
+    keep_from_turn: ?u64,
+    keep_tool_steps: usize,
+    count: usize = 0,
+
+    /// Whether the turn open at the compaction's line had a step before it
+    /// that the compaction kept. `running_step`: a step whose calls were
+    /// saved running has no finished pieces yet.
+    fn openKept(self: *const KeptTurns, builder: *const session_log.ConversationTurnBuilder, open_turn: ?u64, running_step: bool) bool {
+        if (builder.isIdle()) return false;
+        const covered = if (open_turn != null and open_turn == self.keep_from_turn) self.keep_tool_steps else 0;
+        const open_step = running_step or builder.pending_replay != null or builder.calls.items.len != 0;
+        return builder.steps.items.len + @intFromBool(open_step) > covered;
+    }
+};
+
+/// Whether a call saved running has neither a finished call nor a result
+/// among the open turn's pieces yet.
+fn hasUnfinishedRunning(running: []const session_event.ConversationToolCall, represented: []const []const u8) bool {
+    outer: for (running) |call| {
+        for (represented) |id| if (std.mem.eql(u8, id, call.call_id)) continue :outer;
+        return true;
+    }
+    return false;
+}
+
+/// Counts one turn `replay` hands on when the compaction kept it.
+fn countKept(sink: ReplaySink, kept: bool) void {
+    if (!kept) return;
+    if (sink.kept) |counted| counted.count += 1;
+}
+
 /// A turn that stopped for an upgrade's restart, which `replay` holds until
 /// the next turn shows whether it continues it.
 const HeldTurn = struct {
     turn: types.HistoryTurn,
     number: u64,
+    /// The skipped compaction kept it (`KeptTurns`): it ended before the
+    /// compaction's line, or was the open turn there with a kept step.
+    kept: bool = false,
 };
 
 /// Hands `held` to `sink`, which takes it even on failure, and clears it.
 fn sinkHeld(sink: ReplaySink, held: *?HeldTurn) !void {
     const value = held.* orelse return;
     held.* = null;
+    countKept(sink, value.kept);
     try sink.turn(value.turn, value.number);
 }
 
@@ -6567,6 +6614,8 @@ fn continuedExtends(a: Allocator, data: []const u8) bool {
 const JoinedTurn = struct {
     turn: types.HistoryTurn,
     number: ?u64,
+    /// It continues a held turn the skipped compaction kept.
+    held_kept: bool = false,
 };
 
 /// Gives `turn`, a finished turn numbered `number`, its held turn when it
@@ -6581,7 +6630,7 @@ fn joinHeld(alloc: Allocator, held: *?HeldTurn, continues_held: *bool, turn: typ
         return error.InvalidConversationFrame;
     };
     held.* = null;
-    return .{ .turn = try mergeContinued(alloc, value.turn, turn), .number = value.number };
+    return .{ .turn = try mergeContinued(alloc, value.turn, turn), .number = value.number, .held_kept = value.kept };
 }
 
 /// Drops the open builder of a continuation that never ended. Its held turn
@@ -6681,6 +6730,9 @@ fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.His
         .runtime_context = runtime_context,
         .toolbox_menu = toolbox_menu,
         .toolbox_noted = toolbox_noted,
+        // The effort and update of the turn that started the chain, as its first request sent them.
+        .turn_effort = head.execution.turn_effort orelse tail.turn_effort,
+        .effort_update = if (head.execution.turn_effort != null) head.execution.effort_update else tail.effort_update,
         .turn_summary = turn_summary,
         .model_calls = model_calls,
         .bridge_calls = bridge_calls,
@@ -6757,6 +6809,11 @@ noinline fn replay(
     var continues_held = false;
     var held: ?HeldTurn = null;
     defer if (held) |value| types.freeHistoryTurn(alloc, value.turn);
+    // Whether reading passed the skipped line, the open turn's number, and
+    // whether that compaction kept the open turn (`KeptTurns`).
+    var passed_skip = false;
+    var open_turn: ?u64 = null;
+    var open_kept = false;
     var piece_arena = std.heap.ArenaAllocator.init(alloc);
     defer piece_arena.deinit();
     // The open turn's calls saved as running, and the call ids its pieces
@@ -6776,12 +6833,18 @@ noinline fn replay(
             _ = piece_arena.reset(.retain_capacity);
             const pa = piece_arena.allocator();
             if (skip_offset) |offset| if (entry.offset == offset) {
-                if (sink.passed_skip) |passed| passed.* = true;
+                // A held turn ended before this line, so it stays kept; the
+                // open one counts when it saved a step the compaction kept.
+                passed_skip = true;
+                const running_step = running_text != null or hasUnfinishedRunning(running.items, represented.items);
+                open_kept = if (sink.kept) |counted| counted.openKept(&builder, open_turn, running_step) else false;
                 continue;
             };
             const body = entry.body orelse continue;
             switch (body) {
-                .turn_started => {
+                .turn_started => |started| {
+                    open_turn = started.turn;
+                    open_kept = false;
                     interrupted_item = false;
                     superseded = false;
                     yield_item = false;
@@ -6891,6 +6954,9 @@ noinline fn replay(
                                 }
                             } else try sinkHeld(sink, &held);
                         }
+                        // A turn that begins here began after any skipped line.
+                        open_turn = piece.turn;
+                        open_kept = false;
                         try builder.begin(user);
                         // Its line says when it was sent, for Ctrl+O.
                         builder.user.?.sent_at_ms = std.math.cast(i64, entry.ts_ms) orelse 0;
@@ -6926,12 +6992,14 @@ noinline fn replay(
                         .steering => |value| try builder.appendSteering(value.text),
                         .context_note => |value| try builder.appendContextNote(value.text, value.sources),
                         .runtime_context => |value| try builder.setRuntimeContext(value.messages),
+                        .turn_effort => |value| try builder.setTurnEffort(value.effort, value.update),
                         .toolbox_menu => |value| try builder.setToolboxMenu(value.text, value.entries_hash),
                         .toolbox_noted => |value| try builder.setToolboxNoted(value),
                         .turn_completed => |value| {
                             const finished = try presentStoredResults(src, alloc, try builder.finishAssistant(value));
                             // Numbered as its chain's first turn when it continues one (RULES R1.8).
                             const joined = try joinHeld(alloc, &held, &continues_held, finished, lastStarted(entry));
+                            countKept(sink, !passed_skip or open_kept or joined.held_kept);
                             try sink.turn(joined.turn, joined.number);
                         },
                         .interrupted => |value| {
@@ -6939,6 +7007,7 @@ noinline fn replay(
                             const finished = try presentStoredResults(src, alloc, try builder.finishInterrupted(value));
                             // Numbered as its chain's first turn when it continues one (RULES R1.8).
                             const joined = try joinHeld(alloc, &held, &continues_held, finished, lastStarted(entry));
+                            countKept(sink, !passed_skip or open_kept or joined.held_kept);
                             try sink.turn(joined.turn, joined.number);
                         },
                         .context_checkpoint => return error.InvalidConversationFrame,
@@ -6976,10 +7045,11 @@ noinline fn replay(
                         shown.interrupted.yielded = true;
                         // Held under its chain's first turn number when it continues one (RULES R1.8).
                         const joined = try joinHeld(alloc, &held, &continues_held, shown, ended.turn);
-                        held = .{ .turn = joined.turn, .number = joined.number orelse ended.turn };
+                        held = .{ .turn = joined.turn, .number = joined.number orelse ended.turn, .kept = !passed_skip or open_kept or joined.held_kept };
                     } else {
                         // Numbered as its chain's first turn when it continues one (RULES R1.8).
                         const joined = try joinHeld(alloc, &held, &continues_held, shown, ended.turn);
+                        countKept(sink, !passed_skip or open_kept or joined.held_kept);
                         try sink.turn(joined.turn, joined.number);
                     }
                 },
@@ -7925,11 +7995,12 @@ fn itemType(kind: PieceKind) ?[]const u8 {
         .interrupted => "interruption",
         .context_checkpoint => null,
         // An older fx leaves out an item type it does not know (D17, D93, D94,
-        // D103).
+        // D103, D106).
         .context_note => "context_note",
         .runtime_context => "runtime_context",
         .toolbox_menu => "toolbox_menu",
         .toolbox_noted => "toolbox_noted",
+        .turn_effort => "turn_effort",
         .model_call => "model_call",
     };
 }
@@ -9784,6 +9855,160 @@ test "a restored summary counts the turns its compaction kept, not the turns wri
     r_all.close();
     try testing.expectEqual(@as(usize, 2), restored_all.history.len);
     try testing.expectEqual(@as(usize, 0), restored_all.history[0].compacted_summary.kept_turns);
+}
+
+/// How many turns the restored summary of session `id` says its compaction
+/// kept, and how many turns the restored history holds after it.
+fn restoredKeptTurns(t: *TestHome, id: []const u8) !struct { kept: usize, after: usize } {
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    return .{ .kept = restored.history[0].compacted_summary.kept_turns, .after = restored.history.len - 1 };
+}
+
+test "a turn a compaction cut inside counts as kept when it kept steps from before the summary, however it ends" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+    var summary = "summary".*;
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+    const Ending = enum { completed, failed, cancelled };
+
+    for ([_]Ending{ .completed, .failed, .cancelled }) |ending| {
+        // Turn 2 saved two steps; the compaction summarized the first and
+        // kept the second raw, then the turn went on after it.
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        try commitPlainTurn(s, "first");
+        try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
+        try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = 1 });
+        switch (ending) {
+            .completed => try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = try stepsUpTo(a, 3) } } }, types.ConversationLanguage.default()),
+            .failed, .cancelled => try s.commitTurn(.{ .interrupted = .{
+                .user = user,
+                .execution = .{ .tool_steps = try stepsUpTo(a, 3) },
+                .terminal_reason = if (ending == .failed) .failed else .cancelled,
+            } }, types.ConversationLanguage.default()),
+        }
+        try commitPlainTurn(s, "after the summary");
+        const id = try testing.allocator.dupe(u8, s.id());
+        defer testing.allocator.free(id);
+        s.close();
+        const counted = try restoredKeptTurns(&t, id);
+        try testing.expectEqual(@as(usize, 2), counted.after);
+        try testing.expectEqual(@as(usize, 1), counted.kept);
+    }
+
+    // A step whose reply came before the compaction counts while its calls
+    // were only saved running: its finished pieces follow the line.
+    const running = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(running, "first");
+    const second_call: types.ToolCall = .{ .id = "call_2", .name = "read_file", .arguments_json = "{}" };
+    try running.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{ .calls = &.{second_call}, .assistant = "step 2" });
+    try running.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = 1 });
+    try running.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = try stepsUpTo(a, 3) } } }, types.ConversationLanguage.default());
+    const running_id = try testing.allocator.dupe(u8, running.id());
+    defer testing.allocator.free(running_id);
+    running.close();
+    const counted_running = try restoredKeptTurns(&t, running_id);
+    try testing.expectEqual(@as(usize, 1), counted_running.after);
+    try testing.expectEqual(@as(usize, 1), counted_running.kept);
+
+    // The same cut when the compaction kept earlier turns too: the second
+    // turn stays whole and the third kept a step, so both count.
+    const both = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(both, "first");
+    try commitPlainTurn(both, "second");
+    try both.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+    try both.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1 });
+    try both.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = try stepsUpTo(a, 2) } } }, types.ConversationLanguage.default());
+    const both_id = try testing.allocator.dupe(u8, both.id());
+    defer testing.allocator.free(both_id);
+    both.close();
+    const counted = try restoredKeptTurns(&t, both_id);
+    try testing.expectEqual(@as(usize, 2), counted.after);
+    try testing.expectEqual(@as(usize, 2), counted.kept);
+}
+
+test "a turn whose saved steps the compaction covered, or that saved only its message, is not a kept one" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+    var summary = "summary".*;
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+
+    for ([_]usize{ 0, 1 }) |saved_steps| {
+        // The compaction ran before the turn's first request, or covered
+        // every step the turn saved: its steps were all written after the
+        // summary.
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        try commitPlainTurn(s, "first");
+        try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, saved_steps) }, .{});
+        try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = saved_steps });
+        try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = try stepsUpTo(a, 2) } } }, types.ConversationLanguage.default());
+        const id = try testing.allocator.dupe(u8, s.id());
+        defer testing.allocator.free(id);
+        s.close();
+        const counted = try restoredKeptTurns(&t, id);
+        try testing.expectEqual(@as(usize, 1), counted.after);
+        try testing.expectEqual(@as(usize, 0), counted.kept);
+    }
+
+    // The compaction covered the one step whose calls were saved running:
+    // that step and every later one come after the summary.
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(s, "first");
+    const first_call: types.ToolCall = .{ .id = "call_1", .name = "read_file", .arguments_json = "{}" };
+    try s.appendProgress(user, .{}, .{ .calls = &.{first_call}, .assistant = "step 1" });
+    try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = 1 });
+    try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = try stepsUpTo(a, 2) } } }, types.ConversationLanguage.default());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+    const counted = try restoredKeptTurns(&t, id);
+    try testing.expectEqual(@as(usize, 1), counted.after);
+    try testing.expectEqual(@as(usize, 0), counted.kept);
+}
+
+test "a turn that yielded right before a compaction that kept it counts as kept" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+    var summary = "summary".*;
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(s, "first");
+    try commitPlainTurn(s, "second");
+    try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+    try testing.expect(try s.markYielded());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    // The next run compacts the first turn before its own first turn and
+    // keeps the second and the yielded third.
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    var restored = try r.restore(testing.allocator);
+    restored.deinit(testing.allocator);
+    try r.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, false, .{ .turns = 1 });
+    try commitPlainTurn(r, "after the summary");
+    r.close();
+
+    const counted = try restoredKeptTurns(&t, id);
+    try testing.expectEqual(@as(usize, 3), counted.after);
+    try testing.expectEqual(@as(usize, 2), counted.kept);
 }
 
 test "a cut that covers every turn after a continuation keeps none" {
@@ -12855,6 +13080,69 @@ test "a turn's toolbox menu and noted hash come back on resume and in a fork, sa
     try testing.expectEqual(@as(?types.ToolboxNoted, noted), forked.history[1].assistant.execution.toolbox_noted);
 }
 
+test "a turn's effort and update come back on resume, saved once right after its user message and ahead of its toolbox menu (D106)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    var fixture: NoteTestSteps = .{};
+    fixture.init();
+    var captured = [_][]u8{@constCast("Runtime context: permission mode is ask.")};
+    const low = types.ReasoningEffort.literal("low");
+    const menu: types.SavedToolboxMenu = .{ .text = @constCast("TOOLBOX_MENU_BYTES"), .entries_hash = 3 };
+    const user: types.UserTurn = .{ .text = @constCast("two steps") };
+    // The prompt is saved before the runtime context is captured, so the
+    // effort comes first, the toolbox menu after it, and every later save
+    // keeps the same prefix.
+    try s.appendProgress(user, .{ .turn_effort = low, .effort_update = low, .toolbox_menu = menu }, .{});
+    try s.appendProgress(user, .{ .tool_steps = fixture.steps[0..1], .runtime_context = &captured, .turn_effort = low, .effort_update = low, .toolbox_menu = menu }, .{});
+    try s.commitTurn(.{ .assistant = .{
+        .user = user,
+        .assistant = @constCast("done"),
+        .execution = .{ .tool_steps = fixture.steps[0..2], .runtime_context = &captured, .turn_effort = low, .effort_update = low, .toolbox_menu = menu },
+    } }, types.ConversationLanguage.default());
+    try s.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("on auto") },
+        .assistant = @constCast("ok"),
+        .execution = .{ .turn_effort = .auto },
+    } }, types.ConversationLanguage.default());
+    try s.commitTurn(assistantTurn("plain", "turn"), types.ConversationLanguage.default());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const io = io_mod.getIo();
+    const log_path = try std.Io.Dir.path.join(testing.allocator, &.{ ".fx", "sessions", "v2", id, "log.jsonl" });
+    defer testing.allocator.free(log_path);
+    const bytes = try t.tmp.dir.readFileAlloc(io, log_path, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(bytes);
+    try testing.expect(std.mem.find(u8, bytes, superseded_type) == null);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, bytes, "\"type\":\"turn_effort\""));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\"update\":\"low\""));
+    const user_at = std.mem.find(u8, bytes, "two steps").?;
+    const effort_at = std.mem.find(u8, bytes, "\"type\":\"turn_effort\"").?;
+    const menu_at = std.mem.find(u8, bytes, "\"type\":\"toolbox_menu\"").?;
+    const runtime_at = std.mem.find(u8, bytes, "permission mode is ask").?;
+    try testing.expect(user_at < effort_at and effort_at < menu_at and menu_at < runtime_at);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "TOOLBOX_MENU_BYTES"));
+
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+    defer r.close();
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 3), restored.history.len);
+    const execution = restored.history[0].assistant.execution;
+    try testing.expectEqual(@as(usize, 2), execution.tool_steps.len);
+    try testing.expect(execution.turn_effort.?.eql(low));
+    try testing.expect(execution.effort_update.?.eql(low));
+    try testing.expectEqualStrings(menu.text, execution.toolbox_menu.?.text);
+    try testing.expect(execution.runtime_context != null);
+    try testing.expect(restored.history[1].assistant.execution.turn_effort.? == .auto);
+    try testing.expect(restored.history[1].assistant.execution.effort_update == null);
+    // A turn on a model without effort updates saves none.
+    try testing.expect(restored.history[2].assistant.execution.turn_effort == null);
+}
 test "a turn stopped right after fx's summary cut it comes back with its runtime context, and the summary with the copy it saved (D94)" {
     var t: TestHome = undefined;
     try t.init();
@@ -12988,6 +13276,33 @@ test "steering delivered after a saved call at the same step goes after it, so t
     try testing.expectEqual(@as(usize, 2), saved.len);
     try testing.expectEqual(@as(usize, 0), saved[0].after_steering_count);
     try testing.expectEqual(@as(usize, 1), saved[1].after_steering_count);
+}
+
+test "a model call record keeps its request estimate through the session log" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const identity: [32]u8 = @splat(7);
+    const record: types.ModelCallRecord = .{
+        .at_ms = 1,
+        .provider = "gateway",
+        .model = "m",
+        .input_tokens = 12,
+        .request_estimate = .{ .serialized_bytes = 4000, .text_tokens = 900, .estimated_input_tokens = 950, .image_identity = identity },
+    };
+    var out: std.Io.Writer.Allocating = .init(a);
+    try std.json.Stringify.value(record, .{}, &out.writer);
+    const decoded = decodeModelCall(a, out.written()) orelse return error.TestUnexpectedResult;
+    const estimate = decoded.request_estimate orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 4000), estimate.serialized_bytes);
+    try testing.expectEqual(@as(u64, 900), estimate.text_tokens);
+    try testing.expectEqual(@as(u64, 950), estimate.estimated_input_tokens);
+    try testing.expectEqual(@as(?[32]u8, identity), estimate.image_identity);
+
+    // A record an older fx wrote has no estimate, and still reads.
+    const older = decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"input_tokens\":12}") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?types.RequestEstimate, null), older.request_estimate);
+    try testing.expectEqual(@as(?u64, 12), older.input_tokens);
 }
 
 test "replay keeps a model call record a newer fx wrote and leaves out one it can't show" {

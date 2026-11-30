@@ -10,6 +10,7 @@ const gemini_interactions_protocol = @import("gemini_interactions_protocol.zig")
 const google_gemini = @import("google_gemini.zig");
 const google_gemini_models = @import("google_gemini_models.zig");
 const host_stream = @import("host_stream_provider.zig");
+const vercel_model_policy = @import("vercel_model_policy.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -24,6 +25,7 @@ pub fn provider(context: *Context) stream_provider.Provider {
         .stream_fn = stream,
         .build_request_fn = buildRequest,
         .project_replay_fn = gemini_interactions_protocol.project_replay,
+        .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
     };
 }
 
@@ -132,6 +134,7 @@ fn mapHttpError(
     );
     return .{ .failed = .{
         .kind = plan.kind,
+        .needs_account_change = plan.needs_account_change,
         .http_status = opened.status,
         .detail = detail,
         .retry_after_seconds = plan.retry_after_seconds,
@@ -154,6 +157,18 @@ const reply_sse =
     "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"completed\",\"usage\":{\"total_input_tokens\":23,\"total_output_tokens\":7}}}\n\n" ++
     "event: done\n" ++
     "data: [DONE]\n\n";
+
+test "host Google replies bind their reasoning as native Google replies do" {
+    var fake = FakeTransport{ .responses = &.{} };
+    defer fake.deinit();
+    var context = Context{ .transport = fake.transport() };
+    const adapter = provider(&context);
+    for ([_][]const u8{ "gemini-4-hydrogen", "grok-4.20", "claude-opus-4-6", "anthropic/claude-opus-4.6", "gpt-6.1-sol", "gpt-5.4-mini" }) |model| {
+        try std.testing.expectEqual(google_gemini.agent_stream_provider.bindsReasoning(model), adapter.bindsReasoning(model));
+    }
+    try std.testing.expect(adapter.bindsReasoning("claude-opus-4-6"));
+    try std.testing.expect(!adapter.bindsReasoning("gemini-4-hydrogen"));
+}
 
 test "host Google stream sends the CLI's request to /v1beta/interactions without credentials and parses the reply" {
     var fake = FakeTransport{

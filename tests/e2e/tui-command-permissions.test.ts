@@ -517,7 +517,7 @@ function terminalProcessRows(ttyPath: string): TerminalProcessRow[] {
   try {
     output = execFileSync(
       "ps",
-      ["-t", tty, "-o", "pid=,pgid=,tpgid=,stat=,command="],
+      ["-ww", "-t", tty, "-o", "pid=,pgid=,tpgid=,stat=,command="],
       { encoding: "utf8" },
     );
   } catch (error: any) {
@@ -2517,7 +2517,8 @@ describe("effect-aware command permissions", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText(rootPrompt);
-      await activeSession.waitForReplyAndTurnEnd("AAAAAA", 120_000);
+      // The command is held open by the gate file, so the turn cannot end here.
+      await activeSession.waitForText("AAAAAA", 120_000);
 
       await activeSession.sendText("/trace");
       await activeSession.waitForText(
@@ -3021,6 +3022,138 @@ describe("effect-aware command permissions", () => {
         served_by: "bedrock",
         effort: "high",
       });
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  // An SSE reply whose head goes out at once and whose events wait for
+  // `release`, as a provider's reply does while the model reads the prompt.
+  function heldSse(release: Promise<unknown>, first: object[], rest: object[] = []): Response {
+    const encode = (events: object[]) => new TextEncoder().encode(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""));
+    return new Response(new ReadableStream({
+      async start(controller) {
+        await release;
+        controller.enqueue(encode(first));
+        if (rest.length === 0) return;
+        controller.enqueue(encode(rest));
+        controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+  }
+
+  // A first request after a pause that writes the whole prompt cache again
+  // takes many seconds before its first token. The trace keeps each call's
+  // cache read and write and when its first output arrived, so a slow call
+  // shows whether it read the cache or wrote it.
+  test.skipIf(!tmuxAvailable())(
+    "TUI trace records each call's cache read, cache write, and time to first output",
+    async () => {
+      const GENERATION_ID = "gen_01JC7P5XQ2M8VZ000000000002";
+      const HOLD_MS = 300;
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "trace-cache-stderr.log");
+      writeFileSync(stderrPath, "");
+      const gateway = startDynamicFakeGateway(
+        (body) => heldSse(
+          Bun.sleep(body.includes("Write the cache.") ? HOLD_MS : 0),
+          [{ type: "text-delta", id: "answer_1", delta: "CACHE_TRACE_OK" }],
+          [{
+            type: "finish",
+            finishReason: { unified: "stop", raw: "stop" },
+            usage: { inputTokens: { total: 9_000, noCache: 0, cacheRead: 7_000, cacheWrite: 2_000 }, outputTokens: { total: 5 } },
+            providerMetadata: { gateway: { generationId: GENERATION_ID } },
+          }],
+        ),
+        { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] },
+      );
+      gateways.push(gateway);
+      activeSession = await TmuxSession.create({
+        cmd: FX_BIN,
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, {
+          TMPDIR: root.root,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        }),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("Write the cache.");
+      await activeSession.waitForReplyAndTurnEnd("CACHE_TRACE_OK", TIMEOUT);
+      await activeSession.waitForComposer(TIMEOUT);
+
+      await activeSession.sendText("/trace");
+      const report = await waitForNewTraceReport(root.root);
+
+      const turnCalls = report.all("network_call").filter((call) => call.generation_id === GENERATION_ID);
+      expect(turnCalls).toHaveLength(1);
+      expect(turnCalls[0]).toMatchObject({ cache_read_tokens: 7_000, cache_write_tokens: 2_000 });
+      expect(turnCalls[0]!.first_output_ms).toBeGreaterThanOrEqual(HOLD_MS);
+      expect(turnCalls[0]!.first_output_ms).toBeLessThanOrEqual(turnCalls[0]!.duration_ms);
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  // A slow reply the user stops after its first words still shows in the
+  // trace when those words arrived.
+  test.skipIf(!tmuxAvailable())(
+    "TUI trace keeps the time to first output of a call the user cancels",
+    async () => {
+      const HOLD_MS = 300;
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "trace-cancel-stderr.log");
+      writeFileSync(stderrPath, "");
+      const gateway = startDynamicFakeGateway(
+        (body) => body.includes("Start and wait.")
+          // The first words after a wait, then a reply that never ends.
+          ? heldSse(Bun.sleep(HOLD_MS), [{ type: "text-delta", id: "answer_1", delta: "FIRST_WORDS_ARRIVED" }])
+          : sse([{ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 3 }, outputTokens: { total: 1 } } }]),
+        { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] },
+      );
+      gateways.push(gateway);
+      activeSession = await TmuxSession.create({
+        cmd: FX_BIN,
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, {
+          TMPDIR: root.root,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        }),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("Start and wait.");
+      await activeSession.waitForText("FIRST_WORDS_ARRIVED", TIMEOUT);
+      await activeSession.sendKeys("Escape");
+      await activeSession.waitForText("esc again to interrupt", TIMEOUT);
+      await activeSession.sendKeys("Escape");
+      await activeSession.waitForText("Cancelled", TIMEOUT);
+      await activeSession.waitForComposer(TIMEOUT);
+
+      await activeSession.sendText("/trace");
+      const report = await waitForNewTraceReport(root.root);
+
+      const cancelled = report.all("network_call").filter((call) => call.model === MODEL && call.error === "Cancelled");
+      expect(cancelled).toHaveLength(1);
+      expect(cancelled[0]!.first_output_ms).toBeGreaterThanOrEqual(HOLD_MS);
+      expect(cancelled[0]!.first_output_ms).toBeLessThanOrEqual(cancelled[0]!.duration_ms);
 
       await activeSession.sendText("/quit");
       expect(await activeSession.waitForSessionEnd()).toBe(true);

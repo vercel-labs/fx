@@ -490,7 +490,7 @@ export function needsProcessSnapshot(
 
 function captureFxProcessState(): string {
   try {
-    return execFileSync("ps", ["-axo", "pid,ppid,stat,etime,command"], {
+    return execFileSync("ps", ["-ww", "-axo", "pid,ppid,stat,etime,command"], {
       encoding: "utf8",
     }).split("\n").filter((line) =>
       line.includes("/zig-out/bin/fx") ||
@@ -724,3 +724,78 @@ export async function runFx(
 export const HAS_API_KEY: boolean = !!(
   process.env.AI_GATEWAY_API_KEY || process.env.VERCEL_OIDC_TOKEN
 );
+
+export const DEFAULT_PROXY_FLUSH_TIMEOUT_MS = 10_000;
+
+export async function awaitBoundedPending(
+  pending: Promise<unknown>[],
+  timeoutMs: number,
+  onTimeout?: () => void,
+): Promise<boolean> {
+  if (pending.length === 0) return true;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const settled = await Promise.race([
+    Promise.allSettled(pending).then(() => true),
+    new Promise<false>((resolve) => {
+      timer = setTimeout(() => resolve(false), timeoutMs);
+    }),
+  ]);
+  if (timer !== undefined) clearTimeout(timer);
+  if (!settled) onTimeout?.();
+  return settled;
+}
+
+export function tapTextStream(
+  source: ReadableStream<Uint8Array>,
+  onComplete: (text: string) => void,
+): { stream: ReadableStream<Uint8Array>; done: Promise<void> } {
+  const reader = source.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  let clientOpen = true;
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const stream = new ReadableStream<Uint8Array>({
+    start(c) {
+      controller = c;
+    },
+    cancel() {
+      // Keep draining upstream until EOF or abort even if the client stops early.
+      clientOpen = false;
+    },
+  });
+  const done = (async () => {
+    try {
+      while (true) {
+        const { done: finished, value } = await reader.read();
+        if (finished) break;
+        text += decoder.decode(value, { stream: true });
+        if (clientOpen) {
+          try {
+            controller.enqueue(value);
+          } catch {
+            // Client closed concurrently; finish recording until upstream closes.
+            clientOpen = false;
+          }
+        }
+      }
+      text += decoder.decode();
+      onComplete(text);
+      if (clientOpen) {
+        try {
+          controller.close();
+        } catch {
+          // Client closed concurrently.
+        }
+      }
+    } catch (err) {
+      if (clientOpen) {
+        try {
+          controller.error(err);
+        } catch {
+          // Client closed concurrently.
+        }
+      }
+    }
+  })();
+  return { stream, done };
+}

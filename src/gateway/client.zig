@@ -714,7 +714,7 @@ const max_gateway_json_bytes: usize = 16 * 1024 * 1024;
 /// std's zstd decoder asserts that its buffer holds a window and one block.
 const zstd_decompress_buffer_bytes: usize = std.compress.zstd.default_window_len + std.compress.zstd.block_size_max;
 
-/// The zstd decoder peeks up to 2048 bytes of FSE tables from its input, so 64 bytes fails with InputBufferUndersize. Matches decodeGatewayJsonBody.
+/// The zstd decoder peeks up to 2048 bytes of FSE tables from its input, so 64 bytes fails with InputBufferUndersize. Matches the transfer buffer in fetchGatewayJsonAtUrlCore.
 const zstd_transfer_buffer_bytes: usize = 64 * 1024;
 
 fn decodeGatewayJsonBody(
@@ -3005,15 +3005,7 @@ pub const OAuthFetchResult = struct {
 /// `std.http.Client.fetch` with the connection opened by `openRequestOnJob`,
 /// for an operation that `runBoundedHttpOperation` runs. Redirects are not
 /// followed: `options.redirect_behavior` must be `.unhandled`, and the
-/// caller gets the 3xx status.
-pub fn fetchOnOpenJob(options: std.http.Client.FetchOptions) !std.http.Client.FetchResult {
-    std.debug.assert(options.redirect_behavior == .unhandled);
-    var opened = try openRequestOnJob(fetchMethod(options), try fetchUri(options), fetchRequestOptions(options));
-    defer opened.deinit();
-    return fetchOnRequest(&opened.request, options, false);
-}
-
-/// Like `fetchOnOpenJob`, but a plain body shorter than its Content-Length is `error.HttpBodyCutOff`.
+/// caller gets the 3xx status. A plain body shorter than its Content-Length is `error.HttpBodyCutOff`.
 pub fn fetchWholeBodyOnOpenJob(options: std.http.Client.FetchOptions) !std.http.Client.FetchResult {
     std.debug.assert(options.redirect_behavior == .unhandled);
     var opened = try openRequestOnJob(fetchMethod(options), try fetchUri(options), fetchRequestOptions(options));
@@ -3021,9 +3013,10 @@ pub fn fetchWholeBodyOnOpenJob(options: std.http.Client.FetchOptions) !std.http.
     return fetchOnRequest(&opened.request, options, true);
 }
 
-/// Focused variant of `fetchOnOpenJob` for OAuth requests that also copies
-/// `DPoP-Nonce` and `Date` response headers when present. Caller owns the
-/// returned slices and releases them with `OAuthFetchResult.deinit`.
+/// Open-job fetch for OAuth requests that also copies `DPoP-Nonce` and `Date`
+/// response headers when present. It does not check the body against
+/// Content-Length. Caller owns the returned slices and releases them with
+/// `OAuthFetchResult.deinit`.
 pub fn fetchOnOpenJobWithResponseHeaders(
     alloc: std.mem.Allocator,
     options: std.http.Client.FetchOptions,
@@ -3064,7 +3057,7 @@ pub fn fetchOnOpenJobWithResponseHeaders(
 }
 
 /// `std.http.Client.fetch` on a client the caller owns, without its panic on
-/// a body read that fails. Redirects are not followed, as in `fetchOnOpenJob`.
+/// a body read that fails. Redirects are not followed, as in `fetchWholeBodyOnOpenJob`.
 pub fn fetchWithClient(client: *std.http.Client, options: std.http.Client.FetchOptions) !std.http.Client.FetchResult {
     std.debug.assert(options.redirect_behavior == .unhandled);
     var req = try client.request(fetchMethod(options), try fetchUri(options), fetchRequestOptions(options));
@@ -11628,7 +11621,7 @@ test "gateway JSON fetch requests compression and decodes gzip responses" {
     try std.testing.expect(state.accept_encoding_ok);
 }
 
-test "fetchOnOpenJob returns the gzip decoder's error for a body it cannot decode" {
+test "fetchWholeBodyOnOpenJob returns the gzip decoder's error for a body it cannot decode" {
     const zio = io_mod.getIo();
     const alloc = std.testing.allocator;
     const address: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
@@ -11683,7 +11676,7 @@ test "fetchOnOpenJob returns the gzip decoder's error for a body it cannot decod
     defer alloc.free(url);
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    const result = fetchOnOpenJob(.{
+    const result = fetchWholeBodyOnOpenJob(.{
         .location = .{ .url = url },
         .method = .GET,
         .headers = .{ .accept_encoding = .omit },
@@ -11697,9 +11690,8 @@ test "fetchOnOpenJob returns the gzip decoder's error for a body it cannot decod
 
 const short_plain_answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{\"data\":[]}";
 
-/// Serves one loopback answer, then fetches it with `fetchWholeBodyOnOpenJob`
-/// when `whole_body` is set, and with `fetchOnOpenJob` otherwise.
-fn fetchOneLoopbackAnswer(answer: []const u8, whole_body: bool) !std.http.Client.FetchResult {
+/// Serves one loopback answer, then fetches it with `fetchWholeBodyOnOpenJob`.
+fn fetchOneLoopbackAnswer(answer: []const u8) !std.http.Client.FetchResult {
     const zio = io_mod.getIo();
     const alloc = std.testing.allocator;
     const address: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
@@ -11760,46 +11752,37 @@ fn fetchOneLoopbackAnswer(answer: []const u8, whole_body: bool) !std.http.Client
         .redirect_behavior = .unhandled,
         .response_writer = &out.writer,
     };
-    const result = if (whole_body) fetchWholeBodyOnOpenJob(options) else fetchOnOpenJob(options);
+    const result = fetchWholeBodyOnOpenJob(options);
     thread.join();
     if (serve.failure) |err| return err;
     return result;
 }
 
 test "fetchWholeBodyOnOpenJob reports a plain body shorter than its Content-Length as cut off" {
-    try std.testing.expectError(error.HttpBodyCutOff, fetchOneLoopbackAnswer(short_plain_answer, true));
-}
-
-test "fetchOnOpenJob still returns a plain body shorter than its Content-Length" {
-    const result = try fetchOneLoopbackAnswer(short_plain_answer, false);
-    try std.testing.expectEqual(std.http.Status.ok, result.status);
+    try std.testing.expectError(error.HttpBodyCutOff, fetchOneLoopbackAnswer(short_plain_answer));
 }
 
 test "fetchWholeBodyOnOpenJob returns a plain body that matches its Content-Length" {
-    const result = try fetchOneLoopbackAnswer("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}", true);
+    const result = try fetchOneLoopbackAnswer("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}");
     try std.testing.expectEqual(std.http.Status.ok, result.status);
 }
 
 test "fetchWholeBodyOnOpenJob keeps the status of an error answer whose body is short" {
-    const result = try fetchOneLoopbackAnswer("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{\"error\":", true);
+    const result = try fetchOneLoopbackAnswer("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{\"error\":");
     try std.testing.expectEqual(std.http.Status.service_unavailable, result.status);
 }
 
 test "fetchWholeBodyOnOpenJob accepts a complete chunked answer whose Content-Length is wrong" {
-    const result = try fetchOneLoopbackAnswer("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nContent-Length: 4096\r\nConnection: close\r\n\r\nb\r\n{\"data\":[]}\r\n0\r\n\r\n", true);
+    const result = try fetchOneLoopbackAnswer("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nContent-Length: 4096\r\nConnection: close\r\n\r\nb\r\n{\"data\":[]}\r\n0\r\n\r\n");
     try std.testing.expectEqual(std.http.Status.ok, result.status);
 }
 
-test "fetchOnRequest decodes a zstd answer into the caller's writer" {
-    const alloc = std.testing.allocator;
-    // A raw-block zstd frame for {"data":[]}: magic, a single-segment header, then one last raw block.
-    const answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: zstd\r\nContent-Length: 20\r\nConnection: close\r\n\r\n" ++
-        "\x28\xb5\x2f\xfd\x20\x0b\x59\x00\x00{\"data\":[]}";
+fn fetchZstdLoopbackAnswer(alloc: std.mem.Allocator, answer: []const u8, out: *std.Io.Writer.Allocating) !std.http.Client.FetchResult {
     var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+    var finished = false;
+    errdefer if (!finished) server.abandon();
     const url = try server.url(alloc, "/v1/models");
     defer alloc.free(url);
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
     const options: std.http.Client.FetchOptions = .{
         .location = .{ .url = url },
         .method = .GET,
@@ -11812,8 +11795,19 @@ test "fetchOnRequest decodes a zstd answer into the caller's writer" {
     // std refuses a zstd answer unless the request itself accepts zstd; the Accept-Encoding header alone does not.
     opened.request.accept_encoding[@backingInt(std.http.ContentEncoding.zstd)] = true;
     const result = fetchOnRequest(&opened.request, options, false);
+    finished = true;
     try server.finish();
-    const fetched = try result;
+    return result;
+}
+
+test "fetchOnRequest decodes a zstd answer into the caller's writer" {
+    const alloc = std.testing.allocator;
+    // A raw-block zstd frame for {"data":[]}: magic, a single-segment header, then one last raw block.
+    const answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: zstd\r\nContent-Length: 20\r\nConnection: close\r\n\r\n" ++
+        "\x28\xb5\x2f\xfd\x20\x0b\x59\x00\x00{\"data\":[]}";
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    const fetched = try fetchZstdLoopbackAnswer(alloc, answer, &out);
     try std.testing.expectEqual(std.http.Status.ok, fetched.status);
     try std.testing.expectEqualStrings("{\"data\":[]}", out.written());
 }
@@ -11843,24 +11837,9 @@ test "fetchOnRequest decodes a multi-block zstd answer with FSE tables" {
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: zstd\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
         .{zstd_models_multiblock.len},
     ) ++ zstd_models_multiblock;
-    var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
-    const url = try server.url(alloc, "/v1/models");
-    defer alloc.free(url);
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    const options: std.http.Client.FetchOptions = .{
-        .location = .{ .url = url },
-        .method = .GET,
-        .headers = .{ .accept_encoding = .omit },
-        .redirect_behavior = .unhandled,
-        .response_writer = &out.writer,
-    };
-    var opened = try openRequestOnJob(fetchMethod(options), try fetchUri(options), fetchRequestOptions(options));
-    defer opened.deinit();
-    opened.request.accept_encoding[@backingInt(std.http.ContentEncoding.zstd)] = true;
-    const result = fetchOnRequest(&opened.request, options, false);
-    try server.finish();
-    const fetched = try result;
+    const fetched = try fetchZstdLoopbackAnswer(alloc, answer, &out);
     try std.testing.expectEqual(std.http.Status.ok, fetched.status);
 
     var expected: std.Io.Writer.Allocating = .init(alloc);

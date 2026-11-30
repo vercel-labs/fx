@@ -3980,7 +3980,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             var loaded_skills = try app_runtime_setup.loadSkills(alloc, state.workspace_root, builtin_skills.root_policy);
             errdefer loaded_skills.deinit(alloc);
             skill_runtime.traceDiagnostics("acp_startup", loaded_skills.diagnostics);
-            try state.skills.replaceLoaded(alloc, loaded_skills.dir, loaded_skills.skills, loaded_skills.diagnostics);
+            try state.skills.replaceLoadedWithMods(alloc, loaded_skills.dir, loaded_skills.skills, loaded_skills.diagnostics, loaded_skills.mod_pins);
             loaded_skills = .{};
         }
     }
@@ -3995,12 +3995,18 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         // while the client goes on (`awaitFirstCatalogLoad`). The catalog fx
         // saved for the team answers until that load lands, and a young one
         // needs no load (`saved_catalog_plan.start`).
-        var no_cancel = std.atomic.Value(bool).init(false);
-        const catalog_input = serverCatalogInput(state, &no_cancel);
+        const catalog_input = serverCatalogInput(state, null);
         if (state.token_pass_run) |*check| if (check.named.saved_as) |team| if (check.home) |home| {
             state.capability_resolver.useSavedCatalog(state.alloc, startup_catalog, catalog_input, home, team, .read_and_save);
         };
         state.capability_resolver.startLoad(state.alloc, startup_catalog, catalog_input);
+        // The checks below read the start model, which the catalog's Token
+        // Pass marks can change, so a check that reads the catalog takes it
+        // first, the saved one or the first load, and then the answer.
+        if (startupChecksReadCatalog(state)) {
+            _ = try resolveSelectedModelCapabilities(state, startup_catalog);
+            if (comptime !host_target.is_wasm) takeTokenPassAnswer(state);
+        }
     }
 
     if (state.cfg.effort_override) |raw| {
@@ -4070,8 +4076,17 @@ fn resolveSelectedModelCapabilities(
     );
 }
 
+/// Whether `initialize`'s `--effort`, `--fast` or `ultrafast_mode` check
+/// reads the catalog: each does only for a value other than its default.
+fn startupChecksReadCatalog(state: *const ServerState) bool {
+    if (state.ultrafast_mode or (state.cfg.fast_override orelse false)) return true;
+    const raw = state.cfg.effort_override orelse return false;
+    const effort = types.ReasoningEffort.parse(raw) orelse return false;
+    return !effort.isDefault();
+}
+
 /// The catalog request for the server's own credential.
-fn serverCatalogInput(state: *const ServerState, cancel_flag: *std.atomic.Value(bool)) model_catalog.FetchInput {
+fn serverCatalogInput(state: *const ServerState, cancel_flag: ?*std.atomic.Value(bool)) model_catalog.FetchInput {
     return .{
         .access = if (state.cfg.auth_mode == .host_managed)
             .host_managed
@@ -4095,9 +4110,12 @@ fn serverCatalogInput(state: *const ServerState, cancel_flag: *std.atomic.Value(
 /// no catalog at start.
 fn awaitFirstCatalogLoad(state: *ServerState) model_capabilities.ResolveError!void {
     if (!state.initialized or state.cfg.minimalKernel()) return;
-    if (state.capability_resolver.state != .idle) return;
     const provider = catalogProviderFor(state, state.provider) orelse return;
-    _ = try resolveSelectedModelCapabilities(state, provider);
+    const input = serverCatalogInput(state, null);
+    // A catalog loaded for another provider or access, such as a saved
+    // chat's, does not answer for the server's own.
+    if (state.capability_resolver.holdsCatalogFor(provider, input.access)) return;
+    try state.capability_resolver.refreshWithin(state.alloc, provider, input, gateway_provider.catalog_connect_wait_ms);
 }
 
 /// Applies a host-supplied reasoning effort override to sessions created after

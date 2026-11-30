@@ -153,10 +153,6 @@
       "job": "test",
       "stability": "internal"
     },
-    "FX_TEST_C04_STREAM_ANSI_OSC8_FIXTURE": {
-      "job": "test",
-      "stability": "internal"
-    },
     "FX_TEST_CACHE_WARMING_TTL_MS": {
       "job": "test",
       "stability": "internal"
@@ -543,6 +539,7 @@
     "REX_SERVER",
     "SHELL",
     "SSH_CONNECTION",
+    "SSH_TTY",
     "TERM",
     "TERM_PROGRAM",
     "TMPDIR",

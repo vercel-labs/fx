@@ -420,6 +420,7 @@ pub fn verifyFreshness(
     call: types.ToolCall,
     authorization: file_mutation_contract.FileExecutionAuthorization,
 ) FileMutationApplyError!?ApplyRejection {
+    _ = call_alloc;
     const prepared = authorization.prepared orelse {
         return .{ .reason = .binding_mismatch, .created_parent_residue = &.{} };
     };
@@ -427,27 +428,12 @@ pub fn verifyFreshness(
         return .{ .reason = .binding_mismatch, .created_parent_residue = &.{} };
     }
 
-    const residue_storage = try call_alloc.alloc(
-        CreatedParentResidue,
-        prepared.policy_targets.traversal_directories.len,
-    );
-    var created: [file_mutation_contract.max_file_target_components]CreatedParentRecord =
-        undefined;
-    var realized: [file_mutation_contract.max_file_target_components]file_mutation_contract.FileIdentity =
-        undefined;
-    var resources: ApplyResources = .{
-        .policy = prepared.policy_targets,
-        .created = &created,
-        .realized = &realized,
-        .residue_storage = residue_storage,
+    var parent = switch (verifyExistingTraversal(prepared.policy_targets)) {
+        .parent => |dir| dir,
+        .rejected => |reason| return .{ .reason = reason, .created_parent_residue = &.{} },
     };
-    defer resources.closeParent();
+    defer parent.close(io_mod.getIo());
 
-    if (realizeTraversal(&resources)) |reason| return switch (resources.reject(reason)) {
-        .rejected => |rejection| rejection,
-        .committed => unreachable,
-    };
-    const parent = resources.parent.?;
     const target_name = prepared.policy_targets.component(
         prepared.policy_targets.anchor.relative_components[
             prepared.policy_targets.anchor.relative_components.len - 1
@@ -461,16 +447,11 @@ pub fn verifyFreshness(
         null,
         null,
         null,
+        false,
     )) {
         .valid => null,
-        .stale => switch (resources.reject(.stale_preimage)) {
-            .rejected => |rejection| rejection,
-            .committed => unreachable,
-        },
-        .io_failure => switch (resources.reject(.io_failure)) {
-            .rejected => |rejection| rejection,
-            .committed => unreachable,
-        },
+        .stale => .{ .reason = .stale_preimage, .created_parent_residue = &.{} },
+        .io_failure => .{ .reason = .io_failure, .created_parent_residue = &.{} },
     };
 }
 
@@ -557,6 +538,7 @@ fn applyWithTestControls(
         null,
         null,
         null,
+        true,
     );
     const destination_permissions = switch (initial_preimage) {
         .valid => |permissions| permissions,
@@ -625,6 +607,7 @@ fn applyWithTestControls(
         destination_permissions,
         test_controls.ctx,
         test_controls.after_final_preimage_read,
+        true,
     )) {
         .valid => {},
         .stale => return resources.reject(.stale_preimage),
@@ -1037,6 +1020,67 @@ fn revalidateTraversal(resources: *ApplyResources) TraversalValidation {
     return .{ .parent = current };
 }
 
+fn verifyExistingTraversal(
+    policy: PolicyEvaluatedFileTargets,
+) union(enum) {
+    parent: std.Io.Dir,
+    rejected: ApplyRejectionReason,
+} {
+    const zio = io_mod.getIo();
+    var current = std.Io.Dir.openDirAbsolute(
+        zio,
+        policy.anchorPath(),
+        .{ .follow_symlinks = false },
+    ) catch |err| return .{
+        .rejected = if (pathStateChanged(err)) .traversal_changed else .io_failure,
+    };
+
+    const anchor_identity = pathing.directoryIdentity(current) catch {
+        current.close(zio);
+        return .{ .rejected = .io_failure };
+    };
+    if (!identityEql(anchor_identity, policy.anchor.identity)) {
+        current.close(zio);
+        return .{ .rejected = .traversal_changed };
+    }
+
+    for (policy.traversal_directories) |entry| {
+        const component = policy.component(
+            policy.anchor.relative_components[entry.component_index],
+        );
+        const expected_identity = switch (entry.state) {
+            .existing => |identity| identity,
+            .create => {
+                current.close(zio);
+                return .{ .rejected = .traversal_changed };
+            },
+        };
+        const next = current.openDir(
+            zio,
+            component,
+            .{ .follow_symlinks = false },
+        ) catch |err| {
+            current.close(zio);
+            return .{
+                .rejected = if (pathStateChanged(err)) .traversal_changed else .io_failure,
+            };
+        };
+        const actual_identity = pathing.directoryIdentity(next) catch {
+            next.close(zio);
+            current.close(zio);
+            return .{ .rejected = .io_failure };
+        };
+        if (!identityEql(actual_identity, expected_identity)) {
+            next.close(zio);
+            current.close(zio);
+            return .{ .rejected = .traversal_changed };
+        }
+        current.close(zio);
+        current = next;
+    }
+    return .{ .parent = current };
+}
+
 fn validatePreimage(
     parent: std.Io.Dir,
     target_name: []const u8,
@@ -1044,6 +1088,7 @@ fn validatePreimage(
     expected_permissions: ?std.Io.File.Permissions,
     test_control_ctx: ?*anyopaque,
     after_present_read: ?*const fn (?*anyopaque, std.Io.Dir, []const u8) anyerror!void,
+    require_writable: bool,
 ) PreimageValidation {
     const zio = io_mod.getIo();
     return switch (prepared.preimage) {
@@ -1059,11 +1104,21 @@ fn validatePreimage(
             break :blk .stale;
         },
         .present => |expected| blk: {
-            var file = parent.openFile(zio, target_name, .{
-                .allow_directory = false,
-                .follow_symlinks = false,
-                .resolve_beneath = true,
-            }) catch |err| break :blk if (pathStateChanged(err)) .stale else .io_failure;
+            const path_stat = parent.statFile(
+                zio,
+                target_name,
+                .{ .follow_symlinks = false },
+            ) catch |err| break :blk if (pathStateChanged(err)) .stale else .io_failure;
+            if (path_stat.kind != .file) break :blk .stale;
+
+            var file = io_mod.openExistingReadOnlyRegularFile(
+                parent,
+                target_name,
+                .no_follow,
+            ) catch |err| break :blk if (err == error.DurablePathUnsafe or pathStateChanged(err))
+                .stale
+            else
+                .io_failure;
             defer file.close(zio);
 
             const stat = file.stat(zio) catch break :blk .io_failure;
@@ -1077,7 +1132,7 @@ fn validatePreimage(
             const expected_identity = prepared.policy_targets.items[0].expected_identity orelse
                 break :blk .stale;
             if (!identityEql(actual_identity, expected_identity)) break :blk .stale;
-            if (stat.permissions.toMode() & 0o222 == 0) break :blk .io_failure;
+            if (require_writable and stat.permissions.toMode() & 0o222 == 0) break :blk .io_failure;
             if (expected_permissions) |permissions| {
                 if (stat.permissions.toMode() != permissions.toMode()) break :blk .stale;
             }
@@ -3991,4 +4046,30 @@ test "apply commit handoff remains valid after the call owner is destroyed" {
         file_mutation_contract.Kind.write,
         committed_handoff.tracker.kind,
     );
+}
+
+test "2090_U4: verifyFreshness on absent target creates no parent directories and leaks nothing" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const call: types.ToolCall = .{
+        .id = "2090-u4",
+        .name = "write_file",
+        .arguments_json = try writeArgumentsJson(arena, "missing/sub/new.txt", "hello"),
+    };
+    const prepared = try prepareForApply(arena, root, call);
+    try std.testing.expect(std.meta.activeTag(prepared.prepared.preimage) == .absent);
+
+    // Must use std.testing.allocator directly so any residue_storage leak fails immediately.
+    const rejection = try verifyFreshness(alloc, call, executionAuthorization(prepared));
+    try std.testing.expect(rejection != null);
+    try std.testing.expectEqual(ApplyRejectionReason.traversal_changed, rejection.?.reason);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(std.testing.io, "missing", .{}));
 }

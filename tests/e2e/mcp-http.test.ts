@@ -20,6 +20,7 @@ import {
   MODERN_HTTP_TOOL_RESULT,
   MODERN_MCP_VERSION,
   startModernMcpHttpFixture,
+  structuredDuplicateResult,
   type ModernHttpMode,
 } from "./fixtures/mcp-modern-http";
 import {
@@ -163,6 +164,22 @@ function toolResultText(
     throw new Error(`Invalid tool result for ${toolCallId}`);
   }
   return output.value;
+}
+
+/** The most a tool result gives the model when the workspace sets no `max_tool_result_bytes`. */
+const DEFAULT_RESULT_CAP_BYTES = 64 * 1024;
+
+/**
+ * What the model gets for an MCP result over the cap (`src/core/mcp/tool_result.zig`
+ * `serialize_capped`): the longest start of the result's text that fits, then the cut marker.
+ */
+function cutModelEnvelope(text: string, originalBytes: number): string {
+  const marker = `\n... [mcp tool result truncated for fixture/${TOOL_NAME}: original ${originalBytes} bytes; cap is ${DEFAULT_RESULT_CAP_BYTES} bytes]\n`;
+  const envelope = (keptBytes: number) =>
+    `{"server":"fixture","tool":"${TOOL_NAME}","result":{"content":[{"type":"text","text":${JSON.stringify(text.slice(0, keptBytes) + marker)}}],"truncated":true,"original_bytes":${originalBytes},"cap_bytes":${DEFAULT_RESULT_CAP_BYTES}}}`;
+  let keptBytes = DEFAULT_RESULT_CAP_BYTES;
+  while (Buffer.byteLength(envelope(keptBytes)) > DEFAULT_RESULT_CAP_BYTES) keptBytes -= 1;
+  return envelope(keptBytes);
 }
 
 function preserveHttpFailure(
@@ -928,6 +945,106 @@ describe("modern MCP Streamable HTTP", () => {
     });
     expect(readFileSync(root.traceLogPath, "utf8")).not.toContain(
       "connection failed for server fixture: InvalidSchema",
+    );
+    assertModernWire(fixture);
+  }, 30_000);
+
+  test("fresh fx ask sends a structured tool result once when its text repeats it", async () => {
+    fixture = startModernMcpHttpFixture("structured_duplicate");
+    const root = createRoot("structured-duplicate", fixture, 5_000, true);
+    gateway = startToolGateway("Structured duplicate complete.");
+
+    const result = await runFx(
+      ["ask", "--json", "--auto", "--no-save", "Call the duplicate fixture."],
+      {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway),
+        timeoutMs: 20_000,
+      },
+    );
+
+    preserveHttpFailure("structured-duplicate", root, result, fixture, gateway);
+    expect(JSON.parse(result.stdout).output).toContain(
+      "Structured duplicate complete.",
+    );
+    const modelResult = toolResultText(gateway.requests[2]!.body, "call_mcp");
+    expect(modelResult).toBe(
+      `{"server":"fixture","tool":"${TOOL_NAME}","result":{"content":[],"structuredContent":{"echo":"${MODERN_HTTP_TOOL_RESULT}:hello","ok":true},"isError":false}}`,
+    );
+    expect(modelResult.split(`${MODERN_HTTP_TOOL_RESULT}:hello`)).toHaveLength(2);
+    assertModernWire(fixture);
+  }, 30_000);
+
+  test("fresh fx ask keeps a text copy that carries annotations or _meta as the server sent it", async () => {
+    fixture = startModernMcpHttpFixture("structured_duplicate_annotated");
+    const root = createRoot("structured-duplicate-annotated", fixture, 5_000, true);
+    gateway = startToolGateway("Structured annotated complete.");
+
+    const result = await runFx(
+      ["ask", "--json", "--auto", "--no-save", "Call the duplicate fixture."],
+      {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway),
+        timeoutMs: 20_000,
+      },
+    );
+
+    preserveHttpFailure("structured-duplicate-annotated", root, result, fixture, gateway);
+    expect(JSON.parse(result.stdout).output).toContain("Structured annotated complete.");
+    const sent = structuredDuplicateResult("structured_duplicate_annotated", `${MODERN_HTTP_TOOL_RESULT}:hello`)!;
+    // `structuredContent` holds none of an item's `annotations` or `_meta`, so neither item is a copy.
+    expect(toolResultText(gateway.requests[2]!.body, "call_mcp")).toBe(
+      JSON.stringify({ server: "fixture", tool: TOOL_NAME, result: { ...sent, isError: false } }),
+    );
+    assertModernWire(fixture);
+  }, 30_000);
+
+  test("fresh fx ask gives the model an error result whole when its text repeats its structured content", async () => {
+    fixture = startModernMcpHttpFixture("structured_duplicate_error");
+    const root = createRoot("structured-duplicate-error", fixture, 5_000, true);
+    gateway = startToolGateway("Structured error complete.");
+
+    const result = await runFx(
+      ["ask", "--json", "--auto", "--no-save", "Call the duplicate fixture."],
+      {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway),
+        timeoutMs: 20_000,
+      },
+    );
+
+    preserveHttpFailure("structured-duplicate-error", root, result, fixture, gateway);
+    expect(JSON.parse(result.stdout).output).toContain("Structured error complete.");
+    const sent = structuredDuplicateResult("structured_duplicate_error", `${MODERN_HTTP_TOOL_RESULT}:hello`)!;
+    // Nothing is dropped from an error result: the model gets its content as the server sent it.
+    expect(toolResultText(gateway.requests[2]!.body, "call_mcp", "error-text")).toBe(
+      JSON.stringify({ server: "fixture", tool: TOOL_NAME, result: sent }),
+    );
+    assertModernWire(fixture);
+  }, 30_000);
+
+  test("fresh fx ask keeps the text copy of a structured result too large to reach the model whole", async () => {
+    fixture = startModernMcpHttpFixture("structured_duplicate_large");
+    const root = createRoot("structured-duplicate-large", fixture, 5_000, true);
+    gateway = startToolGateway("Structured large complete.");
+
+    const result = await runFx(
+      ["ask", "--json", "--auto", "--no-save", "Call the duplicate fixture."],
+      {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway),
+        timeoutMs: 20_000,
+      },
+    );
+
+    preserveHttpFailure("structured-duplicate-large", root, result, fixture, gateway);
+    expect(JSON.parse(result.stdout).output).toContain("Structured large complete.");
+    const sent = structuredDuplicateResult("structured_duplicate_large", `${MODERN_HTTP_TOOL_RESULT}:hello`)!;
+    const whole = JSON.stringify({ server: "fixture", tool: TOOL_NAME, result: { ...sent, isError: false } });
+    // A result over the cap keeps only the start of its text, and its structuredContent goes, so the
+    // text copy stays: the model gets the first part of the data, not just the cut marker.
+    expect(toolResultText(gateway.requests[2]!.body, "call_mcp")).toBe(
+      cutModelEnvelope(sent.content[0]!.text, Buffer.byteLength(whole)),
     );
     assertModernWire(fixture);
   }, 30_000);

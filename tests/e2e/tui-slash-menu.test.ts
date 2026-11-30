@@ -4041,6 +4041,81 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "with a model chosen by flag or settings, the first TUI prompt does not wait for a slow credits check",
+    async () => {
+      for (const mode of ["flag", "settings", "default"] as const) {
+        const fixture = createModelsMenuFixture();
+        const apiKey = `fake-chosen-model-${mode}-key`;
+        const tracePath = join(fixture.home, "trace.log");
+        const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+        let creditsResponded = false;
+        let creditsRespondedAtFirstRequest: boolean | null = null;
+        if (mode === "settings") {
+          writeFileSync(fixture.settingsPath, JSON.stringify({ model: "provider/fast-model" }));
+        }
+        gateway = startFakeGateway([
+          () => {
+            if (creditsRespondedAtFirstRequest === null) creditsRespondedAtFirstRequest = creditsResponded;
+            return fakeGatewayFinalText(`CHOICE_${mode.toUpperCase()}`);
+          },
+        ], {
+          models: tokenPassPickerModels,
+          usage: (url) => {
+            if (url.pathname !== "/coding-agent/v1/credits") return null;
+            return new Promise<Response>((resolve) => {
+              const timer = setTimeout(() => {
+                pendingTimers.delete(timer);
+                creditsResponded = true;
+                resolve(Response.json({
+                  balance: "12.50",
+                  total_used: "1.25",
+                  token_pass: { remaining: "79.92906", resets_at: "2026-12-05T08:00:00.000Z" },
+                }));
+              }, 1_500);
+              pendingTimers.add(timer);
+            });
+          },
+        });
+        try {
+          const env = tokenPassEnv(fixture, gateway, apiKey, tracePath);
+          if (mode === "flag") (env as Record<string, string | undefined>).FX_MODEL = "provider/plain-model";
+          session = await TmuxSession.create({
+            cwd: fixture.workspace,
+            stderrPath: fixture.stderrPath,
+            env,
+            width: 160,
+            height: 40,
+          });
+          await session.waitForComposer(10_000);
+          await session.sendText("Go now.");
+          await session.waitForReplyAndTurnEnd(`CHOICE_${mode.toUpperCase()}`, 10_000);
+
+          if (mode === "default") {
+            expect(creditsRespondedAtFirstRequest).toBe(true);
+            expect(gateway.requests.map(chatModelOf)).toEqual(["deepseek/deepseek-v4.1-flash"]);
+          } else {
+            expect(creditsRespondedAtFirstRequest).toBe(false);
+            expect(gateway.requests.map(chatModelOf)).toEqual([
+              mode === "flag" ? "provider/plain-model" : "provider/fast-model",
+            ]);
+          }
+          expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+          await session.sendText("/quit");
+          expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+          session = null;
+        } finally {
+          for (const timer of pendingTimers) clearTimeout(timer);
+          await session?.kill();
+          session = null;
+          gateway?.stop();
+          gateway = undefined;
+        }
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "a model picked while the Token Pass check runs keeps its place when the check answers",
     async () => {
       const fixture = createModelsMenuFixture();
@@ -5468,6 +5543,40 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
       expect(composerContains(pane, "keep-me")).toBe(true);
       expect(fake.requests).toHaveLength(0);
       expect(session.isAlive()).toBe(true);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "custom shortcut ctrl+f during a running turn ends the double-Esc interrupt, so the turn keeps running",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      writeProfile(fixture.settingsPath, { effort: "high", fast_mode: false, shortcuts: { "ctrl+f": "/version" } });
+      const held = heldFakeGatewayFinalText();
+      const fake = startFakeGateway([held.response], { models: CURRENT_CATALOG });
+      try {
+        session = await openShell(fixture, fake, CURRENT_FAST);
+        await session.sendLiteralText("keep running");
+        await session.sendKeys("Enter");
+        await session.waitForPane(() => fake.requests.length === 1, TIMEOUT);
+
+        // Esc arms the interrupt for one second.
+        await session.sendHexBytes(["1b"]);
+        await session.waitForText("esc again to interrupt", TIMEOUT);
+        // The shortcut ends it at once. Left armed, the hint would stay until
+        // its window runs out, after this wait gives up.
+        await session.sendHexBytes(["06"]);
+        await session.waitForPane((pane) => !pane.includes("esc again to interrupt"), 500);
+        // So the next Esc arms the interrupt again instead of stopping the turn.
+        await session.sendHexBytes(["1b"]);
+        await session.waitForText("esc again to interrupt", 2_000);
+
+        held.release("TURN_KEPT_RUNNING");
+        await session.waitForPane(replySettled("TURN_KEPT_RUNNING"), TIMEOUT);
+        expect(session.isAlive()).toBe(true);
+      } finally {
+        held.dispose();
+      }
     },
     TEST_TIMEOUT,
   );

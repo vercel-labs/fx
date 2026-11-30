@@ -5507,6 +5507,45 @@ describe("gateway stream lifecycle", () => {
     }
   });
 
+  test("ask accepts the requested script when a non-English request quotes English", async () => {
+    const translated = "잠금 파일이 다시 손상되었습니다. 즉시 확인하겠습니다.";
+    for (const [label, prompt] of [
+      ["vietnamese", "Dịch nội dung sau sang tiếng Hàn. The lockfile is broken again."],
+      ["indonesian", "Terjemahkan ke bahasa Korea. The lockfile is broken again."],
+      // Each accent is a base letter and a combining mark.
+      ["vietnamese-decomposed", "Di\u0323ch giu\u0301p. The lockfile is broken again."],
+      // "we" is a Dutch word, and the English list leaves it out.
+      ["dutch", "Kunnen we dit vandaag nog oplossen? The lockfile is broken again."],
+      // "can" is English only in "can't": a name with a Turkish ending is not.
+      ["turkish-name", "Bunu Can'a Korece yaz. The lockfile is broken again."],
+      // A no-break space between words, written as an escape.
+      ["indonesian-no-break-spaces", "Terjemahkan\u00a0ke\u00a0bahasa\u00a0Korea. The lockfile is broken again."],
+      // A line break other than LF ends the request's own clause.
+      ["indonesian-carriage-return", "Terjemahkan ke bahasa Korea\rThe lockfile is broken again."],
+      ["indonesian-line-separator", "Terjemahkan ke bahasa Korea\u2028Why is the lockfile broken again?"],
+    ] as const) {
+      const root = createFixtureRoot(`response-language-${label}`);
+      const gateway = startGateway(() => fakeGatewayFinalText(translated));
+      try {
+        const result = await runFx(["ask", "--json", "--auto", "--no-save", prompt], {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+          timeoutMs: 15_000,
+        });
+
+        expect({ label, code: result.code, stderr: result.stderr }).toEqual({ label, code: 0, stderr: "" });
+        expect(parseAskJson(result.stdout).output).toBe(translated);
+        expect(gateway.requestCount()).toBe(1);
+        expect(gateway.requests[0]!.body).not.toContain(
+          "The previous candidate used a different language",
+        );
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+  });
+
   test("legacy tool projection preserves surviving calls and replay through saved resume", async () => {
     for (const { tool, input } of [
       { tool: "terminal", input: { action: "read", session_id: "missing" } },
@@ -18390,6 +18429,82 @@ test("fx ask --json encodes control bytes once in grep_files and glob_files path
     expect(globOutput).not.toContain("&amp;#x1b;");
     expect(globOutput).not.toContain("&amp;#x0a;");
     expect(globOutput).toContain("Unable to resolve glob search root: bad&#x1b;&#x0a;dir (PathOutsideWorkspace)");
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+});
+
+test("fx ask --json encodes control bytes and quotes across grep_files FIFO, web_fetch, web_search, and read_tool_result failures", async () => {
+  const root = createFixtureRoot("encode-four-tool-failures");
+  const tracePath = join(root.root, "trace.log");
+  writeFileSync(
+    join(root.home, ".fx", "settings.json"),
+    JSON.stringify({ permission_mode: "full-access" }),
+  );
+  const fifoName = 'bad\u001b[31m\u0007\n"pipe';
+  const fifoPath = join(root.workspace, fifoName);
+  const mkfifo = spawnSync("mkfifo", [fifoPath]);
+  expect(mkfifo.status, mkfifo.stderr?.toString() ?? "").toBe(0);
+
+  const badFetchKey = 'bad\u001b[31m\u0007\n"fetch';
+  const badSearchKey = 'bad\u001b[31m\u0007\n"search';
+  const badHandle = 'bad\u001b[31m\u0007\n"handle';
+  const responses = [
+    fakeGatewaySse([
+      { type: "tool-call", toolCallId: "grep_fifo_1", toolName: "grep_files", input: { pattern: "needle", path: fifoName } },
+      { type: "tool-call", toolCallId: "fetch_bad_key_1", toolName: "web_fetch", input: { url: "http://127.0.0.1:9/unused", [badFetchKey]: 1 } },
+      { type: "tool-call", toolCallId: "search_bad_key_1", toolName: "web_search", input: { query: "zig", [badSearchKey]: 1 } },
+      { type: "tool-call", toolCallId: "read_bad_handle_1", toolName: "read_tool_result", input: { handle: badHandle } },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]),
+    fakeGatewayFinalText("Saw all four encoded tool failures."),
+  ];
+  const gateway = startGateway(() =>
+    responses.shift() ?? new Response("unexpected request", { status: 500 })
+  );
+  try {
+    const result = await runFx(
+      ["ask", "--json", "Run all four failing tool calls."],
+      {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway, tracePath),
+        timeoutMs: 15_000,
+      },
+    );
+    expect(result.code, `stdout=${result.stdout}\nstderr=${result.stderr}`).toBe(0);
+    const json = parseAskJson(result.stdout);
+    expect(json.exit_code).toBe(0);
+    expect(json.output).toBe("Saw all four encoded tool failures.");
+    expect(gateway.requestCount()).toBe(2);
+    const nextRequestBody = gateway.requests[1]!.body;
+
+    const grepOutput = toolResultOutput(nextRequestBody, "grep_fifo_1");
+    expect(grepOutput).not.toContain("\u001b");
+    expect(grepOutput).not.toContain("\u0007");
+    expect(grepOutput).not.toContain("\n");
+    expect(grepOutput).not.toContain('"');
+    expect(grepOutput).toContain("Not a regular file or directory: ");
+    expect(grepOutput).toContain("bad&#x1b;[31m&#x07;&#x0a;&quot;pipe");
+
+    const fetchOutput = toolResultOutput(nextRequestBody, "fetch_bad_key_1");
+    expect(fetchOutput).not.toContain("\u001b");
+    expect(fetchOutput).not.toContain("\u0007");
+    expect(fetchOutput).not.toContain("\n");
+    expect(fetchOutput).toContain('web_fetch field "bad&#x1b;[31m&#x07;&#x0a;&quot;fetch" is not allowed');
+
+    const searchOutput = toolResultOutput(nextRequestBody, "search_bad_key_1");
+    expect(searchOutput).not.toContain("\u001b");
+    expect(searchOutput).not.toContain("\u0007");
+    expect(searchOutput).not.toContain("\n");
+    expect(searchOutput).toContain('web_search field "bad&#x1b;[31m&#x07;&#x0a;&quot;search" is not supported');
+
+    const readOutput = toolResultOutput(nextRequestBody, "read_bad_handle_1");
+    expect(readOutput).not.toContain("\u001b");
+    expect(readOutput).not.toContain("\u0007");
+    expect(readOutput).not.toContain("\n");
+    expect(readOutput).not.toContain('"');
+    expect(readOutput).toContain("read_tool_result failed for handle bad&#x1b;[31m&#x07;&#x0a;&quot;handle:");
   } finally {
     gateway.stop();
     rmSync(root.root, { recursive: true, force: true });

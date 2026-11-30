@@ -37,13 +37,35 @@ pub fn killAndReap(child: *std.process.Child, label: []const u8) void {
             return;
         },
     };
-    var status: c_int = undefined;
-    while (true) switch (std.posix.errno(std.c.waitpid(pid, &status, 0))) {
-        .INTR => continue,
-        else => break,
-    };
+    reapBlocking(pid);
     child.id = null;
 }
+
+/// Waits without a bound until `pid` is reaped, and asks again while the
+/// wait is interrupted. Only for a child that is sure to end, such as one
+/// sent SIGKILL.
+pub fn reapBlocking(pid: std.posix.pid_t) void {
+    var system: BlockingWaitpid = .{};
+    reapBlockingWith(pid, &system);
+}
+
+/// `waiter.waitpid(pid, status)` makes one blocking call. Tests pass a fake
+/// waiter.
+fn reapBlockingWith(pid: std.posix.pid_t, waiter: anytype) void {
+    while (true) {
+        var status: c_int = undefined;
+        const reply = waiter.waitpid(pid, &status);
+        if (reply.waited == -1 and reply.err == .INTR) continue;
+        return;
+    }
+}
+
+const BlockingWaitpid = struct {
+    fn waitpid(_: *BlockingWaitpid, pid: std.posix.pid_t, status: *c_int) WaitpidResult {
+        const waited = std.c.waitpid(pid, status, 0);
+        return .{ .waited = waited, .err = std.posix.errno(waited) };
+    }
+};
 
 const WaitStep = enum { retry, still_running, exited, failed };
 
@@ -264,4 +286,13 @@ test "waitWithDeadline fails on a waitpid error that is not EINTR" {
     };
     try std.testing.expectError(error.WaitFailed, reapExitedWith(&child, &fake));
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
+}
+
+test "a blocking reap that a signal interrupted waits again until the child is reaped" {
+    var fake = FakeWaitpid{ .replies = &.{
+        .{ .waited = -1, .err = .INTR },
+        .{ .waited = 7, .err = .SUCCESS },
+    } };
+    reapBlockingWith(7, &fake);
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
 }

@@ -29,6 +29,17 @@ test "a URL the elicitation rule shows is one the old engine rule showed" {
     });
 }
 
+test "every saved input of the elicitation URL target starts with the length of the URL it holds" {
+    // The target's first read is a 4-byte little-endian length and then that many bytes (`sliceWeightedBytes`), so a plain URL
+    // replays as other bytes and checks nothing.
+    for (@import("fuzz_corpus").mcp_elicitation_url) |input| {
+        testing.expect(input.len >= 4 and std.mem.readInt(u32, input[0..4], .little) <= input.len - 4) catch |err| {
+            std.debug.print("saved input {s}\n", .{input});
+            return err;
+        };
+    }
+}
+
 const url_schemes = [_][]const u8{ "https", "HTTPS", "http", "HTTP", "ftp" };
 const url_hosts = [_][]const u8{
     "example.test", "localhost",    "LocalHost",           "127.0.0.1",     "127.0.0.2",     "[::1]",

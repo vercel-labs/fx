@@ -308,4 +308,72 @@ describe("macOS platform E2E list", () => {
       expect(result.stdout.toString("utf8")).toBe(`${selectShard(expectedPlan, index).join("\n")}\n`);
     }
   });
+
+  test("rejects unknown, repeated, and valueless flags while accepting valid forms", () => {
+    const runCli = (args: string[]) =>
+      Bun.spawnSync({
+        cmd: [process.execPath, "ci-shards.ts", ...args],
+        cwd: import.meta.dir,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+
+    const unknown = runCli([
+      "--shard-count",
+      "2",
+      "--shard-index",
+      "0",
+      "--only",
+      "macos-platform-tests.json",
+      "--weight",
+      "macos-shard-weights.json",
+    ]);
+    expect(unknown.exitCode).not.toBe(0);
+    const unknownLines = unknown.stderr.toString("utf8").trim().split("\n").filter(Boolean);
+    expect(unknownLines).toHaveLength(1);
+    expect(unknownLines[0]).toContain("--weight");
+
+    for (const [flag, args] of [
+      ["--shard-count", ["--shard-count", "4", "--shard-count", "4", "--shard-index", "0"]],
+      ["--shard-index", ["--shard-count", "4", "--shard-index", "0", "--shard-index", "1"]],
+      ["--only", ["--shard-count", "2", "--shard-index", "0", "--only", "macos-platform-tests.json", "--only", "macos-platform-tests.json"]],
+      ["--weights", ["--shard-count", "2", "--shard-index", "0", "--weights", "ci-shard-weights.json", "--weights", "ci-shard-weights.json"]],
+    ] as const) {
+      const repeated = runCli([...args]);
+      expect(repeated.exitCode).not.toBe(0);
+      const lines = repeated.stderr.toString("utf8").trim().split("\n").filter(Boolean);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain(flag);
+    }
+
+    for (const [flag, args] of [
+      ["--weights", ["--shard-count", "2", "--shard-index", "0", "--weights"]],
+      ["--only", ["--shard-count", "2", "--shard-index", "0", "--only"]],
+      ["--shard-count", ["--shard-index", "0", "--shard-count"]],
+      ["--shard-index", ["--shard-count", "4", "--shard-index"]],
+    ] as const) {
+      const missingVal = runCli([...args]);
+      expect(missingVal.exitCode).not.toBe(0);
+      const lines = missingVal.stderr.toString("utf8").trim().split("\n").filter(Boolean);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain(flag);
+    }
+
+    for (const [token, args] of [
+      ["--shard-index", ["--shard-count", "2", "--shard-index", ""]],
+      ["--shard-index", ["--shard-count", "2", "--shard-index", "   "]],
+      ["--shard-count", ["--shard-count", "", "--shard-index", "0"]],
+      ["extra", ["--shard-count", "2", "--shard-index", "0", "extra"]],
+    ] as const) {
+      const invalid = runCli([...args]);
+      expect(invalid.exitCode).not.toBe(0);
+      const lines = invalid.stderr.toString("utf8").trim().split("\n").filter(Boolean);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain(token);
+    }
+
+    const valid = runCli(["--shard-count", "8", "--shard-index", "0"]);
+    expect(valid.exitCode).toBe(0);
+    expect(valid.stdout.toString("utf8").trim().length).toBeGreaterThan(0);
+  });
 });

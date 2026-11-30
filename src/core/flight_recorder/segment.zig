@@ -91,35 +91,70 @@ const Opened = struct {
     size: u64,
 };
 
-/// Opens `name` in `dir` with `flags`, and never follows a link. A link, a socket, or a device is not a regular
-/// file, so its open fails with `error.NotRegularFile`: ELOOP for a link, and ENXIO or ENODEV on Linux or EOPNOTSUPP
-/// on macOS for a socket or a device. std.posix reports the macOS error as `error.Unexpected`, so that case is mapped
-/// here by its errno. std.Io has no open that refuses a link, so this uses posix.
+/// Opens `name` in `dir` with `flags`, and never follows a link. A link, a socket, or a device is not a regular file,
+/// so its open fails with `error.NotRegularFile`. std.Io has no open that refuses a link, so this uses posix.
 fn openNoFollow(dir: std.Io.Dir, name: []const u8, flags: std.posix.O, mode: std.posix.mode_t) !std.Io.File {
     var no_follow = flags;
     no_follow.NOFOLLOW = true;
     const path = try std.posix.toPosixPath(name);
-    const fd = if (builtin.target.os.tag == .macos)
-        try openDarwin(dir.handle, &path, no_follow, mode)
-    else
-        std.posix.openatZ(dir.handle, &path, no_follow, mode) catch |err| switch (err) {
-            error.SymLinkLoop, error.NoDevice => return error.NotRegularFile,
-            else => |e| return e,
-        };
+    const fd = try openat(dir.handle, &path, no_follow, mode);
     return .{ .handle = fd, .flags = .{ .nonblocking = false } };
 }
 
-fn openDarwin(dirfd: std.posix.fd_t, path: [*:0]const u8, flags: std.posix.O, mode: std.posix.mode_t) !std.posix.fd_t {
-    const rc = std.c.openat(dirfd, path, flags, @as(c_uint, mode));
-    if (rc != -1) return rc;
-    const err = std.c.errno(rc);
-    // macOS reports a socket as EOPNOTSUPP, errno 102. Zig's enum names 45 as OPNOTSUPP, which is ENOTSUP, and does not
-    // name 102, so the number is compared here.
-    if (@backingInt(err) == 102) return error.NotRegularFile;
+const OpenError = std.Io.File.OpenError || error{NotRegularFile};
+
+/// The open system call. EINTR is retried here, as std.posix.openatZ retries it. No test can make a system call return
+/// EINTR on demand, so this retry has no test of its own.
+fn openat(dirfd: std.posix.fd_t, path: [*:0]const u8, flags: std.posix.O, mode: std.posix.mode_t) OpenError!std.posix.fd_t {
+    while (true) {
+        switch (builtin.target.os.tag) {
+            .macos => {
+                const rc = std.c.openat(dirfd, path, flags, @as(c_uint, mode));
+                if (rc != -1) return rc;
+                const err = std.c.errno(rc);
+                if (err == .INTR) continue;
+                return openError(err);
+            },
+            else => {
+                const rc = std.os.linux.openat(dirfd, path, flags, mode);
+                switch (std.os.linux.errno(rc)) {
+                    .SUCCESS => return @intCast(rc),
+                    .INTR => continue,
+                    else => |err| return openError(err),
+                }
+            },
+        }
+    }
+}
+
+/// Maps the errno of a failed open to the error a caller sees. The names follow std.posix.openatZ, and the errnos it
+/// leaves to `unexpectedErrno` are mapped too. macOS reports a socket as EOPNOTSUPP, errno 102, which Zig's enum does
+/// not name, so that number is compared directly. EFAULT cannot happen with the path buffer passed here, so it is a
+/// typed error rather than a trap.
+fn openError(err: anytype) OpenError {
+    if (comptime builtin.target.os.tag == .macos) {
+        if (@backingInt(err) == 102) return error.NotRegularFile;
+    }
     return switch (err) {
         .LOOP, .NXIO, .NODEV => error.NotRegularFile,
-        .NOENT => error.FileNotFound,
+        .NOENT, .SRCH => error.FileNotFound,
         .EXIST => error.PathAlreadyExists,
+        .ACCES => error.AccessDenied,
+        .PERM => error.PermissionDenied,
+        .NOSPC => error.NoSpaceLeft,
+        .ROFS => error.ReadOnlyFileSystem,
+        .MFILE => error.ProcessFdQuotaExceeded,
+        .NFILE => error.SystemFdQuotaExceeded,
+        .NAMETOOLONG => error.NameTooLong,
+        .NOTDIR => error.NotDir,
+        .ISDIR => error.IsDir,
+        .NOMEM => error.SystemResources,
+        .BUSY => error.DeviceBusy,
+        .AGAIN => error.WouldBlock,
+        .TXTBSY => error.FileBusy,
+        .OPNOTSUPP => error.FileLocksUnsupported,
+        .FBIG, .OVERFLOW => error.FileTooBig,
+        .INVAL, .ILSEQ, .FAULT => error.BadPathName,
         else => |e| std.posix.unexpectedErrno(e),
     };
 }
@@ -170,7 +205,22 @@ pub const CreateError = std.Io.File.OpenError || std.Io.File.SetLengthError || s
 pub const SyncError = std.posix.MSyncError || std.Io.File.SyncError;
 /// The rename that seals a segment. `SealTargetExists` means an entry, a FIFO or a link included, is already at the
 /// sealed name. `NoReplaceUnsupported` means the kernel or the filesystem cannot rename without replacing.
-pub const NoReplaceError = error{ SealTargetExists, NoReplaceUnsupported, FileNotFound, NameTooLong, Unexpected };
+pub const NoReplaceError = error{
+    SealTargetExists,
+    NoReplaceUnsupported,
+    FileNotFound,
+    NameTooLong,
+    AccessDenied,
+    PermissionDenied,
+    NoSpaceLeft,
+    ReadOnlyFileSystem,
+    HardwareFailure,
+    DeviceBusy,
+    NotDir,
+    IsDir,
+    CrossDevice,
+    Unexpected,
+};
 
 /// `seal` returns `SealFolderSyncFailed` after its rename, when the folder sync fails. The segment is freed by then.
 pub const SealError = SyncError || NoReplaceError || error{SealFolderSyncFailed};
@@ -178,33 +228,45 @@ pub const SealError = SyncError || NoReplaceError || error{SealFolderSyncFailed}
 /// Renames `old` to `new` in `dir` without replacing an entry at `new`. A FIFO, a link, or a directory already there
 /// stays as it is, and the rename fails with `error.SealTargetExists`. There is no fallback to a replacing rename: a
 /// platform without the no-replace flag fails with `error.NoReplaceUnsupported`, so the seal stays open and counted.
-pub fn renameNoReplace(dir: std.Io.Dir, old: []const u8, new: []const u8) NoReplaceError!void {
+fn renameNoReplace(dir: std.Io.Dir, old: []const u8, new: []const u8) NoReplaceError!void {
     const old_path = try std.posix.toPosixPath(old);
     const new_path = try std.posix.toPosixPath(new);
     switch (builtin.target.os.tag) {
         .linux => {
             const rc = std.os.linux.renameat2(dir.handle, &old_path, dir.handle, &new_path, .{ .NOREPLACE = true });
-            return switch (std.os.linux.errno(rc)) {
-                .SUCCESS => {},
-                .EXIST => error.SealTargetExists,
-                .INVAL, .NOSYS, .OPNOTSUPP => error.NoReplaceUnsupported,
-                .NOENT => error.FileNotFound,
-                else => |e| std.posix.unexpectedErrno(e),
-            };
+            switch (std.os.linux.errno(rc)) {
+                .SUCCESS => return,
+                else => |err| return renameError(err),
+            }
         },
         .macos => {
             const rc = std.c.renameatx_np(dir.handle, &old_path, dir.handle, &new_path, .{ .EXCL = true });
             if (rc == 0) return;
-            // Zig names errno 45 `OPNOTSUPP`, which is ENOTSUP: the filesystem cannot make the no-replace rename.
-            return switch (std.c.errno(rc)) {
-                .EXIST => error.SealTargetExists,
-                .INVAL, .OPNOTSUPP => error.NoReplaceUnsupported,
-                .NOENT => error.FileNotFound,
-                else => |e| std.posix.unexpectedErrno(e),
-            };
+            return renameError(std.c.errno(rc));
         },
         else => return error.NoReplaceUnsupported,
     }
+}
+
+/// Maps the errno of a failed no-replace rename. Neither rename(2) nor renameat2(2) lists EINTR, so the rename is not
+/// retried. Zig names macOS errno 45 `OPNOTSUPP`, which is ENOTSUP: a filesystem without the flag fails closed here.
+fn renameError(err: anytype) NoReplaceError {
+    return switch (err) {
+        .EXIST => error.SealTargetExists,
+        .INVAL, .NOSYS, .OPNOTSUPP => error.NoReplaceUnsupported,
+        .NOENT => error.FileNotFound,
+        .ACCES => error.AccessDenied,
+        .PERM => error.PermissionDenied,
+        .NOSPC => error.NoSpaceLeft,
+        .ROFS => error.ReadOnlyFileSystem,
+        .IO => error.HardwareFailure,
+        .BUSY => error.DeviceBusy,
+        .NOTDIR => error.NotDir,
+        .ISDIR => error.IsDir,
+        .XDEV => error.CrossDevice,
+        .NAMETOOLONG => error.NameTooLong,
+        else => |e| std.posix.unexpectedErrno(e),
+    };
 }
 
 /// Syncs the folder, so that a rename in it is on disk.
@@ -539,10 +601,10 @@ test "a socket is refused as not a regular file, without an open that waits or f
     try testing.expectError(error.NotRegularFile, readFileBounded(testing.allocator, folder, testing.io, "sock", 4096));
 }
 
-var fifo_seg_read_outcome: test_support.Outcome = .{};
-var fifo_open_read_outcome: test_support.Outcome = .{};
+var fifo_seg_read_outcome: test_support.Outcome(u8) = .{};
+var fifo_open_read_outcome: test_support.Outcome(u8) = .{};
 
-fn readFifoIntoState(dir: std.Io.Dir, io: std.Io, name: []const u8, outcome: *test_support.Outcome) void {
+fn readFifoIntoState(dir: std.Io.Dir, io: std.Io, name: []const u8, outcome: *test_support.Outcome(u8)) void {
     const bytes = readFileBounded(testing.allocator, dir, io, name, 4096) catch |err| {
         outcome.finish(io, if (err == error.NotRegularFile) 1 else 2);
         return;
@@ -621,6 +683,38 @@ test "a seal never replaces a link at the sealed name, and the file the link nam
         try testing.expectEqual(std.Io.File.Kind.sym_link, (try tmp.dir.statFile(testing.io, "0000000000007202-00000000.seg", .{ .follow_symlinks = false })).kind);
         try test_support.expectFileBytes(tmp.dir, testing.io, "victim.txt", "SECRET_SEG_VICTIM");
         _ = try tmp.dir.statFile(testing.io, "0000000000007202-00000000.open", .{});
+    }
+}
+
+test "a name longer than the filesystem allows is refused as NameTooLong, not as an unexpected error" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var name: [300]u8 = @splat('x');
+    try testing.expectError(error.NameTooLong, readFileBounded(testing.allocator, tmp.dir, testing.io, name[0..], 4096));
+}
+
+test "a seal the folder refuses for a permission reason fails with that error, and the open file stays" {
+    // The folder is opened for iteration, so that setPermissions can change its mode on Linux, where a path-only handle cannot.
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const seg = try Segment.create(testing.allocator, tmp.dir, testing.io, 0x7204, 0, 4096, 0, false);
+    try tmp.dir.setPermissions(testing.io, .fromMode(0o500));
+    // Root and CAP_DAC_OVERRIDE ignore mode bits, so the refused case cannot be built there.
+    const refused = try test_support.dirModeRefuses(tmp.dir, testing.io);
+    if (!refused) {
+        try tmp.dir.setPermissions(testing.io, .fromMode(0o700));
+        seg.discardUnsealed(testing.allocator);
+        return error.SkipZigTest;
+    }
+    const sealed = seg.seal(testing.allocator);
+    // The folder is writable again before the cleanup above removes it, and before the open file is discarded below.
+    try tmp.dir.setPermissions(testing.io, .fromMode(0o700));
+    if (sealed) |_| {
+        return error.TestUnexpectedResult;
+    } else |err| {
+        defer seg.discardUnsealed(testing.allocator);
+        try testing.expectEqual(@as(anyerror, error.AccessDenied), err);
+        _ = try tmp.dir.statFile(testing.io, "0000000000007204-00000000.open", .{});
     }
 }
 
