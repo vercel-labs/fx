@@ -11,11 +11,13 @@ const host = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
 const jwt_claims = @import("jwt_claims.zig");
+const leased_lock = @import("../shared/leased_lock.zig");
 const login_flow = @import("login_flow.zig");
 const oauth = @import("oauth.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const pending_revocation = @import("pending_revocation.zig");
 const secret = @import("secret.zig");
+const testing_event = @import("../shared/testing_event.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 
@@ -1789,12 +1791,14 @@ const AuthQueryParams = struct {
     }
 };
 
-fn waitSignInTransition(alloc: Allocator, runtime: *login_flow.SignInRuntime) login_flow.SignInTransition {
-    while (true) {
-        const next = runtime.pollTransition(alloc);
-        if (next != .none) return next;
-        io_mod.sleep(5 * std.time.ns_per_ms);
-    }
+fn waitSignInTransition(
+    alloc: Allocator,
+    runtime: *login_flow.SignInRuntime,
+) error{TimedOutWaitingForSignInTransition}!login_flow.SignInTransition {
+    return runtime.waitTransitionForTest(alloc, 5_000) catch {
+        std.debug.print("timed out after 5000 ms waiting for a Google sign-in transition\n", .{});
+        return error.TimedOutWaitingForSignInTransition;
+    };
 }
 
 fn buildTestIdToken(
@@ -1966,7 +1970,7 @@ test "Google callback rejects state mismatch and cancels neutrally on access_den
     defer alloc.free(denied_url);
     try testing.expect(try runtime.submitManualCode(alloc, denied_url));
 
-    try testing.expectEqual(login_flow.SignInTransition.cancelled, waitSignInTransition(alloc, &runtime));
+    try testing.expectEqual(login_flow.SignInTransition.cancelled, try waitSignInTransition(alloc, &runtime));
     try testing.expectEqual(@as(usize, 0), probe.calls);
 
     var saved = (try google_session.loadActiveAccount(alloc)).?;
@@ -2038,7 +2042,7 @@ test "Google sign-in runtime saves account through pasted callback URL and refus
     defer alloc.free(full_url);
     try testing.expect(try runtime.submitManualCode(alloc, full_url));
 
-    switch (waitSignInTransition(alloc, &runtime)) {
+    switch (try waitSignInTransition(alloc, &runtime)) {
         .succeeded => |completion| {
             var owned = completion;
             defer owned.deinit(alloc);
@@ -2297,17 +2301,14 @@ test "Google concurrent loadAccess calls refresh only once" {
 
     const ConcurrentProbe = struct {
         calls: std.atomic.Value(usize) = .init(0),
-        entered: std.atomic.Value(bool) = .init(false),
-        release: std.atomic.Value(bool) = .init(false),
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
 
         fn execute(raw: ?*anyopaque, a: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             _ = self.calls.fetchAdd(1, .seq_cst);
-            self.entered.store(true, .seq_cst);
-            while (!self.release.load(.seq_cst)) {
-                // A failed yield only spins once more (FXC-1302).
-                std.Thread.yield() catch {};
-            }
+            self.entered.set(io_mod.getIo());
+            if (!testing_event.setInTime(&self.release)) return error.TimedOut;
             return .{
                 .disposition = .accepted,
                 .status = 200,
@@ -2340,11 +2341,25 @@ test "Google concurrent loadAccess calls refresh only once" {
     var w2 = Worker{ .transport = transport };
 
     const t1 = try std.Thread.spawn(.{}, Worker.run, .{&w1});
-    // A failed yield only spins once more (FXC-1302).
-    while (!probe.entered.load(.seq_cst)) std.Thread.yield() catch {};
+    var waiter_busy: std.Io.Event = .unset;
+    errdefer {
+        leased_lock.test_busy_event.store(null, .release);
+        probe.release.set(io_mod.getIo());
+        t1.join();
+    }
+    try testing.expect(testing_event.setInTime(&probe.entered));
+    leased_lock.test_busy_event.store(&waiter_busy, .release);
     const t2 = try std.Thread.spawn(.{}, Worker.run, .{&w2});
-    io_mod.sleep(10 * std.time.ns_per_ms);
-    probe.release.store(true, .seq_cst);
+    {
+        errdefer {
+            leased_lock.test_busy_event.store(null, .release);
+            probe.release.set(io_mod.getIo());
+            t2.join();
+        }
+        try testing.expect(testing_event.setInTime(&waiter_busy));
+    }
+    leased_lock.test_busy_event.store(null, .release);
+    probe.release.set(io_mod.getIo());
 
     t1.join();
     t2.join();
@@ -2689,6 +2704,9 @@ test "Google wrong-state paste drops paste, keeps listener open, and allows brow
 
     var second_poll: oauth.PollResult = .pending;
     while (second_poll == .pending) {
+        if (std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake).durationTo(deadline).raw.nanoseconds <= 0) {
+            return error.TimedOutWaitingForBrowserCallback;
+        }
         second_poll = try pollBrowserToken(
             browser.context,
             alloc,
@@ -2726,7 +2744,7 @@ test "Google wrong-state paste drops paste, keeps listener open, and allows brow
     defer alloc.free(good_runtime_paste);
     try testing.expect(try runtime.submitManualCode(alloc, good_runtime_paste));
 
-    switch (waitSignInTransition(alloc, &runtime)) {
+    switch (try waitSignInTransition(alloc, &runtime)) {
         .succeeded => |completion| {
             var owned = completion;
             defer owned.deinit(alloc);
@@ -2786,17 +2804,27 @@ test "Google browser callback classifier ignores state mismatch as unrelated" {
 
     var sender = ClientSender{ .port = port };
     const thread = try std.Thread.spawn(.{}, ClientSender.send, .{&sender});
-    defer thread.join();
+    var thread_joined = false;
+    defer if (!thread_joined) thread.join();
 
     var cancel_flag = std.atomic.Value(bool).init(false);
+    const accept_deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
+        .clock = .awake,
+        .raw = .fromSeconds(5),
+    });
     var accepted: ?browser_callback.Accepted(BrowserCallback) = null;
     while (accepted == null) {
+        if (std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake).durationTo(accept_deadline).raw.nanoseconds <= 0) {
+            return error.TimedOutWaitingForBrowserCallback;
+        }
         accepted = try awaitBrowserCallback(alloc, &listener, "expected-state", &cancel_flag);
     }
     defer {
         accepted.?.callback.deinit(alloc);
         accepted.?.deinit();
     }
+    thread.join();
+    thread_joined = true;
     try testing.expectEqualStrings("good-code", accepted.?.callback.code);
     try testing.expect(std.mem.startsWith(u8, sender.first_status_line[0..sender.first_status_len], "HTTP/1.1 404 "));
 }
