@@ -33,6 +33,11 @@ export const EVAL_MODELS = [
 
 export const EVAL_MODEL: string = process.env.EVAL_MODEL ?? EVAL_MODELS[0];
 
+/** One POSIX sh word for a value: single quotes, with each ' written as '\''. Use it for every path a shell command or /bin/sh stub writes to. */
+export function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
 function loadDotEnv(): Record<string, string> {
   const candidates = [join(REPO_ROOT, ".env"), join(REPO_ROOT, ".env.local")];
   const vars: Record<string, string> = {};

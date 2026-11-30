@@ -20,7 +20,7 @@ import {
 } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, runFx, shellQuote } from "../evals/eval-helpers";
 import { LineQueue } from "./line-queue";
 import { commandReplays, onlySessionId, savedSessionIds, savedText, storeRoot } from "./saved-sessions";
 import { latestTraceReportPath, readTraceReport, traceReportNames, waitForNewTraceReport } from "./trace-report";
@@ -412,10 +412,6 @@ function startFakeGateway(
   return gateway;
 }
 
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
-}
-
 function writeTerminalOwnershipFixture(path: string) {
   writeFileSync(path, `#!/usr/bin/env python3
 import json
@@ -595,8 +591,8 @@ function createIsolatedRoot(baseDir = tmpdir()): IsolatedRoot {
     join(home, ".fx", "settings.json"),
     JSON.stringify({ sandbox: "none", permission: {} }),
   );
-  writeFileSync(join(home, ".profile"), `printf profile > ${JSON.stringify(profileMarker)}\n`);
-  writeFileSync(join(home, ".zprofile"), `printf zprofile > ${JSON.stringify(profileMarker)}\n`);
+  writeFileSync(join(home, ".profile"), `printf profile > ${shellQuote(profileMarker)}\n`);
+  writeFileSync(join(home, ".zprofile"), `printf zprofile > ${shellQuote(profileMarker)}\n`);
   writeFileSync(join(workspace, "line\nname"), "");
   writeFileSync(join(workspace, "\x1bname"), "");
   for (const name of ["pwd", "ls", "wc", "printf", "git"]) {
@@ -605,7 +601,7 @@ function createIsolatedRoot(baseDir = tmpdir()): IsolatedRoot {
     commandMarkers[name] = marker;
     writeFileSync(
       script,
-      `#!/bin/sh\nprintf used > ${JSON.stringify(marker)}\nexit 99\n`,
+      `#!/bin/sh\nprintf used > ${shellQuote(marker)}\nexit 99\n`,
     );
     chmodSync(script, 0o755);
   }
@@ -3234,7 +3230,7 @@ describe("effect-aware command permissions", () => {
     async () => {
       const root = createIsolatedRoot();
       const marker = join(root.workspace, "classifier-approved.txt");
-      const command = `printf approved > ${JSON.stringify(marker)}`;
+      const command = `printf approved > ${shellQuote(marker)}`;
       const gateway = startFakeGateway([
         toolCall(command),
         finalText("classifier approved complete"),
@@ -3725,7 +3721,7 @@ describe("effect-aware command permissions", () => {
     async () => {
       const root = createIsolatedRoot();
       const marker = join(root.workspace, "classifier-fallback-approved.txt");
-      const command = `printf fallback > ${JSON.stringify(marker)}`;
+      const command = `printf fallback > ${shellQuote(marker)}`;
       const gateway = startFakeGateway(
         [
           toolCall(command, {}, "invalid_review_1"),
@@ -3836,7 +3832,7 @@ describe("effect-aware command permissions", () => {
     async () => {
       const root = createIsolatedRoot();
       const marker = join(root.workspace, "held-review-must-not-run.txt");
-      const command = `printf cancelled > ${JSON.stringify(marker)}`;
+      const command = `printf cancelled > ${shellQuote(marker)}`;
       let releaseClassifier!: (response: Response) => void;
       const heldClassifier = new Promise<Response>((resolve) => {
         releaseClassifier = resolve;
@@ -3908,7 +3904,7 @@ describe("effect-aware command permissions", () => {
     async () => {
       const root = createIsolatedRoot();
       const marker = join(root.workspace, "ask-turn-default-auto.txt");
-      const command = `printf ask-turn-auto > ${JSON.stringify(marker)}`;
+      const command = `printf ask-turn-auto > ${shellQuote(marker)}`;
       const gateway = startFakeGateway([
         toolCall(command),
         finalText("ask turn default auto complete"),
@@ -4695,7 +4691,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     async () => {
       const root = createIsolatedRoot();
       const marker = join(root.workspace, "classifier-accepted.txt");
-      const command = `printf 'classifier\\n' >> ${JSON.stringify(marker)}`;
+      const command = `printf 'classifier\\n' >> ${shellQuote(marker)}`;
       const gateway = startFakeGateway([
         toolCall(command),
         finalText("classifier accept complete"),
@@ -4821,7 +4817,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       const root = createIsolatedRoot();
       const marker = join(root.workspace, "recovered-action.txt");
       const gateway = startFakeGateway([
-        toolCall(`printf 'one\\n' >> ${JSON.stringify(marker)}`),
+        toolCall(`printf 'one\\n' >> ${shellQuote(marker)}`),
         (body) => {
           expect(body).not.toContain("tool_review_held");
           return finalText("Recovered action completed.");
@@ -4844,7 +4840,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     async () => {
       const root = createIsolatedRoot();
       const marker = join(root.workspace, "classifier-malformed-must-not-run.txt");
-      const command = `printf 'unsafe\\n' >> ${JSON.stringify(marker)}`;
+      const command = `printf 'unsafe\\n' >> ${shellQuote(marker)}`;
       const gateway = startFakeGateway(
         [
           toolCall(command),
@@ -4892,7 +4888,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     async () => {
       const root = createIsolatedRoot();
       const marker = join(root.workspace, "classifier-fallback-must-not-exist.txt");
-      const command = `printf fallback > ${JSON.stringify(marker)}`;
+      const command = `printf fallback > ${shellQuote(marker)}`;
       const gateway = startFakeGateway(
         [
           toolCall(command),
@@ -4939,7 +4935,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     async () => {
       const root = createIsolatedRoot();
       const marker = join(root.workspace, "classifier-provider-must-not-exist.txt");
-      const command = `printf provider > ${JSON.stringify(marker)}`;
+      const command = `printf provider > ${shellQuote(marker)}`;
       const gateway = startFakeGateway(
         [
           toolCall(command),
@@ -4993,7 +4989,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     async () => {
       const root = createIsolatedRoot();
       const marker = join(root.workspace, "classifier-cancel-must-not-exist.txt");
-      const command = `printf cancelled > ${JSON.stringify(marker)}`;
+      const command = `printf cancelled > ${shellQuote(marker)}`;
       let releaseClassifier!: (response: Response) => void;
       const heldClassifier = new Promise<Response>((resolve) => {
         releaseClassifier = resolve;
@@ -5074,7 +5070,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       const claudePath = join(root.hostileBin, "claude");
       writeFileSync(
         claudePath,
-        `#!/bin/sh\nprintf '%s\\n' "$*" > ${JSON.stringify(marker)}\nprintf 'delegated claude complete\\n'\n`,
+        `#!/bin/sh\nprintf '%s\\n' "$*" > ${shellQuote(marker)}\nprintf 'delegated claude complete\\n'\n`,
       );
       chmodSync(claudePath, 0o755);
       const command = `claude -p ${JSON.stringify(prompt)}`;
@@ -5127,7 +5123,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     async () => {
       const root = createIsolatedRoot();
       const marker = join(root.workspace, "fx-ask-prompt-approved.txt");
-      const command = `printf approved > ${JSON.stringify(marker)}`;
+      const command = `printf approved > ${shellQuote(marker)}`;
       const gateway = startFakeGateway(
         [
           toolCall(command),
