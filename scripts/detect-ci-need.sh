@@ -162,7 +162,7 @@ fi
 while IFS= read -r -d '' path; do
   [ -n "$path" ] || continue
   case "$path" in
-    .github/workflows/ci.yml | scripts/detect-ci-need.sh)
+    .github/workflows/ci.yml | scripts/detect-ci-need.sh | scripts/ci-diff-base.sh)
       require_all "$path: the checks changed" ;;
     build.zig | build.zig.zon)
       require_all "$path: build configuration changed" ;;

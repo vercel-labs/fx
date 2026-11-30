@@ -315,6 +315,7 @@ class DetectCiNeedTests(unittest.TestCase):
             "build.zig.zon",
             ".github/workflows/ci.yml",
             "scripts/detect-ci-need.sh",
+            "scripts/ci-diff-base.sh",
         ), libfx=True, mcp=True, transcript_window=True, subagent=True, managed_execution=True, acp=True)
 
     def test_mcp_driver_folders_do_not_need_the_libfx_check(self) -> None:
