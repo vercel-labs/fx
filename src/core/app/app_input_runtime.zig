@@ -777,7 +777,7 @@ pub fn Runtime(comptime App: type) type {
             // The open agent list takes every key first: the agent it shows
             // is a preview.
             if (ingress.event) |event| {
-                if (try routeAgentsMenuInput(app, event)) return ingress.replay_byte_after_routing;
+                if (try routeAgentsMenuInput(app, event, ingress.chord != null)) return ingress.replay_byte_after_routing;
             }
 
             // A chord the profile binds claims its key before the original
@@ -2333,14 +2333,18 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Whether `event` is a key press. A mouse report, a sequence fx
-        /// ignores, and a paste's byte are not, so none of them ends a run of
-        /// a close key that a stray report would otherwise break.
-        fn agentsMenuKeyPress(event: input_action.TerminalInputEvent) bool {
+        /// ignores, such as a Kitty key release, and a paste's byte are not,
+        /// so none of them ends a run of a close key that a stray report
+        /// would otherwise break. A named key that fx ignores, such as an
+        /// unbound Alt+J or F12, is one: `named_key` says its report named a
+        /// chord, as it does for the armed presses outside the list.
+        fn agentsMenuKeyPress(event: input_action.TerminalInputEvent, named_key: bool) bool {
             return switch (event) {
                 .paste_byte => false,
                 .raw => true,
                 .action => |decoded| switch (decoded.action) {
-                    .ignore, .mouse_wheel, .mouse_pointer => false,
+                    .ignore => named_key,
+                    .mouse_wheel, .mouse_pointer => false,
                     else => true,
                 },
             };
@@ -2392,13 +2396,13 @@ pub fn Runtime(comptime App: type) type {
         /// agent shown, and lands in its draft; mouse input passes through.
         /// Any other key does nothing, so none answers the prompt behind the
         /// list. Returns whether the list took `event`.
-        fn routeAgentsMenuInput(app: *App, event: input_action.TerminalInputEvent) !bool {
+        fn routeAgentsMenuInput(app: *App, event: input_action.TerminalInputEvent, named_key: bool) !bool {
             if (!agentsMenuActive(app)) return false;
             const agent = agents.screenAgentOf(app);
             const close_key = agentsMenuCloseKey(event);
             // Only a key press ends an armed close or a run: a mouse report or
             // a Kitty key release, such as the first Delete's own, is not one.
-            if (agentsMenuKeyPress(event)) {
+            if (agentsMenuKeyPress(event, named_key)) {
                 if (close_key == null) disarmAgentsMenuClose(app);
                 noteAgentsMenuKeyPress(app, close_key);
             }
