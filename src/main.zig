@@ -5999,7 +5999,9 @@ test {
     _ = @import("hooks/hooks.zig");
     _ = @import("core/hooks_host/hooks_host.zig");
     _ = @import("core/hooks_host/decoder_tests.zig");
+    _ = @import("core/mcp_host/host.zig");
     _ = @import("core/mcp_host/runtime.zig");
+    _ = @import("core/app/app_mcp_runtime.zig");
     _ = @import("core/mcp_host/owner_client.zig");
     _ = @import("core/mcp_host/wire_tests.zig");
     _ = @import("core/mcp_host/mcp_call.zig");
