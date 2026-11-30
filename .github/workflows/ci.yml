@@ -96,6 +96,9 @@ jobs:
         run: |
           started_at=$SECONDS
           trap 'printf "Unit tests elapsed: %ss\n" "$((SECONDS - started_at))"' EXIT
+          # The list of every test file, so each shard compiles all of its
+          # tests; see scripts/unit_test_shards.py.
+          python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
           filters_file="$RUNNER_TEMP/unit-test-filters"
           python3 -m scripts.unit_test_shards filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT" > "$filters_file"
           mapfile -t filters < "$filters_file"

@@ -9,9 +9,12 @@ them, so each shard compiles about a third of the tests.
 Zig compiles a file's tests only when it reads the file, and in a filtered
 build the tests that reached a file may be filtered out. So
 src/unit_test_files.zig imports every file with named tests, and src/main.zig
-imports it from an unnamed test, which every shard keeps. The script writes
-that file, and `check` fails when it is out of date. Files whose tests run in
-another build are listed in OUTSIDE_FX_TESTS.
+imports it from an unnamed test, which every shard keeps. CI writes that file
+with `imports` before each shard builds, so a new test file needs no update to
+the copy in git; the full `zig build test` reaches every file without it.
+`check` fails only when the copy names a file that is gone, which breaks every
+test build. Files whose tests run in another build are listed in
+OUTSIDE_FX_TESTS.
 
 The script groups the test files by folder, gives each group the filter of its
 path, and keeps groups whose filters can match each other's test names in the
@@ -183,13 +186,20 @@ def imports_text(files: dict[str, int]) -> str:
     return "\n".join(lines)
 
 
-def imports_problems(files: dict[str, int], src: pathlib.Path = SRC) -> list[str]:
+_IMPORT_LINE = re.compile(r'^    _ = @import\("([^"]+)"\);$', re.MULTILINE)
+
+
+def imports_problems(src: pathlib.Path = SRC) -> list[str]:
+    """Lists every file src/unit_test_files.zig names that is gone."""
     path = src / IMPORTS_FILE
     if not path.is_file():
         return [f"src/{IMPORTS_FILE} is missing"]
-    if path.read_text(encoding="utf-8") != imports_text(files):
-        return [f"src/{IMPORTS_FILE} is out of date: run python3 -m scripts.unit_test_shards imports > src/{IMPORTS_FILE}"]
-    return []
+    fix = f"run python3 -m scripts.unit_test_shards imports > src/{IMPORTS_FILE}"
+    return [
+        f"src/{IMPORTS_FILE} imports src/{name}, which is gone: {fix}"
+        for name in _IMPORT_LINE.findall(path.read_text(encoding="utf-8"))
+        if not (src / name).is_file()
+    ]
 
 
 def main(argv: list[str]) -> int:
@@ -200,7 +210,7 @@ def main(argv: list[str]) -> int:
     if len(argv) == 3 and argv[1] == "check":
         names = test_names()
         files = {namespace: len(found) for namespace, found in names.items()}
-        found = imports_problems(files) + problems(files, int(argv[2]), names)
+        found = imports_problems() + problems(files, int(argv[2]), names)
         for line in found:
             print(line, file=sys.stderr)
         return 1 if found else 0

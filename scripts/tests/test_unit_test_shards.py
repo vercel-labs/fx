@@ -120,22 +120,38 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertIn("core/one/file.zig", found[0])
         self.assertEqual([], shards.problems(files, 2, {"core/one/file": ["plain"], "core/two/file": ["plain"]}))
 
-    def test_the_imports_file_must_list_every_test_file(self) -> None:
+    def test_the_imports_file_may_lag_new_files_but_not_name_gone_ones(self) -> None:
         files = {"core/one/file": 5, "tools/two/run": 3}
         with tempfile.TemporaryDirectory() as tmp:
             src = fake_src(pathlib.Path(tmp), files)
             found = shards.test_files(src)
-            self.assertIn("is missing", shards.imports_problems(found, src)[0])
+            self.assertIn("is missing", shards.imports_problems(src)[0])
             (src / shards.IMPORTS_FILE).write_text(shards.imports_text(found), encoding="utf-8")
-            self.assertEqual([], shards.imports_problems(found, src))
+            self.assertEqual([], shards.imports_problems(src))
+            # CI writes the list before each shard builds, so a new test
+            # file needs no list update in the pull request that adds it.
             (src / "core/three").mkdir()
             (src / "core/three/new.zig").write_text('test "new" {}\n', encoding="utf-8")
-            grown = shards.test_files(src)
-            self.assertIn("out of date", shards.imports_problems(grown, src)[0])
-        self.assertIn('    _ = @import("core/one/file.zig");\n', shards.imports_text(found))
+            self.assertEqual([], shards.imports_problems(src))
+            # A listed file that is gone breaks every test build.
+            (src / "tools/two/run.zig").unlink()
+            found = shards.imports_problems(src)
+            self.assertEqual(1, len(found), found)
+            self.assertIn("tools/two/run.zig", found[0])
+        self.assertIn('    _ = @import("core/one/file.zig");\n', shards.imports_text({"core/one/file": 1}))
 
-    def test_the_real_imports_file_is_current_and_skips_other_builds(self) -> None:
-        self.assertEqual([], shards.imports_problems(shards.test_files()))
+    def test_each_unit_shard_writes_the_imports_file_before_it_builds(self) -> None:
+        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        test_step = ci[ci.index("  zig_mode:\n") :]
+        test_step = test_step[test_step.index("      - name: Test\n") :]
+        write = test_step.find("python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig")
+        build = test_step.find('zig build "$step"')
+        self.assertNotEqual(-1, write)
+        self.assertNotEqual(-1, build)
+        self.assertLess(write, build)
+
+    def test_the_real_imports_file_names_no_gone_file_and_skips_other_builds(self) -> None:
+        self.assertEqual([], shards.imports_problems())
         text = (REPO_ROOT / "src" / shards.IMPORTS_FILE).read_text(encoding="utf-8")
         for namespace in shards.OUTSIDE_FX_TESTS:
             with self.subTest(namespace):
