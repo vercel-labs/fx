@@ -197,6 +197,9 @@ pub const FakeCompletion = struct {
     pre_admission_error: ?anyerror = null,
     pre_send_error: ?anyerror = null,
     stream_error: ?anyerror = null,
+    /// Recorded with `stream_error`, as a custom connection records the
+    /// wait its own bound ended.
+    expired_wait: ?agent_stream_provider.ExpiredWait = null,
     stream_error_after_chunks: ?anyerror = null,
     stream_error_after_tool_starts: ?anyerror = null,
     chunks: []const []const u8 = &.{},
@@ -322,6 +325,7 @@ pub const FakeGateway = struct {
 
         if (completion.stream_error) |err| {
             recordNetworkFailureEvidence(request, err);
+            request.attempt_evidence.expired_wait = completion.expired_wait;
             return err;
         }
 
@@ -658,6 +662,9 @@ pub const FakeAgentRuntimeDeps = struct {
     out_of_credits_choices: []const runtime_deps.OutOfCreditsChoice = &.{},
     out_of_credits_index: usize = 0,
     out_of_credits_count: usize = 0,
+    /// The Gateway model a subagent's waiting request continues on, as the
+    /// view's picker chose it; taken once. Null: the request keeps its model.
+    continue_model: ?[]const u8 = null,
     /// Answers to the daily-limit picker, in order; past the end it cancels.
     daily_limit_choices: []const runtime_deps.DailyLimitChoice = &.{},
     daily_limit_index: usize = 0,
@@ -902,6 +909,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .push_http_error = httpError,
             .refresh_gateway_credential = refreshGatewayCredential,
             .ask_out_of_credits = askOutOfCredits,
+            .continue_selection = if (self.continue_model != null) continueSelection else null,
             .ask_daily_limit = askDailyLimit,
             .save_recovery_record = if (self.enable_recovery_record) saveRecoveryRecord else null,
             .mark_turn_yielded = if (self.enable_turn_yield_marks) markTurnYielded else null,
@@ -1153,6 +1161,13 @@ pub const FakeAgentRuntimeDeps = struct {
         const end = self.restart_hold_end.?;
         if (end == .go_on) if (self.restart_yield_flag) |flag| flag.store(false, .seq_cst);
         return end;
+    }
+
+    fn continueSelection(raw: *anyopaque, alloc: Allocator) !?runtime_deps.CurrentSelection {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        const model = self.continue_model orelse return null;
+        self.continue_model = null;
+        return .{ .provider = .gateway, .model = try alloc.dupe(u8, model) };
     }
 
     fn askOutOfCredits(raw: *anyopaque) !runtime_deps.OutOfCreditsChoice {
@@ -1974,7 +1989,7 @@ pub const FakeAgentRuntimeDeps = struct {
             },
             .assistant_rendered => |text| text,
             .assistant_restarted => |text| text,
-            .operational => |text| text,
+            .operational, .turn_failure, .saved_reply => |text| text,
         };
         try self.texts.append(self.alloc, try self.alloc.dupe(u8, text));
         if (self.cancel_on_text) |flag| {

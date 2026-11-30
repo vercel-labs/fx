@@ -189,6 +189,11 @@ const SystemSignalEffects = struct {
     fn list(alloc: Allocator, out: *std.ArrayList(std.posix.pid_t)) !void {
         return listProcessIds(alloc, out);
     }
+
+    /// Only macOS has the process table that the lineage scan reads.
+    fn lineageScanSupported() bool {
+        return builtin.target.os.tag == .macos;
+    }
 };
 
 /// Tracks a command root and descendants across new sessions or process
@@ -199,7 +204,6 @@ pub const Tracker = struct {
     root: ?TrackedProcess = null,
     processes: std.ArrayList(TrackedProcess) = .empty,
     macos_child_buffer: []std.posix.pid_t = &.{},
-    macos_pid_buffer: []std.posix.pid_t = &.{},
     darwin_process_witness: ?DarwinPipeIdentity = null,
     darwin_process_witness_fd: ?std.posix.fd_t = null,
     macos_root_started_at_us: ?u64 = null,
@@ -221,15 +225,6 @@ pub const Tracker = struct {
                 std.posix.pid_t,
                 capacity,
             );
-            const process_count = Darwin.proc_listallpids(null, 0);
-            const process_capacity: usize = if (process_count > 0)
-                @max(@as(usize, @intCast(process_count)) + 256, 1024)
-            else
-                1024;
-            tracker.macos_pid_buffer = try alloc.alloc(
-                std.posix.pid_t,
-                process_capacity,
-            );
         }
         return tracker;
     }
@@ -238,9 +233,6 @@ pub const Tracker = struct {
         self.processes.deinit(self.alloc);
         if (self.macos_child_buffer.len > 0) {
             self.alloc.free(self.macos_child_buffer);
-        }
-        if (self.macos_pid_buffer.len > 0) {
-            self.alloc.free(self.macos_pid_buffer);
         }
         self.* = undefined;
     }
@@ -279,9 +271,7 @@ pub const Tracker = struct {
             }
         }
         if (traverse_root) try self.appendDirectChildren(self.root.?);
-        if (comptime builtin.target.os.tag == .macos) {
-            if (root_snapshot == null) try self.refreshLineageProcesses();
-        }
+        if (root_snapshot == null) try self.refreshLineageProcessesWith(Effects);
 
         var parent_index: usize = 0;
         while (parent_index < self.processes.items.len) : (parent_index += 1) {
@@ -307,31 +297,25 @@ pub const Tracker = struct {
     }
 
     pub fn refreshLineageProcesses(self: *Tracker) !void {
-        if (comptime builtin.target.os.tag != .macos) return;
-        const reported = Darwin.proc_listallpids(null, 0);
-        if (reported <= 0) return;
-        const required = @as(usize, @intCast(reported)) + 256;
-        if (required > self.macos_pid_buffer.len) {
-            self.macos_pid_buffer = try self.alloc.realloc(
-                self.macos_pid_buffer,
-                required,
-            );
-        }
-        const count = Darwin.proc_listallpids(
-            self.macos_pid_buffer.ptr,
-            @intCast(self.macos_pid_buffer.len * @sizeOf(std.posix.pid_t)),
-        );
-        if (count <= 0) return;
-        const process_count = @min(
-            @as(usize, @intCast(count)),
-            self.macos_pid_buffer.len,
-        );
+        return self.refreshLineageProcessesWith(SystemSignalEffects);
+    }
+
+    fn refreshLineageProcessesWith(self: *Tracker, comptime Effects: type) !void {
+        if (!Effects.lineageScanSupported()) return;
+        var pids: std.ArrayList(std.posix.pid_t) = .empty;
+        defer pids.deinit(self.alloc);
+        Effects.list(self.alloc, &pids) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            // Without a pid list there is no lineage to find.
+            else => return,
+        };
+        const own = Effects.ownPid();
         var changed = true;
         while (changed) {
             changed = false;
-            for (self.macos_pid_buffer[0..process_count]) |pid| {
-                if (pid <= 0 or pid == std.c.getpid()) continue;
-                if (try self.trackLineageProcess(pid)) changed = true;
+            for (pids.items) |pid| {
+                if (pid <= 0 or pid == own) continue;
+                if (try self.trackLineageProcessWith(pid, Effects)) changed = true;
             }
         }
     }
@@ -842,8 +826,12 @@ pub const Tracker = struct {
         return added;
     }
 
-    fn trackLineageProcess(self: *Tracker, pid: std.posix.pid_t) !bool {
-        const snapshot = captureSnapshot(self.alloc, pid) catch return false;
+    fn trackLineageProcessWith(
+        self: *Tracker,
+        pid: std.posix.pid_t,
+        comptime Effects: type,
+    ) !bool {
+        const snapshot = Effects.capture(self.alloc, pid) catch return false;
         if (!couldBelongByStart(
             self.macos_root_started_at_us,
             snapshot.started_at_us,
@@ -1540,9 +1528,24 @@ test "checked signal delivery keeps vanished stale and excluded targets complete
 const UnreadableProcessEffects = struct {
     var sent: [4]std.posix.pid_t = undefined;
     var sent_count: usize = 0;
+    var list_calls: usize = 0;
 
     fn reset() void {
         sent_count = 0;
+        list_calls = 0;
+    }
+
+    fn lineageScanSupported() bool {
+        return true;
+    }
+
+    fn ownPid() std.posix.pid_t {
+        return 100;
+    }
+
+    /// Lists no process, and counts each lineage scan that asks for the list.
+    fn list(_: Allocator, _: *std.ArrayList(std.posix.pid_t)) !void {
+        list_calls += 1;
     }
 
     fn capture(_: Allocator, pid: std.posix.pid_t) !ProcessSnapshot {
@@ -1652,6 +1655,16 @@ test "a refresh whose root and tracked parents ended says complete" {
     try tracker.refreshWith(43, UnreadableProcessEffects);
 
     try std.testing.expect(!tracker.scan_incomplete);
+}
+
+test "a refresh whose root cannot be read scans the lineage through the effects" {
+    UnreadableProcessEffects.reset();
+    var tracker = Tracker{ .alloc = std.testing.allocator };
+    defer tracker.deinit();
+
+    try tracker.refreshWith(41, UnreadableProcessEffects);
+
+    try std.testing.expectEqual(@as(usize, 1), UnreadableProcessEffects.list_calls);
 }
 
 test "a parent that cannot be read does not match and the scan says incomplete" {
@@ -2888,14 +2901,50 @@ const PidInfoRead = struct {
     errno: std.c.E,
 };
 
-const SystemLibproc = struct {
-    fn pidInfo(pid: std.posix.pid_t, flavor: c_int, buffer: []u8) PidInfoRead {
-        const len = Darwin.proc_pidinfo(pid, flavor, 0, buffer.ptr, @intCast(buffer.len));
-        // Read at once: nothing else may run between the call and this read.
-        const errno: std.c.E = if (len == 0) @fromBackingInt(@intCast(std.c._errno().*)) else .SUCCESS;
-        return .{ .len = len, .errno = errno };
+/// The libc calls under `SystemLibproc`. A test swaps them for fakes that
+/// leave errno stale or out of range.
+const LibcPidInfo = struct {
+    fn call(pid: std.posix.pid_t, flavor: c_int, buffer: []u8) c_int {
+        return Darwin.proc_pidinfo(pid, flavor, 0, buffer.ptr, @intCast(buffer.len));
+    }
+
+    fn clearErrno() void {
+        std.c._errno().* = 0;
+    }
+
+    fn readErrno() c_int {
+        return std.c._errno().*;
     }
 };
+
+const SystemLibproc = struct {
+    fn pidInfo(pid: std.posix.pid_t, flavor: c_int, buffer: []u8) PidInfoRead {
+        return pidInfoWith(LibcPidInfo, pid, flavor, buffer);
+    }
+};
+
+/// Reads errno only when the call returned 0. errno is cleared first, so a
+/// value that an earlier call left behind is never taken for this call's.
+fn pidInfoWith(
+    comptime Raw: type,
+    pid: std.posix.pid_t,
+    flavor: c_int,
+    buffer: []u8,
+) PidInfoRead {
+    Raw.clearErrno();
+    const len = Raw.call(pid, flavor, buffer);
+    // Read at once: nothing else may run between the call and this read.
+    const errno: std.c.E = if (len == 0) errnoFromCode(Raw.readErrno()) else .SUCCESS;
+    return .{ .len = len, .errno = errno };
+}
+
+/// A code outside the range of `std.c.E` becomes `.SUCCESS`, which the caller
+/// reads as a failure with no known cause.
+fn errnoFromCode(code: c_int) std.c.E {
+    const Backing = @typeInfo(std.c.E).@"enum".tag_type;
+    const backing = std.math.cast(Backing, code) orelse return .SUCCESS;
+    return @fromBackingInt(backing);
+}
 
 /// Reads one `proc_pidinfo` flavor into `buffer`. A zero return says why in
 /// errno: ESRCH means the process is gone. Anything else, such as EPERM for a
@@ -3076,6 +3125,59 @@ test "a proc_pidinfo read that fails another way or comes back short cannot be r
         error.ProcessIdentityUnavailable,
         captureMacOSSnapshotWith(ScriptedLibproc, 7),
     );
+}
+
+/// A libc whose calls return 0 and leave errno as the test set it, or write the
+/// code the test chooses.
+const ErrnoLibproc = struct {
+    var errno: c_int = 0;
+    var code_after_call: ?c_int = null;
+
+    fn reset() void {
+        errno = 0;
+        code_after_call = null;
+    }
+
+    fn call(_: std.posix.pid_t, _: c_int, _: []u8) c_int {
+        if (code_after_call) |code| errno = code;
+        return 0;
+    }
+
+    fn clearErrno() void {
+        errno = 0;
+    }
+
+    fn readErrno() c_int {
+        return errno;
+    }
+};
+
+const ErrnoScriptedLibproc = struct {
+    fn pidInfo(pid: std.posix.pid_t, flavor: c_int, buffer: []u8) PidInfoRead {
+        return pidInfoWith(ErrnoLibproc, pid, flavor, buffer);
+    }
+};
+
+test "a proc_pidinfo zero return does not read an errno left by an earlier call" {
+    ErrnoLibproc.reset();
+    ErrnoLibproc.errno = @backingInt(std.c.E.SRCH);
+    var buffer: [8]u8 = undefined;
+    try std.testing.expectError(
+        error.ProcessIdentityUnavailable,
+        readPidInfo(ErrnoScriptedLibproc, 7, 3, &buffer),
+    );
+}
+
+test "a proc_pidinfo errno outside the range of the error enum is unknown, not a trap" {
+    for ([_]c_int{ 70000, -1 }) |code| {
+        ErrnoLibproc.reset();
+        ErrnoLibproc.code_after_call = code;
+        var buffer: [8]u8 = undefined;
+        try std.testing.expectError(
+            error.ProcessIdentityUnavailable,
+            readPidInfo(ErrnoScriptedLibproc, 7, 3, &buffer),
+        );
+    }
 }
 
 test "a proc_pidinfo read that fills both flavors gives a snapshot" {

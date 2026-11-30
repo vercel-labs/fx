@@ -180,6 +180,50 @@ test "namesOutOfCredits reads the credits and quota codes only" {
     try std.testing.expect(!namesOutOfCredits(alloc, ""));
 }
 
+/// What the AI Gateway says when it sent a GPT-6 request on to a fallback
+/// provider that takes no effort update messages: the model's own provider
+/// failed, and the fallback refused the updates.
+const effort_update_refusal_type = "AI_UnsupportedFunctionalityError";
+const effort_update_refusal_message = "Configuration updates are only supported by GPT-6 and later models";
+const effort_update_refusal_functionality = "Message-level reasoningEffortUpdate";
+
+/// Whether an HTTP 400 body is that refusal: its `error.type` names the
+/// unsupported functionality, and its message or `param.functionality` names
+/// the effort update.
+pub fn refusesEffortUpdates(alloc: Allocator, detail: []const u8) bool {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, detail, .{}) catch return false;
+    defer parsed.deinit();
+    const root = objectValue(parsed.value) orelse return false;
+    const error_object = objectValue(root.get("error") orelse return false) orelse return false;
+    const kind = stringField(error_object, "type") orelse return false;
+    if (!std.mem.eql(u8, kind, effort_update_refusal_type)) return false;
+    if (stringField(error_object, "message")) |message| {
+        if (std.mem.eql(u8, message, effort_update_refusal_message)) return true;
+    }
+    const param = objectValue(error_object.get("param") orelse return false) orelse return false;
+    const functionality = stringField(param, "functionality") orelse return false;
+    return std.mem.eql(u8, functionality, effort_update_refusal_functionality);
+}
+
+test "refusesEffortUpdates reads only the fallback's refusal of effort updates" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(refusesEffortUpdates(alloc,
+        \\{"error":{"message":"Configuration updates are only supported by GPT-6 and later models","type":"AI_UnsupportedFunctionalityError","param":{"functionality":"Message-level reasoningEffortUpdate"}},"providerMetadata":{"gateway":{"routing":{"fallbacksAvailable":["bedrock"]}}}}
+    ));
+    try std.testing.expect(refusesEffortUpdates(alloc,
+        \\{"error":{"message":"Updates are not supported here.","type":"AI_UnsupportedFunctionalityError","param":{"functionality":"Message-level reasoningEffortUpdate"}}}
+    ));
+    // Another unsupported feature, another type, or no JSON is no refusal.
+    try std.testing.expect(!refusesEffortUpdates(alloc,
+        \\{"error":{"message":"Image input is not supported","type":"AI_UnsupportedFunctionalityError","param":{"functionality":"image input"}}}
+    ));
+    try std.testing.expect(!refusesEffortUpdates(alloc,
+        \\{"error":{"message":"Configuration updates are only supported by GPT-6 and later models","type":"invalid_request_error"}}
+    ));
+    try std.testing.expect(!refusesEffortUpdates(alloc, "Configuration updates are only supported by GPT-6 and later models"));
+    try std.testing.expect(!refusesEffortUpdates(alloc, ""));
+}
+
 fn formatHttpDiagnostic(
     alloc: Allocator,
     status: std.http.Status,

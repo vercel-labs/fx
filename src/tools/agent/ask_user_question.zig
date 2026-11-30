@@ -192,8 +192,9 @@ fn parseQuestionBatch(
     args_json: []const u8,
     position: *ParsePosition,
 ) QuestionBatchParseError![]const core_types.QuestionBatchEntry {
-    var parsed = std.json.parseFromSlice(std.json.Value, arena, args_json, .{}) catch {
-        return error.InvalidArguments;
+    var parsed = std.json.parseFromSlice(std.json.Value, arena, args_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidArguments,
     };
     defer parsed.deinit();
 
@@ -1077,4 +1078,31 @@ test "ask_user_question noninteractive returns sentinel before parsing" {
         .success => |body| try std.testing.expectEqualStrings(not_available_sentinel, body),
         .failure => return error.TestExpectedEqual,
     }
+}
+
+test "parseQuestionBatch returns OutOfMemory on parse OOM and InvalidArguments on malformed JSON" {
+    const alloc = testing_allocator.no_resize;
+    const valid_args = "{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}";
+    const ParseCheck = struct {
+        fn run(a: Allocator, raw: []const u8) !void {
+            var arena_state = std.heap.ArenaAllocator.init(a);
+            defer arena_state.deinit();
+            var pos: ParsePosition = .{};
+            const entries = try parseQuestionBatch(arena_state.allocator(), raw, &pos);
+            try std.testing.expectEqual(@as(usize, 1), entries.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(alloc, ParseCheck.run, .{valid_args});
+
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    var fake = FakeRequester{};
+    try std.testing.expectError(error.OutOfMemory, executeWithRequester(failing.allocator(), valid_args, .{
+        .ctx = &fake,
+        .response_alloc = failing.allocator(),
+        .request = FakeRequester.request,
+    }));
+
+    var position: ParsePosition = .{};
+    try std.testing.expectError(error.InvalidArguments, parseQuestionBatch(alloc, "{not json", &position));
+    try expectRequesterOutput("{not json", invalid_args_sentinel);
 }

@@ -26,6 +26,9 @@ pub const Error = error{
     InvalidInputRequired,
     InvalidInputResponses,
     UnsupportedInputRequest,
+    /// A question whose mode fx cannot take, such as the URL question of a 2025-03-26 or 2025-06-18 server. It stays its
+    /// own error, so the user hears `elicitation_interaction.declinedText`'s words for it, and not a form's.
+    UnsupportedMode,
     MetadataLimitExceeded,
     /// A URL question whose URL fx cannot read, or will not open (`elicitation.classifyUrl`): the user hears which.
     InvalidUrl,
@@ -352,6 +355,7 @@ fn parseElicitationParams(
         error.LimitExceeded => return error.MetadataLimitExceeded,
         error.InvalidUrl => return error.InvalidUrl,
         error.InsecureUrl => return error.InsecureUrl,
+        error.UnsupportedMode => return error.UnsupportedMode,
         else => return error.InvalidInputRequired,
     } };
 }
@@ -488,6 +492,57 @@ test "a URL question keeps the reason fx will not take its URL for, in the text 
         } else |err| names[1] = @errorName(err);
         try std.testing.expectEqualStrings(case.want, names[0]);
         try std.testing.expectEqualStrings(case.want, names[1]);
+    }
+}
+
+test "a question whose mode fx cannot take stays one error, and every other refusal keeps its own" {
+    const alloc = std.testing.allocator;
+    const form = "\"message\":\"m\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"boolean\"}}}";
+    const url = "\"message\":\"m\",\"url\":\"https://example.test/x\",\"elicitationId\":\"e\"";
+    const Case = struct { wire: elicitation.Wire, params: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        // A 2025-03-26 and 2025-06-18 server has no modes: a -32042 URL question and an explicit mode are not for fx.
+        .{ .wire = .legacy_mcp_2025_06, .params = "{\"mode\":\"url\"," ++ url ++ "}", .want = "UnsupportedMode" },
+        .{ .wire = .legacy_mcp_2025_06, .params = "{\"mode\":\"form\"," ++ form ++ "}", .want = "UnsupportedMode" },
+        .{ .wire = .modern_mcp, .params = "{\"mode\":\"banana\"," ++ form ++ "}", .want = "UnsupportedMode" },
+        .{ .wire = .modern_mcp, .params = "{\"mode\":7," ++ form ++ "}", .want = "UnsupportedMode" },
+        .{ .wire = .acp, .params = "{" ++ form ++ "}", .want = "UnsupportedMode" },
+        // The rest are refused as they were: the form's words, the limit's, and the link's.
+        .{ .wire = .modern_mcp, .params = "{\"requestedSchema\":{\"type\":\"object\",\"properties\":{}}}", .want = "InvalidInputRequired" },
+        .{ .wire = .modern_mcp, .params = "{\"message\":\"m\"}", .want = "InvalidInputRequired" },
+        .{ .wire = .modern_mcp, .params = "[]", .want = "InvalidInputRequired" },
+        .{ .wire = .modern_mcp, .params = "{\"mode\":\"url\",\"requestedSchema\":{}," ++ url ++ "}", .want = "InvalidInputRequired" },
+        .{ .wire = .modern_mcp, .params = "{\"message\":\"m\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"password\":{\"type\":\"string\"}}}}", .want = "InvalidInputRequired" },
+        .{ .wire = .modern_mcp, .params = "{\"message\":\"m\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\"}}}}", .want = "InvalidInputRequired" },
+        .{ .wire = .legacy_mcp_2025_11, .params = "{\"mode\":\"url\",\"message\":\"m\",\"url\":\"http://example.test/x\",\"elicitationId\":\"e\"}", .want = "InsecureUrl" },
+        .{ .wire = .legacy_mcp_2025_11, .params = "{\"mode\":\"url\",\"message\":\"m\",\"url\":\"not a url\",\"elicitationId\":\"e\"}", .want = "InvalidUrl" },
+        .{ .wire = .legacy_mcp_2025_11, .params = "{\"mode\":\"url\"," ++ url ++ "}", .want = "ok" },
+        .{ .wire = .modern_mcp, .params = "{" ++ form ++ "}", .want = "ok" },
+    };
+    for (cases) |case| {
+        var arena: std.heap.ArenaAllocator = .init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const request = try a.print("{{\"method\":\"elicitation/create\",\"params\":{s}}}", .{case.params});
+        const text = try a.print("{{\"k\":{s}}}", .{request});
+        const raw = [_]RawRequest{.{ .key = "\"k\"", .kind = .elicitation, .raw = request, .params = case.params }};
+        var names: [2][]const u8 = undefined;
+        if (parseRequestJsonForWire(alloc, text, case.wire, .{})) |requests| {
+            freeRequests(alloc, requests);
+            names[0] = "ok";
+        } else |err| names[0] = @errorName(err);
+        if (readRequests(alloc, &raw, "", case.wire, .{})) |requests| {
+            freeRequests(alloc, requests);
+            names[1] = "ok";
+        } else |err| names[1] = @errorName(err);
+        std.testing.expectEqualStrings(case.want, names[0]) catch |err| {
+            std.debug.print("text form of {s}\n", .{case.params});
+            return err;
+        };
+        std.testing.expectEqualStrings(case.want, names[1]) catch |err| {
+            std.debug.print("engine slices of {s}\n", .{case.params});
+            return err;
+        };
     }
 }
 
