@@ -903,7 +903,13 @@ describe("provider compaction", () => {
       const compactionsBefore = compactions();
       for (const turn of [9, 10]) {
         const from = observed.length;
+        const mark = logLines(home, sessionId).length;
         const denied = await ask({ ...env, FX_MODEL: boundSonnet }, cwd, root, `t${turn}`, ["--resume", sessionId, "--model", boundSonnet], `TURN ${turn} Continue.`);
+        // Each stopped turn is saved as a failed turn with its prompt, the
+        // second as the first, though only the first holds a turn note.
+        const added = logLines(home, sessionId).slice(mark);
+        expect(added.filter((line) => line.kind === "item" && line.type === "user" && JSON.stringify(line).includes(`TURN ${turn} Continue.`)).length).toBe(1);
+        expect(added.filter((line) => line.kind === "turn_committed").length).toBe(1);
         expect(edits).toEqual([]);
         expect(denied.code).not.toBe(0);
         expect(observed.slice(from).map((one) => one.kind)).toEqual([]);

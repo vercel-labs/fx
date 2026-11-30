@@ -7676,6 +7676,24 @@ fn processQueuedPromptInner(
                 if (deps.compaction_failure) |out| out.* = null;
                 return secondary_err;
             };
+        } else if (err == error.CompactionBlockedByHook and
+            !stop_state.terminal_materializing and
+            finalization.state == .open)
+        {
+            runtime_finalization.finishFailureKeepingPrompt(
+                deps,
+                finalization,
+                arena,
+                job,
+                within_turn_suffix.items,
+                &summary_accumulator,
+                &finish_trace,
+                &stop_state.terminal_materializing,
+                "error",
+            ) catch |secondary_err| {
+                if (deps.compaction_failure) |out| out.* = null;
+                return secondary_err;
+            };
         } else if (!stop_state.terminal_materializing and
             finalization.state == .open)
         {
