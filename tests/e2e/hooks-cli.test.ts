@@ -304,6 +304,26 @@ describe("fx hook", () => {
     expect(limited.entries).toHaveLength(1);
   });
 
+  test("fx hook test runs a hook that changed after trust", async () => {
+    const root = createRoot({
+      hooks: {
+        PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "guard", command: "./guard.sh" }] }],
+      },
+    });
+    const script = join(root.workspace, "guard.sh");
+    writeFileSync(script, "exit 0\n");
+    chmodSync(script, 0o755);
+    expect((await hook(root, ["hook", "trust", "guard"])).code).toBe(0);
+
+    // The script changes after the person trusted the hook. A person's test needs no trust, so the hook runs.
+    writeFileSync(script, "echo changed >&2\nexit 0\n");
+    const tested = await hook(root, ["hook", "test", "PreToolUse", "--match", "shell", "--json"]);
+    expect(tested.code).toBe(0);
+    const doc = JSON.parse(tested.stdout);
+    expect(doc).toMatchObject({ kind: "hook_test", ran: 1, decision: "proceed" });
+    expect(String(doc.reason ?? "")).not.toContain("changed since you trusted it");
+  });
+
   test("a Stop hook that asks for another reply shows decision continue, in fx hook test and in the log", async () => {
     const root = createRoot({
       hooks: {
