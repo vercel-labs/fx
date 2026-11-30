@@ -612,6 +612,7 @@ fn memberDisagrees(object: []const u8, comptime what: []const u8, args: anytype)
 
 fn fuzzWire(_: void, smith: *testing.Smith) !void {
     const alloc = testing.allocator;
+    defer fuzzArrayElements(smith);
     if (smith.value(bool)) return fuzzWellFormedWire(alloc, smith);
     var input: std.ArrayList(u8) = .empty;
     defer input.deinit(alloc);
@@ -661,6 +662,13 @@ fn fuzzWire(_: void, smith: *testing.Smith) !void {
         try expectFuzzValue(alloc, line, field.value);
     }
     try testing.expect(valid);
+}
+
+/// Reads one more byte string after the line and gives it to the array decoder: it returns, with a result or an error.
+fn fuzzArrayElements(smith: *testing.Smith) void {
+    var buffer: [256]u8 = undefined;
+    const bytes = buffer[0..smith.slice(&buffer)];
+    if (wire.arrayHasString(bytes, "S256")) |_| {} else |_| {}
 }
 
 const envelope_names = [_][]const u8{ "jsonrpc", "id", "method", "params", "result", "error" };
