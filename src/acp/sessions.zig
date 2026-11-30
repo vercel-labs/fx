@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("../core/shared/io.zig");
+const local_time = @import("../core/shared/local_time.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const agent_frame = @import("../core/shared/agent_frame.zig");
 const recovery_prompt = @import("../core/shared/recovery_prompt.zig");
@@ -722,10 +723,11 @@ pub fn handleListWasmSessions(state: *server.ServerState, alloc: Allocator, msg:
         try writeJsonStr(entry.id, &out.writer);
         try out.writer.writeAll(",\"cwd\":");
         try writeJsonStr(state.workspace_root, &out.writer);
-        try out.writer.writeAll(",\"updatedAt\":");
-        const iso = try formatIso8601(alloc, entry.updated_at_ms);
-        defer alloc.free(iso);
-        try writeJsonStr(iso, &out.writer);
+        if (try formatIso8601(alloc, entry.updated_at_ms)) |iso| {
+            defer alloc.free(iso);
+            try out.writer.writeAll(",\"updatedAt\":");
+            try writeJsonStr(iso, &out.writer);
+        }
         try out.writer.writeByte('}');
     }
     try out.writer.writeAll("]}");
@@ -1638,10 +1640,11 @@ fn writeSessionPage(
             try out.writer.writeAll(",\"title\":");
             try writeJsonStr(title, &out.writer);
         }
-        try out.writer.writeAll(",\"updatedAt\":");
-        const iso = try formatIso8601(alloc, summary.updated_at_ms);
-        defer alloc.free(iso);
-        try writeJsonStr(iso, &out.writer);
+        if (try formatIso8601(alloc, summary.updated_at_ms)) |iso| {
+            defer alloc.free(iso);
+            try out.writer.writeAll(",\"updatedAt\":");
+            try writeJsonStr(iso, &out.writer);
+        }
         try out.writer.writeAll("}");
     }
     try out.writer.writeAll("]");
@@ -2234,7 +2237,7 @@ pub fn sendActiveSessionInfoUpdate(state: *server.ServerState, alloc: Allocator)
         if (info.updated_ms > 0) info.updated_ms else io_mod.milliTimestamp()
     else
         io_mod.milliTimestamp();
-    const updated_at = try formatIso8601(alloc, @max(updated_at_ms, 0));
+    const updated_at = (try formatIso8601(alloc, std.math.clamp(updated_at_ms, 0, local_time.max_timestamp_ms))) orelse return error.TimestampOutOfRange;
     defer alloc.free(updated_at);
 
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -2268,14 +2271,16 @@ pub fn sendActiveSessionUsageUpdate(state: *server.ServerState, alloc: Allocator
     try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
 }
 
-fn formatIso8601(alloc: Allocator, timestamp_ms: i64) ![]u8 {
+/// The time as ISO 8601 UTC, or null when it is outside the years 1970 to 9999.
+fn formatIso8601(alloc: Allocator, timestamp_ms: i64) !?[]u8 {
+    if (timestamp_ms < 0 or timestamp_ms > local_time.max_timestamp_ms) return null;
     const epoch_secs: u64 = @intCast(@divTrunc(timestamp_ms, 1000));
     const epoch = std.time.epoch.EpochSeconds{ .secs = epoch_secs };
     const day = epoch.getDaySeconds();
     const year_day = epoch.getEpochDay().calculateYearDay();
     const month_day = year_day.calculateMonthDay();
 
-    return alloc.print("{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+    return try alloc.print("{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
         year_day.year,
         @backingInt(month_day.month),
         month_day.day_index + 1,
@@ -2537,7 +2542,7 @@ test "writeEffortConfigOption appends an unadvertised current effort" {
 
 test "formatIso8601 produces valid format" {
     const alloc = std.testing.allocator;
-    const result = try formatIso8601(alloc, 1700000000000);
+    const result = (try formatIso8601(alloc, 1700000000000)) orelse return error.TestUnexpectedResult;
     defer alloc.free(result);
     try std.testing.expect(result.len > 0);
     try std.testing.expect(std.mem.endsWith(u8, result, "Z"));
@@ -2546,9 +2551,19 @@ test "formatIso8601 produces valid format" {
 
 test "formatIso8601 produces known timestamp" {
     const alloc = std.testing.allocator;
-    const result = try formatIso8601(alloc, 0);
+    const result = (try formatIso8601(alloc, 0)) orelse return error.TestUnexpectedResult;
     defer alloc.free(result);
     try std.testing.expectEqualStrings("1970-01-01T00:00:00Z", result);
+}
+
+test "formatIso8601 has no value outside 1970 to 9999 and keeps 9999-12-31" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect((try formatIso8601(alloc, -1)) == null);
+    try std.testing.expect((try formatIso8601(alloc, local_time.max_timestamp_ms + 1)) == null);
+    try std.testing.expect((try formatIso8601(alloc, std.math.maxInt(i64))) == null);
+    const last = (try formatIso8601(alloc, local_time.max_timestamp_ms)) orelse return error.TestUnexpectedResult;
+    defer alloc.free(last);
+    try std.testing.expectEqualStrings("9999-12-31T23:59:59Z", last);
 }
 
 // ACP clients take the first option with category `model` as the model
@@ -3967,6 +3982,69 @@ test "a paged session/list reads v1's sessions once for the whole listing" {
     try std.testing.expectEqual(@as(usize, 4), v1_roots_read);
     try std.testing.expectEqual(@as(usize, 1), v1_roots_dropped);
     try std.testing.expectEqual(@as(usize, 1), dropped_by_new_listing);
+}
+
+test "a session list leaves updatedAt out for a time past 9999 and keeps a normal one" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "workspace");
+
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    const test_home = try AcpSessionTestHome.install(alloc, home_path);
+    defer test_home.deinit();
+
+    var capture = try tmp.dir.createFile(io, "acp-output.jsonl", .{ .read = true });
+    defer capture.close(io);
+    var state = try initAcpSessionTestState(arena, workspace_path, capture);
+    defer state.deinit();
+    state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+
+    const normal = try state.sessions_v2.?.manager.openImport(.{ .id = "list-normal", .workspace = workspace_path, .host = .ask, .created_ms = 1000 });
+    defer normal.release();
+    _ = try normal.appendAt(&.{ .turn_started, .turn_committed }, 5000);
+    try normal.publishImport();
+
+    const late = try state.sessions_v2.?.manager.openImport(.{ .id = "list-late", .workspace = workspace_path, .host = .ask, .created_ms = 1000 });
+    defer late.release();
+    _ = try late.appendAt(&.{ .turn_started, .turn_committed }, @as(u64, std.math.maxInt(i64)));
+    try late.publishImport();
+
+    var msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/list", .params_raw = null };
+    try handleListSessions(&state, arena, &msg);
+
+    const captured = try readCaptured(&capture, arena);
+    var lines = std.mem.splitScalar(u8, captured, '\n');
+    var last_line: []const u8 = "";
+    while (lines.next()) |raw| {
+        const text = std.mem.trim(u8, raw, " \r\t");
+        if (text.len > 0) last_line = text;
+    }
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, last_line, .{});
+    const result = parsed.object.get("result") orelse return error.TestUnexpectedResult;
+    const listed = result.object.get("sessions") orelse return error.TestUnexpectedResult;
+    var late_seen = false;
+    var normal_seen = false;
+    for (listed.array.items) |item| {
+        const id = (item.object.get("sessionId") orelse return error.TestUnexpectedResult).string;
+        const updated_at = item.object.get("updatedAt");
+        if (std.mem.eql(u8, id, "list-late")) {
+            late_seen = true;
+            try std.testing.expect(updated_at == null);
+        } else if (std.mem.eql(u8, id, "list-normal")) {
+            normal_seen = true;
+            try std.testing.expectEqualStrings("1970-01-01T00:00:05Z", (updated_at orelse return error.TestUnexpectedResult).string);
+        }
+    }
+    try std.testing.expect(late_seen and normal_seen);
 }
 
 test "a reload under another cwd and a libfx/new drop what the host they replace queued" {
