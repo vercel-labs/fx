@@ -1121,6 +1121,47 @@ test("configured provider ACP preserves reasoning between prompts", async () => 
   } finally { await client.close(); fixture.close(); }
 }, 30000);
 
+// A custom connection's reply named another model. The notice shows once per
+// session, and a session loaded in a new process does not show it again.
+test("configured provider ACP shows the served-model notice once per session, across session/load", async () => {
+  const fixture = createConfiguredProviderFixture(() => configuredCompletion("served-model-AAA", "local reply"));
+  const notice = JSON.stringify(`requested model "local-model", but the server answered with "served-model-AAA"`).slice(1, -1);
+  const noticeLines = (lines: string[]) => lines.filter(line => line.includes(notice)).length;
+  try {
+    let sessionId = "";
+    const live = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+    try {
+      await live.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      const created = await live.request("session/new", { cwd: fixture.workspace, mcpServers: [] }) as any;
+      if (created.error) throw new Error(JSON.stringify(created));
+      sessionId = created.result.sessionId;
+      for (const text of ["first turn", "second turn"]) {
+        const prompted = await live.request("session/prompt", { prompt: [{ type: "text", text }] }) as any;
+        if (prompted.error) throw new Error(JSON.stringify(prompted));
+      }
+      expect(noticeLines(live.rawLines)).toBe(1);
+      live.endStdin();
+      expect(await live.waitForExit()).toBe(0);
+    } finally { await live.close(); }
+
+    const resumed = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+    try {
+      await resumed.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      const loaded = await resumed.request("session/load", { sessionId, cwd: fixture.workspace, mcpServers: [] }) as any;
+      if (loaded.error) throw new Error(JSON.stringify(loaded));
+      const beforePrompt = resumed.rawLines.length;
+      const prompted = await resumed.request("session/prompt", { prompt: [{ type: "text", text: "third turn" }] }) as any;
+      if (prompted.error) throw new Error(JSON.stringify(prompted));
+      expect(prompted.result.stopReason).toBe("end_turn");
+      expect(noticeLines(resumed.rawLines.slice(beforePrompt))).toBe(0);
+      expect(fixture.requests).toHaveLength(3);
+      resumed.endStdin();
+      expect(await resumed.waitForExit()).toBe(0);
+      expect(resumed.stderr).toBe("");
+    } finally { await resumed.close(); }
+  } finally { fixture.close(); }
+}, 45000);
+
 test.each(["empty", "unrelated"])("configured provider ACP preserves explicit models with %s metadata", async metadata => {
   const fixture = createConfiguredProviderFixture();
   (fixture.settings.providers.local as any).model_metadata = {};

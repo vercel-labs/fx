@@ -2682,7 +2682,7 @@ pub const ModelCompletion = struct {
     resolved_provider: ?[]const u8 = null,
     /// Owned name of the model the reply said answered, from a custom
     /// connection's reply (`config/served_model.zig` `fromReply`). Null when
-    /// the reply named none.
+    /// the reply named none or the requested model.
     served_model: ?[]const u8 = null,
     /// Gateway-applied service tier. Null when the provider did not confirm it.
     service_tier: ?ProviderServiceTier = null,
