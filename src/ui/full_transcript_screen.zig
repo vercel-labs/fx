@@ -8811,6 +8811,7 @@ test "earlier 66k-line command does not starve later pinned command bookmark row
         .available => |value| value,
         .unavailable => return error.TestExpectedAvailableReplay,
     };
+    // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
     defer capability.delete(.command_artifacts, desc1.handle) catch {};
 
     const cap2 = try command_replay_store.Capture.create(capture_alloc, 7, &capability);
@@ -8823,6 +8824,7 @@ test "earlier 66k-line command does not starve later pinned command bookmark row
         .available => |value| value,
         .unavailable => return error.TestExpectedAvailableReplay,
     };
+    // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
     defer capability.delete(.command_artifacts, desc2.handle) catch {};
 
     const cmd2_suffix = "sh -c 'echo 1234567890123456789012345678901234567890123456789012345678'";
@@ -9174,6 +9176,7 @@ test "full projection marks command line after deferred command gap" {
         .available => |value| value,
         .unavailable => return error.TestExpectedAvailableReplay,
     };
+    // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
     defer capability.delete(.command_artifacts, descriptor.handle) catch {};
 
     const entries = [_]transcript_blocks.TranscriptEntry{
@@ -9343,6 +9346,7 @@ test "full projection keeps reading line across command completion with >192 KiB
         .available => |value| value,
         .unavailable => return error.TestExpectedAvailableReplay,
     };
+    // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
     defer capability.delete(.command_artifacts, descriptor.handle) catch {};
     try std.testing.expect(descriptor.framed_bytes > command_projection_scratch_bytes);
 
@@ -9489,6 +9493,7 @@ test "full projection keeps wrapped command line intra-row across consolidation"
         .available => |value| value,
         .unavailable => return error.TestExpectedAvailableReplay,
     };
+    // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
     defer capability.delete(.command_artifacts, descriptor.handle) catch {};
 
     const cmd_suffix = "sh -c 'wrap_test 1234567890123456789012345678901234567890'";
@@ -9638,6 +9643,7 @@ test "full projection caps command line bookmarks and prioritizes pinned owner" 
         earlier_replays[cmd_idx] = cap.retain(capture_alloc) orelse return error.TestExpectedReplay;
     }
     defer for (earlier_replays) |r| switch (r) {
+        // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
         .available => |v| capability.delete(.command_artifacts, v.handle) catch {},
         .unavailable => {},
     };
@@ -9649,6 +9655,7 @@ test "full projection caps command line bookmarks and prioritizes pinned owner" 
     }
     const tail_replay = tail_cap.retain(capture_alloc) orelse return error.TestExpectedReplay;
     defer switch (tail_replay) {
+        // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
         .available => |v| capability.delete(.command_artifacts, v.handle) catch {},
         .unavailable => {},
     };
@@ -9698,6 +9705,7 @@ test "full projection caps command line bookmarks and prioritizes pinned owner" 
     }
     const big_replay = big_cap.retain(capture_alloc) orelse return error.TestExpectedReplay;
     defer switch (big_replay) {
+        // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
         .available => |v| capability.delete(.command_artifacts, v.handle) catch {},
         .unavailable => {},
     };
