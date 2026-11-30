@@ -6677,6 +6677,99 @@ test "closing the agent that asked makes its clipboard read finish without it" {
     try std.testing.expect(owned.requester == null);
 }
 
+/// Hands back a PNG in a temp folder, as osascript leaves one.
+fn loadClipboardPngForTest(_: ?*anyopaque, alloc: Allocator, _: image_attachments.CaptureBudget) anyerror!image_attachments.ClipboardImageAttachment {
+    const dir = try image_attachments.createTempSnapshotDir(alloc);
+    errdefer {
+        image_attachments.cleanupSnapshotDir(dir);
+        alloc.free(dir);
+    }
+    const path = try std.Io.Dir.path.join(alloc, &.{ dir, "clipboard.png" });
+    errdefer alloc.free(path);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = "\x89PNG\r\n\x1a\nclipboard" });
+    return .{
+        .attachment = .{ .path = path, .media_type = try alloc.dupe(u8, "image/png") },
+        .source_dir = dir,
+    };
+}
+
+/// Awaits `read`'s task, which stores its outcome last, so the read then
+/// waits for the loop to take it. `take` awaits the same task again, which
+/// returns at once.
+fn waitClipboardReadDoneForTest(read: *clipboard_read_mod.Runtime) !void {
+    if (read.task) |*task| task.await(io_mod.getIo()) else return error.TestNoClipboardRead;
+    read.mutex.lockUncancelable(io_mod.getIo());
+    defer read.mutex.unlock(io_mod.getIo());
+    try std.testing.expect(read.phase == .done);
+}
+
+test "a hidden agent's clipboard read waits while a scrollback handoff is pending and lands once it ends" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    app.clipboard_read.loader = .{ .load = noClipboardImageForTest };
+    defer app.clipboard_read.deinit(alloc);
+    const child = try addTestChildAgent(&app, "child-1");
+
+    try std.testing.expectEqual(clipboard_read_mod.Start.started, try app.clipboard_read.start(alloc, &child.agent, .notice));
+    try waitClipboardReadDoneForTest(&app.clipboard_read);
+
+    // Its notice goes on the hidden child's transcript, which would be
+    // swapped onto the screen the handoff's rows still own.
+    app.shell.pending_session_scrollback_handoff = .{ .remaining_rows = 1, .total_rows = 2, .terminal_cols = 80, .terminal_rows = 24 };
+    try App.InputAppRuntime.collectClipboardImageFacts(&app);
+    try std.testing.expect(app.clipboard_read.phase == .done);
+    try std.testing.expect(app.screenAgent() == &app.main_agent);
+
+    app.shell.pending_session_scrollback_handoff = null;
+    try App.InputAppRuntime.collectClipboardImageFacts(&app);
+    try std.testing.expect(app.clipboard_read.phase == .idle);
+    try std.testing.expect(std.mem.find(u8, child.screen.transcript.notebook.transcript.items, "no image found on clipboard") != null);
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "no image found on clipboard") == null);
+}
+
+test "closing the first instance makes its clipboard read finish without it and drop the image with a notice" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    app.clipboard_read.loader = .{ .load = loadClipboardPngForTest };
+    defer app.clipboard_read.deinit(alloc);
+    const second = try addTestInstanceAgent(&app, "second");
+
+    try std.testing.expectEqual(clipboard_read_mod.Start.started, try app.clipboard_read.start(alloc, &app.main_agent, .notice));
+    try App.AgentsAppRuntime.closeFirstInstance(&app);
+    try std.testing.expect(!App.AgentsAppRuntime.firstOpen(&app));
+    try std.testing.expect(app.screenAgent() == &second.agent);
+    try std.testing.expect(app.clipboard_read.requester == null);
+
+    // No open agent is at the first instance's address any more.
+    const Visited = struct {
+        fn run(runs: *usize, _: *App, _: ?*@import("core/input/composer_stash.zig").State) anyerror!void {
+            runs.* += 1;
+        }
+    };
+    var runs: usize = 0;
+    try std.testing.expect(!try App.AgentsAppRuntime.withAgentDraft(&app, &app.main_agent, &runs, Visited.run));
+    try std.testing.expectEqual(@as(usize, 0), runs);
+
+    try waitClipboardReadDoneForTest(&app.clipboard_read);
+    try App.InputAppRuntime.collectClipboardImageFacts(&app);
+    try std.testing.expect(app.clipboard_read.phase == .idle);
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "clipboard image not attached: the agent that asked has closed") != null);
+    try std.testing.expectEqual(@as(usize, 0), app.main_screen.draft.edit.input.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
+}
+
 // The per-step refresh of a selected MCP tool reads the host's rules through the agent's own deps, in
 // the mode of the agent that runs it: none in full access, so a tool a deny rule names stays, and the
 // host's rules in ask (tests/tla/mcp_host/McpRules.tla `FullAccessIgnoresRules`, `DenyHoldsOutside`).

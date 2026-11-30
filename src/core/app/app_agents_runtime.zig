@@ -1128,7 +1128,8 @@ pub fn Runtime(comptime App: type) type {
             }
             if (comptime !@hasField(App, "screen_owner")) return false;
             const Target = struct { agent: *agents.Agent, screen: *ScreenSlot };
-            const target: Target = if (agent == @as(*const anyopaque, &app.main_agent))
+            // A closed first instance keeps its address, so the address alone does not say it is open.
+            const target: Target = if (agent == @as(*const anyopaque, &app.main_agent) and firstOpen(app))
                 .{ .agent = &app.main_agent, .screen = &app.main_screen }
             else for (app.child_agents.items) |child| {
                 if (agent == @as(*const anyopaque, &child.agent)) break .{ .agent = &child.agent, .screen = &child.screen };
@@ -3998,6 +3999,8 @@ pub fn Runtime(comptime App: type) type {
             app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
             app.instances.first_open = false;
             app.permission_state.authority_mutex.unlock(io_mod.getIo());
+            // A clipboard read it started finishes without it, as `dropHosted` forgets a launched one.
+            if (comptime @hasField(App, "clipboard_read")) app.clipboard_read.forget(first);
         }
 
         /// Moves a resume request made on a subagent's screen to the instance
