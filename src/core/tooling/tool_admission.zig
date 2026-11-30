@@ -56,7 +56,7 @@ pub const HostSandboxDefault = enum {
     prompt,
 };
 
-pub const SessionPermissionStateProvider = struct {
+const SessionPermissionStateProvider = struct {
     context: *anyopaque,
     snapshot_fn: *const fn (
         context: *anyopaque,
@@ -74,7 +74,7 @@ pub const SessionPermissionStateProvider = struct {
 /// The stores a review reads a question's stored answers from: the session's
 /// managed result store first, the legacy tool-result folder second. Both are
 /// borrowed for the admission call.
-pub const ReviewResultStore = struct {
+const ReviewResultStore = struct {
     capability: ?*session_child_store.SessionChildCapability = null,
     result_dir: ?[]const u8 = null,
 };
@@ -202,7 +202,15 @@ fn isRunCommandCall(input: Input, arena: Allocator, call: ToolCall) !bool {
     return callUsesCommandAuthority(input.tool_registry, arena, call);
 }
 
-pub fn permissionNameForCallWithRegistry(
+pub fn permissionNameForTool(
+    tool_name: []const u8,
+    target_kind: permissions.PermissionTargetKind,
+) []const u8 {
+    if (target_kind == .command_cwd) return "run_command";
+    return if (std.mem.eql(u8, tool_name, "shell")) "terminal" else tool_name;
+}
+
+fn permissionNameForCallWithRegistry(
     tool_registry: tool_dispatch.Registry,
     arena: Allocator,
     call: ToolCall,
@@ -210,8 +218,7 @@ pub fn permissionNameForCallWithRegistry(
     // A toolbox open or search meets the rules of the tool it replaced.
     if (call.toolbox_lookup) |lookup| return lookup.permission;
     const command_call = try callUsesCommandAuthority(tool_registry, arena, call);
-    if (command_call) return "run_command";
-    return if (std.mem.eql(u8, call.name, "shell")) "terminal" else call.name;
+    return permissionNameForTool(call.name, if (command_call) .command_cwd else .none);
 }
 
 pub fn permissionTargetKindForCallWithRegistry(
@@ -272,7 +279,7 @@ pub const FileMutationPreflight = union(enum) {
     tool_failure: []const u8,
 };
 
-pub const FileMutationPreflightRequest = struct {
+const FileMutationPreflightRequest = struct {
     tool_registry: tool_dispatch.Registry,
     workspace_root: []const u8,
     access_scope: ?workspace_access.AccessScope = null,
@@ -289,7 +296,7 @@ pub const FileMutationPreflightRequest = struct {
     hook_allows: bool = false,
 };
 
-pub const FileMutationPreparationRequest = struct {
+const FileMutationPreparationRequest = struct {
     tool_registry: tool_dispatch.Registry,
     workspace_root: []const u8,
     access_scope: ?workspace_access.AccessScope = null,
@@ -397,7 +404,7 @@ fn hashIdentityField(value: []const u8) types.ContentHash {
     return digest;
 }
 
-pub const FileMutationPreparation = union(enum) {
+const FileMutationPreparation = union(enum) {
     prepared: PreparedFileMutationCall,
     tool_failure: []const u8,
     /// The name matches the file-mutation contract but the registered tool is
@@ -546,7 +553,7 @@ pub fn prepareFileMutationCallForExecution(
     } };
 }
 
-pub fn preflightPreparedFileMutation(
+fn preflightPreparedFileMutation(
     arena: Allocator,
     call: ToolCall,
     prepared: *PreparedFileMutationCall,
@@ -2806,7 +2813,7 @@ pub const PlaceError = sandbox_policy.PlaceError;
 /// Every refusal fx gives a shell run before it starts begins with this text.
 pub const refusal_prefix = "fx did not run this command: ";
 /// E18: a built-in placement with no launch. It never runs locally.
-pub const runner_not_prepared_text = refusal_prefix ++
+const runner_not_prepared_text = refusal_prefix ++
     "remote setup did not prepare the built-in runner for this run. Run it again.";
 
 /// The refusal for a placed run whose approved placement changed before it started.
@@ -2841,7 +2848,7 @@ pub fn placeShellCommand(
 
 /// The fields of a shell run that decide whether it may start away from this
 /// machine. `runner` is the request the call names, if any.
-pub const RunFields = struct {
+const RunFields = struct {
     tty: bool = false,
     shell: bool = false,
     reload: bool = false,

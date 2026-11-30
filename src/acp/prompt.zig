@@ -3226,14 +3226,23 @@ fn checkToolAvailability(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) 
     return tool_runtime.checkToolAvailability(try ctx.toolContext(arena), arena, call);
 }
 
+fn grantsForAdmission(
+    arena: Allocator,
+    local_grants: []const PermissionGrant,
+    session_grants: []const PermissionGrant,
+    live_authority: ?agent_runtime.LiveToolAuthority,
+) ![]const PermissionGrant {
+    return if (live_authority == null)
+        try tool_admission.appendGrants(arena, local_grants, session_grants)
+    else
+        local_grants;
+}
+
 fn requestPreparedFileMutationPermissionOutcomeForRuntime(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, prepared: *tool_admission.PreparedFileMutationCall, review_turn: permission_auto_classifier.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority, advertised_dynamic_tool_names: []const []const u8) !command_admission.PermissionOutcome {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     var tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(try ctx.toolContext(arena), advertised_dynamic_tool_names);
     tool_ctx.permission_review_turn = review_turn;
-    const merged_grants = if (live_authority == null)
-        try tool_admission.appendGrants(arena, local_grants, tool_ctx.permission_grants)
-    else
-        local_grants;
+    const merged_grants = try grantsForAdmission(arena, local_grants, tool_ctx.permission_grants, live_authority);
     const admission = tool_ctx.admissionInputWithLiveAuthority(live_authority);
     return tool_admission.requestPreparedFileMutationPermissionOutcome(
         admission,
@@ -3263,10 +3272,7 @@ fn requestToolPermissionOutcomeWithRequest(raw_ctx: *anyopaque, arena: Allocator
     var tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(try ctx.toolContext(arena), advertised_dynamic_tool_names);
     tool_ctx.permission_review_turn = review_turn;
     tool_ctx.mcp_review_schema_json = mcp_review_schema_json;
-    const merged_grants = if (live_authority == null)
-        try tool_admission.appendGrants(arena, local_grants, tool_ctx.permission_grants)
-    else
-        local_grants;
+    const merged_grants = try grantsForAdmission(arena, local_grants, tool_ctx.permission_grants, live_authority);
     const admission = tool_ctx.admissionInputWithLiveAuthority(live_authority);
     return if (revalidation) |request| switch (request) {
         .action => |action| tool_admission.revalidateLiveActionPermissionOutcome(
