@@ -286,6 +286,7 @@ pub const FullDiffResolver = struct {
 pub const ViewportOffsetSelector = struct {
     context: *anyopaque,
     select_offset: *const fn (context: *anyopaque, measurement: ProjectionMeasurement, visible_rows: u16) u32,
+    priority_bookmark: ?transcript_presentation.CommandLineBookmark = null,
 };
 
 const StoredResultKind = enum {
@@ -396,12 +397,16 @@ pub const Projection = struct {
     measured_item_rows: std.ArrayList(transcript_presentation.ItemRow) = .empty,
     measured_segment_checkpoints: std.ArrayList(ProjectionCheckpoint) = .empty,
     measurement_cols: ?u16 = null,
+    measured_command_lines: bool = false,
+    measured_priority_bookmark: ?transcript_presentation.CommandLineBookmark = null,
     measured_total_rows: u32 = 0,
     measured_anchor_row: ?u32 = null,
     styles: transcript_blocks.Styles,
 
     fn invalidateMeasurement(self: *Projection) void {
         self.measurement_cols = null;
+        self.measured_command_lines = false;
+        self.measured_priority_bookmark = null;
         self.measured_total_rows = 0;
         self.measured_anchor_row = null;
     }
@@ -524,10 +529,6 @@ const ProjectionBuilder = struct {
     fn markAnchor(self: *ProjectionBuilder) !void {
         try self.flushStatic();
         self.projection.anchor_segment_index = self.projection.segments.items.len;
-    }
-
-    fn markEntry(self: *ProjectionBuilder, entry_id: u32) !void {
-        return self.markEntryWithCommandLine(entry_id, null);
     }
 
     fn markEntryWithCommandLine(
@@ -3833,7 +3834,24 @@ fn measureProjectionForPageCache(
     capability: ?*session_child_store.SessionChildCapability,
     cols: u16,
 ) !ProjectionMeasurement {
-    return measureProjectionForPageCacheInterruptible(alloc, projection, capability, cols, null) catch |err| switch (err) {
+    return measureProjectionForPageCacheWithBookmark(alloc, projection, capability, cols, null);
+}
+
+fn measureProjectionForPageCacheWithBookmark(
+    alloc: Allocator,
+    projection: *Projection,
+    capability: ?*session_child_store.SessionChildCapability,
+    cols: u16,
+    priority_bookmark: ?transcript_presentation.CommandLineBookmark,
+) !ProjectionMeasurement {
+    return measureProjectionForPageCacheInterruptible(
+        alloc,
+        projection,
+        capability,
+        cols,
+        null,
+        priority_bookmark,
+    ) catch |err| switch (err) {
         error.InputPending => unreachable,
         else => |other| return other,
     };
@@ -3853,6 +3871,7 @@ pub fn measureProjectionInterruptible(
         cols,
         checkpoint,
         null,
+        null,
     );
 }
 
@@ -3862,6 +3881,7 @@ pub fn measureProjectionForPageCacheInterruptible(
     capability: ?*session_child_store.SessionChildCapability,
     cols: u16,
     checkpoint: ?*BuildCheckpoint,
+    priority_bookmark: ?transcript_presentation.CommandLineBookmark,
 ) !ProjectionMeasurement {
     return measureProjectionWithOptionsInterruptible(
         alloc,
@@ -3870,6 +3890,7 @@ pub fn measureProjectionForPageCacheInterruptible(
         cols,
         checkpoint,
         alloc,
+        priority_bookmark,
     );
 }
 
@@ -3880,8 +3901,12 @@ fn measureProjectionWithOptionsInterruptible(
     cols: u16,
     checkpoint: ?*BuildCheckpoint,
     command_line_alloc: ?Allocator,
+    priority_bookmark: ?transcript_presentation.CommandLineBookmark,
 ) !ProjectionMeasurement {
-    if (projection.measurement_cols == cols) return .{
+    const cache_matches_command_lines = command_line_alloc == null or
+        (projection.measured_command_lines and
+            std.meta.eql(projection.measured_priority_bookmark, priority_bookmark));
+    if (projection.measurement_cols == cols and cache_matches_command_lines) return .{
         .total_rows = projection.measured_total_rows,
         .anchor_row = projection.measured_anchor_row,
         .item_rows = projection.measured_item_rows.items,
@@ -3912,6 +3937,7 @@ fn measureProjectionWithOptionsInterruptible(
         if (capture_item_rows and command_line_alloc != null) {
             walker.item_rows = &item_rows;
             walker.item_rows_alloc = alloc;
+            walker.priority_bookmark = priority_bookmark;
         }
         const anchor_row = walkProjectionSegments(
             alloc,
@@ -3938,6 +3964,8 @@ fn measureProjectionWithOptionsInterruptible(
         projection.measured_total_rows = walker.totalRows();
         projection.measured_anchor_row = anchor_row;
         projection.measurement_cols = cols;
+        projection.measured_command_lines = command_line_alloc != null;
+        projection.measured_priority_bookmark = if (command_line_alloc != null) priority_bookmark else null;
         return .{
             .total_rows = projection.measured_total_rows,
             .anchor_row = projection.measured_anchor_row,
@@ -4010,6 +4038,8 @@ fn walkProjectionSegments(
 /// the rows the window yields. A window captures rows [start_row, end_row).
 const ProjectionRowWalker = struct {
     const max_measured_command_line_rows: usize = 65_536;
+    const max_measured_command_line_rows_per_owner: usize = 16_384;
+    const max_measured_non_priority_command_line_rows: usize = 32_768;
 
     cols: u16,
     row: u32 = 0,
@@ -4020,7 +4050,14 @@ const ProjectionRowWalker = struct {
     max_output_bytes: usize = std.math.maxInt(usize),
     item_rows: ?*std.ArrayList(transcript_presentation.ItemRow) = null,
     item_rows_alloc: ?Allocator = null,
+    priority_bookmark: ?transcript_presentation.CommandLineBookmark = null,
     command_line_rows_captured: usize = 0,
+    non_priority_rows_captured: usize = 0,
+    current_owner_entry_id: ?u32 = null,
+    current_owner_rows: usize = 0,
+    owner_cap_logged: bool = false,
+    non_priority_cap_logged: bool = false,
+    total_cap_logged: bool = false,
 
     const Window = struct {
         writer: std.Io.Writer.Allocating,
@@ -4094,8 +4131,67 @@ const ProjectionRowWalker = struct {
         const alloc = self.item_rows_alloc orelse return;
         const item_rows = self.item_rows orelse return;
         const owner = owner_entry_id orelse return;
-        if (self.command_line_rows_captured >= max_measured_command_line_rows) return;
         if (record_ordinal > std.math.maxInt(u32)) return;
+
+        if (self.current_owner_entry_id != owner) {
+            self.current_owner_entry_id = owner;
+            self.current_owner_rows = 0;
+            self.owner_cap_logged = false;
+        }
+
+        const priority_target = if (self.priority_bookmark) |bookmark|
+            if (bookmark.owner_entry_id == owner) bookmark.record_ordinal else null
+        else
+            null;
+        const is_priority_owner = priority_target != null;
+        const is_exact_priority_target = if (priority_target) |target_ordinal|
+            record_ordinal == target_ordinal
+        else
+            false;
+
+        if (!is_priority_owner) {
+            if (self.priority_bookmark != null and
+                self.non_priority_rows_captured >= max_measured_non_priority_command_line_rows)
+            {
+                if (!self.non_priority_cap_logged) {
+                    self.non_priority_cap_logged = true;
+                    debug_trace.logf(
+                        "full_transcript_cache",
+                        "command_line_bookmarks_dropped owner={d} captured={d} reason=reserved_for_bookmarked_owner",
+                        .{ owner, self.command_line_rows_captured },
+                    );
+                }
+                return;
+            }
+            if (self.current_owner_rows >= max_measured_command_line_rows_per_owner) {
+                if (!self.owner_cap_logged) {
+                    self.owner_cap_logged = true;
+                    debug_trace.logf(
+                        "full_transcript_cache",
+                        "command_line_bookmarks_dropped owner={d} captured={d} reason=per_owner_cap",
+                        .{ owner, self.current_owner_rows },
+                    );
+                }
+                return;
+            }
+        }
+
+        const total_limit = if (self.priority_bookmark != null and !is_exact_priority_target)
+            max_measured_command_line_rows - 1
+        else
+            max_measured_command_line_rows;
+        if (self.command_line_rows_captured >= total_limit) {
+            if (!self.total_cap_logged) {
+                self.total_cap_logged = true;
+                debug_trace.logf(
+                    "full_transcript_cache",
+                    "command_line_bookmarks_dropped owner={d} captured={d} reason=total_cap",
+                    .{ owner, self.command_line_rows_captured },
+                );
+            }
+            return;
+        }
+
         try item_rows.append(alloc, .{
             .entry_id = owner,
             .row = self.totalRows(),
@@ -4105,6 +4201,8 @@ const ProjectionRowWalker = struct {
             },
         });
         self.command_line_rows_captured += 1;
+        self.current_owner_rows += 1;
+        if (!is_priority_owner) self.non_priority_rows_captured += 1;
     }
 
     fn windowFilled(self: *const ProjectionRowWalker) bool {
@@ -5754,12 +5852,13 @@ fn renderProjectionViewportSourceWithSelection(
         const offset = switch (selection) {
             .fixed_offset => |fixed_offset| fixed_offset,
             .selector => |selector| blk: {
-                const measurement = try measureProjectionInterruptible(
+                const measurement = try measureProjectionForPageCacheInterruptible(
                     alloc,
                     projection,
                     capability,
                     cols,
                     checkpoint,
+                    selector.priority_bookmark,
                 );
                 break :blk selector.select_offset(selector.context, measurement, visible_rows);
             },
@@ -5908,8 +6007,9 @@ const ProjectionSourceIndex = struct {
             }
             if (block_index) |value| {
                 const block = command_blocks[value];
-                for (block.lines.items, 0..) |_, line_index| {
+                for (block.lines.items, 0..) |line, line_index| {
                     try build_checkpoint.tick(checkpoint);
+                    if (!line.visible) continue;
                     const line_entry_id = commandLineEntryId(block, line_index) orelse continue;
                     const record_ordinal = commandLineRecordOrdinal(block, line_index);
                     if (record_ordinal <= std.math.maxInt(u32)) {
@@ -6241,11 +6341,16 @@ const ProjectionComposeContext = struct {
         _ = out;
         const self = fromOpaque(context);
         std.debug.assert(self.entries[self.entry_index].id() == entry_id);
+        const renderable_command_block = self.source_index.renderableCommandBlockIndexForEntry(entry_id) != null;
         const skipped_owned_command_entry =
-            self.source_index.renderableCommandBlockIndexForEntry(entry_id) == null and
+            !renderable_command_block and
             self.source_index.commandSourceOwned(entry_id);
         if (!skipped_owned_command_entry) {
-            try self.builder.markEntryWithCommandLine(entry_id, self.source_index.commandLineForEntry(entry_id));
+            const command_line = if (renderable_command_block)
+                null
+            else
+                self.source_index.commandLineForEntry(entry_id);
+            try self.builder.markEntryWithCommandLine(entry_id, command_line);
         }
         if (self.anchor_entry_id != null and self.anchor_entry_id.? == entry_id) {
             try self.builder.markAnchor();
@@ -6476,8 +6581,11 @@ fn appendDeferredCommandRange(
         return true;
     }
     if (detail.result) |result| {
-        const parsed = try appendInlineCommandResultRange(
+        std.debug.assert(out == context.builder.staticOut());
+        const parsed = try appendInlineCommandResultRangeWithBuilder(
             &out.writer,
+            context.builder,
+            detail.entry_id,
             context.alloc,
             styles,
             result,
@@ -6634,6 +6742,10 @@ fn appendCommandBlockAtEntry(
                 prior_ordinal,
                 record_ordinal,
             );
+        }
+        std.debug.assert(out == context.builder.staticOut());
+        if (detail) |command_detail| {
+            try context.builder.markCommandLine(command_detail.entry_id, record_ordinal);
         }
         const rendered = try command_output_runtime.renderFullDetailCommandOutputRecord(
             context.alloc,
@@ -7214,10 +7326,10 @@ fn appendDetailContent(
         }
     } else if (detail.result) |result| {
         if (isCapturedCommandDetail(detail)) {
-            var rendered: std.Io.Writer.Allocating = .init(alloc);
-            defer rendered.deinit();
-            const parsed = try appendInlineCommandResult(
-                &rendered.writer,
+            std.debug.assert(out == builder.staticOut());
+            const parsed = try appendInlineCommandResultMarked(
+                builder,
+                detail.entry_id,
                 alloc,
                 styles,
                 result,
@@ -7227,8 +7339,9 @@ fn appendDetailContent(
                 if (command_block_index != null and
                     commandBlockHasVisibleLines(command_blocks[command_block_index.?]))
                 {
-                    _ = try appendCommandBlock(
-                        &rendered.writer,
+                    _ = try appendCommandBlockMarked(
+                        builder,
+                        detail.entry_id,
                         alloc,
                         command_blocks[command_block_index.?],
                         styles,
@@ -7236,7 +7349,7 @@ fn appendDetailContent(
                     );
                 } else {
                     try appendTerminalSafeToolOutputInterruptible(
-                        &rendered.writer,
+                        &out.writer,
                         alloc,
                         styles,
                         tool_result_display.contentForDisplay(result),
@@ -7245,7 +7358,6 @@ fn appendDetailContent(
                     );
                 }
             }
-            try out.writer.writeAll(rendered.written());
         } else {
             const display = tool_result_display.contentForDisplay(result);
             try appendTerminalSafeToolOutputInterruptible(
@@ -7406,8 +7518,10 @@ fn appendInlineCommandResult(
     result: []const u8,
     cols: u16,
 ) !bool {
-    return appendInlineCommandResultRange(
+    return appendInlineCommandResultRangeWithBuilder(
         writer,
+        null,
+        0,
         alloc,
         styles,
         result,
@@ -7417,8 +7531,31 @@ fn appendInlineCommandResult(
     );
 }
 
-fn appendInlineCommandResultRange(
+fn appendInlineCommandResultMarked(
+    builder: *ProjectionBuilder,
+    owner_entry_id: u32,
+    alloc: Allocator,
+    styles: transcript_blocks.Styles,
+    result: []const u8,
+    cols: u16,
+) !bool {
+    return appendInlineCommandResultRangeWithBuilder(
+        &builder.staticOut().writer,
+        builder,
+        owner_entry_id,
+        alloc,
+        styles,
+        result,
+        cols,
+        0,
+        std.math.maxInt(usize),
+    );
+}
+
+fn appendInlineCommandResultRangeWithBuilder(
     writer: *std.Io.Writer,
+    builder: ?*ProjectionBuilder,
+    owner_entry_id: u32,
     alloc: Allocator,
     styles: transcript_blocks.Styles,
     result: []const u8,
@@ -7433,7 +7570,14 @@ fn appendInlineCommandResultRange(
             requested_end_record > parsed.records.items.len) return false;
         const end_record = @min(requested_end_record, parsed.records.items.len);
         if (start_record > end_record) return false;
-        for (parsed.records.items[start_record..end_record]) |record| {
+        for (parsed.records.items[start_record..end_record], start_record..) |record, record_ordinal| {
+            if (builder) |active_builder| {
+                try active_builder.markCommandLine(owner_entry_id, record_ordinal);
+            }
+            const target_writer = if (builder) |active_builder|
+                &active_builder.staticOut().writer
+            else
+                writer;
             const rendered = try command_output_runtime.renderFullDetailCommandOutputRecord(
                 alloc,
                 styles,
@@ -7441,8 +7585,8 @@ fn appendInlineCommandResultRange(
                 cols,
             );
             defer alloc.free(rendered);
-            try writer.writeAll(rendered);
-            if (!std.mem.endsWith(u8, rendered, "\n")) try writer.writeByte('\n');
+            try target_writer.writeAll(rendered);
+            if (!std.mem.endsWith(u8, rendered, "\n")) try target_writer.writeByte('\n');
         }
         return true;
     }
@@ -8633,4 +8777,1114 @@ test "full projection keeps reading line across command completion when header s
     defer alloc.free(viewport);
     var lines = std.mem.splitScalar(u8, viewport, '\n');
     try std.testing.expect(std.mem.find(u8, lines.first(), "LINE 021") != null);
+}
+
+test "earlier 66k-line command does not starve later pinned command bookmark rows" {
+    const alloc = std.testing.allocator;
+    const styles = transcript_blocks.Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io_mod.getIo(), "session", std.Io.File.Permissions.fromMode(0o700));
+    var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
+        .iterate = true,
+        .follow_symlinks = false,
+    });
+    defer session_dir.close(io_mod.getIo());
+    const session_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
+    defer alloc.free(session_path);
+    var capability = try session_child_store.SessionChildCapability.initForTesting(
+        alloc,
+        session_dir,
+        session_path,
+        .writable,
+        .{},
+    );
+    defer capability.deinit();
+
+    var capture_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer capture_arena.deinit();
+    const capture_alloc = capture_arena.allocator();
+
+    const cap1 = try command_replay_store.Capture.create(capture_alloc, 2, &capability);
+    for (1..66_001) |idx| {
+        const line = try capture_alloc.print("BIG1 {d:0>5}\n", .{idx});
+        cap1.appendAccepted(capture_alloc, .stdout, line);
+    }
+    const replay1 = cap1.retain(capture_alloc) orelse return error.TestExpectedReplay;
+    const desc1 = switch (replay1) {
+        .available => |value| value,
+        .unavailable => return error.TestExpectedAvailableReplay,
+    };
+    // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
+    defer capability.delete(.command_artifacts, desc1.handle) catch {};
+
+    const cap2 = try command_replay_store.Capture.create(capture_alloc, 7, &capability);
+    for (1..81) |idx| {
+        const line = try capture_alloc.print("CMD2_LINE {d:0>3}\n", .{idx});
+        cap2.appendAccepted(capture_alloc, .stdout, line);
+    }
+    const replay2 = cap2.retain(capture_alloc) orelse return error.TestExpectedReplay;
+    const desc2 = switch (replay2) {
+        .available => |value| value,
+        .unavailable => return error.TestExpectedAvailableReplay,
+    };
+    // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
+    defer capability.delete(.command_artifacts, desc2.handle) catch {};
+
+    const cmd2_suffix = "sh -c 'echo 1234567890123456789012345678901234567890123456789012345678'";
+    const running_header = try alloc.print("● Running {s}\n", .{cmd2_suffix});
+    defer alloc.free(running_header);
+    const ran_header = try alloc.print("● Ran {s}\n", .{cmd2_suffix});
+    defer alloc.free(ran_header);
+
+    var outgoing_entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty;
+    defer {
+        for (outgoing_entries.items) |*entry| entry.deinit(alloc);
+        outgoing_entries.deinit(alloc);
+    }
+    try outgoing_entries.append(alloc, .{ .raw_bytes = .{
+        .id = 2,
+        .created_at_ms = 0,
+        .bytes = try alloc.dupe(u8, "● Ran big-cmd-1\n"),
+        .class = .tool_status,
+    } });
+    try outgoing_entries.append(alloc, .{ .raw_bytes = .{
+        .id = 7,
+        .created_at_ms = 0,
+        .bytes = try alloc.dupe(u8, running_header),
+        .class = .tool_status,
+    } });
+    var live_block = command_output_runtime.CommandOutputBlock{
+        .entry_id = 8,
+        .total_lines = 40,
+    };
+    defer live_block.deinit(alloc);
+    for (1..41) |idx| {
+        const entry_id: u32 = @intCast(7 + idx);
+        const text = try alloc.print("CMD2_LINE {d:0>3}\n", .{idx});
+        defer alloc.free(text);
+        try outgoing_entries.append(alloc, .{ .raw_bytes = .{
+            .id = entry_id,
+            .created_at_ms = 0,
+            .bytes = try alloc.print("    {s}", .{text}),
+            .class = .command_output,
+        } });
+        try live_block.lines.append(alloc, .{
+            .stream = .stdout,
+            .text = try alloc.dupe(u8, text),
+            .record_ordinal = idx - 1,
+            .entry_id = entry_id,
+            .terminated = true,
+        });
+        try live_block.live_entry_ids.append(alloc, entry_id);
+        try live_block.source_entry_ids.append(alloc, entry_id);
+    }
+    var outgoing_details = [_]ToolDetailRecord{
+        .{
+            .entry_id = 2,
+            .tool_name = try alloc.dupe(u8, "shell"),
+            .captured_command = true,
+            .activity_kind = .command,
+            .command_output_replay = try types.dupeCommandOutputReplay(alloc, replay1),
+            .outcome = .completed,
+        },
+        .{
+            .entry_id = 7,
+            .tool_name = try alloc.dupe(u8, "shell"),
+            .captured_command = true,
+            .activity_kind = .command,
+            .command_output_entry_id = 8,
+        },
+    };
+    defer for (&outgoing_details) |*d| d.deinit(alloc);
+    const outgoing_blocks = [_]command_output_runtime.CommandOutputBlock{live_block};
+
+    var outgoing_projection = try buildProjection(alloc, outgoing_entries.items, &outgoing_details, &outgoing_blocks, styles, 80, null);
+    defer outgoing_projection.deinit(alloc);
+    const outgoing_measurement = try measureProjectionForPageCache(alloc, &outgoing_projection, &capability, 80);
+
+    var target_row: ?u32 = null;
+    for (outgoing_measurement.item_rows) |item| {
+        if (item.command_line) |cmd_line| {
+            if (cmd_line.owner_entry_id == 7 and cmd_line.record_ordinal == 20) {
+                target_row = item.row;
+                break;
+            }
+        }
+    }
+    try std.testing.expect(target_row != null);
+
+    const state = transcript_presentation.State{
+        .depth = .full,
+        .scroll_rows = target_row.?,
+        .follow_tail = false,
+    };
+    const pinned = state.pin_reading_position(outgoing_measurement.item_rows);
+
+    var rebuilt_entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty;
+    defer {
+        for (rebuilt_entries.items) |*entry| entry.deinit(alloc);
+        rebuilt_entries.deinit(alloc);
+    }
+    try rebuilt_entries.append(alloc, .{ .raw_bytes = .{
+        .id = 2,
+        .created_at_ms = 0,
+        .bytes = try alloc.dupe(u8, "● Ran big-cmd-1\n"),
+        .class = .tool_status,
+    } });
+    try rebuilt_entries.append(alloc, .{ .raw_bytes = .{
+        .id = 7,
+        .created_at_ms = 0,
+        .bytes = try alloc.dupe(u8, ran_header),
+        .class = .tool_status,
+    } });
+    var rebuilt_details = [_]ToolDetailRecord{
+        .{
+            .entry_id = 2,
+            .tool_name = try alloc.dupe(u8, "shell"),
+            .captured_command = true,
+            .activity_kind = .command,
+            .command_output_replay = try types.dupeCommandOutputReplay(alloc, replay1),
+            .outcome = .completed,
+        },
+        .{
+            .entry_id = 7,
+            .tool_name = try alloc.dupe(u8, "shell"),
+            .captured_command = true,
+            .activity_kind = .command,
+            .command_output_replay = try types.dupeCommandOutputReplay(alloc, replay2),
+            .outcome = .completed,
+        },
+    };
+    defer for (&rebuilt_details) |*d| d.deinit(alloc);
+
+    var rebuilt_projection = try buildProjection(alloc, rebuilt_entries.items, &rebuilt_details, &.{}, styles, 80, null);
+    defer rebuilt_projection.deinit(alloc);
+    const rebuilt_measurement = try measureProjectionForPageCache(alloc, &rebuilt_projection, &capability, 80);
+
+    const selected = pinned.select_visual_offset(
+        rebuilt_measurement.total_rows,
+        12,
+        rebuilt_measurement.item_rows,
+    );
+    const viewport = try renderProjectionViewportSource(
+        alloc,
+        &rebuilt_projection,
+        &capability,
+        80,
+        12,
+        selected.offset,
+    );
+    defer alloc.free(viewport);
+    var lines = std.mem.splitScalar(u8, viewport, '\n');
+    try std.testing.expect(std.mem.find(u8, lines.first(), "CMD2_LINE 021") != null);
+}
+
+test "full projection keeps reading line across command completion with inline detail result" {
+    const alloc = std.testing.allocator;
+    const styles = transcript_blocks.Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+
+    const command_suffix = "zsh -lc 'echo 1234567890123456789012345678901234567890123456789012345678'";
+    const running_header = try alloc.print("● Running {s}\n", .{command_suffix});
+    defer alloc.free(running_header);
+    const ran_header = try alloc.print("● Ran {s}\n", .{command_suffix});
+    defer alloc.free(ran_header);
+
+    var outgoing_entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty;
+    defer {
+        for (outgoing_entries.items) |*entry| entry.deinit(alloc);
+        outgoing_entries.deinit(alloc);
+    }
+    try outgoing_entries.append(alloc, .{ .raw_bytes = .{
+        .id = 1,
+        .created_at_ms = 0,
+        .bytes = try alloc.dupe(u8, "Prompt\n"),
+        .class = .unknown_raw,
+    } });
+    try outgoing_entries.append(alloc, .{ .raw_bytes = .{
+        .id = 7,
+        .created_at_ms = 0,
+        .bytes = try alloc.dupe(u8, running_header),
+        .class = .tool_status,
+    } });
+    var live_block = command_output_runtime.CommandOutputBlock{
+        .entry_id = 8,
+        .total_lines = 40,
+    };
+    defer live_block.deinit(alloc);
+    var canonical_result: std.Io.Writer.Allocating = .init(alloc);
+    defer canonical_result.deinit();
+    try canonical_result.writer.writeAll("exit_code=0\n<stdout>\n");
+    for (1..41) |idx| {
+        const entry_id: u32 = @intCast(7 + idx);
+        const text = try alloc.print("INLINE_LINE {d:0>3}\n", .{idx});
+        defer alloc.free(text);
+        try canonical_result.writer.writeAll(text);
+        try outgoing_entries.append(alloc, .{ .raw_bytes = .{
+            .id = entry_id,
+            .created_at_ms = 0,
+            .bytes = try alloc.print("    {s}", .{text}),
+            .class = .command_output,
+        } });
+        try live_block.lines.append(alloc, .{
+            .stream = .stdout,
+            .text = try alloc.dupe(u8, text),
+            .record_ordinal = idx - 1,
+            .entry_id = entry_id,
+            .terminated = true,
+        });
+        try live_block.live_entry_ids.append(alloc, entry_id);
+        try live_block.source_entry_ids.append(alloc, entry_id);
+    }
+    try canonical_result.writer.writeAll("</stdout>\n");
+
+    var outgoing_details = [_]ToolDetailRecord{.{
+        .entry_id = 7,
+        .tool_name = try alloc.dupe(u8, "shell"),
+        .captured_command = true,
+        .activity_kind = .command,
+        .command_output_entry_id = 8,
+    }};
+    defer outgoing_details[0].deinit(alloc);
+    const outgoing_blocks = [_]command_output_runtime.CommandOutputBlock{live_block};
+
+    var outgoing_projection = try buildProjection(alloc, outgoing_entries.items, &outgoing_details, &outgoing_blocks, styles, 80, null);
+    defer outgoing_projection.deinit(alloc);
+    const outgoing_measurement = try measureProjection(alloc, &outgoing_projection, null, 80);
+
+    var target_row: ?u32 = null;
+    for (outgoing_measurement.item_rows) |item| {
+        if (item.entry_id == 28) {
+            target_row = item.row;
+            break;
+        }
+    }
+    try std.testing.expect(target_row != null);
+
+    const pinned = (transcript_presentation.State{
+        .depth = .full,
+        .scroll_rows = target_row.?,
+        .follow_tail = false,
+    }).pin_reading_position(outgoing_measurement.item_rows);
+
+    const rebuilt_entries = [_]transcript_blocks.TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .created_at_ms = 0, .bytes = @constCast("Prompt\n"), .class = .unknown_raw } },
+        .{ .raw_bytes = .{ .id = 7, .created_at_ms = 0, .bytes = ran_header, .class = .tool_status } },
+    };
+
+    // Case 1: canonical detail.result rendered via appendInlineCommandResult.
+    {
+        var rebuilt_details = [_]ToolDetailRecord{.{
+            .entry_id = 7,
+            .tool_name = try alloc.dupe(u8, "shell"),
+            .captured_command = true,
+            .activity_kind = .command,
+            .result = try alloc.dupe(u8, canonical_result.written()),
+            .outcome = .completed,
+        }};
+        defer rebuilt_details[0].deinit(alloc);
+        var rebuilt_projection = try buildProjection(alloc, &rebuilt_entries, &rebuilt_details, &.{}, styles, 80, null);
+        defer rebuilt_projection.deinit(alloc);
+        const rebuilt_measurement = try measureProjectionForPageCache(alloc, &rebuilt_projection, null, 80);
+        const selected = pinned.select_visual_offset(rebuilt_measurement.total_rows, 12, rebuilt_measurement.item_rows);
+        const viewport = try renderProjectionViewportSource(alloc, &rebuilt_projection, null, 80, 12, selected.offset);
+        defer alloc.free(viewport);
+        var lines = std.mem.splitScalar(u8, viewport, '\n');
+        try std.testing.expect(std.mem.find(u8, lines.first(), "INLINE_LINE 021") != null);
+    }
+
+    // Case 2: non-canonical detail.result falling back to visible retained block lines.
+    {
+        var trimmed_block = command_output_runtime.CommandOutputBlock{
+            .entry_id = 8,
+            .total_lines = 80,
+            .tail_trimmed = false,
+        };
+        defer trimmed_block.deinit(alloc);
+        for (1..41) |idx| {
+            const text = try alloc.print("INLINE_LINE {d:0>3}\n", .{idx});
+            try trimmed_block.lines.append(alloc, .{
+                .stream = .stdout,
+                .text = text,
+                .record_ordinal = idx - 1,
+                .terminated = true,
+            });
+        }
+        var rebuilt_details = [_]ToolDetailRecord{.{
+            .entry_id = 7,
+            .tool_name = try alloc.dupe(u8, "shell"),
+            .captured_command = true,
+            .activity_kind = .command,
+            .result = try alloc.dupe(u8, "NONCANONICAL_SUMMARY"),
+            .command_output_entry_id = 8,
+            .outcome = .completed,
+        }};
+        defer rebuilt_details[0].deinit(alloc);
+        const rebuilt_blocks = [_]command_output_runtime.CommandOutputBlock{trimmed_block};
+        var rebuilt_projection = try buildProjection(alloc, &rebuilt_entries, &rebuilt_details, &rebuilt_blocks, styles, 80, null);
+        defer rebuilt_projection.deinit(alloc);
+        const rebuilt_measurement = try measureProjectionForPageCache(alloc, &rebuilt_projection, null, 80);
+        const selected = pinned.select_visual_offset(rebuilt_measurement.total_rows, 12, rebuilt_measurement.item_rows);
+        const viewport = try renderProjectionViewportSource(alloc, &rebuilt_projection, null, 80, 12, selected.offset);
+        defer alloc.free(viewport);
+        var lines = std.mem.splitScalar(u8, viewport, '\n');
+        try std.testing.expect(std.mem.find(u8, lines.first(), "INLINE_LINE 021") != null);
+    }
+}
+
+test "full projection marks command line after deferred command gap" {
+    const alloc = std.testing.allocator;
+    const styles = transcript_blocks.Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io_mod.getIo(), "session", std.Io.File.Permissions.fromMode(0o700));
+    var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
+        .iterate = true,
+        .follow_symlinks = false,
+    });
+    defer session_dir.close(io_mod.getIo());
+    const session_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
+    defer alloc.free(session_path);
+    var capability = try session_child_store.SessionChildCapability.initForTesting(
+        alloc,
+        session_dir,
+        session_path,
+        .writable,
+        .{},
+    );
+    defer capability.deinit();
+
+    var capture_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer capture_arena.deinit();
+    const capture_alloc = capture_arena.allocator();
+    const capture = try command_replay_store.Capture.create(capture_alloc, 7, &capability);
+    for (1..21) |idx| {
+        const line = try capture_alloc.print("GAP_LINE {d:0>3}\n", .{idx});
+        capture.appendAccepted(capture_alloc, .stdout, line);
+    }
+    const replay = capture.retain(capture_alloc) orelse return error.TestExpectedReplay;
+    const descriptor = switch (replay) {
+        .available => |value| value,
+        .unavailable => return error.TestExpectedAvailableReplay,
+    };
+    // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
+    defer capability.delete(.command_artifacts, descriptor.handle) catch {};
+
+    const entries = [_]transcript_blocks.TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .created_at_ms = 0, .bytes = @constCast("Prompt\n"), .class = .unknown_raw } },
+        .{ .raw_bytes = .{ .id = 7, .created_at_ms = 0, .bytes = @constCast("● Ran shell\n"), .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 8, .created_at_ms = 0, .bytes = @constCast("    GAP_LINE 001\n"), .class = .command_output } },
+        .{ .raw_bytes = .{ .id = 18, .created_at_ms = 0, .bytes = @constCast("    GAP_LINE 011\n"), .class = .command_output } },
+    };
+    var block = command_output_runtime.CommandOutputBlock{
+        .entry_id = 8,
+        .total_lines = 20,
+        .retention_overflow = true,
+    };
+    defer block.deinit(alloc);
+    try block.lines.append(alloc, .{
+        .stream = .stdout,
+        .text = try alloc.dupe(u8, "GAP_LINE 001\n"),
+        .record_ordinal = 0,
+        .entry_id = 8,
+        .terminated = true,
+    });
+    try block.lines.append(alloc, .{
+        .stream = .stdout,
+        .text = try alloc.dupe(u8, "GAP_LINE 011\n"),
+        .record_ordinal = 10,
+        .entry_id = 18,
+        .terminated = true,
+    });
+    try block.live_entry_ids.appendSlice(alloc, &.{ 8, 18 });
+    try block.source_entry_ids.appendSlice(alloc, &.{ 8, 18 });
+
+    var details = [_]ToolDetailRecord{.{
+        .entry_id = 7,
+        .tool_name = try alloc.dupe(u8, "shell"),
+        .captured_command = true,
+        .activity_kind = .command,
+        .command_output_replay = try types.dupeCommandOutputReplay(alloc, replay),
+        .command_output_entry_id = 8,
+        .outcome = .completed,
+    }};
+    defer details[0].deinit(alloc);
+    const blocks = [_]command_output_runtime.CommandOutputBlock{block};
+
+    var projection = try buildProjection(alloc, &entries, &details, &blocks, styles, 80, null);
+    defer projection.deinit(alloc);
+    const measurement = try measureProjectionForPageCache(alloc, &projection, &capability, 80);
+
+    const selected = (transcript_presentation.State{
+        .depth = .full,
+        .bookmark_entry_id = 18,
+        .bookmark_command_line = .{ .owner_entry_id = 7, .record_ordinal = 10 },
+        .bookmark_pending = true,
+        .follow_tail = false,
+    }).select_visual_offset(measurement.total_rows, 5, measurement.item_rows);
+
+    const viewport = try renderProjectionViewportSource(alloc, &projection, &capability, 80, 5, selected.offset);
+    defer alloc.free(viewport);
+    var lines = std.mem.splitScalar(u8, viewport, '\n');
+    try std.testing.expect(std.mem.find(u8, lines.first(), "GAP_LINE 011") != null);
+}
+
+test "projection source index skips invisible command lines when assigning command line bookmarks" {
+    const alloc = std.testing.allocator;
+    const styles = transcript_blocks.Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+
+    const entries = [_]transcript_blocks.TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 7, .created_at_ms = 0, .bytes = @constCast("● Running shell\n"), .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 8, .created_at_ms = 0, .bytes = @constCast("    VISIBLE_LINE\n"), .class = .command_output } },
+    };
+    var block = command_output_runtime.CommandOutputBlock{
+        .entry_id = 8,
+        .total_lines = 2,
+    };
+    defer block.deinit(alloc);
+    try block.lines.append(alloc, .{
+        .stream = .stdout,
+        .text = try alloc.alloc(u8, 0),
+        .record_ordinal = 0,
+        .entry_id = 8,
+        .visible = false,
+    });
+    try block.lines.append(alloc, .{
+        .stream = .stdout,
+        .text = try alloc.dupe(u8, "VISIBLE_LINE\n"),
+        .record_ordinal = 1,
+        .entry_id = 8,
+        .visible = true,
+        .terminated = true,
+    });
+    try block.live_entry_ids.append(alloc, 8);
+    try block.source_entry_ids.append(alloc, 8);
+
+    var details = [_]ToolDetailRecord{.{
+        .entry_id = 7,
+        .tool_name = try alloc.dupe(u8, "shell"),
+        .captured_command = true,
+        .activity_kind = .command,
+        .command_output_entry_id = 8,
+    }};
+    defer details[0].deinit(alloc);
+    const blocks = [_]command_output_runtime.CommandOutputBlock{block};
+
+    var index = try ProjectionSourceIndex.build(alloc, &details, &blocks, null);
+    defer index.deinit(alloc);
+    try std.testing.expectEqual(
+        @as(?transcript_presentation.CommandLineBookmark, .{ .owner_entry_id = 7, .record_ordinal = 1 }),
+        index.commandLineForEntry(8),
+    );
+
+    var projection = try buildProjection(alloc, &entries, &details, &blocks, styles, 80, null);
+    defer projection.deinit(alloc);
+    const measurement = try measureProjection(alloc, &projection, null, 80);
+    for (measurement.item_rows) |item| {
+        if (item.command_line) |cmd_line| {
+            try std.testing.expect(cmd_line.record_ordinal != 0);
+        }
+    }
+}
+
+test "full projection keeps reading line across command completion with >192 KiB merged replay" {
+    const alloc = std.testing.allocator;
+    const styles = transcript_blocks.Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io_mod.getIo(), "session", std.Io.File.Permissions.fromMode(0o700));
+    var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
+        .iterate = true,
+        .follow_symlinks = false,
+    });
+    defer session_dir.close(io_mod.getIo());
+    const session_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
+    defer alloc.free(session_path);
+    var capability = try session_child_store.SessionChildCapability.initForTesting(
+        alloc,
+        session_dir,
+        session_path,
+        .writable,
+        .{},
+    );
+    defer capability.deinit();
+
+    var capture_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer capture_arena.deinit();
+    const capture_alloc = capture_arena.allocator();
+    const capture = try command_replay_store.Capture.create(capture_alloc, 7, &capability);
+    var pad: [96]u8 = undefined;
+    @memset(&pad, 'm');
+    for (1..2501) |idx| {
+        const line = try capture_alloc.print("MERGED {d:0>4} {s}\n", .{ idx, pad });
+        capture.appendAccepted(capture_alloc, if (idx % 2 == 0) .stderr else .stdout, line);
+    }
+    const replay = capture.retain(capture_alloc) orelse return error.TestExpectedReplay;
+    const descriptor = switch (replay) {
+        .available => |value| value,
+        .unavailable => return error.TestExpectedAvailableReplay,
+    };
+    // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
+    defer capability.delete(.command_artifacts, descriptor.handle) catch {};
+    try std.testing.expect(descriptor.framed_bytes > command_projection_scratch_bytes);
+
+    const cmd_suffix = "sh -c 'big_merged_command 12345678901234567890123456789012345678901234567890'";
+    const running_header = try alloc.print("● Running {s}\n", .{cmd_suffix});
+    defer alloc.free(running_header);
+    const ran_header = try alloc.print("● Ran {s}\n", .{cmd_suffix});
+    defer alloc.free(ran_header);
+
+    var outgoing_entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty;
+    defer {
+        for (outgoing_entries.items) |*entry| entry.deinit(alloc);
+        outgoing_entries.deinit(alloc);
+    }
+    try outgoing_entries.append(alloc, .{ .raw_bytes = .{
+        .id = 7,
+        .created_at_ms = 0,
+        .bytes = try alloc.dupe(u8, running_header),
+        .class = .tool_status,
+    } });
+    var live_block = command_output_runtime.CommandOutputBlock{
+        .entry_id = 8,
+        .total_lines = 40,
+    };
+    defer live_block.deinit(alloc);
+    for (1..41) |idx| {
+        const entry_id: u32 = @intCast(7 + idx);
+        const text = try alloc.print("MERGED {d:0>4} {s}\n", .{ idx, pad });
+        defer alloc.free(text);
+        try outgoing_entries.append(alloc, .{ .raw_bytes = .{
+            .id = entry_id,
+            .created_at_ms = 0,
+            .bytes = try alloc.print("    {s}", .{text}),
+            .class = .command_output,
+        } });
+        try live_block.lines.append(alloc, .{
+            .stream = if (idx % 2 == 0) .stderr else .stdout,
+            .text = try alloc.dupe(u8, text),
+            .record_ordinal = idx - 1,
+            .entry_id = entry_id,
+            .terminated = true,
+        });
+        try live_block.live_entry_ids.append(alloc, entry_id);
+        try live_block.source_entry_ids.append(alloc, entry_id);
+    }
+    var outgoing_details = [_]ToolDetailRecord{.{
+        .entry_id = 7,
+        .tool_name = try alloc.dupe(u8, "shell"),
+        .captured_command = true,
+        .activity_kind = .command,
+        .command_output_entry_id = 8,
+    }};
+    defer outgoing_details[0].deinit(alloc);
+    const outgoing_blocks = [_]command_output_runtime.CommandOutputBlock{live_block};
+
+    var outgoing_projection = try buildProjection(alloc, outgoing_entries.items, &outgoing_details, &outgoing_blocks, styles, 160, null);
+    defer outgoing_projection.deinit(alloc);
+    const outgoing_measurement = try measureProjectionForPageCache(alloc, &outgoing_projection, &capability, 160);
+
+    var target_row: ?u32 = null;
+    for (outgoing_measurement.item_rows) |item| {
+        if (item.entry_id == 28) {
+            target_row = item.row;
+            break;
+        }
+    }
+    try std.testing.expect(target_row != null);
+
+    const pinned = (transcript_presentation.State{
+        .depth = .full,
+        .scroll_rows = target_row.?,
+        .follow_tail = false,
+    }).pin_reading_position(outgoing_measurement.item_rows);
+
+    const rebuilt_entries = [_]transcript_blocks.TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 7, .created_at_ms = 0, .bytes = ran_header, .class = .tool_status } },
+    };
+    var rebuilt_details = [_]ToolDetailRecord{.{
+        .entry_id = 7,
+        .tool_name = try alloc.dupe(u8, "shell"),
+        .captured_command = true,
+        .activity_kind = .command,
+        .command_output_replay = try types.dupeCommandOutputReplay(alloc, replay),
+        .outcome = .completed,
+    }};
+    defer rebuilt_details[0].deinit(alloc);
+
+    var rebuilt_projection = try buildProjection(alloc, &rebuilt_entries, &rebuilt_details, &.{}, styles, 160, null);
+    defer rebuilt_projection.deinit(alloc);
+    const rebuilt_measurement = try measureProjectionForPageCacheWithBookmark(
+        alloc,
+        &rebuilt_projection,
+        &capability,
+        160,
+        pinned.bookmark_command_line,
+    );
+
+    const selected = pinned.select_visual_offset(rebuilt_measurement.total_rows, 12, rebuilt_measurement.item_rows);
+    const viewport = try renderProjectionViewportSource(alloc, &rebuilt_projection, &capability, 160, 12, selected.offset);
+    defer alloc.free(viewport);
+    var lines = std.mem.splitScalar(u8, viewport, '\n');
+    try std.testing.expect(std.mem.find(u8, lines.first(), "MERGED 0021") != null);
+}
+
+test "full projection keeps wrapped command line intra-row across consolidation" {
+    const alloc = std.testing.allocator;
+    const styles = transcript_blocks.Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io_mod.getIo(), "session", std.Io.File.Permissions.fromMode(0o700));
+    var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
+        .iterate = true,
+        .follow_symlinks = false,
+    });
+    defer session_dir.close(io_mod.getIo());
+    const session_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
+    defer alloc.free(session_path);
+    var capability = try session_child_store.SessionChildCapability.initForTesting(
+        alloc,
+        session_dir,
+        session_path,
+        .writable,
+        .{},
+    );
+    defer capability.deinit();
+
+    var capture_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer capture_arena.deinit();
+    const capture_alloc = capture_arena.allocator();
+    const capture = try command_replay_store.Capture.create(capture_alloc, 7, &capability);
+    for (1..41) |idx| {
+        const line = try capture_alloc.print("WRAP_HEAD_{d:0>3}_012345678901234567890123456789_WRAP_TAIL_{d:0>3}\n", .{ idx, idx });
+        capture.appendAccepted(capture_alloc, .stdout, line);
+    }
+    const replay = capture.retain(capture_alloc) orelse return error.TestExpectedReplay;
+    const descriptor = switch (replay) {
+        .available => |value| value,
+        .unavailable => return error.TestExpectedAvailableReplay,
+    };
+    // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
+    defer capability.delete(.command_artifacts, descriptor.handle) catch {};
+
+    const cmd_suffix = "sh -c 'wrap_test 1234567890123456789012345678901234567890'";
+    const running_header = try alloc.print("● Running {s}\n", .{cmd_suffix});
+    defer alloc.free(running_header);
+    const ran_header = try alloc.print("● Ran {s}\n", .{cmd_suffix});
+    defer alloc.free(ran_header);
+
+    var outgoing_entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty;
+    defer {
+        for (outgoing_entries.items) |*entry| entry.deinit(alloc);
+        outgoing_entries.deinit(alloc);
+    }
+    try outgoing_entries.append(alloc, .{ .raw_bytes = .{
+        .id = 7,
+        .created_at_ms = 0,
+        .bytes = try alloc.dupe(u8, running_header),
+        .class = .tool_status,
+    } });
+    var live_block = command_output_runtime.CommandOutputBlock{
+        .entry_id = 8,
+        .total_lines = 20,
+    };
+    defer live_block.deinit(alloc);
+    for (1..21) |idx| {
+        const entry_id: u32 = @intCast(7 + idx);
+        const text = try alloc.print("WRAP_HEAD_{d:0>3}_012345678901234567890123456789_WRAP_TAIL_{d:0>3}\n", .{ idx, idx });
+        defer alloc.free(text);
+        try outgoing_entries.append(alloc, .{ .raw_bytes = .{
+            .id = entry_id,
+            .created_at_ms = 0,
+            .bytes = try alloc.print("    {s}", .{text}),
+            .class = .command_output,
+        } });
+        try live_block.lines.append(alloc, .{
+            .stream = .stdout,
+            .text = try alloc.dupe(u8, text),
+            .record_ordinal = idx - 1,
+            .entry_id = entry_id,
+            .terminated = true,
+        });
+        try live_block.live_entry_ids.append(alloc, entry_id);
+        try live_block.source_entry_ids.append(alloc, entry_id);
+    }
+    var outgoing_details = [_]ToolDetailRecord{.{
+        .entry_id = 7,
+        .tool_name = try alloc.dupe(u8, "shell"),
+        .captured_command = true,
+        .activity_kind = .command,
+        .command_output_entry_id = 8,
+    }};
+    defer outgoing_details[0].deinit(alloc);
+    const outgoing_blocks = [_]command_output_runtime.CommandOutputBlock{live_block};
+
+    var outgoing_projection = try buildProjection(alloc, outgoing_entries.items, &outgoing_details, &outgoing_blocks, styles, 40, null);
+    defer outgoing_projection.deinit(alloc);
+    const outgoing_measurement = try measureProjection(alloc, &outgoing_projection, null, 40);
+
+    var target_row: ?u32 = null;
+    for (outgoing_measurement.item_rows) |item| {
+        if (item.entry_id == 18) {
+            target_row = item.row + 1; // second wrapped visual row of record 10 (WRAP_TAIL_011)
+            break;
+        }
+    }
+    try std.testing.expect(target_row != null);
+
+    const pinned = (transcript_presentation.State{
+        .depth = .full,
+        .scroll_rows = target_row.?,
+        .follow_tail = false,
+    }).pin_reading_position(outgoing_measurement.item_rows);
+    try std.testing.expectEqual(@as(u32, 1), pinned.bookmark_intra_row);
+
+    const rebuilt_entries = [_]transcript_blocks.TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 7, .created_at_ms = 0, .bytes = ran_header, .class = .tool_status } },
+    };
+    var rebuilt_details = [_]ToolDetailRecord{.{
+        .entry_id = 7,
+        .tool_name = try alloc.dupe(u8, "shell"),
+        .captured_command = true,
+        .activity_kind = .command,
+        .command_output_replay = try types.dupeCommandOutputReplay(alloc, replay),
+        .outcome = .completed,
+    }};
+    defer rebuilt_details[0].deinit(alloc);
+
+    var rebuilt_projection = try buildProjection(alloc, &rebuilt_entries, &rebuilt_details, &.{}, styles, 40, null);
+    defer rebuilt_projection.deinit(alloc);
+    const rebuilt_measurement = try measureProjectionForPageCacheWithBookmark(
+        alloc,
+        &rebuilt_projection,
+        &capability,
+        40,
+        pinned.bookmark_command_line,
+    );
+
+    const selected = pinned.select_visual_offset(rebuilt_measurement.total_rows, 10, rebuilt_measurement.item_rows);
+    try std.testing.expectEqual(@as(u32, 1), selected.state.bookmark_intra_row);
+    const viewport = try renderProjectionViewportSource(alloc, &rebuilt_projection, &capability, 40, 10, selected.offset);
+    defer alloc.free(viewport);
+    var lines = std.mem.splitScalar(u8, viewport, '\n');
+    try std.testing.expect(std.mem.find(u8, lines.first(), "WRAP_TAIL_011") != null);
+}
+
+test "full projection caps command line bookmarks and prioritizes pinned owner" {
+    const alloc = std.testing.allocator;
+    const styles = transcript_blocks.Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io_mod.getIo(), "session", std.Io.File.Permissions.fromMode(0o700));
+    var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
+        .iterate = true,
+        .follow_symlinks = false,
+    });
+    defer session_dir.close(io_mod.getIo());
+    const session_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
+    defer alloc.free(session_path);
+    var capability = try session_child_store.SessionChildCapability.initForTesting(
+        alloc,
+        session_dir,
+        session_path,
+        .writable,
+        .{},
+    );
+    defer capability.deinit();
+
+    var capture_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer capture_arena.deinit();
+    const capture_alloc = capture_arena.allocator();
+
+    // Case 1: four earlier 17k-line commands (> 65,536 combined) cannot starve a later pinned command.
+    var earlier_replays: [4]types.CommandOutputReplay = undefined;
+    for (0..4) |cmd_idx| {
+        const cap = try command_replay_store.Capture.create(capture_alloc, @intCast(cmd_idx + 1), &capability);
+        for (1..17_001) |line_idx| {
+            const line = try capture_alloc.print("E{d}_{d:0>5}\n", .{ cmd_idx, line_idx });
+            cap.appendAccepted(capture_alloc, .stdout, line);
+        }
+        earlier_replays[cmd_idx] = cap.retain(capture_alloc) orelse return error.TestExpectedReplay;
+    }
+    defer for (earlier_replays) |r| switch (r) {
+        // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
+        .available => |v| capability.delete(.command_artifacts, v.handle) catch {},
+        .unavailable => {},
+    };
+
+    const tail_cap = try command_replay_store.Capture.create(capture_alloc, 50, &capability);
+    for (1..41) |line_idx| {
+        const line = try capture_alloc.print("PINNED_CMD5 {d:0>3}\n", .{line_idx});
+        tail_cap.appendAccepted(capture_alloc, .stdout, line);
+    }
+    const tail_replay = tail_cap.retain(capture_alloc) orelse return error.TestExpectedReplay;
+    defer switch (tail_replay) {
+        // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
+        .available => |v| capability.delete(.command_artifacts, v.handle) catch {},
+        .unavailable => {},
+    };
+
+    const entries = [_]transcript_blocks.TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .created_at_ms = 0, .bytes = @constCast("● Ran c1\n"), .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .created_at_ms = 0, .bytes = @constCast("● Ran c2\n"), .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .created_at_ms = 0, .bytes = @constCast("● Ran c3\n"), .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 4, .created_at_ms = 0, .bytes = @constCast("● Ran c4\n"), .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 50, .created_at_ms = 0, .bytes = @constCast("● Ran c5\n"), .class = .tool_status } },
+    };
+    var details = [_]ToolDetailRecord{
+        .{ .entry_id = 1, .tool_name = try alloc.dupe(u8, "shell"), .captured_command = true, .activity_kind = .command, .command_output_replay = try types.dupeCommandOutputReplay(alloc, earlier_replays[0]), .outcome = .completed },
+        .{ .entry_id = 2, .tool_name = try alloc.dupe(u8, "shell"), .captured_command = true, .activity_kind = .command, .command_output_replay = try types.dupeCommandOutputReplay(alloc, earlier_replays[1]), .outcome = .completed },
+        .{ .entry_id = 3, .tool_name = try alloc.dupe(u8, "shell"), .captured_command = true, .activity_kind = .command, .command_output_replay = try types.dupeCommandOutputReplay(alloc, earlier_replays[2]), .outcome = .completed },
+        .{ .entry_id = 4, .tool_name = try alloc.dupe(u8, "shell"), .captured_command = true, .activity_kind = .command, .command_output_replay = try types.dupeCommandOutputReplay(alloc, earlier_replays[3]), .outcome = .completed },
+        .{ .entry_id = 50, .tool_name = try alloc.dupe(u8, "shell"), .captured_command = true, .activity_kind = .command, .command_output_replay = try types.dupeCommandOutputReplay(alloc, tail_replay), .outcome = .completed },
+    };
+    defer for (&details) |*d| d.deinit(alloc);
+
+    var projection = try buildProjection(alloc, &entries, &details, &.{}, styles, 80, null);
+    defer projection.deinit(alloc);
+    const bookmark = transcript_presentation.CommandLineBookmark{
+        .owner_entry_id = 50,
+        .record_ordinal = 20,
+    };
+    const measurement = try measureProjectionForPageCacheWithBookmark(alloc, &projection, &capability, 80, bookmark);
+    try std.testing.expect(measurement.item_rows.len <= ProjectionRowWalker.max_measured_command_line_rows + entries.len);
+
+    const selected = (transcript_presentation.State{
+        .depth = .full,
+        .bookmark_entry_id = 50,
+        .bookmark_command_line = bookmark,
+        .bookmark_pending = true,
+        .follow_tail = false,
+    }).select_visual_offset(measurement.total_rows, 10, measurement.item_rows);
+    const viewport = try renderProjectionViewportSource(alloc, &projection, &capability, 80, 10, selected.offset);
+    defer alloc.free(viewport);
+    var lines = std.mem.splitScalar(u8, viewport, '\n');
+    try std.testing.expect(std.mem.find(u8, lines.first(), "PINNED_CMD5 021") != null);
+
+    // Case 2: a single >65,536-line pinned command still respects the cap and preserves its target ordinal past the cap.
+    const big_cap = try command_replay_store.Capture.create(capture_alloc, 60, &capability);
+    for (1..66_001) |line_idx| {
+        const line = try capture_alloc.print("SINGLE_BIG {d:0>5}\n", .{line_idx});
+        big_cap.appendAccepted(capture_alloc, .stdout, line);
+    }
+    const big_replay = big_cap.retain(capture_alloc) orelse return error.TestExpectedReplay;
+    defer switch (big_replay) {
+        // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
+        .available => |v| capability.delete(.command_artifacts, v.handle) catch {},
+        .unavailable => {},
+    };
+    const big_entries = [_]transcript_blocks.TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 60, .created_at_ms = 0, .bytes = @constCast("● Ran big\n"), .class = .tool_status } },
+    };
+    var big_details = [_]ToolDetailRecord{.{
+        .entry_id = 60,
+        .tool_name = try alloc.dupe(u8, "shell"),
+        .captured_command = true,
+        .activity_kind = .command,
+        .command_output_replay = try types.dupeCommandOutputReplay(alloc, big_replay),
+        .outcome = .completed,
+    }};
+    defer big_details[0].deinit(alloc);
+
+    var big_projection = try buildProjection(alloc, &big_entries, &big_details, &.{}, styles, 80, null);
+    defer big_projection.deinit(alloc);
+    const high_bookmark = transcript_presentation.CommandLineBookmark{
+        .owner_entry_id = 60,
+        .record_ordinal = 65_800,
+    };
+    const big_measurement = try measureProjectionForPageCacheWithBookmark(alloc, &big_projection, &capability, 80, high_bookmark);
+    try std.testing.expect(big_measurement.item_rows.len <= ProjectionRowWalker.max_measured_command_line_rows + big_entries.len);
+
+    const big_selected = (transcript_presentation.State{
+        .depth = .full,
+        .bookmark_entry_id = 60,
+        .bookmark_command_line = high_bookmark,
+        .bookmark_pending = true,
+        .follow_tail = false,
+    }).select_visual_offset(big_measurement.total_rows, 10, big_measurement.item_rows);
+    const big_viewport = try renderProjectionViewportSource(alloc, &big_projection, &capability, 80, 10, big_selected.offset);
+    defer alloc.free(big_viewport);
+    var big_lines = std.mem.splitScalar(u8, big_viewport, '\n');
+    try std.testing.expect(std.mem.find(u8, big_lines.first(), "SINGLE_BIG 65801") != null);
+}
+
+test "viewport selector keeps pinned command line past row cap and refreshes plain measurement cache" {
+    const alloc = std.testing.allocator;
+    const styles = transcript_blocks.Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io_mod.getIo(), "session", std.Io.File.Permissions.fromMode(0o700));
+    var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
+        .iterate = true,
+        .follow_symlinks = false,
+    });
+    defer session_dir.close(io_mod.getIo());
+    const session_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
+    defer alloc.free(session_path);
+    var capability = try session_child_store.SessionChildCapability.initForTesting(
+        alloc,
+        session_dir,
+        session_path,
+        .writable,
+        .{},
+    );
+    defer capability.deinit();
+
+    var capture_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer capture_arena.deinit();
+    const capture_alloc = capture_arena.allocator();
+
+    const makeReplay = struct {
+        fn build(
+            cap_alloc: Allocator,
+            cap: *session_child_store.SessionChildCapability,
+            seed: u32,
+            line_count: usize,
+            prefix: []const u8,
+        ) !types.CommandOutputReplay {
+            const capture = try command_replay_store.Capture.create(cap_alloc, seed, cap);
+            for (1..line_count + 1) |idx| {
+                const line = try cap_alloc.print("{s} {d:0>6}\n", .{ prefix, idx });
+                capture.appendAccepted(cap_alloc, .stdout, line);
+            }
+            return capture.retain(cap_alloc) orelse error.TestExpectedReplay;
+        }
+    }.build;
+
+    const r1 = try makeReplay(capture_alloc, &capability, 301, 20_000, "C1");
+    defer switch (r1) {
+        // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
+        .available => |v| capability.delete(.command_artifacts, v.handle) catch {},
+        .unavailable => {},
+    };
+    const r2 = try makeReplay(capture_alloc, &capability, 302, 20_000, "C2");
+    defer switch (r2) {
+        // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
+        .available => |v| capability.delete(.command_artifacts, v.handle) catch {},
+        .unavailable => {},
+    };
+    const r3 = try makeReplay(capture_alloc, &capability, 303, 20_000, "C3");
+    defer switch (r3) {
+        // Cleanup only: tmp.cleanup() removes the artifact if this delete fails.
+        .available => |v| capability.delete(.command_artifacts, v.handle) catch {},
+        .unavailable => {},
+    };
+
+    const entries = [_]transcript_blocks.TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 301, .created_at_ms = 0, .bytes = @constCast("● Ran c1\n"), .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 302, .created_at_ms = 0, .bytes = @constCast("● Ran c2\n"), .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 303, .created_at_ms = 0, .bytes = @constCast("● Ran c3\n"), .class = .tool_status } },
+    };
+    var details = [_]ToolDetailRecord{
+        .{
+            .entry_id = 301,
+            .tool_name = try alloc.dupe(u8, "shell"),
+            .captured_command = true,
+            .activity_kind = .command,
+            .command_output_replay = try types.dupeCommandOutputReplay(alloc, r1),
+            .outcome = .completed,
+        },
+        .{
+            .entry_id = 302,
+            .tool_name = try alloc.dupe(u8, "shell"),
+            .captured_command = true,
+            .activity_kind = .command,
+            .command_output_replay = try types.dupeCommandOutputReplay(alloc, r2),
+            .outcome = .completed,
+        },
+        .{
+            .entry_id = 303,
+            .tool_name = try alloc.dupe(u8, "shell"),
+            .captured_command = true,
+            .activity_kind = .command,
+            .command_output_replay = try types.dupeCommandOutputReplay(alloc, r3),
+            .outcome = .completed,
+        },
+    };
+    defer for (&details) |*d| d.deinit(alloc);
+
+    var projection = try buildProjection(alloc, &entries, &details, &.{}, styles, 80, null);
+    defer projection.deinit(alloc);
+
+    // Pre-measuring without command-line bookmarks at the same width must not starve the selector path.
+    _ = try measureProjection(alloc, &projection, &capability, 80);
+
+    const Selector = struct {
+        fn selectOffset(context: *anyopaque, measurement: ProjectionMeasurement, visible_rows: u16) u32 {
+            const bookmark: *const transcript_presentation.CommandLineBookmark = @ptrCast(@alignCast(context));
+            return (transcript_presentation.State{
+                .depth = .full,
+                .bookmark_entry_id = bookmark.owner_entry_id,
+                .bookmark_command_line = bookmark.*,
+                .bookmark_pending = true,
+                .follow_tail = false,
+            }).select_visual_offset(measurement.total_rows, visible_rows, measurement.item_rows).offset;
+        }
+    };
+    var bookmark = transcript_presentation.CommandLineBookmark{
+        .owner_entry_id = 303,
+        .record_ordinal = 10,
+    };
+    const viewport = try renderProjectionViewportSourceWithSelector(alloc, &projection, &capability, 80, 10, .{
+        .context = &bookmark,
+        .select_offset = Selector.selectOffset,
+        .priority_bookmark = bookmark,
+    });
+    defer alloc.free(viewport);
+    var lines = std.mem.splitScalar(u8, viewport, '\n');
+    try std.testing.expect(std.mem.find(u8, lines.first(), "C3 000011") != null);
 }
