@@ -3327,7 +3327,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
         stream(cursor = 0) {
           if (!Number.isSafeInteger(cursor) || cursor < 0) throw new TypeError("stream cursor must be a non-negative integer");
           let reader = null;
-          const decoder = new TextDecoder();
+          let decoder = new TextDecoder();
           let buffered = "";
           let next = 0;
           let shows = uiRanker();
@@ -3353,6 +3353,9 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
               first += decoder.decode(value, { stream: true });
             }
             void at.cancel().catch(() => {});
+            // The first read may have stopped inside a character after that
+            // line; its bytes must not run into the start of the new read.
+            decoder = new TextDecoder();
             return ui.read(0).getReader();
           };
           return new ReadableStream({

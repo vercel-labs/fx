@@ -9459,6 +9459,7 @@ fn processQueuedPromptLoop(
         }
 
         while (true) {
+            google_sign_in_required = false;
             if (reset_stream_for_next_attempt) {
                 try stream_ctx.beginRecoveryAttempt();
                 reset_stream_for_next_attempt = false;
@@ -10894,6 +10895,7 @@ fn processQueuedPromptLoop(
                             stream_result.deinit(arena);
                             stream_result_set = false;
                             http_failure_notice_shown = false;
+                            google_sign_in_required = false;
                             // The resend uses the credential the sign-in stored.
                             if (kind == .sign_in) credential_reload_pending = true;
                             // A subagent's request continues on the model the
@@ -10922,6 +10924,7 @@ fn processQueuedPromptLoop(
                                 stream_result.deinit(arena);
                                 stream_result_set = false;
                                 http_failure_notice_shown = false;
+                                google_sign_in_required = false;
                                 recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
                                 reset_stream_for_next_attempt = true;
                                 continue;

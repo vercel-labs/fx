@@ -946,6 +946,39 @@ tmuxTest(
   60_000,
 );
 
+test("fx login google announces provider switch when changing from gateway and stays silent when already google", async () => {
+  const home = createIsolatedTestHome("fx-google-login-switch-notice-");
+  cleanups.push(() => cleanupIsolatedTestHome(home));
+  const google = startFakeGoogleOAuth({ email: "ultra@example.com", sub: "sub-switch-1" });
+  cleanups.push(() => google.stop());
+
+  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ provider: "gateway" }) + "\n", {
+    mode: 0o600,
+  });
+
+  const first = spawnFxLoginGoogle({ HOME: home, ...google.env });
+  expect((await fetch(await first.urlPromise, { redirect: "follow" })).status).toBe(200);
+  const firstResult = await first.closePromise;
+  expect(firstResult.code).toBe(0);
+  expect(firstResult.stderr).toBe("");
+  expect(firstResult.stdout).toContain(
+    "Google AI Ultra plan connected (ultra@example.com).\n" +
+      "Requests follow the Gemini API Unpaid Services Terms: https://ai.google.dev/gemini-api/terms#unpaid-services\n" +
+      "New chats now use Google with gemini-4-hydrogen. To go back, run fx provider gateway.\n",
+  );
+
+  // Re-running while settings.provider is already google prints nothing extra.
+  const second = spawnFxLoginGoogle({ HOME: home, ...google.env });
+  expect((await fetch(await second.urlPromise, { redirect: "follow" })).status).toBe(200);
+  const secondResult = await second.closePromise;
+  expect(secondResult.code).toBe(0);
+  expect(secondResult.stderr).toBe("");
+  expect(secondResult.stdout).toContain("Google AI Ultra plan connected (ultra@example.com).\n");
+  expect(secondResult.stdout).not.toContain("New chats now use");
+  expect(secondResult.stdout).not.toContain("To go back, run fx provider");
+}, TIMEOUT);
+
 const notEntitledBody = {
   error: {
     message:

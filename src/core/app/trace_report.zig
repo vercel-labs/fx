@@ -155,8 +155,12 @@
 //!   `turns_evicted`. Then a `network_turn` per retained turn: `turn_id`,
 //!   `calls`, `errors`, `subagent_calls`, `total_ms`, `first_started_at`.
 //!   Then a `network_call` per retained call, oldest first: `at`, `model`,
-//!   `kind`, `source`, `error`, `status`, `duration_ms`, `response_bytes`,
-//!   `input_tokens`, `output_tokens`, `web_search_requests` (web search calls
+//!   `kind` (`gateway` for every model call, whatever its provider, or
+//!   `web_search` or `web_fetch_target`), `provider` (model calls only: the
+//!   provider the call went to, `gateway`, `codex`, `grok`, `google`, or a
+//!   custom connection's id), `source`, `error`, `status`, `duration_ms`,
+//!   `response_bytes`, `input_tokens`, `output_tokens`, `web_search_requests`
+//!   (web search calls
 //!   only), `stop_reason`, `provider_stop_reason`, `turn_id`, `step_id`, and
 //!   the masked `gateway_error`, `gateway_schema`, and `request_shape`. A
 //!   gateway call that got a provider result also has `generation_id` (the
@@ -590,6 +594,7 @@ fn validUtf8(arena: std.mem.Allocator, value: []const u8) ![]const u8 {
 }
 
 pub fn formatUtc(buf: []u8, ms: i64) ![]const u8 {
+    if (ms < 0 or ms > local_time.max_timestamp_ms) return error.TimestampOutOfRange;
     const secs: u64 = @intCast(@divFloor(ms, 1000));
     const ms_part: u64 = @intCast(@mod(ms, 1000));
     const epoch_secs: std.time.epoch.EpochSeconds = .{ .secs = secs };
@@ -1822,6 +1827,7 @@ fn writeNetworkCallFields(r: *Records, call: *const diagnostics.NetworkCall) !vo
     try r.time("at", call.started_at_ms);
     try r.text("model", call.model());
     try r.text("kind", @tagName(call.kind));
+    try r.optionalText("provider", call.providerName());
     try r.source(call.subagent_id);
     try r.optionalText("error", call.errorName());
     if (call.status != 0) try r.number("status", call.status);
@@ -3297,7 +3303,7 @@ pub fn writeFile(alloc: std.mem.Allocator, contents: []const u8) ![]u8 {
     const tmp_dir = io_mod.getenv("TMPDIR") orelse "/tmp";
     const trimmed = std.mem.trimEnd(u8, tmp_dir, "/");
     const now_ms = io_mod.milliTimestamp();
-    const now_secs: i64 = @max(@divFloor(now_ms, 1000), 0);
+    const now_secs: i64 = std.math.clamp(@divFloor(now_ms, 1000), 0, @divFloor(local_time.max_timestamp_ms, 1000));
     const epoch_secs: std.time.epoch.EpochSeconds = .{ .secs = @intCast(now_secs) };
     const day_seconds = epoch_secs.getDaySeconds();
     const year_day = epoch_secs.getEpochDay().calculateYearDay();
@@ -4100,6 +4106,13 @@ test "trace time to the minute reads as a UTC clock time" {
     var buf: [32]u8 = undefined;
     try std.testing.expectEqualStrings("2026-11-18 01:42 UTC", try formatUtcMinute(&buf, 1_794_966_120_000));
     try std.testing.expectEqualStrings("2023-11-14 22:13 UTC", try formatUtcMinute(&buf, 1_700_000_000_123));
+}
+
+test "formatUtc refuses a time outside 1970 to 9999 instead of panicking" {
+    var buf: [40]u8 = undefined;
+    try std.testing.expectError(error.TimestampOutOfRange, formatUtc(&buf, -1));
+    try std.testing.expectError(error.TimestampOutOfRange, formatUtc(&buf, std.math.maxInt(i64)));
+    try std.testing.expectEqualStrings("9999-12-31T23:59:59.999Z", try formatUtc(&buf, local_time.max_timestamp_ms));
 }
 
 test "trace last crash record shows a crash one hour old" {
@@ -6441,6 +6454,44 @@ test "trace network names the OS error behind a call that failed as Unexpected" 
     try std.testing.expectEqualStrings("os_error", try testString(newest, "kind"));
     try std.testing.expectEqualStrings("lookup", try testString(newest, "call"));
     try std.testing.expectEqualStrings("EINVAL", try testString(try trace.nth("problem", 1), "errno_name"));
+}
+
+test "trace network calls name their provider and keep the gateway kind" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+
+    var google: diagnostics.NetworkCall = .{ .started_at_ms = 1_000, .status = 403 };
+    google.setModel("gemini-4-hydrogen");
+    google.setProvider("google");
+    diagnostics.recordNetworkCall(google);
+    var gateway: diagnostics.NetworkCall = .{ .started_at_ms = 2_000, .status = 200 };
+    gateway.setModel("zai/glm-5.2-fast");
+    gateway.setProvider("gateway");
+    diagnostics.recordNetworkCall(gateway);
+    var search: diagnostics.NetworkCall = .{ .kind = .web_search, .started_at_ms = 3_000, .status = 200 };
+    search.setModel("gateway/native-search-worker");
+    diagnostics.recordNetworkCall(search);
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeNetwork(&w.records);
+    try writeNetworkProblems(&w.records);
+    var trace = try w.trace();
+    defer trace.deinit();
+
+    const first = try trace.nth("network_call", 0);
+    try std.testing.expectEqualStrings("gateway", try testString(first, "kind"));
+    try std.testing.expectEqualStrings("google", try testString(first, "provider"));
+    const second = try trace.nth("network_call", 1);
+    try std.testing.expectEqualStrings("gateway", try testString(second, "kind"));
+    try std.testing.expectEqualStrings("gateway", try testString(second, "provider"));
+    const third = try trace.nth("network_call", 2);
+    try std.testing.expectEqualStrings("web_search", try testString(third, "kind"));
+    try expectAbsent(third, "provider");
+    // The kept failure and its problem carry the same field.
+    try std.testing.expectEqualStrings("google", try testString(try trace.one("failed_network_call"), "provider"));
+    const problem_call = try testObject(try trace.one("problem"), "call");
+    try std.testing.expectEqualStrings("google", try testString(problem_call, "provider"));
 }
 
 test "trace network keeps a failed call after later calls fill the window" {
