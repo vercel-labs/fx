@@ -195,7 +195,10 @@ pub const WaitCardKey = union(enum) {
 pub fn waitCardKey(byte: u8, action: ?question_prompt.Action) WaitCardKey {
     if (action) |typed| switch (typed) {
         .cancel => return .cancel,
-        .submit => return .run,
+        // The decoder reads Ctrl+J (raw and Kitty) as a question's submit,
+        // but only Enter runs the card's choice: Ctrl+J is an edit, so it
+        // passes through to be dropped with the other composer edits.
+        .submit => return if (byte == '\n') .pass_through else .run,
         .select_ordinal => |index| return .{ .choose = index },
         else => {},
     };
@@ -3887,6 +3890,9 @@ test "wait card: digits choose, Enter runs, Esc and Ctrl+C cancel, Ctrl+V is ign
         else => return error.TestUnexpectedResult,
     }
     try std.testing.expectEqual(std.meta.Tag(Key).run, std.meta.activeTag(waitCardKey('\r', question.submit)));
+    // The decoder reads Ctrl+J (raw and Kitty) as a question's submit too, but
+    // only Enter runs the card's choice; Ctrl+J goes where every other edit goes.
+    try std.testing.expectEqual(std.meta.Tag(Key).pass_through, std.meta.activeTag(waitCardKey('\n', question.submit)));
     // Ctrl+C is `.cancel` for the card exactly as it is for a question prompt
     // and the out-of-credits picker: the decoder maps byte 3 to it
     // (`src/ui/input/runtime.zig:141`), so the card changes no meaning.
@@ -4511,6 +4517,7 @@ const RoutingFakeApp = struct {
     } = .{},
     workspace_access: app_workspace_runtime.Access = .{},
     clipboard_image_reads: usize = 0,
+    wait_card_answers: usize = 0,
     /// Where an attached image's snapshot goes; null rejects every image.
     image_snapshot_dir: ?[]const u8 = null,
     clipboard_text: ?[]const u8 = null,
@@ -4530,6 +4537,14 @@ const RoutingFakeApp = struct {
         if (self.clipboard_text_error) |err| return err;
         const text = self.clipboard_text orelse return null;
         return try alloc.dupe(u8, text);
+    }
+
+    /// Counts the card's answers and takes the card away, as the app does.
+    pub fn answerWaitCard(self: *RoutingFakeApp, choice: wait_card.Choice) !bool {
+        _ = choice;
+        self.wait_card_answers += 1;
+        self.main_agent.wait_card_prompt.clear();
+        return true;
     }
 
     fn init(alloc: std.mem.Allocator) !RoutingFakeApp {
@@ -11861,8 +11876,18 @@ test "app_input_runtime keys behind a wait card move no hidden picker, close no 
         try std.testing.expectEqualStrings("ab", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 1), app.auth.pickerView().selectedIndex());
         try std.testing.expect(app.auth.pickerView().active);
+        // Ctrl+J is no Enter: the card keeps its question.
         try std.testing.expect(app.agent().wait_card_prompt.isActive());
+        try std.testing.expectEqual(@as(usize, 0), app.wait_card_answers);
     }
+
+    // Enter still answers the card with its highlighted choice.
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.agent().wait_card_prompt.active = true;
+    try feedRoutingBytes(&app, "\r");
+    try std.testing.expectEqual(@as(usize, 1), app.wait_card_answers);
+    try std.testing.expect(!app.agent().wait_card_prompt.isActive());
 }
 
 test "app_input_runtime a paste behind a wait card is dropped, and a sign-in code still pastes" {
