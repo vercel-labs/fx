@@ -910,6 +910,15 @@ test "a pre tool use hook's updated input nested past the stringify limit is an 
 
     try std.testing.expectEqual(answer.FailureKind.invalid_output, failure.kind);
     try std.testing.expectEqualStrings("updatedInput nests too deeply", failure.detail);
+
+    // The object adds one level: 255 arrays in it nest 256 levels, the most
+    // Stringify takes, and 256 arrays nest one more.
+    const at_limit = try arena.print("{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, 255)});
+    const kept = try answerOf(try readOutput(arena, .pre_tool_use, .proceed, .{ .code = 0, .stdout = at_limit, .stderr = "" }));
+    try std.testing.expect(kept.updated_input != null);
+    const past_limit = try arena.print("{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, 256)});
+    const refused = try failureOf(try readOutput(arena, .pre_tool_use, .proceed, .{ .code = 0, .stdout = past_limit, .stderr = "" }));
+    try std.testing.expectEqualStrings("updatedInput nests too deeply", refused.detail);
 }
 
 test "a post tool use hook's updated output nested past the stringify limit is an invalid output" {
@@ -926,6 +935,13 @@ test "a post tool use hook's updated output nested past the stringify limit is a
 
     try std.testing.expectEqual(answer.FailureKind.invalid_output, failure.kind);
     try std.testing.expectEqualStrings("updatedToolOutput nests too deeply", failure.detail);
+
+    const at_limit = try arena.print("{{\"hookSpecificOutput\":{{\"updatedToolOutput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, 255)});
+    const kept = try answerOf(try readOutput(arena, .post_tool_use, .proceed, .{ .code = 0, .stdout = at_limit, .stderr = "" }));
+    try std.testing.expect(kept.updated_output != null);
+    const past_limit = try arena.print("{{\"hookSpecificOutput\":{{\"updatedToolOutput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, 256)});
+    const refused = try failureOf(try readOutput(arena, .post_tool_use, .proceed, .{ .code = 0, .stdout = past_limit, .stderr = "" }));
+    try std.testing.expectEqualStrings("updatedToolOutput nests too deeply", refused.detail);
 }
 
 test "a prompt submit hook may replace the prompt" {
