@@ -1932,7 +1932,7 @@ pub fn Runtime(comptime App: type) type {
                 return false;
             }
 
-            app.model_cache.adoptOwnedCatalog(access, &catalog, task.input.catalog_provider.shows_display_names);
+            app.model_cache.adoptOwnedCatalog(access, &catalog, task.input.catalog_provider.shows_display_names, task.input.catalog_provider.provider_id);
             try adoptProviderSwitch(app, agent, target, owned_model);
             if (credential) |*value| _ = app.auth.adoptCredential(app.alloc, value);
 
@@ -5046,6 +5046,7 @@ test "gemini API key save switches to Google and persists preference despite dam
                 _: credentials.CatalogAccess,
                 catalog: *std.ArrayList(model_catalog.ModelCatalogEntry),
                 _: bool,
+                _: model_provider.ProviderId,
             ) void {
                 model_catalog.freeModelCatalog(self.alloc, catalog);
                 catalog.* = .empty;
