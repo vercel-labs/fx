@@ -10,8 +10,13 @@ export type Refusal = { exit: number | null; output: string };
 export function loggingStub(root: string): { bin: string; started: string } {
   const started = join(root, "started.log");
   const bin = join(root, "fx");
-  writeFileSync(bin, `#!/bin/sh\necho started >> '${started}'\n`, { mode: 0o755 });
+  writeFileSync(bin, `#!/bin/sh\necho started >> ${shellQuote(started)}\n`, { mode: 0o755 });
   return { bin, started };
+}
+
+/// Quotes a path for sh, as shellQuote in context.ts does. This file keeps its own copy, because importing context.ts makes a temp folder.
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 /// Runs `bun driver args` with its output in `log`, so no pipe can hold the
