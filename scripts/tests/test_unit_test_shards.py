@@ -24,6 +24,19 @@ def fake_src(root: pathlib.Path, files: dict[str, int]) -> pathlib.Path:
     return src
 
 
+def unit_cache_keys(workflow: str) -> list[str]:
+    """Every literal ci-unit-* Zig cache key in `workflow`, quoted or not, with
+    or without a trailing comment; keys built from an expression are left out."""
+    keys = []
+    for value in re.findall(r"(?m)^\s+cache-key:[ \t]*(.+?)[ \t]*$", workflow):
+        value = re.sub(r"[ \t]+#.*$", "", value).strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if value.startswith("ci-unit-") and "${{" not in value:
+            keys.append(value)
+    return keys
+
+
 def selecting_shards(filters_by_shard: list[list[str]], namespace: str) -> list[int]:
     name = shards.test_name_prefix(namespace) + "a description"
     return [i for i, filters in enumerate(filters_by_shard) if any(f in name for f in filters)]
@@ -214,18 +227,20 @@ class UnitTestShardTests(unittest.TestCase):
         count = int(re.search(r"UNIT_SHARD_COUNT: (\d+)", ci).group(1))
         saved = {f"ci-unit-ReleaseSafe-{i}" for i in range(count)}
         for workflow in sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")):
-            text = workflow.read_text(encoding="utf-8")
-            for key in re.findall(r"(?m)^\s+cache-key: (ci-unit-\S*)$", text):
-                if "${{" in key:
-                    continue
+            for key in unit_cache_keys(workflow.read_text(encoding="utf-8")):
                 with self.subTest(workflow=workflow.name, key=key):
                     self.assertIn(key, saved)
+        # Quotes or a trailing comment must not hide a key.
+        for written in ('"ci-unit-ReleaseSafe"', "'ci-unit-ReleaseSafe'", "ci-unit-ReleaseSafe  # old"):
+            with self.subTest(written=written):
+                self.assertEqual(["ci-unit-ReleaseSafe"], unit_cache_keys(f"        with:\n          cache-key: {written}\n"))
+        self.assertEqual([], unit_cache_keys("          cache-key: ci-unit-ReleaseSafe-${{ matrix.shard }}\n"))
         live = ci[ci.index("\n  e2e_acp_live:\n") :]
         live = live[: live.index("zig build")]
         self.assertIn("cache-key: ci-build-ReleaseSafe\n", live)
 
     def test_bad_arguments_are_a_usage_error(self) -> None:
-        for args in (["filters", "0", "0"], ["filters", "abc", "3"], ["filters", "3", "3"], ["check", "0"], ["check", "x"]):
+        for args in (["filters", "0", "0"], ["filters", "abc", "3"], ["filters", "3", "3"], ["filters", "-1", "3"], ["check", "0"], ["check", "x"]):
             with self.subTest(args):
                 result = subprocess.run(
                     [sys.executable, "-m", "scripts.unit_test_shards", *args],

@@ -218,14 +218,27 @@ def imports_problems(src: pathlib.Path = SRC, files: dict[str, int] | None = Non
     return found
 
 
+def usage_error(argv: list[str]) -> str | None:
+    """Why the shard index or count in `argv` is not usable, if it is not."""
+    numbers = argv[2:]
+    if not all(re.fullmatch(r"-?[0-9]+", value) for value in numbers):
+        return f"the shard index and count must be whole numbers, not {' '.join(numbers)}"
+    count = int(numbers[-1])
+    if count < 1:
+        return "the shard count must be at least 1"
+    if len(numbers) == 2 and not 0 <= int(numbers[0]) < count:
+        return f"the shard index must be from 0 to {count - 1}"
+    return None
+
+
 def main(argv: list[str]) -> int:
-    try:
-        return run(argv)
-    except ValueError as error:
-        # A shard index or count that is not a number, or out of range.
-        print(f"error: {error}", file=sys.stderr)
-        print(__doc__, file=sys.stderr)
-        return 2
+    if (len(argv) == 4 and argv[1] == "filters") or (len(argv) == 3 and argv[1] == "check"):
+        problem = usage_error(argv)
+        if problem is not None:
+            print(f"error: {problem}", file=sys.stderr)
+            print(__doc__, file=sys.stderr)
+            return 2
+    return run(argv)
 
 
 def run(argv: list[str]) -> int:
