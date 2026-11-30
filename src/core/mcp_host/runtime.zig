@@ -310,6 +310,8 @@ pub const Error = Allocator.Error || error{
     Stopped,
     /// The caller's cancel flag ended the request.
     Cancelled,
+    /// The terminal the question was asked on hung up.
+    TerminalHungUp,
     /// The engine refused the request; the trace says why.
     Failed,
     /// The saved sign-ins can't be read, damaged or saved by a newer fx, so a
@@ -1212,9 +1214,14 @@ pub const Runtime = struct {
         var cancel_req: Request = .{ .kind = .{ .cancel = req }, .alloc = r.gpa };
         var cancel_tried = false;
         var cancel_sent = false;
+        var hung_up = false;
         while (!req.done.isSet()) {
             req.done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
-            if (req.asker) |asker| r.askWaiting(req, asker);
+            if (req.asker) |asker| {
+                r.askWaiting(req, asker) catch {
+                    hung_up = true;
+                };
+            }
             if (req.progress) |sink| r.reportProgress(req, sink);
             if (!cancel_tried) if (cancel) |flag| if (flag.load(.acquire)) {
                 cancel_tried = true;
@@ -1225,6 +1232,7 @@ pub const Runtime = struct {
         if (cancel_sent) cancel_req.done.waitUncancelable(io);
         // A note that came with the end is shown too, and freed.
         if (req.progress) |sink| r.reportProgress(req, sink);
+        if (hung_up) return error.TerminalHungUp;
     }
 
     /// On the caller's thread: passes the latest note the owner left, if
@@ -1244,7 +1252,9 @@ pub const Runtime = struct {
     /// On the caller's thread: asks the question the owner left, if any, and
     /// posts the answer back. The call may end meanwhile; the answer is then
     /// dropped.
-    fn askWaiting(r: *Runtime, req: *Request, asker: Asker) void {
+    /// A hang-up still gets the null answer the server expects, and then the
+    /// caller learns of it, so the question ends the call instead of declining it.
+    fn askWaiting(r: *Runtime, req: *Request, asker: Asker) error{TerminalHungUp}!void {
         r.mutex.lockUncancelable(r.io);
         var pending = req.question orelse {
             r.mutex.unlock(r.io);
@@ -1254,6 +1264,7 @@ pub const Runtime = struct {
         r.mutex.unlock(r.io);
         var scratch: std.heap.ArenaAllocator = .init(r.gpa);
         defer scratch.deinit();
+        var hung_up = false;
         const answer = asker.ask(asker.context, scratch.allocator(), .{
             .server = pending.name,
             .input_requests_json = pending.json,
@@ -1265,12 +1276,14 @@ pub const Runtime = struct {
             .url_wait = if (pending.reply == .url_wait) &req.url_signal else null,
         }) catch |err| answer: {
             debug_trace.logf("mcp", "MCP question not answered server={s} err={s}", .{ pending.name, @errorName(err) });
+            if (err == error.TerminalHungUp) hung_up = true;
             break :answer null;
         };
         const reply = r.gpa.create(Request) catch return pending.deinit(r.gpa);
         reply.* = .{ .kind = .{ .answer = .{ .pending = pending, .json = null } }, .alloc = r.gpa, .owned = true };
         if (answer) |text| reply.kind.answer.json = r.gpa.dupe(u8, text) catch null;
         r.post(reply) catch r.finish(reply, .ok);
+        if (hung_up) return error.TerminalHungUp;
     }
 
     fn post(r: *Runtime, req: *Request) Error!void {
