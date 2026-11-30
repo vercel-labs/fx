@@ -2742,6 +2742,7 @@ describe("outbound proxy", () => {
       expect(proxy.seen.heads.length > 0).toBe(true);
     } finally { proxy.close(); model.close(); f.close(); }
   }, 60000);
+});
 
 // A custom connection's reply can name a model other than the one requested.
 // fx notices it once per session, and JSON and the saved session name the
