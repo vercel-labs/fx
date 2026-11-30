@@ -154,8 +154,8 @@ pub fn complete(alloc: Allocator, request: Request) Error!Outcome {
         };
     };
     defer streamed.deinit(alloc);
-    if (request.model_calls) |sink| sink.record(model_call_record.ofResult(
-        sink.provider,
+    if (request.model_calls) |sink| sink.record(model_call_record.ofSinkResult(
+        sink,
         request.model,
         callPurpose(request.purpose),
         started_ms,
@@ -328,8 +328,9 @@ pub const CompactorCaller = struct {
         };
     }
 
-    /// Every route's stream says which of its replies bind their reasoning:
-    /// fx's own summary over it keeps none of them raw.
+    /// Every route's stream says which replies bind their reasoning, for any
+    /// model whose replies a session on it may hold: fx's own summary over it
+    /// keeps none of them raw.
     fn bindsReasoning(context: *anyopaque, model: []const u8) bool {
         const self: *CompactorCaller = @ptrCast(@alignCast(context));
         return self.stream_provider.bindsReasoning(model);
@@ -457,7 +458,7 @@ pub const CompactorCaller = struct {
             };
         };
         defer streamed.deinit(alloc);
-        if (self.model_calls) |sink| sink.record(model_call_record.ofResult(sink.provider, self.model, .compaction, started_ms, io_mod.milliTimestamp(), &streamed, call.cancel_flag.load(.seq_cst)));
+        if (self.model_calls) |sink| sink.record(model_call_record.ofSinkResult(sink, self.model, .compaction, started_ms, io_mod.milliTimestamp(), &streamed, call.cancel_flag.load(.seq_cst)));
         if (call.cancel_flag.load(.seq_cst)) return error.Cancelled;
         const completion = switch (streamed) {
             .failed => |failure| {

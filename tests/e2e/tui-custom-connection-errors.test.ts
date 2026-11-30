@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createConfiguredProviderFixture as fixture, neverAnswers } from "./fixtures/chat-completions";
+import { completion, createConfiguredProviderFixture as fixture, neverAnswers } from "./fixtures/chat-completions";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { TmuxSession, tmuxAvailable } from "./tmux-helpers";
 
@@ -150,4 +150,60 @@ describe("TUI custom connection errors", () => {
       f.close();
     }
   }, 50000);
+});
+
+// A custom connection's reply can name another model. The TUI shows the
+// notice once per session, under its own topic. The notice is a reply's
+// finding, not a settings error, so it is covered here with the other
+// custom-connection TUI checks.
+describe("TUI custom connection served model", () => {
+  const notice = `requested model "local-model", but the server answered with "served-model-AAA"`;
+
+  test.skipIf(!tmuxAvailable())("a reply naming another model shows the notice once, under the served model topic", async () => {
+    let calls = 0;
+    const f = fixture(() => completion("served-model-AAA", `reply ${++calls}`));
+    let tui: TmuxSession | null = null;
+    try {
+      tui = await TmuxSession.create({ cwd: f.workspace, env: f.env, width: 200, height: 40 });
+      await tui.waitForComposer(15000);
+      await tui.sendText("hello");
+      await tui.sendKeys("Enter");
+      await tui.waitForReplyAndTurnEnd("reply 1", 20000);
+      const first = await tui.captureFullScrollback();
+      expect(first.split("\n").find(line => line.includes(notice))).toContain("served model");
+
+      await tui.sendText("again");
+      await tui.sendKeys("Enter");
+      await tui.waitForReplyAndTurnEnd("reply 2", 20000);
+      const second = await tui.captureFullScrollback();
+      expect(second.split(notice).length - 1).toBe(1);
+      expect(f.requests).toHaveLength(2);
+    } finally {
+      await tui?.kill();
+      f.close();
+    }
+  }, 60000);
+
+  // The session's saved model calls already showed the notice.
+  test.skipIf(!tmuxAvailable())("a resumed session does not show the notice again", async () => {
+    let calls = 0;
+    const f = fixture(() => completion("served-model-AAA", `reply ${++calls}`));
+    let tui: TmuxSession | null = null;
+    try {
+      const first = await runFx(["ask", "--json", "first turn"], { cwd: f.workspace, env: f.env, timeoutMs: 15000 });
+      if (first.code !== 0) throw new Error(first.stdout + first.stderr);
+      expect(first.stderr.split(notice).length - 1).toBe(1);
+      const session = JSON.parse(first.stdout).session_id;
+      tui = await TmuxSession.create({ cmd: `${FX_BIN} --resume ${session}`, cwd: f.workspace, env: f.env, width: 200, height: 40 });
+      await tui.waitForComposer(15000);
+      await tui.sendText("again");
+      await tui.sendKeys("Enter");
+      await tui.waitForReplyAndTurnEnd("reply 2", 20000);
+      expect(await tui.captureFullScrollback()).not.toContain(notice);
+      expect(f.requests).toHaveLength(2);
+    } finally {
+      await tui?.kill();
+      f.close();
+    }
+  }, 60000);
 });

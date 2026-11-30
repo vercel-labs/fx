@@ -1,6 +1,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const io_mod = @import("../../core/shared/io.zig");
+const child_wait = @import("../../core/shared/child_wait.zig");
 const types = @import("../../core/shared/types.zig");
 
 /// Bounded re-poll delay when `EIO` surfaces before `POLLHUP`/`POLLNVAL`.
@@ -147,6 +148,34 @@ fn foreignForeground(fd: std.posix.fd_t) bool {
 /// `POLLHUP`/`POLLERR`/`POLLNVAL` (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
 pub fn terminalInputGone(fd: std.posix.fd_t) bool {
     return goneCheck(fd, false);
+}
+
+/// Fails with `NotATerminal` when `in_fd` or `out_fd` is not a terminal, so
+/// the caller can fall back, or with `TerminalHungUp` when either was one
+/// that hung up, so the run ends quietly (`tests/tla/cli_hangup/CliHangup.tla`
+/// `GoneIsQuiet`). A hang-up on either descriptor wins. Linux reports a pty
+/// whose other side closed as not a terminal; other systems still call it a
+/// terminal, and their poll reports devices such as `/dev/zero` gone, so only
+/// Linux probes. A live terminal is never probed, so it never waits.
+pub fn requireTerminals(in_fd: std.posix.fd_t, out_fd: std.posix.fd_t) error{ NotATerminal, TerminalHungUp }!void {
+    const in_is_terminal = fdIsTerminal(in_fd);
+    const out_is_terminal = fdIsTerminal(out_fd);
+    if (in_is_terminal and out_is_terminal) return;
+    if (comptime builtin.target.os.tag == .linux) {
+        if (!in_is_terminal and terminalInputGone(in_fd)) return error.TerminalHungUp;
+        if (!out_is_terminal and terminalInputGone(out_fd)) return error.TerminalHungUp;
+    }
+    return error.NotATerminal;
+}
+
+/// Sets the attributes of terminal `fd`, and reports a terminal that hung up
+/// between reading and setting them as `TerminalHungUp` instead of the errno's
+/// own error (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+pub fn tcsetattrOrHangUp(fd: std.posix.fd_t, action: std.posix.TCSA, term: std.posix.termios) !void {
+    io_mod.tcsetattr(fd, action, term) catch |err| {
+        if (terminalInputGone(fd)) return error.TerminalHungUp;
+        return err;
+    };
 }
 
 /// Whether a line read on `fd` failed because the terminal hung up. A
@@ -610,6 +639,53 @@ test "terminalInputGone is false for /dev/zero, a character device that is not a
     try std.testing.expect(!terminalInputGone(zero_file.handle));
 }
 
+test "requireTerminals calls pipes and character devices that are not terminals not a terminal" {
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer _ = std.c.close(pipe[0]);
+    defer _ = std.c.close(pipe[1]);
+    try std.testing.expectError(error.NotATerminal, requireTerminals(pipe[0], pipe[1]));
+
+    const zero = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/zero", .{ .mode = .read_write });
+    defer zero.close(io_mod.getIo());
+    try std.testing.expectError(error.NotATerminal, requireTerminals(zero.handle, zero.handle));
+}
+
+test "requireTerminals calls a hung-up pty on either side a hang-up, never not a terminal" {
+    const shell_runtime = @import("../shell_runtime.zig");
+    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+
+    const null_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/null", .{ .mode = .read_write });
+    defer null_file.close(io_mod.getIo());
+    const pty = try shell_runtime.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    try requireTerminals(pty.slave, pty.slave);
+    _ = std.c.close(pty.master);
+    // Linux no longer counts the slave as a terminal once the master closes;
+    // macOS still does. Either way it must not read as "not a terminal",
+    // which would let a command start work on a terminal that is gone, even
+    // when the other side is /dev/null.
+    inline for (.{ .{ pty.slave, pty.slave }, .{ null_file.handle, pty.slave }, .{ pty.slave, null_file.handle } }) |fds| {
+        requireTerminals(fds[0], fds[1]) catch |err| {
+            if (comptime builtin.target.os.tag == .linux) {
+                try std.testing.expectEqual(error.TerminalHungUp, err);
+            } else if (fds[0] == pty.slave and fds[1] == pty.slave) {
+                try std.testing.expectEqual(error.TerminalHungUp, err);
+            }
+        };
+    }
+}
+
+test "tcsetattrOrHangUp reports a pty that hung up after its attributes were read as a hang-up" {
+    const shell_runtime = @import("../shell_runtime.zig");
+    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try shell_runtime.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    const original = try io_mod.tcgetattr(pty.slave);
+    _ = std.c.close(pty.master);
+    tcsetattrOrHangUp(pty.slave, .FLUSH, original) catch |err| try std.testing.expectEqual(error.TerminalHungUp, err);
+}
+
 test "terminalInputGone is false for /dev/null, which macOS poll reports as POLLNVAL" {
     const null_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/null", .{});
     defer null_file.close(io_mod.getIo());
@@ -692,8 +768,7 @@ test "terminalGone returns true when a foreign foreground group owns the termina
             std.c._exit(0);
         }
         _ = std.c.close(res_pipe[1]);
-        var st: c_int = 0;
-        _ = std.c.waitpid(p2, &st, 0);
+        child_wait.reapBlocking(p2);
         var wait_done: [1]u8 = undefined;
         while (true) {
             const r = std.c.read(done_pipe[0], &wait_done, 1);
@@ -721,8 +796,7 @@ test "terminalGone returns true when a foreign foreground group owns the termina
     }
     _ = std.c.close(res_pipe[0]);
     _ = std.c.close(done_pipe[1]);
-    var st: c_int = 0;
-    _ = std.c.waitpid(p1, &st, 0);
+    child_wait.reapBlocking(p1);
 
     try std.testing.expectEqualStrings("OK", msg_buf[0..msg_len]);
 }

@@ -12,9 +12,10 @@ src/unit_test_files.zig imports every file with named tests, and src/main.zig
 imports it from an unnamed test, which every shard keeps. CI writes that file
 with `imports` before each shard builds, so a new test file needs no update to
 the copy in git; the full `zig build test` reaches every file without it.
-`check` fails only when the copy names a file that is gone, which breaks every
-test build. Files whose tests run in another build are listed in
-OUTSIDE_FX_TESTS.
+`check` fails when the copy names a file that is gone, which breaks every
+test build, or a file without named tests, or imports anything outside its
+list, since the module boundary checks skip this file. Files whose tests run
+in another build are listed in OUTSIDE_FX_TESTS.
 
 The script groups the test files by folder, gives each group the filter of its
 path, and keeps groups whose filters can match each other's test names in the
@@ -189,20 +190,64 @@ def imports_text(files: dict[str, int]) -> str:
 _IMPORT_LINE = re.compile(r'^    _ = @import\("([^"]+)"\);$', re.MULTILINE)
 
 
-def imports_problems(src: pathlib.Path = SRC) -> list[str]:
-    """Lists every file src/unit_test_files.zig names that is gone."""
+# The @import builtin itself: Zig allows space, a line break, or a line
+# comment between it and its bracket.
+_ANY_IMPORT = re.compile(r'@import(?![A-Za-z0-9_])')
+# The only lines imports_text writes: its header, blank lines, the test
+# block, and the list lines.
+_ALLOWED_LINE = re.compile(r'^(?://!.*|test \{|\}|    _ = @import\("[^"]+"\);)?$')
+
+
+def imports_problems(src: pathlib.Path = SRC, files: dict[str, int] | None = None) -> list[str]:
+    """Lists what is wrong with src/unit_test_files.zig: an import that is not
+    one of its list lines, or a listed file that is gone or has no named tests.
+    The module boundary checks skip this file, so it may import only files
+    with tests of their own. `files` is `test_files(src)` when the caller has
+    it already."""
     path = src / IMPORTS_FILE
     if not path.is_file():
         return [f"src/{IMPORTS_FILE} is missing"]
+    text = path.read_text(encoding="utf-8")
     fix = f"run python3 -m scripts.unit_test_shards imports > src/{IMPORTS_FILE}"
-    return [
-        f"src/{IMPORTS_FILE} imports src/{name}, which is gone: {fix}"
-        for name in _IMPORT_LINE.findall(path.read_text(encoding="utf-8"))
-        if not (src / name).is_file()
-    ]
+    listed = _IMPORT_LINE.findall(text)
+    found = []
+    bad_lines = [number for number, line in enumerate(text.splitlines(), 1) if not _ALLOWED_LINE.match(line)]
+    if bad_lines or len(_ANY_IMPORT.findall(text)) != len(listed):
+        where = f" (line {bad_lines[0]})" if bad_lines else ""
+        found.append(f"src/{IMPORTS_FILE} has an import or a line outside its list{where}: {fix}")
+    test_paths = {f"{namespace}.zig" for namespace in (test_files(src) if files is None else files)}
+    for name in listed:
+        if not (src / name).is_file():
+            found.append(f"src/{IMPORTS_FILE} imports src/{name}, which is gone: {fix}")
+        elif name not in test_paths:
+            found.append(f"src/{IMPORTS_FILE} imports src/{name}, which has no named tests: {fix}")
+    return found
+
+
+def usage_error(argv: list[str]) -> str | None:
+    """Why the shard index or count in `argv` is not usable, if it is not."""
+    numbers = argv[2:]
+    if not all(re.fullmatch(r"-?[0-9]+", value) for value in numbers):
+        return f"the shard index and count must be whole numbers, not {' '.join(numbers)}"
+    count = int(numbers[-1])
+    if count < 1:
+        return "the shard count must be at least 1"
+    if len(numbers) == 2 and not 0 <= int(numbers[0]) < count:
+        return f"the shard index must be from 0 to {count - 1}"
+    return None
 
 
 def main(argv: list[str]) -> int:
+    if (len(argv) == 4 and argv[1] == "filters") or (len(argv) == 3 and argv[1] == "check"):
+        problem = usage_error(argv)
+        if problem is not None:
+            print(f"error: {problem}", file=sys.stderr)
+            print(__doc__, file=sys.stderr)
+            return 2
+    return run(argv)
+
+
+def run(argv: list[str]) -> int:
     if len(argv) == 4 and argv[1] == "filters":
         for value in filters(test_files(), int(argv[2]), int(argv[3])):
             print(f"-Dtest-filter={value}")
@@ -210,7 +255,7 @@ def main(argv: list[str]) -> int:
     if len(argv) == 3 and argv[1] == "check":
         names = test_names()
         files = {namespace: len(found) for namespace, found in names.items()}
-        found = imports_problems() + problems(files, int(argv[2]), names)
+        found = imports_problems(SRC, files) + problems(files, int(argv[2]), names)
         for line in found:
             print(line, file=sys.stderr)
         return 1 if found else 0

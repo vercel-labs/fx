@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -107,7 +108,12 @@ def need_step_script() -> str:
         if line and not line.startswith(" " * 10):
             break
         script.append(line[10:])
-    return "\n".join(script) + "\n"
+    # The tests run the step in a throwaway repository, so it gets the
+    # script that names the diff base by its path in this checkout.
+    text = "\n".join(script) + "\n"
+    if "scripts/ci-diff-base.sh" not in text:
+        raise AssertionError("the need step no longer calls scripts/ci-diff-base.sh")
+    return text.replace("scripts/ci-diff-base.sh", shlex.quote(str(REPO_ROOT / "scripts" / "ci-diff-base.sh")))
 
 
 def sets_fetch_depth_2(checkout: str) -> bool:
@@ -164,6 +170,18 @@ def git(repo: pathlib.Path, *args: str) -> None:
     """Runs git in `repo` with the empty home its test made next to it."""
     home = repo.parent / "home"
     subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, env=isolated_env(home))
+
+
+class NeedStepScriptTests(unittest.TestCase):
+    def test_the_script_path_survives_a_checkout_path_with_a_space(self) -> None:
+        global REPO_ROOT
+        saved = REPO_ROOT
+        REPO_ROOT = pathlib.Path("/tmp/a checkout/fx")
+        try:
+            script = need_step_script()
+        finally:
+            REPO_ROOT = saved
+        self.assertIn("base=\"$('/tmp/a checkout/fx/scripts/ci-diff-base.sh')\"", script)
 
 
 class ShellBenchmarkFilterTests(unittest.TestCase):
@@ -243,6 +261,7 @@ class ShellBenchmarkFilterTests(unittest.TestCase):
             "src/core/mcp_host/mcp_call_wire.zig",
             "benchmarks/shell_command_overhead.py",
             ".github/workflows/bench.yml",
+            "scripts/ci-diff-base.sh",
             "build.zig",
             "build.zig.zon",
         ):
@@ -281,9 +300,13 @@ class ShellBenchmarkFilterTests(unittest.TestCase):
             with self.subTest(name):
                 self.assert_decision(self.write(f"src/tools/shell/{name}"), run=True)
 
-    def test_a_merge_queue_run_decides_like_its_pull_request(self) -> None:
-        self.assert_decision(self.write("docs/guide.md"), run=False, event="merge_group")
-        self.assert_decision(self.write("src/tools/shell/shell.zig"), run=True, event="merge_group")
+    def test_a_merge_queue_run_without_its_event_fails_the_step(self) -> None:
+        # A queue run diffs against the queue's base from the event, which
+        # scripts/tests/test_merge_group_base.py checks; without it the step
+        # must fail, not decide from the commit's first parent.
+        code, output, _ = self.decide(self.write("src/tools/shell/shell.zig"), event="merge_group")
+        self.assertNotEqual(0, code)
+        self.assertEqual("", output)
 
     def test_events_other_than_pull_request_always_run(self) -> None:
         for event in ("push", "schedule", "workflow_dispatch"):

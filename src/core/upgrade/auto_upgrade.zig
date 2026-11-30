@@ -1,6 +1,7 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const net_proxy = @import("../shared/net_proxy.zig");
 const helpers = @import("upgrade_helpers.zig");
 const update_target = @import("update_target.zig");
 
@@ -151,6 +152,13 @@ pub const AutoUpgrade = struct {
     /// Main loop only. Ctrl+G accepted the upgrade while turns ran
     /// (`app_upgrade_runtime` `collectUpgradeFacts`).
     restart: RestartWait = .none,
+    /// Main loop only. A prompt sent while `restart` is `.releasing` was told
+    /// it waits for the restart, so another Enter does not say it again
+    /// (`app_upgrade_runtime` `writeHeldPromptNotice`).
+    held_prompt_noted: bool = false,
+    /// Main loop only. Ctrl+G pressed while `restart` is `.releasing` was told
+    /// the restart is under way, so another press does not say it again.
+    releasing_noted: bool = false,
     /// Main loop only. Timestamp of the last key press routed to the app.
     last_user_input_ms: ?i64 = null,
     /// Main loop only. Timestamp when `state` was first observed as `.ready`.
@@ -395,7 +403,7 @@ pub const AutoUpgrade = struct {
         target: update_target.Target,
         cdn_base: []const u8,
     ) InstallError!void {
-        var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+        var client = net_proxy.newClient(alloc);
         defer client.deinit();
 
         const tmp_base: []const u8 = io_mod.getenv("TMPDIR") orelse "/tmp";

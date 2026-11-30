@@ -158,7 +158,7 @@ pub const VisionResult = struct {
 pub fn build_provider_response_schema(
     alloc: Allocator,
     image_count: usize,
-) ![]u8 {
+) (Allocator.Error || error{InvalidVisionResponseImageCount})![]u8 {
     if (image_count == 0 or image_count > max_provider_images_per_batch) {
         return error.InvalidVisionResponseImageCount;
     }
@@ -210,7 +210,9 @@ pub fn build_provider_response_schema(
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try std.json.Stringify.value(schema, .{}, &out.writer);
+    std.json.Stringify.value(schema, .{}, &out.writer) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
     return out.toOwnedSlice();
 }
 
@@ -393,33 +395,42 @@ pub fn merge_vision_results(
 pub fn stringify_vision_result(
     alloc: Allocator,
     result: VisionResult,
-) (Allocator.Error || VisionResultError || std.Io.Writer.Error)![]u8 {
+) (Allocator.Error || VisionResultError)![]u8 {
     try validate_vision_result(result);
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try out.writer.writeAll("{\"images\":[");
+    write_vision_result_json(&out.writer, result) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    return out.toOwnedSlice();
+}
+
+fn write_vision_result_json(
+    writer: *std.Io.Writer,
+    result: VisionResult,
+) std.Io.Writer.Error!void {
+    try writer.writeAll("{\"images\":[");
     for (result.images, 0..) |image, index| {
-        if (index > 0) try out.writer.writeByte(',');
-        try out.writer.print("{{\"image_id\":{d},", .{image.image_id});
+        if (index > 0) try writer.writeByte(',');
+        try writer.print("{{\"image_id\":{d},", .{image.image_id});
         switch (image.outcome) {
             .ok => |evidence| {
-                try out.writer.writeAll("\"status\":\"ok\",\"summary\":");
-                try std.json.Stringify.value(evidence.summary, .{}, &out.writer);
-                try out.writer.writeAll(",\"visible_text\":");
-                try std.json.Stringify.value(evidence.visible_text, .{}, &out.writer);
-                try out.writer.writeAll(",\"details\":");
-                try std.json.Stringify.value(evidence.details, .{}, &out.writer);
+                try writer.writeAll("\"status\":\"ok\",\"summary\":");
+                try std.json.Stringify.value(evidence.summary, .{}, writer);
+                try writer.writeAll(",\"visible_text\":");
+                try std.json.Stringify.value(evidence.visible_text, .{}, writer);
+                try writer.writeAll(",\"details\":");
+                try std.json.Stringify.value(evidence.details, .{}, writer);
             },
             .failed => |failure| {
-                try out.writer.writeAll("\"status\":\"failed\",\"error\":");
-                try write_failure_diagnostic(&out.writer, failure);
+                try writer.writeAll("\"status\":\"failed\",\"error\":");
+                try write_failure_diagnostic(writer, failure);
             },
         }
-        try out.writer.writeByte('}');
+        try writer.writeByte('}');
     }
-    try out.writer.writeAll("]}");
-    return try out.toOwnedSlice();
+    try writer.writeAll("]}");
 }
 
 fn write_failure_diagnostic(
@@ -466,22 +477,33 @@ fn write_failure_diagnostic(
 pub fn project_image_references(
     alloc: Allocator,
     catalog: []const types.ImageAttachment,
-) (Allocator.Error || error{ InvalidImageId, InvalidImageCatalog } || std.Io.Writer.Error)![]u8 {
+) (Allocator.Error || error{ InvalidImageId, InvalidImageCatalog })![]u8 {
     if (!image_attachments.imageAttachmentsSortedById(catalog)) {
         return error.InvalidImageCatalog;
+    }
+    for (catalog) |attachment| {
+        if (attachment.id == 0) return error.InvalidImageId;
     }
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try out.writer.writeAll("<available_images>");
+    write_image_references(&out.writer, catalog) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    return out.toOwnedSlice();
+}
+
+fn write_image_references(
+    writer: *std.Io.Writer,
+    catalog: []const types.ImageAttachment,
+) std.Io.Writer.Error!void {
+    try writer.writeAll("<available_images>");
     for (catalog) |attachment| {
-        if (attachment.id == 0) return error.InvalidImageId;
-        try out.writer.writeByte('\n');
-        try image_attachments.writeImagePlaceholder(&out.writer, attachment.id);
+        try writer.writeByte('\n');
+        try image_attachments.writeImagePlaceholder(writer, attachment.id);
     }
-    if (catalog.len > 0) try out.writer.writeByte('\n');
-    try out.writer.writeAll("</available_images>");
-    return try out.toOwnedSlice();
+    if (catalog.len > 0) try writer.writeByte('\n');
+    try writer.writeAll("</available_images>");
 }
 
 /// Whether `message` is the user's own message that starts a turn, as a saved
@@ -2203,4 +2225,60 @@ test "Vision provider response schema matches the strict parser contract" {
         error.InvalidVisionResponseImageCount,
         build_provider_response_schema(std.testing.allocator, max_provider_images_per_batch + 1),
     );
+}
+
+test "FXC-2231: build_provider_response_schema allocation sweep returns OutOfMemory and never WriteFailed" {
+    const SchemaSweep = struct {
+        fn run(alloc: Allocator) !void {
+            const schema = try build_provider_response_schema(alloc, 2);
+            defer alloc.free(schema);
+            try std.testing.expect(schema.len > 0);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, SchemaSweep.run, .{});
+}
+
+test "FXC-2231: stringify_vision_result allocation sweep returns OutOfMemory and never WriteFailed" {
+    const StringifySweep = struct {
+        fn run(alloc: Allocator) !void {
+            var visible_text = [_][]u8{@constCast("line one")};
+            var details = [_][]u8{@constCast("detail one")};
+            var images = [_]VisionImageResult{
+                .{
+                    .image_id = 1,
+                    .outcome = .{
+                        .ok = .{
+                            .summary = @constCast("A summary"),
+                            .visible_text = &visible_text,
+                            .details = &details,
+                        },
+                    },
+                },
+                .{
+                    .image_id = 2,
+                    .outcome = .{ .failed = .missing_provider_record },
+                },
+            };
+            const out = try stringify_vision_result(alloc, .{ .images = &images });
+            defer alloc.free(out);
+            try std.testing.expect(std.mem.find(u8, out, "\"status\":\"ok\"") != null);
+            try std.testing.expect(std.mem.find(u8, out, "\"status\":\"failed\"") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, StringifySweep.run, .{});
+}
+
+test "FXC-2231: project_image_references allocation sweep returns OutOfMemory and never WriteFailed" {
+    const ReferencesSweep = struct {
+        fn run(alloc: Allocator) !void {
+            const catalog = [_]types.ImageAttachment{
+                .{ .id = 1, .path = @constCast("/Users/example/a.png"), .media_type = @constCast("image/png") },
+                .{ .id = 2, .path = @constCast("/Users/example/b.png"), .media_type = @constCast("image/png") },
+            };
+            const out = try project_image_references(alloc, &catalog);
+            defer alloc.free(out);
+            try std.testing.expect(std.mem.find(u8, out, "<available_images>") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, ReferencesSweep.run, .{});
 }

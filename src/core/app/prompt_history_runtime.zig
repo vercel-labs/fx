@@ -130,10 +130,7 @@ pub const PromptHistoryRuntime = struct {
             if (err == error.PromptHistoryLockUnsupported) {
                 self.writes_available = false;
             }
-            if (!self.append_warning_active) {
-                self.append_warning_active = true;
-                return .warning;
-            }
+            if (!self.append_warning_active) return .warning;
             return .trace_only;
         };
 
@@ -160,6 +157,13 @@ pub const PromptHistoryRuntime = struct {
                 break :blk .appended;
             },
         };
+    }
+
+    /// Call after the `.warning` notice is shown, so later failures in the
+    /// same interval stay quiet. A notice that was not shown keeps the next
+    /// failure a `.warning`.
+    pub fn noteAppendWarningShown(self: *PromptHistoryRuntime) void {
+        self.append_warning_active = true;
     }
 
     pub fn clearWorkspace(
@@ -312,6 +316,11 @@ test "runtime emits one append warning per failure interval and resets after suc
         RecordOutcome.warning,
         runtime.recordAccepted(alloc, 1, "/tmp/workspace", "one"),
     );
+    try std.testing.expectEqual(
+        RecordOutcome.warning,
+        runtime.recordAccepted(alloc, 2, "/tmp/workspace", "one again"),
+    );
+    runtime.noteAppendWarningShown();
     try std.testing.expectEqual(
         RecordOutcome.trace_only,
         runtime.recordAccepted(alloc, 2, "/tmp/workspace", "two"),

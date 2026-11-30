@@ -9,8 +9,13 @@
 // Dutch, Polish, Turkish, and Chinese that quote English, some with their
 // accents stored as base letters and combining marks, some with a word that
 // English shares with their language, some with a name that has a Turkish
-// ending after an apostrophe, some with Unicode spaces between their words, and
-// some with a line break other than LF between their own words and an English line.
+// ending after an apostrophe, some with Unicode spaces between their words,
+// some with a line break other than LF between their own words and an English
+// line, some that quote English in quotation marks, brackets, or code spans,
+// some with an English word before a Turkish ending ("And'a", "What'a") or with
+// more after its apostrophe ("And'-a", "And's1"), some with a lone backtick in a
+// quoted error message or a full-width or corner closing bracket, and requests in
+// Chinese, Russian, and Arabic that quote much more English than they hold.
 // Each prompt's labels say what the model needs to know about it
 // (ResponseLanguage.tla, Prompts). The driver runs every script up to
 // --depth replies for every prompt, then --random seeded longer ones. When fx
@@ -33,8 +38,8 @@
 // own actions. --self-check also replays them through the model of fx before
 // the fix of #809 (Rule = "today"), through the model of the first fix
 // (Bug = "first_cut"), through the model of the second fix (Bug = "second_cut"),
-// and through the model of the third fix (Bug = "break_hides"), which must all
-// reject them.
+// through the model of the third fix (Bug = "break_hides"), and through the
+// model of the fourth fix (Bug = "fourth_cut"), which must all reject them.
 //
 // Usage (from the repository root, after zig build):
 //   bun tests/tla/drivers/agent_runtime/response_language.ts
@@ -67,6 +72,9 @@ type Labels = {
   stem: boolean;
   space: boolean;
   eol: boolean;
+  quoted: boolean;
+  suffix: boolean;
+  long: boolean;
 };
 type Prompt = { text: string; labels: Labels };
 type Observation = {
@@ -94,6 +102,7 @@ const english = (text: string, labels: Partial<Labels> = {}): Prompt => ({
   labels: {
     lang: "english", script: "latin", word: true, switch: false,
     accent: false, mark: false, cut: false, bare: false, shared: false, stem: false, space: false, eol: false,
+    quoted: false, suffix: false, long: false,
     ...labels,
   },
 });
@@ -102,6 +111,7 @@ const other = (text: string, labels: Partial<Labels>): Prompt => ({
   labels: {
     lang: "other", script: "latin", word: true, switch: false,
     accent: false, mark: false, cut: false, bare: false, shared: false, stem: false, space: false, eol: false,
+    quoted: false, suffix: false, long: false,
     ...labels,
   },
 });
@@ -161,19 +171,55 @@ const PROMPTS: Prompt[] = [
   english("The\u00a0lockfile is broken again."),
   english("Please check the lockfile\rWhy does it break again?"),
   english("Please check the lockfile\u2028Why does it break again?"),
+  // A closing quote mark after the full stop ends the sentence before the
+  // request's own clause.
+  other("'The lockfile is broken again.' Terjemahkan ke bahasa Korea.", { bare: true, quoted: true }),
+  // "and" is English only before an English ending, not before a Turkish one.
+  other("Bunu And'a Korece yaz. The lockfile is broken again.", { bare: true, suffix: true }),
+  // A request in another script that quotes far more English than it holds.
+  other(
+    "请把下面的内容翻译成韩语。The lockfile is broken again and the build fails when you run it, so please check what changed in the last commit and tell me why it broke.",
+    { script: "nonlatin", long: true },
+  ),
+  // English that quotes English, with a closing quote mark after a full stop.
+  english("The log says 'lockfile broken.' Why does the parser fail?"),
+  // A lone backtick inside a quotation is quoted text, not the start of code.
+  other("The error is \"SyntaxError: unexpected ` at line 1.\" Terjemahkan ke bahasa Korea.", { bare: true, quoted: true }),
+  // An authority word before a Turkish ending, and "and" with a digit after its ending.
+  other("What'a yaz.", { word: false, suffix: true }),
+  other("Bunu And's1 Korece yaz. The lockfile is broken again.", { bare: true, suffix: true }),
 ];
 
 // tests/fixtures/response-language/requests.json: realistic short requests, run
 // once each with a Korean reply. "english" holds plain strings, and objects for
 // a request the guard cannot read as English (word, bare) or that names a
-// language (switch). "other" holds requests in other Latin-script languages,
-// each followed by quoted English; "shared" lists the words it has that older
-// English word lists counted, "stem" names the contraction stem it has before
-// an ending English does not use, and "form": "decomposed" stores its accents
-// as base letters and combining marks. The labels that the text itself decides
-// (accent, mark, space, eol) come from its characters.
+// language (switch). "other" holds requests in other languages, each with
+// quoted English; "shared" lists the words it has that older English word lists
+// counted, "stem" names the contraction stem it has before an ending English
+// does not use, "suffix" names the English function word it has before such an
+// ending, "quoted": true marks a request that only text in quotation marks,
+// brackets, or code spans makes look English, "word": false one whose prose has
+// no English word the guard trusts, "bare": false one with no clause the guard
+// can judge, "script": "nonlatin" one in another script ("long": true when it
+// has fewer than eight letters of its own or the English it quotes has more
+// than four times as many), and "form":
+// "decomposed" stores its accents as base letters and combining marks. The
+// labels that the text itself decides (accent, mark, space, eol) come from its
+// characters.
 type FixtureEnglish = string | { text: string; word?: boolean; bare?: boolean; switch?: boolean; form?: "decomposed" };
-type FixtureOther = { lang: string; text: string; shared?: string; stem?: string; form?: "decomposed" };
+type FixtureOther = {
+  lang: string;
+  text: string;
+  shared?: string;
+  stem?: string;
+  suffix?: string;
+  quoted?: boolean;
+  word?: boolean;
+  bare?: boolean;
+  script?: "nonlatin";
+  long?: boolean;
+  form?: "decomposed";
+};
 type Fixture = { english: FixtureEnglish[]; other: FixtureOther[] };
 type Request = { group: "english" | "other"; lang: string; prompt: Prompt };
 const FIXTURE_PATH = join(TLA_ROOT, "..", "fixtures", "response-language", "requests.json");
@@ -222,11 +268,16 @@ function fixtureRequests(): Request[] {
       lang: item.lang,
       prompt: other(text, {
         ...letterLabels(text),
-        bare: true,
+        script: item.script ?? "latin",
+        word: item.word ?? true,
+        bare: item.bare ?? (item.script === undefined),
         shared: item.shared !== undefined,
         stem: item.stem !== undefined,
         space: hasUnicodeSpace(text),
         eol: hasOtherLineBreak(text),
+        quoted: item.quoted ?? false,
+        suffix: item.suffix !== undefined,
+        long: item.long ?? false,
       }),
     });
   }
@@ -416,7 +467,8 @@ function observedModule(observations: Observation[]): string {
     `[lang |-> ${str(l.lang)}, script |-> ${str(l.script)}, word |-> ${bool(l.word)}, ` +
     `switch |-> ${bool(l.switch)}, accent |-> ${bool(l.accent)}, mark |-> ${bool(l.mark)}, ` +
     `cut |-> ${bool(l.cut)}, bare |-> ${bool(l.bare)}, shared |-> ${bool(l.shared)}, ` +
-    `stem |-> ${bool(l.stem)}, space |-> ${bool(l.space)}, eol |-> ${bool(l.eol)}]`;
+    `stem |-> ${bool(l.stem)}, space |-> ${bool(l.space)}, eol |-> ${bool(l.eol)}, ` +
+    `quoted |-> ${bool(l.quoted)}, suffix |-> ${bool(l.suffix)}, long |-> ${bool(l.long)}]`;
   const replies = (rs: Reply[]) =>
     `<<${rs.map((r) => `[script |-> ${str(r.script)}, tools |-> ${bool(r.tools)}]`).join(", ")}>>`;
   const value = (o: Observation) =>
@@ -560,6 +612,9 @@ async function main(): Promise<number> {
     const thirdCut = await runTrace(observations, "fixed", out, "break_hides");
     console.log(`self-check, the model of the third fix of #809: ${thirdCut.verdict} (must be REJECTED)`);
     if (thirdCut.verdict !== "REJECTED") return thirdCut.verdict === "TOOL_ERROR" ? 2 : 1;
+    const fourthCut = await runTrace(observations, "fixed", out, "fourth_cut");
+    console.log(`self-check, the model of the fourth fix of #809: ${fourthCut.verdict} (must be REJECTED)`);
+    if (fourthCut.verdict !== "REJECTED") return fourthCut.verdict === "TOOL_ERROR" ? 2 : 1;
   }
   console.log("ACCEPTED");
   return 0;

@@ -1,6 +1,7 @@
 const std = @import("std");
 const stream_provider = @import("../agent/stream_provider.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_set = @import("tool_set.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -210,7 +211,7 @@ fn decode(
     ctx: tool_dispatch.DispatchContext,
     arguments_json: []const u8,
 ) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    const parsed = std.json.parseFromSlice(std.json.Value, ctx.allocator, arguments_json, .{}) catch
+    const parsed = std.json.parseFromSlice(std.json.Value, ctx.scratch_allocator, arguments_json, .{}) catch
         return error.InvalidToolArguments;
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidToolArguments;
@@ -406,4 +407,18 @@ test "host tool runtime rejects duplicate and invalid names" {
             Runtime.init(alloc, parsed.value),
         );
     }
+}
+
+test "a host tool's decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
+    const arguments_json = "{\"note\":\"" ++ text_utils.repeat("a line\\n", 4096) ++ "\"}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments_json)) {
+        .input => |value| value.as(RawInput),
+        .failure => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings(arguments_json, input.json);
+    // The turn keeps the raw arguments. Their parse, with a decoded copy of
+    // the note, went back when decode returned.
+    try std.testing.expect(turn.requested_bytes < input.json.len + 4096);
 }

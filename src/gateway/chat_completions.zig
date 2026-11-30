@@ -43,7 +43,7 @@ pub fn bundle(definition: *const definitions.Definition) provider_set.Bundle {
 /// The models the definition declares, and the server's own when its
 /// settings turn `fetch_models` on. Borrows the definition, which must
 /// outlive the provider.
-pub fn model_catalog_provider(definition: *const definitions.Definition) catalog.Provider {
+fn model_catalog_provider(definition: *const definitions.Definition) catalog.Provider {
     const context: *anyopaque = @ptrCast(@constCast(definition));
     return .{
         .context = context,
@@ -459,7 +459,11 @@ fn send_review(raw: *anyopaque, alloc: Allocator, model: []const u8, payload: []
     var delivery: streams.DeliveryCertainty = .init();
     var evidence: streams.AttemptEvidence = .{};
     var event_context: u8 = 0;
-    var result = gateway_step.streamModelCompletion(bundle(state.definition).agent_stream.?, alloc, .{
+    // This stream does not come from `provider_set.Set.select`, so it names
+    // the connection for the trace itself, as `select` does.
+    var review_stream = bundle(state.definition).agent_stream.?;
+    review_stream.trace_name = state.definition.id;
+    var result = gateway_step.streamModelCompletion(review_stream, alloc, .{
         .credential = .{ .direct = .{ .secret_bytes = state.input.credential, .source = state.input.credential_source } },
         .model = model,
         .retry_count = 1,

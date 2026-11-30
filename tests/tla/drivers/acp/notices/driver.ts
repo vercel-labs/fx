@@ -59,6 +59,8 @@ export type Plan = {
   replay: boolean;
   rpcError?: boolean;
   expectKind?: string;
+  // The kind of text a notices client must get as a notice.
+  expectNotice?: string;
   // The exact number of updates the client gets: a plain client must not get
   // a chunk beyond the text, such as a line break.
   observed?: number;
@@ -71,6 +73,9 @@ const PLANS: Plan[] = [
   { name: "auth-failure", replies: ["unauthorized"], requests: 1, replay: false },
   { name: "length-cut-text", replies: ["length_text", "reply"], requests: 2, replay: true },
   { name: "length-cut-tools", replies: ["length_tools", "length_tools", "reply"], requests: 3, replay: true },
+  // The third cut in a row ends the turn: a warning that the reply may be
+  // incomplete, then the reply fx saves, which says it ran none of the calls.
+  { name: "length-cut-three-times", replies: ["length_tools", "length_tools", "length_tools"], requests: 3, replay: true, expectKind: "saved_reply", expectNotice: "system" },
   { name: "restart-after-partial", replies: ["partial_eof", "reply"], requests: 2, replay: false },
   // The turns below end on a provider error or a language failure, so the
   // prompt answers with a JSON-RPC error and the text is the only reason.
@@ -147,15 +152,19 @@ export function classify(raw: string): string {
   const text = raw.trim();
   if (/^(REPLY|PARTIAL|STEP)_\d+$/.test(text)) return "assistant";
   if (/^The model stopped without a reply \(.*\)\. Asking it to continue\.$/.test(text)) return "operational";
-  if (/^The reply ran out of output tokens before any text\. Retrying with /.test(text)) return "operational";
   if (/^Ultrafast was requested/.test(text)) return "operational";
   if (/^The model stopped without a reply \(.*\)\. Continue with a follow-up prompt if needed\.$/.test(text)) return "turn_failure";
   if (/^Agent step limit reached|^Repeated malformed tool arguments/.test(text)) return "turn_failure";
   if (text === "Done.") return "saved_reply";
-  if (/^The reply ran out of output tokens before (any text\.$|its tool calls were complete)/.test(text)) return "saved_reply";
+  // The reply fx saves when a cut reply ends the turn (outputLimitEndNotice in
+  // src/core/agent/runtime/orchestrator.zig). It comes before the rule for the
+  // notes that fx goes on, which start the same way.
+  if (/^The reply reached (its output limit|the output limit of \d+ tokens)( \d+ times in a row)? before (it was complete, so fx stopped the turn|its tool calls were complete, so fx did not run them)\./.test(text)) return "saved_reply";
   if (/Restarted the answer$|^Response interrupted\. Restarting\.$/.test(text)) return "restarted";
   if (/^The reply reached (its|the) output limit/.test(text)) return "operational";
-  if (/^response hit provider length limit|^File change committed, but some secondary reporting failed\.$/.test(text)) return "system";
+  // Warnings: emitProviderLengthNotice in assistant_stream.zig, and the
+  // reporting failure after a file change in tool_batch.zig.
+  if (/^The response hit the provider's length limit and may be incomplete\.$|^fx saved the file change, but could not report all of it\.$/.test(text)) return "system";
   if (/authentication failed · HTTP \d{3}$|^HTTP \d{3}/.test(text)) return "http_failure";
   // The text that ends a turn on a provider error event or a language failure.
   if (/NOTICE_CHECK_INVALID_/.test(text)) return "turn_failure_notice";
@@ -404,10 +413,15 @@ async function main() {
   const label = argValue("--label") ?? "run";
   const stress = Number(argValue("--stress") ?? "0");
   const only = argValue("--only");
+  const plans = [...PLANS, ...(stress > 0 ? [stressPlan(stress)] : [])].filter((plan) => !only || new RegExp(only).test(plan.name));
+  // With no plan, only the controls would run, and the run would pass.
+  if (plans.length === 0) {
+    console.error(`--only ${only} matches no plan. Plans: ${PLANS.map((plan) => plan.name).join(", ")}`);
+    process.exit(2);
+  }
   const report = outDir(`acp-notices-${label}`);
   writeJson(join(report, "manifest.json"), { binary, binary_sha256: sha256File(binary), toolchain: tlcToolchain(), bun: Bun.version, stress, argv: process.argv.slice(1) });
 
-  const plans = [...PLANS, ...(stress > 0 ? [stressPlan(stress)] : [])].filter((plan) => !only || new RegExp(only).test(plan.name));
   const results: object[] = [];
   let failed = false;
   for (const plan of plans) {
@@ -428,6 +442,9 @@ async function main() {
       }
       if (plan.expectKind && !run.observations.some((o) => o.type === "message" && o.kind === plan.expectKind)) {
         problems.push(`no agent message of kind ${plan.expectKind}; the client got ${run.observations.map((o) => `${o.type}/${o.kind}`).join(", ") || "nothing"}`);
+      }
+      if (client === "notices" && plan.expectNotice && !run.observations.some((o) => o.type === "notice" && o.kind === plan.expectNotice)) {
+        problems.push(`no notice of kind ${plan.expectNotice}; the client got ${run.observations.map((o) => `${o.type}/${o.kind}`).join(", ") || "nothing"}`);
       }
       if (run.stderr.trim() !== "") problems.push(`stderr: ${run.stderr.trim().slice(0, 300)}`);
       if (run.exits.some((code) => code !== 0)) problems.push(`exit codes ${run.exits.join(",")}`);
