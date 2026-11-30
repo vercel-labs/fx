@@ -5730,6 +5730,100 @@ describe("cli: credits", () => {
   );
 
   test(
+    "fx ask --no-save starts on the saved Token Pass answer and leaves it as it was when the check answers otherwise or late",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-no-save-saved-token-pass-"));
+      const home = join(root, "home");
+      mkdirSync(home);
+      const savedPath = join(home, ".fx", "token-pass.json");
+      let tracePath = "";
+      const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+      const hasPass = () => Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } });
+      const noPass = () => Response.json({ balance: "5.00", token_pass: null });
+      // Each run sets how the credits check answers; a held answer is sent
+      // when the run's model request arrives, or after the run.
+      let credits: () => Response | Promise<Response> = hasPass;
+      const held: Array<() => void> = [];
+      const hold = (answer: () => Response) => () =>
+        new Promise<Response>((resolve) => held.push(() => resolve(answer())));
+      const releaseHeld = () => {
+        for (const send of held.splice(0)) send();
+      };
+      const gateway = startFakeGateway([
+        fakeGatewayFinalText("SAVING_ASK"),
+        async () => {
+          // fx chose the model before the check answered. Send the answer,
+          // and reply once the lookup has it, so the run takes it at its end.
+          releaseHeld();
+          const deadline = Date.now() + 10_000;
+          while (Date.now() < deadline && !trace().includes("[credits] lookup finished")) await Bun.sleep(10);
+          return fakeGatewayFinalText("NO_PASS_ASK");
+        },
+        fakeGatewayFinalText("LATE_ASK"),
+      ], {
+        usage: (url) => url.pathname === "/coding-agent/v1/credits" ? credits() : null,
+      });
+      try {
+        const ask = async (args: string[], answer: string) => {
+          tracePath = join(root, `${answer}.trace.log`);
+          const result = await runFx(["ask", "--json", ...args, "Which model answers?"], {
+            env: {
+              AI_GATEWAY_API_KEY: "fake-no-save-saved-answer-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              HOME: home,
+              FX_MODEL: undefined,
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+              FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+              FX_AUTO_UPGRADE: "0",
+              FX_TRACE_LOG: tracePath,
+              FX_TRACE_SCOPES: "credits,token_pass",
+            },
+            timeoutMs: TIMEOUT,
+          });
+          expect(result.code, result.stderr).toBe(0);
+          expect(result.stdout).toContain(answer);
+        };
+        const models = () => gateway.requests.map((request) => request.headers.get("ai-language-model-id"));
+
+        // A run that saves its session saves that the team has Token Pass.
+        await ask([], "SAVING_ASK");
+        expect(models()).toEqual(["deepseek/deepseek-v4.1-flash"]);
+        expect(Object.values(JSON.parse(readFileSync(savedPath, "utf8")).teams)).toEqual(["has_pass"]);
+        const savedBytes = readFileSync(savedPath);
+        const before = snapshotTree(home);
+
+        // The team lost Token Pass. The run starts on the saved answer, takes
+        // the check's answer, and saves nothing.
+        credits = hold(noPass);
+        await ask(["--no-save"], "NO_PASS_ASK");
+        expect(models()[1]).toBe("deepseek/deepseek-v4.1-flash");
+        expect(trace()).toContain("check answered answer=no_pass");
+        expect(readFileSync(savedPath).equals(savedBytes)).toBe(true);
+        expect(snapshotTree(home)).toEqual(before);
+
+        // The check answers only after the run: the run neither waits for it
+        // nor saves anything.
+        credits = hold(noPass);
+        await ask(["--no-save"], "LATE_ASK");
+        releaseHeld();
+        expect(models()[2]).toBe("deepseek/deepseek-v4.1-flash");
+        expect(trace()).not.toContain("check wait started");
+        expect(trace()).toContain("check dropped reason=ask_finished");
+        expect(readFileSync(savedPath).equals(savedBytes)).toBe(true);
+        expect(snapshotTree(home)).toEqual(before);
+      } finally {
+        releaseHeld();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "fx ask takes Token Pass from the model list's marks when the credits check fails",
     async () => {
       const home = createIsolatedTestHome();
