@@ -7964,7 +7964,8 @@ test("a grid failure with no FX_E2E_ARTIFACT_DIR keeps its files in a folder thi
       const kept = readdirSync(runFolder);
       expect(kept).toHaveLength(2);
       expect(readdirSync(base)).toEqual([basename(runFolder)]);
-      expect(saidTo).toEqual(kept.map((name) => `grid evidence kept in ${join(runFolder, name)}`));
+      // `readdirSync` has no fixed order, and macOS lists these two folders the other way round from Linux.
+      expect([...saidTo].sort()).toEqual(kept.map((name) => `grid evidence kept in ${join(runFolder, name)}`).sort());
     });
   } finally {
     console.error = savedErr;
