@@ -3625,13 +3625,12 @@ fn executeToolCall(
     tool_ctx.web_fetch_progress_ctx = @ptrCast(&fetch_progress_ctx);
     tool_ctx.on_web_fetch_progress = onWebFetchProgress;
     var execution_request = request;
-    if (request.live_authority == null) {
-        execution_request.session_grants = try tool_admission.appendGrants(
-            tool_sign_in.allocator(),
-            request.session_grants,
-            tool_ctx.permission_grants,
-        );
-    }
+    execution_request.session_grants = try grantsForAdmission(
+        tool_sign_in.allocator(),
+        request.session_grants,
+        tool_ctx.permission_grants,
+        request.live_authority,
+    );
     tool_ctx.session_grants = execution_request.session_grants;
     tool_ctx.advertised_dynamic_tool_names = request.advertised_dynamic_tool_names;
     tool_ctx.max_tool_result_bytes = request.max_tool_result_bytes;
@@ -8939,4 +8938,40 @@ test "B2118 T3: live_authority != null never merges main session.session_grants"
         .max_tool_result_bytes = 64 * 1024,
     }));
     try std.testing.expectEqual(@as(usize, 2), responder.prompts_seen);
+}
+
+test "FXC-2262: grantsForAdmission matches inline session-grant merge for null and non-null live_authority" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const local_grants = [_]PermissionGrant{
+        .{ .tool_name = @constCast("read"), .target_path = @constCast("/tmp/local.txt"), .shell_epoch = 0 },
+    };
+    const session_grants = [_]PermissionGrant{
+        .{ .tool_name = @constCast("edit"), .target_path = @constCast("/tmp/session.txt"), .shell_epoch = 0 },
+    };
+
+    const merged_null = try grantsForAdmission(arena, &local_grants, &session_grants, null);
+    const expected_null = try tool_admission.appendGrants(arena, &local_grants, &session_grants);
+    try std.testing.expectEqual(expected_null.len, merged_null.len);
+    for (expected_null, merged_null) |exp, got| {
+        try std.testing.expectEqualStrings(exp.tool_name, got.tool_name);
+        try std.testing.expectEqualStrings(exp.target_path, got.target_path);
+    }
+
+    const live: agent_runtime.LiveToolAuthority = .{
+        .generation = 1,
+        .root_id = "root",
+        .tools = &.{"read_file"},
+        .integrations = &.{},
+        .rules = .{},
+        .grants = &.{},
+        .permission_mode = .ask,
+    };
+    const kept_live = try grantsForAdmission(arena, &local_grants, &session_grants, live);
+    try std.testing.expectEqual(@as(usize, 1), kept_live.len);
+    try std.testing.expectEqualStrings("read", kept_live[0].tool_name);
+    try std.testing.expectEqualStrings("/tmp/local.txt", kept_live[0].target_path);
 }
