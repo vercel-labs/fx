@@ -41,7 +41,9 @@ const durabilityTag = Symbol.for("libfx.durability");
 // call's chunks in any order, so `ui.write` gives it one chunk at a time.
 const writeUiInOrder = Symbol.for("libfx.durability.writeUiInOrder");
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+// Whole buffers only. A streaming reader makes its own TextDecoder, so a
+// character cut between two chunks never meets another stream's bytes.
+const wholeDecoder = new TextDecoder();
 
 // The core's rule for turn and input ids, which messages become.
 const idPattern = /^[A-Za-z0-9._-]{1,128}$/;
@@ -104,7 +106,7 @@ const toBase64 = (bytes) => {
     letters[at + 2] = two ? base64Letters[(group >> 6) & 63] : 61;
     letters[at + 3] = 61;
   }
-  return decoder.decode(letters);
+  return wholeDecoder.decode(letters);
 };
 const fromBase64 = (text) => {
   if (typeof Uint8Array.fromBase64 === "function") return Uint8Array.fromBase64(text);
@@ -798,7 +800,7 @@ function logEntryOf(event) {
   if (event?.eventType !== "step_created" || event.eventData?.stepName !== logStep) return null;
   const input = event.eventData.input;
   if (!(input instanceof Uint8Array)) return null;
-  try { return JSON.parse(decoder.decode(input)); } catch { return null; }
+  try { return JSON.parse(wholeDecoder.decode(input)); } catch { return null; }
 }
 
 const missingRun = (error) => error?.status === 404 || /not found|does not exist|ENOENT/i.test(String(error?.message ?? ""));
@@ -2601,6 +2603,7 @@ async function uiRankerAt(log, count) {
   const shows = uiRanker();
   if (count === 0) return shows;
   const reader = log.ui.read(0).getReader();
+  const decoder = new TextDecoder();
   let buffered = "";
   let seen = 0;
   try {
@@ -2644,6 +2647,7 @@ async function turnEndIn(log, messageId, count) {
   if (count === 0) return null;
   const shows = uiRanker();
   const reader = log.ui.read(0).getReader();
+  const decoder = new TextDecoder();
   let buffered = "";
   let seen = 0;
   let found = null;
@@ -2732,6 +2736,7 @@ function turnView({ messageId, resumeRequest = null, start }) {
           finish({ messageId, stopReason: "unknown", usage: {} });
         }, endWithinMs);
       }
+      const decoder = new TextDecoder();
       let buffered = "";
       let cursor = from;
       for (;;) {
@@ -3322,6 +3327,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
         stream(cursor = 0) {
           if (!Number.isSafeInteger(cursor) || cursor < 0) throw new TypeError("stream cursor must be a non-negative integer");
           let reader = null;
+          const decoder = new TextDecoder();
           let buffered = "";
           let next = 0;
           let shows = uiRanker();

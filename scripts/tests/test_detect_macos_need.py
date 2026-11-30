@@ -153,6 +153,7 @@ class DetectMacosNeedTests(unittest.TestCase):
 
         for path in (
             "scripts/detect-macos-need.sh",
+            "scripts/ci-diff-base.sh",
             "scripts/smoke-binary.sh",
             "tests/e2e/ci-run-files.sh",
             "tests/e2e/ci-shards.ts",

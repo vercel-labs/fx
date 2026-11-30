@@ -1471,17 +1471,17 @@ fn activateProviderSelection(
     };
 }
 
-/// `FX_TRACE` and `FX_TRACE_LOG` keep a trace for the auth commands too, such
-/// as why a sign-in starts on the first team or whether a sign-out forgot the
-/// kept team. Without a working directory the command goes on without one.
-fn configureAuthCommandTrace(alloc: Allocator) void {
+/// `FX_TRACE` and `FX_TRACE_LOG` keep a trace for the auth commands, such as
+/// why a sign-in starts on the first team, and for `fx acp`, such as the frames
+/// it refuses. Without a working directory the command goes on without one.
+fn configureCommandTrace(alloc: Allocator) void {
     const workspace_root = io_mod.realpathAlloc(alloc, ".") catch return;
     defer alloc.free(workspace_root);
     debug_trace.configureFromEnv(alloc, workspace_root);
 }
 
 fn runProviderLogin(alloc: Allocator, cfg: Config, provider: model_provider.ProviderId) !void {
-    configureAuthCommandTrace(alloc);
+    configureCommandTrace(alloc);
     switch (provider) {
         .gateway => try login_flow.runLogin(alloc, cfg.gateway_provider.oauth_transport, cfg.url_opener),
         .codex => try chatgpt_oauth.runLogin(alloc, cfg.gateway_provider.oauth_transport, cfg.url_opener),
@@ -1936,6 +1936,7 @@ fn runNonInteractiveWithDeps(
                 },
             };
             defer acp_opts.deinit(alloc);
+            configureCommandTrace(alloc);
             try cfg.acp_runner.run(alloc, .{
                 .auth_mode = cfg.auth_mode,
                 .default_model = cfg.default_model,
@@ -2058,7 +2059,7 @@ fn runNonInteractiveWithDeps(
                 try writeHostManagedAuthResult(deps);
                 return .handled_success;
             }
-            configureAuthCommandTrace(alloc);
+            configureCommandTrace(alloc);
             // Preserve the original `fx logout` behavior for scripts and users.
             const login_provider = logout_args.provider orelse .gateway;
             if (login_provider == .codex) {
@@ -2171,7 +2172,7 @@ fn runNonInteractiveWithDeps(
                 try writeHostManagedAuthResult(deps);
                 return .handled_success;
             }
-            configureAuthCommandTrace(alloc);
+            configureCommandTrace(alloc);
             var validation_context = CliTeamValidationContext{ .alloc = alloc, .cfg = &cfg };
             login_flow.runTeams(
                 alloc,
@@ -2961,7 +2962,7 @@ fn writePasteFailure(alloc: Allocator, deps: RunDeps, command: []const u8, probl
 }
 
 fn runGooglePlanLogin(alloc: Allocator, cfg: Config, deps: RunDeps) !RunResult {
-    configureAuthCommandTrace(alloc);
+    configureCommandTrace(alloc);
     const email = runGoogleLoginAttempt(alloc, cfg, deps, false) catch |err| switch (err) {
         error.GoogleScopeMissing => blk: {
             try writeStderr(deps, "Google did not grant permission to run Gemini models on your Google AI Pro or Ultra plan.\n");

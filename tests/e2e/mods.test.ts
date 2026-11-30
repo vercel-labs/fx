@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
@@ -1139,6 +1139,65 @@ describe("mods change a running fx", () => {
       f.close();
     }
   }, 90000);
+
+  test.skipIf(!tmuxAvailable())("a prompt waits at most 5 seconds for a skill refresh that mod pin locks hold back", async () => {
+    // Another process holds the pin locks of four mods. A refresh waits up to
+    // 2 s for each pin (`src/core/mods/pins.zig` default_lock_deadline_ms), so
+    // the prompt's refresh takes about 8 s. The prompt goes after 5 s with the
+    // catalog fx has (`src/core/app/submission_state.zig` skill_refresh_wait_ms),
+    // and the refresh's catalog reaches a later prompt.
+    let replies = 0;
+    const f = fixture(body => completion(body.model, `locked reply ${++replies}`));
+    const tracePath = join(f.home, "fx-trace.log");
+    let session: TmuxSession | null = null;
+    let locks: { release: () => void } | null = null;
+    try {
+      const mods: Array<{ link: string; target: string; pin: string }> = [];
+      for (let i = 1; i <= 4; i++) {
+        const name = `locked-${i}`;
+        const folder = makeModFolder(f, name, { name, version: "1.0.0", description: "Locked" }, { [`skills/${name}/SKILL.md`]: skillMd(name, "A locked mod's skill") });
+        expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+        const link = join(modsDir(f), name);
+        mods.push({ link, target: readlinkSync(link), pin: join(modsDir(f), ".locks", "pins", realpathSync(link).split("/").pop()!) });
+      }
+      // Locked, then unlinked: the launch catalog pins none of them, and the
+      // held locks keep the store's cleanup away from their folders. fx makes
+      // the private pins folder at its first pin, which has not happened yet.
+      mkdirSync(join(modsDir(f), ".locks", "pins"), { recursive: true, mode: 0o700 });
+      locks = await holdExclusiveLocks(mods.map(mod => mod.pin));
+      for (const mod of mods) rmSync(mod.link);
+
+      session = await TmuxSession.create({ cwd: f.workspace, env: { ...f.env, FX_TRACE_LOG: tracePath }, width: 120, height: 40 });
+      await session.waitForComposer(TIMEOUT_MS);
+      writeFile(join(f.home, ".fx", "skills"), "late-skill/SKILL.md", skillMd("late-skill", "Added while the pins are locked"));
+      for (const mod of mods) symlinkSync(mod.target, mod.link);
+
+      const first = f.requests.length;
+      await session.sendText("first under locked pins");
+      await session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
+      const trace = readFileSync(tracePath, "utf8");
+      const at = (event: string) => Number(trace.split("\n").find(line => line.includes(`event=${event} turn_id=`))?.split(" ")[0]);
+      const waited = at("pending_prompt_queued") - at("pending_prompt_adopted");
+      expect(waited).toBeGreaterThanOrEqual(5000);
+      expect(waited).toBeLessThan(7500);
+      expect(trace).toMatch(/event=pending_prompt_skill_refresh_skipped turn_id=\d+ generation=\d+ waited_ms=\d+ limit_ms=5000 reason=refresh_not_finished sent_with=current_catalog/);
+      expect(sentSince(f, first)).not.toContain("late-skill");
+
+      locks.release();
+      locks = null;
+      await session.sendText("/skills list");
+      expect(await waitForPane(session, p => p.includes("late-skill"))).toContain("late-skill");
+      await closeMenu(session);
+      const second = f.requests.length;
+      await session.sendText("second after the locks");
+      await session.waitForReplyAndTurnEnd("locked reply 2", TIMEOUT_MS);
+      expect(sentSince(f, second)).toContain("late-skill");
+    } finally {
+      locks?.release();
+      if (session) await session.kill();
+      f.close();
+    }
+  }, 90000);
 });
 
 describe("mod threats in the installed store", () => {
@@ -1809,6 +1868,21 @@ describe("mod MCP servers in the install screen and update question", () => {
     }
   }, 60000);
 });
+
+/** Holds an exclusive `flock` on each file from another process until `release`. */
+async function holdExclusiveLocks(files: string[]): Promise<{ release: () => void }> {
+  const script = [
+    "import fcntl, sys",
+    "held = [open(path, 'a+') for path in sys.argv[1:]]",
+    "for f in held: fcntl.flock(f.fileno(), fcntl.LOCK_EX)",
+    "print('locked', flush=True)",
+    "sys.stdin.read()",
+  ].join("\n");
+  const proc = Bun.spawn(["python3", "-c", script, ...files], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  const { value } = await proc.stdout.getReader().read();
+  if (!new TextDecoder().decode(value).includes("locked")) throw new Error(`lock holder failed: ${await new Response(proc.stderr).text()}`);
+  return { release: () => proc.kill("SIGKILL") };
+}
 
 /** The pids whose parent is `pid`. */
 function childPids(pid: number): number[] {

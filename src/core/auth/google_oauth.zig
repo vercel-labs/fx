@@ -901,7 +901,8 @@ fn validateIdTokenClaims(
     expected_nonce: []const u8,
     now_s: i64,
 ) !IdTokenClaims {
-    var parsed = jwt_claims.parse(alloc, id_token) catch return error.InvalidGoogleIdToken;
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = jwt_claims.parse(&wiping, id_token) catch return error.InvalidGoogleIdToken;
     defer parsed.deinit();
     const obj = parsed.value.object;
 
@@ -2042,7 +2043,8 @@ test "Google sign-in runtime saves account through pasted callback URL and refus
             const payload = request.payload orelse "";
             self.saw_client_secret = std.mem.find(u8, payload, "client_secret=test-client-secret") != null;
             if (request.dpop) |proof| {
-                var claims = try jwt_claims.parse(a, proof);
+                var wiping: secret.Wiping = .init(a);
+                var claims = try jwt_claims.parse(&wiping, proof);
                 defer claims.deinit();
                 const expected_jti = try dpop.codeExchangeJtiAlloc(a, "4/encoded-code");
                 defer a.free(expected_jti);
@@ -2104,7 +2106,8 @@ test "Google code exchange uses SHA-256 of decoded code as jti and never retries
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             self.calls += 1;
             if (request.dpop) |proof| {
-                var claims = try jwt_claims.parse(a, proof);
+                var wiping: secret.Wiping = .init(a);
+                var claims = try jwt_claims.parse(&wiping, proof);
                 defer claims.deinit();
                 const expected_jti = try dpop.codeExchangeJtiAlloc(a, "4/decoded_code");
                 defer a.free(expected_jti);
@@ -2190,6 +2193,28 @@ test "Google token response checks required scope and id_token claims" {
     try testing.expectError(error.GoogleIdTokenInvalidNonce, validateIdTokenClaims(alloc, bad_nonce, "cid", "n1", now_s));
 }
 
+test "checking a Google ID token gives back no block that still holds its claims" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const now_s: i64 = 1_700_000_000;
+    const id_token = try buildTestIdToken(testing.allocator, accepted_issuer_https, "cid", now_s + 3600, "SECRET_MARK_nonce", "sub1", "a@b.com");
+    defer testing.allocator.free(id_token);
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        {
+            var claims = try validateIdTokenClaims(alloc, id_token, "cid", "SECRET_MARK_nonce", now_s);
+            defer claims.deinit(alloc);
+            try testing.expectEqualStrings("a@b.com", claims.email);
+        }
+        try scan.expectWiped();
+    }
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        try testing.expectError(error.GoogleIdTokenInvalidAudience, validateIdTokenClaims(scan.allocator(), id_token, "other-cid", "SECRET_MARK_nonce", now_s));
+        try scan.expectWiped();
+    }
+}
+
 test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears on invalid_grant, and keeps on 503" {
     const alloc = testing.allocator;
     var home = try TestHome.initDefaultClient(alloc);
@@ -2211,7 +2236,8 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
                     .dpop_nonce = try a.dupe(u8, "nonce-step-1"),
                 };
             }
-            var claims = try jwt_claims.parse(a, request.dpop.?);
+            var wiping: secret.Wiping = .init(a);
+            var claims = try jwt_claims.parse(&wiping, request.dpop.?);
             defer claims.deinit();
             self.saw_nonce_on_second = std.mem.eql(u8, claims.value.object.get("nonce").?.string, "nonce-step-1");
             return .{
@@ -2279,7 +2305,8 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
                     .date_header = try a.dupe(u8, "Tue, 29 Feb 2000 12:34:56 GMT"),
                 };
             }
-            var claims = try jwt_claims.parse(a, request.dpop.?);
+            var wiping: secret.Wiping = .init(a);
+            var claims = try jwt_claims.parse(&wiping, request.dpop.?);
             defer claims.deinit();
             self.saw_server_iat = claims.value.object.get("iat").?.integer == 951827696;
             return .{

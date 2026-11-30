@@ -35,5 +35,8 @@ PasteEvents PasteEvents-rearm_after_denial DeniedStaysOff -deadlock
 PasteEvents PasteEvents-ctrl_v_always_asks NoUnprovenCtrlVRead -deadlock
 PasteEvents PasteEvents-dup_ok_busy OneSettlementPerPasteEvent -deadlock
 PasteEvents PasteEvents-overlap_fails_listing temporal -deadlock
+PasteEvents PasteEvents-passwordless_overlap_fails temporal -deadlock
+PasteEvents PasteEvents-stray_fails_listing temporal -deadlock
+PasteEvents PasteEvents-explicit_before_stray StrayNeverDiscardsListing -deadlock
 PasteEvents PasteEvents-current-today temporal -deadlock
 CHECKS

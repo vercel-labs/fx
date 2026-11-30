@@ -9,6 +9,7 @@ const types = @import("../../shared/types.zig");
 const image_provider = @import("image_provider.zig");
 const tool_contracts = @import("tool_contracts.zig");
 const vision_contracts = @import("vision_contracts.zig");
+const testing_allocator = @import("../../shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -403,16 +404,27 @@ fn buildUserPrompt(
     focus: []const u8,
     image_ids: []const usize,
     images: []const types.ImageAttachment,
-) ![]u8 {
+) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try out.writer.writeAll("Focus:\n");
-    try out.writer.writeAll(focus);
-    try out.writer.writeAll("\n\nRequested images:\n");
-    for (image_ids, images) |image_id, image| {
-        try out.writer.print("- image_id={d} media_type={s}\n", .{ image_id, image.media_type });
-    }
+    writeUserPrompt(&out.writer, focus, image_ids, images) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
     return out.toOwnedSlice();
+}
+
+fn writeUserPrompt(
+    writer: *std.Io.Writer,
+    focus: []const u8,
+    image_ids: []const usize,
+    images: []const types.ImageAttachment,
+) std.Io.Writer.Error!void {
+    try writer.writeAll("Focus:\n");
+    try writer.writeAll(focus);
+    try writer.writeAll("\n\nRequested images:\n");
+    for (image_ids, images) |image_id, image| {
+        try writer.print("- image_id={d} media_type={s}\n", .{ image_id, image.media_type });
+    }
 }
 
 fn providerRecordsAuthorizedForBatch(
@@ -600,4 +612,23 @@ test "Vision total failures have status detail while mixed success remains succe
     };
     try std.testing.expect(hasSuccess(&mixed_success_records));
     try std.testing.expect(totalFailureStatusDetail(&mixed_success_records) == null);
+}
+
+test "FXC-2296: buildUserPrompt allocation sweep returns OutOfMemory and never WriteFailed" {
+    const Sweep = struct {
+        fn run(alloc: Allocator) !void {
+            const ids = [_]usize{ 1, 2 };
+            const imgs = [_]types.ImageAttachment{
+                .{ .path = @constCast("a.png"), .media_type = @constCast("image/png") },
+                .{ .path = @constCast("b.jpg"), .media_type = @constCast("image/jpeg") },
+            };
+            const prompt = buildUserPrompt(alloc, "inspect layout", &ids, &imgs) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                return err;
+            };
+            defer alloc.free(prompt);
+            try std.testing.expect(std.mem.find(u8, prompt, "image_id=2 media_type=image/jpeg") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
 }

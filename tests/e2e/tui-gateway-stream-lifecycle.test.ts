@@ -4896,7 +4896,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Fail mid line.");
       await session.waitForText(finalText, TIMEOUT);
-      await session.waitForPane((pane) => !pane.includes("Generating"), TIMEOUT);
+      await session.waitForPane(turnSettled, TIMEOUT);
       const scrollback = await session.captureFullScrollback();
 
       expect(scrollback.split(finalText).length - 1).toBe(1);
@@ -4951,11 +4951,11 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForText("Streaming bold", TIMEOUT);
       expect(await session.capturePane()).not.toContain("**");
       await session.sendInterruptEscapePair();
-      await session.waitForPane((pane) => !pane.includes("Generating"), TIMEOUT);
+      await session.waitForPane(turnSettled, TIMEOUT);
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Next prompt.");
       await session.waitForText("After cancel answer.", TIMEOUT);
-      await session.waitForPane((pane) => !pane.includes("Generating"), TIMEOUT);
+      await session.waitForPane(turnSettled, TIMEOUT);
       const scrollback = await session.captureFullScrollback();
       const escaped = await session.captureFullScrollbackEscapes();
       const boldSgr = /\x1b\[(?:[0-9;]*;)?1(?:;[0-9;]*)?m/;
@@ -7609,7 +7609,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         (pane) =>
           pane.includes(activeBefore.trim()) &&
           pane.includes(activeAfter.trim()) &&
-          !pane.includes("Generating"),
+          turnSettled(pane),
         TIMEOUT,
       );
       expect(heldGateway.requests).toHaveLength(2);
@@ -7621,7 +7621,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       );
       await session.waitForText(followupResponse, TIMEOUT);
       await session.waitForPane(
-        (pane) => pane.includes(followupResponse) && !pane.includes("Generating"),
+        (pane) => pane.includes(followupResponse) && turnSettled(pane),
         TIMEOUT,
       );
 
@@ -10825,6 +10825,205 @@ test.skipIf(!tmuxAvailable())("a ping refused for an API key is not sent again",
   session = null;
   expect(readFileSync(stderr, "utf8")).toBe("");
 }, 60_000);
+
+// The first broken rule of a pane that must show every `needle` with a blank
+// row above the thinking row, or null when it holds.
+function steeringGridProblem(grid: string[], needles: string[]): string | null {
+  const lines = grid.map((line) => line.trimEnd());
+  for (const needle of needles) {
+    if (!lines.some((line) => line.includes(needle))) return `missing ${JSON.stringify(needle)}`;
+  }
+  const thinking = lines.findIndex((line) => line.includes("Thinking"));
+  if (thinking < 1) return "no thinking row";
+  if (lines[thinking - 1] !== "") return "no blank row above the thinking row";
+  return null;
+}
+
+function traceLineCount(trace: string): number {
+  return existsSync(trace) ? readFileSync(trace, "utf8").split("\n").length : 0;
+}
+
+// Waits for the first trace line after line `after` that contains `needle`,
+// and returns its index.
+async function waitForTraceLine(trace: string, after: number, needle: string): Promise<number> {
+  let found = -1;
+  await waitForCondition(() => {
+    const lines = existsSync(trace) ? readFileSync(trace, "utf8").split("\n") : [];
+    found = lines.findIndex((line, index) => index >= after && line.includes(needle));
+    return found >= 0;
+  }, `trace line ${JSON.stringify(needle)}`);
+  return found;
+}
+
+// Waits until a frame that began after line `after`, for `reason` when one is
+// given, is committed to the terminal.
+async function waitForCommittedFrame(trace: string, after: number, reason?: string): Promise<void> {
+  await waitForCondition(() => {
+    const lines = existsSync(trace) ? readFileSync(trace, "utf8").split("\n") : [];
+    let open = false;
+    for (let index = after; index < lines.length; index += 1) {
+      const line = lines[index];
+      if (line.includes("[frame_schedule] attempt_begin ")) {
+        const reasons = line.match(/(?:^|\s)reasons=(\S+)/)?.[1]?.split(",") ?? [];
+        open = reason === undefined || reasons.includes(reason);
+      } else if (line.includes("[frame_schedule] attempt_restore ")) {
+        open = false;
+      } else if (open && line.includes("[frame_schedule] attempt_end outcome=committed")) {
+        return true;
+      }
+    }
+    return false;
+  }, `a committed frame${reason ? ` for ${reason}` : ""}`);
+}
+
+test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinking row across a resize and Ctrl+L, after a prompt or a skill", async () => {
+  const wrapped = "let's take it further though, and have astra implement it. have it be super careful, with lots of tests";
+  const cases = [
+    // The turn's prompt card ends the transcript above the queued cards.
+    { name: "prompt-stacked", width: 80, height: 24, firstSkill: false, queued: ["SKILL_3_OLDER", "SKILL_4_NEWER"], needles: ["SKILL_3_OLDER", "SKILL_4_NEWER"] },
+    { name: "prompt-wrapped", width: 80, height: 12, firstSkill: false, queued: [wrapped], needles: ["let's take it further", "with lots of tests"] },
+    // A skill's notice ends it.
+    { name: "skill-stacked", width: 80, height: 24, firstSkill: true, queued: ["SKILL_3_OLDER", "SKILL_4_NEWER"], needles: ["SKILL_3_OLDER", "SKILL_4_NEWER"] },
+    { name: "skill-wrapped", width: 80, height: 12, firstSkill: true, queued: [wrapped], needles: ["let's take it further", "with lots of tests"] },
+  ];
+  const problems: string[] = [];
+  for (const steer of cases) {
+    root = realpathSync(mkdtempSync(join(tmpdir(), `fx-steer-resize-${steer.name}-`)));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const skillDir = join(home, ".fx", "skills", "my-skill");
+    const tape = join(root, "tape.fxtp");
+    const trace = join(root, "trace.log");
+    const stderr = join(root, "stderr.log");
+    const started = join(workspace, "started");
+    const gate = join(workspace, "gate");
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ model: MODEL }));
+    writeFileSync(join(skillDir, "SKILL.md"), "---\nname: my-skill\ndescription: Skill fixture for steering rows.\n---\nSkill body.\n");
+
+    // The first request runs a command that waits for the gate. The second,
+    // which takes the first message, holds its reply while the queued cards
+    // wait above the thinking row.
+    const held = heldFakeGatewayFinalText();
+    let thinkingRequest = false;
+    let requests = 0;
+    const host = startDynamicFakeGateway(async (raw) => {
+      if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
+      requests += 1;
+      if (requests === 1) {
+        const command = `touch ${started}; i=0; while [ ! -f ${gate} ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; echo SHELL_DONE`;
+        return fakeGatewayToolCall("shell_1", "shell", { action: "run", command });
+      }
+      if (requests === 2) {
+        thinkingRequest = true;
+        return held.response;
+      }
+      return fakeGatewayFinalText(`TURN_DONE_${requests}`);
+    });
+    gateway = host;
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath: stderr,
+      width: steer.width,
+      height: steer.height,
+      env: {
+        HOME: home,
+        AI_GATEWAY_API_KEY: "fake-steer-resize",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_MODEL: MODEL,
+        FX_PERMISSION_MODE: "full-access",
+        FX_GATEWAY_BASE_URL: host.baseUrl,
+        FX_GATEWAY_CHAT_URL: host.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+        FX_RECORD: tape,
+        FX_DEBUG_RECORD_SILENT_BANNER: "1",
+        FX_TRACE_LOG: trace,
+        FX_TRACE_SCOPES: "frame_schedule,render",
+      },
+    });
+    const sendSkillPrompt = async (label: string) => {
+      await session!.sendLiteralText("$my-skill");
+      // The skill's picker row shows only when the picker is open, so Enter
+      // takes the skill instead of submitting the bare `$my-skill` text.
+      await session!.waitForPane((pane) => /my-skill +fx · Global/.test(pane) && pane.includes("enter use"), 5_000);
+      await session!.sendKeys("Enter");
+      await session!.sendLiteralText(` ${label}`);
+      await session!.sendKeys("Enter");
+    };
+
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("TURN_1_START");
+    await waitForCondition(() => existsSync(started), "the command started");
+    const first = steer.firstSkill ? "SKILL_2" : "PLAIN_2";
+    if (steer.firstSkill) await sendSkillPrompt(first);
+    else await session.sendText(first);
+    await session.waitForPane((pane) => pane.includes(first) && hasEmptyComposer(pane), 10_000);
+    for (const label of steer.queued) {
+      await sendSkillPrompt(label);
+      await session.waitForPane((pane) => pane.includes(label.slice(0, 20)) && hasEmptyComposer(pane), 10_000);
+    }
+    writeFileSync(gate, "");
+    await waitForCondition(() => thinkingRequest, "the second request");
+
+    // Each step waits until fx has drawn the frame for its action, then for
+    // the rows to hold; a clipped card never does.
+    const steps: Array<[string, () => Promise<void>]> = [
+      ["before the resize", async () => {}],
+      ["after the resize", async () => {
+        const mark = traceLineCount(trace);
+        await session!.resizeWindow(steer.width - 4, steer.height);
+        await waitForCommittedFrame(trace, mark, "resize");
+      }],
+      ["after Ctrl+L", async () => {
+        const mark = traceLineCount(trace);
+        await session!.sendKeys("C-l");
+        const reset = await waitForTraceLine(trace, mark, "visual_epoch_reset_requested trigger=ctrl_l");
+        await waitForCommittedFrame(trace, reset);
+      }],
+    ];
+    for (const [step, act] of steps) {
+      await act();
+      try {
+        await session.waitForPane((pane) => steeringGridProblem(pane.replace(/\n$/, "").split("\n"), steer.needles) === null, 5_000);
+      } catch {
+        const grid = await session.capturePaneGrid();
+        problems.push(`${steer.name} ${step}: ${steeringGridProblem(grid, steer.needles)}\n${grid.join("\n")}`);
+      }
+    }
+
+    held.release("TURN_2_DONE");
+    const last = 2 + steer.queued.length;
+    await session.waitForPane((pane) => pane.includes(`TURN_DONE_${last}`) && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(10_000)).toBe(true);
+    session = null;
+    held.dispose();
+    host.stop();
+    gateway = null;
+    expect(readFileSync(stderr, "utf8")).toBe("");
+
+    // From the first recorded frame that shows every queued card until the
+    // held reply shows, every frame with the thinking row shows every card row
+    // and a blank row above the thinking row. Earlier frames can show a card
+    // that is still being queued. Replay draws each grid row between `|`
+    // borders.
+    const frames = replayTape(tape, ["--frames"])
+      .split(/^--- frame \d+ .*$/m)
+      .map((frame) => frame.split("\n").filter((line) => line.startsWith("|") && line.endsWith("|")).map((line) => line.slice(1, -1)));
+    const allShown = frames.findIndex((rows) => steeringGridProblem(rows, steer.needles) === null);
+    const replied = frames.findIndex((rows) => rows.some((row) => row.includes("TURN_2_DONE")));
+    if (allShown < 0) problems.push(`${steer.name}: no recorded frame shows the queued cards`);
+    const heldFrames = allShown < 0 ? [] : frames.slice(allShown, replied < 0 ? frames.length : replied);
+    const bad = heldFrames.find((rows) => rows.some((row) => row.includes("Thinking")) && steeringGridProblem(rows, steer.needles) !== null);
+    if (bad) problems.push(`${steer.name}: a recorded frame has ${steeringGridProblem(bad, steer.needles)}\n${bad.join("\n")}`);
+    rmSync(root, { recursive: true, force: true });
+    root = null;
+  }
+  expect(problems).toEqual([]);
+}, 180_000);
 
 test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visible on every frame across tool boundary, skill handoff, and queued order", async () => {
   root = realpathSync(mkdtempSync(join(tmpdir(), "fx-steer-visible-")));
