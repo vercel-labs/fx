@@ -36,6 +36,7 @@ pub fn makePersistedToolResult(
     errdefer if (tool_image_handle) |handle| alloc.free(handle);
     const tool_images = if (memory) |info| if (tool_image_handle == null) try types.dupeToolImages(alloc, info.tool_images) else try alloc.alloc(types.ToolImage, 0) else try alloc.alloc(types.ToolImage, 0);
     errdefer types.freeToolImages(alloc, tool_images);
+    const opened_record = try types.dupeOpenedRecord(alloc, if (memory) |info| info.opened_record else null);
     var result: types.PersistedToolResult = .{
         .tool_images = tool_images,
         .tool_image_handle = tool_image_handle,
@@ -54,6 +55,8 @@ pub fn makePersistedToolResult(
         .command_output_replay = command_output_replay,
         .command_process_presentation = if (memory) |info| info.command_process_presentation else null,
         .terminal_action_presentation = if (memory) |info| info.terminal_action_presentation else null,
+        .subagent_started = if (memory) |info| info.subagent_started else false,
+        .opened_record = opened_record,
     };
     if (memory) |info| {
         if (info.committed_file_presentation) |presentation| {
@@ -600,6 +603,7 @@ pub fn freeTransientPersistedToolResult(
     if (result.command_output_replay) |replay| {
         types.freeCommandOutputReplay(alloc, replay);
     }
+    types.freeOpenedRecord(alloc, result.opened_record);
 }
 
 fn appendPersistedPermissionFeedback(
@@ -661,9 +665,10 @@ pub fn redactToolArgumentsJson(
     alloc: Allocator,
     tool_name: []const u8,
     arguments_json: []const u8,
-) ![]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch {
-        return maskTextForDisplay(alloc, arguments_json);
+) Allocator.Error![]u8 {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return maskTextForDisplay(alloc, arguments_json),
     };
     defer parsed.deinit();
 
@@ -672,8 +677,10 @@ pub fn redactToolArgumentsJson(
     };
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try writeRedactedJsonValue(alloc, &out.writer, parsed.value, policy, false);
-    return out.toOwnedSlice() catch return error.OutOfMemory;
+    writeRedactedJsonValue(alloc, &out.writer, parsed.value, policy, false) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+    };
+    return out.toOwnedSlice();
 }
 
 fn writeRedactedJsonValue(
@@ -1031,6 +1038,25 @@ test "redactToolArgumentsJson redacts credential keys without hiding benign meta
         "[REDACTED]",
         parsed.value.object.get("client_secret").?.string,
     );
+}
+
+test "FXC-2231: redactToolArgumentsJson allocation sweep returns OutOfMemory and never WriteFailed" {
+    const arguments_json =
+        \\{"url":"https://user:secret@example.com/path?token=abc","token":"secret-value-123456","count":7}
+    ;
+    const Sweep = struct {
+        fn run(alloc: Allocator, raw: []const u8) !void {
+            const redacted = try redactToolArgumentsJson(alloc, "web_fetch", raw);
+            defer alloc.free(redacted);
+            try std.testing.expect(std.mem.find(u8, redacted, "secret-value-123456") == null);
+            try std.testing.expect(std.mem.find(u8, redacted, "[REDACTED]") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{arguments_json});
+
+    const malformed = try redactToolArgumentsJson(std.testing.allocator, "web_fetch", "{not json");
+    defer std.testing.allocator.free(malformed);
+    try std.testing.expectEqualStrings("{not json", malformed);
 }
 
 test "durable execution memory pseudonymizes sensitive call ids consistently" {

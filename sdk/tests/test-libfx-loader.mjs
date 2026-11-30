@@ -94,11 +94,29 @@ await assert.rejects(
     !String(error.cause).includes("old addon must not receive ultrafast"),
 );
 
+await assert.rejects(
+  createFxEngine({
+    backend: "native",
+    nativeAddon: {
+      libfxApiVersion: 4,
+      createCore() { throw new Error("old addon must not receive google"); },
+    },
+    provider: "google",
+    model: "gemini-4-hydrogen",
+    credentials: () => ({ apiKey: "gm-k" }),
+  }),
+  (error) => error?.code === "LIBFX_NATIVE_CAPABILITY_UNAVAILABLE" &&
+    !String(error.cause).includes("old addon must not receive google"),
+);
+
 for (const gatewayChatUrl of [
   "http://attacker.example/chat",
   "https://[redacted]@example.com/chat",
   "https://example.com/chat",
   "file:///tmp/socket",
+  "http://localhost/chat",
+  "http://127.0.0.1/chat",
+  "http://[::1]/chat",
 ]) {
   await assert.rejects(
     createFxEngine({ backend: "native", nativeAddon: realNativeAddon, apiKey: "loader-key", gatewayChatUrl }),

@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const glob_pattern = @import("../../core/workspace/glob_pattern.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const mem_utils = @import("../../core/shared/mem_utils.zig");
+const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
 const pathing = @import("../../core/workspace/pathing.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
@@ -73,12 +74,23 @@ pub fn validate(_: tool_dispatch.DispatchContext, _: tool_dispatch.ToolInput) to
     return null;
 }
 
+const ListFilesFn = *const fn (Allocator, Allocator, []const u8, []const u8, tool_files.Options) tool_files.Error!tool_files.Listing;
+
 /// Searches the resolved root and returns an owned tool result body.
 pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     return callWithWorkspaceOptions(ctx, erased, .{});
 }
 
 fn callWithWorkspaceOptions(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput, list_options: tool_files.Options) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    return callWithList(ctx, erased, list_options, tool_files.list);
+}
+
+fn callWithList(
+    ctx: tool_dispatch.DispatchContext,
+    erased: tool_dispatch.ToolInput,
+    list_options: tool_files.Options,
+    list_files: ListFilesFn,
+) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const input = erased.as(Input);
 
     // The scan and the per-call work use the scratch allocator, so each search
@@ -93,7 +105,7 @@ fn callWithWorkspaceOptions(ctx: tool_dispatch.DispatchContext, erased: tool_dis
         if (tool_result_errors.isFilesystemAccessDenied(err)) {
             return .{ .failure = try tool_result_errors.filesystemAccessDeniedJson(ctx.allocator, "glob_files", input.path, err) };
         }
-        return .{ .failure = try ctx.allocator.print("Unable to resolve glob search root: {s} ({s})", .{ input.path, @errorName(err) }) };
+        return .{ .failure = try ctx.allocator.print("Unable to resolve glob search root: {f} ({s})", .{ model_context_encoding.scalar(input.path), @errorName(err) }) };
     };
     const static_base = if (requested_root.is_directory)
         extractStaticGlobBase(input.pattern)
@@ -105,7 +117,7 @@ fn callWithWorkspaceOptions(ctx: tool_dispatch.DispatchContext, erased: tool_dis
             if (tool_result_errors.isFilesystemAccessDenied(err)) {
                 return .{ .failure = try tool_result_errors.filesystemAccessDeniedJson(ctx.allocator, "glob_files", requested_root.absolute, err) };
             }
-            return .{ .failure = try ctx.allocator.print("Unable to resolve glob search root: {s} ({s})", .{ input.path, @errorName(err) }) };
+            return .{ .failure = try ctx.allocator.print("Unable to resolve glob search root: {f} ({s})", .{ model_context_encoding.scalar(input.path), @errorName(err) }) };
         }
     else
         requested_root;
@@ -132,9 +144,9 @@ fn callWithWorkspaceOptions(ctx: tool_dispatch.DispatchContext, erased: tool_dis
     options.include_hidden = options.include_hidden or shouldIncludeHidden(root_relative, input.pattern);
 
     if (root.is_directory) {
-        const listing = tool_files.list(ctx.scratch_allocator, arena, ctx.workspace_root, root.absolute, options) catch |err| switch (err) {
+        const listing = list_files(ctx.scratch_allocator, arena, ctx.workspace_root, root.absolute, options) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.FileNotFound => return .{ .failure = try ctx.allocator.print("Unable to discover glob candidates: {s} ({s})", .{ root.absolute, @errorName(err) }) },
+            error.FileNotFound => return .{ .failure = try ctx.allocator.print("Unable to discover glob candidates: {f} ({s})", .{ model_context_encoding.scalar(root.absolute), @errorName(err) }) },
         };
         const candidate_files = listing.files;
         completeness = .of(listing);
@@ -587,6 +599,41 @@ test "glob_files explicit ignored directory root follows active behavior" {
     try std.testing.expectEqualStrings("[glob] 1 matches for **/*.zig\n - node_modules/pkg/file.zig\n", result.body);
 }
 
+test "glob_files outside a repository names the entries it skipped by name" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    // The temporary folder sits below an ignored path, so the skipped names
+    // apply as they do outside a repository.
+    for ([_][]const u8{ "src/app.py", "build/config.py", "dist/old.py", "coverage/c.py" }) |sub_path| {
+        alloc.free(try writeTempFile(alloc, &tmp, sub_path, "MAX_RETRIES = 3\n"));
+    }
+    const note = "... skipped 3 entries named build, coverage, dist outside a git repository; pass path to search one\n";
+
+    var whole = try dispatchGlobFiles(alloc, workspace, "**/*.py", null);
+    defer whole.deinit(alloc);
+    try std.testing.expectEqual(.success, whole.status);
+    try std.testing.expectEqualStrings("[glob] 1 matches for **/*.py\n - src/app.py\n" ++ note, whole.body);
+
+    var count = try dispatchGlobFilesRaw(alloc, workspace, "{\"pattern\":\"**/*.py\",\"mode\":\"count\"}");
+    defer count.deinit(alloc);
+    try std.testing.expectEqualStrings("[glob] count 1 matches for **/*.py\n" ++ note, count.body);
+
+    var none = try dispatchGlobFiles(alloc, workspace, "**/*.txt", null);
+    defer none.deinit(alloc);
+    try std.testing.expectEqualStrings("[glob] no matches for **/*.txt\n" ++ note, none.body);
+
+    var inside = try dispatchGlobFiles(alloc, workspace, "**/*.py", "build");
+    defer inside.deinit(alloc);
+    try std.testing.expectEqualStrings("[glob] 1 matches for **/*.py\n - build/config.py\n", inside.body);
+
+    var static_base = try dispatchGlobFiles(alloc, workspace, "dist/*.py", null);
+    defer static_base.deinit(alloc);
+    try std.testing.expectEqualStrings("[glob] 1 matches for dist/*.py\n - dist/old.py\n", static_base.body);
+}
+
 test "glob_files resolver error for missing path returns failure result" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -599,6 +646,96 @@ test "glob_files resolver error for missing path returns failure result" {
 
     try std.testing.expectEqual(.failure, result.status);
     try std.testing.expectEqualStrings("Unable to resolve glob search root: missing (FileNotFound)", result.body);
+}
+
+test "glob_files encodes control bytes in search root resolution failures" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+
+    var missing_result = try dispatchGlobFiles(alloc, workspace, "*.zig", "bad\x1b[31m\x07\nmissing");
+    defer missing_result.deinit(alloc);
+    try std.testing.expectEqual(.failure, missing_result.status);
+    try std.testing.expect(std.mem.findScalar(u8, missing_result.body, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, missing_result.body, 0x07) == null);
+    try std.testing.expect(std.mem.findScalar(u8, missing_result.body, '\n') == null);
+    try std.testing.expectEqualStrings(
+        "Unable to resolve glob search root: bad&#x1b;[31m&#x07;&#x0a;missing (FileNotFound)",
+        missing_result.body,
+    );
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "escape");
+    try tmp.dir.createDirPath(io_mod.getIo(), "bad\x1b[31m\x07\ndir");
+    var outside_result = try dispatchGlobFiles(alloc, workspace, "../escape/*.zig", "bad\x1b[31m\x07\ndir");
+    defer outside_result.deinit(alloc);
+    try std.testing.expectEqual(.failure, outside_result.status);
+    try std.testing.expect(std.mem.findScalar(u8, outside_result.body, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, outside_result.body, 0x07) == null);
+    try std.testing.expect(std.mem.findScalar(u8, outside_result.body, '\n') == null);
+    try std.testing.expectEqualStrings(
+        "Unable to resolve glob search root: bad&#x1b;[31m&#x07;&#x0a;dir (PathOutsideWorkspace)",
+        outside_result.body,
+    );
+}
+
+test "glob_files keeps plain paths unchanged in search root resolution failures" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "escape");
+    try tmp.dir.createDirPath(io_mod.getIo(), "plain_dir");
+    var outside_result = try dispatchGlobFiles(alloc, workspace, "../escape/*.zig", "plain_dir");
+    defer outside_result.deinit(alloc);
+    try std.testing.expectEqual(.failure, outside_result.status);
+    try std.testing.expectEqualStrings(
+        "Unable to resolve glob search root: plain_dir (PathOutsideWorkspace)",
+        outside_result.body,
+    );
+}
+
+fn failingListFiles(_: Allocator, _: Allocator, _: []const u8, _: []const u8, _: tool_files.Options) tool_files.Error!tool_files.Listing {
+    return error.FileNotFound;
+}
+
+test "glob_files encodes control bytes and quotes in candidate discovery failures" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "bad\x1b[31m\x07\n\"dir");
+    var input = Input{
+        .pattern = try alloc.dupe(u8, "*.zig"),
+        .path = try alloc.dupe(u8, "bad\x1b[31m\x07\n\"dir"),
+    };
+    defer input.deinit(alloc);
+
+    const erased = tool_dispatch.ToolInput{ .ptr = &input, .deinit_fn = noopInputDeinit };
+    var result = try callWithList(.{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .permission_mode = .auto,
+        .workspace_root = workspace,
+        .max_list_entries = 10,
+    }, erased, .{}, failingListFiles);
+    defer result.deinit(alloc);
+
+    const body = switch (result) {
+        .failure => |body| body,
+        else => return error.TestExpectedFailure,
+    };
+    try std.testing.expect(std.mem.startsWith(u8, body, "Unable to discover glob candidates: "));
+    try std.testing.expect(std.mem.findScalar(u8, body, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, body, 0x07) == null);
+    try std.testing.expect(std.mem.findScalar(u8, body, '\n') == null);
+    try std.testing.expect(std.mem.findScalar(u8, body, '"') == null);
+    try std.testing.expect(std.mem.find(u8, body, "bad&#x1b;[31m&#x07;&#x0a;&quot;dir (FileNotFound)") != null);
 }
 
 test "glob_files permission denied directory returns structured recovery" {

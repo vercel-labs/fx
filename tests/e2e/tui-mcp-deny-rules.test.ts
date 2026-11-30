@@ -139,7 +139,7 @@ test.skipIf(!tmuxAvailable())("in the TUI a deny rule cannot be saved for an MCP
   const got: Record<string, string> = {};
   await launch("full-access", {}, [fakeGatewayFinalText("SESSION_SAVED"), ...turn(1, "SAVED_RULE_DONE", got)]);
   await tui!.sendText("Save this session first.");
-  await tui!.waitForText("SESSION_SAVED", 45_000);
+  await tui!.waitForReplyAndTurnEnd("SESSION_SAVED", 45_000);
   await tui!.waitForStableComposer(STEP);
   await tui!.sendText(`/permissions remember deny ${SMALL_TOOL} ${JSON.stringify({ text: "hello" })}`);
   await tui!.waitForText("could not prepare that exact permission action without executing it", STEP);

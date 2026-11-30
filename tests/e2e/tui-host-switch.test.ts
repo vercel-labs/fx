@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { processAlive } from "./process-alive";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
@@ -11,9 +12,15 @@ import {
   startDynamicFakeGateway,
   fakeGatewayFinalText,
   composerContains,
+  isEmptyComposerLine,
+  lastComposerLine,
   TmuxSession,
   tmuxAvailable,
+  turnSettled,
+  hasEmptyComposer,
 } from "./tmux-helpers";
+import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
+import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 
 // Switching between main and its subagents through the agent list, in one fx
 // process: ↓ on an empty composer or Ctrl+X opens it, moving through it shows
@@ -32,8 +39,12 @@ function mainRow(state = ""): RegExp {
   return new RegExp(`^ {2}main {2,}${state ? `.* {2,}${state}(?: {2,}|$)` : ""}`, "m");
 }
 
+// The time a working subagent's row shows after its state, such as "3s" or "1h2m3s".
+const ROW_ELAPSED = String.raw`\d+(?:h\d+m\d+s|m\d+s|s)`;
+
 function subagentRow(name: string, state = ""): RegExp {
-  return new RegExp(`^ {2}[\u251c\u2514] ${name} {2,}${state ? `.* {2,}${state}(?: {2,}|$)` : ""}`, "m");
+  const shown = state === "working" ? `working(?: ${ROW_ELAPSED})?` : state;
+  return new RegExp(`^ {2}[\u251c\u2514] ${name} {2,}${state ? `.* {2,}${shown}(?: {2,}|$)` : ""}`, "m");
 }
 
 // Expects the agent list in `pane` to show `rows` in this order, top to bottom.
@@ -58,14 +69,46 @@ function agentRows(paneEscapes: string): Array<{ name: string; selected: boolean
 }
 
 // Shows `agent`, "main" or a subagent's name, through the agent list: Ctrl+X
-// opens it whatever the composer holds, each arrow shows the next row's agent,
-// and Enter keeps it. Main's row comes first, then its working subagents, then
-// the rest by their latest reply. Those rows can move while the list is
-// open, so each step reads the rows again instead of counting them.
+// opens it whatever the composer holds, once fx has another agent to switch to
+// (`openAgentList`), each arrow shows the next row's agent, and Enter keeps it.
+// Main's row comes first, then its working subagents, then the rest by their
+// latest reply. Those rows can move while the list is open, so each step reads
+// the rows again instead of counting them.
 async function showAgent(session: TmuxSession, agent: string) {
   await selectAgent(session, agent);
   await session.sendKeys("Enter");
   await session.waitForPane((pane) => !pane.includes(LIST_HINT), 10_000);
+}
+
+// Main's row for its message to subagent `name` once the message is sent:
+// "Started writer" when it made the subagent, "Messaged writer" after.
+function sentRow(name: string): RegExp {
+  return new RegExp(`^\\s*\\S+ (?:Started|Messaged) ${name}\\s*$`, "m");
+}
+
+// Waits until main, on screen, shows it sent each of `agents` its message. Main
+// starts a subagent a moment after the prompt that asks it to, and until then
+// Ctrl+X opens no list: fx drops the key while only one agent is open.
+async function waitForSent(session: TmuxSession, ...agents: string[]) {
+  await session.waitForPane((pane) => agents.every((agent) => sentRow(agent).test(pane)), 30_000);
+}
+
+// The person opens the subagent's own screen and types a task there, so its turn
+// is one the person started. A turn main started is answered by main and its
+// request is never lent; a turn the person typed still lends its approval to
+// main's screen, which is the path these tests keep
+// (`tests/tla/subagent/TuiParentApproval.tla` NoStaleLent). Main is on screen.
+async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: string, task: string) {
+  await waitForSent(session, agent);
+  await typeTaskOnStartedSubagent(session, agent, ready, task);
+}
+
+// As `typeTaskOnSubagent`, for a subagent the test already saw main start,
+// from any agent's screen.
+async function typeTaskOnStartedSubagent(session: TmuxSession, agent: string, ready: string, task: string) {
+  await showAgent(session, agent);
+  await session.waitForPane((pane) => pane.includes(ready), 30_000);
+  await session.sendText(task);
 }
 
 // Waits until the open agent list highlights `agent`'s row, and returns the
@@ -81,10 +124,46 @@ async function waitForSelectedRow(session: TmuxSession, agent: string, timeoutMs
   }
 }
 
+// The trace file of the fx that `withFx` started last, which names why fx
+// refused a Ctrl+X. Empty when a test runs fx another way, and then
+// `openAgentList` can only wait out its timeout.
+let switchTrace = "";
+
+// That trace file's text, "" when fx has written none yet.
+function traceText(): string {
+  return switchTrace.length > 0 && existsSync(switchTrace) ? readFileSync(switchTrace, "utf8") : "";
+}
+
+// The refusal fx's trace holds after `mark`, the trace's length before a send,
+// such as "open_agent_list refused reason=no_other_agent", or "" when it holds
+// none.
+function refusedSince(mark: number): string {
+  const seen = traceText().slice(mark);
+  const line = seen.split("\n").find((value) => value.includes("open_agent_list refused"));
+  return line === undefined ? "" : line.slice(line.indexOf("open_agent_list refused"));
+}
+
+// Opens the agent list, which shows `LIST_HINT` while it is open. Ctrl+X opens
+// it whatever the composer holds, but fx drops the key while it has no other
+// agent to switch to, so a test that just asked main to start a subagent waits
+// for main's row for it first (`waitForSent`). fx saves a subagent before main's
+// row for it is drawn, so a key sent after that row is never refused. A refusal
+// fx traces fails the wait at once and names fx's reason.
+async function openAgentList(session: TmuxSession): Promise<string> {
+  const mark = traceText().length;
+  await session.sendKeys("C-x");
+  const pane = await session.waitForPane((value) => value.includes(LIST_HINT) || refusedSince(mark).length > 0, 10_000);
+  const refused = refusedSince(mark);
+  if (refused.length > 0) {
+    const why = refused.includes("reason=no_other_agent") ? ": Ctrl+X came before another agent was open" : "";
+    throw new Error(`fx ${refused}${why}`);
+  }
+  return pane;
+}
+
 // Opens the agent list and moves its highlight to `agent`'s row.
 async function selectAgent(session: TmuxSession, agent: string) {
-  await session.sendKeys("C-x");
-  await session.waitForText(LIST_HINT, 10_000);
+  await openAgentList(session);
   const deadline = Date.now() + 15_000;
   let rows = agentRows(await session.capturePaneEscapes());
   for (;;) {
@@ -161,6 +240,13 @@ async function waitForPaneTitle(session: TmuxSession, done: (title: string) => b
   throw new Error(`pane title never matched; last saw ${JSON.stringify(title)}`);
 }
 
+// The complete lines of a session log's text. What follows the last newline is a line fx is still appending, so a
+// test that reads the log while fx runs leaves it out. (`logLines` in saved-sessions.ts reads a log the same way, but
+// it parses every line and refuses a superseded one, which these readers do not.)
+function completeLogLines(text: string): string[] {
+  return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean);
+}
+
 // Every child line in the profile's saved session logs.
 function childLogLines(home: string): Array<{ kind?: string; work_id?: string; data?: { by?: string } }> {
   const sessions = join(home, ".fx", "sessions", "v2");
@@ -168,9 +254,33 @@ function childLogLines(home: string): Array<{ kind?: string; work_id?: string; d
   return readdirSync(sessions).flatMap((id) => {
     const log = join(sessions, id, "log.jsonl");
     if (!existsSync(log)) return [];
-    return readFileSync(log, "utf8").split("\n").filter((line) => line.includes('"child_')).map((line) => JSON.parse(line));
+    return completeLogLines(readFileSync(log, "utf8")).filter((line) => line.includes('"child_')).map((line) => JSON.parse(line));
   });
 }
+
+test("the child lines of a saved log leave out a line fx is still appending", () => {
+  const home = mkdtempSync(join(tmpdir(), "fx-host-switch-log-"));
+  try {
+    const folder = join(home, ".fx", "sessions", "v2", "ABCDEFGHIJKL");
+    mkdirSync(folder, { recursive: true });
+    const spawned = '{"v":1,"seq":2,"kind":"child_spawned","work_id":"fxuser:1","data":{"by":"user"}}\n';
+    const other = '{"v":1,"seq":1,"kind":"item","type":"user"}\n';
+    const finished = '{"v":1,"seq":3,"kind":"child_finished","work_id":"fxuser:1"}\n';
+    // A whole log, as before.
+    writeFileSync(join(folder, "log.jsonl"), other + spawned + finished);
+    expect(childLogLines(home).map((line) => line.kind)).toEqual(["child_spawned", "child_finished"]);
+    // The same log with the next line half written, and one whose last line is whole but has no newline yet.
+    writeFileSync(join(folder, "log.jsonl"), other + spawned + finished + '{"v":1,"seq":4,"kind":"child_fin');
+    expect(childLogLines(home).map((line) => line.kind)).toEqual(["child_spawned", "child_finished"]);
+    writeFileSync(join(folder, "log.jsonl"), other + spawned + finished.trimEnd());
+    expect(childLogLines(home).map((line) => line.kind)).toEqual(["child_spawned"]);
+    // A log that is only a half line has no lines.
+    writeFileSync(join(folder, "log.jsonl"), '{"v":1,"seq":1,"kind":"child_sp');
+    expect(childLogLines(home)).toEqual([]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
 
 // The tools a request offered the model, by name.
 function toolNames(body: string): string[] {
@@ -180,6 +290,14 @@ function toolNames(body: string): string[] {
 
 function latestUserText(body: string): string {
   return userTexts(body).at(-1) ?? "";
+}
+
+// The image placeholders the last user message lists in its
+// `<available_images>` block: a model without vision gets each attached image
+// there by name instead of its bytes.
+function availableImages(body: string): string[] {
+  const listed = /<available_images>([\s\S]*?)<\/available_images>/.exec(latestUserText(body))?.[1] ?? "";
+  return listed.match(/\[Image #\d+\]/g) ?? [];
 }
 
 // The text of the tool result `id` in a request body, or "" when it has none.
@@ -225,13 +343,13 @@ function outOfCredits(): Response {
 }
 
 // One model step that calls the subagent tool once per message, in order.
-function messageSteps(calls: Array<{ id: string; agent: string; message: string; profile?: string }>): Response {
+function messageSteps(calls: Array<{ id: string; agent: string; message: string; profile?: string; report?: string }>): Response {
   return fakeGatewaySse([
     ...calls.map((call) => ({
       type: "tool-call",
       toolCallId: call.id,
       toolName: "subagent",
-      input: { request: { action: "message", agent: call.agent, message: call.message, ...(call.profile ? { profile: call.profile } : {}) } },
+      input: { request: { action: "message", agent: call.agent, message: call.message, ...(call.profile ? { profile: call.profile } : {}), ...(call.report ? { report: call.report } : {}) } },
     })),
     { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
   ]);
@@ -254,11 +372,32 @@ function mainSessionLog(home: string): Array<{ kind?: string; type?: string; tur
   for (const id of readdirSync(sessions)) {
     const log = join(sessions, id, "log.jsonl");
     if (!existsSync(log)) continue;
-    const lines = readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    const lines = completeLogLines(readFileSync(log, "utf8")).map((line) => JSON.parse(line));
     if (lines.some((line) => line.kind === "child_spawned")) return lines;
   }
   return [];
 }
+
+test("main's saved log leaves out a line fx is still appending", () => {
+  const home = mkdtempSync(join(tmpdir(), "fx-host-switch-log-"));
+  try {
+    const folder = join(home, ".fx", "sessions", "v2", "ABCDEFGHIJKL");
+    mkdirSync(folder, { recursive: true });
+    const spawned = '{"v":1,"seq":1,"kind":"child_spawned","work_id":"fxuser:1"}\n';
+    const committed = '{"v":1,"seq":2,"kind":"turn_committed","turn":1}\n';
+    writeFileSync(join(folder, "log.jsonl"), spawned + committed);
+    expect(mainSessionLog(home).map((line) => line.kind)).toEqual(["child_spawned", "turn_committed"]);
+    writeFileSync(join(folder, "log.jsonl"), spawned + committed + '{"v":1,"seq":3,"kind":"turn_com');
+    expect(mainSessionLog(home).map((line) => line.kind)).toEqual(["child_spawned", "turn_committed"]);
+    writeFileSync(join(folder, "log.jsonl"), spawned + committed.trimEnd());
+    expect(mainSessionLog(home).map((line) => line.kind)).toEqual(["child_spawned"]);
+    // Before the line that spawned a subagent is whole, it is no log of main's yet.
+    writeFileSync(join(folder, "log.jsonl"), spawned.trimEnd());
+    expect(mainSessionLog(home)).toEqual([]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
 
 // Whether the trace log at `path` holds `text` yet.
 function traceHas(path: string, text: string): boolean {
@@ -313,11 +452,48 @@ function refused(): Response {
   }), { status: 400, headers: { "content-type": "application/json" } });
 }
 
+type SubagentRecordReport = { state: string; id: string; kind?: string; app?: string; title: string; msg: string };
+
+// Each subagent's own Program Status reports, decoded, in the order fx wrote
+// them; the root record's reports carry no id.
+function subagentRecords(stdout: Buffer): SubagentRecordReport[] {
+  const decode = (value?: string) => (value ? Buffer.from(value, "base64").toString("utf8") : "");
+  return [...stdout.toString("latin1").matchAll(/\x1b\]7501;([^\x1b]*)\x1b\\/g)]
+    .map((match) => Object.fromEntries(match[1]!.split(":").map((pair) => {
+      const at = pair.indexOf("=");
+      return [pair.slice(0, at), pair.slice(at + 1)];
+    })) as Record<string, string | undefined>)
+    .filter((fields) => fields.id?.startsWith("subagent/"))
+    .map((fields) => ({
+      state: fields.state ?? "",
+      id: fields.id!,
+      kind: fields.kind,
+      app: fields.app,
+      title: decode(fields.title),
+      msg: decode(fields.msg),
+    }));
+}
+
+// A user skill, which fx finds in the profile's skills folder.
+function writeHostSwitchSkill(home: string, name: string) {
+  const dir = join(home, ".fx", "skills", name);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: A test skill named ${name}.\n---\n\n# ${name}\n`);
+}
+
 // A reply the test holds back until it calls `release`.
 function held() {
   let release!: () => void;
   const promise = new Promise<void>((resolve) => (release = resolve));
   return { promise, release };
+}
+
+// The seconds a "worker" row in the agent list shows after "working", or -1
+// when no such row shows a time.
+function workerTurnSeconds(pane: string): number {
+  const match = /^ {2}[\u251c\u2514] worker .*working (?:(\d+)h)?(?:(\d+)m)?(\d+)s\b/m.exec(pane);
+  if (!match) return -1;
+  return Number(match[1] ?? 0) * 3600 + Number(match[2] ?? 0) * 60 + Number(match[3]);
 }
 
 // What main's report request has to carry, because the report missed main's
@@ -340,18 +516,23 @@ async function reportBehindAnsweredPrompt(prompt: "approval" | "question") {
   const mainTurnEnded = held();
   const reports: string[] = [];
   let writerCalls = 0;
+  let writerDone = false;
   let tracePath = "";
   const env: Record<string, string> = {};
   const promptText = prompt === "approval" ? "Subagent writer needs permission" : "SWITCH_QUESTION pick one";
-  await withFx((body) => {
+  await withFx(async (body) => {
     const latest = latestUserText(body);
     if (latest.startsWith(REPORT_HEADER)) {
       reports.push(body);
       return text(`main_report_${reports.length}`, `SWITCH_MAIN_REPORT_${reports.length}`);
     }
+    if (latest.includes("SWITCH_READY_TASK")) return text("child_ready", "SWITCH_WRITER_READY");
     if (latest.includes("SWITCH_WRITE_TASK")) {
       writerCalls += 1;
-      if (writerCalls > 1) return text("child_done", "SWITCH_WRITER_DONE");
+      if (writerCalls > 1) {
+        writerDone = true;
+        return text("child_done", "SWITCH_WRITER_DONE");
+      }
       return prompt === "approval"
         ? toolCall("child_write", "write_file", { path: "switch-child.txt", content: "SWITCH_WROTE\n" })
         : toolCall("child_ask", "ask_user_question", {
@@ -361,13 +542,17 @@ async function reportBehindAnsweredPrompt(prompt: "approval" | "question") {
     if (latest.includes("SWITCH_HELPER_TASK")) return mainTurnEnded.promise.then(() => text("helper_done", "SWITCH_HELPER_DONE"));
     if (!body.includes('"main_w"')) {
       return messageSteps([
-        { id: "main_w", agent: "writer", message: "SWITCH_WRITE_TASK", ...(prompt === "approval" ? { profile: "writer" } : {}) },
+        { id: "main_w", agent: "writer", message: prompt === "approval" ? "SWITCH_READY_TASK" : "SWITCH_WRITE_TASK", ...(prompt === "approval" ? { profile: "writer", report: "never" } : {}) },
         { id: "main_h", agent: "helper", message: "SWITCH_HELPER_TASK" },
       ]);
     }
     return promptShown.promise.then(() => text("main_one", "SWITCH_MAIN_ONE"));
   }, async (session) => {
     await session.sendText("SWITCH_USER");
+    if (prompt === "approval") {
+      await typeTaskOnSubagent(session, "writer", "SWITCH_WRITER_READY", "SWITCH_WRITE_TASK");
+      await showAgent(session, "main");
+    }
     await session.waitForText(promptText, 30_000);
     promptShown.release();
     await until("main's first turn to end", () => traceHas(tracePath, "event=processing_finished turn_id=1 "));
@@ -388,7 +573,7 @@ async function reportBehindAnsweredPrompt(prompt: "approval" | "question") {
     mkdirSync(folder, { recursive: true });
     writeFileSync(join(folder, "profile.json"), JSON.stringify({
       description: "Writes one file",
-      tools: ["read_file", "write_file"],
+      tools: ["read_file", "write_file", "glob_files"],
       permission_mode: "ask",
     }));
   }, false, env);
@@ -423,6 +608,11 @@ interface Run {
   launch: (args?: string) => Promise<TmuxSession>;
   /// The first fx's terminal recording, when `withFx` was asked to record.
   tape: string;
+  /// Every request the fake gateway answered, in order, with its headers: the
+  /// model rides `ai-language-model-id`, not the body.
+  requests: Array<{ body: string; headers: Headers }>;
+  /// The file the first fx writes its stderr to, when `withFx` keeps it.
+  stderrPath?: string;
 }
 
 async function withFx(
@@ -430,21 +620,28 @@ async function withFx(
   run: (session: TmuxSession, context: Run) => Promise<void>,
   setupHome: (home: string) => void = () => {},
   record = false,
-  env: Record<string, string> = {},
+  env: Record<string, string | undefined> = {},
   gatewayOptions: Parameters<typeof startDynamicFakeGateway>[1] = {},
+  launchArgs = "",
+  keepStderr = false,
 ) {
   const gateway = startDynamicFakeGateway(respond, gatewayOptions);
   const home = createIsolatedTestHome();
   const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-switch-")));
+  const stderrPath = keepStderr ? join(home, "fx-stderr.log") : undefined;
   mkdirSync(join(home, ".fx"), { recursive: true });
   writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none" }));
   setupHome(home);
   const sessions: TmuxSession[] = [];
   const tape = join(workspace, "fx.fxtape");
+  // Every fx here traces the input scope, so a test can see why a switch key
+  // opened no list. A test that reads its own trace passes its path in `env`.
+  switchTrace = env.FX_TRACE_LOG ?? join(home, "fx-trace.log");
   const launch = async (args = "") => {
     const session = await TmuxSession.create({
       cmd: args ? `${JSON.stringify(FX_BIN)} ${args}` : FX_BIN,
       cwd: workspace,
+      stderrPath,
       env: {
         HOME: home,
         AI_GATEWAY_API_KEY: "fake-switch-key",
@@ -455,6 +652,10 @@ async function withFx(
         FX_PERMISSION_MODE: "auto",
         FX_AUTO_UPGRADE: "0",
         FX_SOUND: "0",
+        FX_TRACE_LOG: switchTrace,
+        // A test that reads its own trace decides what it records; every other
+        // fx here records the input scope, which holds the refusal lines.
+        ...(env.FX_TRACE_LOG === undefined && env.FX_TRACE_SCOPES === undefined ? { FX_TRACE_SCOPES: "input" } : {}),
         ...(record && sessions.length === 0 ? { FX_RECORD: tape } : {}),
         ...env,
       },
@@ -466,7 +667,7 @@ async function withFx(
     return session;
   };
   try {
-    await run(await launch(), { workspace, home, launch, tape });
+    await run(await launch(launchArgs), { workspace, home, launch, tape, requests: gateway.requests, stderrPath });
     return gateway.requests.map((request) => request.body);
   } finally {
     gateway.stop();
@@ -477,6 +678,28 @@ async function withFx(
       rmSync(workspace, { recursive: true, force: true });
     }
   }
+}
+
+function expectCommittedBeforeNextTurn(traceText: string, completedTurnsBeforeReport: number) {
+  const rootSessionId = /\[wiring\] action=Open session=([^\s]+)/.exec(traceText)?.[1];
+  expect(rootSessionId).toBeDefined();
+  const lines = traceText.split("\n");
+  const commitLines: number[] = [];
+  const beginLines: number[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (line.includes(`[wiring] action=EndTurn session=${rootSessionId} end=commit`)) commitLines.push(i);
+    if (line.includes(`[wiring] action=BeginTurn session=${rootSessionId}`)) beginLines.push(i);
+  }
+  expect(commitLines.length).toBeGreaterThanOrEqual(completedTurnsBeforeReport);
+  expect(beginLines.length).toBeGreaterThanOrEqual(completedTurnsBeforeReport + 1);
+  const commitIdx = commitLines[completedTurnsBeforeReport - 1]!;
+  const nextBeginIdx = beginLines[completedTurnsBeforeReport]!;
+  expect(commitIdx).toBeLessThan(nextBeginIdx);
+  expect(lines.slice(commitIdx + 1, nextBeginIdx).some((line) => line.includes("[worker] event=worker_begin "))).toBe(true);
+  const heldCount = traceText.match(/event=commit_gate_held\b/g)?.length ?? 0;
+  const releasedCount = traceText.match(/event=commit_gate_released [^\n]*reason=committed/g)?.length ?? 0;
+  expect(releasedCount).toBe(heldCount);
 }
 
 // Main starts a writer and a helper that finishes. The writer's prompt (an
@@ -497,27 +720,37 @@ async function withFx(
 // the loop committed them.
 async function reportWhilePromptStaysOpen(prompt: "approval" | "question" | "none", reportDelayMs = 0, secondReport = false) {
   const promptShown = held();
+  const turnStarted = held();
   const writerReleased = held();
   const mainTurnEnded = held();
   const reportTurnEnded = held();
   const reports: string[] = [];
   let writerCalls = 0;
+  let writerDone = false;
   let tracePath = "";
   const env: Record<string, string> = {};
   const promptText = prompt === "approval" ? "Subagent writer needs permission" : "SWITCH_QUESTION pick one";
-  await withFx((body) => {
+  await withFx(async (body) => {
     const latest = latestUserText(body);
     if (latest.startsWith(REPORT_HEADER)) {
       reports.push(body);
       return text(`main_report_${reports.length}`, `SWITCH_MAIN_REPORT_${reports.length}`);
     }
+    if (latest.includes("SWITCH_READY_TASK")) return text("child_ready", "SWITCH_WRITER_READY");
     if (latest.includes("SWITCH_WRITE_TASK")) {
       writerCalls += 1;
-      if (writerCalls > 1) return text("child_done", "SWITCH_WRITER_DONE");
+      if (writerCalls > 1) {
+        writerDone = true;
+        return text("child_done", "SWITCH_WRITER_DONE");
+      }
       if (prompt === "none") return writerReleased.promise.then(() => text("child_done", "SWITCH_WRITER_DONE"));
-      return prompt === "approval"
-        ? toolCall("child_write", "write_file", { path: "switch-child.txt", content: "SWITCH_WROTE\n" })
-        : toolCall("child_ask", "ask_user_question", {
+      if (prompt === "approval") {
+        // The request waits for the turn under test, so the prompt is up while
+        // main's turn runs, as it was before Part 2.
+        await turnStarted.promise;
+        return toolCall("child_write", "write_file", { path: "switch-child.txt", content: "SWITCH_WROTE\n" });
+      }
+      return toolCall("child_ask", "ask_user_question", {
           questions: [{ question: "SWITCH_QUESTION pick one", options: [{ label: "SWITCH_A" }, { label: "SWITCH_B" }] }],
         });
     }
@@ -528,20 +761,51 @@ async function reportWhilePromptStaysOpen(prompt: "approval" | "question" | "non
       return reportTurnEnded.promise.then(() => Bun.sleep(reportDelayMs)).then(() => text("scout_done", "SWITCH_SCOUT_DONE"));
     }
     if (!body.includes('"main_w"')) {
+      // For an approval the first turn only starts the writer and ends with its
+      // own marker, so no screen switch happens during the turn under test.
+      if (prompt === "approval") {
+        return messageSteps([
+          { id: "main_w", agent: "writer", message: "SWITCH_READY_TASK", profile: "writer", report: "never" },
+        ]);
+      }
       return messageSteps([
-        { id: "main_w", agent: "writer", message: "SWITCH_WRITE_TASK", ...(prompt === "approval" ? { profile: "writer" } : {}) },
+        { id: "main_w", agent: "writer", message: "SWITCH_WRITE_TASK" },
         { id: "main_h", agent: "helper", message: "SWITCH_HELPER_TASK" },
         ...(secondReport ? [{ id: "main_s", agent: "scout", message: "SWITCH_SCOUT_TASK" }] : []),
       ]);
     }
+    if (prompt === "approval") {
+      if (!latest.includes("SWITCH_TURN")) return text("main_ready", "SWITCH_MAIN_READY");
+      if (!body.includes('"main_h"')) {
+        turnStarted.release();
+        return messageSteps([
+          { id: "main_h", agent: "helper", message: "SWITCH_HELPER_TASK" },
+          ...(secondReport ? [{ id: "main_s", agent: "scout", message: "SWITCH_SCOUT_TASK" }] : []),
+        ]);
+      }
+    }
     return promptShown.promise.then(() => text("main_one", "SWITCH_MAIN_ONE"));
-  }, async (session, { home }) => {
+  }, async (session, { home, workspace }) => {
     const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
     await session.sendText("SWITCH_USER");
-    if (prompt === "none") await until("the writer's first request", () => writerCalls >= 1);
+    if (prompt === "approval") {
+      // The first turn ends first; the person types on the writer's screen and
+      // comes back; their second prompt starts the turn the report waits on.
+      await session.waitForText("SWITCH_MAIN_READY", 30_000);
+      // The write request waits for the turn under test, so the person can get
+      // back to main and start it before any prompt takes their keys.
+      await typeTaskOnSubagent(session, "writer", "SWITCH_WRITER_READY", "SWITCH_WRITE_TASK");
+      await showAgent(session, "main");
+      await session.waitForComposer(15_000);
+      await session.sendText("SWITCH_USER SWITCH_TURN");
+      await session.waitForText(promptText, 30_000);
+    } else if (prompt === "none") await until("the writer's first request", () => writerCalls >= 1);
     else await session.waitForText(promptText, 30_000);
     promptShown.release();
-    await until("main's first turn to end", () => traceHas(tracePath, "event=processing_finished turn_id=1 "));
+    // For an approval the turn under test is main's second, the first having
+    // only started the writer.
+    const turnId = prompt === "approval" ? 2 : 1;
+    await until("main's turn under test to end", () => traceHas(tracePath, `event=processing_finished turn_id=${turnId} `));
     mainTurnEnded.release();
     await until("main's request for the helper's report", () => reports.length >= 1);
 
@@ -555,8 +819,8 @@ async function reportWhilePromptStaysOpen(prompt: "approval" | "question" | "non
     if (prompt === "none") {
       await session.waitForText("SWITCH_MAIN_REPORT_1", 30_000);
     } else {
-      // It came with the prompt still open: the save released it.
-      expect(trace()).toMatch(/event=commit_gate_released [^\n]*reason=committed/);
+      // It came with the prompt still open: the turn committed before the report turn started.
+      expectCommittedBeforeNextTurn(trace(), 1);
       const open = await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_ONE") && pane.includes(promptText), 15_000);
 
       // The first turn shows above the open prompt, once, and the prompt stays.
@@ -573,7 +837,7 @@ async function reportWhilePromptStaysOpen(prompt: "approval" | "question" | "non
       const mainWorker = /event=processing_finished turn_id=1 worker=(\w+)/.exec(trace())?.[1];
       expect(mainWorker).toBeDefined();
       await until("the report's turn to end", () =>
-        trace().split("\n").filter((line) => line.includes("event=processing_finished") && line.includes(`worker=${mainWorker} `)).length >= 2);
+        trace().split("\n").filter((line) => line.includes("event=processing_finished") && line.includes(`worker=${mainWorker} `)).length >= (prompt === "approval" ? 3 : 2));
       reportTurnEnded.release();
       await until("main's request for the scout's report", () => reports.length >= 2);
       // The second report was posted before the loop committed the report's turn,
@@ -581,7 +845,7 @@ async function reportWhilePromptStaysOpen(prompt: "approval" | "question" | "non
       expectReportCarriesFirstTurn(reports[1]!, "SWITCH_MAIN_ONE", ["main_w", "main_h", "main_s"]);
       expect(reports[1]).toContain("SWITCH_MAIN_REPORT_1");
       expect(trace()).not.toContain("event=commit_gate_expired");
-      expect(trace().match(/event=commit_gate_released [^\n]*reason=committed/g)?.length).toBe(2);
+      expectCommittedBeforeNextTurn(trace(), 2);
       const second = await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_REPORT_1") && pane.includes(promptText), 15_000);
       expect(second).not.toContain("SWITCH_MAIN_REPORT_2");
       expect((await session.captureFullScrollback()).split("SWITCH_MAIN_REPORT_1").length - 1).toBe(1);
@@ -589,7 +853,15 @@ async function reportWhilePromptStaysOpen(prompt: "approval" | "question" | "non
 
     if (prompt === "none") writerReleased.release();
     else await session.sendKeys("1");
-    const reportTurns = secondReport ? 3 : 2;
+    if (prompt === "approval") {
+      // A typed turn owes no report, so the write and the writer's own answer
+      // stand in for it; the question and out_of_credits variants still cover
+      // the writer's report after an answered prompt.
+      const written = join(workspace, "switch-child.txt");
+      await until("the writer's write", () => existsSync(written) && readFileSync(written, "utf8") === "SWITCH_WROTE\n");
+      await until("the writer's answer", () => writerDone);
+    }
+    const reportTurns = prompt === "approval" ? (secondReport ? 2 : 1) : (secondReport ? 3 : 2);
     await session.waitForText("SWITCH_MAIN_REPORT_1", 30_000);
     await until("the writer's report turn", () => reports.length >= reportTurns);
     await session.waitForText(`SWITCH_MAIN_REPORT_${reportTurns}`, 30_000);
@@ -637,66 +909,142 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   }
 
   test(
+    "a prompt and a subagent's report go on while two other subagents hold older skill catalogs",
+    async () => {
+      // Each turn keeps the skill catalog it started with until it ends. Two
+      // subagents hold two older catalogs when a skill changes and the person
+      // sends a prompt, which waits for its skill refresh. That refresh must
+      // not wait for those subagents: while the prompt waits, no turn starts
+      // on main, a subagent's report included.
+      const slow = held();
+      const quick = held();
+      const asked = new Set<string>();
+      let mainCalls = 0;
+      const bodies = await withFx(async (body) => {
+        const task = userTexts(body)[0] ?? "";
+        for (const name of ["OLDEST_TASK", "OLDER_TASK", "QUICK_TASK"]) {
+          if (!task.includes(name)) continue;
+          asked.add(name);
+          await (name === "QUICK_TASK" ? quick.promise : slow.promise);
+          return text(name, `${name}_DONE`);
+        }
+        mainCalls += 1;
+        const subagent = (agent: string, message: string) =>
+          toolCall(`main_${mainCalls}`, "subagent", { request: { action: "message", agent, message } });
+        if (mainCalls === 1) return subagent("oldest", "OLDEST_TASK wait");
+        if (mainCalls === 2) return text("main_one", "MAIN_ONE");
+        if (mainCalls === 3) return subagent("older", "OLDER_TASK wait");
+        if (mainCalls === 4) return subagent("quick", "QUICK_TASK wait");
+        if (mainCalls === 5) return text("main_two", "MAIN_TWO");
+        return text(`main_${mainCalls}`, `MAIN_REPLY_${mainCalls}`);
+      }, async (session, { home, requests }) => {
+        const mainAsked = (needle: string) =>
+          requests.some((request) => isMainRequest(request.body) && userTexts(request.body).some((text) => text.includes(needle)));
+        // The oldest subagent's turn holds the launch catalog.
+        await session.sendText("SWITCH_USER start the oldest");
+        await until("the oldest subagent's request", () => asked.has("OLDEST_TASK"), 20_000);
+        await session.waitForText("MAIN_ONE", 30_000);
+        await session.waitForComposer(15_000);
+
+        // A new skill: this prompt's refresh replaces that catalog, which the
+        // oldest subagent still holds, and the next two subagents hold the new one.
+        writeHostSwitchSkill(home, "beta");
+        await session.sendText("SECOND_PROMPT start two more");
+        await until("the newer subagents' requests", () => asked.has("OLDER_TASK") && asked.has("QUICK_TASK"), 20_000);
+        await session.waitForText("MAIN_TWO", 30_000);
+        await session.waitForComposer(15_000);
+
+        // Another new skill while both catalogs are held.
+        writeHostSwitchSkill(home, "gamma");
+        await session.sendText("THIRD_PROMPT after the second skill change");
+        quick.release();
+        await until("the third prompt's request", () => mainAsked("THIRD_PROMPT"), 20_000);
+        await until("the quick subagent's report", () => mainAsked("QUICK_TASK_DONE"), 20_000);
+        slow.release();
+      }, (home) => writeHostSwitchSkill(home, "alpha"));
+      slow.release();
+      quick.release();
+      expect(bodies.filter(isMainRequest).some((body) => userTexts(body).some((text) => text.includes("THIRD_PROMPT")))).toBe(true);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "the agent list shows a subagent's conversation, which takes messages typed there",
     async () => {
       let mainCalls = 0;
-      const bodies = await withFx((body) => {
-        if (!isMainRequest(body)) {
-          if (latestUserText(body).includes("SWITCH_TYPED")) return text("child_reply", "SWITCH_CHILD_REPLY");
-          return text("child_answer", "SWITCH_CHILD_ANSWER");
-        }
-        mainCalls += 1;
-        if (mainCalls === 1) {
-          return toolCall("main_sub", "subagent", {
-            request: { action: "message", agent: "reviewer", message: "SWITCH_TASK look for nothing" },
-          });
-        }
-        return text("main_final", "SWITCH_MAIN_FINAL");
-      }, async (session) => {
-        await session.sendText("SWITCH_USER");
-        await session.waitForText("SWITCH_MAIN_FINAL", 30_000);
-        await session.waitForComposer(15_000);
+      const mainTurn1Done = held();
+      try {
+        const bodies = await withFx(async (body) => {
+          if (!isMainRequest(body)) {
+            if (latestUserText(body).includes("SWITCH_TYPED")) return text("child_reply", "SWITCH_CHILD_REPLY");
+            // Hold the subagent's reply until main's first turn has finished so
+            // its report always starts a third main request instead of joining
+            // the second.
+            await mainTurn1Done.promise;
+            return text("child_answer", "SWITCH_CHILD_ANSWER");
+          }
+          mainCalls += 1;
+          if (mainCalls === 1) {
+            return toolCall("main_sub", "subagent", {
+              request: { action: "message", agent: "reviewer", message: "SWITCH_TASK look for nothing" },
+            });
+          }
+          if (mainCalls === 2) return text("main_final", "SWITCH_MAIN_FINAL");
+          return text("main_report", "SWITCH_MAIN_REPORT_DONE");
+        }, async (session) => {
+          await session.sendText("SWITCH_USER");
+          await session.waitForText("SWITCH_MAIN_FINAL", 30_000);
+          await session.waitForComposer(15_000);
+          mainTurn1Done.release();
 
-        // The subagent's conversation replaces main's, and the footer names it.
-        await showAgent(session, "reviewer");
-        const subagent = await session.waitForPane((pane) =>
-          pane.includes("SWITCH_CHILD_ANSWER") && pane.includes("reviewer \u00b7 "), 15_000);
-        expect(subagent).toContain("SWITCH_TASK look for nothing");
-        // A new subagent opens with fx's welcome, as a fresh fx does.
-        expect(subagent).toContain("Run /help for commands");
-        expect(subagent).not.toContain("SWITCH_MAIN_FINAL");
-        expect(await session.captureFullScrollback()).not.toContain("SWITCH_USER");
+          // The subagent's conversation replaces main's, and the footer names it.
+          await showAgent(session, "reviewer");
+          const subagent = await session.waitForPane((pane) =>
+            pane.includes("SWITCH_CHILD_ANSWER") && pane.includes("reviewer \u00b7 "), 15_000);
+          expect(subagent).toContain("SWITCH_TASK look for nothing");
+          // A new subagent opens with fx's welcome, as a fresh fx does.
+          expect(subagent).toContain("Run /help for commands");
+          expect(subagent).not.toContain("SWITCH_MAIN_FINAL");
+          expect(await session.captureFullScrollback()).not.toContain("SWITCH_USER");
 
-        // Typed here, it is a message to the subagent.
-        await session.sendText("SWITCH_TYPED to the subagent");
-        await session.waitForText("SWITCH_CHILD_REPLY", 30_000);
+          // Typed here, it is a message to the subagent.
+          await session.sendText("SWITCH_TYPED to the subagent");
+          await session.waitForText("SWITCH_CHILD_REPLY", 30_000);
 
-        // Main's session commands stay on main's screen, /clear and /reset
-        // included: on a subagent they would replace its saved conversation.
-        for (const command of ["/new", "/clear", "/reset", "/fork", "/resume"]) {
-          await session.sendText(command);
-          await session.waitForText(`${command} works on main's screen`, 15_000);
-        }
-        expect(await session.capturePane()).toContain("SWITCH_CHILD_REPLY");
+          // Main's session commands stay on main's screen, /clear and /reset
+          // included: on a subagent they would replace its saved conversation.
+          for (const command of ["/new", "/clear", "/reset", "/fork", "/resume"]) {
+            await session.sendText(command);
+            await session.waitForText(`${command} works on main's screen`, 15_000);
+          }
+          expect(await session.capturePane()).toContain("SWITCH_CHILD_REPLY");
 
-        // Main is as it was.
-        await showAgent(session, "main");
-        const main = await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_FINAL"), 15_000);
-        expect(main).toContain("SWITCH_USER");
-        expect(main).not.toContain("SWITCH_CHILD_REPLY");
-        // The footer names main, not the subagent.
-        expect(main).not.toMatch(/^reviewer \u00b7 /m);
-        // The subagent's report of main's message shows as a subagent row.
-        expect(main).toContain("reviewer finished");
-      });
+          // Main is as it was, and its report turn has finished.
+          await showAgent(session, "main");
+          const main = await session.waitForPane((pane) =>
+            pane.includes("SWITCH_MAIN_FINAL") &&
+            pane.includes("SWITCH_MAIN_REPORT_DONE") &&
+            pane.includes("reviewer finished") &&
+            turnSettled(pane), 15_000);
+          expect(main).toContain("SWITCH_USER");
+          expect(main).not.toContain("SWITCH_CHILD_REPLY");
+          // The footer names main, not the subagent.
+          expect(main).not.toMatch(/^reviewer \u00b7 /m);
+          // The subagent's report of main's message shows as a subagent row.
+          expect(main).toContain("reviewer finished");
+        });
 
-      // Main's model never sees the answer to a message it did not send: its
-      // call, the turn after the receipt, and the turn the report started.
-      const mainBodies = bodies.filter(isMainRequest);
-      expect(mainBodies.length).toBe(3);
-      for (const body of mainBodies) expect(body).not.toContain("SWITCH_CHILD_REPLY");
-      expect(mainBodies.filter((body) => body.includes("SWITCH_CHILD_ANSWER"))).toHaveLength(1);
-      expect(bodies.some((body) => !isMainRequest(body) && latestUserText(body).includes("SWITCH_TYPED"))).toBe(true);
+        // Main's model never sees the answer to a message it did not send: its
+        // call, the turn after the receipt, and the turn the report started.
+        const mainBodies = bodies.filter(isMainRequest);
+        expect(mainBodies.length).toBe(3);
+        for (const body of mainBodies) expect(body).not.toContain("SWITCH_CHILD_REPLY");
+        expect(mainBodies.filter((body) => body.includes("SWITCH_CHILD_ANSWER"))).toHaveLength(1);
+        expect(bodies.some((body) => !isMainRequest(body) && latestUserText(body).includes("SWITCH_TYPED"))).toBe(true);
+      } finally {
+        mainTurn1Done.release();
+      }
     },
     TIMEOUT,
   );
@@ -716,8 +1064,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         return text("main_final", "SWITCH_MAIN_FINAL");
       }, async (session, { workspace, tape }) => {
         await session.sendText("SWITCH_USER");
-        await session.waitForText("SWITCH_MAIN_FINAL", 30_000);
-        await session.waitForComposer(15_000);
+        await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_FINAL") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
 
         // Main's unsent draft holds an image and text.
         const image = join(workspace, "switch-draft.png");
@@ -774,8 +1121,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         return text("main_final", "SWITCH_MAIN_FINAL");
       }, async (session) => {
         await session.sendText("SWITCH_USER");
-        await session.waitForText("SWITCH_MAIN_FINAL", 30_000);
-        await session.waitForComposer(15_000);
+        await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_FINAL") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
         await showAgent(session, "reviewer");
         await session.waitForPane((pane) => pane.includes("reviewer \u00b7 "), 15_000);
         // Shutdown is main's own: quitting here used to stop the subagent in
@@ -822,7 +1168,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         return text("main_done", "SWITCH_MAIN_DONE");
       }, async (session) => {
         await session.sendText("SWITCH_USER");
-        await session.waitForText("SWITCH_MAIN_DONE", 30_000);
+        await session.waitForReplyAndTurnEnd("SWITCH_MAIN_DONE", 30_000);
         expect(childCalls).toBe(1);
         await showAgent(session, "worker");
         await session.waitForPane((pane) => pane.includes("SWITCH_STOP_TASK") && pane.includes("worker \u2193"), 15_000);
@@ -834,6 +1180,82 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await showAgent(session, "main");
         // Main hears of the dropped message from the stopped work's report.
         await session.waitForText("SWITCH_MAIN_SAW_DROP", 30_000);
+        first.release();
+        // The message main sent while it worked never ran.
+        expect(childCalls).toBe(1);
+      });
+    },
+    TIMEOUT,
+  );
+
+  // main was told its second message joined the subagent's turn. The user's
+  // close ends that turn before it reads the message, so main must hear the
+  // count with the report that says the user closed the subagent.
+  test(
+    "the user's close of a working subagent drops the message main sent it while it worked, and its report counts it",
+    async () => {
+      let mainCalls = 0;
+      let childCalls = 0;
+      let report = "";
+      const first = held();
+      await withFx(async (body) => {
+        if (!isMainRequest(body)) {
+          childCalls += 1;
+          // The subagent's first turn waits here until the user closes it.
+          if (childCalls === 1) await first.promise;
+          return text("child_answer", "SWITCH_CHILD_RAN");
+        }
+        mainCalls += 1;
+        if (mainCalls === 1) {
+          return toolCall("main_sub", "subagent", {
+            request: { action: "message", agent: "worker", message: "SWITCH_CLOSE_TASK work slowly" },
+          });
+        }
+        if (mainCalls === 2) {
+          // Sent once the subagent's request is out, so the message waits in
+          // its turn, as in the Esc test above.
+          await until("the subagent's turn", () => childCalls >= 1);
+          return toolCall("main_more", "subagent", {
+            request: { action: "message", agent: "worker", message: "SWITCH_MORE one more thing" },
+          });
+        }
+        // The report says the user closed the subagent; its count is checked below.
+        if (body.includes('\\"cause\\":\\"user_close\\"')) {
+          report = body;
+          return text("main_saw", "SWITCH_MAIN_SAW_CLOSE");
+        }
+        return text("main_done", "SWITCH_MAIN_DONE");
+      }, async (session) => {
+        await session.sendText("SWITCH_USER");
+        await session.waitForReplyAndTurnEnd("SWITCH_MAIN_DONE", 30_000);
+        expect(childCalls).toBe(1);
+        // The close keys of the test above: Down opens the list on main's row,
+        // Down selects the subagent, Delete arms, Up keeps it, then Down, the
+        // forward Delete key arms, and Delete closes it.
+        await session.sendKeys("Down");
+        await session.waitForText("esc back", 10_000);
+        await session.sendKeys("BSpace");
+        await session.sendKeys("Down");
+        await session.waitForText("enter switch     delete close     esc back", 10_000);
+        await session.sendKeys("BSpace");
+        await session.waitForText("press delete again to close this subagent", 10_000);
+        await session.sendKeys("Up");
+        await session.waitForPane((pane) => !pane.includes("press delete again to close this subagent")
+          && mainRow().test(pane) && !pane.includes("delete close"), 10_000);
+        await session.sendKeys("Down");
+        await session.sendKeys("DC");
+        await session.waitForText("press delete again to close this subagent", 10_000);
+        await session.sendKeys("DC");
+        await session.waitForPane((pane) => !subagentRow("worker").test(pane) && pane.includes("esc back"), 15_000);
+        await session.sendKeys("Escape");
+        await session.waitForPane((pane) => !pane.includes("esc back"), 10_000);
+        await session.waitForText("SWITCH_MAIN_SAW_CLOSE", 30_000);
+        // Main's report says the user closed the subagent and counts the message.
+        expect(report).toContain('\\"cause\\":\\"user_close\\"');
+        expect(report).toContain('\\"dropped\\":1');
+        // One request: the first turn. The joined message is not a request,
+        // and the close ended the turn before it could start another.
+        expect(childCalls).toBe(1);
         first.release();
         // The message main sent while it worked never ran.
         expect(childCalls).toBe(1);
@@ -995,7 +1417,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           return text("main_done", "SWITCH_MAIN_DONE");
         }, async (session) => {
           await session.sendText("SWITCH_USER");
-          await session.waitForText("SWITCH_MAIN_DONE", 30_000);
+          await session.waitForReplyAndTurnEnd("SWITCH_MAIN_DONE", 30_000);
           await until("the subagent's turn", () => childCalls >= 1);
           await showAgent(session, "worker");
           await session.waitForPane((pane) => pane.includes("SWITCH_HALTED_TASK") && pane.includes("worker \u2193"), 15_000);
@@ -1060,6 +1482,68 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           expect(waitResult).toContain("ended without a report");
         }, () => {}, false, {
           FX_TRACE_LOG: tracePath,
+          FX_TEST_SUBAGENT_SETTLE_HELD: settleHeld,
+          FX_TEST_SUBAGENT_SETTLE_RELEASE: settleRelease,
+        });
+      } finally {
+        writeFileSync(settleRelease, "");
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  // The settle hold stops fx after it has told main that the subagent's work
+  // ended, and before it settles the subagent. Main's next message waits for
+  // the subagent in that window. The user's close drops that message after
+  // the subagent's last report, so main must still get the notice.
+  test(
+    "the user's close of a subagent whose report is already out still tells main what it dropped",
+    async () => {
+      const dir = realpathSync(mkdtempSync(join(tmpdir(), "fx-close-gap-")));
+      const settleHeld = join(dir, "settle-held");
+      const settleRelease = join(dir, "settle-release");
+      let childCalls = 0;
+      let moreResult = "";
+      try {
+        await withFx(async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            return text("child_answer", "CLOSEGAP_CHILD_DONE");
+          }
+          if (body.includes("The user closed it, and 1 of your messages waiting for it were dropped.")) {
+            return text("main_saw", "CLOSEGAP_MAIN_SAW_NOTICE");
+          }
+          if (!body.includes('"main_sub"')) {
+            return toolCall("main_sub", "subagent", { request: { action: "message", agent: "worker", message: "CLOSEGAP_TASK" } });
+          }
+          if (!body.includes('"main_more"')) {
+            // The worker's work has ended and its report is out; fx is held before it settles.
+            await until("the held end", () => existsSync(`${settleHeld}.1`), 30_000);
+            return toolCall("main_more", "subagent", { request: { action: "message", agent: "worker", message: "CLOSEGAP_MORE" } });
+          }
+          moreResult ||= toolResultText(body, "main_more");
+          return text("main_wait", "CLOSEGAP_MAIN_WAITING");
+        }, async (session) => {
+          await session.sendText("SWITCH_USER");
+          await session.waitForReplyAndTurnEnd("CLOSEGAP_MAIN_WAITING", 60_000);
+          expect(moreResult).toContain("is busy");
+          // Down opens the agent list on main's row, and the next Down selects worker.
+          await session.sendKeys("Down");
+          await session.waitForText("esc back", 10_000);
+          await session.sendKeys("Down");
+          await session.waitForText("enter switch     delete close     esc back", 10_000);
+          await session.sendKeys("DC");
+          await session.waitForText("press delete again to close this subagent", 10_000);
+          await session.sendKeys("DC");
+          await session.waitForPane((pane) => !subagentRow("worker").test(pane) && pane.includes("esc back"), 15_000);
+          await session.sendKeys("Escape");
+          await session.waitForPane((pane) => !pane.includes("esc back"), 10_000);
+          writeFileSync(settleRelease, "");
+          await session.waitForText("CLOSEGAP_MAIN_SAW_NOTICE", 30_000);
+          // The waiting message never ran: the worker made its one request.
+          expect(childCalls).toBe(1);
+        }, () => {}, false, {
           FX_TEST_SUBAGENT_SETTLE_HELD: settleHeld,
           FX_TEST_SUBAGENT_SETTLE_RELEASE: settleRelease,
         });
@@ -1147,9 +1631,9 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           // returns. Close only once main shows the message working, which it
           // does while the message waits for the start; a close before that
           // makes the message start a new worker instead. The worker's row
-          // reads "Messaged worker" after the first message and "worker
-          // working" while the second one waits.
-          await session.waitForPane((pane) => /^[●├└] worker working$/m.test(pane), 15_000);
+          // reads "Started worker" after the first message and "Messaging
+          // worker" while the second one waits.
+          await session.waitForPane((pane) => /^[●├└] Messaging worker$/m.test(pane), 15_000);
           await selectAgent(session, "worker");
           await session.sendKeys("BSpace");
           await session.waitForText("press delete again to close this subagent", 10_000);
@@ -1175,6 +1659,73 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
     TIMEOUT,
   );
 
+  // In the app a subagent's turn runs on its own agent. The start hold keeps
+  // its first work before that turn begins. Main's stop or close there must
+  // count the call's one message, and the turn must never begin: no run
+  // starts, and the worker sends no request.
+  for (const action of ["stop", "close"] as const) {
+    test(
+      `main's ${action} of a subagent's first work before its turn begins counts its message`,
+      async () => {
+        const dir = realpathSync(mkdtempSync(join(tmpdir(), "fx-hosted-stop-")));
+        const startHeld = join(dir, "start-held");
+        const startRelease = join(dir, "start-release");
+        const tracePath = join(dir, "trace.log");
+        const run = { answer: "", childCalls: 0, stage: 0, trace: "" };
+        try {
+          await withFx(
+            async (body) => {
+              if (!isMainRequest(body)) {
+                run.childCalls += 1;
+                return text("child_answer", "SWITCH_CHILD_RAN");
+              }
+              run.stage += 1;
+              if (run.stage === 1) {
+                return toolCall("main_sub", "subagent", { request: { action: "message", agent: "worker", message: "SWITCH_TASK first" } });
+              }
+              if (run.stage === 2) {
+                await until("the held start", () => existsSync(`${startHeld}.1`), 20_000);
+                return toolCall("main_end", "subagent", { request: { action, agent: "worker" } });
+              }
+              if (run.stage === 3) {
+                run.answer = toolResultText(body, "main_end");
+                writeFileSync(startRelease, "");
+              }
+              return text("main_done", "SWITCH_MAIN_DONE");
+            },
+            async (session) => {
+              await session.sendText("SWITCH_USER");
+              await session.waitForText("SWITCH_MAIN_DONE", 60_000);
+              // The work has ended as cancelled, so its turn can no longer begin.
+              await until(
+                "the work's cancelled end in the trace",
+                () => existsSync(tracePath) && /event=child_end child=\S+ work_id=\S+ outcome=cancelled/.test(readFileSync(tracePath, "utf8")),
+                20_000,
+              );
+              run.trace = readFileSync(tracePath, "utf8");
+            },
+            () => {},
+            false,
+            {
+              FX_TEST_SUBAGENT_START_HELD: startHeld,
+              FX_TEST_SUBAGENT_START_RELEASE: startRelease,
+              FX_TRACE: "1",
+              FX_TRACE_LOG: tracePath,
+            },
+          );
+        } finally {
+          writeFileSync(startRelease, "");
+          rmSync(dir, { recursive: true, force: true });
+        }
+        expect(run.answer).toContain("worker");
+        expect(run.answer).toContain("message waiting for it was dropped");
+        expect(run.trace).not.toContain("event=child_run_started");
+        expect(run.childCalls).toBe(0);
+      },
+      TIMEOUT,
+    );
+  }
+
   test(
     "a subagent's work that /quit cuts short reports after a resume, saying fx quit",
     async () => {
@@ -1198,7 +1749,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         return text("main_done", "SWITCH_MAIN_DONE");
       }, async (session, { home, launch }) => {
         await session.sendText("SWITCH_USER");
-        await session.waitForText("SWITCH_MAIN_DONE", 30_000);
+        await session.waitForReplyAndTurnEnd("SWITCH_MAIN_DONE", 30_000);
         const deadline = Date.now() + 15_000;
         while (childCalls === 0 && Date.now() < deadline) await Bun.sleep(50);
         expect(childCalls).toBe(1);
@@ -1248,8 +1799,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         return text("main_done", "SWITCH_MAIN_DONE");
       }, async (session) => {
         await session.sendText("SWITCH_USER");
-        await session.waitForText("SWITCH_MAIN_SAW_FIRST", 30_000);
-        await session.waitForComposer(15_000);
+        await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_SAW_FIRST") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
         await showAgent(session, "reviewer");
         await session.waitForPane((pane) => pane.includes("SWITCH_CHILD_FIRST"), 15_000);
         await session.waitForComposer(15_000);
@@ -1301,8 +1851,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         return text("main_done", "SWITCH_MAIN_DONE");
       }, async (session) => {
         await session.sendText("SWITCH_USER");
-        await session.waitForText("SWITCH_MAIN_SAW_FIRST", 30_000);
-        await session.waitForComposer(15_000);
+        await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_SAW_FIRST") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
         await showAgent(session, "reviewer");
         await session.waitForPane((pane) => pane.includes("SWITCH_CHILD_FIRST"), 15_000);
         await session.waitForComposer(15_000);
@@ -1311,6 +1860,81 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await showAgent(session, "main");
         await session.waitForText("SWITCH_MAIN_GOT_HI", 30_000);
       });
+      expect(markedByUser).toBe(true);
+      expect(typed).toEqual(["SWITCH_TELL_MAIN tell main I said hi"]);
+    },
+    TIMEOUT,
+  );
+  test(
+    "a subagent's message says the user started its turn when that turn ends before the main loop delivers the message",
+    async () => {
+      const dir = realpathSync(mkdtempSync(join(tmpdir(), "fx-message-starter-")));
+      const deliveryHeld = join(dir, "delivery-held");
+      const deliveryRelease = join(dir, "delivery-release");
+      const tracePath = join(dir, "fx-trace.log");
+      const heldDeliveries = () => readdirSync(dir).filter((name) => name.startsWith("delivery-held.")).length;
+      let markedByUser = false;
+      let typed: unknown = null;
+      try {
+        await withFx((body) => {
+          if (!isMainRequest(body)) {
+            if (latestUserText(body).includes("SWITCH_TELL_MAIN") || body.includes('"child_up"')) {
+              if (!body.includes('"child_up"')) {
+                return toolCall("child_up", "subagent", {
+                  request: { action: "message", agent: "parent", message: "SWITCH_HI_FROM_CHILD" },
+                });
+              }
+              return text("child_told", "SWITCH_CHILD_TOLD_MAIN");
+            }
+            return text("child_answer", "SWITCH_CHILD_FIRST");
+          }
+          if (body.includes("SWITCH_HI_FROM_CHILD")) {
+            const frame = userTexts(body).find((t) => t.includes("SWITCH_HI_FROM_CHILD")) ?? "";
+            markedByUser = frame.includes('"started_by":"user"');
+            typed = JSON.parse(frame.slice(frame.indexOf("{"))).user_typed ?? null;
+            return text("main_got_hi", "SWITCH_MAIN_GOT_HI");
+          }
+          if (body.includes("SWITCH_CHILD_FIRST")) return text("main_saw_first", "SWITCH_MAIN_SAW_FIRST");
+          if (!body.includes('"main_sub"')) {
+            return toolCall("main_sub", "subagent", {
+              request: { action: "message", agent: "reviewer", message: "SWITCH_TASK look for nothing" },
+            });
+          }
+          return text("main_done", "SWITCH_MAIN_DONE");
+        }, async (session) => {
+          await session.sendText("SWITCH_USER");
+          // Each report before the message waits in the main loop's hand-off
+          // until it is let through.
+          const releaseHeld = () => {
+            for (let n = 1; n <= heldDeliveries(); n += 1) writeFileSync(`${deliveryRelease}.${n}`, "");
+          };
+          await session.waitForPane((pane) => {
+            releaseHeld();
+            return pane.includes("SWITCH_MAIN_SAW_FIRST") && hasEmptyComposer(pane) && turnSettled(pane);
+          }, 30_000);
+          releaseHeld();
+          const before = heldDeliveries();
+          await showAgent(session, "reviewer");
+          await session.waitForPane((pane) => pane.includes("SWITCH_CHILD_FIRST"), 15_000);
+          await session.waitForComposer(15_000);
+          await session.sendText("SWITCH_TELL_MAIN tell main I said hi");
+          // The message waits in the hand-off, and the turn that sent it ends.
+          await until("the message's held delivery", () => heldDeliveries() > before);
+          await session.waitForText("SWITCH_CHILD_TOLD_MAIN", 30_000);
+          await until("the end of the turn that sent the message", () => traceHas(tracePath, "event=user_work_ended"));
+          expect(traceHas(tracePath, "kind=message")).toBe(false);
+          writeFileSync(`${deliveryRelease}.${before + 1}`, "");
+          await showAgent(session, "main");
+          await session.waitForText("SWITCH_MAIN_GOT_HI", 30_000);
+        }, () => {}, false, {
+          FX_TRACE_LOG: tracePath,
+          FX_TEST_REPORT_DELIVERY_HELD: deliveryHeld,
+          FX_TEST_REPORT_DELIVERY_RELEASE: deliveryRelease,
+        });
+      } finally {
+        writeFileSync(deliveryRelease, "");
+        rmSync(dir, { recursive: true, force: true });
+      }
       expect(markedByUser).toBe(true);
       expect(typed).toEqual(["SWITCH_TELL_MAIN tell main I said hi"]);
     },
@@ -1412,8 +2036,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         return text("main_done", "SWITCH_MAIN_DONE");
       }, async (session, { home, launch }) => {
         await session.sendText("SWITCH_USER");
-        await session.waitForText("SWITCH_MAIN_SAW_FIRST", 30_000);
-        await session.waitForComposer(15_000);
+        await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_SAW_FIRST") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
         await showAgent(session, "reviewer");
         await session.waitForPane((pane) => pane.includes("SWITCH_CHILD_FIRST"), 15_000);
         await session.waitForComposer(15_000);
@@ -1467,8 +2090,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         return text("main_done", "SWITCH_MAIN_DONE");
       }, async (session, { tape }) => {
         await session.sendText("SWITCH_USER");
-        await session.waitForText("SWITCH_MAIN_SAW_FIRST", 30_000);
-        await session.waitForComposer(15_000);
+        await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_SAW_FIRST") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
         await showAgent(session, "reviewer");
         const pane = await session.waitForPane((value) => value.includes("SWITCH_CHILD_FIRST"), 15_000);
         // The subagent's screen shows the task with its escapes as text.
@@ -1499,8 +2121,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         return text("main_done", "SWITCH_MAIN_DONE");
       }, async (session) => {
         await session.sendText("SWITCH_USER");
-        await session.waitForText("SWITCH_MAIN_SAW_FIRST", 30_000);
-        await session.waitForComposer(15_000);
+        await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_SAW_FIRST") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
         // The subagent's title arrived after main's, and main is still on screen.
         const mainTitle = await stablePaneTitle(session);
         expect(mainTitle).not.toBe("");
@@ -1532,8 +2153,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         return text("main_done", "SWITCH_MAIN_DONE");
       }, async (session, { home }) => {
         await session.sendText("SWITCH_USER");
-        await session.waitForText("SWITCH_MAIN_SAW_FIRST", 30_000);
-        await session.waitForComposer(15_000);
+        await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_SAW_FIRST") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
         await showAgent(session, "reviewer");
         await session.waitForPane((pane) => pane.includes("SWITCH_CHILD_FIRST"), 15_000);
         await session.waitForComposer(15_000);
@@ -1577,8 +2197,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           return text("main_done", "SWITCH_MAIN_DONE");
         }, async (session, { home, launch }) => {
           await session.sendText("SWITCH_USER");
-          await session.waitForText("SWITCH_MAIN_SAW_FIRST", 30_000);
-          await session.waitForComposer(15_000);
+          await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_SAW_FIRST") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
           await showAgent(session, "reviewer");
           await session.waitForPane((pane) => pane.includes("SWITCH_CHILD_FIRST"), 15_000);
           await session.waitForComposer(15_000);
@@ -1750,7 +2369,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           await session.sendText("SWITCH_USER");
           // Lead's turn has ended and main has read its report, so neither
           // works; only lead's helper does, held until the checks are done.
-          await session.waitForText("WAIT_MAIN_IDLE", 30_000);
+          await session.waitForReplyAndTurnEnd("WAIT_MAIN_IDLE", 30_000);
           await until("the helper's request", () => helperAsked);
           // Main waits on nothing of its own. The footer note and the wait
           // row come from the same frame, so a frame that counts the helper
@@ -1806,8 +2425,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         return text("main_done", "SWITCH_MAIN_DONE");
       }, async (session) => {
         await session.sendText("SWITCH_USER");
-        await session.waitForText("SWITCH_MAIN_SAW_FIRST", 30_000);
-        await session.waitForComposer(15_000);
+        await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_SAW_FIRST") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
         await showAgent(session, "reviewer");
         await session.waitForPane((pane) => pane.includes("SWITCH_CHILD_FIRST"), 15_000);
         await session.waitForComposer(15_000);
@@ -1836,7 +2454,8 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       await withFx((body) => {
         if (!isMainRequest(body)) {
           childCalls += 1;
-          if (childCalls === 1) {
+          if (childCalls === 1) return text("child_ready", "SWITCH_WRITER_READY");
+          if (childCalls === 2) {
             return toolCall("child_write", "write_file", { path: "switch-child.txt", content: "SWITCH_WROTE\n" });
           }
           return text("child_done", "SWITCH_WRITER_DONE");
@@ -1844,12 +2463,17 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         mainCalls += 1;
         if (mainCalls === 1) {
           return toolCall("main_sub", "subagent", {
-            request: { action: "message", agent: "writer", message: "SWITCH_WRITE_TASK", profile: "writer" },
+            request: { action: "message", agent: "writer", message: "SWITCH_READY_TASK", profile: "writer" },
           });
         }
         return text("main_done", "SWITCH_MAIN_DONE");
       }, async (session, { workspace }) => {
         await session.sendText("SWITCH_USER");
+        // The person types the task on the subagent's own screen; the approval is
+        // then lent to main's screen as it was before Part 2.
+        await typeTaskOnSubagent(session, "writer", "SWITCH_WRITER_READY", "SWITCH_WRITE_TASK");
+        // The lend moves the prompt to main's screen, so it is not on the child's.
+        await showAgent(session, "main");
         await session.waitForText("Subagent writer needs permission", 30_000);
 
         // The open list takes the footer from the prompt, which keys can't
@@ -1898,6 +2522,58 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   );
 
   test(
+    "main's stop refuses a subagent's approval request, and its command never runs",
+    async () => {
+      let tracePath = "";
+      let mainCalls = 0;
+      let childCalls = 0;
+      const env: Record<string, string> = {};
+      await withFx((body) => {
+        if (!isMainRequest(body)) {
+          childCalls += 1;
+          if (childCalls === 1) return toolCall("child_shell", "shell", { action: "run", command: "touch stopped.txt" });
+          return text("child_done", "SWITCH_WRITER_DONE");
+        }
+        mainCalls += 1;
+        if (mainCalls === 1) {
+          return toolCall("main_sub", "subagent", {
+            request: { action: "message", agent: "writer", message: "SWITCH_RUN_TASK", profile: "writer" },
+          });
+        }
+        if (body.includes('"main_stop"') && !body.includes("SWITCH_MAIN_STOPPED")) {
+          return text("main_stopped", "SWITCH_MAIN_STOPPED");
+        }
+        if (body.includes("I wait for your approval to run") && !body.includes('"main_stop"')) {
+          return toolCall("main_stop", "subagent", { action: "stop", agent: "writer" });
+        }
+        return text("main_done", "SWITCH_MAIN_DONE");
+      }, async (session, { workspace }) => {
+        await session.sendText("SWITCH_USER");
+        await session.waitForText("SWITCH_MAIN_STOPPED", 60_000);
+        // fx answered and stays up: it quits from the composer, cleanly.
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(15_000)).toBe(true);
+        // The refused command never ran.
+        expect(existsSync(join(workspace, "stopped.txt"))).toBe(false);
+        // The stop refused the request with its ids and counts in the trace.
+        expect(readFileSync(tracePath, "utf8")).toMatch(/approval requests refused child=\S+ refused=1 gone=0 ids=\S+/);
+      }, (home) => {
+        const folder = join(home, ".fx", "agents", "writer");
+        mkdirSync(folder, { recursive: true });
+        writeFileSync(join(folder, "profile.json"), JSON.stringify({
+          description: "Runs one command",
+          tools: ["shell"],
+          permission_mode: "ask",
+        }));
+        tracePath = join(home, "fx-trace.log");
+        env.FX_TRACE_LOG = tracePath;
+        env.FX_TRACE_SCOPES = "subagent,mailbox";
+      }, false, env);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a subagent's question shows on main's screen, named for it, and is answered there",
     async () => {
       let mainCalls = 0;
@@ -1933,6 +2609,85 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await showAgent(session, "asker");
         await session.waitForPane((pane) => pane.includes("SWITCH_ASKER_DONE"), 15_000);
       });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "Ctrl+J on a subagent's question answers nothing, and the digit after it still chooses",
+    async () => {
+      let mainCalls = 0;
+      let childCalls = 0;
+      let answer = "";
+      await withFx((body) => {
+        if (!isMainRequest(body)) {
+          childCalls += 1;
+          if (childCalls === 1) {
+            return toolCall("child_ask", "ask_user_question", {
+              questions: [{ question: "SWITCH_CJ_QUESTION pick one", options: [{ label: "SWITCH_CJ_ALPHA" }, { label: "SWITCH_CJ_BETA" }] }],
+            });
+          }
+          answer = toolResultText(body, "child_ask");
+          return text("child_done", "SWITCH_CJ_ASKER_DONE");
+        }
+        mainCalls += 1;
+        if (mainCalls === 1) {
+          return toolCall("main_sub", "subagent", {
+            request: { action: "message", agent: "asker", message: "SWITCH_CJ_ASK_TASK" },
+          });
+        }
+        return text("main_done", "SWITCH_CJ_MAIN_DONE");
+      }, async (session) => {
+        await session.sendText("SWITCH_USER");
+        await session.waitForPane((pane) => pane.includes("SWITCH_CJ_QUESTION pick one") && pane.includes("asker asks"), 30_000);
+        // Ctrl+J raw and as the Kitty keyboard protocol sends it. Either one
+        // used to submit the highlighted first choice.
+        await session.sendKeys("C-j");
+        await session.sendLiteralText("\x1b[106;5u");
+        await session.sendKeys("2");
+        await session.waitForPane((pane) => pane.includes("SWITCH_CJ_MAIN_DONE"), 30_000);
+        expect(answer).toContain("SWITCH_CJ_BETA");
+        expect(answer).not.toContain("SWITCH_CJ_ALPHA");
+        expect(childCalls).toBe(2);
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "Ctrl+J on a subagent's approval allows nothing, and Deny after it still denies",
+    async () => {
+      let mainCalls = 0;
+      let childCalls = 0;
+      await withFx((body) => {
+        if (!isMainRequest(body)) {
+          childCalls += 1;
+          if (childCalls === 1) return text("child_ready", "SWITCH_CJ_WRITER_READY");
+          if (childCalls === 2) {
+            return toolCall("child_write", "write_file", { path: "switch-cj.txt", content: "SWITCH_CJ_WROTE\n" });
+          }
+          return text("child_done", "SWITCH_CJ_WRITER_DONE");
+        }
+        mainCalls += 1;
+        if (mainCalls === 1) {
+          return toolCall("main_sub", "subagent", {
+            request: { action: "message", agent: "writer", message: "SWITCH_CJ_READY_TASK", profile: "writer" },
+          });
+        }
+        return text("main_done", "SWITCH_CJ_MAIN_DONE");
+      }, async (session, { workspace }) => {
+        await session.sendText("SWITCH_USER");
+        await typeTaskOnSubagent(session, "writer", "SWITCH_CJ_WRITER_READY", "SWITCH_CJ_WRITE_TASK");
+        await showAgent(session, "main");
+        await session.waitForText("Apply this change?", 30_000);
+        // Either Ctrl+J used to allow the write once, the highlighted choice.
+        await session.sendKeys("C-j");
+        await session.sendLiteralText("\x1b[106;5u");
+        await session.sendKeys("3");
+        await session.waitForPane((pane) => !pane.includes("Apply this change?"), 15_000);
+        await until("the writer's next request", () => childCalls === 3);
+        expect(existsSync(join(workspace, "switch-cj.txt"))).toBe(false);
+      }, writeSpikeWriter);
     },
     TIMEOUT,
   );
@@ -1990,30 +2745,102 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   test(
     "main's status says a subagent waits for an approval, and not once it is answered",
     async () => {
-      const [waiting, answered] = await mainReadsStatus(
-        toolCall("child_write", "write_file", { path: "switch-wait.txt", content: "SWITCH_WROTE\n" }),
-        "writer",
-        "SWITCH_WRITE_TASK",
-        async (session) => {
-          await session.waitForText("Subagent writer needs permission", 30_000);
-        },
-        async (session) => {
-          await session.sendKeys("1");
-        },
-        (home) => {
-          const folder = join(home, ".fx", "agents", "writer");
-          mkdirSync(folder, { recursive: true });
-          writeFileSync(join(folder, "profile.json"), JSON.stringify({
-            description: "Writes one file",
-            tools: ["read_file", "write_file"],
-            permission_mode: "ask",
-          }));
-        },
-      );
-      expect(waiting).toContain("writer: waiting for an approval");
-      expect(waiting).not.toContain("writer: working");
-      expect(answered).toContain("writer: idle");
-      expect(answered).not.toContain("waiting for");
+      const statuses: string[] = [];
+      const promptShows = held();
+      const writeDone = held();
+      await withFx(async (body) => {
+        if (!isMainRequest(body)) {
+          if (latestUserText(body).includes("SWITCH_WRITE_TASK")) {
+            if (body.includes('"child_write"')) return text("child_done", "SWITCH_WRITER_DONE");
+            return toolCall("child_write", "write_file", { path: "switch-wait.txt", content: "SWITCH_WROTE\n" });
+          }
+          return text("child_ready", "SWITCH_WRITER_READY");
+        }
+        if (!body.includes('"main_sub"')) {
+          return toolCall("main_sub", "subagent", {
+            request: { action: "message", agent: "writer", message: "SWITCH_READY_TASK", profile: "writer" },
+          });
+        }
+        // The task is typed on the writer's own screen, so its approval is lent
+        // to main and stays there while main reads `status`.
+        if (!body.includes('"main_status_1"')) {
+          await promptShows.promise;
+          return toolCall("main_status_1", "subagent", { request: { action: "status" } });
+        }
+        if (!body.includes('"main_status_2"')) {
+          statuses.push(toolResultText(body, "main_status_1"));
+          await writeDone.promise;
+          return toolCall("main_status_2", "subagent", { request: { action: "status" } });
+        }
+        if (statuses.length === 1) {
+          statuses.push(toolResultText(body, "main_status_2"));
+          return text("main_done", "SWITCH_MAIN_DONE");
+        }
+        return text("main_tail", "SWITCH_MAIN_TAIL");
+      }, async (session, { workspace }) => {
+        await session.sendText("SWITCH_USER");
+        await typeTaskOnSubagent(session, "writer", "SWITCH_WRITER_READY", "SWITCH_WRITE_TASK");
+        await session.waitForPane((pane) => pane.includes("Subagent writer needs permission"), 30_000);
+        promptShows.release();
+        await until("main's first status", () => statuses.length === 1);
+        await session.sendKeys("1");
+        await until("the write", () => existsSync(join(workspace, "switch-wait.txt")));
+        writeDone.release();
+        await until("main's second status", () => statuses.length === 2, 60_000);
+      }, writeSpikeWriter);
+      expect(statuses[0]).toContain("writer: waiting for an approval");
+      expect(statuses[0]).not.toContain("writer: working");
+      expect(statuses[1]).toContain("writer: idle");
+      expect(statuses[1]).not.toContain("waiting for");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "main's status says a subagent waits for an approval main answers, and the footer stays quiet",
+    async () => {
+      const statuses: string[] = [];
+      await withFx((body) => {
+        if (!isMainRequest(body)) {
+          if (body.includes('"child_write"')) return text("child_done", "SWITCH_WRITER_DONE");
+          return toolCall("child_write", "write_file", { path: "switch-wait2.txt", content: "SWITCH_WROTE\n" });
+        }
+        if (!body.includes('"main_sub"')) {
+          return toolCall("main_sub", "subagent", {
+            request: { action: "message", agent: "writer", message: "SWITCH_WRITE_TASK", profile: "writer" },
+          });
+        }
+        // The note turn: main reads `status`, then answers its own request.
+        if (latestUserText(body).includes("I wait for your approval to run")) {
+          if (!body.includes('"main_status_1"')) {
+            return toolCall("main_status_1", "subagent", { request: { action: "status" } });
+          }
+          if (!body.includes('"main_approve"')) {
+            statuses.push(toolResultText(body, "main_status_1"));
+            return toolCall("main_approve", "subagent", { action: "approve", agent: "writer" });
+          }
+          if (!body.includes('"main_second_done"')) {
+            return text("main_second_done", "SWITCH_MAIN_SECOND_DONE");
+          }
+        }
+        if (body.includes(REPORT_HEADER) && !body.includes('"main_status_2"')) {
+          return toolCall("main_status_2", "subagent", { request: { action: "status" } });
+        }
+        if (statuses.length === 1) {
+          statuses.push(toolResultText(body, "main_status_2"));
+          return text("main_done", "SWITCH_MAIN_DONE");
+        }
+        return text("main_tail", "SWITCH_MAIN_TAIL");
+      }, async (session) => {
+        await session.sendText("SWITCH_USER");
+        const pane = await session.waitForText("SWITCH_MAIN_DONE", 30_000);
+        // The person's footer never asks for this request: main answers it.
+        expect(pane).not.toContain("writer needs approval");
+        expect(pane).not.toContain("needs permission");
+      }, writeSpikeWriter);
+      expect(statuses[0]).toContain("writer: waiting for an approval");
+      expect(statuses[1]).toContain("writer: idle");
+      expect(statuses[1]).not.toContain("waiting for");
     },
     TIMEOUT,
   );
@@ -2065,6 +2892,235 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   );
 
   test(
+    "/trace says a prompt went on when Enter retried its sign-in after the issuer recovered",
+    async () => {
+      let failing = true;
+      const issuer = startFakeIssuer({
+        refresh: (count) => failing ? new Response("unavailable", { status: 500 }) : `issued-token-${count}`,
+      });
+      const traceDir = mkdtempSync(join(tmpdir(), "fx-sign-in-trace-"));
+      try {
+        await withFx((body) => text("main", latestUserText(body).includes("RETRIED") ? "SWITCH_RETRY_DONE" : "SWITCH_MAIN_DONE"), async (session, { home }) => {
+          await session.sendText("SWITCH_USER first");
+          await session.waitForText("SWITCH_MAIN_DONE", 30_000);
+          await session.waitForComposer(15_000);
+
+          writeFxLogin(home, issuer.issuerUrl, "seeded-token", { expiresAtMs: Date.now() - 120_000 });
+          const mark = traceText().length;
+          await session.sendText("SWITCH_USER RETRIED after the failure");
+          await until("the prompt waits", () => traceText().slice(mark).includes("pending_prompt_awaiting_auth"), 30_000);
+          await session.waitForText("credential refresh failed", 15_000);
+
+          // The issuer answers again; Enter on the empty composer retries.
+          failing = false;
+          await session.sendKeys("Enter");
+          await session.waitForText("SWITCH_RETRY_DONE", 30_000);
+          await session.waitForComposer(15_000);
+
+          const before = new Set(traceReportNames(traceDir));
+          await session.sendText("/trace");
+          const report = await waitForNewTraceReport(traceDir, before);
+          const details = report.all("sign_in_event").map((record) => `${String(record.event)} ${String(record.detail ?? "")}`);
+          expect(details.some((d) => d.startsWith("prompt ") && d.includes("outcome=waits_for_sign_in screen=main"))).toBe(true);
+          expect(details.some((d) => d.startsWith("prompt ") && d.includes("outcome=resumed screen=main") && d.includes("trigger=retry"))).toBe(true);
+          expect(details.some((d) => d.startsWith("refresh ") && d.includes("outcome=rotated"))).toBe(true);
+          expect(report.text).not.toContain("seeded-token");
+        }, (home) => writeFxLogin(home, issuer.issuerUrl, "seeded-token"), false, {
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+          AI_GATEWAY_API_KEY: undefined as unknown as string,
+          TMPDIR: traceDir,
+        });
+      } finally {
+        issuer.stop();
+        rmSync(traceDir, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/trace says fx deleted the saved login after the issuer refused its refresh token",
+    async () => {
+      const issuer = startFakeIssuer({ refresh: () => Response.json({ error: "invalid_grant" }, { status: 400 }) });
+      const traceDir = mkdtempSync(join(tmpdir(), "fx-sign-in-trace-"));
+      try {
+        await withFx((body) => text("main", isMainRequest(body) ? "SWITCH_MAIN_DONE" : "SWITCH_OTHER"), async (session, { home }) => {
+          await session.sendText("SWITCH_USER first");
+          await session.waitForText("SWITCH_MAIN_DONE", 30_000);
+          await session.waitForComposer(15_000);
+
+          writeFxLogin(home, issuer.issuerUrl, "seeded-token", { expiresAtMs: Date.now() - 120_000 });
+          const mark = traceText().length;
+          await session.sendText("SWITCH_USER after the refusal");
+          await until("the prompt waits", () => traceText().slice(mark).includes("pending_prompt_awaiting_auth"), 30_000);
+          await session.sendKeys("C-c");
+          await until("the prompt dropped", () => traceText().slice(mark).includes("reason=ctrl_c_pending_submission"), 15_000);
+
+          const before = new Set(traceReportNames(traceDir));
+          await session.sendText("/trace");
+          const report = await waitForNewTraceReport(traceDir, before);
+          const details = report.all("sign_in_event").map((record) => `${String(record.event)} ${String(record.detail ?? "")}`);
+          expect(details.some((d) => d.startsWith("issuer ") && d.includes("err=InvalidGrant") && d.includes("login_deleted=true"))).toBe(true);
+          expect(details.some((d) => d.startsWith("refresh ") && d.includes("outcome=failed") && d.includes("err=InvalidGrant"))).toBe(true);
+          expect(details.some((d) => d.startsWith("prompt ") && d.includes("reason=invalid_credential") && d.includes("retryable=false"))).toBe(true);
+          expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+          expect(report.text).not.toContain("seeded-refresh-token");
+        }, (home) => writeFxLogin(home, issuer.issuerUrl, "seeded-token"), false, {
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+          AI_GATEWAY_API_KEY: undefined as unknown as string,
+          TMPDIR: traceDir,
+        });
+      } finally {
+        issuer.stop();
+        rmSync(traceDir, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/trace on a subagent's screen shows why its prompt waits for a sign-in: the failed refresh, the issuer step, and the notice each screen showed",
+    async () => {
+      // The issuer cannot refresh the saved login. Main's screen shows the
+      // failure, and the subagent's screen shows it again for its own prompt.
+      const issuer = startFakeIssuer({ refresh: () => new Response("unavailable", { status: 500 }) });
+      const traceDir = mkdtempSync(join(tmpdir(), "fx-sign-in-trace-"));
+      let mainCalls = 0;
+      try {
+        await withFx((body) => {
+          if (!isMainRequest(body)) return text("road_1", "SWITCH_ROAD_DONE");
+          mainCalls += 1;
+          if (mainCalls === 1) return toolCall("main_road", "subagent", { request: { action: "message", agent: "roadmap", message: "SWITCH_ROAD_TASK" } });
+          return text(`main_${mainCalls}`, `SWITCH_MAIN_${mainCalls}`);
+        }, async (session, { home }) => {
+          await session.sendText("SWITCH_USER start the roadmap");
+          await session.waitForText("roadmap finished", 30_000);
+          await session.waitForComposer(15_000);
+
+          writeFxLogin(home, issuer.issuerUrl, "seeded-token", { expiresAtMs: Date.now() - 120_000 });
+          await session.sendText("SWITCH_MAIN_AFTER_EXPIRY");
+          await session.waitForText("credential refresh failed", 30_000);
+          await session.sendKeys("C-c");
+          await until("main's prompt dropped", () => traceText().includes("reason=ctrl_c_pending_submission"), 15_000);
+
+          await showAgent(session, "roadmap");
+          await session.waitForPane((pane) => pane.includes("roadmap \u00b7 "), 15_000);
+          const mark = traceText().length;
+          await session.sendText("SWITCH_ROAD_PROMPT after the failure");
+          await until("the roadmap prompt waits", () => traceText().slice(mark).includes("pending_prompt_awaiting_auth"), 30_000);
+          // Ctrl+C drops the waiting prompt, so the composer takes /trace.
+          await session.sendKeys("C-c");
+          await until("the roadmap prompt dropped", () => traceText().slice(mark).includes("reason=ctrl_c_pending_submission"), 15_000);
+
+          const before = new Set(traceReportNames(traceDir));
+          await session.sendText("/trace");
+          const report = await waitForNewTraceReport(traceDir, before);
+          const events = report.all("sign_in_event").map((record) => ({
+            event: String(record.event),
+            failed: record.failed === true,
+            detail: String(record.detail ?? ""),
+          }));
+          const has = (event: string, failed: boolean, ...parts: string[]) =>
+            events.some((e) => e.event === event && e.failed === failed && parts.every((part) => e.detail.includes(part)));
+
+          expect(has("lock_wait", false, "outcome=taken")).toBe(true);
+          expect(has("issuer", true, "outcome=failed", "step=token", "login_deleted=false")).toBe(true);
+          expect(has("refresh", true, "mode=if_needed", "outcome=failed", "step=issuer")).toBe(true);
+          expect(has("prompt", true, "outcome=credential_failed", "screen=main", "notice=shown")).toBe(true);
+          expect(has("prompt", true, "outcome=credential_failed", "screen=subagent", "notice=shown")).toBe(true);
+          expect(has("prompt", true, "outcome=waits_for_sign_in", "screen=subagent")).toBe(true);
+
+          const summary = report.one("sign_in");
+          expect(Number(summary.kept_failures)).toBeGreaterThanOrEqual(5);
+          expect(report.all("failed_sign_in_event").length).toBe(Number(summary.kept_failures));
+          expect(report.problems("sign_in").length).toBe(3);
+          expect(report.text).not.toContain("seeded-token");
+          expect(report.text).not.toContain("seeded-refresh-token");
+        }, (home) => writeFxLogin(home, issuer.issuerUrl, "seeded-token"), false, {
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+          AI_GATEWAY_API_KEY: undefined as unknown as string,
+          TMPDIR: traceDir,
+        });
+      } finally {
+        issuer.stop();
+        rmSync(traceDir, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a prompt on a subagent's screen says its sign-in refresh failed after main's screen showed the same failure, and main's screen does not say it again",
+    async () => {
+      // A failed refresh of the saved login parks the prompt until the person
+      // retries or signs in. Main's screen already told the person once; the
+      // subagent's screen must say so too, or it shows only "Thinking".
+      const issuer = startFakeIssuer({ refresh: () => new Response("unavailable", { status: 500 }) });
+      const subagentAsked: string[] = [];
+      let mainCalls = 0;
+      try {
+        await withFx((body) => {
+          if (!isMainRequest(body)) {
+            subagentAsked.push(latestUserText(body));
+            return text(`road_${subagentAsked.length}`, "SWITCH_ROAD_DONE");
+          }
+          mainCalls += 1;
+          if (mainCalls === 1) return toolCall("main_road", "subagent", { request: { action: "message", agent: "roadmap", message: "SWITCH_ROAD_TASK" } });
+          return text(`main_${mainCalls}`, `SWITCH_MAIN_${mainCalls}`);
+        }, async (session, { home }) => {
+          await session.sendText("SWITCH_USER start the roadmap");
+          await session.waitForText("roadmap finished", 30_000);
+          await session.waitForComposer(15_000);
+
+          // The saved login is now past its refresh deadline, and the issuer
+          // cannot refresh it.
+          writeFxLogin(home, issuer.issuerUrl, "seeded-token", { expiresAtMs: Date.now() - 120_000 });
+          await session.sendText("SWITCH_MAIN_AFTER_EXPIRY");
+          await session.waitForText("credential refresh failed", 30_000);
+          // Ctrl+C drops that prompt; the failure it reported stays recorded.
+          await session.sendKeys("C-c");
+          await until("main's prompt dropped", () => traceText().includes("reason=ctrl_c_pending_submission"), 15_000);
+
+          await showAgent(session, "roadmap");
+          await session.waitForPane((pane) => pane.includes("roadmap \u00b7 "), 15_000);
+          await session.sendText("SWITCH_ROAD_PROMPT after the failure");
+          const pane = await session.waitForPane(
+            (shown) => shown.includes("SWITCH_ROAD_PROMPT") && shown.includes("credential refresh failed"),
+            30_000,
+          );
+          expect(pane).toContain("press enter to retry. Your prompt is saved.");
+          expect(subagentAsked.some((asked) => asked.includes("SWITCH_ROAD_PROMPT"))).toBe(false);
+
+          // Back on main, a new prompt meets the same failure: main's screen
+          // already showed it, so it gets no second copy.
+          const dropped = () => traceText().split("reason=ctrl_c_pending_submission").length - 1;
+          const waiting = () => traceText().split("pending_prompt_awaiting_auth").length - 1;
+          const droppedBefore = dropped();
+          await session.sendKeys("C-c");
+          await until("the roadmap prompt dropped", () => dropped() > droppedBefore, 15_000);
+          await showAgent(session, "main");
+          const waitingBefore = waiting();
+          await session.sendText("SWITCH_MAIN_AGAIN");
+          await until("main's new prompt waits", () => waiting() > waitingBefore, 30_000);
+          await session.waitForPane((shown) => shown.includes("SWITCH_MAIN_AGAIN"), 15_000);
+          const mainScreen = await session.captureFullScrollback();
+          expect(mainScreen.split("credential refresh failed").length - 1).toBe(1);
+        }, (home) => writeFxLogin(home, issuer.issuerUrl, "seeded-token"), false, {
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+          AI_GATEWAY_API_KEY: undefined as unknown as string,
+        });
+      } finally {
+        issuer.stop();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "main's status says working for a subagent whose request waits for a sign-in, and main is told only the user can continue it",
     async () => {
       const issuer = startFakeIssuer({ refresh: () => Response.json({ error: "invalid_grant" }, { status: 400 }) });
@@ -2087,7 +3143,13 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           return text(`main_done_${stage}`, "SWITCH_MAIN_DONE");
         }, async (session) => {
           await session.sendText("SWITCH_USER");
-          await session.waitForPane((pane) => pane.includes("signer needs you"), 30_000);
+          // The view shows the card for the sign-in wait, and its footer does
+          // not say the subagent needs the person.
+          const card = await session.waitForPane(
+            (pane) => pane.includes("Sign-in expired") && pane.includes("Sign in") && pane.includes("Open signer's screen"),
+            30_000,
+          );
+          expect(card).not.toContain("signer needs you");
           waitShows.release();
           await until("main's status", () => statuses.length === 1, 60_000);
           await until("main being told", () => told !== "", 60_000);
@@ -2101,7 +3163,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       }
       expect(statuses[0]).toContain("signer: working");
       expect(statuses[0]).not.toContain("waiting for");
-      expect(told).toContain("waits for the user (Sign-in expired). Only the user can continue it");
+      expect(told).toContain("waits for the user (Sign-in expired). Only the user can continue it from their view, so tell them.");
     },
     TIMEOUT,
   );
@@ -2109,8 +3171,6 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   test(
     "main's list of subagents says a wait began when the turn started, also once the wait is over, and the next turn's list says working",
     async () => {
-      let stage = 0;
-      let childCalls = 0;
       const promptShows = held();
       const answered = held();
       const writerResumes = held();
@@ -2118,77 +3178,140 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       let statusDuring = "";
       await withFx(async (body) => {
         if (!isMainRequest(body)) {
-          // The helper finishes once the writer's prompt is on screen, and its
-          // report starts main's second turn while the writer still waits.
+          // The helper finishes once the writer's prompt is up, and its report
+          // starts main's turn while the writer still waits.
           if (body.includes("SWITCH_HELPER_TASK")) {
             await promptShows.promise;
             return text("helper_done", "SWITCH_HELPER_DONE");
           }
-          childCalls += 1;
-          if (childCalls === 1) return toolCall("child_write", "write_file", { path: "switch-row.txt", content: "SWITCH_ROW\n" });
-          // After its approval the writer works until the test lets it end.
-          await writerResumes.promise;
-          return text("writer_done", "SWITCH_WRITER_DONE");
+          if (latestUserText(body).includes("SWITCH_WRITE_TASK")) {
+            if (body.includes('"child_write"')) {
+              // After its approval the writer works until the test lets it end.
+              await writerResumes.promise;
+              return text("writer_done", "SWITCH_WRITER_DONE");
+            }
+            return toolCall("child_write", "write_file", { path: "switch-row.txt", content: "SWITCH_ROW\n" });
+          }
+          return text("child_ready", "SWITCH_WRITER_READY");
         }
-        stage += 1;
-        if (stage === 1) {
+        if (!body.includes('"main_sub"')) {
           return messageSteps([
-            { id: "main_writer", agent: "writer", message: "SWITCH_WRITE_TASK", profile: "writer" },
+            { id: "main_sub", agent: "writer", message: "SWITCH_READY_TASK", profile: "writer" },
             { id: "main_helper", agent: "helper", message: "SWITCH_HELPER_TASK" },
           ]);
         }
-        if (stage === 2) return text("main_started", "SWITCH_MAIN_STARTED");
-        if (stage === 3) {
-          // Main's second turn begins with the writer waiting for its approval.
+        // The turn the ready task's report starts keeps its note, so it ends
+        // before the person types; the helper's later report starts the turn
+        // whose note is read here.
+        if (!body.includes("SWITCH_HELPER_DONE")) {
+          if (!body.includes(REPORT_HEADER)) return text("main_ready_done", "SWITCH_MAIN_READY");
+          return text("main_ready_kept", "SWITCH_MAIN_READY2");
+        }
+        if (!body.includes('"main_status_1"')) {
           rows.start = teamRow(body, "writer");
           await answered.promise;
-          return toolCall("main_status", "subagent", { request: { action: "status", agent: "writer" } });
+          return toolCall("main_status_1", "subagent", { request: { action: "status", agent: "writer" } });
         }
-        if (stage === 4) {
+        // A text reply has no call id, so the turn it ended is read from its text.
+        if (!body.includes("SWITCH_MAIN_SECOND_DONE")) {
+          statusDuring = toolResultText(body, "main_status_1");
           rows.later = teamRow(body, "writer");
-          statusDuring = toolResultText(body, "main_status");
           return text("main_second_done", "SWITCH_MAIN_SECOND_DONE");
         }
-        if (stage === 5) {
+        if (rows.next === undefined) {
           rows.next = teamRow(body, "writer");
-          return text("main_third_done", "SWITCH_MAIN_THIRD_DONE");
+          return text("main_done", "SWITCH_MAIN_DONE");
         }
-        return text("main_reported", "SWITCH_MAIN_REPORTED");
+        return text("main_tail", "SWITCH_MAIN_TAIL");
       }, async (session) => {
         await session.sendText("SWITCH_USER");
+        // The ready task's report turn ends first: its note is kept, so the row
+        // must be read from a later turn.
+        await session.waitForText("SWITCH_MAIN_READY2", 30_000);
+        await typeTaskOnSubagent(session, "writer", "SWITCH_WRITER_READY", "SWITCH_WRITE_TASK");
+        await showAgent(session, "main");
         await session.waitForText("Subagent writer needs permission", 30_000);
+        // Now the helper reports: a fresh turn starts while the writer waits,
+        // and its note carries the wait.
         promptShows.release();
-        // Main's second turn is under way, held on its first request.
-        await until("main's second turn", () => stage === 3, 60_000);
-        // The user answers the approval while that turn runs.
+        await until("the row of the turn the wait began in", () => rows.start !== undefined, 60_000);
         await session.sendKeys("1");
-        await until("the writer's next request", () => childCalls === 2, 60_000);
         answered.release();
         await until("main's status", () => rows.later !== undefined, 60_000);
         await session.waitForText("SWITCH_MAIN_SECOND_DONE", 30_000);
+        // A turn the person typed owes no report, so their next message starts
+        // main's next turn, and the writer still works while its row is read.
         await session.waitForComposer(15_000);
         await session.sendText("SWITCH_USER once more");
-        await until("main's third turn", () => rows.next !== undefined, 60_000);
+        await until("main's next turn", () => rows.next !== undefined, 60_000);
         writerResumes.release();
-        await until("the writer's report", () => stage >= 6, 60_000);
-      }, (home) => {
-        const folder = join(home, ".fx", "agents", "writer");
-        mkdirSync(folder, { recursive: true });
-        writeFileSync(join(folder, "profile.json"), JSON.stringify({
-          description: "Writes one file",
-          tools: ["read_file", "write_file"],
-          permission_mode: "ask",
-        }));
-      });
-      // The wait is in the list of the turn it began in, with when it was true.
-      expect(rows.start).toContain("- writer: waiting for an approval when this turn started.");
-      // The user answered during that turn: the list still says so, and `status` says working.
+      }, writeSpikeWriter);
+
+      // A typed turn has no named work, so the row names the last completed one.
+      expect(rows.start).toContain("- writer: waiting for an approval when this turn started, last work completed. For: SWITCH_READY_TASK");
       expect(rows.later).toBe(rows.start);
       expect(statusDuring).toContain("writer: working");
       expect(statusDuring).not.toContain("waiting for");
-      // The next turn's list is built again, and has no wait in it.
-      expect(rows.next).toContain("- writer: working.");
+      // The typed turn names the last completed work here too.
+      expect(rows.next).toContain("- writer: working, last work completed. For: SWITCH_READY_TASK");
       expect(rows.next).not.toContain("waiting for");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "main's agent list says a subagent main is answering works, not that it needs the person",
+    async () => {
+      const approved = held();
+      let noteSeen = false;
+      let waitingRow = "";
+      await withFx(async (body) => {
+        if (!isMainRequest(body)) {
+          if (!body.includes('"child_write"')) {
+            return toolCall("child_write", "write_file", { path: "switch-row2.txt", content: "SWITCH_ROW\n" });
+          }
+          return text("child_done", "SWITCH_WRITER_DONE");
+        }
+        if (!body.includes('"main_sub"')) {
+          return toolCall("main_sub", "subagent", {
+            request: { action: "message", agent: "writer", message: "SWITCH_WRITE_TASK", profile: "writer" },
+          });
+        }
+        if (body.includes("I wait for your approval to run") && !body.includes('"main_approve"')) {
+          noteSeen = true;
+          // Main's team row for the writer, whose turn main started, while
+          // main answers its request.
+          waitingRow = teamRow(body, "writer");
+          await approved.promise;
+          return toolCall("main_approve", "subagent", { action: "approve", agent: "writer" });
+        }
+        return text("main_done", "SWITCH_MAIN_DONE");
+      }, async (session, context) => {
+        const writerRecords = () => subagentRecords(Buffer.concat(
+          readTapeFrames(context.tape, { ignoreTruncatedTail: true }).filter((frame) => frame.kind === 1).map((frame) => frame.payload),
+        )).filter((record) => record.title === "writer");
+        await session.sendText("SWITCH_USER");
+        await until("main's note turn", () => noteSeen, 60_000);
+        // While main answers, the list row says the writer is working.
+        await session.sendKeys("C-x");
+        const list = await session.waitForText(LIST_HINT, 10_000);
+        expect(list).toMatch(/^ {2}\u2514 writer .*working/m);
+        expect(list).not.toContain("needs approval");
+        // The writer's own Program Status record says the same.
+        await until("the writer's record", () => writerRecords().length > 0, 10_000);
+        expect(writerRecords().at(-1)?.state).toBe("working");
+        await session.sendKeys("Escape");
+        approved.release();
+        await session.waitForText("SWITCH_MAIN_DONE", 30_000);
+        // And after, it never said the person was needed.
+        const pane = await session.capturePaneGrid();
+        expect(pane).not.toContain("needs approval");
+        expect(pane).not.toContain("needs permission");
+        expect(writerRecords().filter((record) => record.state === "blocked")).toEqual([]);
+      }, writeSpikeWriter, true);
+      // The registry still says the writer waits for the approval, since main
+      // started its turn and answers it.
+      expect(waitingRow).toContain("- writer: waiting for an approval when this turn started.");
     },
     TIMEOUT,
   );
@@ -2309,35 +3432,42 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
     async () => {
       const gates = { first: held(), second: held() };
       const seen = { first: 0, second: 0 };
-      const started = { first: false, second: false };
+      const started = { both: false };
       await withFx(async (body) => {
         if (!isMainRequest(body)) {
-          const who: "first" | "second" = userTexts(body).some((t) => t.includes("SWITCH_TASK_SECOND")) ? "second" : "first";
+          const who: "first" | "second" = userTexts(body).some((t) => t.includes("SECOND")) ? "second" : "first";
           if (body.includes(`"write_${who}"`)) return text(`done_${who}`, `CHILD_DONE_${who.toUpperCase()}`);
+          // Main gives each subagent a task that ends at once; the write task is
+          // typed by the person on that subagent's own screen, so its approval is
+          // the person's and is lent to an instance's screen.
+          if (!latestUserText(body).includes(`SWITCH_TASK_${who.toUpperCase()}`)) {
+            return text(`ready_${who}`, `CHILD_READY_${who.toUpperCase()}`);
+          }
           seen[who] += 1;
           await gates[who].promise;
           return toolCall(`write_${who}`, "write_file", { path: `${who}.txt`, content: `${who}\n` });
         }
+        // A turn the person typed owes no report, so their own message starts the
+        // turn that reads the writes.
+        if (latestUserText(body).includes("all answered")) return text("main_saw_first", "SWITCH_MAIN_SAW_FIRST");
         if (body.includes("CHILD_DONE_FIRST")) return text("main_saw_first", "SWITCH_MAIN_SAW_FIRST");
         if (body.includes("CHILD_DONE_SECOND")) return text("main_saw_second", "SWITCH_MAIN_SAW_SECOND");
-        if (latestUserText(body).includes("START_SECOND") && !started.second) {
-          started.second = true;
-          return toolCall("main_second", "subagent", {
-            request: { action: "message", agent: "second", message: "SWITCH_TASK_SECOND write second.txt" },
-          });
-        }
-        if (!started.first) {
-          started.first = true;
-          return toolCall("main_first", "subagent", {
-            request: { action: "message", agent: "first", message: "SWITCH_TASK_FIRST write first.txt" },
-          });
+        if (!started.both) {
+          started.both = true;
+          return messageSteps([
+            { id: "main_first", agent: "first", message: "SWITCH_READY_FIRST" },
+            { id: "main_second", agent: "second", message: "SWITCH_READY_SECOND" },
+          ]);
         }
         return text("main_idle", "SWITCH_MAIN_IDLE");
       }, async (session, { workspace }) => {
-        await session.sendText("SWITCH_USER start the first");
-        await until("the first subagent's request", () => seen.first === 1);
-        await session.sendText("SWITCH_USER START_SECOND");
-        await until("the second subagent's request", () => seen.second === 1);
+        await session.sendText("SWITCH_USER start them");
+        // Main's rows for both show only on its own screen, which the first
+        // task leaves.
+        await waitForSent(session, "first", "second");
+        await typeTaskOnStartedSubagent(session, "first", "CHILD_READY_FIRST", "SWITCH_TASK_FIRST write first.txt");
+        await typeTaskOnStartedSubagent(session, "second", "CHILD_READY_SECOND", "SWITCH_TASK_SECOND write second.txt");
+        await until("both subagents' requests", () => seen.first === 1 && seen.second === 1);
 
         // On the first subagent's screen, the second asks, then the first.
         await showAgent(session, "first");
@@ -2359,6 +3489,8 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         expect(readFileSync(secondFile, "utf8")).toBe("second\n");
         expect(existsSync(join(workspace, "first.txt"))).toBe(false);
         await session.sendKeys("1");
+        await session.waitForComposer(15_000);
+        await session.sendText("SWITCH_USER all answered");
         await session.waitForText("SWITCH_MAIN_SAW_FIRST", 30_000);
         expect(readFileSync(join(workspace, "first.txt"), "utf8")).toBe("first\n");
       }, () => {}, false, { FX_PERMISSION_MODE: "ask" });
@@ -2381,8 +3513,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         return text("main_final", "SWITCH_MAIN_FINAL");
       }, async (session, { home, launch }) => {
         await session.sendText("SWITCH_USER");
-        await session.waitForText("SWITCH_MAIN_FINAL", 30_000);
-        await session.waitForComposer(15_000);
+        await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_FINAL") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
         await session.sendText("/quit");
         expect(await session.waitForSessionEnd(15_000)).toBe(true);
 
@@ -2446,8 +3577,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           !id.startsWith(".") && statSync(join(sessions, id)).isDirectory() && holds(join(sessions, id), marker));
 
         await session.sendText("SWITCH_USER");
-        await session.waitForText("SWITCH_MAIN_FINAL", 30_000);
-        await session.waitForComposer(15_000);
+        await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_FINAL") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
         await showAgent(session, "reader");
         await session.waitForPane((pane) => pane.includes("reader \u00b7 "), 15_000);
         await session.sendText("/compact");
@@ -2455,7 +3585,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         while (holding("SWITCH_COMPACT_SUMMARY").length === 0 && Date.now() < deadline) await Bun.sleep(100);
         await session.waitForComposer(15_000);
         await session.sendText("SWITCH_AFTER_COMPACT");
-        await session.waitForText("SWITCH_CHILD_AFTER", 30_000);
+        await session.waitForReplyAndTurnEnd("SWITCH_CHILD_AFTER", 30_000);
         await session.waitForComposer(15_000);
         await session.sendText("/quit");
         expect(await session.waitForSessionEnd(15_000)).toBe(true);
@@ -2485,6 +3615,23 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       }
       // Main's model never sees the subagent's summary.
       for (const body of bodies.filter(isMainRequest)) expect(body).not.toContain("SWITCH_COMPACT_SUMMARY");
+    },
+    TIMEOUT,
+  );
+
+  // The person's ruling on a Ctrl+X that lands before fx can switch is "trace
+  // only": fx keeps dropping the key, and the trace says why. This case pins
+  // both halves of that, so it fails on a build whose refusal is silent.
+  test(
+    "Ctrl+X with one agent open opens no list, and the trace says why",
+    async () => {
+      await withFx(() => text("unused", "unused"), async (session) => {
+        await session.sendKeys("C-x");
+        await until("fx to trace the switch key it refused", () =>
+          traceText().includes("open_agent_list refused reason=no_other_agent"));
+        const pane = await session.capturePane();
+        expect(pane).not.toContain(LIST_HINT);
+      });
     },
     TIMEOUT,
   );
@@ -2519,7 +3666,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       return text("main_final", "EDGE_MAIN_FINAL");
     }, async (session) => {
       await session.sendText("SWITCH_USER_EDGE");
-      await session.waitForText("EDGE_MAIN_FINAL", 30_000);
+      await session.waitForReplyAndTurnEnd("EDGE_MAIN_FINAL", 30_000);
       await session.waitForComposer(15_000);
       await run(session);
     });
@@ -2766,17 +3913,21 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           return text("main_done", "ORDER_MAIN_DONE");
         }, async (session) => {
           await session.sendText("SWITCH_USER order them");
-          // Two subagents wait for the user, and the footer counts them.
-          await session.waitForPane((pane) => pane.includes("2 agents require attention \u00b7 main \u2193"), 30_000);
-          await session.sendKeys("Down");
+          // stuck1's card shows, so the footer names only the wait it does not
+          // show, and only stuck2 needs a note.
+          await session.waitForPane((pane) => pane.includes("stuck2 needs you \u00b7 main \u2193"), 30_000);
+          // stuck1's card holds the keys, so Down moves its choice; the list
+          // opens with Ctrl+X, as it does on any screen with a prompt.
+          await session.sendKeys("C-x");
           const list = await session.waitForPane((pane) =>
             subagentRow("idler", "idle").test(pane) && subagentRow("stuck2", "needs you").test(pane), 10_000);
-          // They started idler, busy, stuck1, stuck2; the list puts the two
-          // waiting for the user first, then the working one, then the idle one.
-          expectRowOrder(list, mainRow(), subagentRow("stuck1"), subagentRow("stuck2"), subagentRow("busy"), subagentRow("idler"));
+          // They started idler, busy, stuck1, stuck2; the list puts both waits
+          // first, then the working one, then the idle one, and the shown wait's
+          // row says waiting.
+          expectRowOrder(list, mainRow(), subagentRow("stuck1", "waiting"), subagentRow("stuck2", "needs you"), subagentRow("busy"), subagentRow("idler"));
           // Only busy runs in a profile other than main, and its row names it
           // after its model.
-          expect(list).toMatch(/^ {2}\u251c busy {2,}.* {2,}working {2,}\S+ {2,}notes\s*$/m);
+          expect(list).toMatch(/^ {2}\u251c busy {2,}.* {2,}working(?: \d+(?:h\d+m\d+s|m\d+s|s))? {2,}\S+ {2,}notes\s*$/m);
           expect(list).toMatch(/^ {2}\u2514 idler {2,}.* {2,}idle {2,}\S+\s*$/m);
           expect(list).not.toMatch(/ {2}main\s*$/m);
           await session.sendKeys("Escape");
@@ -2810,7 +3961,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         return text("main_wait", "LIST_MAIN_WAITING");
       }, async (session) => {
         await session.sendText("SWITCH_USER plan it");
-        await session.waitForText("LIST_MAIN_WAITING", 30_000);
+        await session.waitForReplyAndTurnEnd("LIST_MAIN_WAITING", 30_000);
         await until("the reviewer's turn", () => childCalls >= 1);
         // Idle main says it waits on its subagent above the composer, with
         // a running clock and the list's key, and the footer still counts
@@ -2827,7 +3978,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.sendKeys("Down");
         // The reviewer's title is the title model's, from its task, as main's is.
         // The model follows the state; the main profile goes unnamed.
-        const list = await session.waitForPane((pane) => /^ {2}\u2514 reviewer {2,}Review the parser {2,}working {2,}\S+\s*$/m.test(pane), 15_000);
+        const list = await session.waitForPane((pane) => /^ {2}\u2514 reviewer {2,}Review the parser {2,}working(?: \d+(?:h\d+m\d+s|m\d+s|s))? {2,}\S+\s*$/m.test(pane), 15_000);
         expect(list).toMatch(/^ {2}main {2,}Plan the parser work {2,}idle {2,}\S+\s*$/m);
         expect(list).toContain("Agents 2");
         // Main's row stays first and selected, above a working child.
@@ -2838,6 +3989,322 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         reviewer.release();
         await session.waitForPane((pane) => !pane.includes("subagent working") && !pane.includes("waiting on 1 subagent"), 30_000);
       }, () => {}, false, {}, subagentTitles);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "the main agent's turn ending while its subagent works keeps the terminal busy and holds the completion sound until the subagent finishes",
+    async () => {
+      const reviewer = held();
+      const folder = mkdtempSync(join(tmpdir(), "fx-turn-end-sound-"));
+      const tracePath = join(folder, "trace.log");
+      const tapePath = join(folder, "fx.fxtape");
+      const traceText = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+      const traceLines = (trace: string, needle: string) => trace.split("\n").filter((line) => line.includes(needle));
+      // The root record's reports; the reviewer's own record has an id.
+      const statusReports = (stdout: Buffer) =>
+        [...stdout.toString("latin1").matchAll(/\x1b\]7501;([^\x1b]*)\x1b\\/g)]
+          .map((match) => match[1]!.replace(/:msg=.*$/, ""))
+          .filter((report) => !report.includes(":id="));
+      let childCalls = 0;
+      try {
+        await withFx(async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            await reviewer.promise;
+            return text("child_answer", "HOLD_CHILD_DONE");
+          }
+          if (!body.includes('"main_sub"')) {
+            return toolCall("main_sub", "subagent", { request: { action: "message", agent: "reviewer", message: "Review src/parser.zig for bugs" } });
+          }
+          return text("main_wait", "HOLD_MAIN_WAITING");
+        }, async (session) => {
+          await session.sendText("SWITCH_USER plan it");
+          await session.waitForReplyAndTurnEnd("HOLD_MAIN_WAITING", 30_000);
+          await until("the reviewer's turn", () => childCalls >= 1);
+          await session.waitForPane((pane) => /\u2022 waiting on 1 subagent \(\d+s\) \u00b7 \u2193 to view/.test(pane), 15_000);
+
+          // Main's turn has ended while the reviewer still works: no turn-end
+          // sound has played, and the program status still reads working.
+          expect(traceLines(traceText(), "sound play kind=turn_end")).toEqual([]);
+          const reportsWhileWorking = statusReports(
+            Buffer.concat(readTapeFrames(tapePath, { ignoreTruncatedTail: true }).filter((frame) => frame.kind === 1).map((frame) => frame.payload)),
+          );
+          expect(reportsWhileWorking.at(-1)).toBe("state=working:app=fx");
+          const reviewerRecords = subagentRecords(
+            Buffer.concat(readTapeFrames(tapePath, { ignoreTruncatedTail: true }).filter((frame) => frame.kind === 1).map((frame) => frame.payload)),
+          );
+          expect(reviewerRecords.at(-1)).toMatchObject({ state: "working", title: "reviewer" });
+
+          reviewer.release();
+          await session.waitForPane((pane) => !pane.includes("subagent working") && !pane.includes("waiting on 1 subagent"), TIMEOUT);
+          await until("the turn-end sound", () => traceLines(traceText(), "sound play kind=turn_end").length > 0);
+          await session.waitForPane((pane) => turnSettled(pane) && !pane.includes("subagent working"), TIMEOUT);
+
+          expect(traceLines(traceText(), "sound play kind=turn_end cue=success")).toHaveLength(1);
+          await session.sendText("/quit");
+          expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+
+          const reports = statusReports(Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)));
+          const cleared = reports.lastIndexOf("state=clear");
+          expect(cleared).toBeGreaterThan(0);
+          expect(reports[cleared - 1]).toBe("state=done:app=fx");
+          const lastWorking = reports.lastIndexOf("state=working:app=fx");
+          expect(lastWorking).toBeGreaterThan(-1);
+          expect(reports.slice(0, lastWorking)).not.toContain("state=done:app=fx");
+        }, (home) => {
+          writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", sound: { turn_end: true, attention_required: true } }));
+        }, false, {
+          FX_SOUND: undefined,
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "notifications,program_status",
+          FX_RECORD: tapePath,
+        });
+      } finally {
+        reviewer.release();
+        rmSync(folder, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "each subagent's question reaches the terminal in its own record, and the record clears when its work ends",
+    async () => {
+      await withFx((body) => {
+        if (!isMainRequest(body)) {
+          const tag = userTexts(body).some((entry) => entry.includes("RECORD_ASK_ONE")) ? "ONE" : "TWO";
+          if (!body.includes(`"ask_${tag}"`)) {
+            return toolCall(`ask_${tag}`, "ask_user_question", {
+              questions: [{ question: `RECORD_QUESTION_${tag}`, options: [{ label: `RECORD_${tag}_A` }, { label: `RECORD_${tag}_B` }] }],
+            });
+          }
+          return text(`done_${tag}`, `RECORD_${tag}_DONE`);
+        }
+        if (!body.includes('"main_one"')) {
+          return messageSteps([
+            { id: "main_one", agent: "asker1", message: "RECORD_ASK_ONE" },
+            { id: "main_two", agent: "asker2", message: "RECORD_ASK_TWO" },
+          ]);
+        }
+        return text(`main_${body.length}`, "RECORD_MAIN_REPLY");
+      }, async (session, context) => {
+        const records = () => subagentRecords(Buffer.concat(
+          readTapeFrames(context.tape, { ignoreTruncatedTail: true }).filter((frame) => frame.kind === 1).map((frame) => frame.payload),
+        ));
+        const blockedOn = (tag: string) => records().find((record) =>
+          record.state === "blocked" && record.kind === "question" && record.msg.startsWith(`Q1 of 1: RECORD_QUESTION_${tag} [1] RECORD_${tag}_A [2] RECORD_${tag}_B`));
+        await session.sendText("SWITCH_USER");
+        // Main's screen shows one question at a time, but each subagent's own
+        // record carries its question while it waits.
+        await until("both questions in their own records", () => blockedOn("ONE") !== undefined && blockedOn("TWO") !== undefined);
+        const one = blockedOn("ONE")!;
+        const two = blockedOn("TWO")!;
+        expect(one.id).not.toBe(two.id);
+        expect([one.title, two.title].sort()).toEqual(["asker1", "asker2"]);
+        expect(one.app).toBe("fx");
+
+        const first = await session.waitForPane((pane) => pane.includes("RECORD_QUESTION_"), 30_000);
+        const secondTag = first.includes("RECORD_QUESTION_ONE") ? "TWO" : "ONE";
+        await session.sendKeys("1");
+        await session.waitForPane((pane) => pane.includes(`RECORD_QUESTION_${secondTag}`), 30_000);
+        await session.sendKeys("1");
+        await until("both records cleared", () => {
+          const all = records();
+          return [one.id, two.id].every((id) => all.filter((record) => record.id === id).at(-1)?.state === "clear");
+        });
+        await session.waitForPane((pane) => turnSettled(pane) && !pane.includes("subagent working") && !pane.includes("RECORD_QUESTION_"), TIMEOUT);
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      }, () => {}, true);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx holds at most 63 subagent records, a waiting subagent's first, so a terminal never drops the root record",
+    async () => {
+      const workers = held();
+      const workerCount = 65;
+      let workerCalls = 0;
+      try {
+        await withFx(async (body) => {
+          if (!isMainRequest(body)) {
+            if (userTexts(body).some((entry) => entry.includes("CAP_ASK_TASK"))) {
+              if (!body.includes('"cap_ask"')) {
+                return toolCall("cap_ask", "ask_user_question", {
+                  questions: [{ question: "CAP_QUESTION", options: [{ label: "CAP_A" }, { label: "CAP_B" }] }],
+                });
+              }
+              return text("cap_ask_done", "CAP_ASK_DONE");
+            }
+            workerCalls += 1;
+            await workers.promise;
+            return text(`cap_worker_${workerCalls}`, "CAP_WORKER_DONE");
+          }
+          if (!body.includes('"cap_w0"')) {
+            return messageSteps([
+              ...Array.from({ length: workerCount }, (_, index) => ({ id: `cap_w${index}`, agent: `w${index}`, message: `CAP_WORK_TASK ${index}` })),
+              // Started last, so only its wait gets it a record.
+              { id: "cap_asker", agent: "asker", message: "CAP_ASK_TASK" },
+            ]);
+          }
+          return text(`cap_main_${body.length}`, "CAP_MAIN_REPLY");
+        }, async (session, context) => {
+          const written = () => Buffer.concat(
+            readTapeFrames(context.tape, { ignoreTruncatedTail: true }).filter((frame) => frame.kind === 1).map((frame) => frame.payload),
+          );
+          // The records a terminal holds after each report, and the most it held.
+          const terminalRecords = () => {
+            const shown = new Map<string, SubagentRecordReport>();
+            let most = 0;
+            for (const record of subagentRecords(written())) {
+              if (record.state === "clear") shown.delete(record.id);
+              else shown.set(record.id, record);
+              most = Math.max(most, shown.size);
+            }
+            return { shown: [...shown.values()], most };
+          };
+          await session.sendText("SWITCH_USER");
+          await until("every worker's turn", () => workerCalls >= workerCount, 60_000);
+          await until("the asker's question in its record", () =>
+            terminalRecords().shown.some((record) => record.state === "blocked" && record.msg.includes("CAP_QUESTION")), 60_000);
+          const { shown, most } = terminalRecords();
+          expect(most).toBeLessThanOrEqual(63);
+          expect(shown.length).toBe(63);
+          expect(shown.filter((record) => record.state === "working").length).toBe(62);
+
+          await session.waitForPane((pane) => pane.includes("CAP_QUESTION"), 30_000);
+          await session.sendKeys("1");
+          workers.release();
+          await until("every record cleared", () => terminalRecords().shown.length === 0, 60_000);
+          expect(terminalRecords().most).toBeLessThanOrEqual(63);
+          await session.waitForPane((pane) => turnSettled(pane) && !pane.includes("subagent working") && !pane.includes("subagents working"), TIMEOUT);
+          await session.sendText("/quit");
+          expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+        }, () => {}, true);
+      } finally {
+        workers.release();
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "stopping main's turn while its subagent works keeps the terminal busy until the subagent ends",
+    async () => {
+      const reviewer = held();
+      const mainHold = held();
+      let childCalls = 0;
+      let mainWaiting = false;
+      try {
+        await withFx(async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            await reviewer.promise;
+            return text("child_answer", "STOP_CHILD_DONE");
+          }
+          if (!body.includes('"main_sub"')) {
+            return toolCall("main_sub", "subagent", { request: { action: "message", agent: "reviewer", message: "STOP_REVIEW_TASK" } });
+          }
+          if (body.includes("STOP_CHILD_DONE")) return text("main_after", "STOP_MAIN_AFTER");
+          mainWaiting = true;
+          await mainHold.promise;
+          return text("main_late", "STOP_MAIN_LATE");
+        }, async (session, context) => {
+          const reports = () => [...Buffer.concat(
+            readTapeFrames(context.tape, { ignoreTruncatedTail: true }).filter((frame) => frame.kind === 1).map((frame) => frame.payload),
+          ).toString("latin1").matchAll(/\x1b\]7501;([^\x1b]*)\x1b\\/g)].map((match) => match[1]!.replace(/:msg=.*$/, ""));
+          await session.sendText("SWITCH_USER");
+          await until("the reviewer's turn and main's held step", () => childCalls >= 1 && mainWaiting);
+          await session.sendKeys("Escape");
+          await session.waitForText("esc again to interrupt", 10_000);
+          await session.sendKeys("Escape");
+          await session.waitForText("What can fx do differently?", 15_000);
+          // Main's turn stopped; the reviewer still works, in its own record
+          // and in the root record.
+          await until("the stop to settle", () => reports().filter((report) => !report.includes(":id=")).at(-1) === "state=working:app=fx");
+          const records = subagentRecords(Buffer.concat(readTapeFrames(context.tape, { ignoreTruncatedTail: true }).filter((frame) => frame.kind === 1).map((frame) => frame.payload)));
+          expect(records.at(-1)?.state).toBe("working");
+          expect(records.at(-1)?.title).toBe("reviewer");
+
+          reviewer.release();
+          await session.waitForReplyAndTurnEnd("STOP_MAIN_AFTER", 30_000);
+          await session.waitForPane((pane) => turnSettled(pane) && !pane.includes("subagent working"), TIMEOUT);
+          const after = reports();
+          expect(after.filter((report) => !report.includes(":id=")).at(-1)).toBe("state=done:app=fx");
+          expect(after.filter((report) => report.includes(":id=")).at(-1)).toMatch(/^state=clear:id=subagent\/[A-Za-z0-9_-]+$/);
+        }, () => {}, true);
+      } finally {
+        reviewer.release();
+        mainHold.release();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "the terminal stays busy while a subagent's own subagent works after main and its parent have ended their turns",
+    async () => {
+      const helper = held();
+      let helperAsked = false;
+      // The root record's reports, without the subagents' own records.
+      const rootReports = (stdout: Buffer) =>
+        [...stdout.toString("latin1").matchAll(/\x1b\]7501;([^\x1b]*)\x1b\\/g)]
+          .map((match) => match[1]!.replace(/:msg=.*$/, ""))
+          .filter((report) => !report.includes(":id="));
+      try {
+        await withFx(async (body) => {
+          if (!isMainRequest(body)) {
+            if (userTexts(body).some((text) => text.includes("NESTED_HELPER_TASK"))) {
+              helperAsked = true;
+              await helper.promise;
+              return text("helper", "NESTED_HELPER_DONE");
+            }
+            if (body.includes("NESTED_HELPER_DONE")) return text("lead_after", "NESTED_LEAD_SAW_HELPER");
+            if (!body.includes('"lead_sub"')) {
+              return toolCall("lead_sub", "subagent", {
+                request: { action: "message", agent: "helper", message: "NESTED_HELPER_TASK" },
+              });
+            }
+            return text("lead_started", "NESTED_LEAD_STARTED");
+          }
+          if (body.includes("NESTED_LEAD_SAW_HELPER")) return text("main_after", "NESTED_MAIN_SAW_LEAD_AFTER");
+          if (body.includes("NESTED_LEAD_STARTED")) return text("main_idle", "NESTED_MAIN_IDLE");
+          if (!body.includes('"main_sub"')) {
+            return toolCall("main_sub", "subagent", {
+              request: { action: "message", agent: "lead", message: "NESTED_LEAD_TASK" },
+            });
+          }
+          return text("main_done", "NESTED_MAIN_DONE");
+        }, async (session, context) => {
+          await session.sendText("SWITCH_USER");
+          // Main and lead have both ended their turns; only lead's helper works.
+          await session.waitForReplyAndTurnEnd("NESTED_MAIN_IDLE", 30_000);
+          await until("the helper's request", () => helperAsked);
+          await session.waitForPane((pane) => pane.includes("1 subagent working"), 15_000);
+          const whileWorking = rootReports(
+            Buffer.concat(readTapeFrames(context.tape, { ignoreTruncatedTail: true }).filter((frame) => frame.kind === 1).map((frame) => frame.payload)),
+          );
+          expect(whileWorking.at(-1)).toBe("state=working:app=fx");
+
+          helper.release();
+          await session.waitForReplyAndTurnEnd("NESTED_MAIN_SAW_LEAD_AFTER", 30_000);
+          await session.waitForPane((pane) => turnSettled(pane) && !pane.includes("subagent working"), TIMEOUT);
+          await session.sendText("/quit");
+          expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+
+          // Nothing reported the work done while the helper still worked.
+          const reports = rootReports(Buffer.concat(stdoutFrames(context.tape).map((frame) => frame.payload)));
+          const lastWorking = reports.lastIndexOf("state=working:app=fx");
+          expect(lastWorking).toBeGreaterThan(-1);
+          expect(reports.slice(0, lastWorking)).not.toContain("state=done:app=fx");
+          expect(reports.slice(lastWorking + 1)).toEqual(["state=done:app=fx", "state=clear"]);
+        }, () => {}, true);
+      } finally {
+        helper.release();
+      }
     },
     TIMEOUT,
   );
@@ -2867,7 +4334,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         return text("main_wait", "PURPOSE_MAIN_WAITING");
       }, async (session) => {
         await session.sendText("SWITCH_USER plan it");
-        await session.waitForText("PURPOSE_MAIN_WAITING", 30_000);
+        await session.waitForReplyAndTurnEnd("PURPOSE_MAIN_WAITING", 30_000);
         await until("the auditor's turn", () => childCalls >= 1);
         await session.waitForPane((pane) => pane.includes("1 subagent working"), 15_000);
         // Down opens the list only once main's turn is over and its composer is empty.
@@ -2939,7 +4406,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         return text("main_wait", "PURPOSE_MAIN_WAITING");
       }, async (session, { home, launch }) => {
         await session.sendText("SWITCH_USER plan it");
-        await session.waitForText("PURPOSE_MAIN_WAITING", 30_000);
+        await session.waitForReplyAndTurnEnd("PURPOSE_MAIN_WAITING", 30_000);
         await until("the auditor's turn", () => childCalls >= 1);
         await session.waitForComposer(15_000);
         await session.sendText("/quit");
@@ -3001,7 +4468,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           return text("main_done", "PURPOSE_MAIN_DONE");
         }, async (session) => {
           await session.sendText("SWITCH_USER");
-          await session.waitForText("PURPOSE_MAIN_IDLE", 30_000);
+          await session.waitForReplyAndTurnEnd("PURPOSE_MAIN_IDLE", 30_000);
           await until("the helper's request", () => helperAsked);
           await session.waitForPane((pane) => pane.includes("1 subagent working"), 15_000);
           await session.waitForComposer(15_000);
@@ -3050,7 +4517,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         return text("main_wait", "TITLE_MAIN_WAITING");
       }, async (session, { home, launch }) => {
         await session.sendText("SWITCH_USER plan it");
-        await session.waitForText("TITLE_MAIN_DONE", 30_000);
+        await session.waitForReplyAndTurnEnd("TITLE_MAIN_DONE", 30_000);
         await session.waitForComposer(15_000);
         await session.sendKeys("Down");
         await session.waitForPane((pane) => /^ {2}\u2514 reviewer {2,}Review the parser {2,}/m.test(pane), 15_000);
@@ -3089,7 +4556,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         const again = await launch(`--resume ${mains[0]}`);
         await again.waitForComposer(15_000);
         await again.sendText("SWITCH_USER again");
-        await again.waitForText("TITLE_MAIN_AGAIN_DONE", 30_000);
+        await again.waitForReplyAndTurnEnd("TITLE_MAIN_AGAIN_DONE", 30_000);
         await again.waitForComposer(15_000);
         await again.sendKeys("Down");
         await again.waitForPane((pane) => /^ {2}\u2514 reviewer {2,}Review the parser {2,}/m.test(pane), 15_000);
@@ -3126,7 +4593,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           return text("order_main_idle", "ORDER_MAIN_IDLE");
         }, async (session, { home, launch }) => {
           await session.sendText("SWITCH_USER start both workers");
-          await session.waitForText("ORDER_MAIN_IDLE", 30_000);
+          await session.waitForReplyAndTurnEnd("ORDER_MAIN_IDLE", 30_000);
           await until("both workers' requests", () => started.reviewer && started.tester);
           await session.waitForPane((pane) => /\u2022 waiting on 2 subagents \(\d+s\) \u00b7 \u2193 to view/.test(pane), 15_000);
           await session.sendKeys("Down");
@@ -3222,6 +4689,82 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
     TIMEOUT,
   );
 
+  // A subagent resumed in this process builds its view while main is on
+  // screen. Its first show, while the follow-up's shell call still runs, must
+  // keep every row in scrollback.
+  test(
+    "a resumed subagent shown for the first time keeps every row in scrollback",
+    async () => {
+      const rowMarkers = Array.from({ length: 300 }, (_, index) => `ROW-${String(index + 1).padStart(4, "0")}`);
+      const followMarkers = Array.from({ length: 12 }, (_, index) => `FOLLOW-L${String(index + 1).padStart(2, "0")}`);
+      const rowReply = rowMarkers
+        .map((marker, index) => `${marker} reviewer row ${index + 1}: a final-reply line kept for the scrollback check.`)
+        .join("\n\n");
+      const followUp = followMarkers
+        .map((marker, index) => `${marker} ${index === 0 ? "FOLLOWUP_TASK keep the second batch running." : "follow-up line."}`)
+        .join("\n");
+      let slowCallServed = false;
+      let gateFile = "";
+      await withFx(async (body) => {
+        if (!isMainRequest(body)) {
+          if (latestUserText(body).includes("FOLLOWUP_TASK")) {
+            if (body.includes('"follow_slow"')) return text("follow_done", "FOLLOWUP_DONE");
+            slowCallServed = true;
+            // The loop stops after 1200 checks, so a failed test cannot leave the call running.
+            return toolCall("follow_slow", "shell", {
+              request: { action: "run", command: `i=0; while [ ! -e '${gateFile}' ] && [ "$i" -lt 1200 ]; do sleep 0.1; i=$((i + 1)); done; echo SLOW-DONE`, yield_time_ms: 150_000 },
+            });
+          }
+          return text("row_done", rowReply);
+        }
+        if (latestUserText(body).includes("ROW_FOLLOWUP")) {
+          if (!body.includes('"main_followup"')) {
+            return toolCall("main_followup", "subagent", {
+              request: { action: "message", agent: "reviewer", message: followUp, report: "never" },
+            });
+          }
+          return text("main_two", "SWITCH_MAIN_TWO");
+        }
+        if (!body.includes('"main_start_row"')) {
+          return toolCall("main_start_row", "subagent", {
+            request: { action: "message", agent: "reviewer", message: "ROW_TASK write the transcript rows", report: "never" },
+          });
+        }
+        return text("main_one", "SWITCH_MAIN_ONE");
+      }, async (session, { home, launch, workspace }) => {
+        gateFile = join(workspace, "reviewer-slow-gate");
+        await session.sendText("SWITCH_USER ROW_START start the reviewer");
+        await session.waitForReplyAndTurnEnd("SWITCH_MAIN_ONE", 60_000);
+        // The resume must see the whole first turn, so wait until its last row is saved.
+        await until("the reviewer's first turn to be saved", () => sessionsHolding(home, "ROW-0300").length > 0, 60_000);
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(15_000)).toBe(true);
+        const parents = sessionsHolding(home, "SWITCH_MAIN_ONE");
+        expect(parents).toHaveLength(1);
+
+        const resumed = await launch(`--resume ${parents[0]}`);
+        await resumed.waitForText("SWITCH_MAIN_ONE", 30_000);
+        await resumed.sendText("SWITCH_USER ROW_FOLLOWUP send the reviewer a follow-up");
+        await resumed.waitForText("SWITCH_MAIN_TWO", 60_000);
+        await until("the follow-up's shell call to be served", () => slowCallServed, 90_000);
+        await showAgent(resumed, "reviewer");
+        await resumed.waitForPane((pane) => pane.includes("\u2503 FOLLOW-L01") && !pane.includes(LIST_HINT), 20_000);
+        // The follow-up's answer comes only after its shell call returns. The call
+        // waits for a gate file that this test creates after this check, so the
+        // pane shows the switch made while the call still ran. The call's command
+        // text contains SLOW-DONE, so that marker cannot show absence.
+        expect(await resumed.capturePane()).not.toContain("FOLLOWUP_DONE");
+        writeFileSync(gateFile, "");
+        await resumed.waitForStableScrollback((scrollback) => scrollback.includes("FOLLOW-L12"), 30_000);
+
+        const scrollback = await resumed.captureFullScrollback();
+        const lost = [...rowMarkers, ...followMarkers].filter((marker) => !scrollback.includes(marker));
+        expect({ lost: lost.join(" ") }).toEqual({ lost: "" });
+      });
+    },
+    TIMEOUT,
+  );
+
   test(
     "Delete, then Delete again, in the agent list closes a working subagent for good: main hears the user closed it, and a resume doesn't bring it back",
     async () => {
@@ -3243,7 +4786,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         return text("main_wait", "CLOSE_MAIN_WAITING");
       }, async (session, { home, launch }) => {
         await session.sendText("SWITCH_USER review it");
-        await session.waitForText("CLOSE_MAIN_WAITING", 30_000);
+        await session.waitForReplyAndTurnEnd("CLOSE_MAIN_WAITING", 30_000);
         await until("the reviewer's turn", () => childCalls >= 1);
         await session.sendKeys("Down");
         await session.waitForText("esc back", 10_000);
@@ -3254,9 +4797,9 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.sendKeys("Down");
         const working = await session.waitForText("enter switch     delete close     esc back", 10_000);
         // Behind the list is main's conversation, whose row names the
-        // reviewer it messaged, or the highlighted reviewer's, which starts
+        // reviewer it started, or the highlighted reviewer's, which starts
         // with that message; which one shows first depends on timing.
-        expect(working).toMatch(/Messaged reviewer|Review src\/parser\.zig for bugs/);
+        expect(working).toMatch(/Started reviewer|Review src\/parser\.zig for bugs/);
         expectRowOrder(working, mainRow(), subagentRow("reviewer"));
         expect(readFileSync(tracePath, "utf8")).not.toContain("agents_menu_close_armed");
         await session.sendKeys("BSpace");
@@ -3540,7 +5083,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           return text("main_wait", "PURPOSE_MAIN_WAITING");
         }, async (session) => {
           await session.sendText("SWITCH_USER plan it");
-          await session.waitForText("PURPOSE_MAIN_WAITING", 30_000);
+          await session.waitForReplyAndTurnEnd("PURPOSE_MAIN_WAITING", 30_000);
           await until("the auditor's turn", () => childCalls >= 1);
           await session.waitForPane((pane) => pane.includes("1 subagent working"), 15_000);
           await session.waitForComposer(15_000);
@@ -3615,7 +5158,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         return text("main_wait", "NOTE_MAIN_WAITING");
       }, async (session) => {
         await session.sendText("SWITCH_USER review it");
-        await session.waitForText("NOTE_MAIN_DONE", 30_000);
+        await session.waitForReplyAndTurnEnd("NOTE_MAIN_DONE", 30_000);
         await session.waitForComposer(15_000);
         await session.sendKeys("Down");
         await session.waitForText("esc back", 10_000);
@@ -3739,7 +5282,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           return text("main_idle", "BRANCH_MAIN_IDLE");
         }, async (session) => {
           await session.sendText("SWITCH_USER start them");
-          await session.waitForText("BRANCH_MAIN_IDLE", 30_000);
+          await session.waitForReplyAndTurnEnd("BRANCH_MAIN_IDLE", 30_000);
           await until("first's and the helper's requests", () => asked.first && asked.helper);
           // First works, so its row is above lead's, and lead's helper sits
           // under lead.
@@ -3801,9 +5344,10 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       }, async (session) => {
         await session.sendText("SWITCH_USER start them, then close tester");
         await until("main's turn that closes tester", () => mainCalls >= 3);
-        await session.waitForPane((pane) => pane.includes("Messaged tester"), 15_000);
-        await session.sendKeys("C-x");
-        await session.waitForText(LIST_HINT, 10_000);
+        await session.waitForPane((pane) => pane.includes("Started tester"), 15_000);
+        // fx saved tester before it drew "Started tester", so Ctrl+X opens the
+        // list now.
+        await openAgentList(session);
         const rows = agentRows(await session.capturePaneEscapes()).map((row) => row.name);
         expect([...rows].sort()).toEqual(["main", "reviewer", "tester"]);
         target = rows.at(-1)!;
@@ -3877,9 +5421,9 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         }, async (session) => {
           await session.sendText("SWITCH_USER start the reviewer and the builder");
           // The name has arrived and the rest of the call has not.
-          await session.waitForText("Managing reviewer", 15_000);
+          await session.waitForText("Starting reviewer", 15_000);
           nameSent.release();
-          await session.waitForText("Messaged reviewer", 15_000);
+          await session.waitForText("Started reviewer", 15_000);
           // Both are working when main checks on them and then waits.
           await session.waitForText("Checked reviewer, builder", 15_000);
           await session.waitForText("Waiting for reviewer, builder", 15_000);
@@ -3911,7 +5455,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         return text("main_wait", "MAIN_CLOSE_WAITING");
       }, async (session) => {
         await session.sendText("SWITCH_USER run them");
-        const pane = await session.waitForText("MAIN_CLOSE_DONE", 60_000);
+        const pane = await session.waitForReplyAndTurnEnd("MAIN_CLOSE_DONE", 60_000);
         // The close is its group's only row, so it is the group's header.
         expect(pane).toContain("\u25cf Closed tester");
         // Main alone again: no agent indicator, and ↓ opens no list, which
@@ -3986,10 +5530,15 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   // test decides: `again` holds main's, `typed` fails the user's. `run` starts
   // once `broken` and `fine` have ended and `cut` still works.
   async function withEndedSubagents(
-    run: (session: TmuxSession, context: Run, gates: { cut: ReturnType<typeof held>; again: ReturnType<typeof held> }, reports: () => ReportSeen[], trace: () => string) => Promise<void>,
-    options: { trace?: boolean } = {},
+    run: (session: TmuxSession, context: Run, gates: { cut: ReturnType<typeof held>; again: ReturnType<typeof held>; againSteps: () => number }, reports: () => ReportSeen[], trace: () => string) => Promise<void>,
+    options: { trace?: boolean; earlyReport?: boolean } = {},
   ) {
-    const gates = { cut: held(), again: held() };
+    let againSteps = 0;
+    let unexpectedMainReplies = 0;
+    const gates = { cut: held(), again: held(), againSteps: () => againSteps };
+    const fifoDir = options.earlyReport ? mkdtempSync(join(tmpdir(), "fx-fifo-early-")) : "";
+    const fifoPath = fifoDir ? join(fifoDir, "hold.fifo") : "";
+    const fineGatewayDone = held();
     // With `trace`, fx writes its trace log, which `run` reads as its last argument.
     let tracePath = "";
     const env: Record<string, string> = {};
@@ -4003,6 +5552,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       yield_time_ms: "1000",
     });
     try {
+      if (fifoPath) expect(Bun.spawnSync(["mkfifo", fifoPath]).exitCode).toBe(0);
       await withFx(async (body) => {
         if (!isMainRequest(body)) {
           const latest = latestUserText(body);
@@ -4023,29 +5573,57 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
             await gates.cut.promise;
             return text("cut_done", "ENDED_CUT_DONE");
           }
+          fineGatewayDone.release();
           return text("fine_done", "ENDED_FINE_DONE");
         }
         for (const report of reportsIn(body)) reported.set(report.workId, report);
-        if (latestUserText(body).includes('"child_id"')) return text(`main_saw_${reported.size}`, "ENDED_MAIN_SAW");
-        if (latestUserText(body).includes("ENDED_AGAIN")) {
-          if (!body.includes('"ended_again_broken"')) {
-            return messageSteps([
-              { id: "ended_again_broken", agent: "broken", message: "ENDED_AGAIN try once more" },
-              { id: "ended_again_cut", agent: "cut", message: "ENDED_AGAIN start over" },
-            ]);
-          }
+        if (body.includes('"ended_again_broken"') && !body.includes("ENDED_MAIN_AGAIN")) {
           return text("main_again", "ENDED_MAIN_AGAIN");
         }
         if (!body.includes('"ended_broken"')) {
+          if (options.earlyReport) {
+            return fakeGatewaySse([
+              { type: "tool-call", toolCallId: "ended_broken", toolName: "subagent", input: { request: { action: "message", agent: "broken", message: "ENDED_BROKEN run the bench" } } },
+              { type: "tool-call", toolCallId: "ended_cut", toolName: "subagent", input: { request: { action: "message", agent: "cut", message: "ENDED_CUT work slowly" } } },
+              { type: "tool-call", toolCallId: "ended_fine", toolName: "subagent", input: { request: { action: "message", agent: "fine", message: "ENDED_FINE say hello" } } },
+              { type: "tool-call", toolCallId: "ended_hold", toolName: "shell", input: { request: { action: "run", command: `cat ${fifoPath}` } } },
+              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+            ]);
+          }
           return messageSteps([
             { id: "ended_broken", agent: "broken", message: "ENDED_BROKEN run the bench" },
             { id: "ended_cut", agent: "cut", message: "ENDED_CUT work slowly" },
             { id: "ended_fine", agent: "fine", message: "ENDED_FINE say hello" },
           ]);
         }
-        return text("main_wait", "ENDED_MAIN_WAITING");
+        // Main's second request (the tool-result turn after starting the three)
+        // must still answer ENDED_MAIN_WAITING even if a child report already
+        // joined at the boundary before it was sent; and report turns checked
+        // before ENDED_AGAIN ensure a child's ENDED_AGAIN_DONE report never
+        // re-triggers the again steps.
+        if (!body.includes("ENDED_MAIN_WAITING")) return text("main_wait", "ENDED_MAIN_WAITING");
+        if (latestUserText(body).includes('"child_id"')) return text(`main_saw_${reported.size}`, "ENDED_MAIN_SAW");
+        if (latestUserText(body).includes("ENDED_AGAIN")) {
+          againSteps += 1;
+          return messageSteps([
+            { id: "ended_again_broken", agent: "broken", message: "ENDED_AGAIN try once more" },
+            { id: "ended_again_cut", agent: "cut", message: "ENDED_AGAIN start over" },
+          ]);
+        }
+        // The prompt a fork test sends after the three ended, to fork before it.
+        if (latestUserText(body).includes("SWITCH_USER fork before this")) return text("main_fork_point", "ENDED_MAIN_FORK_POINT");
+        unexpectedMainReplies += 1;
+        return text("main_unexpected", "ENDED_MAIN_UNEXPECTED");
       }, async (session, context) => {
         await session.sendText("SWITCH_USER start the team");
+        if (options.earlyReport) {
+          await fineGatewayDone.promise;
+          // Wait until the host main loop has actually posted the report into
+          // main's worker mailbox (not just queued it from the child thread)
+          // before unblocking the FIFO-held shell call.
+          await until("fine report posted to main", () => trace().includes("child_delivery_posted"));
+          await writeFile(fifoPath, "go\n");
+        }
         // Main's turn is over once the three are started; the reports of
         // `broken` and `fine` come after it.
         await session.waitForText("ENDED_MAIN_WAITING", 60_000);
@@ -4057,13 +5635,17 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.waitForComposer(30_000);
         await run(session, context, gates, () => [...reported.values()], trace);
       }, (home) => {
-        if (!options.trace) return;
+        if (!options.trace && !options.earlyReport) return;
         tracePath = join(home, "fx-trace.log");
         env.FX_TRACE_LOG = tracePath;
+        if (options.earlyReport) env.FX_TRACE_SCOPES = "host,input";
       }, false, env);
+      expect(unexpectedMainReplies).toBe(0);
     } finally {
       gates.cut.release();
       gates.again.release();
+      fineGatewayDone.release();
+      if (fifoDir) rmSync(fifoDir, { recursive: true, force: true });
     }
   }
 
@@ -4209,9 +5791,30 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   );
 
   test(
+    "the footer on a subagent's own screen still says failed, stopped, or done when a subagent report joins before ENDED_MAIN_WAITING",
+    async () => {
+      await withEndedSubagents(async (session, context, gates) => {
+        expect(context.requests.some((request) =>
+          isMainRequest(request.body) &&
+          !request.body.includes("ENDED_MAIN_WAITING") &&
+          latestUserText(request.body).includes('"child_id"'))).toBe(true);
+        expect(await session.capturePane()).toContain("ENDED_MAIN_WAITING");
+        await stopCut(session);
+        await session.waitForPane((pane) => pane.includes("cut \u00b7 stopped"), 10_000);
+        await showAgent(session, "broken");
+        await session.waitForPane((pane) => pane.includes("broken \u00b7 failed"), 10_000);
+        await showAgent(session, "fine");
+        await session.waitForPane((pane) => pane.includes("fine \u00b7 done"), 10_000);
+        expect(gates.againSteps()).toBe(0);
+      }, { earlyReport: true });
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a subagent's next turn says working, and a later turn that completes clears its failed or stopped state",
     async () => {
-      await withEndedSubagents(async (session, _context, gates) => {
+      await withEndedSubagents(async (session, _context, gates, reports) => {
         await stopCut(session);
         // They start out as the last turn left them.
         await session.sendKeys("C-x");
@@ -4242,6 +5845,9 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           expect(cleared).not.toMatch(subagentRow(name, "failed"));
           expect(cleared).not.toMatch(subagentRow(name, "stopped"));
         }
+        await until("both again reports reach main", () =>
+          reports().filter((report) => report.outcome === "completed").length >= 3, 15_000);
+        expect(gates.againSteps()).toBe(1);
       });
     },
     TIMEOUT,
@@ -4308,11 +5914,19 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await stopCut(session);
         await showAgent(session, "main");
         await session.waitForComposer(15_000);
+        // /fork lists only the user's prompts, not the reports' turns (D103),
+        // so fork before a prompt sent after the three ended.
+        await session.sendText("SWITCH_USER fork before this");
+        await session.waitForPane((pane) => pane.includes("ENDED_MAIN_FORK_POINT") && turnSettled(pane), 30_000);
+        await session.waitForComposer(15_000);
         await session.sendText("/fork");
         await session.waitForPane((pane) => pane.includes("enter fork"), 15_000);
         await session.sendKeys("Enter");
-        await session.waitForPane((pane) => !pane.includes("enter fork"), 15_000);
-        await session.waitForComposer(30_000);
+        await session.waitForPane((pane) => pane.includes("Bring 3 subagents into the fork?"), 15_000);
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => pane.includes("session forked"), 30_000);
+        // The fork puts the prompt it was made before back in the composer (D58).
+        await session.waitForPane((pane) => /^┃ SWITCH_USER fork before this\s*$/m.test(pane), 30_000);
         await session.sendKeys("C-x");
         const list = await session.waitForPane((pane) => pane.includes(LIST_HINT) && subagentRow("broken").test(pane)
           && subagentRow("cut").test(pane) && subagentRow("fine").test(pane), 30_000);
@@ -4381,7 +5995,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           // The lane's answer comes once it has taken the steers, so its
           // turn is saved with them. Then main ends and starts again on the
           // same session, and the lane's restored screen shows the steers.
-          await session.waitForText("LANE_DONE", 30_000);
+          await session.waitForReplyAndTurnEnd("LANE_DONE", 30_000);
           await showAgent(session, "main");
           await session.waitForComposer(15_000);
           await session.sendText("/quit");
@@ -4496,7 +6110,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         // Give the screen time to draw what main's queue holds.
         await Bun.sleep(1_000);
         releaseMain();
-        await session.waitForText("MAIN_SAW_REPORT", 60_000);
+        await session.waitForReplyAndTurnEnd("MAIN_SAW_REPORT", 60_000);
         await session.waitForComposer(30_000);
         await session.sendText("/quit");
         expect(await session.waitForSessionEnd(15_000)).toBe(true);
@@ -4562,7 +6176,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.sendKeys("C-u");
         // Main still gets the report once its command ends.
         writeFileSync(gate, "");
-        await session.waitForText("MAIN_SAW_REPORT", 60_000);
+        await session.waitForReplyAndTurnEnd("MAIN_SAW_REPORT", 60_000);
         await session.waitForComposer(30_000);
         await session.sendText("/quit");
         expect(await session.waitForSessionEnd(15_000)).toBe(true);
@@ -4633,12 +6247,16 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   );
 
   test(
-    "a working subagent's row keeps its title and shows its call's time, and its quiet command wakes main's wait",
+    "a working subagent's row keeps its title and shows how long its turn has run, and its quiet command wakes main's wait",
     async () => {
       const command = "sh -c 'printf TUI-QUIET-READY; exec sleep 600'";
       // The shell session the child's run started, from its result.
       const sessionOf = (body: string) => /shell-\d+/.exec(body.slice(body.indexOf("TUI-QUIET-READY")))?.[0];
       let childWaiting = false;
+      let childAsked = false;
+      let childWait1Start = 0;
+      let childWait1Ms = -1;
+      const firstChildRequest = held();
       await withFx(async (body) => {
         if (!isMainRequest(body)) {
           // The latest call comes first: every earlier call stays in the turn.
@@ -4647,16 +6265,21 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
             return toolCall("child_stop", "shell", { request: { action: "stop", session_id: sessionOf(body) } });
           }
           if (body.includes('"child_wait_1"')) {
+            childWait1Ms = Date.now() - childWait1Start;
             return toolCall("child_wait_2", "shell", {
-              request: { action: "interact", session_id: sessionOf(body), yield_time_ms: 20_000 },
+              request: { action: "interact", session_id: sessionOf(body), yield_time_ms: 5_000 },
             });
           }
           if (body.includes('"child_run"')) {
             childWaiting = true;
+            childWait1Start = Date.now();
             return toolCall("child_wait_1", "shell", {
-              request: { action: "interact", session_id: sessionOf(body), yield_time_ms: 20_000 },
+              request: { action: "interact", session_id: sessionOf(body), yield_time_ms: 5_000 },
             });
           }
+          // The child's first request waits until the list has shown its turn's time.
+          childAsked = true;
+          await firstChildRequest.promise;
           return toolCall("child_run", "shell", { request: { action: "run", command, yield_time_ms: 300 } });
         }
         if (body.includes('"main_wait"')) {
@@ -4671,23 +6294,36 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         });
       }, async (session) => {
         await session.sendText("SWITCH_USER");
-        await until("the child's first wait", () => childWaiting);
-        // The row of the working subagent keeps its title, not its current
-        // call, and shows how long that call has run.
+        await until("the child's first request", () => childAsked);
+        // While its first request waits on the model, no call is open, and the
+        // row shows how long its turn has run.
         await session.sendKeys("C-x");
         await session.waitForText(LIST_HINT, 10_000);
-        const list = await session.waitForPane((pane) =>
-          /^ {2}[\u251c\u2514] worker .*working \d+s\b/m.test(pane), 15_000);
+        const thinking = await session.waitForPane((pane) => workerTurnSeconds(pane) >= 3, 15_000);
+        const before = workerTurnSeconds(thinking);
+        await session.sendKeys("Escape");
+        await session.waitForPane((pane) => !pane.includes(LIST_HINT), 10_000);
+        firstChildRequest.release();
+        await until("the child's first wait", () => childWaiting);
+        // The row keeps its title, not its current call, and a new call does
+        // not start its clock again.
+        await session.sendKeys("C-x");
+        await session.waitForText(LIST_HINT, 10_000);
+        const list = await session.waitForPane((pane) => workerTurnSeconds(pane) >= 0, 15_000);
+        expect(workerTurnSeconds(list)).toBeGreaterThanOrEqual(before);
         const workerRow = list.split("\n").find((line) => /^ {2}[\u251c\u2514] worker /.test(line)) ?? "";
         expect(workerRow).not.toContain("Waiting for");
         expect(workerRow).not.toContain("TUI-QUIET-READY");
         await session.sendKeys("Escape");
         await session.waitForPane((pane) => !pane.includes(LIST_HINT), 10_000);
-        // The child's command crosses the quiet limit while main waits, and
+        // The child's wait ends past the quiet limit while main waits, and
         // fx's note wakes main's wait before the child ends.
         const pane = await session.waitForPane((pane) =>
           pane.includes("TUI_MAIN_SAW_RELAY") || pane.includes("TUI_MAIN_NO_RELAY"), 30_000);
         expect(pane).toContain("TUI_MAIN_SAW_RELAY");
+        await until("the child's first wait to finish", () => childWait1Ms >= 0, 15_000);
+        expect(childWait1Ms).toBeGreaterThanOrEqual(5_000);
+        expect(childWait1Ms).toBeLessThanOrEqual(10_000);
       }, () => {}, false, { FX_TEST_SHELL_QUIET_NOTICE_MS: "3000" });
     },
     TIMEOUT,
@@ -4738,3 +6374,1991 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
     TIMEOUT,
   );
 });
+
+// Part 2: a run main started asks through its turn, so the request is noted and
+// main answers it; a turn the person typed keeps the worker's prompter and is
+// never noted. A request main answers is never lent to an instance's screen.
+const SPIKE_MAIN = (body: string) => body.includes("SPIKE_USER_");
+const SPIKE_NOTE = "I wait for your approval to run";
+
+function writeSpikeProfile(home: string, name: string) {
+  const folder = join(home, ".fx", "agents", name);
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(folder, "profile.json"), JSON.stringify({
+    description: "Writes one file",
+    tools: ["read_file", "write_file"],
+    permission_mode: "ask",
+  }));
+}
+
+function writeSpikeWriter(home: string) {
+  writeSpikeProfile(home, "writer");
+}
+
+// Main answered with an answer of its own, or was told the request is gone.
+function mainSaidGone(body: string): boolean {
+  return body.includes("no longer waiting") || body.includes("has no approval request waiting");
+}
+
+describe.skipIf(!tmuxAvailable())("TUI subagent approvals go to main", () => {
+  for (const decision of ["approve", "deny"] as const) {
+    test(
+      `a subagent's approval goes to main, which ${decision}s it`,
+      async () => {
+        const file = `spike-${decision}.txt`;
+        let childCalls = 0;
+        let mainSaid = false;
+        await withFx((body) => {
+          if (!SPIKE_MAIN(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return toolCall("child_write", "write_file", { path: file, content: "SPIKE_WROTE\n" });
+            return text("child_done", "SPIKE_CHILD_DONE");
+          }
+          if (!body.includes('"main_start"')) {
+            return toolCall("main_start", "subagent", {
+              request: { action: "message", agent: "writer", message: "SPIKE_TASK", profile: "writer" },
+            });
+          }
+          if (body.includes(SPIKE_NOTE) && !body.includes("main_answer")) {
+            return toolCall("main_answer", "subagent", {
+              action: decision,
+              agent: "writer",
+              ...(decision === "deny" ? { message: "not this" } : {}),
+            });
+          }
+          if (body.includes("main_answer") && !mainSaid) {
+            mainSaid = true;
+            return text("main_said", "SPIKE_MAIN_ANSWERED");
+          }
+          return text("main_done", "SPIKE_MAIN_DONE");
+        }, async (session, { workspace }) => {
+          await session.sendText("SPIKE_USER_e1");
+          await session.waitForText("SPIKE_MAIN_ANSWERED", 30_000);
+          if (decision === "approve") {
+            await until("the write", () => existsSync(join(workspace, file)));
+            expect(readFileSync(join(workspace, file), "utf8")).toBe("SPIKE_WROTE\n");
+          } else {
+            expect(existsSync(join(workspace, file))).toBe(false);
+          }
+          const pane = await session.capturePaneGrid();
+          expect(pane).not.toContain("Subagent writer needs permission");
+        }, writeSpikeWriter);
+      },
+      TIMEOUT,
+    );
+  }
+
+  test(
+    "the person answers on the subagent's screen first, and main is told it no longer waits",
+    async () => {
+      const file = "spike-e2.txt";
+      const note = held();
+      const switched = held();
+      let childCalls = 0;
+      let mainApproved = false;
+      let mainReported = false;
+      await withFx((body) => {
+        if (!SPIKE_MAIN(body)) {
+          childCalls += 1;
+          // The first call waits for the person to be on the subagent's own
+          // screen, so the write's prompt appears there and nowhere else.
+          if (childCalls === 1) return switched.promise.then(() => toolCall("child_e2_glob", "glob_files", { pattern: "nothing-*" }));
+          if (childCalls === 2) return toolCall("child_e2_write", "write_file", { path: file, content: "SPIKE_WROTE\n" });
+          return text("child_e2_done", "SPIKE_CHILD_E2_DONE");
+        }
+        if (!body.includes('"main_e2_start"')) {
+          return toolCall("main_e2_start", "subagent", {
+            request: { action: "message", agent: "writer", message: "SPIKE_E2_TASK", profile: "writer" },
+          });
+        }
+        if (body.includes(SPIKE_NOTE) && !mainApproved) {
+          // Hold main's answer until the person has answered on the
+          // subagent's own screen, so the order under test is the one that runs.
+          return note.promise.then(() => {
+            mainApproved = true;
+            return toolCall("main_e2_answer", "subagent", { action: "approve", agent: "writer" });
+          });
+        }
+        if (body.includes("main_e2_answer") && !mainReported) {
+          mainReported = true;
+          return text("main_e2_said", mainSaidGone(body) ? "SPIKE_E2_GONE" : "SPIKE_E2_ANSWERED");
+        }
+        return text("main_e2_tail", "SPIKE_E2_DONE");
+      }, async (session, { workspace }) => {
+        await session.sendText("SPIKE_USER_e2");
+        await waitForSent(session, "writer");
+        await showAgent(session, "writer");
+        await session.waitForPane((pane) => pane.includes("SPIKE_E2_TASK"), 20_000);
+        switched.release();
+        await session.waitForPane((pane) => pane.includes("Apply this change?"), 30_000);
+        await session.sendKeys("1");
+        await until("the write", () => existsSync(join(workspace, file)));
+        note.release();
+        // Back on main, its answer to the note finds no request: the person
+        // took the binding away, so main reads that it no longer waits.
+        await showAgent(session, "main");
+        await session.waitForText("SPIKE_E2_GONE", 30_000);
+        expect(readFileSync(join(workspace, file), "utf8")).toBe("SPIKE_WROTE\n");
+      }, writeSpikeWriter);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a turn the person typed on the subagent's screen keeps its approval, lent as before",
+    async () => {
+      let childCalls = 0;
+      let mainSawNote = false;
+      await withFx((body) => {
+        if (SPIKE_MAIN(body) && body.includes(SPIKE_NOTE)) mainSawNote = true;
+        if (!SPIKE_MAIN(body)) {
+          childCalls += 1;
+          if (childCalls === 1) return text("child_e4_ready", "SPIKE_E4_READY");
+          if (childCalls === 2) return toolCall("child_e4_write", "write_file", { path: "spike-e4.txt", content: "SPIKE_WROTE\n" });
+          return text("child_e4_done", "SPIKE_E4_DONE");
+        }
+        if (!body.includes('"main_e4_start"')) {
+          return toolCall("main_e4_start", "subagent", {
+            request: { action: "message", agent: "writer", message: "SPIKE_E4_FIRST", profile: "writer" },
+          });
+        }
+        return text("main_e4_tail", "SPIKE_E4_MAIN_DONE");
+      }, async (session, { workspace }) => {
+        await session.sendText("SPIKE_USER_e4");
+        await session.waitForText("SPIKE_E4_MAIN_DONE", 30_000);
+        await showAgent(session, "writer");
+        await session.waitForPane((pane) => pane.includes("SPIKE_E4_FIRST"), 20_000);
+        // A turn the person types on the subagent's own screen.
+        await session.sendText("SPIKE_E4_TYPED");
+        await session.waitForPane((pane) => pane.includes("Apply this change?"), 30_000);
+        await showAgent(session, "main");
+        // Its approval is lent to main's screen, as it was before Part 2.
+        await session.waitForPane((pane) => pane.includes("Subagent writer needs permission"), 30_000);
+        await session.sendKeys("1");
+        await until("the write", () => existsSync(join(workspace, "spike-e4.txt")));
+        expect(mainSawNote).toBe(false);
+      }, writeSpikeWriter);
+    },
+    TIMEOUT,
+  );
+
+  // The approval screen for a lent copy can fail before it opens. The deny
+  // still has to reach the subagent whose request waits, not main's worker,
+  // which usually has nothing to take it (`.no_pending`) and, with a request
+  // of its own numbered the same, would deny that one instead. The subagent's
+  // next request is then answered on main's screen normally, and a later
+  // answer from main's model finds no request for the denied one.
+  test(
+    "a failed approval screen on the lent copy denies the subagent, not main",
+    async () => {
+      const arrival = held();
+      let childCalls = 0;
+      let childSawReason = false;
+      let mainAnswer = "";
+      const bodies: string[] = [];
+      await withFx(
+        (body) => {
+          bodies.push(body);
+          if (!SPIKE_MAIN(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return text("child_e6_ready", "SPIKE_E6_READY");
+            if (childCalls === 2) {
+              return arrival.promise.then(() =>
+                toolCall("child_e6_write", "write_file", { path: "spike-e6.txt", content: "SPIKE_WROTE\n" })
+              );
+            }
+            if (childCalls === 3) {
+              childSawReason = body.includes("could not show this request, so it was refused");
+              return toolCall("child_e6_write_again", "write_file", { path: "spike-e6b.txt", content: "SPIKE_WROTE\n" });
+            }
+            return text("child_e6_second", "SPIKE_E6_SECOND_DONE");
+          }
+          if (!body.includes('"main_e6_start"')) {
+            return toolCall("main_e6_start", "subagent", {
+              request: { action: "message", agent: "writer", message: "SPIKE_E6_FIRST", profile: "writer" },
+            });
+          }
+          if (body.includes('"main_e6_answer"')) {
+            mainAnswer = body.includes("has no approval request waiting") ? "no_request" : "other";
+            return text("main_e6_said", "SPIKE_E6_MAIN_ANSWERED");
+          }
+          if (!body.includes("SPIKE_USER_e6b")) return text("main_e6_tail", "SPIKE_E6_MAIN_DONE");
+          return toolCall("main_e6_answer", "subagent", { action: "approve", agent: "writer" });
+        },
+        async (session, { workspace, stderrPath }) => {
+          await session.sendText("SPIKE_USER_e6");
+          await session.waitForText("SPIKE_E6_MAIN_DONE", 30_000);
+          await showAgent(session, "writer");
+          await session.waitForPane((pane) => pane.includes("SPIKE_E6_FIRST"), 20_000);
+          // A turn the person types on the subagent's own screen. Its write
+          // arrives once the person is back on main, so the only screen that
+          // could show it is main's, holding the lent copy.
+          await session.sendText("SPIKE_E6_TYPED");
+          await session.waitForPane((pane) => pane.includes("SPIKE_E6_READY"), 20_000);
+          await showAgent(session, "main");
+          arrival.release();
+          await session.waitForText("The approval screen could not open", 30_000);
+          // The hook fails one screen, and the notice appears once.
+          const scrollback = await session.captureFullScrollback();
+          expect(scrollback.split("The approval screen could not open").length - 1).toBe(1);
+          // The subagent reads the reason and asks again. The person answers
+          // that second request with the key, and it is answered normally.
+          await session.waitForPane((pane) => pane.includes("spike-e6b.txt"), 30_000);
+          await session.sendKeys("1");
+          await until("the second write", () => existsSync(join(workspace, "spike-e6b.txt")));
+          expect(readFileSync(join(workspace, "spike-e6b.txt"), "utf8")).toBe("SPIKE_WROTE\n");
+          expect(childSawReason).toBe(true);
+          expect(existsSync(join(workspace, "spike-e6.txt"))).toBe(false);
+          // A later answer from main's model for the denied request finds
+          // nothing, so nothing reports a request it no longer waits on.
+          await session.sendText("SPIKE_USER_e6b");
+          await session.waitForText("SPIKE_E6_MAIN_ANSWERED", 30_000);
+          expect(mainAnswer).toBe("no_request");
+          for (const body of bodies) expect(body).not.toContain("is no longer waiting");
+          await showAgent(session, "writer");
+          await session.waitForText("SPIKE_E6_SECOND_DONE", 30_000);
+          await showAgent(session, "main");
+          expect(await session.capturePane()).not.toContain("needs permission");
+          expect(stderrPath).toBeDefined();
+          expect(readFileSync(stderrPath!, "utf8")).toBe("");
+        },
+        writeSpikeWriter,
+        false,
+        { FX_TEST_APPROVAL_SCREEN_FAIL: "1" },
+        {},
+        "",
+        true,
+      );
+    },
+    TIMEOUT,
+  );
+
+  // A request main's model asked for is registered, and it shows on the
+  // subagent's own screen. When that screen fails, fx denies it there and the
+  // binding goes with the answer, so main's later answer finds no request at
+  // all instead of resolving one whose worker already took the deny.
+  test(
+    "a failed approval screen on the subagent's own screen leaves main nothing to answer",
+    async () => {
+      const arrived = held();
+      const answered = held();
+      const denied = held();
+      let childCalls = 0;
+      let childSawReason = false;
+      let mainAnswer = "";
+      await withFx(
+        (body) => {
+          if (!SPIKE_MAIN(body)) {
+            childCalls += 1;
+            // The write waits for the person to be on the subagent's own
+            // screen, so the request shows there and is not lent to main.
+            if (childCalls === 1) {
+              return arrived.promise.then(() =>
+                toolCall("child_e7_write", "write_file", { path: "spike-e7.txt", content: "SPIKE_WROTE\n" })
+              );
+            }
+            childSawReason = body.includes("could not show this request, so it was refused");
+            // The subagent's turn stays open, so its worker is still attached
+            // and its binding, if nothing withdrew it, still waits for main's
+            // answer.
+            return denied.promise.then(() => text("child_e7_done", "SPIKE_E7_DENIED"));
+          }
+          if (!body.includes('"main_e7_start"')) {
+            return toolCall("main_e7_start", "subagent", {
+              request: { action: "message", agent: "writer", message: "SPIKE_E7_TASK", profile: "writer" },
+            });
+          }
+          if (body.includes('"main_e7_answer"')) {
+            // The code decides which text this is: no request at all, or one
+            // that no longer waits (`answerApproval` in
+            // `src/core/subagent/tool_host.zig`).
+            mainAnswer = body.includes("has no approval request waiting")
+              ? "has no approval request waiting"
+              : body.includes("is no longer waiting") ? "is no longer waiting" : "other";
+            return text("main_e7_said", "SPIKE_E7_MAIN_ANSWERED");
+          }
+          if (!body.includes(SPIKE_NOTE)) return text("main_e7_tail", "SPIKE_E7_MAIN_DONE");
+          // Main answers the request its note named, once the screen has
+          // already failed, so the order under test is the one that runs.
+          return answered.promise.then(() => toolCall("main_e7_answer", "subagent", { action: "approve", agent: "writer" }));
+        },
+        async (session, { workspace, stderrPath }) => {
+          await session.sendText("SPIKE_USER_e7");
+          await session.waitForText("SPIKE_E7_MAIN_DONE", 30_000);
+          await showAgent(session, "writer");
+          arrived.release();
+          // The request is main's, so the subagent's own screen shows it, and
+          // the hook fails that screen.
+          await session.waitForText("The approval screen could not open", 30_000);
+          await until("the subagent read the reason", () => childSawReason);
+          answered.release();
+          // Main answers the request its note named: with the binding gone it
+          // finds nothing, and main's screen shows no request waiting.
+          await showAgent(session, "main");
+          await session.waitForText("SPIKE_E7_MAIN_ANSWERED", 30_000);
+          expect(mainAnswer).toBe("has no approval request waiting");
+          expect(await session.capturePane()).not.toContain("needs permission");
+          denied.release();
+          await showAgent(session, "writer");
+          await session.waitForText("SPIKE_E7_DENIED", 30_000);
+          expect(existsSync(join(workspace, "spike-e7.txt"))).toBe(false);
+          expect(stderrPath).toBeDefined();
+          expect(readFileSync(stderrPath!, "utf8")).toBe("");
+        },
+        writeSpikeWriter,
+        false,
+        { FX_TEST_APPROVAL_SCREEN_FAIL: "1" },
+        {},
+        "",
+        true,
+      );
+    },
+    TIMEOUT,
+  );
+
+  // The hook is a test switch like any other: only an on value fails a screen.
+  // `0` leaves it off, so the request opens its screen and a key answers it.
+  test(
+    "a zero approval screen fail value leaves the approval screen open for the key",
+    async () => {
+      const arrived = held();
+      let childCalls = 0;
+      await withFx(
+        (body) => {
+          if (!SPIKE_MAIN(body)) {
+            childCalls += 1;
+            // The write waits for the person to be on the subagent's own
+            // screen, so the request opens its screen there.
+            if (childCalls === 1) {
+              return arrived.promise.then(() =>
+                toolCall("child_e8_write", "write_file", { path: "spike-e8.txt", content: "SPIKE_WROTE\n" })
+              );
+            }
+            return text("child_e8_done", "SPIKE_E8_WROTE");
+          }
+          if (!body.includes('"main_e8_start"')) {
+            return toolCall("main_e8_start", "subagent", {
+              request: { action: "message", agent: "writer", message: "SPIKE_E8_TASK", profile: "writer" },
+            });
+          }
+          return text("main_e8_tail", "SPIKE_E8_MAIN_DONE");
+        },
+        async (session, { workspace, stderrPath }) => {
+          await session.sendText("SPIKE_USER_e8");
+          await session.waitForText("SPIKE_E8_MAIN_DONE", 30_000);
+          await showAgent(session, "writer");
+          arrived.release();
+          // The screen opens as usual, and its key answers the request.
+          await session.waitForText("Apply this change?", 30_000);
+          expect(await session.capturePane()).toContain("spike-e8.txt");
+          await session.sendKeys("1");
+          await until("the write", () => existsSync(join(workspace, "spike-e8.txt")));
+          expect(readFileSync(join(workspace, "spike-e8.txt"), "utf8")).toBe("SPIKE_WROTE\n");
+          await session.waitForText("SPIKE_E8_WROTE", 30_000);
+          expect(await session.capturePane()).not.toContain("could not open");
+          expect(stderrPath).toBeDefined();
+          expect(readFileSync(stderrPath!, "utf8")).toBe("");
+        },
+        writeSpikeWriter,
+        false,
+        { FX_TEST_APPROVAL_SCREEN_FAIL: "0" },
+        {},
+        "",
+        true,
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "two subagents wait at once, and main answers both",
+    async () => {
+      const childCalls = { writer: 0, helper: 0 };
+      const approveCalls = { writer: 0, helper: 0 };
+      const approve = (agent: "writer" | "helper") =>
+        toolCall(`main_e5_approve_${agent}_${approveCalls[agent]++}`, "subagent", { action: "approve", agent });
+      const approvalAllowed = (body: string, agent: string): boolean => {
+        let allowed = false;
+        const walk = (value: any) => {
+          if (allowed) return;
+          if (Array.isArray(value)) value.forEach(walk);
+          else if (value && typeof value === "object") {
+            if (
+              value.type === "tool-result" &&
+              typeof value.toolCallId === "string" &&
+              value.toolCallId.startsWith(`main_e5_approve_${agent}`) &&
+              JSON.stringify(value.output).includes("Allowed")
+            ) allowed = true;
+            else Object.values(value).forEach(walk);
+          }
+        };
+        walk(JSON.parse(body));
+        return allowed;
+      };
+      await withFx((body) => {
+        if (!SPIKE_MAIN(body)) {
+          const who = body.includes("SPIKE_E5_WRITER") ? "writer" : "helper";
+          childCalls[who] += 1;
+          if (childCalls[who] === 1) {
+            return toolCall(`child_e5_${who}`, "write_file", { path: `spike-e5-${who}.txt`, content: "SPIKE_WROTE\n" });
+          }
+          return text(`child_e5_${who}_done`, `SPIKE_E5_${who.toUpperCase()}_DONE`);
+        }
+        if (!body.includes('"main_e5_start"')) {
+          return messageSteps([
+            { id: "main_e5_start", agent: "writer", message: "SPIKE_E5_WRITER", profile: "writer" },
+            { id: "main_e5_helper", agent: "helper", message: "SPIKE_E5_HELPER", profile: "helper" },
+          ]);
+        }
+        if (body.includes(SPIKE_NOTE)) {
+          // Approve the agent the newest note names, once per agent: a fixed
+          // order approved writer before writer's request had reached fx ("has
+          // no approval request waiting"), and helper's earlier note then made
+          // the later one find both approve calls in the history and never get
+          // answered. The note's quotes arrive JSON-escaped inside its message,
+          // so match the agent's name, not `agent "name"`.
+          const note = latestUserText(body);
+          const named: "writer" | "helper" | null = note.includes(SPIKE_NOTE)
+            ? note.includes("helper") ? "helper" : note.includes("writer") ? "writer" : null
+            : null;
+          if (named && !approvalAllowed(body, named)) return approve(named);
+          // An approve that came too early is made again once that agent's note
+          // is in the history, under a new call id.
+          const noted = (agent: "writer" | "helper") =>
+            userTexts(body).some((text) => text.includes(SPIKE_NOTE) && text.includes(agent));
+          for (const agent of ["writer", "helper"] as const) {
+            if (approvalAllowed(body, agent)) continue;
+            if (!noted(agent)) continue;
+            return approve(agent);
+          }
+          // Both answered only once both approve results said the request was
+          // answered; otherwise end the turn so the next note starts another.
+          if (approvalAllowed(body, "writer") && approvalAllowed(body, "helper")) {
+            return text("main_e5_tail", "SPIKE_E5_BOTH_ANSWERED");
+          }
+          return text("main_e5_waiting", "SPIKE_E5_WAITING");
+        }
+        // Not a note turn (the opening turn's later request): nothing is
+        // answered yet, so only a note turn may say both were.
+        return text("main_e5_tail", "SPIKE_E5_STARTED");
+      }, async (session, { workspace }) => {
+        await session.sendText("SPIKE_USER_e5");
+        await session.waitForText("SPIKE_E5_BOTH_ANSWERED", 30_000);
+        await until("the writer's write", () => existsSync(join(workspace, "spike-e5-writer.txt")));
+        await until("the helper's write", () => existsSync(join(workspace, "spike-e5-helper.txt")));
+        const pane = await session.capturePaneGrid();
+        expect(pane).not.toContain("needs permission");
+      }, (home) => {
+        writeSpikeProfile(home, "writer");
+        writeSpikeProfile(home, "helper");
+      });
+    },
+    TIMEOUT,
+  );
+});
+
+// A subagent's person-only wait, drawn in the view the person is on: S1 to S9
+// of the design. The card names the subagent and the reason, the footer and the
+// list stay quiet about it, its choices reach that subagent, and the subagent's
+// own screen keeps working as today.
+
+// The digit of the row in `pane` that offers `label`, on the card or on the
+// out-of-credits picker: both number their choices.
+function cardDigit(pane: string, label: string): string {
+  const row = pane.split("\n").find((line) => line.includes(label));
+  const digit = row ? /([1-9])/.exec(row) : null;
+  if (!digit) throw new Error(`no choice "${label}" in:\n${pane}`);
+  return digit[1]!;
+}
+
+describe("a subagent's wait shows in the view the person is on", () => {
+  test(
+    "S1: a refused request shows a card named for the subagent, and its cancel ends only that wait",
+    async () => {
+      let childCalls = 0;
+      const childWaits = held();
+      const mainBodies: string[] = [];
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            await childWaits.promise;
+            return refused();
+          }
+          mainBodies.push(body);
+          if (!body.includes('"main_s1"')) {
+            return toolCall("main_s1", "subagent", { request: { action: "message", agent: "reviewer", message: "WAIT_S1_CHILD" } });
+          }
+          return text("main_s1_done", "WAIT_S1_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S1_CHILD_TASK");
+          await session.waitForText("WAIT_S1_MAIN_DONE", 30_000);
+          // Main's own draft is the state the cancel must leave alone.
+          await session.sendLiteral("SWITCH_USER WAIT_S1_DRAFT");
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S1_DRAFT"), 10_000);
+          childWaits.release();
+          const card = await session.waitForPane(
+            (pane) => pane.includes("reviewer: The provider rejected this request") && pane.includes("Open reviewer's screen") && pane.includes("Stop reviewer"),
+            30_000,
+          );
+          expect(card).not.toContain("reviewer needs you");
+          // The list's row says waiting, not needs you.
+          await session.sendKeys("C-x");
+          const list = await session.waitForPane((pane) => subagentRow("reviewer", "waiting").test(pane), 10_000);
+          expect(list).not.toContain("reviewer needs you");
+          await session.sendKeys("Escape");
+          await session.waitForPane((pane) => !pane.includes(LIST_HINT), 10_000);
+          // Esc on the card ends that subagent's wait, and nothing of main's.
+          await session.sendKeys("Escape");
+          const after = await session.waitForPane((pane) => !pane.includes("Open reviewer's screen"), 15_000);
+          expect(composerContains(after, "WAIT_S1_DRAFT")).toBe(true);
+          expect(childCalls).toBe(1);
+          // Main may answer the subagent's turn ending; it never sends the draft.
+          expect(mainBodies.some((body) => latestUserText(body).includes("WAIT_S1_DRAFT"))).toBe(false);
+        },
+      );
+      expect(childCalls).toBe(1);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S2: the out-of-credits picker changes the subagent's model, and main's stays",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      let childCalls = 0;
+      let childModel = "";
+      let mainModel = "";
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return outOfCredits();
+            return text("child_again", "WAIT_S2_CHILD_DONE");
+          }
+          if (!body.includes('"main_s2"')) {
+            return toolCall("main_s2", "subagent", { request: { action: "message", agent: "payer", message: "WAIT_S2_CHILD" } });
+          }
+          return text("main_s2_done", "WAIT_S2_MAIN_DONE");
+        },
+        async (session, context) => {
+          await session.sendText("SWITCH_USER WAIT_S2_TASK");
+          // A quota wait also opens its picker, and a wait with a prompt shows
+          // as the prompt: the same choices its own screen offers.
+          const picker = await session.waitForPane(
+            (pane) => pane.includes("payer: Out of credits") || (pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model")),
+            30_000,
+          );
+          expect(picker).not.toContain("payer needs you");
+          const option = picker.includes("Switch to another model")
+            ? cardDigit(picker, "Switch to another model")
+            : cardDigit(picker, "Change model");
+          await session.sendKeys(option);
+          await session.waitForPane((pane) => pane.includes("/model"), 15_000);
+          // The picker lists the catalog: the first entry is main's model, the
+          // second the one this subagent takes.
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane(
+            (pane) => pane.includes(`payer continues with ${secondModel} (effort: default, speed: normal)`),
+            25_000,
+          );
+          // The wait resumes with the new model, as a new request.
+          const childRequests = () => context.requests.filter((request) => request.body.includes("WAIT_S2_CHILD") && !isMainRequest(request.body));
+          await until("the subagent's next request", () => childRequests().length >= 2, 30_000);
+          // The request model rides a header, not the body.
+          const childRequest = childRequests().at(-1);
+          childModel = childRequest?.headers.get("ai-language-model-id") ?? "";
+          expect(childModel).toBe(secondModel);
+          // Main's own next turn keeps main's model. The gateway in this test
+          // answers every later main turn with WAIT_S2_MAIN_DONE, so wait on
+          // the request itself rather than a text only its first turn sends.
+          const mainRequests = () => context.requests.filter((request) => isMainRequest(request.body));
+          const mainBefore = mainRequests().length;
+          await session.sendText("SWITCH_USER WAIT_S2_AFTER");
+          await until("main's next request", () => mainRequests().length > mainBefore, 30_000);
+          const mainRequest = mainRequests().at(-1);
+          mainModel = mainRequest?.headers.get("ai-language-model-id") ?? "";
+          expect(mainModel).toBe(FAKE_GATEWAY_MODEL);
+        },
+        undefined,
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      expect(childModel).toBe(secondModel);
+      expect(mainModel).toBe(FAKE_GATEWAY_MODEL);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S2d: Ctrl+X right after the out-of-credits picker's Switch to another model gives way to the picker, and the draft comes back",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      const childWaits = held();
+      let childCalls = 0;
+      const mainBodies: string[] = [];
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return childWaits.promise.then(outOfCredits);
+            return text("child_again", "WAIT_S2D_CHILD_DONE");
+          }
+          mainBodies.push(body);
+          if (!body.includes('"main_s2d"')) {
+            return toolCall("main_s2d", "subagent", { request: { action: "message", agent: "payer", message: "WAIT_S2D_CHILD" } });
+          }
+          return text("main_s2d_done", "WAIT_S2D_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S2D_TASK");
+          await session.waitForText("WAIT_S2D_MAIN_DONE", 30_000);
+          await session.sendLiteral("SWITCH_USER WAIT_S2D_DRAFT");
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S2D_DRAFT"), 10_000);
+          childWaits.release();
+          const picker = await session.waitForPane(
+            (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
+            30_000,
+          );
+          // The choice and Ctrl+X reach fx in one read, so the agent list opens
+          // before the subagent's worker asks for the model picker.
+          await session.sendKeys(`${cardDigit(picker, "Switch to another model")} C-x`);
+          // The picker the choice asked for closes the list, and its query box
+          // starts empty rather than in the list's search.
+          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !pane.includes(LIST_HINT), 15_000);
+          // Esc leaves the picker without a choice: the wait's card comes back.
+          await session.sendKeys("Escape");
+          await session.waitForPane((pane) => !pane.includes(secondModel) && pane.includes("payer: Out of credits"), 15_000);
+          // Esc on the card ends the subagent's wait, and main's draft is back.
+          await session.sendKeys("Escape");
+          const after = await session.waitForPane((pane) => !pane.includes("Out of credits") && composerContains(pane, "SWITCH_USER WAIT_S2D_DRAFT"), 15_000);
+          expect(after).not.toContain(LIST_HINT);
+          expect(mainBodies.some((body) => latestUserText(body).includes("WAIT_S2D_DRAFT"))).toBe(false);
+        },
+        undefined,
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      expect(childCalls).toBe(1);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S2e: the out-of-credits picker's Switch to another model closes the help a /help shortcut opened, and Enter picks a model",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      const childWaits = held();
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return childWaits.promise.then(outOfCredits);
+            return text("child_again", "WAIT_S2E_CHILD_DONE");
+          }
+          if (!body.includes('"main_s2e"')) {
+            return toolCall("main_s2e", "subagent", { request: { action: "message", agent: "payer", message: "WAIT_S2E_CHILD" } });
+          }
+          return text("main_s2e_done", "WAIT_S2E_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S2E_TASK");
+          await session.waitForText("WAIT_S2E_MAIN_DONE", 30_000);
+          await session.sendLiteral("SWITCH_USER WAIT_S2E_DRAFT");
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S2E_DRAFT"), 10_000);
+          // The key bound to /help opens help and keeps the draft.
+          await session.sendKeys("F8");
+          await session.waitForPane((pane) => /Commands \d+/.test(pane), 10_000);
+          childWaits.release();
+          const picker = await session.waitForPane(
+            (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
+            30_000,
+          );
+          await session.sendKeys(cardDigit(picker, "Switch to another model"));
+          // The picker closes help, so its query box shows the catalog and
+          // not help's list searching `/model`.
+          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !/Commands \d+/.test(pane), 15_000);
+          // Enter reaches the picker, not help, and the draft comes back.
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane((pane) => pane.includes(`payer continues with ${secondModel}`), 25_000);
+          await session.waitForPane((pane) => composerContains(pane, "SWITCH_USER WAIT_S2E_DRAFT"), 15_000);
+          await until("the subagent's next request", () => childCalls >= 2, 30_000);
+        },
+        (home) => {
+          writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", shortcuts: { F8: "/help" } }));
+        },
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      expect(childCalls).toBe(2);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S2f: the out-of-credits picker's Switch to another model closes the session picker open on main's screen, and Enter picks a model",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      const childWaits = held();
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return childWaits.promise.then(outOfCredits);
+            return text("child_again", "WAIT_S2F_CHILD_DONE");
+          }
+          if (!body.includes('"main_s2f"')) {
+            return toolCall("main_s2f", "subagent", { request: { action: "message", agent: "payer", message: "WAIT_S2F_CHILD" } });
+          }
+          return text("main_s2f_done", "WAIT_S2F_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S2F_TASK");
+          await session.waitForText("WAIT_S2F_MAIN_DONE", 30_000);
+          await session.sendText("/resume");
+          await session.waitForPane((pane) => pane.includes("Sessions"), 10_000);
+          childWaits.release();
+          const picker = await session.waitForPane(
+            (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
+            30_000,
+          );
+          // The subagent's worker opens the picker while main is on screen, so
+          // the session picker it closes is main's.
+          await session.sendKeys(cardDigit(picker, "Switch to another model"));
+          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !pane.includes("Sessions"), 15_000);
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane((pane) => pane.includes(`payer continues with ${secondModel}`), 25_000);
+          await until("the subagent's next request", () => childCalls >= 2, 30_000);
+        },
+        undefined,
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      expect(childCalls).toBe(2);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S2g: the refused request card's Change model closes the help a /help shortcut opened, and Enter picks a model",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      const childWaits = held();
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return childWaits.promise.then(refused);
+            return text("child_again", "WAIT_S2G_CHILD_DONE");
+          }
+          if (!body.includes('"main_s2g"')) {
+            return toolCall("main_s2g", "subagent", { request: { action: "message", agent: "refuser", message: "WAIT_S2G_CHILD" } });
+          }
+          return text("main_s2g_done", "WAIT_S2G_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S2G_TASK");
+          await session.waitForText("WAIT_S2G_MAIN_DONE", 30_000);
+          await session.sendLiteral("SWITCH_USER WAIT_S2G_DRAFT");
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S2G_DRAFT"), 10_000);
+          await session.sendKeys("F8");
+          await session.waitForPane((pane) => /Commands \d+/.test(pane), 10_000);
+          childWaits.release();
+          const card = await session.waitForPane(
+            (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Change model"),
+            30_000,
+          );
+          // The card's own picker closes help, as a worker's picker does.
+          await session.sendKeys(cardDigit(card, "Change model"));
+          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !/Commands \d+/.test(pane), 15_000);
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane((pane) => pane.includes(`refuser continues with ${secondModel}`), 25_000);
+          await session.waitForPane((pane) => composerContains(pane, "SWITCH_USER WAIT_S2G_DRAFT"), 15_000);
+          await until("the subagent's next request", () => childCalls >= 2, 30_000);
+        },
+        (home) => {
+          writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", shortcuts: { F8: "/help" } }));
+        },
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      expect(childCalls).toBe(2);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S2h: the out-of-credits picker's Switch to another model closes the /status panel a shortcut opened, and Enter picks a model",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      const childWaits = held();
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return childWaits.promise.then(outOfCredits);
+            return text("child_again", "WAIT_S2H_CHILD_DONE");
+          }
+          if (!body.includes('"main_s2h"')) {
+            return toolCall("main_s2h", "subagent", { request: { action: "message", agent: "payer", message: "WAIT_S2H_CHILD" } });
+          }
+          return text("main_s2h_done", "WAIT_S2H_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S2H_TASK");
+          await session.waitForText("WAIT_S2H_MAIN_DONE", 30_000);
+          await session.sendLiteral("SWITCH_USER WAIT_S2H_DRAFT");
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S2H_DRAFT"), 10_000);
+          // The key bound to /status opens its panel in place of the composer.
+          await session.sendKeys("F8");
+          await session.waitForPane((pane) => pane.includes("Status") && !composerContains(pane, "WAIT_S2H_DRAFT"), 10_000);
+          childWaits.release();
+          const picker = await session.waitForPane(
+            (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
+            30_000,
+          );
+          await session.sendKeys(cardDigit(picker, "Switch to another model"));
+          // The picker closes the panel, so its query box and catalog show.
+          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane), 15_000);
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane((pane) => pane.includes(`payer continues with ${secondModel}`), 25_000);
+          await session.waitForPane((pane) => composerContains(pane, "SWITCH_USER WAIT_S2H_DRAFT"), 15_000);
+          await until("the subagent's next request", () => childCalls >= 2, 30_000);
+        },
+        (home) => {
+          writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", shortcuts: { F8: "/status" } }));
+        },
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      expect(childCalls).toBe(2);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S2i: the out-of-credits picker's Switch to another model closes /fork on main's screen, and Enter picks a model instead of forking",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      const childWaits = held();
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return childWaits.promise.then(outOfCredits);
+            return text("child_again", "WAIT_S2I_CHILD_DONE");
+          }
+          if (!body.includes('"main_s2i"')) {
+            return toolCall("main_s2i", "subagent", { request: { action: "message", agent: "payer", message: "WAIT_S2I_CHILD" } });
+          }
+          return text("main_s2i_done", "WAIT_S2I_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S2I_TASK");
+          await session.waitForText("WAIT_S2I_MAIN_DONE", 30_000);
+          await session.sendText("/fork");
+          await session.waitForPane((pane) => pane.includes("enter fork"), 10_000);
+          childWaits.release();
+          const picker = await session.waitForPane(
+            (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
+            30_000,
+          );
+          await session.sendKeys(cardDigit(picker, "Switch to another model"));
+          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !pane.includes("enter fork"), 15_000);
+          // Enter is the picker's, so the session is not forked.
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane((pane) => pane.includes(`payer continues with ${secondModel}`), 25_000);
+          await until("the subagent's next request", () => childCalls >= 2, 30_000);
+        },
+        undefined,
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      expect(childCalls).toBe(2);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S2j: the out-of-credits picker's Switch to another model closes the skill list a typed $ opened, and the draft comes back",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      const childWaits = held();
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return childWaits.promise.then(outOfCredits);
+            return text("child_again", "WAIT_S2J_CHILD_DONE");
+          }
+          if (!body.includes('"main_s2j"')) {
+            return toolCall("main_s2j", "subagent", { request: { action: "message", agent: "payer", message: "WAIT_S2J_CHILD" } });
+          }
+          return text("main_s2j_done", "WAIT_S2J_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S2J_TASK");
+          await session.waitForText("WAIT_S2J_MAIN_DONE", 30_000);
+          await session.sendLiteral("WAIT_S2J_DRAFT $");
+          await session.waitForPane((pane) => pane.includes("s2j-skill") && composerContains(pane, "WAIT_S2J_DRAFT $"), 10_000);
+          childWaits.release();
+          const picker = await session.waitForPane(
+            (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
+            30_000,
+          );
+          await session.sendKeys(cardDigit(picker, "Switch to another model"));
+          // The picker replaced the `$` the list read, so the list closes.
+          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !pane.includes("s2j-skill"), 15_000);
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane((pane) => pane.includes(`payer continues with ${secondModel}`), 25_000);
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S2J_DRAFT $"), 15_000);
+          await until("the subagent's next request", () => childCalls >= 2, 30_000);
+        },
+        (home) => {
+          mkdirSync(join(home, ".fx", "skills", "s2j-skill"), { recursive: true });
+          writeFileSync(join(home, ".fx", "skills", "s2j-skill", "SKILL.md"), "---\nname: s2j-skill\ndescription: A skill for S2j\n---\nHello\n");
+        },
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      expect(childCalls).toBe(2);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S2b: the card's Change model for a refused request changes the subagent's model",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      let childCalls = 0;
+      let childModel = "";
+      let mainModel = "";
+      const childWaits = held();
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) {
+              // The card shows only after the person's draft is in place.
+              await childWaits.promise;
+              return refused();
+            }
+            return text("child_again", "WAIT_S2B_CHILD_DONE");
+          }
+          if (!body.includes('"main_s2b"')) {
+            return toolCall("main_s2b", "subagent", { request: { action: "message", agent: "refuser", message: "WAIT_S2B_CHILD" } });
+          }
+          return text("main_s2b_done", "WAIT_S2B_MAIN_DONE");
+        },
+        async (session, context) => {
+          await session.sendText("SWITCH_USER WAIT_S2B_TASK");
+          await session.waitForText("WAIT_S2B_MAIN_DONE", 30_000);
+          // Main's own draft is in the composer before the card takes the keys.
+          await session.sendLiteral("WAIT_S2B_DRAFT");
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S2B_DRAFT"), 10_000);
+          childWaits.release();
+          // A refused wait shows the card, and its "Change model" opens the
+          // picker for that subagent.
+          const card = await session.waitForPane(
+            (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Change model"),
+            30_000,
+          );
+          expect(card).not.toContain("refuser needs you");
+          await session.sendKeys(cardDigit(card, "Change model"));
+          await session.waitForPane((pane) => pane.includes("/model"), 15_000);
+          // One Enter picks the row: the card's guard holds no Enter the
+          // picker wants.
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane(
+            (pane) => pane.includes(`refuser continues with ${secondModel} (effort: default, speed: normal)`),
+            25_000,
+          );
+          // The wait resumes with the new model, as a new request.
+          const childRequests = () => context.requests.filter((request) => request.body.includes("WAIT_S2B_CHILD") && !isMainRequest(request.body));
+          await until("the subagent's next request", () => childRequests().length >= 2, 30_000);
+          // The request model rides a header, not the body.
+          const childRequest = childRequests().at(-1);
+          childModel = childRequest?.headers.get("ai-language-model-id") ?? "";
+          expect(childModel).toBe(secondModel);
+          // The choice cost the person nothing they typed.
+          expect(composerContains(await session.capturePane(), "WAIT_S2B_DRAFT")).toBe(true);
+          // Main's own next turn keeps main's model; the draft typed beside it
+          // rides along in the prompt.
+          const mainRequests = () => context.requests.filter((request) => isMainRequest(request.body));
+          const mainBefore = mainRequests().length;
+          await session.sendText("SWITCH_USER WAIT_S2B_AFTER");
+          await until("main's next request", () => mainRequests().length > mainBefore, 30_000);
+          const mainRequest = mainRequests().at(-1);
+          mainModel = mainRequest?.headers.get("ai-language-model-id") ?? "";
+          expect(mainModel).toBe(FAKE_GATEWAY_MODEL);
+          expect(mainRequest?.body.includes("WAIT_S2B_DRAFT")).toBe(true);
+        },
+        undefined,
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      expect(childModel).toBe(secondModel);
+      expect(mainModel).toBe(FAKE_GATEWAY_MODEL);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S2c: a model picked for one wait does not decide a later request, and the subagent's latest choice wins",
+    async () => {
+      const picked = "openai/gpt-5-mini";
+      const latest = FAKE_GATEWAY_MODEL;
+      let firstTaskRefused = false;
+      let secondTaskRefused = false;
+      let childModels: Array<string | null> = [];
+      let mainModel = "";
+      // The card shows only after the person's draft is in place.
+      const childWaits = held();
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            const secondTask = latestUserText(body).includes("WAIT_S2C_CHILD2");
+            if (!secondTask && !firstTaskRefused) {
+              await childWaits.promise;
+              firstTaskRefused = true;
+              return refused();
+            }
+            if (secondTask && !secondTaskRefused) {
+              secondTaskRefused = true;
+              return refused();
+            }
+            return text("child_done", "WAIT_S2C_CHILD_DONE");
+          }
+          // Main's own turn under the first task starts the reviewer's task;
+          // a later message to main starts the second task.
+          if (latestUserText(body).includes("WAIT_S2C_SECOND") && !body.includes('"main_s2c2"')) {
+            return toolCall("main_s2c2", "subagent", { request: { action: "message", agent: "reviewer", message: "WAIT_S2C_CHILD2" } });
+          }
+          if (!body.includes('"main_s2c1"')) {
+            return toolCall("main_s2c1", "subagent", { request: { action: "message", agent: "reviewer", message: "WAIT_S2C_CHILD" } });
+          }
+          return text("main_s2c_done", "WAIT_S2C_MAIN_DONE");
+        },
+        async (session, context) => {
+          const childRequests = (marker: string) =>
+            context.requests.filter((request) => request.body.includes(marker) && !isMainRequest(request.body));
+          const mainRequests = () => context.requests.filter((request) => isMainRequest(request.body));
+          await session.sendText("SWITCH_USER WAIT_S2C_TASK");
+          await session.waitForText("WAIT_S2C_MAIN_DONE", 30_000);
+          // Main's own draft is in the composer before the card takes the keys.
+          await session.sendLiteral("WAIT_S2C_DRAFT");
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S2C_DRAFT"), 10_000);
+          childWaits.release();
+          const first = await session.waitForPane(
+            (pane) => pane.includes("reviewer: The provider rejected this request") && pane.includes("Change model"),
+            30_000,
+          );
+          expect(first).not.toContain("reviewer needs you");
+          await session.sendKeys(cardDigit(first, "Change model"));
+          await session.waitForPane((pane) => pane.includes("/model"), 15_000);
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane((pane) => pane.includes(`reviewer continues with ${picked} (effort: default, speed: normal)`), 25_000);
+          await until("the picked model on the wait's continue", () => childRequests("WAIT_S2C_CHILD").at(-1)?.headers.get("ai-language-model-id") === picked, 30_000);
+          // The card leaves with the wait, and the draft is back: its Enter
+          // sends main's own next turn, which keeps main's model.
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S2C_DRAFT"), 20_000);
+          const mainBefore = mainRequests().length;
+          await session.sendKeys("Enter");
+          await until("main's next request", () => mainRequests().length > mainBefore, 30_000);
+          expect(mainRequests().at(-1)?.headers.get("ai-language-model-id")).toBe(latest);
+          // The person picks a model on the subagent's own screen.
+          await showAgent(session, "reviewer");
+          await session.sendText(`/model ${latest}`);
+          await session.sendKeys("Enter");
+          await showAgent(session, "main");
+          // Main sends the second task; the reviewer's first request for it is
+          // refused, and the person presses Retry on main's card.
+          await session.sendText("SWITCH_USER WAIT_S2C_SECOND");
+          const second = await session.waitForPane(
+            (pane) => pane.includes("reviewer: The provider rejected this request") && pane.includes("Open reviewer's screen"),
+            30_000,
+          );
+          await session.sendKeys(cardDigit(second, "Retry"));
+          await until("the second task's retry", () => childRequests("WAIT_S2C_CHILD2").length >= 2, 30_000);
+          childModels = childRequests("WAIT_S2C_CHILD2").map((request) => request.headers.get("ai-language-model-id"));
+          mainModel = mainRequests().at(-1)?.headers.get("ai-language-model-id") ?? "";
+        },
+        undefined,
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: picked, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      // The second task's own request runs on the person's latest choice, and
+      // its Retry keeps it: the model picked for the first wait is not used.
+      expect(childModels[0]).toBe(latest);
+      expect(childModels[1]).toBe(latest);
+      expect(mainModel).toBe(latest);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S3: a sign-in card signs in for that subagent, and main's composer is not submitted",
+    async () => {
+      const issuer = startFakeIssuer({ refresh: () => Response.json({ error: "invalid_grant" }, { status: 400 }) });
+      let mainSubmits = 0;
+      const childWaits = held();
+      try {
+        await withFx(
+          async (body) => {
+            if (!isMainRequest(body)) {
+              await childWaits.promise;
+              return unauthorized();
+            }
+            if (latestUserText(body).includes("WAIT_S3_DRAFT")) mainSubmits += 1;
+            if (!body.includes('"main_s3"')) {
+              return toolCall("main_s3", "subagent", { request: { action: "message", agent: "signer", message: "WAIT_S3_CHILD" } });
+            }
+            return text("main_s3_done", "WAIT_S3_MAIN_DONE");
+          },
+          async (session) => {
+            await session.sendText("SWITCH_USER WAIT_S3_TASK");
+            await session.waitForText("WAIT_S3_MAIN_DONE", 30_000);
+            // The draft is in the composer before the card takes the keys.
+            await session.sendLiteral("WAIT_S3_DRAFT");
+            await session.waitForPane((pane) => composerContains(pane, "WAIT_S3_DRAFT"), 10_000);
+            childWaits.release();
+            const card = await session.waitForPane(
+              (pane) => pane.includes("signer: Sign-in expired") && pane.includes("Sign in") && pane.includes("Open signer's screen"),
+              30_000,
+            );
+            expect(card).not.toContain("signer needs you");
+            await session.sendKeys(cardDigit(card, "Sign in"));
+            // The sign-in starts for the subagent and never submits main's
+            // draft. Its failure notice is fx's own record that the sign-in
+            // ran, in its own order; the picker may take the composer's line,
+            // but it must not send it.
+            await session.waitForText("Vercel sign-in failed", 30_000);
+            expect(mainSubmits).toBe(0);
+          },
+          (home) => writeFxLogin(home, issuer.issuerUrl, "seeded-token"),
+          false,
+          {
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+            AI_GATEWAY_API_KEY: undefined as unknown as string,
+          },
+        );
+      } finally {
+        issuer.stop();
+      }
+      expect(mainSubmits).toBe(0);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S4: two waits show one at a time, the older first",
+    async () => {
+      const laterWaits = held();
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            if (userTexts(body).some((message) => message.includes("WAIT_S4_LATER"))) {
+              await laterWaits.promise;
+              return refused();
+            }
+            return refused();
+          }
+          if (!body.includes('"main_a"')) {
+            return toolCall("main_a", "subagent", { request: { action: "message", agent: "asker", message: "WAIT_S4_FIRST" } });
+          }
+          if (!body.includes('"main_b"')) {
+            return toolCall("main_b", "subagent", { request: { action: "message", agent: "later", message: "WAIT_S4_LATER" } });
+          }
+          return text("main_s4_done", "WAIT_S4_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S4_TASK");
+          const first = await session.waitForPane((pane) => pane.includes("asker: The provider rejected this request"), 30_000);
+          expect(first).not.toContain("later: The provider rejected this request");
+          laterWaits.release();
+          await session.sendKeys("Escape");
+          const second = await session.waitForPane((pane) => pane.includes("later: The provider rejected this request"), 30_000);
+          expect(second).not.toContain("asker: The provider rejected this request");
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S5: stopping the subagent takes its card away and leaves fx up",
+    async () => {
+      const childWaits = held();
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            await childWaits.promise;
+            return refused();
+          }
+          if (!body.includes('"main_s5"')) {
+            return toolCall("main_s5", "subagent", { request: { action: "message", agent: "reviewer", message: "WAIT_S5_CHILD" } });
+          }
+          return text("main_s5_done", "WAIT_S5_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S5_TASK");
+          childWaits.release();
+          const card = await session.waitForPane((pane) => pane.includes("reviewer: The provider rejected this request"), 30_000);
+          await session.sendKeys(cardDigit(card, "Stop reviewer"));
+          const after = await session.waitForPane(
+            (pane) => !pane.includes("reviewer: The provider rejected this request") && !pane.includes("Open reviewer's screen"),
+            20_000,
+          );
+          expect(after).not.toContain("API request failed");
+          await session.sendKeys("Escape");
+          await session.waitForPane((pane) => pane.length > 0, 5_000);
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S5c: Ctrl+V while a subagent's card holds the keys reads no clipboard and keeps the card",
+    async () => {
+      const childWaits = held();
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            await childWaits.promise;
+            return refused();
+          }
+          if (!body.includes('"main_s5c"')) {
+            return toolCall("main_s5c", "subagent", { request: { action: "message", agent: "paster", message: "WAIT_S5C_CHILD" } });
+          }
+          return text("main_s5c_done", "WAIT_S5C_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S5C_TASK");
+          await session.waitForText("WAIT_S5C_MAIN_DONE", 30_000);
+          childWaits.release();
+          await session.waitForPane((pane) => pane.includes("paster: The provider rejected this request") && pane.includes("Stop paster"), 30_000);
+          const mark = traceText().length;
+          await session.sendKeys("C-v");
+          await until("the dropped Ctrl+V", () => traceText().slice(mark).includes("wait card dropped key reason=card_holds_keys"), 10_000);
+          expect(traceText().slice(mark)).not.toContain("ctrl+v clipboard");
+          const card = await session.capturePane();
+          expect(card).toContain("Stop paster");
+          expect(card).not.toContain("clipboard");
+          await session.sendKeys(cardDigit(card, "Stop paster"));
+          await session.waitForPane((pane) => !pane.includes("Stop paster"), 20_000);
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S5d: editing keys and pastes while a subagent's card holds the keys leave main's draft alone and read no clipboard",
+    async () => {
+      const childWaits = held();
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            await childWaits.promise;
+            return refused();
+          }
+          if (!body.includes('"main_s5d"')) {
+            return toolCall("main_s5d", "subagent", { request: { action: "message", agent: "keeper", message: "WAIT_S5D_CHILD" } });
+          }
+          return text("main_s5d_done", "WAIT_S5D_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S5D_TASK");
+          await session.waitForText("WAIT_S5D_MAIN_DONE", 30_000);
+          await session.sendLiteralText("SWITCH_USER WAIT_S5D_DRAFT");
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S5D_DRAFT"), 15_000);
+          childWaits.release();
+          await session.waitForPane((pane) => pane.includes("keeper: The provider rejected this request") && pane.includes("Stop keeper"), 30_000);
+          const mark = traceText().length;
+          // Raw control bytes, escape-decoded edits, a text paste, and the
+          // empty bracketed paste an image-only clipboard sends.
+          for (const key of ["C-u", "C-w", "C-k", "C-h", "Tab", "C-d"]) await session.sendKeys(key);
+          // Delete and Alt+Backspace, as the terminal sends them.
+          await session.sendLiteralText("\x1b[3~");
+          await session.sendLiteralText("\x1b\x7f");
+          await session.pasteText("PASTED_BEHIND_CARD");
+          await session.sendLiteralText("\x1b[200~\x1b[201~");
+          await until("both pastes dropped", () => traceText().slice(mark).split("wait card dropped paste").length - 1 >= 2, 10_000);
+          const seen = traceText().slice(mark);
+          expect(seen).not.toContain("paste begin owner=composer");
+          expect(seen).not.toContain("composer paste empty action=clipboard_image");
+          const card = await session.capturePane();
+          expect(card).toContain("Stop keeper");
+          await session.sendKeys(cardDigit(card, "Stop keeper"));
+          const after = await session.waitForPane((pane) => !pane.includes("Stop keeper") && composerContains(pane, "WAIT_S5D"), 20_000);
+          expect(after).toMatch(/^┃ SWITCH_USER WAIT_S5D_DRAFT\s*$/m);
+          expect(after).not.toContain("PASTED_BEHIND_CARD");
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S5e: Ctrl+K and Ctrl+J while a subagent's card holds the keys leave main's slash menu where it was",
+    async () => {
+      const childWaits = held();
+      // A key that answered the card would retry the subagent's request.
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            await childWaits.promise;
+            return refused();
+          }
+          if (!body.includes('"main_s5e"')) {
+            return toolCall("main_s5e", "subagent", { request: { action: "message", agent: "mover", message: "WAIT_S5E_CHILD" } });
+          }
+          return text("main_s5e_done", "WAIT_S5E_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S5E_TASK");
+          await session.waitForText("WAIT_S5E_MAIN_DONE", 30_000);
+          // The slash menu opens on its first command.
+          await session.sendLiteralText("/");
+          await session.waitForPane((pane) => pane.includes("/help"), 15_000);
+          childWaits.release();
+          const card = await session.waitForPane((pane) => pane.includes("mover: The provider rejected this request") && pane.includes("Stop mover"), 30_000);
+          // Keys are handled in order, so once Stop closes the card, these were handled too.
+          for (const key of ["C-k", "C-k", "C-j", "C-k"]) await session.sendKeys(key);
+          // Ctrl+J as the Kitty keyboard protocol sends it.
+          await session.sendLiteralText("\x1b[106;5u");
+          await session.sendKeys(cardDigit(card, "Stop mover"));
+          await session.waitForPane((pane) => !pane.includes("Stop mover") && /^┃ \/\s*$/m.test(pane), 20_000);
+          await session.sendKeys("Tab");
+          const after = await session.waitForPane((pane) => /^┃ \/\S+/m.test(pane), 10_000);
+          expect(after).toMatch(/^┃ \/help\s*$/m);
+          expect(childCalls).toBe(1);
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S5b: Stop on the card keeps the image in main's draft after its Change model picker closes, and the draft sends it",
+    async () => {
+      let childCalls = 0;
+      const childWaits = held();
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            // The card shows only after the person's draft is in place.
+            await childWaits.promise;
+            return refused();
+          }
+          if (!body.includes('"main_s5b"')) {
+            return toolCall("main_s5b", "subagent", { request: { action: "message", agent: "stopper", message: "WAIT_S5B_CHILD" } });
+          }
+          return text("main_s5b_done", "WAIT_S5B_MAIN_DONE");
+        },
+        async (session, context) => {
+          await session.sendText("SWITCH_USER WAIT_S5B_TASK");
+          await session.waitForText("WAIT_S5B_MAIN_DONE", 30_000);
+          // Main's draft holds an image and text before the card takes the keys.
+          const image = join(context.workspace, "stop-draft.png");
+          copyFileSync(join(import.meta.dir, "fixtures", "favicon.png"), image);
+          await session.sendText(`/image ${image}`);
+          await session.waitForText("attached image: stop-draft.png", 15_000);
+          await session.sendLiteralText("SWITCH_USER WAIT_S5B_DRAFT");
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S5B_DRAFT") && pane.includes("[Image 1]"), 15_000);
+          childWaits.release();
+          const card = await session.waitForPane(
+            (pane) => pane.includes("stopper: The provider rejected this request") && pane.includes("Stop stopper"),
+            30_000,
+          );
+          // The card's picker borrows the composer, and Esc gives it back.
+          await session.sendKeys(cardDigit(card, "Change model"));
+          await session.waitForPane((pane) => /^┃ \/model *$/m.test(pane), 15_000);
+          await session.sendKeys("Escape");
+          const back = await session.waitForPane((pane) => pane.includes("Stop stopper"), 15_000);
+          // Stop closes the subagent; main's draft keeps its image.
+          await session.sendKeys(cardDigit(back, "Stop stopper"));
+          const after = await session.waitForPane(
+            (pane) => !pane.includes("Stop stopper") && composerContains(pane, "WAIT_S5B_DRAFT"),
+            15_000,
+          );
+          expect(after).toContain("[Image 1]");
+          expect(after).not.toContain("[Image #1]");
+          // The card drops the first Enter after its answer, so the second sends.
+          const mark = traceText().length;
+          await session.sendKeys("Enter");
+          await until("the dropped Enter", () => traceText().slice(mark).includes("wait card enter dropped reason=draft_after_answer"), 10_000);
+          await session.sendKeys("Enter");
+          const draftRequest = () => context.requests.find((request) => latestUserText(request.body).includes("WAIT_S5B_DRAFT"));
+          await until("the draft's request", () => draftRequest() !== undefined, 30_000);
+          expect(availableImages(draftRequest()!.body)).toEqual(["[Image #1]"]);
+        },
+        undefined,
+        false,
+        {},
+        { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] },
+      );
+      expect(childCalls).toBe(1);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S6: the full transcript hides the card, and the card returns when it closes",
+    async () => {
+      const childWaits = held();
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            await childWaits.promise;
+            return refused();
+          }
+          if (!body.includes('"main_s6"')) {
+            return toolCall("main_s6", "subagent", { request: { action: "message", agent: "reviewer", message: "WAIT_S6_CHILD" } });
+          }
+          return text("main_s6_done", "WAIT_S6_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S6_TASK");
+          childWaits.release();
+          await session.waitForPane((pane) => pane.includes("reviewer: The provider rejected this request"), 30_000);
+          await session.sendKeys("C-o");
+          await session.waitForPane((pane) => !pane.includes("Open reviewer's screen") && !pane.includes("Stop reviewer"), 15_000);
+          await session.sendKeys("C-o");
+          await session.waitForPane((pane) => pane.includes("Open reviewer's screen"), 15_000);
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S7: an instance's wait shows in that instance's view only",
+    async () => {
+      const childWaits = held();
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            await childWaits.promise;
+            return refused();
+          }
+          if (!body.includes('"main_s7"')) {
+            return toolCall("main_s7", "subagent", { request: { action: "message", agent: "worker", message: "WAIT_S7_CHILD" } });
+          }
+          return text("main_s7_done", "WAIT_S7_MAIN_DONE");
+        },
+        async (session) => {
+          // The second instance starts the subagent, so the wait is fx 2's.
+          await session.sendKeys("C-x");
+          await session.waitForText(LIST_HINT, 10_000);
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.sendText("SWITCH_USER WAIT_S7_TASK");
+          await session.waitForText("WAIT_S7_MAIN_DONE", 30_000);
+          childWaits.release();
+          // Back on fx 1: nothing of that wait shows there.
+          await session.sendKeys("C-x");
+          await session.waitForText(LIST_HINT, 10_000);
+          await session.sendKeys("Up");
+          await session.sendKeys("Enter");
+          const first = await session.capturePane();
+          expect(first).not.toContain("worker: The provider rejected this request");
+          // And fx 2 shows its card.
+          await session.sendKeys("C-x");
+          await session.waitForText(LIST_HINT, 10_000);
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane((pane) => pane.includes("worker: The provider rejected this request"), 30_000);
+        },
+        undefined,
+        false,
+        {},
+        undefined,
+        "--instances 2",
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S8: the subagent's own screen shows its status and no card, and Enter sends its request again",
+    async () => {
+      let childCalls = 0;
+      const childWaits = held();
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) {
+              await childWaits.promise;
+              return refused();
+            }
+            return text("child_again", "WAIT_S8_CHILD_DONE");
+          }
+          if (!body.includes('"main_s8"')) {
+            return toolCall("main_s8", "subagent", { request: { action: "message", agent: "reviewer", message: "WAIT_S8_CHILD" } });
+          }
+          return text("main_s8_done", "WAIT_S8_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S8_TASK");
+          childWaits.release();
+          await session.waitForPane((pane) => pane.includes("reviewer: The provider rejected this request"), 30_000);
+          await showAgent(session, "reviewer");
+          const own = await session.capturePane();
+          expect(own).not.toContain("Open reviewer's screen");
+          expect(own).toContain("The provider rejected this request");
+          await session.sendKeys("Enter");
+          await session.waitForText("WAIT_S8_CHILD_DONE", 30_000);
+          expect(childCalls).toBe(2);
+        },
+      );
+      expect(childCalls).toBe(2);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S9: the card's digit answers it, and the Enter beside it does not submit main's draft",
+    async () => {
+      let childCalls = 0;
+      const childWaits = held();
+      let draftSubmits = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) {
+              await childWaits.promise;
+              return refused();
+            }
+            return text("child_again", "WAIT_S9_CHILD_DONE");
+          }
+          if (latestUserText(body).includes("WAIT_S9_DRAFT")) draftSubmits += 1;
+          if (!body.includes('"main_s9"')) {
+            return toolCall("main_s9", "subagent", { request: { action: "message", agent: "reviewer", message: "WAIT_S9_CHILD" } });
+          }
+          return text("main_s9_done", "WAIT_S9_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S9_TASK");
+          await session.waitForText("WAIT_S9_MAIN_DONE", 30_000);
+          await session.sendLiteral("SWITCH_USER WAIT_S9_DRAFT");
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S9_DRAFT"), 10_000);
+          childWaits.release();
+          const card = await session.waitForPane((pane) => pane.includes("reviewer: The provider rejected this request"), 30_000);
+          await session.sendKeys(cardDigit(card, "Retry"));
+          // The Enter beside that digit, as a person may press: no main request.
+          await session.sendKeys("Enter");
+          // The child's retried turn runs to its report, so fx has handled the
+          // Enter before this check reads the draft's fate.
+          await session.waitForText("reviewer finished", 30_000);
+          expect(draftSubmits).toBe(0);
+          expect(composerContains(await session.capturePane(), "WAIT_S9_DRAFT")).toBe(true);
+        },
+      );
+      expect(draftSubmits).toBe(0);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "B1881 E2: failed prompt closes card model picker, restores draft, and lets a later model choice reach the subagent",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      let childCalls = 0;
+      let childModel = "";
+      const childWaits = held();
+      const mainFails = held();
+      let mainFailAttempts = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) {
+              await childWaits.promise;
+              return refused();
+            }
+            return text("child_again", "WAIT_B1881_CHILD_DONE");
+          }
+          if (latestUserText(body).includes("first question")) {
+            mainFailAttempts += 1;
+            if (mainFailAttempts === 1) {
+              await mainFails.promise;
+              return new Response("", { headers: { "content-type": "text/event-stream" } });
+            }
+            return new Response(`data: ${"[".repeat(300)}${"]".repeat(300)}\n\n`, {
+              headers: { "content-type": "text/event-stream" },
+            });
+          }
+          if (!body.includes('"main_b1881_e2"')) {
+            return toolCall("main_b1881_e2", "subagent", {
+              request: { action: "message", agent: "refuser", message: "WAIT_B1881_E2_CHILD" },
+            });
+          }
+          return text("main_b1881_e2_done", "WAIT_B1881_E2_MAIN_DONE");
+        },
+        async (session, context) => {
+          await session.sendText("SWITCH_USER WAIT_B1881_E2_TASK");
+          await session.waitForText("WAIT_B1881_E2_MAIN_DONE", 30_000);
+
+          // Start a prompt that will retry and fail, and type a draft before the card takes the keys.
+          await session.sendText("first question");
+          await session.waitForText("Thinking", 10_000);
+          await session.sendLiteral("keep draft");
+          await session.waitForPane((pane) => composerContains(pane, "keep draft"), 10_000);
+
+          childWaits.release();
+          const card = await session.waitForPane(
+            (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Change model"),
+            30_000,
+          );
+          await session.sendKeys(cardDigit(card, "Change model"));
+          await session.waitForPane((pane) => /^┃ \/model *$/m.test(pane), 15_000);
+          await session.sendLiteral("mini");
+          await session.waitForPane((pane) => pane.includes("/model mini"), 10_000);
+
+          // The failed prompt closes the borrowed picker and returns the card; the draft waits behind the card.
+          mainFails.release();
+          const returnedCard = await session.waitForPane(
+            (pane) => !pane.includes("/model mini") && pane.includes("Change model") && pane.includes("Request failed"),
+            20_000,
+          );
+
+          // A later Change model from the returned card picks secondModel for refuser and gives back "keep draft".
+          await session.sendKeys(cardDigit(returnedCard, "Change model"));
+          await session.waitForPane((pane) => pane.includes("/model"), 15_000);
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane(
+            (pane) => pane.includes(`refuser continues with ${secondModel} (effort: default, speed: normal)`),
+            25_000,
+          );
+
+          const childRequests = () =>
+            context.requests.filter((request) => request.body.includes("WAIT_B1881_E2_CHILD") && !isMainRequest(request.body));
+          await until("the subagent's second request", () => childRequests().length >= 2, 30_000);
+          childModel = childRequests().at(-1)?.headers.get("ai-language-model-id") ?? "";
+          expect(childModel).toBe(secondModel);
+          await session.waitForPane((pane) => !pane.includes("Change model") && composerContains(pane, "keep draft"), 20_000);
+        },
+        undefined,
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      expect(mainFailAttempts).toBe(2);
+
+      // Empty-draft variant: when no draft was set aside before Change model,
+      // the failed prompt stays in the composer instead of being wiped by
+      // settleModelChoiceTarget restoring the empty stash.
+      const emptyChildWaits = held();
+      const emptyMainFails = held();
+      let emptyFailAttempts = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            await emptyChildWaits.promise;
+            return refused();
+          }
+          if (latestUserText(body).includes("first question")) {
+            emptyFailAttempts += 1;
+            if (emptyFailAttempts === 1) {
+              await emptyMainFails.promise;
+              return new Response("", { headers: { "content-type": "text/event-stream" } });
+            }
+            return new Response(`data: ${"[".repeat(300)}${"]".repeat(300)}\n\n`, {
+              headers: { "content-type": "text/event-stream" },
+            });
+          }
+          if (!body.includes('"main_b1881_e2_empty"')) {
+            return toolCall("main_b1881_e2_empty", "subagent", {
+              request: { action: "message", agent: "refuser", message: "WAIT_B1881_EMPTY_CHILD" },
+            });
+          }
+          return text("main_b1881_e2_empty_done", "WAIT_B1881_EMPTY_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_B1881_EMPTY_TASK");
+          await session.waitForText("WAIT_B1881_EMPTY_DONE", 30_000);
+
+          await session.sendText("first question");
+          await session.waitForText("Thinking", 10_000);
+
+          emptyChildWaits.release();
+          const card = await session.waitForPane(
+            (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Stop refuser"),
+            30_000,
+          );
+          await session.sendKeys(cardDigit(card, "Change model"));
+          await session.waitForPane((pane) => /^┃ \/model *$/m.test(pane), 15_000);
+          await session.sendLiteral("mini");
+          await session.waitForPane((pane) => pane.includes("/model mini"), 10_000);
+
+          emptyMainFails.release();
+          const returnedCard = await session.waitForPane(
+            (pane) => !pane.includes("/model mini") && pane.includes("Stop refuser") && pane.includes("Request failed"),
+            20_000,
+          );
+          await session.sendKeys(cardDigit(returnedCard, "Stop refuser"));
+          const emptyRestored = await session.waitForPane(
+            (pane) => !pane.includes("Stop refuser") && lastComposerLine(pane) === "┃ first question",
+            15_000,
+          );
+          expect(lastComposerLine(emptyRestored)).toBe("┃ first question");
+        },
+        undefined,
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      expect(emptyFailAttempts).toBe(2);
+    },
+    TIMEOUT * 2,
+  );
+});
+
+test(
+  "main's prompt that fails while a subagent is on screen goes back to main's draft, not the subagent's composer",
+  async () => {
+    const mainHeld = held();
+    let failAttempts = 0;
+    await withFx(
+      async (body) => {
+        if (!isMainRequest(body)) return text("hf_child", "HIDDEN_FAIL_CHILD_DONE");
+        if (latestUserText(body).includes("HIDDEN_FAIL_PROMPT")) {
+          failAttempts += 1;
+          // A dropped stream, which fx resends, then a reply no retry can fix,
+          // so main's turn stops and gives the prompt back.
+          if (failAttempts === 1) {
+            await mainHeld.promise;
+            return new Response("", { headers: { "content-type": "text/event-stream" } });
+          }
+          return new Response(`data: ${"[".repeat(300)}${"]".repeat(300)}\n\n`, { headers: { "content-type": "text/event-stream" } });
+        }
+        if (!body.includes('"main_hf"')) {
+          return toolCall("main_hf", "subagent", { request: { action: "message", agent: "viewer", message: "HIDDEN_FAIL_CHILD" } });
+        }
+        return text("main_hf_done", "HIDDEN_FAIL_SETUP_DONE");
+      },
+      async (session) => {
+        await session.sendText("SWITCH_USER HIDDEN_FAIL_SETUP");
+        await session.waitForText("HIDDEN_FAIL_SETUP_DONE", 30_000);
+        await session.sendText("SWITCH_USER HIDDEN_FAIL_PROMPT");
+        await until("main's first attempt", () => failAttempts === 1, 30_000);
+        await showAgent(session, "viewer");
+        mainHeld.release();
+        // Either the prompt shows in the subagent's composer (the leak), or
+        // fx keeps it with main.
+        const pane = await session.waitForPane(
+          (current) => composerContains(current, "HIDDEN_FAIL_PROMPT") || traceText().includes("restore_failed_prompt_kept_with_hidden_agent"),
+          30_000,
+        );
+        expect(failAttempts).toBe(2);
+        expect(composerContains(pane, "HIDDEN_FAIL_PROMPT")).toBe(false);
+        await showAgent(session, "main");
+        const restored = await session.waitForPane(
+          (current) => lastComposerLine(current) === "┃ SWITCH_USER HIDDEN_FAIL_PROMPT",
+          10_000,
+        );
+        expect(lastComposerLine(restored)).toBe("┃ SWITCH_USER HIDDEN_FAIL_PROMPT");
+      },
+    );
+  },
+  TIMEOUT,
+);
+
+// The transcript's user cards also start with the composer glyph, so only the
+// last composer line on the pane is the live input.
+function liveComposerLine(pane: string): string {
+  return lastComposerLine(pane) ?? "";
+}
+
+test(
+  "undo after main's failed prompt comes back from a hidden turn does not bring back an edit from before the switch",
+  async () => {
+    const mainHeld = held();
+    let failAttempts = 0;
+    await withFx(
+      async (body) => {
+        if (!isMainRequest(body)) return text("hu_child", "HIDDEN_UNDO_CHILD_DONE");
+        if (latestUserText(body).includes("HIDDEN_UNDO_PROMPT")) {
+          failAttempts += 1;
+          // A dropped stream, which fx resends, then a reply no retry can fix,
+          // so main's turn stops and gives the prompt back.
+          if (failAttempts === 1) {
+            await mainHeld.promise;
+            return new Response("", { headers: { "content-type": "text/event-stream" } });
+          }
+          return new Response(`data: ${"[".repeat(300)}${"]".repeat(300)}\n\n`, { headers: { "content-type": "text/event-stream" } });
+        }
+        if (!body.includes('"main_hu"')) {
+          return toolCall("main_hu", "subagent", { request: { action: "message", agent: "viewer", message: "HIDDEN_UNDO_CHILD" } });
+        }
+        return text("main_hu_done", "HIDDEN_UNDO_SETUP_DONE");
+      },
+      async (session) => {
+        await session.sendText("SWITCH_USER HIDDEN_UNDO_SETUP");
+        await session.waitForText("HIDDEN_UNDO_SETUP_DONE", 30_000);
+        await session.sendText("SWITCH_USER HIDDEN_UNDO_PROMPT");
+        await until("main's first attempt", () => failAttempts === 1, 30_000);
+        // Main types a typo and deletes it, so its undo stack holds both edits.
+        await session.sendLiteral("TYPO");
+        await session.waitForPane((pane) => liveComposerLine(pane).includes("TYPO"), 10_000);
+        for (let i = 0; i < 4; i += 1) await session.sendKeys("BSpace");
+        await session.waitForPane((pane) => isEmptyComposerLine(liveComposerLine(pane)), 10_000);
+        await showAgent(session, "viewer");
+        mainHeld.release();
+        await until("main's prompt kept with main", () => traceText().includes("restore_failed_prompt_kept_with_hidden_agent"), 30_000);
+        expect(failAttempts).toBe(2);
+        await showAgent(session, "main");
+        await session.waitForPane((pane) => liveComposerLine(pane).includes("SWITCH_USER HIDDEN_UNDO_PROMPT"), 10_000);
+        await session.sendKeys("C-_");
+        // A key typed after the undo shows only once fx has handled the undo.
+        await session.sendLiteral("Z");
+        const pane = await session.waitForPane((current) => liveComposerLine(current).includes("Z"), 10_000);
+        // Undo has nothing from before the switch to bring back, so only the Z
+        // follows the prompt.
+        expect(liveComposerLine(pane).trim().replace(/^(?:┃|❯|>)\s*/, "")).toBe("SWITCH_USER HIDDEN_UNDO_PROMPTZ");
+      },
+    );
+  },
+  TIMEOUT,
+);
+
+test(
+  "down after main's failed prompt comes back on screen keeps the prompt when main was browsing history",
+  async () => {
+    const mainHeld = held();
+    let failAttempts = 0;
+    await withFx(
+      async (body) => {
+        if (latestUserText(body).includes("ONSCREEN_DOWN_PROMPT")) {
+          failAttempts += 1;
+          // A dropped stream, which fx resends, then a reply no retry can fix,
+          // so main's turn stops and gives the prompt back.
+          if (failAttempts === 1) {
+            await mainHeld.promise;
+            return new Response("", { headers: { "content-type": "text/event-stream" } });
+          }
+          return new Response(`data: ${"[".repeat(300)}${"]".repeat(300)}\n\n`, { headers: { "content-type": "text/event-stream" } });
+        }
+        return text("main_od_done", "ONSCREEN_DOWN_SETUP_DONE");
+      },
+      async (session) => {
+        await session.sendText("SWITCH_USER ONSCREEN_DOWN_SETUP");
+        await session.waitForText("ONSCREEN_DOWN_SETUP_DONE", 30_000);
+        await session.sendText("SWITCH_USER ONSCREEN_DOWN_PROMPT");
+        await until("main's first attempt", () => failAttempts === 1, 30_000);
+        // Main recalls its last prompt from an empty composer and clears it,
+        // so history browsing stays active behind the empty composer.
+        await session.sendKeys("Up");
+        await session.waitForPane((pane) => liveComposerLine(pane).includes("SWITCH_USER ONSCREEN_DOWN_PROMPT"), 10_000);
+        await session.sendKeys("C-u");
+        await session.waitForPane((pane) => isEmptyComposerLine(liveComposerLine(pane)), 10_000);
+        mainHeld.release();
+        await session.waitForPane((pane) => liveComposerLine(pane).includes("SWITCH_USER ONSCREEN_DOWN_PROMPT"), 30_000);
+        expect(failAttempts).toBe(2);
+        await session.sendKeys("Down");
+        // A key typed after Down shows only once fx has handled Down.
+        await session.sendLiteral("Z");
+        const pane = await session.waitForPane((current) => liveComposerLine(current).includes("Z"), 10_000);
+        // Down has no browsing from before the failure to step back into, so
+        // the prompt stays and only the Z follows it.
+        expect(liveComposerLine(pane).trim().replace(/^(?:┃|❯|>)\s*/, "")).toBe("SWITCH_USER ONSCREEN_DOWN_PROMPTZ");
+      },
+    );
+  },
+  TIMEOUT,
+);

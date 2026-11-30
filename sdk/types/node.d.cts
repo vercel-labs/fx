@@ -60,9 +60,11 @@ export type {
   FxFetch,
   FxFollowUp,
   FxGatewayProvider,
+  FxGoogleProvider,
   FxGrokProvider,
   FxHostTool,
   FxHooks,
+  FxObserve,
   FxHookEvent,
   FxHookMessage,
   FxHookToolCall,
@@ -132,7 +134,10 @@ export type {
 } from "./libfx.cjs";
 
 /** Options for `createFxAgent()` on Node.js. */
-export type FxNodeAgentOptions = FxAgentOptions & FxNodeBackendOptions;
+export type FxNodeAgentOptions = FxAgentOptions & FxNodeBackendOptions & {
+  /** On SIGTERM, hand off this agent's turns (`agent.handOff()`) before the process exits. `true`, the default, bounds the wait at 250 ms; `{ within }` sets the bound in milliseconds, from 0 to 2147483647; `false` turns it off. */
+  handOffOnSigterm?: boolean | { within?: number };
+};
 
 /** Options for `createFxEngine()` on Node.js. */
 export type FxNodeEngineOptions = FxEngineOptions & FxNodeBackendOptions;
