@@ -2928,7 +2928,7 @@ pub fn Runtime(comptime App: type) type {
             return dismissAuthPickerForComposerEdit(app, agent) or fork_menu_closed;
         }
 
-        fn dismissActiveMenusThenRedraw(app: *App, agent: *AppAgent) void {
+        pub fn dismissActiveMenusThenRedraw(app: *App, agent: *AppAgent) void {
             if (dismissActiveMenusForComposerEdit(app, agent)) {
                 app.shell.render_requests.request(.footer);
             }
