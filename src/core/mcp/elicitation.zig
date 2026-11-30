@@ -4,6 +4,7 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const server_json_depth = @import("server_json_depth.zig");
 const json_number = @import("json_number.zig");
 const json_schema_pattern = @import("json_schema_pattern.zig");
+const url_authority = @import("../shared/url_authority.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -1347,10 +1348,20 @@ fn validFormat(format: Format, value: []const u8) bool {
     return switch (format) {
         .none, .unknown => true,
         .email => simpleEmail(value),
-        .uri => std.Uri.parse(value) catch null != null,
+        .uri => validUri(value),
         .date => validDate(value),
         .date_time => validDateTime(value),
     };
+}
+
+/// A URI that `std.Uri` reads, whatever its scheme, and whose authority, when it has one, is not a bracketed host that
+/// the parser reads wrongly (`url_authority.bracketedAuthorityIsBad`). A scheme without `//` after it has no authority,
+/// so a `://` further on, in a `mailto:` query for one, is no authority.
+fn validUri(value: []const u8) bool {
+    _ = std.Uri.parse(value) catch return false;
+    const colon = std.mem.findScalar(u8, value, ':') orelse return true;
+    if (!std.mem.startsWith(u8, value[colon + 1 ..], "//")) return true;
+    return !url_authority.bracketedAuthorityIsBad(value);
 }
 
 fn simpleEmail(value: []const u8) bool {
@@ -1714,6 +1725,64 @@ test "known formats use bounded structural validation" {
     try std.testing.expect(!validFormat(.date, "2023-02-29"));
     try std.testing.expect(validFormat(.date_time, "2026-08-02T12:34:56.123-04:00"));
     try std.testing.expect(!validFormat(.date_time, "2026-08-02T99:34:56Z"));
+}
+
+test "a uri field takes a URI of any scheme and refuses a bracketed authority that std.Uri reads wrongly" {
+    for (url_authority.bad_forms) |url| {
+        std.testing.expect(!validFormat(.uri, url)) catch |err| {
+            std.debug.print("url {s}\n", .{url});
+            return err;
+        };
+    }
+    // What the rule leaves alone keeps the answer std.Uri gives it.
+    for (url_authority.good_forms) |url| {
+        std.testing.expectEqual((std.Uri.parse(url) catch null) != null, validFormat(.uri, url)) catch |err| {
+            std.debug.print("url {s}\n", .{url});
+            return err;
+        };
+    }
+    const taken = [_][]const u8{
+        "https://example.test/x",                     "https://[::1]:8443/x", "http://[fe80::1]/x", "ftp://example.test/x", "ftp://[::1]/x",
+        "mailto:user@example.test",                   "urn:isbn:0451450523",  "tel:+15555550100",   "file:///x",            "custom+scheme://example.test/x",
+        // A `://` after a scheme that has no authority is text of the URI, not an authority.
+        "mailto:user@example.test?next=https://[]/x",
+    };
+    for (taken) |url| {
+        std.testing.expect(validFormat(.uri, url)) catch |err| {
+            std.debug.print("url {s}\n", .{url});
+            return err;
+        };
+    }
+    const refused = [_][]const u8{
+        "https://[]/x",      "https://[::1]:foo]/x", "https://[::1]::1]",  "http://[::1]evil.test:8080/x",
+        "ftp://[]/x",        "file://[::1]evil/x",   "wss://[::1]:foo]/x", "custom+scheme://[]/x",
+        "ftp://[::1]::1]/x",
+    };
+    for (refused) |url| {
+        std.testing.expect(!validFormat(.uri, url)) catch |err| {
+            std.debug.print("url {s}\n", .{url});
+            return err;
+        };
+    }
+}
+
+test "a uri value with a broken bracketed host is refused as a typed answer, as a form's answer and as a default" {
+    const alloc = std.testing.allocator;
+    const params = "{\"message\":\"Where?\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"u\":{\"type\":\"string\",\"format\":\"uri\"}},\"required\":[\"u\"]}}";
+    var request = try parseRequest(alloc, .modern_mcp, params, .{});
+    defer request.deinit(alloc);
+    var form = try parseFormSchema(alloc, .modern_mcp, request.requested_schema_json.?, .{});
+    defer form.deinit(alloc);
+    try std.testing.expectError(error.InvalidResponse, validateFieldJson(alloc, form.fields[0], "\"https://[]/x\"", .{}));
+    try validateFieldJson(alloc, form.fields[0], "\"https://[::1]:8443/x\"", .{});
+    const refused = "{\"action\":\"accept\",\"content\":{\"u\":\"http://[::1]evil.test:8080/x\"}}";
+    try std.testing.expectError(error.InvalidResponse, validateResponse(alloc, request, refused, .{}));
+    const taken = "{\"action\":\"accept\",\"content\":{\"u\":\"http://[::1]:8080/x\"}}";
+    const action = try validateResponse(alloc, request, taken, .{});
+    try std.testing.expectEqual(Action.accept, action);
+    // A default the field would refuse as an answer makes the form invalid, as any other format does.
+    const with_default = "{\"type\":\"object\",\"properties\":{\"u\":{\"type\":\"string\",\"format\":\"uri\",\"default\":\"https://[]/x\"}}}";
+    try std.testing.expectError(error.InvalidResponse, parseFormSchema(alloc, .modern_mcp, with_default, .{}));
 }
 
 test "elicitation patterns use bounded codepoint semantics" {

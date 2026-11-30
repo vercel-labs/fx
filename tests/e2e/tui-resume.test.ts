@@ -41,6 +41,7 @@ import {
   isComposerLine,
   isEmptyComposerLine,
   isVolatileTokenStatusRow,
+  lastComposerLine,
   paneExitMatches,
   startDynamicFakeGateway,
   startFakeGateway,
@@ -1416,7 +1417,14 @@ printf '${trailingMarker}   '
       expect(readFileSync(stderrPath, "utf8")).not.toContain("AnsiBandOverflow");
       expect(readFileSync(tracePath, "utf8")).toContain("route=approved_shell");
 
-      await active.waitForReplyAndTurnEnd(doneMarker, TIMEOUT);
+      await active.waitForPane(
+        (pane) =>
+          pane.includes(doneMarker) &&
+          pane.includes("Ran 1 command · ") &&
+          turnSettled(pane) &&
+          hasEmptyComposer(pane),
+        TIMEOUT,
+      );
       const compactGrid = await active.capturePaneGrid();
       await active.resizeWindow(48, 24);
       const narrow = await active.waitForText(doneMarker, TIMEOUT);
@@ -3167,6 +3175,64 @@ test.skipIf(!tmuxAvailable())(
       expect(await active.waitForSessionEnd()).toBe(true);
       await active.kill();
       active = null;
+    } finally {
+      if (active) await active.kill();
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "Cmd+R refuses session switching while history browsing holds a draft behind the empty composer",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-session-picker-browsed-draft-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    const saved = "CMD_R_BROWSED_SAVED";
+    const prior = "CMD_R_BROWSED_PRIOR_PROMPT";
+    const draft = "keep this browsed draft";
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace);
+    writeFileSync(stderrPath, "");
+
+    const gateway = startFakeGateway([fakeGatewayFinalText(saved)]);
+    let active: TmuxSession | null = null;
+    try {
+      active = await TmuxSession.create({
+        cmd: FX_BIN,
+        cwd: realpathSync(workspace),
+        env: gatewayEnv(home, gateway),
+        stderrPath,
+        width: 100,
+        height: 30,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText(prior);
+      await active.waitForReplyAndTurnEnd(saved, TIMEOUT);
+      await active.waitForPane((pane) => isEmptyComposerLine(liveComposerLine(pane)), TIMEOUT);
+
+      // Up recalls the last prompt over a typed draft, and Ctrl+U clears it,
+      // so history browsing holds the draft behind an empty composer.
+      await active.sendLiteralText(draft);
+      await active.waitForPane((pane) => liveComposerLine(pane).includes(draft), TIMEOUT);
+      await active.sendKeys("C-a");
+      await active.sendKeys("Up");
+      await active.waitForPane((pane) => liveComposerLine(pane).includes(prior), TIMEOUT);
+      await active.sendKeys("C-u");
+      await active.waitForPane((pane) => isEmptyComposerLine(liveComposerLine(pane)), TIMEOUT);
+
+      await active.sendHexBytes(["1b", "5b", "31", "31", "34", "3b", "39", "75"]);
+      await active.waitForText("submit or clear the draft before switching sessions", TIMEOUT);
+      expect(stripAnsi(await active.capturePane())).not.toContain("Sessions");
+
+      // Down brings the draft back.
+      await active.sendKeys("Down");
+      await active.waitForPane((pane) => liveComposerLine(pane).includes(draft), TIMEOUT);
+      expect(gateway.requests).toHaveLength(1);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
     } finally {
       if (active) await active.kill();
       gateway.stop();
@@ -6346,6 +6412,398 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 5,
 );
 
+// One press of Ctrl+G never refuses. With prompts queued behind a running
+// command, or text in the composer, the restart waits until nothing runs and
+// the composer is empty, and the queued or typed prompt goes out first.
+for (const blocker of ["queued", "draft"] as const) {
+  test.skipIf(!tmuxAvailable())(
+    blocker === "queued"
+      ? "upgrade ctrl-g with a prompt queued behind a running command never refuses, and restarts after it"
+      : "upgrade ctrl-g with text in the composer never refuses, and restarts after it is sent",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-upgrade-ctrl-g-never-refuses-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const installDir = join(root, "install");
+      const stderrPath = join(root, "stderr.log");
+      const argvLogPath = join(root, "upgrade-argv.log");
+      mkdirSync(home);
+      mkdirSync(workspace);
+      mkdirSync(installDir);
+      const workspaceRoot = realpathSync(workspace);
+      const installedFx = join(installDir, "fx");
+      copyFileSync(FX_BIN, installedFx);
+      chmodSync(installedFx, 0o755);
+
+      let active: TmuxSession | null = null;
+      const firstAsked = signal();
+      // The first turn runs a command that waits on this FIFO, so a prompt
+      // typed meanwhile sits in the queue until the test releases it.
+      const releaseFifo = join(root, "release-held-command");
+      execFileSync("mkfifo", [releaseFifo]);
+      const command = `read -r _ < ${JSON.stringify(releaseFifo)}; printf HELD_COMMAND_DONE`;
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes("SECOND_PROMPT")) return fakeGatewayFinalText("SECOND_ANSWERED");
+        if (body.includes("HELD_COMMAND_DONE")) return fakeGatewayFinalText("FIRST_ANSWERED");
+        if (body.includes("FIRST_PROMPT")) {
+          firstAsked.fire();
+          return fakeGatewayToolCall("held_command", "shell", {
+            request: { action: "run", yield_time_ms: 600_000, timeout_ms: 600_000, command },
+          });
+        }
+        return fakeGatewayFinalText("Local title");
+      });
+      const release = startUpgradeServer(root, argvLogPath);
+      const relaunched = () => existsSync(argvLogPath) && readFileSync(argvLogPath, "utf8").includes("\t--upgrade-relaunch");
+
+      try {
+        writeFileSync(stderrPath, "");
+        active = await TmuxSession.create({
+          cmd: shellQuote(installedFx),
+          cwd: workspaceRoot,
+          env: {
+            ...gatewayEnv(home, gateway),
+            FX_AUTO_UPGRADE: "1",
+            FX_TEST_UPGRADE_BASE_URL: release.baseUrl,
+            FX_PERMISSION_MODE: "full-access",
+            FX_TEST_STEER_YIELD_GRACE_MS: "600000",
+          },
+          stderrPath,
+          width: 110,
+          height: 32,
+        });
+        await active.waitForComposer(TIMEOUT);
+        await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+        const version = (await runFx(["--version"])).stdout.trim();
+
+        if (blocker === "queued") {
+          await active.sendText("FIRST_PROMPT run the command");
+          await firstAsked.fired;
+          await active.waitForText("Running read", TIMEOUT);
+          await active.sendText("SECOND_PROMPT waits in the queue");
+          await active.waitForText("┋ SECOND_PROMPT waits in the queue", TIMEOUT);
+        } else {
+          await active.sendLiteral("SECOND_PROMPT typed, not sent");
+          await active.waitForPane((pane) => composerContains(pane, "SECOND_PROMPT typed, not sent"), TIMEOUT);
+        }
+
+        // One press is enough: no refusal, and the footer shows the restart.
+        await active.sendHexBytes(["07"]);
+        const pressed = await active.waitForPane(
+          (pane) => pane.includes("restarts when idle") || pane.includes("unavailable") || pane.includes("before updating"),
+          TIMEOUT,
+        );
+        expect(pressed).not.toContain("unavailable");
+        expect(pressed).not.toContain("before updating");
+        expect(relaunched()).toBe(false);
+
+        if (blocker === "queued") {
+          // The command ends, and the queued prompt goes out before fx restarts.
+          writeFileSync(releaseFifo, "release\n");
+        } else {
+          await active.sendKeys("Enter");
+        }
+        await active.waitForText(`✓ fx has been updated to v${version} (notes)`, TIMEOUT);
+        expect(relaunched()).toBe(true);
+        expect(gateway.requests.some((request) => request.body.includes("SECOND_PROMPT"))).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).not.toContain("relaunch failed");
+
+        await active.waitForComposer(TIMEOUT);
+        await active.sendText("/quit");
+        expect(await active.waitForSessionEnd()).toBe(true);
+        await active.kill();
+        active = null;
+      } finally {
+        try {
+          closeSync(openSync(releaseFifo, constants.O_WRONLY | constants.O_NONBLOCK));
+        } catch {}
+        if (active) {
+          try {
+            await active.sendText("/quit");
+          } catch {}
+          await active.kill();
+        }
+        release.stop();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    UPGRADE_TIMEOUT * 2,
+  );
+}
+
+// What the person sends while Ctrl+G waits for a working subagent. A prompt
+// goes out at once and fx restarts once the subagent is done; `/new` leaves
+// the subagent's session, so fx restarts into the new one at once; `/launch`
+// after the prompt opens another instance, and fx still restarts into the
+// conversation Ctrl+G asked for.
+for (const sent of ["prompt", "/new", "/launch"] as const) {
+  test.skipIf(!tmuxAvailable())(
+    sent === "prompt"
+      ? "upgrade ctrl-g sends a prompt typed while a subagent works at once, and restarts only when idle"
+      : sent === "/new"
+        ? "upgrade ctrl-g after /new while a subagent works restarts into the new session"
+        : "upgrade ctrl-g after /launch while a subagent works restarts into the conversation it asked for",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-upgrade-ctrl-g-send-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const installDir = join(root, "install");
+      const stderrPath = join(root, "stderr.log");
+      const argvLogPath = join(root, "upgrade-argv.log");
+      mkdirSync(home);
+      mkdirSync(workspace);
+      mkdirSync(installDir);
+      const workspaceRoot = realpathSync(workspace);
+      const installedFx = join(installDir, "fx");
+      copyFileSync(FX_BIN, installedFx);
+      chmodSync(installedFx, 0o755);
+
+      let active: TmuxSession | null = null;
+      let soloAsked = () => {};
+      const soloAskedModel = new Promise<void>((resolve) => { soloAsked = resolve; });
+      let releaseSolo = () => {};
+      const soloReleased = new Promise<void>((resolve) => { releaseSolo = resolve; });
+      const gateway = startDynamicFakeGateway(async (body) => {
+        // The subagent's own request carries its task but not main's call.
+        if (body.includes("SOLO_TASK") && !body.includes('"main_solo"')) {
+          soloAsked();
+          await soloReleased;
+          return fakeGatewayFinalText("SOLO_DONE");
+        }
+        if (body.includes("AFTER_RELAUNCH")) return fakeGatewayFinalText("ANSWER_AFTER_RELAUNCH");
+        if (body.includes("SOLO_DONE")) return fakeGatewayFinalText("MAIN_SAW_REPORT");
+        if (body.includes("SEND_NOW_PROMPT")) return fakeGatewayFinalText("SENT_AT_ONCE");
+        if (!body.includes('"main_solo"')) {
+          return fakeGatewayToolCall("main_solo", "subagent", { request: { action: "message", agent: "solo", message: "SOLO_TASK" } });
+        }
+        return fakeGatewayFinalText("MAIN_DONE");
+      });
+      const release = startUpgradeServer(root, argvLogPath);
+      const relaunched = () => existsSync(argvLogPath) && readFileSync(argvLogPath, "utf8").includes("\t--upgrade-relaunch");
+      const promptRequests = () => gateway.requests.filter((request) => request.body.includes("SEND_NOW_PROMPT") && !request.body.includes("SOLO_DONE")).length;
+
+      try {
+        writeFileSync(stderrPath, "");
+        active = await TmuxSession.create({
+          cmd: shellQuote(installedFx),
+          cwd: workspaceRoot,
+          env: {
+            ...gatewayEnv(home, gateway),
+            FX_AUTO_UPGRADE: "1",
+            FX_TEST_UPGRADE_BASE_URL: release.baseUrl,
+            FX_PERMISSION_MODE: "full-access",
+          },
+          stderrPath,
+          width: 110,
+          height: 32,
+        });
+        await active.waitForComposer(TIMEOUT);
+        await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+
+        // Main's turn ends while its subagent still works, so Ctrl+G waits.
+        await active.sendText("UPGRADE_MAIN start solo");
+        await active.waitForPane((pane) => pane.includes("MAIN_DONE") && turnSettled(pane), TIMEOUT);
+        await soloAskedModel;
+        await active.waitForComposer(TIMEOUT);
+        await active.sendHexBytes(["07"]);
+        await active.waitForText("restart pending · ctrl+g cancel", TIMEOUT);
+        const version = (await runFx(["--version"])).stdout.trim();
+
+        if (sent !== "/new") {
+          // A prompt sent now goes out at once: the pending restart never holds it.
+          await active.sendText("SEND_NOW_PROMPT");
+          const answered = await active.waitForPane(
+            (pane) => pane.includes("SENT_AT_ONCE") || pane.includes("send this after"),
+            TIMEOUT,
+          );
+          expect(answered).not.toContain("send this after");
+          await active.waitForPane((pane) => pane.includes("SENT_AT_ONCE") && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
+          expect(promptRequests()).toBe(1);
+
+          // The footer shows the pending restart, and the subagent still
+          // works, so fx does not restart yet.
+          await active.waitForText("update ready · restarts when idle · ctrl+g cancels", TIMEOUT);
+          expect(relaunched()).toBe(false);
+
+          if (sent === "/launch") {
+            // Another instance comes on screen while the restart waits.
+            await active.sendText("/launch");
+            await active.waitForPane((pane) => pane.includes("fx 2"), TIMEOUT);
+          }
+
+          // Once the subagent finishes and main reads its report, fx is idle
+          // and restarts on its own. The prompt is not sent again.
+          releaseSolo();
+        } else {
+          // `/new` runs at once and leaves the working subagent behind, so fx
+          // is idle and restarts into the new session with its handoff.
+          await active.sendText("/new");
+        }
+        await active.waitForText(`✓ fx has been updated to v${version} (notes)`, TIMEOUT);
+        expect(relaunched()).toBe(true);
+        expect(promptRequests()).toBe(sent === "/new" ? 0 : 1);
+        const stderr = readFileSync(stderrPath, "utf8");
+        expect(stderr).not.toContain("relaunch failed");
+        expect(stderr).not.toContain("no validated resume handoff");
+
+        if (sent === "/launch") {
+          // The relaunch reopened main's conversation: the next prompt carries
+          // the prompt sent during the wait.
+          await active.waitForComposer(TIMEOUT);
+          await active.sendText("AFTER_RELAUNCH");
+          await active.waitForText("ANSWER_AFTER_RELAUNCH", TIMEOUT);
+          const after = gateway.requests.find((request) => request.body.includes("AFTER_RELAUNCH"));
+          expect(after?.body).toContain("SEND_NOW_PROMPT");
+        }
+
+        await active.waitForComposer(TIMEOUT);
+        await active.sendText("/quit");
+        expect(await active.waitForSessionEnd()).toBe(true);
+        await active.kill();
+        active = null;
+      } finally {
+        releaseSolo();
+        if (active) {
+          try {
+            await active.sendText("/quit");
+          } catch {}
+          await active.kill();
+        }
+        release.stop();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    UPGRADE_TIMEOUT * 2,
+  );
+}
+
+// Ctrl+G on the first instance asks it for the resume handoff while fx 2
+// works. Closing the first instance then, with `/close` (which also lets the
+// restart wait for idle) or with Delete twice in the agent list (which leaves
+// it waiting for fx 2's turn), must not leave its handoff behind: fx restarts
+// into fx 2, the instance still open, whether the closed one saved a turn or
+// not.
+for (const closed of ["saved /close", "pristine /close", "saved delete"] as const) {
+  test.skipIf(!tmuxAvailable())(
+    `upgrade ctrl-g after closing the instance that asked for it (${closed}) restarts into the instance still open`,
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-upgrade-ctrl-g-close-holder-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const installDir = join(root, "install");
+      const stderrPath = join(root, "stderr.log");
+      const argvLogPath = join(root, "upgrade-argv.log");
+      mkdirSync(home);
+      mkdirSync(workspace);
+      mkdirSync(installDir);
+      const installedFx = join(installDir, "fx");
+      copyFileSync(FX_BIN, installedFx);
+      chmodSync(installedFx, 0o755);
+
+      let active: TmuxSession | null = null;
+      let secondAsked = () => {};
+      const secondAskedModel = new Promise<void>((resolve) => { secondAsked = resolve; });
+      let releaseSecond = () => {};
+      const secondReleased = new Promise<void>((resolve) => { releaseSecond = resolve; });
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes("AFTER_CLOSE_RELAUNCH")) return fakeGatewayFinalText("ANSWER_AFTER_CLOSE");
+        if (body.includes("SECOND_INSTANCE_WORK")) {
+          secondAsked();
+          await secondReleased;
+          return fakeGatewayFinalText("SECOND_INSTANCE_DONE");
+        }
+        if (body.includes("FIRST_INSTANCE_TURN")) return fakeGatewayFinalText("FIRST_INSTANCE_REPLY");
+        return fakeGatewayFinalText("UNEXPECTED_REQUEST");
+      });
+      const release = startUpgradeServer(root, argvLogPath);
+
+      try {
+        writeFileSync(stderrPath, "");
+        active = await TmuxSession.create({
+          cmd: shellQuote(installedFx),
+          cwd: realpathSync(workspace),
+          env: { ...manualUpgradeEnv(home, gateway, release), FX_PERMISSION_MODE: "full-access" },
+          stderrPath,
+          width: 110,
+          height: 32,
+        });
+        await active.waitForComposer(TIMEOUT);
+        await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+        const version = (await runFx(["--version"])).stdout.trim();
+
+        if (closed !== "pristine /close") {
+          await active.sendText("FIRST_INSTANCE_TURN");
+          await active.waitForReplyAndTurnEnd("FIRST_INSTANCE_REPLY", TIMEOUT);
+        }
+
+        // fx 2 starts a turn that keeps working.
+        await active.sendText("/launch");
+        await active.waitForPane((pane) => pane.includes("fx 2"), TIMEOUT);
+        await active.sendText("SECOND_INSTANCE_WORK");
+        await secondAskedModel;
+
+        // Back on the first instance, Ctrl+G asks it for the handoff and
+        // waits for fx 2's turn.
+        await active.sendKeys("C-x");
+        await active.waitForText("enter switch", TIMEOUT);
+        await active.sendKeys("Up");
+        await active.sendKeys("Enter");
+        await active.waitForPane((pane) => !pane.includes("enter switch") && !pane.includes("SECOND_INSTANCE_WORK"), TIMEOUT);
+        await active.sendHexBytes(["07"]);
+        await active.waitForText("restart pending · ctrl+g cancel", TIMEOUT);
+
+        if (closed === "saved delete") {
+          await active.sendKeys("C-x");
+          await active.waitForText("delete close", TIMEOUT);
+          await active.sendKeys("BSpace");
+          await active.waitForText("press delete again to close this instance", TIMEOUT);
+          await active.sendKeys("BSpace");
+          await active.waitForPane((pane) => pane.includes("esc back") && !pane.includes("delete close"), TIMEOUT);
+          await active.sendKeys("Escape");
+          await active.waitForPane((pane) => !pane.includes("esc back"), TIMEOUT);
+          await active.waitForText("restart pending · ctrl+g cancel", TIMEOUT);
+        } else {
+          await active.sendText("/close");
+          await active.waitForText("restarts when idle", TIMEOUT);
+        }
+        expect(existsSync(argvLogPath)).toBe(false);
+
+        // fx 2's turn ends, and fx restarts into fx 2's conversation.
+        releaseSecond();
+        await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
+        expect(readFileSync(argvLogPath, "utf8")).toContain("\t--upgrade-relaunch");
+        await active.waitForComposer(TIMEOUT);
+        await active.sendText("AFTER_CLOSE_RELAUNCH");
+        await active.waitForText("ANSWER_AFTER_CLOSE", TIMEOUT);
+        const after = gateway.requests.find((request) => request.body.includes("AFTER_CLOSE_RELAUNCH"));
+        expect(after?.body).toContain("SECOND_INSTANCE_WORK");
+        const stderr = readFileSync(stderrPath, "utf8");
+        expect(stderr).not.toContain("relaunch failed");
+        expect(stderr).not.toContain("SessionNotFound");
+
+        await active.sendText("/quit");
+        expect(await active.waitForSessionEnd()).toBe(true);
+        await active.kill();
+        active = null;
+      } finally {
+        releaseSecond();
+        if (active) {
+          try {
+            await active.sendText("/quit");
+          } catch {}
+          await active.kill();
+        }
+        release.stop();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    UPGRADE_TIMEOUT * 2,
+  );
+}
+
 test("manual upgrade keeps the running build and names it when the stable release is older", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-upgrade-older-")));
   const installedFx = join(root, "fx");
@@ -8167,6 +8625,21 @@ test.skipIf(!tmuxAvailable())(
       // report in the second.
       expect(tapesShowed([tapeBefore], ["update ready · restarts when the turn stops · ctrl+g cancel · esc esc stop turn · /quit skip"], join(frames, "before"))).toEqual(["update ready · restarts when the turn stops · ctrl+g cancel · esc esc stop turn · /quit skip"]);
       expect(tapesShowed([tapeAfter], ["MAIN_SAW_REPORT"], join(frames, "after"))).toEqual(["MAIN_SAW_REPORT"]);
+      // Program status: while the restart waits, the root record and solo's
+      // own record say working; the first process clears every record as it
+      // exits, and the new build leaves no subagent record behind.
+      const statusOf = (tape: string) =>
+        [...Buffer.concat(readTapeFrames(tape, { ignoreTruncatedTail: true }).filter((frame) => frame.kind === 1).map((frame) => frame.payload))
+          .toString("latin1").matchAll(/\x1b\]7501;([^\x1b]*)\x1b\\/g)]
+          .map((match) => match[1]!.replace(/:title=[^:]*/, "").replace(/:msg=.*$/, ""));
+      const before = statusOf(tapeBefore);
+      expect(before.at(-1)).toBe("state=clear");
+      expect(before.slice(0, -1).filter((report) => !report.includes(":id=")).at(-1)).toBe("state=working:app=fx");
+      expect(before.some((report) => /^state=working:id=subagent\/[A-Za-z0-9_-]+:app=fx$/.test(report))).toBe(true);
+      const after = statusOf(tapeAfter);
+      const lastOfEachRecord = new Map(after.filter((report) => report.includes(":id=")).map((report) => [/id=([^:]+)/.exec(report)![1], report]));
+      for (const report of lastOfEachRecord.values()) expect(report).toMatch(/^state=clear:id=/);
+      expect(after.at(-1)).toBe("state=clear");
       await active.kill();
       active = null;
     } finally {
@@ -8419,7 +8892,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "upgrade ctrl-g refuses while another instance has queued prompts, and names it",
+  "upgrade ctrl-g while another instance has queued prompts never refuses, and restarts after they run",
   async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-upgrade-ctrl-g-queued-")));
     const home = join(root, "home");
@@ -8491,20 +8964,26 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("┋ QUEUE_SECOND waits in the queue", TIMEOUT);
 
       // Back on fx 1: the list opens on fx 2, so Up selects fx 1. Ctrl+G
-      // refuses and names the instance whose queue the restart would drop.
+      // never refuses: a restart now would drop fx 2's queue, so it waits.
       await active.sendKeys("C-x");
       await active.waitForText(LIST_HINT, TIMEOUT);
       await active.sendKeys("Up");
       await active.sendKeys("Enter");
       await active.waitForPane((pane) => pane.includes("fx 1/2") && !pane.includes(LIST_HINT), TIMEOUT);
+      const version = (await runFx(["--version"])).stdout.trim();
       await active.sendHexBytes(["07"]);
-      const refused = await active.waitForText("update unavailable · fx 2 has queued prompts", TIMEOUT);
-      expect(refused).not.toContain("update ready · restarts when the turn stops");
+      const pressed = await active.waitForText("update ready · restarts when idle · ctrl+g cancel · /quit skip", TIMEOUT);
+      expect(pressed).not.toContain("unavailable");
       expect(relaunched()).toBe(false);
 
-      // The command ends, the turn answers, and fx 1 quits.
+      // The command ends, fx 2's turn takes its queued prompt and answers,
+      // and then fx restarts.
       writeFileSync(releaseFifo, "release\n");
       await toolDone.fired;
+      await active.waitForText(`✓ fx has been updated to v${version} (notes)`, TIMEOUT);
+      expect(relaunched()).toBe(true);
+      expect(gateway.requests.some((request) => request.body.includes("QUEUE_SECOND"))).toBe(true);
+      await active.waitForComposer(TIMEOUT);
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd()).toBe(true);
       await active.kill();
@@ -9850,11 +10329,12 @@ test.skipIf(!tmuxAvailable())(
       );
       expect(relaunched()).toBe(false);
 
+      // Ctrl+G never refuses: the image in instance 1 holds the restart until idle.
       await active.sendHexBytes(["07"]);
-      await active.waitForText("submit or clear pending images before updating", TIMEOUT);
+      await active.waitForText("update ready · restarts when idle · ctrl+g cancel · /quit skip", TIMEOUT);
       expect(relaunched()).toBe(false);
 
-      // Switch back to instance 1 and remove the attached image, then auto-restart proceeds.
+      // Switch back to instance 1 and remove the attached image, then the restart proceeds.
       await active.sendKeys("C-x");
       await active.waitForText("enter switch", TIMEOUT);
       await active.sendKeys("Up");
@@ -9887,7 +10367,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "upgrade ctrl-g holds while another instance keeps a text draft in its composer",
+  "upgrade ctrl-g waits for idle while another instance keeps a text draft in its composer",
   async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-upgrade-ctrl-g-offscreen-draft-")));
     const home = join(root, "home");
@@ -9931,9 +10411,9 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("Enter");
       await active.waitForPane((pane) => !pane.includes("enter switch") && !pane.includes("keep this draft"), TIMEOUT);
 
-      // Ctrl+G on instance 2 must refuse instead of dropping instance 1's draft.
+      // Ctrl+G on instance 2 waits for idle instead of dropping instance 1's draft.
       await active.sendHexBytes(["07"]);
-      await active.waitForText("submit or clear the prompt on another screen before updating", TIMEOUT);
+      await active.waitForText("update ready · restarts when idle · ctrl+g cancel · /quit skip", TIMEOUT);
       expect(relaunched()).toBe(false);
 
       // Switch back to instance 1 and confirm the draft text is intact.
@@ -9942,10 +10422,15 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("Up");
       await active.sendKeys("Enter");
       await active.waitForPane((pane) => !pane.includes("enter switch") && pane.includes("keep this draft"), TIMEOUT);
+      expect(relaunched()).toBe(false);
 
-      // Clear the intact draft so /quit runs as a slash command rather than submitting text.
+      // Clearing the draft leaves nothing waiting, so the restart proceeds.
+      const version = (await runFx(["--version"])).stdout.trim();
       await active.sendKeys(Array.from({ length: "keep this draft".length }, () => "BSpace").join(" "));
-      await active.waitForPane((pane) => !pane.includes("keep this draft"), TIMEOUT);
+      await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
+      expect(relaunched()).toBe(true);
+
+      await active.waitForComposer(TIMEOUT);
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd()).toBe(true);
       await active.kill();
@@ -9957,6 +10442,77 @@ test.skipIf(!tmuxAvailable())(
         } catch {}
         await active.kill();
       }
+      release.stop();
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  UPGRADE_TIMEOUT * 2,
+);
+
+function liveComposerLine(pane: string): string {
+  return lastComposerLine(pane) ?? "";
+}
+
+test.skipIf(!tmuxAvailable())(
+  "upgrade ctrl-g waits for idle while history browsing holds a draft behind the empty composer",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-upgrade-ctrl-g-browsed-draft-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const installDir = join(root, "install");
+    const stderrPath = join(root, "stderr.log");
+    const argvLogPath = join(root, "upgrade-argv.log");
+    mkdirSync(home);
+    mkdirSync(workspace);
+    mkdirSync(installDir);
+    const workspaceRoot = realpathSync(workspace);
+    const installedFx = join(installDir, "fx");
+    copyFileSync(FX_BIN, installedFx);
+    chmodSync(installedFx, 0o755);
+
+    const gateway = startFakeGateway([fakeGatewayFinalText("BROWSED_PRIOR_DONE")]);
+    const release = startUpgradeServer(root, argvLogPath);
+    const relaunched = () => existsSync(argvLogPath) && readFileSync(argvLogPath, "utf8").includes("\t--upgrade-relaunch");
+    let active: TmuxSession | null = null;
+
+    try {
+      writeFileSync(stderrPath, "");
+      active = await TmuxSession.create({
+        cmd: shellQuote(installedFx),
+        cwd: workspaceRoot,
+        env: manualUpgradeEnv(home, gateway, release),
+        stderrPath,
+        width: 110,
+        height: 32,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.sendText("BROWSED_PRIOR_PROMPT");
+      await active.waitForText("BROWSED_PRIOR_DONE", TIMEOUT);
+      await active.waitForPane((pane) => isEmptyComposerLine(liveComposerLine(pane)), TIMEOUT);
+
+      // Up recalls the last prompt over a typed draft, and Ctrl+U clears it,
+      // so history browsing holds the draft behind an empty composer.
+      await active.sendLiteralText("keep this browsed draft");
+      await active.waitForPane((pane) => liveComposerLine(pane).includes("keep this browsed draft"), TIMEOUT);
+      await active.sendKeys("C-a");
+      await active.sendKeys("Up");
+      await active.waitForPane((pane) => liveComposerLine(pane).includes("BROWSED_PRIOR_PROMPT"), TIMEOUT);
+      await active.sendKeys("C-u");
+      await active.waitForPane((pane) => isEmptyComposerLine(liveComposerLine(pane)), TIMEOUT);
+
+      // Ctrl+G never refuses: the browsed-away draft holds the restart until idle.
+      await active.sendHexBytes(["07"]);
+      await active.waitForText("update ready · restarts when idle · ctrl+g cancel · /quit skip", TIMEOUT);
+      expect(relaunched()).toBe(false);
+
+      // Down brings the draft back, and it still holds the restart.
+      await active.sendKeys("Down");
+      await active.waitForPane((pane) => liveComposerLine(pane).includes("keep this browsed draft"), TIMEOUT);
+      expect(relaunched()).toBe(false);
+    } finally {
+      await active?.kill();
       release.stop();
       gateway.stop();
       rmSync(root, { recursive: true, force: true });

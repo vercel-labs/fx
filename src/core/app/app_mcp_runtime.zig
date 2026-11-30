@@ -1,9 +1,11 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host = @import("../hosts/host.zig");
+const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 const mcp_access = @import("../mcp/access_policy.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const elicitation = @import("../mcp/elicitation.zig");
@@ -58,6 +60,13 @@ fn configStamp(alloc: Allocator, home: ?[]const u8, workspace_root: []const u8) 
                 for (names) |name| stampBytes(&h, name);
             }
         } else |err| stampError(&h, err);
+        if (comptime !build_options.libfx) {
+            if (profile_paths.modsDir(alloc, dir)) |mods_dir| {
+                defer alloc.free(mods_dir);
+                const mods_stamp = mods_mod.mod_pins.computeStamp(io_mod.getIo(), mods_dir);
+                h.update(std.mem.asBytes(&mods_stamp));
+            } else |err| stampError(&h, err);
+        }
     }
     return h.final();
 }
@@ -652,6 +661,10 @@ pub const State = struct {
     /// Whether a `/mcp` command changed the config since the last call.
     pub fn takeHostReload(self: *State) bool {
         return self.host_reload_requested.swap(false, .acq_rel);
+    }
+
+    pub fn requestHostReload(self: *State) void {
+        self.host_reload_requested.store(true, .release);
     }
 
     /// Runs `/mcp ARGS` off the UI thread, since `show` may wait for a
@@ -1327,6 +1340,256 @@ pub fn trustFolderWithAttempt(app: anytype, attempt_value: config_runtime.Commit
     }, true);
 }
 
+const fake_server = @import("../mcp_host/fake_server.zig");
+
+const sh_line = "#!/bin/sh\n";
+
+/// The fake MCP server, which also writes its process id to `<server>.pid` when it starts, so a test can end it, and
+/// leaves `<server>.gone` once its stdin ends: a host stops its servers by closing their stdin.
+const swap_script = blk: {
+    if (!std.mem.startsWith(u8, fake_server.script, sh_line)) @compileError("the fake server script no longer starts with a shell line");
+    break :blk sh_line ++ "printf '%s' \"$$\" > \"$0.pid\"\n" ++ fake_server.script[sh_line.len..] ++ "printf x >> \"$0.gone\"\n";
+};
+
+/// How often a swap test looks again, in milliseconds.
+const swap_poll_ms = 10;
+/// How long a swap test lets a server start and report ready, in milliseconds.
+const swap_ready_limit_ms = 10_000;
+/// How long a swap test watches that a held host's server stays up, in milliseconds. A server that does not leave can
+/// only be seen by waiting; a bounded poll, not a wait for an event.
+const swap_watch_ms = 800;
+/// How long a stop that is already under way may take, in milliseconds: the fake server leaves when its stdin ends,
+/// and a loaded machine is slow. Past it, the test fails.
+const swap_stop_limit_ms = 30_000;
+/// How long the retired hosts may take to end once the test has ended their server itself, in milliseconds.
+const swap_killed_limit_ms = 10_000;
+
+fn swapHostConfigs(f: *const fake_server.Fixture) [1]mcp_contract.McpServerConfig {
+    return .{.{ .name = "fake", .command = f.server }};
+}
+
+/// A host whose server runs, so its stop can be seen.
+fn startedSwapHost(f: *fake_server.Fixture) !*mcp_host.Host {
+    try f.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "server", .data = swap_script, .flags = .{ .permissions = .executable_file } });
+    const configs = swapHostConfigs(f);
+    const h = try mcp_host.Host.create(std.testing.allocator, std.testing.io, &configs, &f.inherited, f.options(), .{});
+    errdefer h.destroy();
+    try h.runtime.prepare("fake");
+    var waited: usize = 0;
+    while (waited < swap_ready_limit_ms) : (waited += swap_poll_ms) {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const statuses = try h.runtime.statuses(arena.allocator());
+        if (statuses.len == 1 and statuses[0].state == .ready) return h;
+        io_mod.sleep(swap_poll_ms * std.time.ns_per_ms);
+    }
+    return error.TestServerNeverReady;
+}
+
+fn swapServerExited(f: *const fake_server.Fixture) bool {
+    const path = std.testing.allocator.print("{s}.gone", .{f.server}) catch return false;
+    defer std.testing.allocator.free(path);
+    var file = std.Io.Dir.openFileAbsolute(std.testing.io, path, .{}) catch return false;
+    file.close(std.testing.io);
+    return true;
+}
+
+/// Whether the server is still up after `swap_watch_ms`.
+fn swapServerStaysUp(f: *const fake_server.Fixture) bool {
+    var waited: usize = 0;
+    while (waited < swap_watch_ms) : (waited += swap_poll_ms) {
+        if (swapServerExited(f)) return false;
+        io_mod.sleep(swap_poll_ms * std.time.ns_per_ms);
+    }
+    return !swapServerExited(f);
+}
+
+/// The process id the fake server wrote when it started.
+fn swapServerPid(f: *const fake_server.Fixture) ?std.posix.pid_t {
+    const text = f.tmp.dir.readFileAlloc(std.testing.io, "server.pid", std.testing.allocator, .limited(32)) catch return null;
+    defer std.testing.allocator.free(text);
+    return onePid(text);
+}
+
+/// The process id in `text` when it names one process. 0 names the test's own process group and -1 every process of
+/// the user, so a damaged pid file gives null and nothing is signalled.
+fn onePid(text: []const u8) ?std.posix.pid_t {
+    const pid = std.fmt.parseInt(std.posix.pid_t, text, 10) catch return null;
+    return if (pid > 0) pid else null;
+}
+
+test "a swap test signals only a pid file that names one process" {
+    try std.testing.expectEqual(@as(?std.posix.pid_t, 4242), onePid("4242"));
+    for ([_][]const u8{ "0", "-1", "-4242", "", "pid", "4242\n" }) |text| {
+        try std.testing.expectEqual(@as(?std.posix.pid_t, null), onePid(text));
+    }
+}
+
+/// Ends the fake server by the process id it wrote, for a server that did not leave when its host stopped it. Whether
+/// there was a process to end.
+fn killSwapServer(f: *const fake_server.Fixture) bool {
+    const pid = swapServerPid(f) orelse return false;
+    std.posix.kill(pid, .KILL) catch return false;
+    return true;
+}
+
+/// A swap test's two hosts: `old` is the state's host from the start, and `next` is the test's until `swap`.
+const SwapTest = struct {
+    f: fake_server.Fixture,
+    state: State,
+    old: *mcp_host.Host,
+    next: *mcp_host.Host,
+    swapped: bool,
+    /// How long `endHosts` waits for the retired hosts, in milliseconds.
+    stop_limit_ms: u32,
+    /// `expectOldStopped` waited out its limit: the old server is not leaving by itself.
+    stuck: bool,
+
+    fn init(t: *SwapTest) !void {
+        try std.testing.expect(mcp_host.retiredGoneWithin(swap_stop_limit_ms));
+        try t.f.init();
+        errdefer t.f.deinit();
+        t.state = .{};
+        t.old = try startedSwapHost(&t.f);
+        errdefer t.old.destroy();
+        const configs = swapHostConfigs(&t.f);
+        t.next = try mcp_host.Host.create(std.testing.allocator, std.testing.io, &configs, &t.f.inherited, t.f.options(), .{});
+        t.state.host = t.old;
+        t.swapped = false;
+        t.stop_limit_ms = swap_stop_limit_ms;
+        t.stuck = false;
+    }
+
+    /// Whichever way the test ends: `next` if it was never swapped in, the state's host, and every retired host's
+    /// server. A lease the test held is released before this, because a retired host stops at its last release. A server
+    /// still running at the limit is a failure that panics: after an error log, the test runner would wait forever for
+    /// that host's tasks on the live server's pipes, and a run under `zig build test` would report nothing.
+    fn deinit(t: *SwapTest) void {
+        switch (t.endHosts()) {
+            .gone => {},
+            .server_ended => std.debug.panic("a retired host's server was still up after the test, and the test ended it", .{}),
+            .server_up => std.debug.panic("a retired host's server was still up after the test", .{}),
+        }
+        t.f.deinit();
+    }
+
+    const Ended = enum {
+        /// Every retired host is gone.
+        gone,
+        /// A retired host was not gone in time, and its server was ended by its process id.
+        server_ended,
+        /// A retired host was not gone in time, and no server could be ended.
+        server_up,
+    };
+
+    /// Ends the hosts and waits for the retired ones, once. A server that did not leave is ended by its process id, so
+    /// that no process is left behind: before the stop when `expectOldStopped` already waited its limit out, so the
+    /// test does not wait for it twice, and after the wait when this one ran out.
+    fn endHosts(t: *SwapTest) Ended {
+        if (t.stuck) _ = killSwapServer(&t.f);
+        if (!t.swapped) t.next.destroy();
+        t.state.replaceHost(null);
+        if (mcp_host.retiredGoneWithin(if (t.stuck) swap_killed_limit_ms else t.stop_limit_ms)) return .gone;
+        return if (killSwapServer(&t.f)) .server_ended else .server_up;
+    }
+
+    /// The shell swaps hosts: from here `next` is the state's.
+    fn swap(t: *SwapTest) void {
+        t.swapped = true;
+        t.state.replaceHost(t.next);
+    }
+
+    /// The stop `replaceHost` or the last release started has finished. Nothing may use `old` from that stop on.
+    fn expectOldStopped(t: *SwapTest) !void {
+        t.stuck = !mcp_host.retiredGoneWithin(t.stop_limit_ms);
+        try std.testing.expect(!t.stuck);
+        try std.testing.expect(swapServerExited(&t.f));
+    }
+};
+
+test "a host swap with a lease held keeps the old host until the last release, and the new host takes new leases" {
+    var t: SwapTest = undefined;
+    try t.init();
+    defer t.deinit();
+    // Each lease is released before `t.deinit` ends the hosts, even when a check fails while it is held.
+    var lease: ?State.HostLease = null;
+    defer if (lease) |l| l.deinit();
+    var fresh: ?State.HostLease = null;
+    defer if (fresh) |l| l.deinit();
+
+    // An operation holds the old host's lease while the shell swaps hosts.
+    lease = t.state.leaseHost();
+    try std.testing.expect(lease.?.host == t.old);
+    t.swap();
+
+    // The old host's server runs on while the lease is held. This is read before anything touches `old`.
+    try std.testing.expect(swapServerStaysUp(&t.f));
+    try std.testing.expectEqual(@as(usize, 1), t.old.leases);
+    try std.testing.expect(t.old.retired);
+
+    // A lease taken now is the new host's, and the old host keeps its own count.
+    fresh = t.state.leaseHost();
+    try std.testing.expect(fresh.?.host == t.next);
+    fresh.?.deinit();
+    fresh = null;
+    try std.testing.expectEqual(@as(usize, 0), t.next.leases);
+    try std.testing.expectEqual(@as(usize, 1), t.old.leases);
+
+    // The last release starts the stop, on a thread of its own: wait for that one.
+    lease.?.deinit();
+    lease = null;
+    try t.expectOldStopped();
+}
+
+test "a host swap with no lease held stops the old host at once" {
+    var t: SwapTest = undefined;
+    try t.init();
+    defer t.deinit();
+    var fresh: ?State.HostLease = null;
+    defer if (fresh) |l| l.deinit();
+
+    t.swap();
+    try t.expectOldStopped();
+    fresh = t.state.leaseHost();
+    try std.testing.expect(fresh.?.host == t.next);
+}
+
+test "a swap test that found its old server stuck ends it by its process id before it stops the hosts" {
+    var t: SwapTest = undefined;
+    try t.init();
+    var hosts_ended = false;
+    errdefer if (!hosts_ended) t.deinit();
+    try std.testing.expect(swapServerPid(&t.f) != null);
+
+    t.stuck = true;
+    const ended = t.endHosts();
+    hosts_ended = true;
+    // Ended before its host closed its stdin, it never wrote the marker a server leaves by itself.
+    const left_by_itself = swapServerExited(&t.f);
+    t.f.deinit();
+    try std.testing.expectEqual(SwapTest.Ended.gone, ended);
+    try std.testing.expect(!left_by_itself);
+}
+
+test "a swap test whose retired host is not gone in time ends its server by its process id and says so" {
+    var t: SwapTest = undefined;
+    try t.init();
+    var hosts_ended = false;
+    errdefer if (!hosts_ended) t.deinit();
+    // A stopped process reads nothing, so its host's stop waits for the engine's own kill, three seconds on: a 1.5 s
+    // grace, then SIGTERM, which a stopped process does not act on, then 1.5 s more and SIGKILL.
+    try std.posix.kill(swapServerPid(&t.f) orelse return error.TestServerWroteNoPid, .STOP);
+    t.stop_limit_ms = 100;
+
+    const ended = t.endHosts();
+    hosts_ended = true;
+    // The server is ended now, so the stop finishes at once instead of three seconds on.
+    const gone = mcp_host.retiredGoneWithin(swap_killed_limit_ms);
+    t.f.deinit();
+    try std.testing.expectEqual(SwapTest.Ended.server_ended, ended);
+    try std.testing.expect(gone);
+}
+
 test "the /mcp completions describe an idle server with a saved login as the menu does: not started" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1464,6 +1727,28 @@ test "the config stamp follows the MCP config files and project choices, and not
     defer alloc.free(unrelated);
     try writeTestFile(&tmp, "home/.fx/settings.json", unrelated);
     try std.testing.expectEqual(project, configStamp(alloc, home, root));
+
+    if (comptime !build_options.libfx) {
+        try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/mods");
+        try tmp.dir.createDirPath(io_mod.getIo(), "src-mod");
+        const mods_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/mods");
+        defer alloc.free(mods_dir);
+        const src_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-mod");
+        defer alloc.free(src_dir);
+        try writeTestFile(&tmp, "src-mod/mod.json", "{\"name\":\"alpha\",\"version\":\"1.0.0\"}");
+        try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "alpha", src_dir));
+        const mod_added = configStamp(alloc, home, root);
+        try std.testing.expect(mod_added != project);
+
+        try writeTestFile(&tmp, "src-mod/mod.json", "{\"name\":\"alpha\",\"version\":\"2.0.0\"}");
+        try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.update(alloc, mods_dir, "alpha", src_dir));
+        const mod_updated = configStamp(alloc, home, root);
+        try std.testing.expect(mod_updated != mod_added);
+
+        try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.setOn(alloc, mods_dir, "alpha", false));
+        const mod_disabled = configStamp(alloc, home, root);
+        try std.testing.expect(mod_disabled != mod_updated);
+    }
 
     const approved = try alloc.print("{{\"workspaces\":{{\"{s}\":{{\"" ++ @import("../mcp/project_config.zig").enabled_servers_key ++ "\":[\"p\"]}}}}}}", .{root});
     defer alloc.free(approved);

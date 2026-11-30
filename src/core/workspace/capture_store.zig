@@ -173,12 +173,16 @@ pub const Outcome = struct {
 /// later ones keep the caller's deadline.
 const first_capture_budget_ms: i64 = 10_000;
 
+fn effectiveFirstCaptureBudgetMs() i64 {
+    return if (builtin.is_test) test_hooks.first_capture_budget_ms_override orelse first_capture_budget_ms else first_capture_budget_ms;
+}
+
 /// The deadline a capture runs on from its setup on: for a first capture
 /// (`first`), `first_capture_budget_ms` after `started` unless the caller's
 /// `deadline` is later; otherwise `deadline`.
 fn setupDeadline(started: std.Io.Clock.Timestamp, deadline: std.Io.Clock.Timestamp, first: bool) std.Io.Clock.Timestamp {
     if (!first) return deadline;
-    const budget_end = started.addDuration(.{ .raw = .fromMilliseconds(first_capture_budget_ms), .clock = deadline.clock });
+    const budget_end = started.addDuration(.{ .raw = .fromMilliseconds(effectiveFirstCaptureBudgetMs()), .clock = deadline.clock });
     return if (budget_end.compare(.gt, deadline)) budget_end else deadline;
 }
 
@@ -426,6 +430,9 @@ const Run = struct {
         const store_missing = !(isPresent(io, store_head) catch |err| return self.ioFail("store_check", store_head, err));
         const index_missing = !(isPresent(io, self.store.index_file) catch |err| return self.ioFail("index_check", self.store.index_file, err));
         const started: std.Io.Clock.Timestamp = .now(io, clock);
+        if (builtin.is_test and test_hooks.expire_run_deadline_at_setup) {
+            self.deadline = started;
+        }
         const setup_deadline = setupDeadline(started, self.deadline, store_missing or index_missing);
         // An existing store is only checked. Its lock, which a prune or a
         // pack also holds, is waited for only briefly, so a turn never waits
@@ -480,7 +487,7 @@ const Run = struct {
             // tree copied, after setup.
             self.deadline = first_deadline;
             const took = started.durationTo(.now(io, clock));
-            debug_trace.logf("workspace", "event=workspace_capture_setup store_created={} index={s} captures={d} ms={d} budget_ms={d}", .{ store_missing, @tagName(self.outcome.index.?), self.copy_base.len, took.raw.toMilliseconds(), first_capture_budget_ms });
+            debug_trace.logf("workspace", "event=workspace_capture_setup store_created={} index={s} captures={d} ms={d} budget_ms={d}", .{ store_missing, @tagName(self.outcome.index.?), self.copy_base.len, took.raw.toMilliseconds(), effectiveFirstCaptureBudgetMs() });
         }
         return null;
     }
@@ -1103,6 +1110,11 @@ const CatchUp = struct {
 /// Seams for tests. Production code reads and writes them only under
 /// `builtin.is_test`, so a release build has none.
 const test_hooks = struct {
+    /// Replaces `first_capture_budget_ms`.
+    var first_capture_budget_ms_override: ?i64 = null;
+    /// Expires the per-run deadline right as `Run.setUp` starts, to prove the
+    /// one-time setup budget outlives an exhausted per-run deadline without sleeping.
+    var expire_run_deadline_at_setup: bool = false;
     /// Replaces `copy_batch_objects`.
     var copy_batch_objects: ?usize = null;
     /// The packs a copy writes before it stops as if its deadline passed.
@@ -2959,17 +2971,17 @@ const FifoGuard = struct {
 /// first capture's budget, which a capture beside a pipe index runs on.
 const fifo_guard_ms: i64 = first_capture_budget_ms + 4_000;
 
-/// Captures `repo` with a 2 s deadline while a `FifoGuard` watches `fifo`.
+/// Captures `repo` with `budget_ms` deadline while a `FifoGuard` watches `fifo`.
 /// Returns the outcome and the time it took.
-fn captureBesideFifo(repos: TestRepos, repo: Repository, fifo: []const u8) !struct { Outcome, i64 } {
-    var guard: FifoGuard = .{ .path = try repos.arena.dupeSentinel(u8, fifo, 0), .after_ms = fifo_guard_ms };
+fn captureBesideFifo(repos: TestRepos, repo: Repository, fifo: []const u8, budget_ms: i64, guard_ms: i64) !struct { Outcome, i64 } {
+    var guard: FifoGuard = .{ .path = try repos.arena.dupeSentinel(u8, fifo, 0), .after_ms = guard_ms };
     const thread = try std.Thread.spawn(.{}, FifoGuard.run, .{&guard});
     defer {
         guard.done.store(true, .release);
         thread.join();
     }
     var request = repos.request(repo, "pipe", .{});
-    request.deadline = .fromNow(testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(2000) });
+    request.deadline = .fromNow(testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(budget_ms) });
     const started: std.Io.Clock.Timestamp = .now(testing.io, .awake);
     const outcome = try capture(repos.arena, request);
     return .{ outcome, started.durationTo(.now(testing.io, .awake)).raw.toMilliseconds() };
@@ -4866,6 +4878,15 @@ test "capture store: a gitdir file into another checkout's separate git director
 
 test "capture store: a user's index that is a pipe is rebuilt from HEAD, never opened" {
     if (!builtin.link_libc) return error.SkipZigTest;
+    defer {
+        test_hooks.first_capture_budget_ms_override = null;
+        test_hooks.expire_run_deadline_at_setup = false;
+    }
+    const resolve_budget_ms: i64 = 1_500;
+    const pipe_budget_ms: i64 = 1_500;
+    const pipe_guard_ms: i64 = 4_000;
+    test_hooks.first_capture_budget_ms_override = pipe_budget_ms;
+    test_hooks.expire_run_deadline_at_setup = true;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var tmp = testing.tmpDir(.{});
@@ -4876,10 +4897,10 @@ test "capture store: a user's index that is a pipe is rebuilt from HEAD, never o
     const repo = try repos.repository("repo");
     const index = try std.Io.Dir.path.join(repos.arena, &.{ repo.git_dir, "index" });
     try replaceWithFifo(repos, index);
-    const outcome, const took_ms = try captureBesideFifo(repos, repo, index);
+    const outcome, const took_ms = try captureBesideFifo(repos, repo, index, resolve_budget_ms, pipe_guard_ms);
     // The user's git blocks on the pipe until the deadline stops it; fx
     // itself never opened it.
-    try testing.expect(took_ms < fifo_guard_ms);
+    try testing.expect(took_ms < pipe_guard_ms);
     try testing.expectEqual(@as(?IndexStart, .rebuilt), outcome.index);
 }
 
@@ -4896,7 +4917,7 @@ test "capture store: a linked worktree's gitdir record that is a pipe is never o
     const linked = try repos.repository("linked");
     const gitdir = try std.Io.Dir.path.join(repos.arena, &.{ linked.git_dir, "gitdir" });
     try replaceWithFifo(repos, gitdir);
-    const outcome, const took_ms = try captureBesideFifo(repos, linked, gitdir);
+    const outcome, const took_ms = try captureBesideFifo(repos, linked, gitdir, 2000, fifo_guard_ms);
     try testing.expect(took_ms < fifo_guard_ms);
     try expectNotStored(outcome);
     try testing.expectEqual(policy.Reason.foreign_git_dir, outcome.reason.?);

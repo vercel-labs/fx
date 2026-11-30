@@ -123,7 +123,7 @@ fn isResumeTurn(turn: HistoryTurn) bool {
 
 /// A resume that ran nothing before fx resumed the request again: the later
 /// resume dropped it, so every later request drops it too.
-fn isSupersededResume(history: []const HistoryTurn, index: usize) bool {
+pub fn isSupersededResume(history: []const HistoryTurn, index: usize) bool {
     if (index + 1 >= history.len) return false;
     return switch (history[index]) {
         .interrupted => |entry| ranNothing(entry) and isResumeTurn(history[index]) and isResumeTurn(history[index + 1]),
@@ -1853,6 +1853,9 @@ pub const SessionRuntime = struct {
         core_types.dropSavedExecution(alloc, &turn);
         if (isCurrentCompactionCheckpoint(turn)) {
             self.disarmCacheWarming("history_compacted");
+            // This compaction did what a pending `/compact` asked for, as in
+            // `commitCompactedHistory`, so the next turn does not compact again.
+            self.agent.compaction_requested = false;
             // The conversation goes on after compacting: it keeps its toolbox
             // menu (`tests/tla/toolbox/Toolbox.tla` MenuFixed).
             self.agent.dropHistory(alloc);
@@ -1869,6 +1872,9 @@ pub const SessionRuntime = struct {
     pub fn commitCompactedHistory(self: *SessionRuntime, alloc: Allocator, history: []HistoryTurn) void {
         const uncertain = self.unversioned_history_len != 0;
         self.disarmCacheWarming("history_compacted");
+        // This compaction did what a pending `/compact` asked for, so the
+        // next turn does not compact again.
+        self.agent.compaction_requested = false;
         self.agent.dropHistory(alloc);
         self.agent.history.deinit(alloc);
         self.agent.history = std.ArrayList(HistoryTurn).fromOwnedSlice(history);
@@ -2256,6 +2262,27 @@ fn appendActiveContextHistoryChatMessagesWithTrailingProjection(
             interrupted_projection,
         );
     }
+}
+
+test "each turn projects the update it saved on its own message, after a provider block too (D106)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const low = core_types.ReasoningEffort.literal("low");
+    const block = "fx-compactor-v1\n{\"provider\":{\"provider\":\"gateway\",\"model\":\"openai/gpt-6.1-sol\",\"parts_json\":\"[]\",\"kept_turns\":2,\"reasoning_anchor\":\"high\"}}";
+    const history = [_]HistoryTurn{
+        .{ .compacted_summary = .{ .summary = @constCast(block), .removed_turn_count = 2, .compaction_count = 1 } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("kept") }, .assistant = @constCast("done"), .execution = .{ .turn_effort = low } } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("new") }, .assistant = @constCast("done"), .execution = .{ .turn_effort = low, .effort_update = low } } },
+    };
+    var messages: std.ArrayList(core_types.ChatMessage) = .empty;
+    try appendHistoryChatMessages(arena, &messages, &history);
+    try std.testing.expectEqual(core_types.ChatRole.assistant, messages.items[0].role);
+    try std.testing.expect(messages.items[0].effort_update == null);
+    try std.testing.expectEqualStrings("kept", messages.items[1].content.?);
+    try std.testing.expect(messages.items[1].effort_update == null);
+    try std.testing.expectEqualStrings("new", messages.items[3].content.?);
+    try std.testing.expect(messages.items[3].effort_update.?.eql(low));
 }
 
 test "active context projects checkpoint before retained raw tail" {
@@ -2811,6 +2838,42 @@ test "a recovery prompt a turn sent after its last step ends the saved turn as t
     try std.testing.expectEqualStrings("later update", user_only.items[2].content.?);
 }
 
+test "a turn-start context message restores as one recovery prompt right after the prompt" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const saved = try recovery_prompt.saved(arena, "CTX-MARK-7");
+    var steering = [_]core_types.PersistedSteering{.{ .text = saved, .after_tool_step_count = 0 }};
+
+    var messages: std.ArrayList(core_types.ChatMessage) = .empty;
+    try messages.append(arena, .{ .role = .user, .content = "Say hello." });
+    try appendExecutionMemoryChatMessages(arena, &messages, .{ .steering = &steering });
+
+    try std.testing.expectEqual(@as(usize, 2), messages.items.len);
+    try std.testing.expectEqualStrings("Say hello.", messages.items[0].content.?);
+    try std.testing.expect(messages.items[1].recovery_prompt);
+    try std.testing.expectEqualStrings("CTX-MARK-7", messages.items[1].content.?);
+}
+
+test "a turn-start context note restores before the context message" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const saved = try recovery_prompt.saved(arena, "CTX-MARK-7");
+    var steering = [_]core_types.PersistedSteering{.{ .text = saved, .after_tool_step_count = 0 }};
+    var notes = [_]core_types.PersistedContextNote{.{ .text = @constCast("NOTE-MARK"), .after_tool_step_count = 0 }};
+
+    var messages: std.ArrayList(core_types.ChatMessage) = .empty;
+    try messages.append(arena, .{ .role = .user, .content = "Say hello." });
+    try appendExecutionMemoryChatMessages(arena, &messages, .{ .steering = &steering, .context_notes = &notes });
+
+    try std.testing.expectEqual(@as(usize, 3), messages.items.len);
+    try std.testing.expect(messages.items[1].context_note);
+    try std.testing.expectEqualStrings("NOTE-MARK", messages.items[1].content.?);
+    try std.testing.expect(messages.items[2].recovery_prompt);
+    try std.testing.expectEqualStrings("CTX-MARK-7", messages.items[2].content.?);
+}
+
 test "a restored subagent frame is never the user's text" {
     const report = agent_frame.report_header ++ "{\"child_id\":\"c1\",\"work_id\":\"w1\"}\n";
     try std.testing.expect(restoredSteeringChatMessage(report).context_origin == .ordinary);
@@ -2877,14 +2940,14 @@ fn appendHistoryRangeChatMessages(
         switch (turn) {
             .compacted_summary => |entry| kept = try appendCompactedSummaryChatMessage(alloc, messages, entry.summary),
             .assistant => |entry| {
-                try messages.append(alloc, .{ .role = .user, .content = resume_note orelse entry.user.text, .images = entry.user.images, .context_origin = .user_turn });
+                try messages.append(alloc, .{ .role = .user, .content = resume_note orelse entry.user.text, .images = entry.user.images, .context_origin = .user_turn, .effort_update = entry.execution.effort_update });
                 try appendExecutionMemoryChatMessages(alloc, messages, entry.execution);
                 if (entry.assistant.len > 0 or entry.provider_replay != null) {
                     try messages.append(alloc, .{ .role = .assistant, .content = entry.assistant, .provider_replay = entry.provider_replay });
                 }
             },
             .interrupted => |entry| {
-                try messages.append(alloc, .{ .role = .user, .content = resume_note orelse entry.user.text, .images = entry.user.images, .context_origin = .user_turn });
+                try messages.append(alloc, .{ .role = .user, .content = resume_note orelse entry.user.text, .images = entry.user.images, .context_origin = .user_turn, .effort_update = entry.execution.effort_update });
                 try appendExecutionMemoryChatMessages(alloc, messages, entry.execution);
                 if (entry.tool_call) |tool_call| {
                     const assistant_content = try formatInterruptedAssistantToolContent(alloc, entry);
@@ -4247,6 +4310,30 @@ test "SessionRuntime context snapshot preserves the active history exactly" {
     try std.testing.expectEqualStrings("one", context[0].assistant.user.text);
     try std.testing.expectEqualStrings("three", context[2].assistant.user.text);
     try std.testing.expectEqualStrings("five", context[4].assistant.user.text);
+}
+
+test "a committed compaction checkpoint finishes a pending /compact, and another entry leaves it pending" {
+    const alloc = std.testing.allocator;
+    var runtime: SessionRuntime = .{ .max_history_turns = 8 };
+    defer runtime.deinit(alloc);
+
+    try runtime.appendAssistantHistoryTurn(alloc, "first exact prompt", "first exact reply");
+    runtime.agent.compaction_requested = true;
+    try runtime.appendHistoryEntry(alloc, .{ .assistant = .{
+        .user = .{ .text = @constCast("second exact prompt") },
+        .assistant = @constCast("second exact reply"),
+    } });
+    try std.testing.expect(runtime.agent.compaction_requested);
+
+    // The checkpoint does what the pending `/compact` asked for, as
+    // `commitCompactedHistory` does, so the next turn does not compact again.
+    try runtime.appendHistoryEntry(alloc, .{ .compacted_summary = .{
+        .summary = @constCast("<context_handoff>\n# Objective\nContinue exact work.\n</context_handoff>"),
+        .removed_turn_count = 2,
+        .compaction_count = 1,
+    } });
+    try std.testing.expectEqual(@as(usize, 1), runtime.historyLen());
+    try std.testing.expect(!runtime.agent.compaction_requested);
 }
 
 test "accepted semantic checkpoint releases summarized model memory" {

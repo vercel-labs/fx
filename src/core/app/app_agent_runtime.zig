@@ -14,7 +14,11 @@ const code_highlight_languages = @import("../agent/presentation/code_highlight_l
 const app_callbacks = @import("app_callbacks.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const host = @import("../hosts/host.zig");
+const host_target = @import("../hosts/target.zig");
+const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
+const runtime_user_hooks = @import("../agent/runtime/user_hooks.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
+const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
@@ -24,6 +28,7 @@ const change_tracker = @import("../workspace/change_tracker.zig");
 const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const hooks = @import("../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
+const settings_catalog = @import("../config/settings_catalog.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const mcp_elicitation_interaction = @import("../mcp/elicitation_interaction.zig");
 const permission_gate = @import("../permissions/permission_gate.zig");
@@ -79,6 +84,111 @@ const PermissionGrant = types.PermissionGrant;
 const PermissionMode = types.PermissionMode;
 const ToolCall = types.ToolCall;
 const ToolPermissionDecision = types.ToolPermissionDecision;
+
+/// Holds a setting change for its ConfigChange hooks (R2.1, R4.2). True when the change must not apply now: its check
+/// waits, or the check could not start (a notice says so). False when no trusted hook would run for it: the caller
+/// applies the change now. A refusal arrives when the check finishes (`finishGatedSetting`). An App without a hook gate
+/// never asks. The gate copies the change, so its strings may go away once this returns.
+pub fn holdConfigChange(app: anytype, agent: anytype, change: app_hook_gate_runtime.SettingChange) !bool {
+    if (comptime !@hasField(@TypeOf(app.*), "hook_gate")) return false;
+    const lifecycle = Runtime(@TypeOf(app.*)).lifecycleContext(app, agent);
+    const session_id = app_session_runtime.Runtime(@TypeOf(app.*)).activeSessionId(agent);
+    const started = app.hook_gate.begin(lifecycle, .{ .setting = change }, @intFromPtr(agent), session_id) catch |err| {
+        switch (err) {
+            error.HookGateBusy => app_permission_runtime.Runtime(@TypeOf(app.*)).writeChangeNotice(app, "A hook check is still running. Press Esc twice to stop it."),
+            else => {
+                debug_trace.logf("hooks", "refused the setting change: its hook check could not start: {s}", .{@errorName(err)});
+                app_permission_runtime.Runtime(@TypeOf(app.*)).writeChangeNotice(app, "The setting change was refused: its hook check could not start.");
+            },
+        }
+        return true;
+    };
+    return started;
+}
+
+/// `holdConfigChange` for the screen agent, which the settings, statusline, sound, and history commands act on. The guard
+/// comes first, so an App without a hook gate never reaches `screenAgentOf`.
+pub fn holdScreenConfigChange(app: anytype, change: app_hook_gate_runtime.SettingChange) !bool {
+    if (comptime !@hasField(@TypeOf(app.*), "hook_gate")) return false;
+    return holdConfigChange(app, agents.screenAgentOf(app), change);
+}
+
+/// The text an on/off setting shows when it is `enabled`, and the text it had before it changed to `enabled`.
+pub fn onOffText(enabled: bool) []const u8 {
+    return if (enabled) "on" else "off";
+}
+
+pub fn previousOnOff(enabled: bool) []const u8 {
+    return if (enabled) "off" else "on";
+}
+
+/// The ConfigChange fields of an on/off setting turning to `enabled`. Its text is static, so the change borrows nothing.
+/// A caller that adds to it (a picker pick's effort or model) sets those fields itself.
+pub fn onOffSettingChange(setting: settings_catalog.SettingId, enabled: bool) app_hook_gate_runtime.SettingChange {
+    const text = onOffText(enabled);
+    return .{
+        .setting = setting,
+        .source = "settings",
+        .old_value = previousOnOff(enabled),
+        .new_value = text,
+        .value = text,
+    };
+}
+
+/// Holds an on/off change of a screen setting for its ConfigChange hooks (R2.1). True when it must not apply now. The
+/// settings menu, the typed settings commands, and the picker's speed all ask through this one shape.
+pub fn holdOnOffSetting(app: anytype, setting: settings_catalog.SettingId, enabled: bool) !bool {
+    return holdScreenConfigChange(app, onOffSettingChange(setting, enabled));
+}
+
+/// Shows the notices of a settings or model hook, each under the `hooks` topic with its tone. A
+/// notice that cannot be shown is traced; the change's decision stands either way.
+pub fn showHookNotices(app: anytype, notices: []const runtime_user_hooks.HookNotice, change: []const u8) void {
+    for (notices) |notice| {
+        app.writeDomainNotice(.{
+            .topic = "hooks",
+            .tone = switch (notice.tone) {
+                .neutral => .neutral,
+                .warning => .warning,
+            },
+            .body = notice.text,
+        }, true) catch |err| {
+            debug_trace.logf("hooks", "dropped {s} hook notice: tone={s} bytes={d}: {s}", .{ change, @tagName(notice.tone), notice.text.len, @errorName(err) });
+        };
+    }
+}
+
+/// Starts the PostModelSwitch check for a model change that already applied, on the hook gate (R2.1). Its notices show
+/// when the check ends, and its context waits for the session's next turn. The gate is idle here, because the model
+/// change either applied with no check pending or finished its own check first. An App without a hook gate never asks.
+pub fn announceModelSwitch(app: anytype, agent: anytype, old_model: []const u8, new_model: []const u8) void {
+    if (comptime !@hasField(@TypeOf(app.*), "hook_gate")) return;
+    const lifecycle = Runtime(@TypeOf(app.*)).lifecycleContext(app, agent);
+    const session_id = app_session_runtime.Runtime(@TypeOf(app.*)).activeSessionId(agent);
+    const change: app_hook_gate_runtime.Change = .{ .model_switched = .{ .from = old_model, .to = new_model } };
+    _ = app.hook_gate.begin(lifecycle, change, @intFromPtr(agent), session_id) catch |err| {
+        debug_trace.logf("hooks", "could not start the PostModelSwitch check: {s}", .{@errorName(err)});
+        return;
+    };
+}
+
+/// Whether a finished hook check still targets the screen agent (or an active card model-picker subagent) and its session.
+pub fn gatedTargetIsCurrent(app: anytype, taken: *const app_hook_gate_runtime.Taken) bool {
+    const App = @TypeOf(app.*);
+    const agent = switch (taken.change) {
+        .model => |change| if (change.picker != null and @hasField(App, "model_choice_target")) app.model_choice_target orelse agents.screenAgentOf(app) else agents.screenAgentOf(app),
+        .setting => |change| if (change.picked != null and @hasField(App, "model_choice_target")) app.model_choice_target orelse agents.screenAgentOf(app) else agents.screenAgentOf(app),
+        .permission_mode, .model_switched => agents.screenAgentOf(app),
+    };
+    return app_hook_gate_runtime.isCurrentTarget(taken, @intFromPtr(agent), app_session_runtime.Runtime(App).activeSessionId(agent));
+}
+
+/// The instruction filter state for a context gather on this agent: the lifecycle that the user's
+/// InstructionsLoaded hooks run with. An App without user hooks gets no filter.
+pub fn instructionFilterState(app: anytype, agent: anytype) runtime_user_hooks.InstructionFilterState {
+    if (comptime !@hasField(@TypeOf(app.*), "user_hooks")) return .{};
+    return .{ .lifecycle = Runtime(@TypeOf(app.*)).lifecycleContext(app, agent) };
+}
 
 pub fn Runtime(comptime App: type) type {
     return struct {
@@ -681,7 +791,7 @@ pub fn Runtime(comptime App: type) type {
             // A wait, or a status that names no agent, concerns every
             // subagent this agent runs, so its row names them as its host
             // lists them now: `waiting for reviewer, builder`.
-            if (try tool_presentation.subagentRoster(arena, call)) |roster| {
+            if (try tool_presentation.subagentRoster(call)) |roster| {
                 const subagent_host = ctx.subagent_host orelse return null;
                 return subagent_host.rosterNames(arena, roster == .working) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
@@ -1177,9 +1287,11 @@ pub fn Runtime(comptime App: type) type {
             if (!app.context_enabled) return;
 
             const workspace = turnWorkspace(app);
+            var instructions = instructionFilterState(app, agent);
             agent.context_snapshot = app.contextRegistry().gatherDefaultSnapshot(app.alloc, .{
                 .workspace_root = workspace.root,
                 .access_scope = workspace.access_scope,
+                .instruction_filter = instructions.filter(),
                 .context_limits = if (comptime @hasField(App, "context_limits")) app.context_limits else .{},
             }) catch |err| {
                 debug_trace.logf("context", "gather failed err={s}", .{@errorName(err)});
@@ -1432,9 +1544,27 @@ pub fn Runtime(comptime App: type) type {
                 .renewal_deps = &deps,
             };
             defer summary_model.deinit();
-            const result = agent_runtime.compactContext(arena, &deps, .{
+            var user_hooks = runtime_user_hooks.TurnHooks.init(lifecycleContext(app, agent), &deps, job.turn_id, null);
+            user_hooks.mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
+            const pre_compact = user_hooks.preCompact(arena, "manual");
+            if (pre_compact.blocked_notice) |notice| {
+                deps.pushHookNotice(.warning, notice) catch |err| {
+                    debug_trace.logf("hooks", "compaction block notice dropped: {s}", .{@errorName(err)});
+                };
+                // Settled as a compaction with nothing to do, the same as when the compactor finds nothing.
+                agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op });
+                return;
+            }
+            // Raw turns fx's own summary kept with reasoning this route binds
+            // go into a new summary with every other turn, however small, as
+            // the next turn would compact them.
+            const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, job.history);
+            // The summary works in the allocator under the arena, which
+            // frees as the summary goes (`compactor.compact`).
+            const result = agent_runtime.compactContext(arena, std.heap.c_allocator, &deps, .{
                 .operation_id = operation_id,
                 .activity_origin = .manual,
+                .instructions = pre_compact.instructions,
                 .compactor = .{
                     .history = job.history,
                     .append_messages = session_runtime.appendHistoryChatMessages,
@@ -1444,15 +1574,24 @@ pub fn Runtime(comptime App: type) type {
                     .cancel_flag = &agent.worker.worker_cancel_requested,
                     .trace_ctx = .{ .turn_id = job.turn_id },
                     .toolbox_menu = try agent.session.agent.compactionToolboxMenu(arena, job.history),
+                    .fold_every_turn = refold != null,
                 },
             }) catch |err| {
                 if (err == error.Cancelled and agent.worker.worker_cancel_requested.load(.seq_cst)) return;
                 return @as(anyerror!void, err);
             };
-            if (result == null) agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op });
+            if (result) |value| user_hooks.postCompact(arena, "manual", value.cut.turns, value.model_text.len);
+            if (result == null) {
+                // This `/compact` is the newest request and found nothing to
+                // compact, so it also answers an earlier `/compact` that
+                // waited for the next turn.
+                if (agent.session.agent.compaction_requested) debug_trace.logf("agent", "dropping the requested compaction: /compact found nothing to compact", .{});
+                agent.session.agent.compaction_requested = false;
+                agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op });
+            }
         }
 
-        fn lifecycleContext(app: *App, agent: *AppAgent) agent_runtime.LifecycleContext {
+        pub fn lifecycleContext(app: *App, agent: *AppAgent) agent_runtime.LifecycleContext {
             if (childRun(agent)) |run| return .{
                 .view = app.lifecycle_view,
                 .scope = .{
@@ -1462,6 +1601,8 @@ pub fn Runtime(comptime App: type) type {
                     .subagent_id = run.subagent_id,
                 },
                 .outcome_allocator = app.alloc,
+                .user_hooks = userHooks(app),
+                .trust_required = true,
             };
             return .{
                 .view = app.lifecycle_view,
@@ -1474,7 +1615,20 @@ pub fn Runtime(comptime App: type) type {
                         null,
                 },
                 .outcome_allocator = app.alloc,
+                .user_hooks = userHooks(app),
+                .trust_required = true,
             };
+        }
+
+        /// The app's hooks runtime, or null when this build or host has none.
+        fn userHooks(app: *App) ?*runtime_lifecycle.UserHooksRuntime {
+            if (comptime host_target.is_wasm) {
+                return null;
+            } else if (comptime @hasField(App, "user_hooks")) {
+                return if (app.user_hooks) |*rt| rt else null;
+            } else {
+                return null;
+            }
         }
 
         /// Binds a child's run to the child's own agent, started on first use,
@@ -3549,6 +3703,9 @@ test "manual compaction worker call commits a checkpoint without a continuation"
         .assistant = @constCast("second response"),
     } });
     for (job.history) |turn| try app.agent().session.appendHistoryEntry(alloc, turn);
+    // An earlier `/compact` on a model whose provider compacts asked the next
+    // turn to compact; this one, after a switch to this model, does it.
+    app.agent().session.agent.compaction_requested = true;
 
     const Worker = struct {
         returned: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -3558,7 +3715,12 @@ test "manual compaction worker call commits a checkpoint without a continuation"
             Runtime(FakeApp).processContextCompaction(target, target.agent(), task, 1, null) catch |err| {
                 self.failure = err;
             };
+            // A worker that returns without an event wakes the wait for one.
+            const runtime = &target.agent().worker;
+            runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+            defer runtime.worker_mutex.unlock(io_mod.getIo());
             self.returned.store(true, .release);
+            runtime.worker_cond.broadcast(io_mod.getIo());
         }
 
         fn commit(raw: *anyopaque, event: worker_runtime.ContextCompaction) !void {
@@ -3576,23 +3738,34 @@ test "manual compaction worker call commits a checkpoint without a continuation"
     var events: std.ArrayList(worker_runtime.WorkerEvent) = .empty;
     defer events.deinit(std.heap.c_allocator);
     defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
-    const deadline = io_mod.milliTimestamp() + 5_000;
-    while (events.items.len == 0) {
-        var batch = app.agent().worker.takeEvents();
-        defer batch.deinit(std.heap.c_allocator);
-        try events.appendSlice(std.heap.c_allocator, batch.items);
-        if (io_mod.milliTimestamp() >= deadline) return error.TestExpectedCompactionEvent;
-        if (events.items.len == 0) io_mod.sleep(std.time.ns_per_ms);
+    // The worker broadcasts its condition when it pushes an event
+    // (`pushOwnedEvent`) and when it returns without one.
+    {
+        const runtime = &app.agent().worker;
+        const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake } };
+        runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer runtime.worker_mutex.unlock(io_mod.getIo());
+        while (runtime.worker_events.items.len == 0 and !worker.returned.load(.acquire)) {
+            runtime.worker_cond.waitTimeout(io_mod.getIo(), &runtime.worker_mutex, timeout) catch return error.TestExpectedCompactionEvent;
+        }
     }
-    try std.testing.expect(events.items[0] == .context_compaction);
+    var batch = app.agent().worker.takeEvents();
+    defer batch.deinit(std.heap.c_allocator);
+    try events.appendSlice(std.heap.c_allocator, batch.items);
+    if (events.items.len == 0) if (worker.failure) |err| return err;
+    try std.testing.expect(events.items.len > 0 and events.items[0] == .context_compaction);
     try std.testing.expect(!worker.returned.load(.acquire));
     const pending_activity = app.agent().worker.compactionActivitySnapshot();
     try std.testing.expectEqual(compaction_activity.Stage.publication, pending_activity.operation.?.phase.running);
     try std.testing.expectEqual(@as(usize, 2), app.agent().session.historyLen());
+    try std.testing.expect(app.agent().session.agent.compaction_requested);
     app.agent().worker.resolveContextCompaction(std.heap.c_allocator, events.items[0].context_compaction, &app, Worker.commit);
     thread.join();
     joined = true;
     if (worker.failure) |err| return err;
+    // The committed compaction did what was asked: the next turn does not
+    // compact again.
+    try std.testing.expect(!app.agent().session.agent.compaction_requested);
     try std.testing.expectEqual(@as(usize, 2), app.agent().session.historyLen());
     var tail_events = app.agent().worker.takeEvents();
     defer tail_events.deinit(std.heap.c_allocator);
@@ -3627,6 +3800,166 @@ test "manual compaction worker call commits a checkpoint without a continuation"
     try std.testing.expect(std.mem.find(u8, model_text, "User 1:\nexact user request\n") != null);
     try std.testing.expect(std.mem.find(u8, model_text, "Continue after manual compaction") != null);
     try std.testing.expect(std.mem.find(u8, model_text, "second user request") == null);
+}
+
+test "a manual compaction summarizes the one turn fx's summary kept with reasoning the route binds" {
+    // Two small turns need no notes, so the summary may ask nothing; any
+    // request it sends gets a plain answer.
+    const Gateway = struct {
+        fn stream(_: ?*anyopaque, _: Allocator, request: agent_stream_provider.ModelRequest) !agent_stream_provider.Result {
+            try request.admission.admit();
+            request.delivery.markPossiblySent();
+            const response = "The kept turns, written out.";
+            request.events.emit(.{ .content_delta = response });
+            return .{ .completed = .{ .completion = .{ .content = response, .finish_reason = .stop } } };
+        }
+    };
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    app.agent_stream_provider = testAgentStreamProvider(Gateway.stream);
+
+    // On Gemini, an older fx's summary kept one small turn Claude 4.6
+    // signed. A compaction keeps the newest turns and compacts at least the
+    // oldest, so with one turn it finds nothing to compact: only the repair
+    // compacts it.
+    var job = worker_runtime.ContextCompactionTask{
+        .model = try alloc.dupe(u8, "google/gemini-3-pro"),
+        .api_key = try alloc.dupe(u8, "api-key"),
+        .credential_source = .ai_gateway_api_key,
+        .history = try alloc.alloc(types.HistoryTurn, 2),
+    };
+    defer worker_runtime.freeContextCompactionTask(alloc, job);
+    const signed: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "anthropic/claude-sonnet-4.6" }, .parts_json = "[]" };
+    job.history[0] = try types.dupeHistoryTurn(alloc, .{ .compacted_summary = .{ .summary = @constCast("fx-compactor-v1\n{\"earlier\":\"e\"}"), .removed_turn_count = 1, .compaction_count = 1, .kept_turns = 1 } });
+    job.history[1] = try types.dupeHistoryTurn(alloc, .{ .assistant = .{ .user = .{ .text = @constCast("kept request") }, .assistant = @constCast("kept reply"), .provider_replay = signed } });
+    for (job.history) |turn| try app.agent().session.appendHistoryEntry(alloc, turn);
+
+    const Worker = struct {
+        /// Set under the worker's mutex, as the events it pushes are.
+        returned: bool = false,
+        failure: ?anyerror = null,
+
+        fn run(self: *@This(), target: *FakeApp, task: worker_runtime.ContextCompactionTask) void {
+            Runtime(FakeApp).processContextCompaction(target, target.agent(), task, 1, null) catch |err| {
+                self.failure = err;
+            };
+            // A compaction with nothing to compact pushes no event: this
+            // wakes the wait for one.
+            const runtime = &target.agent().worker;
+            runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+            defer runtime.worker_mutex.unlock(io_mod.getIo());
+            self.returned = true;
+            runtime.worker_cond.broadcast(io_mod.getIo());
+        }
+
+        fn commit(raw: *anyopaque, event: worker_runtime.ContextCompaction) !void {
+            const target: *FakeApp = @ptrCast(@alignCast(raw));
+            try app_session_runtime.Runtime(FakeApp).commitContextCompaction(target, target.agent(), event.summary, event.active_prefix, event.retained_from);
+        }
+    };
+    var worker: Worker = .{};
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{ &worker, &app, job });
+    var joined = false;
+    defer if (!joined) {
+        app.agent().worker.requestShutdown();
+        thread.join();
+    };
+    var events: std.ArrayList(worker_runtime.WorkerEvent) = .empty;
+    defer events.deinit(std.heap.c_allocator);
+    defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+    // The worker broadcasts its condition when it pushes an event
+    // (`pushOwnedEvent`) and when it returns without one.
+    {
+        const runtime = &app.agent().worker;
+        const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake } };
+        runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer runtime.worker_mutex.unlock(io_mod.getIo());
+        while (runtime.worker_events.items.len == 0 and !worker.returned) {
+            runtime.worker_cond.waitTimeout(io_mod.getIo(), &runtime.worker_mutex, timeout) catch return error.TestExpectedCompactionEvent;
+        }
+    }
+    var batch = app.agent().worker.takeEvents();
+    defer batch.deinit(std.heap.c_allocator);
+    try events.appendSlice(std.heap.c_allocator, batch.items);
+    // Without the repair the window finds nothing to compact.
+    if (events.items.len == 0) if (worker.failure) |err| return err;
+    try std.testing.expect(events.items.len > 0 and events.items[0] == .context_compaction);
+    app.agent().worker.resolveContextCompaction(std.heap.c_allocator, events.items[0].context_compaction, &app, Worker.commit);
+    thread.join();
+    joined = true;
+    if (worker.failure) |err| return err;
+    // The kept turn goes into the new summary; no raw turn stays after it.
+    try std.testing.expectEqual(@as(usize, 1), events.items[0].context_compaction.summary.removed_turn_count);
+    try std.testing.expectEqual(@as(usize, 0), events.items[0].context_compaction.summary.kept_turns);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().session.historyLen());
+    app.agent().worker.finishProcessing();
+}
+
+test "a manual compaction that finds nothing to compact settles an earlier pending /compact and says so" {
+    const Gateway = struct {
+        requests: usize = 0,
+
+        fn stream(raw: ?*anyopaque, _: Allocator, _: agent_stream_provider.ModelRequest) !agent_stream_provider.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.requests += 1;
+            return error.UnexpectedRequest;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ try io_mod.dirRealpathAlloc(arena, tmp.dir, "."), "trace.log" });
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    var gateway = Gateway{};
+    var provider = testAgentStreamProvider(Gateway.stream);
+    provider.context = &gateway;
+    app.agent_stream_provider = provider;
+
+    // One short turn: a compaction keeps the newest turns, so it finds
+    // nothing to compact.
+    var job = worker_runtime.ContextCompactionTask{
+        .model = try alloc.dupe(u8, "google/gemini-3-pro"),
+        .api_key = try alloc.dupe(u8, "api-key"),
+        .credential_source = .ai_gateway_api_key,
+        .history = try alloc.alloc(types.HistoryTurn, 1),
+    };
+    defer worker_runtime.freeContextCompactionTask(alloc, job);
+    job.history[0] = try types.dupeHistoryTurn(alloc, .{ .assistant = .{
+        .user = .{ .text = @constCast("TURN 1 Short.") },
+        .assistant = @constCast("Turn 1 done."),
+    } });
+    try app.agent().session.appendHistoryEntry(alloc, job.history[0]);
+
+    // An earlier `/compact` on a model whose provider compacts asked the next
+    // turn to compact. This `/compact`, after a switch to a model without
+    // provider compaction, answers it, though it finds nothing to compact.
+    app.agent().session.agent.compaction_requested = true;
+    try Runtime(FakeApp).processContextCompaction(&app, app.agent(), job, 1, null);
+    try std.testing.expect(!app.agent().session.agent.compaction_requested);
+    try std.testing.expectEqual(compaction_activity.Outcome.no_op, app.agent().worker.compactionActivitySnapshot().operation.?.phase.terminal.outcome);
+
+    // With no request pending, nothing is dropped and nothing is traced.
+    try Runtime(FakeApp).processContextCompaction(&app, app.agent(), job, 1, null);
+    try std.testing.expect(!app.agent().session.agent.compaction_requested);
+    try std.testing.expectEqual(@as(usize, 0), gateway.requests);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().session.historyLen());
+    var events = app.agent().worker.takeEvents();
+    defer events.deinit(std.heap.c_allocator);
+    defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+    app.agent().worker.finishProcessing();
+
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", arena, .limited(1 << 16));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "[agent] dropping the requested compaction: /compact found nothing to compact\n"));
 }
 
 test "app agent runtime processes a cancelled queued prompt" {

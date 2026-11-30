@@ -2,6 +2,14 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, runFx } from "../evals/eval-helpers";
+import {
+  functionCallReply,
+  isPermissionReviewRequest,
+  pendingCallSteps,
+  SKIP_THOUGHT_STEP,
+  unsignedFunctionCallError,
+  unsignedFunctionCallResponse,
+} from "./gemini-review-fake";
 
 const TIMEOUT = 30_000;
 const MODEL = "gemini-4-hydrogen";
@@ -152,6 +160,7 @@ function createGeminiFixture(handler: FakeGeminiHandler) {
   const requests: RecordedRequest[] = [];
   const titleRequests: RecordedRequest[] = [];
   const allRequests: RecordedRequest[] = [];
+  const modelListRequests: RecordedRequest[] = [];
 
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -176,6 +185,10 @@ function createGeminiFixture(handler: FakeGeminiHandler) {
         body,
       };
       allRequests.push(recorded);
+      if (request.method === "GET" && url.pathname === "/v1beta/models") {
+        modelListRequests.push(recorded);
+        return Response.json(FAKE_MODEL_LIST);
+      }
       if (isTitleGenerationRequest(body)) {
         titleRequests.push(recorded);
         return textTurnResponse("Saved Gemini Session", { interactionId: `int_title_${titleRequests.length}` });
@@ -206,8 +219,16 @@ function createGeminiFixture(handler: FakeGeminiHandler) {
     FX_GATEWAY_CHAT_URL: undefined,
   };
 
-  return { root, home, fxHome, workspace, baseUrl, env, requests, titleRequests, allRequests };
+  return { root, home, fxHome, workspace, baseUrl, env, requests, titleRequests, allRequests, modelListRequests };
 }
+
+/** The live model list fx reads before it chats; kept out of `requests`. */
+const FAKE_MODEL_LIST = {
+  models: [
+    { name: "models/gemini-4-hydrogen", displayName: "Gemini 4 Hydrogen", supportedGenerationMethods: ["generateContent"], thinking: true },
+    { name: "models/gemini-3.8-flash", displayName: "Gemini 3.8 Flash", supportedGenerationMethods: ["generateContent"], thinking: true },
+  ],
+};
 
 function collectFilesRecursively(dir: string): string[] {
   const out: string[] = [];
@@ -223,6 +244,27 @@ function collectFilesRecursively(dir: string): string[] {
 }
 
 describe("Google provider (Gemini API key)", () => {
+  test("lists the live-only gemini-3.8-flash and asks it with no thinking level", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("Hello from 3.8 Flash!"));
+
+    const models = await runFx(
+      ["models", "--json"],
+      { cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "google" }, timeoutMs: TIMEOUT },
+    );
+    expect(models.code).toBe(0);
+    expect(JSON.parse(models.stdout).ids).toContain("gemini-3.8-flash");
+
+    const ask = await runFx(
+      ["ask", "--provider", "google", "--model", "gemini-3.8-flash", "--no-save", "Say hello"],
+      { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+    );
+    expect(ask.code).toBe(0);
+    expect(ask.stdout).toContain("Hello from 3.8 Flash!");
+    expect(f.requests).toHaveLength(1);
+    expect(f.requests[0]!.body.model).toBe("gemini-3.8-flash");
+    expect(f.requests[0]!.body.generation_config?.thinking_level).toBeUndefined();
+  }, TIMEOUT);
+
   test("streams text to stdout with required /v1beta/interactions headers and body shape", async () => {
     const f = createGeminiFixture(() => textTurnResponse("Hello from fake Gemini!"));
 
@@ -245,6 +287,13 @@ describe("Google provider (Gemini API key)", () => {
     expect(req.headers.get("dpop")).toBeNull();
     expect(req.headers.get("x-goog-user-project")).toBeNull();
     expect(req.headers.get("user-agent")?.startsWith("fx/")).toBe(true);
+
+    expect(f.modelListRequests.length).toBeGreaterThan(0);
+    for (const list of f.modelListRequests) {
+      expect(list.query).toBe("?pageSize=1000");
+      expect(list.headers.get("x-goog-api-key")).toBe(TEST_API_KEY);
+      expect(list.headers.get("authorization")).toBeNull();
+    }
 
     expect(req.body.model).toBe(MODEL);
     expect(req.body.store).toBe(false);
@@ -431,5 +480,58 @@ describe("Google provider (Gemini API key)", () => {
       expect(req.body?.generation_config?.thinking_level).not.toBe("minimal");
     }
     expect(f.requests[0]!.body.generation_config?.thinking_level).toBeUndefined();
+  }, TIMEOUT);
+
+  test("auto-mode safety review asks gemini-3.8-flash with the skip thought step before the pending call", async () => {
+    const unsignedCalls: string[] = [];
+    let turn = 0;
+    const f = createGeminiFixture((req) => {
+      const unsigned = unsignedFunctionCallError(req.body);
+      if (unsigned) {
+        unsignedCalls.push(unsigned);
+        return unsignedFunctionCallResponse(unsigned);
+      }
+      if (isPermissionReviewRequest(req.body)) {
+        return functionCallReply({
+          model: req.body.model,
+          id: "int_review_1",
+          callId: "call_decision_1",
+          name: "permission_decision",
+          args: { decision: "clear", rationale: "The user asked for this file." },
+        });
+      }
+      turn += 1;
+      if (turn === 1) {
+        return thoughtAndToolCallResponse({
+          interactionId: "int_review_turn_1",
+          thoughtSignature: "sig-review-turn",
+          thoughtSummary: "Writing proof.txt as asked.",
+          callId: "call_shell_1",
+          toolName: "shell",
+          args: { action: "run", command: "sh -c 'echo reviewed > proof.txt'" },
+        });
+      }
+      return textTurnResponse("The review cleared the command.", { interactionId: "int_review_turn_2" });
+    });
+
+    const result = await runFx(
+      ["ask", "--provider", "google", "--permission-mode", "auto", "--no-save", "Create proof.txt"],
+      { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+    );
+
+    expect(unsignedCalls).toEqual([]);
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("The review cleared the command.");
+    expect(readFileSync(join(f.workspace, "proof.txt"), "utf8").trim()).toBe("reviewed");
+
+    const reviews = f.requests.filter((req) => isPermissionReviewRequest(req.body));
+    expect(reviews).toHaveLength(1);
+    const review = reviews[0]!;
+    expect(review.path).toBe("/v1beta/interactions");
+    expect(review.headers.get("x-goog-api-key")).toBe(TEST_API_KEY);
+    expect(review.body.model).toBe("gemini-3.8-flash");
+    const { before, call } = pendingCallSteps(review.body);
+    expect(before).toEqual(SKIP_THOUGHT_STEP);
+    expect(call?.name).toBe("shell");
   }, TIMEOUT);
 });

@@ -638,10 +638,14 @@ test "two writes at once: one is written and the other kept" {
 
     var first: Racer = .{ .alloc = alloc, .paths = paths, .loaded = config.absent_fingerprint, .destination = testDestination() };
     var second: Racer = .{ .alloc = alloc, .paths = paths, .loaded = config.absent_fingerprint, .destination = testDestination() };
-    const a = try std.Thread.spawn(.{}, Racer.run, .{&first});
-    const b = try std.Thread.spawn(.{}, Racer.run, .{&second});
-    a.join();
-    b.join();
+    // Both racers join once when this block ends, so a failing assertion below
+    // cannot join one twice.
+    {
+        const a = try std.Thread.spawn(.{}, Racer.run, .{&first});
+        defer a.join();
+        const b = try std.Thread.spawn(.{}, Racer.run, .{&second});
+        defer b.join();
+    }
     try testing.expect((first.result == .written and second.result == .kept) or
         (first.result == .kept and second.result == .written));
 }
@@ -656,10 +660,14 @@ test "two writes at once for different projects: one is written and the other is
 
     var first: Racer = .{ .alloc = alloc, .paths = paths, .loaded = config.absent_fingerprint, .destination = testDestination() };
     var second: Racer = .{ .alloc = alloc, .paths = paths, .loaded = config.absent_fingerprint, .destination = otherProject() };
-    const a = try std.Thread.spawn(.{}, Racer.run, .{&first});
-    const b = try std.Thread.spawn(.{}, Racer.run, .{&second});
-    a.join();
-    b.join();
+    // Both racers join once when this block ends, so a failing assertion below
+    // cannot join one twice.
+    {
+        const a = try std.Thread.spawn(.{}, Racer.run, .{&first});
+        defer a.join();
+        const b = try std.Thread.spawn(.{}, Racer.run, .{&second});
+        defer b.join();
+    }
     try testing.expect((first.result == .written and second.result == .config_changed) or
         (first.result == .config_changed and second.result == .written));
 }

@@ -2583,7 +2583,7 @@ const ContinueSlotTest = struct {
             self.contents[index] = if (message.content.len == 0)
                 &.{}
             else
-                self.alloc.dupe(u8, message.content) catch return error.OutOfMemory;
+                try self.alloc.dupe(u8, message.content);
         }
         if (self.cancel_run) {
             self.owner.noteUserStop("child");

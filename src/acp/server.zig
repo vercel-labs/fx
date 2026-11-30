@@ -6,6 +6,9 @@ const acp_runner = @import("../core/cli/acp_runner.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
 const io_mod = @import("../core/shared/io.zig");
 const host_target = @import("../core/hosts/target.zig");
+const hooks_host = @import("../core/hooks_host/hooks_host.zig");
+const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
+const runtime_lifecycle = @import("../core/agent/runtime/lifecycle.zig");
 const sandbox_policy = if (host_target.is_wasm) struct {} else @import("../core/runner/runner.zig");
 const runtime_profile = @import("../core/hosts/runtime_profile.zig");
 
@@ -20,12 +23,15 @@ const prompt_handler = @import("prompt.zig");
 const prompt_test_controls = @import("prompt_test_controls.zig");
 const app_lifecycle = @import("../core/app/app_lifecycle.zig");
 const app_runtime_setup = @import("../core/app/app_runtime_setup.zig");
+const app_agent_runtime = @import("../core/app/app_agent_runtime.zig");
+const settings_catalog = @import("../core/config/settings_catalog.zig");
 const compactor = @import("../core/compactor/compactor.zig");
 const builtin_skills = @import("../builtins/skills.zig");
 const builtin_tools = @import("../builtins/tools.zig");
 const credentials = @import("../core/auth/credentials.zig");
 const secret = @import("../core/auth/secret.zig");
 const auth_runtime = @import("../core/auth/auth_runtime.zig");
+const command_auth = if (build_options.libfx) struct {} else @import("../core/auth/command_auth.zig");
 const model_provider = @import("../core/config/model_provider.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
@@ -344,6 +350,8 @@ const ActivePrompt = struct {
     reapable: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 };
 
+const UserHooksSlot = if (host_target.is_wasm) void else ?hooks_host.Runtime;
+
 pub const ServerState = struct {
     configured_providers: @import("../core/config/configured_provider.zig").Registry = .{},
     alloc: Allocator,
@@ -427,6 +435,10 @@ pub const ServerState = struct {
     web_search_runtime: web_search_runtime.Runtime = web_search_runtime.Runtime.init(.{}),
     lifecycle_runtime: hooks.Runtime = hooks.Runtime.init(std.heap.c_allocator),
     lifecycle_view: hooks.RuntimeView = hooks.RuntimeView.empty(),
+    /// The user's hooks runtime for this connection, or null when hooks are off or on Wasm.
+    user_hooks: UserHooksSlot = if (host_target.is_wasm) {} else null,
+    /// Set when the connection ends, so the sessions it closes report the reason exit.
+    ending: bool = false,
     host_tools: host_tool_runtime.Runtime = .{},
     host_instructions: []u8 = &.{},
     outbound_mutex: std.Io.Mutex = .init,
@@ -437,7 +449,17 @@ pub const ServerState = struct {
     legacy_url_mutex: std.Io.Mutex = .init,
     pending_legacy_urls: std.ArrayList(PendingLegacyUrl) = .empty,
 
+    /// The hooks runtime this connection owns, or null (also on Wasm, which runs none).
+    pub fn hooksRuntime(self: *ServerState) ?*runtime_lifecycle.UserHooksRuntime {
+        if (comptime host_target.is_wasm) {
+            return null;
+        } else {
+            return if (self.user_hooks) |*rt| rt else null;
+        }
+    }
+
     pub fn deinit(self: *ServerState) void {
+        self.ending = true;
         // Terminals end with this process. Ending them first also releases
         // an active prompt waiting on one.
         self.terminal_client.closeOwnedTerminals();
@@ -462,6 +484,7 @@ pub const ServerState = struct {
         // A host `session/load` replaced may still be stopping its servers;
         // they end before this process does.
         if (comptime !host_target.is_wasm) if (self.cfg.allowsAcpMcp()) mcp_host.waitRetired();
+        if (comptime !build_options.libfx) command_auth.shutdown();
         // Retention's maintenance, if one runs, ends with the server.
         if (comptime turn_capture.supported) turn_capture.finishMaintenance();
         // The prompts, subagents, and worker that could place a command have ended.
@@ -487,6 +510,9 @@ pub const ServerState = struct {
         self.web_fetch_runtime.deinit(self.alloc);
         self.web_search_runtime.deinit();
         self.lifecycle_runtime.deinit();
+        if (comptime !host_target.is_wasm) {
+            if (self.user_hooks) |*rt| rt.deinit();
+        }
         self.host_tools.deinit();
         if (self.host_instructions.len > 0) self.alloc.free(self.host_instructions);
         self.capability_resolver.deinit(self.alloc);
@@ -973,6 +999,11 @@ fn loadSandboxPolicyOnce(state: *ServerState) void {
 
 fn destroyActiveSession(state: *ServerState) void {
     const active = if (state.active_session) |*session| session else return;
+    // Every ACP session end comes here, including a session that a new one replaces. The user's
+    // SessionEnd hooks see it while its id is still alive.
+    if (comptime !host_target.is_wasm) {
+        if (state.hooksRuntime()) |rt| rt.endSession(active.session_id, if (state.ending) "exit" else "other");
+    }
     if (active.title_task) |task| {
         debug_trace.logf("session", "event=title_generation_dropped reason=session_release", .{});
         task.destroy();
@@ -1294,7 +1325,7 @@ fn shouldRespondToMessage(msg: *const jsonrpc.Message) bool {
     return !msg.isResponse() and msg.id != null;
 }
 
-fn handleClientResponse(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Message) void {
+pub fn handleClientResponse(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Message) void {
     const id = msg.id orelse return;
     const numeric_id: u64 = switch (id) {
         .integer => |value| if (value > 0) @intCast(value) else return,
@@ -3280,10 +3311,12 @@ fn takeTokenPassAnswer(state: *ServerState) void {
 /// Clients read a new session's model from the `session/new` reply, so it
 /// waits for the answer when nothing chose the model. Called once the
 /// request is checked, so a request that fails never waits, and once the
-/// session it replaces has ended its prompt.
-pub fn awaitTokenPassForNewSession(state: *ServerState) void {
+/// session it replaces has ended its prompt. A catalog with Token Pass marks
+/// answers for the team, so the catalog comes first.
+pub fn awaitTokenPassForNewSession(state: *ServerState) model_capabilities.ResolveError!void {
     if (comptime host_target.is_wasm) return;
     std.debug.assert(state.active_prompt == null);
+    try awaitFirstCatalogLoad(state);
     settleTokenPassAnswer(state, if (state.token_pass_start != null) .wait else .take);
 }
 
@@ -3472,7 +3505,7 @@ test "ACP's reader waits for an unanswered Token Pass check only in a new sessio
     // A model that the profile or a flag chose does not wait on the answer.
     const start = state.token_pass_start;
     state.token_pass_start = null;
-    awaitTokenPassForNewSession(state);
+    try awaitTokenPassForNewSession(state);
     try std.testing.expectEqual(@as(i64, 0), FakeAwakeClock.elapsedMs());
     state.token_pass_start = start;
 }
@@ -3488,7 +3521,7 @@ test "ACP session/new waits for an unanswered Token Pass check until the wait fr
     // The client lists its sessions first; on the fake clock this sleep
     // only moves the time on.
     io_mod.sleep(500 * std.time.ns_per_ms);
-    awaitTokenPassForNewSession(state);
+    try awaitTokenPassForNewSession(state);
 
     try std.testing.expectEqual(token_pass_check.first_prompt_wait_ms, FakeAwakeClock.elapsedMs());
     try std.testing.expect(fixture.check().lookup.task != null);
@@ -3509,7 +3542,7 @@ test "ACP session/new takes a Token Pass answer that arrived after initialize an
     startTokenPassCheck(state, state.alloc, .compiled_default);
 
     fixture.answer();
-    awaitTokenPassForNewSession(state);
+    try awaitTokenPassForNewSession(state);
 
     try std.testing.expectEqual(@as(i64, 0), FakeAwakeClock.elapsedMs());
     try std.testing.expectEqualStrings(token_pass.default_model, state.selected_model);
@@ -3532,7 +3565,7 @@ test "ACP session/new takes the catalog's Token Pass marks without waiting for t
         .{ .id = @constCast(token_pass.default_model), .model_type = @constCast("language"), .token_pass = true },
     };
     @import("../core/gateway/token_pass_team.zig").publishCatalog(&entries);
-    awaitTokenPassForNewSession(state);
+    try awaitTokenPassForNewSession(state);
 
     try std.testing.expectEqual(@as(i64, 0), FakeAwakeClock.elapsedMs());
     try std.testing.expect(fixture.check().lookup.task != null);
@@ -3656,7 +3689,7 @@ test "ACP session/new wakes as soon as the Token Pass answer arrives, not at its
 
     // The credits reply comes 3 ms into the new session's wait.
     FakeAwakeClock.deliverAt(3, &fixture.credits.released, fixture.lookupDone());
-    awaitTokenPassForNewSession(state);
+    try awaitTokenPassForNewSession(state);
 
     try std.testing.expectEqual(@as(i64, 3), FakeAwakeClock.elapsedMs());
     try std.testing.expectEqualStrings(token_pass.default_model, state.selected_model);
@@ -3689,7 +3722,7 @@ test "ACP session/new wakes on the Token Pass answer with the real clock" {
 
     const releaser = try std.Thread.spawn(.{}, HeldCredits.releaseOnceWaiting, .{ &fixture.credits, fixture.lookupSleepers(), 2 * token_pass_check.first_prompt_wait_ms });
     const started_ms = io_mod.awakeMilliTimestamp();
-    awaitTokenPassForNewSession(state);
+    try awaitTokenPassForNewSession(state);
     const waited_ms = io_mod.awakeMilliTimestamp() - started_ms;
     releaser.join();
 
@@ -3809,6 +3842,18 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
 
     state.workspace_root = startup.takeWorkspaceRoot();
     state.workspace_access = startup.takeWorkspaceAccess();
+
+    if (comptime !host_target.is_wasm) {
+        if (state.user_hooks) |*old| old.deinit();
+        state.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
+            .enabled = startup.experimental_hooks and !state.cfg.minimalKernel(),
+            .home = state.cfg.home_override orelse io_mod.homeDir(),
+            .workspace_root = state.workspace_root,
+        }) catch |err| blk: {
+            debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
+            break :blk null;
+        };
+    }
 
     if (state.cfg.model_override) |override| {
         state.selected_model = try alloc.dupe(u8, override);
@@ -3934,7 +3979,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             var loaded_skills = try app_runtime_setup.loadSkills(alloc, state.workspace_root, builtin_skills.root_policy);
             errdefer loaded_skills.deinit(alloc);
             skill_runtime.traceDiagnostics("acp_startup", loaded_skills.diagnostics);
-            try state.skills.replaceLoaded(alloc, loaded_skills.dir, loaded_skills.skills, loaded_skills.diagnostics);
+            try state.skills.replaceLoadedWithMods(alloc, loaded_skills.dir, loaded_skills.skills, loaded_skills.diagnostics, loaded_skills.mod_pins);
             loaded_skills = .{};
         }
     }
@@ -3945,10 +3990,16 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
                 .code = ErrorCode.invalid_request,
                 .message = "Selected provider is unavailable in this host",
             });
-        _ = try resolveSelectedModelCapabilities(state, startup_catalog);
-        // The catalog just loaded; its Token Pass marks can answer for the
-        // team when the credits check could not.
-        if (comptime !host_target.is_wasm) takeTokenPassAnswer(state);
+        // Nothing in the reply needs the catalog, so its first load runs
+        // while the client goes on (`awaitFirstCatalogLoad`).
+        state.capability_resolver.startLoad(state.alloc, startup_catalog, serverCatalogInput(state, null));
+        // The checks below read the start model, which the catalog's Token
+        // Pass marks can change, so a check that reads the catalog takes its
+        // first load and the answer first.
+        if (startupChecksReadCatalog(state)) {
+            _ = try resolveSelectedModelCapabilities(state, startup_catalog);
+            if (comptime !host_target.is_wasm) takeTokenPassAnswer(state);
+        }
     }
 
     if (state.cfg.effort_override) |raw| {
@@ -4011,23 +4062,53 @@ fn resolveSelectedModelCapabilities(
     return state.capability_resolver.resolveWithin(
         state.alloc,
         provider,
-        .{
-            .access = if (state.cfg.auth_mode == .host_managed)
-                .host_managed
-            else
-                credentials.catalogAccessForCredentialAndAccount(
-                    state.credential_source,
-                    state.api_key,
-                    state.gateway_team,
-                    state.account_id,
-                ),
-            .endpoint = state.cfg.gateway_models_path,
-            .cancel_flag = &cancel_flag,
-        },
+        serverCatalogInput(state, &cancel_flag),
         state.selected_model,
         state.cfg.provider_set.select(state.provider).fallbackModelCapabilities(state.selected_model),
         gateway_provider.catalog_connect_wait_ms,
     );
+}
+
+/// Whether `initialize`'s `--effort`, `--fast` or `ultrafast_mode` check
+/// reads the catalog: each does only for a value other than its default.
+fn startupChecksReadCatalog(state: *const ServerState) bool {
+    if (state.ultrafast_mode or (state.cfg.fast_override orelse false)) return true;
+    const raw = state.cfg.effort_override orelse return false;
+    const effort = types.ReasoningEffort.parse(raw) orelse return false;
+    return !effort.isDefault();
+}
+
+/// The catalog request for the server's own credential.
+fn serverCatalogInput(state: *const ServerState, cancel_flag: ?*std.atomic.Value(bool)) model_catalog.FetchInput {
+    return .{
+        .access = if (state.cfg.auth_mode == .host_managed)
+            .host_managed
+        else
+            credentials.catalogAccessForCredentialAndAccount(
+                state.credential_source,
+                state.api_key,
+                state.gateway_team,
+                state.account_id,
+            ),
+        .endpoint = state.cfg.gateway_models_path,
+        .cancel_flag = cancel_flag,
+    };
+}
+
+/// Takes the catalog's first load once it ends, or loads the catalog when
+/// none ran, for the server's own provider and credential, as `initialize`
+/// did before it stopped waiting. Bounded as
+/// `resolveSelectedModelCapabilities` says. Replies that list models wait on
+/// the same load through `refreshModelCatalogForOptions`. A libfx core loads
+/// no catalog at start.
+fn awaitFirstCatalogLoad(state: *ServerState) model_capabilities.ResolveError!void {
+    if (!state.initialized or state.cfg.minimalKernel()) return;
+    const provider = catalogProviderFor(state, state.provider) orelse return;
+    const input = serverCatalogInput(state, null);
+    // A catalog loaded for another provider or access, such as a saved
+    // chat's, does not answer for the server's own.
+    if (state.capability_resolver.holdsCatalogFor(provider, input.access)) return;
+    try state.capability_resolver.refreshWithin(state.alloc, provider, input, gateway_provider.catalog_connect_wait_ms);
 }
 
 /// Applies a host-supplied reasoning effort override to sessions created after
@@ -4042,9 +4123,10 @@ fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mess
     const bundle = state.cfg.provider_set.select(state.provider);
     const fallback = bundle.fallbackModelCapabilities(state.selected_model);
     var capabilities: model_capabilities.Capabilities = undefined;
-    if (state.cfg.minimalKernel() and state.capability_resolver.state == .idle) {
-        // libfx cores skip the startup catalog resolve; explicit effort and
-        // fast overrides are the creation-time consumers that need it.
+    if (state.capability_resolver.state == .idle) {
+        // `initialize` does not wait for the catalog's first load, and a
+        // libfx core starts none; explicit effort and fast overrides are the
+        // creation-time consumers that need it.
         const catalog_provider = catalogProviderFor(state, state.provider) orelse return true;
         capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
     } else {
@@ -4148,7 +4230,7 @@ fn applyFastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messag
     const bundle = state.cfg.provider_set.select(state.provider);
     const fallback = bundle.fallbackModelCapabilities(state.selected_model);
     var capabilities: model_capabilities.Capabilities = undefined;
-    if (state.cfg.minimalKernel() and state.capability_resolver.state == .idle) {
+    if (state.capability_resolver.state == .idle) {
         // Shares the effort override's one-shot catalog resolve: creation is
         // the only point that can reject before any turn runs.
         const catalog_provider = catalogProviderFor(state, state.provider) orelse return true;
@@ -4555,44 +4637,60 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 }
             }
         }
+        // A model change that a PreModelSwitch hook refuses leaves the session on its current model.
+        var model_arena = std.heap.ArenaAllocator.init(alloc);
+        defer model_arena.deinit();
+        const old_model = try model_arena.allocator().dupe(u8, session.model);
+        if (!std.mem.eql(u8, old_model, value)) {
+            const decision = modelSwitchDecision(state, model_arena.allocator(), alloc, session, old_model, value);
+            prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, decision.notices);
+            if (decision.refusal) |notice| {
+                return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = notice });
+            }
+        }
         // A subagent's turn reads the session's model route under this lock, from its own copy.
-        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
-        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
-        if (host_target.is_wasm) {
-            const next_model = alloc.dupe(u8, value) catch
+        const speeds_kept: anyerror!bool = blk: {
+            state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+            defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+            if (host_target.is_wasm) {
+                const next_model = alloc.dupe(u8, value) catch
+                    return state.writer.writeError(alloc, msg.id, .{
+                        .code = ErrorCode.internal_error,
+                        .message = "Failed to update session model",
+                    });
+                const previous_model = session.model;
+                session.model = next_model;
+                sessions.commitWasmSession(alloc, session) catch {
+                    session.model = previous_model;
+                    alloc.free(next_model);
+                    return state.writer.writeError(alloc, msg.id, .{
+                        .code = ErrorCode.internal_error,
+                        .message = "Failed to persist session model",
+                    });
+                };
+                alloc.free(previous_model);
+            } else commitActiveSessionModel(
+                alloc,
+                session,
+                value,
+            ) catch |err| {
                 return state.writer.writeError(alloc, msg.id, .{
-                    .code = ErrorCode.internal_error,
-                    .message = "Failed to update session model",
-                });
-            const previous_model = session.model;
-            session.model = next_model;
-            sessions.commitWasmSession(alloc, session) catch {
-                session.model = previous_model;
-                alloc.free(next_model);
-                return state.writer.writeError(alloc, msg.id, .{
-                    .code = ErrorCode.internal_error,
-                    .message = "Failed to persist session model",
+                    .code = if (err == error.InvalidDurableField)
+                        ErrorCode.invalid_params
+                    else
+                        ErrorCode.internal_error,
+                    .message = if (err == error.InvalidDurableField)
+                        "Invalid session model"
+                    else
+                        "Failed to persist session model",
                 });
             };
-            alloc.free(previous_model);
-        } else commitActiveSessionModel(
-            alloc,
-            session,
-            value,
-        ) catch |err| {
-            return state.writer.writeError(alloc, msg.id, .{
-                .code = if (err == error.InvalidDurableField)
-                    ErrorCode.invalid_params
-                else
-                    ErrorCode.internal_error,
-                .message = if (err == error.InvalidDurableField)
-                    "Invalid session model"
-                else
-                    "Failed to persist session model",
-            });
+            pointWebSearchAtSession(state);
+            break :blk dropUnsupportedSpeeds(state, alloc, msg, session);
         };
-        pointWebSearchAtSession(state);
-        if (!try dropUnsupportedSpeeds(state, alloc, msg, session)) return;
+        // The write succeeded: the model has changed, so the PostModelSwitch hooks hear of it.
+        if (!std.mem.eql(u8, old_model, value)) announceModelSwitch(state, alloc, session, old_model, value);
+        if (!try speeds_kept) return;
     } else if (std.mem.eql(u8, config_id, "provider")) {
         const parsed_provider = model_provider.parse(value) orelse
             return state.writer.writeError(alloc, msg.id, .{
@@ -4754,6 +4852,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 .code = ErrorCode.invalid_params,
                 .message = "Ultrafast mode must be true or false",
             });
+        if (!try speedChangeAllowed(state, alloc, msg, session, .ultrafast_mode, ultrafast)) return;
         state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
         defer state.subagent_authority_mutex.unlock(io_mod.getIo());
         if (!try applyActiveSessionUltrafast(state, alloc, msg, session, ultrafast)) return;
@@ -4767,6 +4866,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 .code = ErrorCode.invalid_params,
                 .message = "Fast mode must be true or false",
             });
+        if (!try speedChangeAllowed(state, alloc, msg, session, .fast_mode, fast)) return;
         state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
         defer state.subagent_authority_mutex.unlock(io_mod.getIo());
         if (!try applyActiveSessionFast(state, alloc, msg, session, fast)) return;
@@ -4791,6 +4891,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 .message = "Reasoning effort is not available for the active model",
             });
         }
+        if (!try effortChangeAllowed(state, alloc, msg, session, effort)) return;
         state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
         defer state.subagent_authority_mutex.unlock(io_mod.getIo());
         commitActiveSessionEffort(alloc, session, effort) catch {
@@ -4977,29 +5078,40 @@ fn applyActiveSessionUltrafast(
     ultrafast: bool,
 ) !bool {
     if (ultrafast) {
-        const bundle = state.cfg.provider_set.select(session.provider);
-        const capabilities = state.capability_resolver.available(
-            session.model,
-            bundle.fallbackModelCapabilities(session.model),
-        );
-        const rejection = try ultrafastOverrideRejection(alloc, session.provider, capabilities, session.model);
-        if (rejection) |message| {
-            defer alloc.free(message);
-            try state.writer.writeError(alloc, msg.id, .{
-                .code = ErrorCode.invalid_params,
-                .message = message,
-                .data = .{
-                    .code = "LIBFX_MODEL_UNSUPPORTED_ULTRAFAST",
-                    .model = session.model,
-                    .capability = "ultrafast",
-                },
-            });
-            return false;
-        }
+        if (!try requireUltrafastSupport(state, alloc, msg, session)) return false;
         // Fast and Ultrafast are exclusive, as in the CLI.
         if (session.fast_mode and !try storeSessionFast(state, alloc, msg, session, false)) return false;
     }
     return storeSessionUltrafast(state, alloc, msg, session, ultrafast);
+}
+
+/// Writes the model's error and returns false when the active model has no Ultrafast lane; true otherwise.
+fn requireUltrafastSupport(
+    state: *ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+    session: *ActiveSessionState,
+) !bool {
+    const bundle = state.cfg.provider_set.select(session.provider);
+    const capabilities = state.capability_resolver.available(
+        session.model,
+        bundle.fallbackModelCapabilities(session.model),
+    );
+    const rejection = try ultrafastOverrideRejection(alloc, session.provider, capabilities, session.model);
+    if (rejection) |message| {
+        defer alloc.free(message);
+        try state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_params,
+            .message = message,
+            .data = .{
+                .code = "LIBFX_MODEL_UNSUPPORTED_ULTRAFAST",
+                .model = session.model,
+                .capability = "ultrafast",
+            },
+        });
+        return false;
+    }
+    return true;
 }
 
 /// Saves the session's ultrafast preference without admission checks.
@@ -5036,23 +5148,32 @@ fn applyActiveSessionFast(
     fast: bool,
 ) !bool {
     if (fast) {
-        if (!activeSessionCapabilities(state, session).supports_fast_mode) {
-            const message = try alloc.print("Fast mode is not available for model \"{s}\"", .{session.model});
-            defer alloc.free(message);
-            try state.writer.writeError(alloc, msg.id, .{
-                .code = ErrorCode.invalid_params,
-                .message = message,
-                .data = .{
-                    .code = "LIBFX_MODEL_UNSUPPORTED_FAST",
-                    .model = session.model,
-                    .capability = "fast",
-                },
-            });
-            return false;
-        }
+        if (!try requireFastSupport(state, alloc, msg, session)) return false;
         if (session.ultrafast_mode and !try storeSessionUltrafast(state, alloc, msg, session, false)) return false;
     }
     return storeSessionFast(state, alloc, msg, session, fast);
+}
+
+/// Writes the model's error and returns false when the active model has no Fast lane; true otherwise.
+fn requireFastSupport(
+    state: *ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+    session: *ActiveSessionState,
+) !bool {
+    if (activeSessionCapabilities(state, session).supports_fast_mode) return true;
+    const message = try alloc.print("Fast mode is not available for model \"{s}\"", .{session.model});
+    defer alloc.free(message);
+    try state.writer.writeError(alloc, msg.id, .{
+        .code = ErrorCode.invalid_params,
+        .message = message,
+        .data = .{
+            .code = "LIBFX_MODEL_UNSUPPORTED_FAST",
+            .model = session.model,
+            .capability = "fast",
+        },
+    });
+    return false;
 }
 
 /// Saves the session's fast preference without admission checks.
@@ -5145,6 +5266,7 @@ fn dropUnsupportedSpeeds(
     msg: *jsonrpc.Message,
     session: *ActiveSessionState,
 ) !bool {
+    // The model switch's PreModelSwitch check already decided this change, so it asks no ConfigChange of its own.
     const kept = speedSupportedBy(
         .{ .fast = session.fast_mode, .ultrafast = session.ultrafast_mode },
         session.provider,
@@ -5179,6 +5301,28 @@ test "ACP ultrafast disable applies to volatile SDK sessions without a durable s
     try std.testing.expect(!active.ultrafast_mode);
     try std.testing.expect(state.configured_ultrafast_mode);
     try std.testing.expectEqual(@as(?bool, true), state.process_ultrafast_override);
+}
+
+test "ACP Fast and Ultrafast changes send the TUI's ConfigChange fields" {
+    const fast_on = speedHookFields(.fast_mode, true);
+    try std.testing.expectEqualStrings("settings", fast_on.source);
+    try std.testing.expectEqualStrings("fast_mode", fast_on.key);
+    try std.testing.expectEqualStrings("off", fast_on.old_value);
+    try std.testing.expectEqualStrings("on", fast_on.new_value);
+
+    const ultrafast_off = speedHookFields(.ultrafast_mode, false);
+    try std.testing.expectEqualStrings("settings", ultrafast_off.source);
+    try std.testing.expectEqualStrings("ultrafast_mode", ultrafast_off.key);
+    try std.testing.expectEqualStrings("on", ultrafast_off.old_value);
+    try std.testing.expectEqualStrings("off", ultrafast_off.new_value);
+}
+
+test "ACP effort changes send the TUI's ConfigChange fields" {
+    const fields = effortHookFields("auto", "high");
+    try std.testing.expectEqualStrings("effort", fields.source);
+    try std.testing.expectEqualStrings("effort", fields.key);
+    try std.testing.expectEqualStrings("auto", fields.old_value);
+    try std.testing.expectEqualStrings("high", fields.new_value);
 }
 
 fn commitActiveSessionUltrafast(
@@ -5239,6 +5383,204 @@ pub fn applySessionMode(registry: mode_registry.Registry, session: *ActiveSessio
     return mode;
 }
 
+/// The lifecycle for a setting or model change on `session`, built the way a turn builds its own.
+pub fn connectionLifecycle(state: *ServerState, session: *ActiveSessionState, alloc: Allocator) runtime_lifecycle.LifecycleContext {
+    return .{
+        .view = state.lifecycle_view,
+        .scope = .{
+            .kind = .acp,
+            .workspace_root = session.workspace_root,
+            .session_id = session.session_id,
+        },
+        .outcome_allocator = alloc,
+        .user_hooks = state.hooksRuntime(),
+        .trust_required = true,
+        .libfx = state.cfg.minimalKernel(),
+    };
+}
+
+/// What the PreModelSwitch hooks decided for a model change on this connection, with their notices.
+/// Both live in `arena`. Wasm runs no hooks.
+fn modelSwitchDecision(
+    state: *ServerState,
+    arena: Allocator,
+    alloc: Allocator,
+    session: *ActiveSessionState,
+    old_model: []const u8,
+    new_model: []const u8,
+) runtime_user_hooks.ChangeDecision {
+    if (comptime host_target.is_wasm) return .{};
+    return runtime_user_hooks.preModelSwitch(connectionLifecycle(state, session, alloc), arena, old_model, new_model);
+}
+
+/// Tells the PostModelSwitch hooks that a model change on this connection was made.
+fn announceModelSwitch(state: *ServerState, alloc: Allocator, session: *ActiveSessionState, old_model: []const u8, new_model: []const u8) void {
+    if (comptime host_target.is_wasm) return;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const notices = runtime_user_hooks.postModelSwitch(connectionLifecycle(state, session, alloc), arena_state.allocator(), old_model, new_model);
+    prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, notices);
+}
+
+/// What the ConfigChange hooks decided for a permission-mode change on this connection, with their
+/// notices. Both live in `arena`. Wasm runs no hooks.
+fn permissionModeDecision(
+    state: *ServerState,
+    arena: Allocator,
+    alloc: Allocator,
+    session: *ActiveSessionState,
+    old: types.PermissionMode,
+    new: types.PermissionMode,
+) runtime_user_hooks.ChangeDecision {
+    if (comptime host_target.is_wasm) return .{};
+    return runtime_user_hooks.configChange(
+        connectionLifecycle(state, session, alloc),
+        arena,
+        "permissions",
+        "permission_mode",
+        permissions.permissionModeLabel(old),
+        permissions.permissionModeLabel(new),
+    );
+}
+
+/// The ConfigChange fields of one setting change, as the hook receives them.
+const SettingHookFields = struct {
+    source: []const u8,
+    key: []const u8,
+    old_value: []const u8,
+    new_value: []const u8,
+};
+
+/// The ConfigChange fields of a Fast or Ultrafast change, the same ones the TUI sends: the
+/// `onOffSettingChange` of app_agent_runtime, with the setting's enum name as the key.
+fn speedHookFields(setting: settings_catalog.SettingId, enabled: bool) SettingHookFields {
+    const change = app_agent_runtime.onOffSettingChange(setting, enabled);
+    return .{
+        .source = change.source,
+        .key = @tagName(change.setting),
+        .old_value = change.old_value,
+        .new_value = change.new_value,
+    };
+}
+
+/// What the ConfigChange hooks decided for a setting change on this connection, with their notices.
+/// Both live in `arena`. Wasm runs no hooks.
+fn settingChangeDecision(
+    state: *ServerState,
+    arena: Allocator,
+    alloc: Allocator,
+    session: *ActiveSessionState,
+    fields: SettingHookFields,
+) runtime_user_hooks.ChangeDecision {
+    if (comptime host_target.is_wasm) return .{};
+    return runtime_user_hooks.configChange(
+        connectionLifecycle(state, session, alloc),
+        arena,
+        fields.source,
+        fields.key,
+        fields.old_value,
+        fields.new_value,
+    );
+}
+
+fn speedValue(session: *const ActiveSessionState, setting: settings_catalog.SettingId) bool {
+    return switch (setting) {
+        .fast_mode => session.fast_mode,
+        .ultrafast_mode => session.ultrafast_mode,
+        else => unreachable,
+    };
+}
+
+/// Asks the ConfigChange hooks before a Fast or Ultrafast change, as the TUI does. A value the
+/// session already has asks nothing. Turning a lane on first needs the model's support, as in the
+/// TUI. Writes the refusal and returns false when a hook refused the change, which then stays as it
+/// was. The hook runs outside the authority mutex, so a slow hook never holds it.
+fn speedChangeAllowed(
+    state: *ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+    session: *ActiveSessionState,
+    setting: settings_catalog.SettingId,
+    enabled: bool,
+) !bool {
+    const current = blk: {
+        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+        break :blk speedValue(session, setting);
+    };
+    if (enabled == current) return true;
+    if (enabled and !try speedSupported(state, alloc, msg, session, setting)) return false;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const decision = settingChangeDecision(state, arena_state.allocator(), alloc, session, speedHookFields(setting, enabled));
+    prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, decision.notices);
+    if (decision.refusal) |notice| {
+        try state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = notice });
+        return false;
+    }
+    return true;
+}
+
+/// Whether the active model can turn the lane on. Writes the model's error and returns false when not.
+fn speedSupported(
+    state: *ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+    session: *ActiveSessionState,
+    setting: settings_catalog.SettingId,
+) !bool {
+    return switch (setting) {
+        .fast_mode => requireFastSupport(state, alloc, msg, session),
+        .ultrafast_mode => requireUltrafastSupport(state, alloc, msg, session),
+        else => unreachable,
+    };
+}
+
+/// The ConfigChange fields of an effort change, the same ones the TUI sends: source "effort", the
+/// setting's enum name as the key, and the labels of the old and new effort.
+fn effortHookFields(old_label: []const u8, new_label: []const u8) SettingHookFields {
+    return .{
+        .source = settings_catalog.effort_change_source,
+        .key = @tagName(settings_catalog.SettingId.effort),
+        .old_value = old_label,
+        .new_value = new_label,
+    };
+}
+
+/// Asks the ConfigChange hooks before an effort change, as the TUI does. An effort with the same label
+/// as the session's asks nothing. The model's support check runs first, as in the TUI. Writes the
+/// refusal and returns false when a hook refused the change, which then stays as it was. Like
+/// speedChangeAllowed, the value is read under the authority mutex, and the hook runs outside it.
+fn effortChangeAllowed(
+    state: *ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+    session: *ActiveSessionState,
+    effort: types.ReasoningEffort,
+) !bool {
+    const current = blk: {
+        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+        break :blk session.effort;
+    };
+    if (std.mem.eql(u8, effort.label(), current.label())) return true;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const decision = settingChangeDecision(
+        state,
+        arena_state.allocator(),
+        alloc,
+        session,
+        effortHookFields(current.label(), effort.label()),
+    );
+    prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, decision.notices);
+    if (decision.refusal) |notice| {
+        try state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = notice });
+        return false;
+    }
+    return true;
+}
+
 /// Applies a client's mode choice to the active session and saves it as the
 /// profile's permission mode, like the CLI's /permissions. Writes an error
 /// and returns false for a mode the registry does not list.
@@ -5249,6 +5591,27 @@ fn selectSessionMode(
     session: *ActiveSessionState,
     id: []const u8,
 ) !bool {
+    // Naming the mode changes nothing, so an unknown or refused mode leaves the session as it was.
+    const spec = state.cfg.mode_registry.lookup(id) orelse {
+        try state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Unknown mode" });
+        return false;
+    };
+    // The hook runs outside the authority mutex, so a slow hook never holds it.
+    const current = blk: {
+        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+        break :blk session.permission_mode;
+    };
+    if (spec.permission_mode != current) {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const decision = permissionModeDecision(state, arena_state.allocator(), alloc, session, current, spec.permission_mode);
+        prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, decision.notices);
+        if (decision.refusal) |notice| {
+            try state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = notice });
+            return false;
+        }
+    }
     const applied = blk: {
         state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
         defer state.subagent_authority_mutex.unlock(io_mod.getIo());

@@ -28,13 +28,14 @@ pub const Text = enum {
     /// Any text.
     any,
     /// A Vercel team slug or project name: 1 to `max_resource_name_bytes`
-    /// bytes of ASCII letters, digits, `-`, `_`, and `.`.
+    /// bytes of ASCII letters, digits, `-`, `_`, and `.`, excluding `.` and `..`.
     resource_name,
 };
 
 pub const max_resource_name_bytes = 100;
-/// `Text.resource_name` as a JSON Schema pattern. `fitsText` checks the same characters.
-pub const resource_name_pattern = "^[A-Za-z0-9._-]+$";
+/// `Text.resource_name` as a JSON Schema pattern (no lookahead): ASCII
+/// resource characters, excluding `.` and `..`.
+pub const resource_name_pattern = "^(?:[.]*[A-Za-z0-9_-][A-Za-z0-9._-]*|[.]{3,})$";
 
 /// Whether `value` is text that a key with rule `rule` takes.
 pub fn fitsText(rule: Text, value: []const u8) bool {
@@ -42,6 +43,7 @@ pub fn fitsText(rule: Text, value: []const u8) bool {
         .any => return true,
         .resource_name => {
             if (value.len == 0 or value.len > max_resource_name_bytes) return false;
+            if (std.mem.eql(u8, value, ".") or std.mem.eql(u8, value, "..")) return false;
             for (value) |byte| switch (byte) {
                 'a'...'z', 'A'...'Z', '0'...'9', '-', '_', '.' => {},
                 else => return false,
@@ -132,8 +134,9 @@ const status_line_child_descriptions = [_][]const u8{
     "Show the session title in the footer",
     "Show the workspace path and Git branch in the footer",
 };
-const experimental_children = [_][]const u8{ "sandbox_execution", "workspace_capture" };
+const experimental_children = [_][]const u8{ "hooks", "sandbox_execution", "workspace_capture" };
 const experimental_child_descriptions = [_][]const u8{
+    "Run hooks from hook files; fx runs only hooks you trust",
     "Run shell commands in a Vercel Sandbox as rules in ~/.fx/sandbox/config.json say",
     "Record the repository's state at each turn's start and end in the session, for evals",
 };
@@ -152,7 +155,7 @@ pub const keys = [_]Key{
     .{ .name = "credential_source", .where = .profile, .kind = .string, .values = &.{ "vercel_oidc_token", "ai_gateway_api_key", "fx_login", "stored_key", "chatgpt_subscription", "grok_subscription", "gemini_api_key", "google_subscription" }, .description = "The saved credential fx uses; fx login sets it" },
     .{ .name = "disabledMcpjsonServers", .where = .profile, .kind = .strings, .workspace_only = true, .description = "Project MCP servers rejected in this workspace; manage them with fx mcp approve and reject" },
     .{ .name = "effort", .where = .profile, .kind = .string_or_null, .description = "Reasoning effort: auto or a name the model supports; null means auto" },
-    .{ .name = "enableAllProjectMcpServers", .where = .profile, .kind = .boolean, .workspace_only = true, .description = "Approve every server in this workspace's .mcp.json; manage it with fx mcp approve and reject" },
+    .{ .name = "enableAllProjectMcpServers", .where = .profile, .kind = .boolean, .workspace_only = true, .description = "Approve every server in this workspace's .mcp.json, also ones added later; set it with /trust, and keep one server off with fx mcp reject" },
     .{ .name = "enabledMcpjsonServers", .where = .profile, .kind = .strings, .workspace_only = true, .description = "Project MCP servers approved in this workspace; manage them with fx mcp approve and reject" },
     .{ .name = "experimental", .where = .profile, .kind = .switches, .children = &experimental_children, .child_descriptions = &experimental_child_descriptions, .description = "Unfinished features, off by default" },
     .{ .name = "fast_mode", .where = .profile, .kind = .boolean, .description = "Use faster inference when the model supports it" },
@@ -338,6 +341,7 @@ test "project files ignore profile keys but not project-safe or retired ones" {
     try std.testing.expect(ignoredInProject("model"));
     try std.testing.expect(ignoredInProject("workspaces"));
     try std.testing.expect(ignoredInProject("enabledMcpjsonServers"));
+    try std.testing.expect(ignoredInProject("experimental"));
     try std.testing.expect(ignoredInProject("shortcuts"));
     try std.testing.expect(!ignoredInProject("max_agent_steps"));
     try std.testing.expect(!ignoredInProject("provider_order"));
@@ -466,9 +470,13 @@ test "a resource name is 1 to 100 bytes of letters, digits, dash, underscore, an
     try std.testing.expect(fitsText(.resource_name, &longest));
     const too_long = @as([101]u8, @splat('a'));
     try std.testing.expect(!fitsText(.resource_name, &too_long));
-    for ([_][]const u8{ "", "a b", "a/b", "a;b", "a$b", "../x", "caf\u{e9}", "a\n" }) |bad| {
+    for ([_][]const u8{ "", ".", "..", "a b", "a/b", "a;b", "a$b", "../x", "caf\u{e9}", "a\n" }) |bad| {
         try std.testing.expect(!fitsText(.resource_name, bad));
     }
+    for ([_][]const u8{ "a.b", ".a", "..." }) |good| {
+        try std.testing.expect(fitsText(.resource_name, good));
+    }
+    try std.testing.expectEqualStrings("^(?:[.]*[A-Za-z0-9_-][A-Za-z0-9._-]*|[.]{3,})$", resource_name_pattern);
     try std.testing.expect(fitsText(.any, ""));
     try std.testing.expect(fitsText(.any, "anything at all"));
 }
