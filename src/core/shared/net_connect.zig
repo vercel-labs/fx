@@ -190,7 +190,20 @@ fn socketError(fd: posix.fd_t) net.IpAddress.ConnectError!void {
         else => |err| return unexpected(err),
     }
     if (value == 0) return;
-    return connectError(@fromBackingInt(@intCast(value)));
+    return socketErrorFromCode(value);
+}
+
+fn socketErrorFromCode(code: c_int) net.IpAddress.ConnectError!void {
+    const err = errnoFromCode(code) orelse return error.Unexpected;
+    return connectError(err);
+}
+
+/// The errno for a socket error code, or null when the code does not fit the
+/// errno type. A socket error is an errno, so only a bad value gets here.
+fn errnoFromCode(code: c_int) ?posix.E {
+    const Backing = @typeInfo(posix.E).@"enum".tag_type;
+    const backing = std.math.cast(Backing, code) orelse return null;
+    return @fromBackingInt(backing);
 }
 
 /// The errors std's `posixConnect` reports for a failed connect. EPERM, which
@@ -435,6 +448,12 @@ test "a connect errno that std has no name for is kept for os_errors" {
     unexpected_errno = 0;
     try testing.expectEqual(error.Unexpected, connectError(.HOSTDOWN));
     try testing.expectEqual(@as(u16, @backingInt(posix.E.HOSTDOWN)), unexpected_errno);
+}
+
+test "a connect socket error outside the errno range is Unexpected" {
+    try testing.expectError(error.Unexpected, socketErrorFromCode(70000));
+    try testing.expectError(error.Unexpected, socketErrorFromCode(-1));
+    try testing.expectError(error.ConnectionRefused, socketErrorFromCode(@as(c_int, @backingInt(posix.E.CONNREFUSED))));
 }
 
 test "a connect that SIGIO interrupts while it waits still connects" {
