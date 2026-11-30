@@ -2683,58 +2683,227 @@ describe("acp: model-independent", () => {
   test(
     "ACP session/new after opening another provider's saved chat takes AI Gateway's catalog and its Token Pass marks",
     async () => {
+      // AI Gateway marks a team's Token Pass models only for a request with
+      // its key. The saved chats are on `local`, which takes no key, and on
+      // `remote`, which takes its own.
+      const outcomes: Array<Record<string, unknown>> = [];
+      for (const savedOn of ["local", "remote"]) {
+        const fixture = createConfiguredProviderFixture();
+        let releaseCatalog = () => {};
+        const catalogReleased = new Promise<void>((resolve) => { releaseCatalog = resolve; });
+        let releaseCredits = () => {};
+        const creditsReleased = new Promise<void>((resolve) => { releaseCredits = resolve; });
+        const catalogAuths: Array<string | null> = [];
+        const gateway = startDynamicFakeGateway(_raw => finalText("ACP_GATEWAY_AFTER_SAVED_CHAT_OK"), {
+          models: (req) => {
+            const auth = req.headers.get("authorization");
+            catalogAuths.push(auth);
+            return catalogReleased.then(() => tokenPassCatalog(auth === "Bearer fake-acp-file-key"));
+          },
+          usage: (url) => url.pathname === "/coding-agent/v1/credits"
+            ? creditsReleased.then(() => Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } }))
+            : null,
+        });
+        const env = {
+          ...fixture.env,
+          AI_GATEWAY_API_KEY: "fake-acp-file-key",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        };
+        try {
+          // A chat saved on the configured provider.
+          fixture.settings.provider = savedOn;
+          fixture.save();
+          client = await AcpClient.create({ cwd: fixture.workspace, env });
+          await client.request("initialize", { protocolVersion: 1 }, 1);
+          const saved = await client.request("session/new", { mcpServers: [] }, 2) as any;
+          const sessionId = saved.result.sessionId as string;
+          sendPrompt(client, 3, "Save this chat.");
+          expect((await readResponse(client, 3)).result.stopReason).toBe("end_turn");
+          await client.close();
+          client = undefined;
+
+          // fx now starts on AI Gateway, whose catalog is held, and the client
+          // opens the saved chat first.
+          fixture.settings.provider = "gateway";
+          fixture.save();
+          catalogAuths.length = 0;
+          const providerRequestsBefore = fixture.requests.length;
+          client = await AcpClient.create({ cwd: fixture.workspace, env });
+          await client.request("initialize", { protocolVersion: 1 }, 1, 1_000);
+          const loaded = await client.request("session/load", { sessionId, cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+          releaseCatalog();
+          const sentAt = Date.now();
+          const created = await client.request("session/new", { mcpServers: [] }, 3) as any;
+          outcomes.push({
+            savedOn,
+            loadError: loaded.error?.message ?? null,
+            // AI Gateway's catalog answers for the team, so the credits
+            // check, still held, holds nothing; waiting for it takes 2 s.
+            waitedForCredits: Date.now() - sentAt >= 1_000,
+            model: created.result.configOptions.find((option: any) => option.id === "model").currentValue,
+            catalogAuths: [...new Set(catalogAuths)],
+            gatewayKeyToProvider: fixture.requests.slice(providerRequestsBefore).some((request) => request.authorization?.includes("fake-acp-file-key") ?? false),
+            stderr: client.stderr,
+          });
+        } finally {
+          releaseCatalog();
+          releaseCredits();
+          await client?.close();
+          client = undefined;
+          gateway.stop();
+          fixture.close();
+        }
+      }
+      expect(outcomes).toEqual(["local", "remote"].map((savedOn) => ({
+        savedOn,
+        loadError: null,
+        waitedForCredits: false,
+        model: "deepseek/deepseek-v4.1-flash",
+        catalogAuths: ["Bearer fake-acp-file-key"],
+        gatewayKeyToProvider: false,
+        stderr: "",
+      })));
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP session/new after a session switches to another provider asks AI Gateway's catalog with AI Gateway's key",
+    async () => {
       const fixture = createConfiguredProviderFixture();
-      let releaseCatalog = () => {};
-      const catalogReleased = new Promise<void>((resolve) => { releaseCatalog = resolve; });
       let releaseCredits = () => {};
       const creditsReleased = new Promise<void>((resolve) => { releaseCredits = resolve; });
-      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_GATEWAY_AFTER_SAVED_CHAT_OK"), {
-        models: () => catalogReleased.then(() => tokenPassCatalog(true)),
+      const catalogAuths: Array<string | null> = [];
+      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_GATEWAY_AFTER_SWITCH_OK"), {
+        models: (req) => {
+          const auth = req.headers.get("authorization");
+          catalogAuths.push(auth);
+          return tokenPassCatalog(auth === "Bearer fake-acp-file-key");
+        },
         usage: (url) => url.pathname === "/coding-agent/v1/credits"
           ? creditsReleased.then(() => Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } }))
           : null,
       });
-      const env = {
-        ...fixture.env,
-        AI_GATEWAY_API_KEY: "fake-acp-file-key",
-        FX_GATEWAY_BASE_URL: gateway.baseUrl,
-        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-      };
       try {
-        // A chat saved on the configured provider.
-        client = await AcpClient.create({ cwd: fixture.workspace, env });
-        await client.request("initialize", { protocolVersion: 1 }, 1);
-        const saved = await client.request("session/new", { mcpServers: [] }, 2) as any;
-        const sessionId = saved.result.sessionId as string;
-        sendPrompt(client, 3, "Save this chat.");
-        expect((await readResponse(client, 3)).result.stopReason).toBe("end_turn");
-        await client.close();
-        client = undefined;
-
-        // fx now starts on AI Gateway, whose catalog is held, and the client
-        // opens the saved chat first.
         fixture.settings.provider = "gateway";
         fixture.save();
-        client = await AcpClient.create({ cwd: fixture.workspace, env });
-        await client.request("initialize", { protocolVersion: 1 }, 1, 1_000);
-        const loaded = await client.request("session/load", { sessionId, cwd: fixture.workspace, mcpServers: [] }, 2) as any;
-        expect(loaded.error).toBeUndefined();
-        releaseCatalog();
+        client = await AcpClient.create({
+          cwd: fixture.workspace,
+          env: { ...fixture.env, AI_GATEWAY_API_KEY: "fake-acp-file-key", FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl },
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const first = await client.request("session/new", { mcpServers: [] }, 2) as any;
+        const switched = await client.request("session/set_config_option", { sessionId: first.result.sessionId, configId: "provider", value: "remote" }, 3) as any;
         const sentAt = Date.now();
-        const created = await client.request("session/new", { mcpServers: [] }, 3) as any;
-        const model = created.result.configOptions.find((option: any) => option.id === "model");
-        // AI Gateway's catalog answers for the team, so the credits check,
-        // still held, holds nothing; waiting for it would take 2 s.
-        expect(Date.now() - sentAt).toBeLessThan(1_000);
-        expect(model.currentValue).toBe("deepseek/deepseek-v4.1-flash");
-        expect(client.stderr).toBe("");
+        const second = await client.request("session/new", { mcpServers: [] }, 4) as any;
+        const model = (reply: any) => reply.result.configOptions.find((option: any) => option.id === "model").currentValue;
+        expect({
+          first: model(first),
+          switchError: switched.error?.message ?? null,
+          second: model(second),
+          waitedForCredits: Date.now() - sentAt >= 1_000,
+          // The switch's own catalog is `remote`'s; AI Gateway's is asked
+          // for with its key alone, never `remote`'s or none.
+          catalogAuths: [...new Set(catalogAuths)],
+          gatewayKeyToProvider: fixture.requests.some((request) => request.authorization?.includes("fake-acp-file-key") ?? false),
+          stderr: client.stderr,
+        }).toEqual({
+          first: "deepseek/deepseek-v4.1-flash",
+          switchError: null,
+          second: "deepseek/deepseek-v4.1-flash",
+          waitedForCredits: false,
+          catalogAuths: ["Bearer fake-acp-file-key"],
+          gatewayKeyToProvider: false,
+          stderr: "",
+        });
       } finally {
-        releaseCatalog();
         releaseCredits();
         await client?.close();
         client = undefined;
         gateway.stop();
         fixture.close();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP initialize rejects ultrafast_mode on another provider without loading that provider's catalog",
+    async () => {
+      const fixture = createConfiguredProviderFixture();
+      Object.assign(fixture.settings.providers.local, { fetch_models: true });
+      Object.assign(fixture.settings, { ultrafast_mode: true });
+      fixture.save();
+      try {
+        client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+        const initialized = await client.request("initialize", { protocolVersion: 1 }, 1) as any;
+        expect({
+          error: initialized.error?.message ?? null,
+          modelListRequests: fixture.requests.filter((request) => request.path === "/v1/models").length,
+          stderr: client.stderr,
+        }).toEqual({
+          error: "Ultrafast mode is unavailable for the selected provider",
+          modelListRequests: 0,
+          stderr: "",
+        });
+      } finally {
+        await client?.close();
+        client = undefined;
+        fixture.close();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP initialize sent again with another credential checks --effort against that credential's catalog",
+    async () => {
+      // AI Gateway lists high effort for the model only to the OIDC token.
+      const root = createIsolatedRoot("fx-acp-effort-credential-retry-");
+      const settingsPath = join(root.home, ".fx", "settings.json");
+      const catalogAuths: Array<string | null> = [];
+      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_EFFORT_CREDENTIAL_RETRY_OK"), {
+        models: (req) => {
+          const auth = req.headers.get("authorization");
+          catalogAuths.push(auth);
+          return [{
+            id: FAKE_GATEWAY_MODEL,
+            type: "language",
+            tags: ["tool-use"],
+            reasoning_options: [{ type: "effort", values: auth === "Bearer fake-acp-oidc-token" ? ["low", "high"] : ["low"] }],
+          }];
+        },
+      });
+      try {
+        writeFileSync(settingsPath, JSON.stringify({ credential_source: "ai_gateway_api_key" }), { mode: 0o600 });
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), VERCEL_OIDC_TOKEN: "fake-acp-oidc-token" },
+          args: ["acp", "--effort", "high"],
+        });
+        const rejected = await client.request("initialize", { protocolVersion: 1 }, 1) as any;
+        writeFileSync(settingsPath, JSON.stringify({ credential_source: "vercel_oidc_token" }), { mode: 0o600 });
+        const retried = await client.request("initialize", { protocolVersion: 1 }, 2) as any;
+        const created = retried.error ? null : await client.request("session/new", { mcpServers: [] }, 3) as any;
+        expect({
+          rejected: rejected.error?.message ?? null,
+          retried: retried.error?.message ?? null,
+          effort: created?.result.configOptions.find((option: any) => option.id === "effort").currentValue ?? null,
+          catalogAuths,
+          stderr: client.stderr,
+        }).toEqual({
+          rejected: `Reasoning effort "high" is not available for model "${FAKE_GATEWAY_MODEL}" (available: low)`,
+          retried: null,
+          effort: "high",
+          catalogAuths: ["Bearer fake-acp-file-key", "Bearer fake-acp-oidc-token"],
+          stderr: "",
+        });
+      } finally {
+        await client?.close();
+        client = undefined;
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
       }
     },
     TIMEOUT,
