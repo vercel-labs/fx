@@ -4041,6 +4041,57 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "/launch lists agent profiles under FX_HOME and creates none under HOME",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-home-agents-")));
+      workDirs.push(root);
+      const home = join(root, "hq");
+      const fxHome = join(root, "fx-profile");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const profileDir = join(fxHome, "agents", "fxhome-reviewer");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(profileDir, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(profileDir, "profile.json"), JSON.stringify({ description: "Reviews under FX_HOME" }));
+      writeFileSync(stderrPath, "");
+      gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("UNUSED"));
+
+      session = await TmuxSession.create({
+        cwd: workspace,
+        stderrPath,
+        env: {
+          HOME: home,
+          FX_HOME: fxHome,
+          AI_GATEWAY_API_KEY: "fxhome-agents-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_PROVIDER: "gateway",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_AUTO_UPGRADE: "0",
+          FX_PERMISSION_MODE: "auto",
+        },
+        width: 120,
+        height: 32,
+      });
+      const s = session;
+      await s.waitForComposer(10_000);
+      await s.sendLiteralText("/launch ");
+      await s.waitForText("fxhome-reviewer", 5_000);
+      await clearRenameComposer(s);
+      await s.sendText("/quit");
+      expect(await s.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+
+      expect(existsSync(join(home, ".fx", "agents"))).toBe(false);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "with a model chosen by flag, env, settings, or launch profile, the first TUI prompt does not wait for a slow credits check",
     async () => {
       for (const mode of ["cli_flag", "env", "settings", "profile", "default"] as const) {
