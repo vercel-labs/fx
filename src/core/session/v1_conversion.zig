@@ -266,13 +266,20 @@ pub fn strayChildren(alloc: Allocator, home: []const u8, stop: anytype, complete
             complete.* = false;
             break;
         }
-        if ((kindOf(&store, alloc, id) catch continue) != .child) continue;
+        const member_kind = kindOf(&store, alloc, id) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        if (member_kind != .child) continue;
         const parent = parentOf(&store, alloc, id) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => continue,
         };
         errdefer if (parent) |value| alloc.free(value);
-        const parent_kind: ?Kind = if (parent) |value| kindOf(&store, alloc, value) catch null else .absent;
+        const parent_kind: ?Kind = if (parent) |value| kindOf(&store, alloc, value) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => null,
+        } else .absent;
         if (parent_kind == .root) {
             if (parent) |value| alloc.free(value);
             continue;
@@ -1591,4 +1598,134 @@ test "FXC-2254: kindOf, parentOf, and isConversationMetadata return OutOfMemory 
         ),
     );
     try std.testing.expect(meta_failing.has_induced_failure);
+}
+
+/// Fails only the allocation at `target`, so a later allocation cannot hide
+/// which call site swallowed the failure.
+const SingleFailAt = struct {
+    backing: Allocator,
+    target: usize,
+    calls: usize = 0,
+    induced: bool = false,
+
+    fn allocator(self: *@This()) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = allocFn, .resize = resizeFn, .remap = remapFn, .free = freeFn } };
+    }
+    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const idx = self.calls;
+        self.calls += 1;
+        if (idx == self.target) {
+            self.induced = true;
+            return null;
+        }
+        return self.backing.rawAlloc(len, alignment, ret_addr);
+    }
+    fn resizeFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        return self.backing.rawResize(mem, alignment, new_len, ret_addr);
+    }
+    fn remapFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        return self.backing.rawRemap(mem, alignment, new_len, ret_addr);
+    }
+    fn freeFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.backing.rawFree(mem, alignment, ret_addr);
+    }
+};
+
+test "FXC-2254: strayChildren returns OutOfMemory when child kindOf fails with OOM" {
+    const alloc = testing_allocator.no_resize;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/sessions/v1straykind1");
+    {
+        var file = try tmp.dir.createFile(io, ".fx/sessions/v1straykind1/session.json", .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, "{\"subagent_child\":true,\"pad\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}");
+    }
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var saw_oom = false;
+    var target: usize = 0;
+    while (target < 128) : (target += 1) {
+        var fail_at = SingleFailAt{ .backing = alloc, .target = target };
+        var complete = false;
+        const res = strayChildren(fail_at.allocator(), home, null, &complete);
+        if (!fail_at.induced) {
+            const strays = try res;
+            defer {
+                for (strays) |stray| stray.deinit(fail_at.allocator());
+                fail_at.allocator().free(strays);
+            }
+            try std.testing.expectEqual(@as(usize, 1), strays.len);
+            try std.testing.expect(complete);
+            break;
+        }
+        if (res) |strays| {
+            for (strays) |stray| stray.deinit(fail_at.allocator());
+            fail_at.allocator().free(strays);
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+        }
+    }
+    try std.testing.expect(saw_oom);
+}
+
+test "FXC-2254: strayChildren returns OutOfMemory when parent kindOf fails with OOM" {
+    const alloc = testing_allocator.no_resize;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/sessions/v1straychild2/subagent");
+    try tmp.dir.createDirPath(io, ".fx/sessions/v1strayparent2");
+    {
+        var file = try tmp.dir.createFile(io, ".fx/sessions/v1straychild2/session.json", .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, "{\"subagent_child\":true}");
+    }
+    {
+        var file = try tmp.dir.createFile(io, ".fx/sessions/v1straychild2/subagent/owner.json", .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, "{\"parent_id\":\"v1strayparent2\"}");
+    }
+    {
+        var file = try tmp.dir.createFile(io, ".fx/sessions/v1strayparent2/session.json", .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, "{\"pad\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}");
+    }
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var saw_oom = false;
+    var target: usize = 0;
+    while (target < 128) : (target += 1) {
+        var fail_at = SingleFailAt{ .backing = alloc, .target = target };
+        var complete = false;
+        const res = strayChildren(fail_at.allocator(), home, null, &complete);
+        if (!fail_at.induced) {
+            const strays = try res;
+            defer {
+                for (strays) |stray| stray.deinit(fail_at.allocator());
+                fail_at.allocator().free(strays);
+            }
+            try std.testing.expectEqual(@as(usize, 0), strays.len);
+            try std.testing.expect(complete);
+            break;
+        }
+        if (res) |strays| {
+            for (strays) |stray| stray.deinit(fail_at.allocator());
+            fail_at.allocator().free(strays);
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+        }
+    }
+    try std.testing.expect(saw_oom);
 }
