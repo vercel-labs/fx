@@ -22,6 +22,7 @@ const update_target = @import("../upgrade/update_target.zig");
 pub const context_limits = @import("context_limits.zig");
 pub const tool_placement = @import("tool_placement.zig");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
+const builtin_commands = @import("../../builtins/commands.zig");
 
 const Allocator = std.mem.Allocator;
 const max_settings_bytes: usize = 64 * 1024;
@@ -2506,14 +2507,12 @@ fn pathHasDotDotComponent(path: []const u8) bool {
 }
 
 const max_shortcut_problem_bytes = 48;
-/// Longest reserved explanation in a diagnostic: a chord name and the chord module's reason.
-const max_reserved_reason_bytes = 256;
 
 /// Parses the profile's `shortcuts`. A bad entry leaves the map unset and
 /// records the field that failed; the rest of the profile still loads.
 fn parseShortcutsSetting(alloc: Allocator, settings: *Settings, value: std.json.Value) !void {
     var problem: shortcut_rules.Problem = .{};
-    const map = shortcut_rules.parseJsonObjectChecked(value, &problem) catch {
+    const map = shortcut_rules.parseJsonObjectChecked(value, &problem, builtin_commands.shortcutMayBind) catch {
         settings.shortcut_problem = try shortcutProblemKey(alloc, problem);
         return;
     };
@@ -2532,9 +2531,8 @@ fn shortcutProblemKey(alloc: Allocator, problem: shortcut_rules.Problem) ![]u8 {
     const chord = printableInto(&chord_buffer, problem.chord);
     const field = printableInto(&field_buffer, problem.field);
     if (chord.len == 0) return alloc.dupe(u8, "shortcuts");
-    if (problem.reserved) |reserved| {
-        var reason_buffer: [max_reserved_reason_bytes]u8 = undefined;
-        const reason = reserved.chord.reservedMessage(&reason_buffer) orelse "that key is reserved for fx";
+    var reason_buffer: [shortcut_rules.max_reason_bytes]u8 = undefined;
+    if (shortcut_rules.problemReason(problem, &reason_buffer)) |reason| {
         return alloc.print("shortcuts.{s}; {s}", .{ chord, reason });
     }
     if (field.len == 0) return alloc.print("shortcuts.{s}", .{chord});
@@ -5959,6 +5957,20 @@ test "a reserved shortcut names its reason, and only the map is dropped" {
     try std.testing.expect(settings.shortcuts == null);
     try std.testing.expectEqualStrings(
         "shortcuts.ctrl+c; ctrl+c is reserved for fx: interrupts a running turn and exits",
+        settings.shortcut_problem.?,
+    );
+}
+
+test "a hand-written refused command is named at load, and only the map is dropped" {
+    const alloc = std.testing.allocator;
+    var settings = try parseSettingsJson(alloc,
+        \\{"theme":"light","shortcuts":{"alt+m":"/model","ctrl+u":"/permissions ask"}}
+    );
+    defer settings.deinit(alloc);
+    try std.testing.expectEqualStrings("light", settings.theme.?);
+    try std.testing.expect(settings.shortcuts == null);
+    try std.testing.expectEqualStrings(
+        "shortcuts.ctrl+u; /permissions ask is not available from shortcuts",
         settings.shortcut_problem.?,
     );
 }
