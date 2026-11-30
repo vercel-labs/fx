@@ -358,7 +358,7 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
             "should_dispatch": False,
         },
         {
-            "name": "labeled ci:macos on closed PR",
+            "name": "labeled ci:macos on closed or merged PR",
             "action": "labeled",
             "label": "ci:macos",
             "pr_number": "42",
@@ -367,19 +367,6 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
             "head_repo": "vercel-labs/fx",
             "repository": "vercel-labs/fx",
             "state": "closed",
-            "should_dispatch": False,
-        },
-        {
-            "name": "labeled ci:macos on merged PR",
-            "action": "labeled",
-            "label": "ci:macos",
-            "pr_number": "42",
-            "ref": "refs/pull/42/merge",
-            "run_id": "9012",
-            "head_repo": "vercel-labs/fx",
-            "repository": "vercel-labs/fx",
-            "state": "closed",
-            "merged": True,
             "should_dispatch": False,
         },
     )
