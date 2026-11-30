@@ -107,7 +107,7 @@ fn frameSpec(projection: *const SkillsMenuProjection, row_budget: u16, empty_buf
 fn cell(ctx: *const anyopaque, item: usize, column: usize, _: []u8) []const u8 {
     const projection: *const SkillsMenuProjection = @ptrCast(@alignCast(ctx));
     const skill = projection.itemAt(item) orelse return "";
-    return if (column == 0) skill.name else skillSourceScopeLabel(skill.source);
+    return if (column == 0) skill.name else (skill.mod_label orelse skillSourceScopeLabel(skill.source));
 }
 
 const EmptyText = struct {
@@ -140,6 +140,7 @@ fn skillSourceScopeLabel(source: skill_runtime.SkillSource) []const u8 {
         .global_agents => "Agents · Global",
         .workspace_claw => "Claw · Workspace",
         .global_claw => "Claw · Global",
+        .mod => "Mod",
     };
 }
 

@@ -24,7 +24,9 @@ const resume_menu_presentation = @import("resume_menu_presentation.zig");
 const effort_menu_presentation = @import("effort_menu_presentation.zig");
 const fork_menu_presentation = @import("fork_menu_presentation.zig");
 const agents_menu_presentation = @import("agents_menu_presentation.zig");
+const usage_presentation = @import("usage_presentation.zig");
 const question_ui = @import("question_ui.zig");
+const wait_card_ui = @import("wait_card_ui.zig");
 const render_input = @import("render_input.zig");
 const surface_invalidation = @import("surface_invalidation.zig");
 const footer_paint_plan = @import("paint_plan.zig");
@@ -130,6 +132,7 @@ const FooterSurfaceProjection = struct {
     picker_kind: PickerKind,
     picker_items: []const []const u8,
     picker_annotations: []const []const u8,
+    picker_detail_lines: []const []const u8,
     file_picker_items: []const file_index.SearchResult,
     picker_selection_index: usize,
     picker_window_start: usize,
@@ -186,6 +189,7 @@ const FooterSurfaceProjection = struct {
             .picker_kind = self.picker_kind,
             .picker_items = self.picker_items,
             .picker_annotations = self.picker_annotations,
+            .picker_detail_lines = self.picker_detail_lines,
             .file_picker_items = self.file_picker_items,
             .picker_selection_index = self.picker_selection_index,
             .picker_window_start = self.picker_window_start,
@@ -386,14 +390,20 @@ fn buildFooterSurfaceProjection(
         .reservation => null,
         .measurement, .frame => if (!viewer_active and !approval_active) ctx.question else null,
     };
-    const compact_command_menu = if (!viewer_active and !approval_active and question_projection == null)
+    // The wait card takes the block the question panel takes, and only when
+    // no approval or question has it.
+    const wait_card_projection = switch (mode) {
+        .reservation => null,
+        .measurement, .frame => if (!viewer_active and !approval_active and question_projection == null) ctx.wait_card else null,
+    };
+    const compact_command_menu = if (!viewer_active and !approval_active and question_projection == null and wait_card_projection == null)
         render_input.activeCompactCommandMenu(ctx)
     else
         null;
     const compact_command_active = compact_command_menu != null;
     const modal_active = !viewer_active and switch (mode) {
         .reservation => approval_active or compact_command_active,
-        .measurement, .frame => approval_active or question_projection != null or compact_command_active,
+        .measurement, .frame => approval_active or question_projection != null or wait_card_projection != null or compact_command_active,
     };
     const input_visible = ctx.composer_visible and !modal_active and !viewer_active;
     const composer_top_chrome_rows = footer_paint_plan.composerTopChromeRows();
@@ -411,7 +421,8 @@ fn buildFooterSurfaceProjection(
     const show_agents_menu = !viewer_active and !show_auth_picker and !show_settings_menu and !show_mcp_menu and !show_help_menu and !show_session_menu and !show_fork_menu and !modal_active and ctx.agents_menu.active();
     const show_models_menu = !viewer_active and !show_auth_picker and !show_settings_menu and !show_mcp_menu and !show_help_menu and !show_session_menu and !show_fork_menu and !show_agents_menu and !modal_active and ctx.model_menu.active;
     const show_effort_menu = !viewer_active and !show_auth_picker and !show_settings_menu and !show_mcp_menu and !show_help_menu and !show_session_menu and !show_fork_menu and !show_agents_menu and !show_models_menu and !modal_active and ctx.effort_menu.active;
-    const show_inline_catalog = show_settings_menu or show_mcp_menu or show_help_menu or show_session_menu or show_fork_menu or show_agents_menu or show_models_menu or show_effort_menu;
+    const show_usage_menu = !viewer_active and !show_auth_picker and !show_settings_menu and !show_mcp_menu and !show_help_menu and !show_session_menu and !show_fork_menu and !show_agents_menu and !show_models_menu and !show_effort_menu and !modal_active and ctx.usage_menu.active;
+    const show_inline_catalog = show_settings_menu or show_mcp_menu or show_help_menu or show_session_menu or show_fork_menu or show_agents_menu or show_models_menu or show_effort_menu or show_usage_menu;
     const show_skills_query = !viewer_active and !show_auth_picker and !show_inline_catalog and !modal_active and ctx.skills_menu.active;
     const show_model_query = !viewer_active and !show_auth_picker and !show_inline_catalog and !show_skills_query and !modal_active and
         ctx.model_query_active;
@@ -459,6 +470,7 @@ fn buildFooterSurfaceProjection(
     else
         &.{};
     const picker_annotations: []const []const u8 = if (show_provider_query) ctx.provider_picker_annotations else &.{};
+    const picker_detail_lines: []const []const u8 = if (show_provider_query) ctx.provider_picker_detail_lines else &.{};
     const file_picker_items: []const file_index.SearchResult = if (show_file_query) ctx.file_completions else &.{};
     const picker_selection_index: usize = if (show_skills_query)
         ctx.skills_menu.selected_index
@@ -516,6 +528,8 @@ fn buildFooterSurfaceProjection(
         .models
     else if (show_effort_menu)
         .effort
+    else if (show_usage_menu)
+        .usage
     else if (show_slash_query)
         .slash
     else if (show_auth_picker)
@@ -622,6 +636,8 @@ fn buildFooterSurfaceProjection(
             shell.layout.cols,
             question_ui.questionPanelRowBudget(shell.layout.rows, banner_rows),
         )
+    else if (wait_card_projection) |card|
+        wait_card_ui.rowCount(card, question_ui.questionPanelRowBudget(shell.layout.rows, banner_rows))
     else if (compact_command_menu) |menu|
         compact_command_menu_presentation.footerRowCount(menu, shell.layout.cols, shell.layout.rows)
     else if (show_auth_picker)
@@ -671,6 +687,13 @@ fn buildFooterSurfaceProjection(
         )
     else if (show_effort_menu)
         effort_menu_presentation.menuRowCount(ctx.effort_menu, effort_picker_row_budget)
+    else if (show_usage_menu)
+        picker_presentation.inlinePickerRowBudgetCapped(
+            shell.layout.rows,
+            geometry.input_extra,
+            banner_rows,
+            @intCast(@min(usage_presentation.desiredRowCount(ctx.usage_menu), std.math.maxInt(u16))),
+        )
     else if (show_skills_query)
         skills_menu_presentation.inlineMenuRowCount(
             ctx.skills_menu,
@@ -715,6 +738,7 @@ fn buildFooterSurfaceProjection(
         .picker_kind = picker_kind,
         .picker_items = picker_items,
         .picker_annotations = picker_annotations,
+        .picker_detail_lines = picker_detail_lines,
         .file_picker_items = file_picker_items,
         .picker_selection_index = picker_selection_index,
         .picker_window_start = picker_window_start,
@@ -914,6 +938,7 @@ pub const SurfaceFooterMeasurement = struct {
     picker_kind: PickerKind = .model_stage,
     picker_items: []const []const u8 = &.{},
     picker_annotations: []const []const u8 = &.{},
+    picker_detail_lines: []const []const u8 = &.{},
     file_picker_items: []const file_index.SearchResult = &.{},
     picker_selection_index: usize = 0,
     picker_window_start: usize = 0,
@@ -1058,6 +1083,7 @@ pub const SurfaceFooterMeasurement = struct {
             .picker_kind = self.picker_kind,
             .picker_items = self.picker_items,
             .picker_annotations = self.picker_annotations,
+            .picker_detail_lines = self.picker_detail_lines,
             .file_picker_items = self.file_picker_items,
             .picker_selection_index = self.picker_selection_index,
             .picker_window_start = self.picker_window_start,
@@ -1099,13 +1125,18 @@ pub fn commandApprovalFitsInline(
     layout: types.Layout,
     banner_row_count: usize,
 ) !bool {
-    const picker_rows = try approval_ui.inlineApprovalPanelRowsForCommand(
+    // A command with no room for even one column cannot fit inline; the review
+    // screen shows it instead.
+    const picker_rows = approval_ui.inlineApprovalPanelRowsForCommand(
         alloc,
         label,
         command,
         layout.cols,
         layout.rows,
-    );
+    ) catch |err| switch (err) {
+        error.CommandDoesNotFit => return false,
+        else => return err,
+    };
     const banner_rows: u16 = @intCast(@min(banner_row_count, std.math.maxInt(u16)));
     const measurement = SurfaceFooterMeasurement{
         .input_visible = false,
@@ -1122,13 +1153,18 @@ fn inlineApprovalPanelRowsForRequest(
     width: u16,
     terminal_rows: u16,
 ) !u16 {
+    // The review screen replaces the inline panel for a command that cannot be
+    // laid out at this width, so the footer reserves no picker rows for it.
     return approval_ui.inlineApprovalPanelRowsForCommand(
         alloc,
         request.label,
         request.command,
         width,
         terminal_rows,
-    );
+    ) catch |err| switch (err) {
+        error.CommandDoesNotFit => 0,
+        else => return err,
+    };
 }
 
 pub noinline fn measureSurfaceFooter(
@@ -1186,6 +1222,7 @@ pub noinline fn measureSurfaceFooter(
     measurement.show_picker = projection.show_picker;
     measurement.picker_items = projection.picker_items;
     measurement.picker_annotations = projection.picker_annotations;
+    measurement.picker_detail_lines = projection.picker_detail_lines;
     measurement.file_picker_items = projection.file_picker_items;
     measurement.picker_selection_index = projection.picker_selection_index;
     measurement.picker_window_start = projection.picker_window_start;
@@ -2647,6 +2684,53 @@ test "command approval fit includes the steering banner" {
         null,
         layout,
         1,
+    ));
+}
+
+test "zero-width command approval footer sizing reserves no inline rows" {
+    const alloc = std.testing.allocator;
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var prompt = ApprovalPrompt{};
+    defer prompt.deinit(alloc);
+    try std.testing.expect(try prompt.syncRequest(alloc, .{
+        .label = "shell.run printf short",
+        .command = "printf short",
+    }));
+
+    var shell = TranscriptRuntime{
+        .layout = .{
+            .rows = 30,
+            .cols = 1,
+            .content_bottom = 26,
+            .divider_top_row = 27,
+            .input_row = 28,
+            .divider_bottom_row = 29,
+            .hint_row = 30,
+        },
+        .owned_top_row = 1,
+        .viewport_top_row = 1,
+        .cursor_row = 10,
+        .cursor_col = 1,
+    };
+    defer shell.deinit(alloc);
+
+    var measured = try measureSurfaceFooter(
+        alloc,
+        &shell,
+        prompt.projection(),
+        surfaceTestContext(&input),
+    );
+    defer measured.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 0), measured.picker_rows);
+
+    const request = prompt.request.?.view();
+    try std.testing.expect(!try commandApprovalFitsInline(
+        alloc,
+        request.label,
+        request.command,
+        shell.layout,
+        0,
     ));
 }
 

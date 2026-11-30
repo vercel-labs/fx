@@ -470,6 +470,11 @@ pub const State = struct {
             if (self.draft) |*draft| draft.deinit(alloc);
             self.* = .{};
         }
+
+        pub fn draftView(self: *const NavigationSnapshot) ?EntryView {
+            const draft = self.draft orelse return null;
+            return draft.view();
+        }
     };
 
     pub fn takeNavigation(self: *State) NavigationSnapshot {

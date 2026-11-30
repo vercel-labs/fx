@@ -14,6 +14,7 @@ const model_provider = @import("../../config/model_provider.zig");
 const token_pass = @import("../../gateway/token_pass.zig");
 const token_pass_team = @import("../../gateway/token_pass_team.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
+const gateway_error_format = @import("../../shared/gateway_error_format.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const types = @import("../../shared/types.zig");
 const io_mod = @import("../../shared/io.zig");
@@ -72,7 +73,13 @@ pub const Outcome = union(enum) {
     /// trace; allocated with the caller's allocator. `unauthorized` when the
     /// provider rejected the credential with 401, `context_overflow` when it
     /// refused the request as longer than the model's context window.
-    failed: struct { reason: Reason, detail: []u8, unauthorized: bool = false, context_overflow: bool = false },
+    failed: struct {
+        reason: Reason,
+        detail: []u8,
+        unauthorized: bool = false,
+        renews_credential_on_replay: bool = false,
+        context_overflow: bool = false,
+    },
 };
 
 pub const Error = error{ Cancelled, OutOfMemory };
@@ -147,8 +154,8 @@ pub fn complete(alloc: Allocator, request: Request) Error!Outcome {
         };
     };
     defer streamed.deinit(alloc);
-    if (request.model_calls) |sink| sink.record(model_call_record.ofResult(
-        sink.provider,
+    if (request.model_calls) |sink| sink.record(model_call_record.ofSinkResult(
+        sink,
         request.model,
         callPurpose(request.purpose),
         started_ms,
@@ -170,6 +177,7 @@ pub fn complete(alloc: Allocator, request: Request) Error!Outcome {
             const safe_detail = debug_trace.preview(debug_trace.terminalPreview(&detail_buf, masked), 240);
             var outcome = try failed(alloc, .provider, "kind={s} detail={s}", .{ @tagName(failure.kind), safe_detail });
             outcome.failed.unauthorized = failure.kind == .unauthorized;
+            outcome.failed.renews_credential_on_replay = failure.renews_credential_on_replay;
             outcome.failed.context_overflow = agent_stream_provider.isContextOverflow(failure);
             return outcome;
         },
@@ -186,6 +194,26 @@ pub fn complete(alloc: Allocator, request: Request) Error!Outcome {
         return failed(alloc, .truncated, "bytes={d}", .{capture.observed_bytes});
     }
     return .{ .text = try alloc.dupe(u8, capture.text.items) };
+}
+
+fn providerFailed(alloc: Allocator, reason: compactor.FailureReason, comptime fmt: []const u8, args: anytype) compactor.CallError!compactor.ProviderReply {
+    return .{ .failed = .{ .reason = reason, .detail = try alloc.print(fmt, args) } };
+}
+
+/// The same message as the agent sends it: what the provider reads of it.
+fn sameMessage(a: types.ChatMessage, b: types.ChatMessage) bool {
+    if (a.role != b.role) return false;
+    if (!std.mem.eql(u8, a.content orelse "", b.content orelse "")) return false;
+    if (!std.mem.eql(u8, a.tool_call_id orelse "", b.tool_call_id orelse "")) return false;
+    if (a.tool_calls.len != b.tool_calls.len or a.images.len != b.images.len) return false;
+    for (a.tool_calls, b.tool_calls) |left, right| {
+        if (!std.mem.eql(u8, left.id, right.id) or !std.mem.eql(u8, left.name, right.name) or !std.mem.eql(u8, left.arguments_json, right.arguments_json)) return false;
+    }
+    const left = a.provider_replay;
+    const right = b.provider_replay;
+    if ((left == null) != (right == null)) return false;
+    if (left) |value| if (!std.mem.eql(u8, value.parts_json, right.?.parts_json)) return false;
+    return true;
 }
 
 fn failed(alloc: Allocator, reason: Reason, comptime fmt: []const u8, args: anytype) Error!Outcome {
@@ -288,7 +316,7 @@ pub const CompactorCaller = struct {
     pub fn caller(self: *CompactorCaller) compactor.ModelCaller {
         return .{
             .context = self,
-            .vtable = &.{ .capabilities = capabilities, .send = send },
+            .vtable = &.{ .capabilities = capabilities, .send = send, .compact_with_provider = compactWithProvider, .binds_reasoning = bindsReasoning },
             .model = self.model,
             .provider = self.provider,
             .credential_source = self.credential_source,
@@ -296,7 +324,167 @@ pub const CompactorCaller = struct {
             // A Token Pass conversation of a team with Token Pass retries its
             // summary on Token Pass.
             .fallback_model = if (self.provider == .gateway) token_pass_team.compactionFallback(self.model) else null,
+            .provider_compaction = if (self.provider == .gateway) self.stream_provider.providerCompaction(self.model) else null,
         };
+    }
+
+    /// Every route's stream says which replies bind their reasoning, for any
+    /// model whose replies a session on it may hold: fx's own summary over it
+    /// keeps none of them raw.
+    fn bindsReasoning(context: *anyopaque, model: []const u8) bool {
+        const self: *CompactorCaller = @ptrCast(@alignCast(context));
+        return self.stream_provider.bindsReasoning(model);
+    }
+
+    /// Sends the start of the request the agent was about to send, or all of
+    /// it, to the conversation's own model with the provider's compaction
+    /// option, and returns the block it writes. Never another model: only
+    /// this one can read the block.
+    fn compactWithProvider(context: *anyopaque, alloc: Allocator, call: compactor.ProviderCall) compactor.CallError!compactor.ProviderReply {
+        const self: *CompactorCaller = @ptrCast(@alignCast(context));
+        const sent = self.conversation orelse return providerFailed(alloc, .provider, "kind=no_conversation", .{});
+        const kind = (if (self.provider == .gateway) self.stream_provider.providerCompaction(self.model) else null) orelse
+            return providerFailed(alloc, .provider, "kind=unsupported model={s}", .{self.model});
+        var conversation = sent;
+        if (call.older) |older| {
+            // The session's projection of the compacted turns must be where
+            // the request starts, or the block would stand for something the
+            // provider never read before the kept turns.
+            if (older.len > sent.messages.len) return providerFailed(alloc, .provider, "kind=prefix_mismatch older={d} sent={d}", .{ older.len, sent.messages.len });
+            for (older, sent.messages[0..older.len], 0..) |projected, message, index| {
+                if (!sameMessage(projected, message)) {
+                    const left = projected.content orelse "";
+                    const right = message.content orelse "";
+                    return providerFailed(alloc, .provider, "kind=prefix_mismatch index={d} roles={s}/{s} content_bytes={d}/{d} first_diff={d} replay={}/{}", .{
+                        index,                             @tagName(projected.role),        @tagName(message.role),
+                        left.len,                          right.len,                       std.mem.findDiff(u8, left, right) orelse 0,
+                        projected.provider_replay != null, message.provider_replay != null,
+                    });
+                }
+            }
+            conversation.messages = sent.messages[0..older.len];
+        }
+        conversation.provider_options.compaction = kind;
+        conversation.provider_options.ultrafast = false;
+        // Another fx process may have renewed the sign-in since the compaction
+        // read it: one more send with the renewed credential, as `send` does.
+        var attempt = try self.providerCompactionAttempt(alloc, call, conversation);
+        if (attempt == .unauthorized and try self.renewCredential(call.trace_ctx, attempt.unauthorized.renews_credential_on_replay)) {
+            attempt = try self.providerCompactionAttempt(alloc, call, conversation);
+        }
+        // When the model's own provider fails, the AI Gateway sends the
+        // request on to a fallback, and one that takes no effort update
+        // messages refuses it. One more send without them, with the same
+        // `reasoning`, so the block saves the effort its request named and
+        // the kept turns follow it unchanged (D106). If that fails too, fx
+        // writes its own summary, as for any failed block.
+        if (attempt == .updates_refused) {
+            var labels_buffer: [256]u8 = undefined;
+            var labels: std.Io.Writer = .fixed(&labels_buffer);
+            const dropped = model_capabilities.sentEffortUpdates(conversation.provider_options, conversation.messages, &labels);
+            debug_trace.logf("compaction", "effort updates dropped count={d} efforts={s} model={s} reason=the gateway's fallback refused them (HTTP 400 AI_UnsupportedFunctionalityError); the compaction request goes again once with the same reasoning", .{ dropped, labels.buffered(), self.model });
+            conversation.provider_options.effort_updates = null;
+            attempt = try self.providerCompactionAttempt(alloc, call, conversation);
+        }
+        return switch (attempt) {
+            .reply => |reply| reply,
+            .unauthorized => providerFailed(alloc, .provider, "kind=unauthorized", .{}),
+            .updates_refused => providerFailed(alloc, .provider, "kind=invalid_request effort_updates_refused", .{}),
+        };
+    }
+
+    fn carriesEffortUpdates(conversation: agent_stream_provider.RequestData) bool {
+        var discard: std.Io.Writer.Discarding = .init(&.{});
+        return model_capabilities.sentEffortUpdates(conversation.provider_options, conversation.messages, &discard.writer) > 0;
+    }
+
+    /// One provider compaction request: the provider's reply, a 401 the
+    /// sign-in can be renewed for, or a refusal of the effort update
+    /// messages it carried.
+    const ProviderAttempt = union(enum) {
+        reply: compactor.ProviderReply,
+        unauthorized: struct { renews_credential_on_replay: bool = false },
+        updates_refused,
+    };
+
+    fn providerCompactionAttempt(self: *CompactorCaller, alloc: Allocator, call: compactor.ProviderCall, conversation: agent_stream_provider.RequestData) compactor.CallError!ProviderAttempt {
+        var capture = StreamCapture{ .alloc = alloc, .max_bytes = types.ProviderReplay.max_bytes };
+        defer capture.deinit();
+        var delivery = runtime_gateway_step.DeliveryCertainty.init();
+        var attempt_evidence: agent_stream_provider.AttemptEvidence = .{};
+        const started_ms = io_mod.milliTimestamp();
+        var streamed = runtime_gateway_step.streamModelCompletion(
+            self.stream_provider,
+            alloc,
+            .{
+                .observer = self.observer,
+                .purpose = .compaction,
+                .credential = if (self.credential_source == .host_managed) .host_managed else .{ .direct = .{
+                    .secret_bytes = self.api_key,
+                    .source = self.credential_source,
+                    .account_id = self.account_id,
+                    .tenant_context = self.gateway_team,
+                } },
+                .session_id = self.session_id,
+                .model = self.model,
+                .retry_count = self.retry_count,
+                .instructions = conversation.instructions,
+                .messages = conversation.messages,
+                .tools = conversation.tools,
+                .tool_choice = conversation.tool_choice,
+                .vision_mode = conversation.vision_mode,
+                .verified_images = conversation.verified_images,
+                .provider_options = conversation.provider_options,
+                .max_output_tokens = self.max_output_tokens,
+                .budget = .{ .cancel_flag = call.cancel_flag },
+                // No capture limit: the stream records the reply's provider
+                // replay only without one, and that replay is the block. The
+                // replay itself stops at `ProviderReplay.max_bytes`.
+                .content_capture_limit = null,
+                .delivery = &delivery,
+                .attempt_evidence = &attempt_evidence,
+                .events = .{ .context = &capture, .emit_fn = onEvent },
+                .admission = .{},
+                .cancel_flag = call.cancel_flag,
+                .trace_ctx = call.trace_ctx,
+                .cooperative_pulse = self.cooperative_transport_pulse,
+            },
+        ) catch |err| {
+            if (self.model_calls) |sink| sink.record(model_call_record.ofError(sink.provider, self.model, .compaction, started_ms, io_mod.milliTimestamp(), err == error.Cancelled, err));
+            return switch (err) {
+                error.Cancelled => error.Cancelled,
+                error.OutOfMemory => error.OutOfMemory,
+                else => ProviderAttempt{ .reply = try providerFailed(alloc, .transport, "err={s}", .{@errorName(err)}) },
+            };
+        };
+        defer streamed.deinit(alloc);
+        if (self.model_calls) |sink| sink.record(model_call_record.ofSinkResult(sink, self.model, .compaction, started_ms, io_mod.milliTimestamp(), &streamed, call.cancel_flag.load(.seq_cst)));
+        if (call.cancel_flag.load(.seq_cst)) return error.Cancelled;
+        const completion = switch (streamed) {
+            .failed => |failure| {
+                if (failure.kind == .unauthorized) return .{ .unauthorized = .{ .renews_credential_on_replay = failure.renews_credential_on_replay } };
+                if (failure.kind == .invalid_request and carriesEffortUpdates(conversation) and
+                    gateway_error_format.refusesEffortUpdates(alloc, failure.detail orelse ""))
+                {
+                    return .updates_refused;
+                }
+                return .{ .reply = try providerFailed(alloc, .provider, "kind={s}", .{@tagName(failure.kind)}) };
+            },
+            .completed => |completed| completed.completion,
+        };
+        if (capture.failed) return error.OutOfMemory;
+        if (capture.saw_tool_call or completion.tool_calls.len > 0) return .{ .reply = try providerFailed(alloc, .tool_call, "", .{}) };
+        // Anthropic ends a compaction with its own stop reason, which reads
+        // as `other`; OpenAI's ends as a normal stop.
+        if (completion.finish_reason != .stop and completion.finish_reason != .other) {
+            return .{ .reply = try providerFailed(alloc, .incomplete, "finish_reason={s}", .{if (completion.finish_reason) |reason| @tagName(reason) else "missing"}) };
+        }
+        const parts = completion.provider_state_json orelse return .{ .reply = try providerFailed(alloc, .provider, "kind=no_block", .{}) };
+        if (!self.stream_provider.holdsCompactionBlock(alloc, parts)) return .{ .reply = try providerFailed(alloc, .provider, "kind=no_block parts_bytes={d}", .{parts.len}) };
+        const text = completion.content orelse "";
+        if (!std.unicode.utf8ValidateSlice(text)) return .{ .reply = try providerFailed(alloc, .truncated, "bytes={d}", .{text.len}) };
+        compactor.traceLog(false, "provider compaction block model={s} text_bytes={d} parts_bytes={d} input_tokens={any} cache_read_tokens={any}", .{ self.model, text.len, parts.len, completion.usage.input_tokens, completion.usage.cache_read_tokens });
+        return .{ .reply = .{ .block = .{ .provider = try alloc.dupe(u8, self.provider.label()), .text = try alloc.dupe(u8, text), .parts_json = try alloc.dupe(u8, parts) } } };
     }
 
     fn capabilities(context: *anyopaque, model: []const u8) model_capabilities.Capabilities {
@@ -344,7 +532,12 @@ pub const CompactorCaller = struct {
     /// After a 401: the stored credential, or a forced refresh while the store
     /// still holds the rejected one. Once per compaction. Returns whether the
     /// call can be sent again.
-    fn renewCredential(self: *CompactorCaller, trace_ctx: debug_trace.TraceContext) Error!bool {
+    fn renewCredential(self: *CompactorCaller, trace_ctx: debug_trace.TraceContext, renews_on_replay: bool) Error!bool {
+        if (renews_on_replay) {
+            if (self.renewal_tried) return false;
+            self.renewal_tried = true;
+            return true;
+        }
         const deps = self.renewal_deps orelse return false;
         if (self.renewal_tried) return false;
         self.renewal_tried = true;
@@ -391,7 +584,7 @@ pub const CompactorCaller = struct {
         var outcome = try self.completeCall(alloc, call, conversation, options, &usage);
         // Another fx process may have renewed the sign-in since the compaction
         // read it: one more send with the renewed credential.
-        if (outcome == .failed and outcome.failed.unauthorized and try self.renewCredential(call.trace_ctx)) {
+        if (outcome == .failed and outcome.failed.unauthorized and try self.renewCredential(call.trace_ctx, outcome.failed.renews_credential_on_replay)) {
             alloc.free(outcome.failed.detail);
             usage = .{};
             outcome = try self.completeCall(alloc, call, conversation, options, &usage);
@@ -682,4 +875,375 @@ test "a compaction request rejected with 401 is sent once more with the sign-in 
     }
     try testing.expectEqual(@as(usize, 3), fake.sends);
     try testing.expectEqualSlices(runtime_deps.CredentialRefreshMode, &.{.reload}, hooks.credential_refresh_modes.items);
+}
+
+test "a provider compaction request rejected with 401 is sent once more with the sign-in renewed" {
+    const testing = std.testing;
+    const support = @import("tests/support.zig");
+    const Fake = struct {
+        sends: usize = 0,
+        last_key: [32]u8 = undefined,
+        last_key_len: usize = 0,
+
+        fn stream(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) !runtime_gateway_step.StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            const key = request.credential.secret().?;
+            @memcpy(self.last_key[0..key.len], key);
+            self.last_key_len = key.len;
+            self.sends += 1;
+            if (std.mem.eql(u8, key, "launch-key")) return .{ .failed = .{
+                .kind = .unauthorized,
+                .http_status = .unauthorized,
+                .detail = try alloc.dupe(u8, "{\"error\":\"expired\"}"),
+                .ownership = .owned,
+            } };
+            return .{ .completed = .{
+                .completion = .{
+                    .content = try alloc.dupe(u8, "block summary"),
+                    .finish_reason = .stop,
+                    .provider_state_json = try alloc.dupe(u8, "[{\"type\":\"text\"}]"),
+                },
+                .ownership = .owned,
+            } };
+        }
+
+        fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+
+        fn providerCompaction(_: []const u8) ?model_capabilities.ProviderCompaction {
+            return .anthropic;
+        }
+
+        fn holdsBlock(_: Allocator, _: []const u8) bool {
+            return true;
+        }
+    };
+    const Case = struct { tokens: []const []const u8, sends: usize, block: bool };
+    const cases = [_]Case{
+        // Another fx renewed the sign-in: the block comes back on its token.
+        .{ .tokens = &.{"stored-key"}, .sends = 2, .block = true },
+        // Nothing to renew to: the 401 stands, and fx writes its own summary.
+        .{ .tokens = &.{}, .sends = 1, .block = false },
+    };
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "the agent's instructions" }};
+    const history = [_]types.ChatMessage{ .{ .role = .user, .content = "fix the build" }, .{ .role = .assistant, .content = "Fixed." } };
+    var cancel = std.atomic.Value(bool).init(false);
+    for (cases) |case| {
+        var fake: Fake = .{};
+        var hooks = support.FakeAgentRuntimeDeps.init(testing.allocator);
+        defer hooks.deinit();
+        hooks.credential_refresh_tokens = case.tokens;
+        const deps = hooks.deps();
+        var summary_model: CompactorCaller = .{
+            .stream_provider = .{
+                .context = &fake,
+                .stream_fn = Fake.stream,
+                .provider_compaction_fn = Fake.providerCompaction,
+                .holds_compaction_block_fn = Fake.holdsBlock,
+            },
+            .provider = .gateway,
+            .model = "m",
+            .api_key = "launch-key",
+            .credential_source = .fx_login,
+            .retry_count = 0,
+            .capabilities_context = &fake,
+            .capabilities_fn = Fake.capabilities,
+            .renewal_deps = &deps,
+            .conversation = .{ .model = "m", .instructions = &instructions, .messages = &history, .tools = .{ .advertised_names = &.{"shell"} }, .tool_choice = .auto, .provider_options = .{} },
+        };
+        defer summary_model.deinit();
+        const caller = summary_model.caller();
+        const reply = try caller.vtable.compact_with_provider.?(caller.context, testing.allocator, .{ .older = null, .cancel_flag = &cancel, .trace_ctx = .{} });
+        try testing.expectEqual(case.sends, fake.sends);
+        switch (reply) {
+            .block => |block| {
+                defer {
+                    testing.allocator.free(block.provider);
+                    testing.allocator.free(block.text);
+                    testing.allocator.free(block.parts_json);
+                }
+                try testing.expect(case.block);
+                try testing.expectEqualStrings("block summary", block.text);
+                try testing.expectEqualStrings("stored-key", fake.last_key[0..fake.last_key_len]);
+            },
+            .failed => |failure| {
+                defer testing.allocator.free(failure.detail);
+                try testing.expect(!case.block);
+                try testing.expectEqualStrings("kind=unauthorized", failure.detail);
+            },
+        }
+    }
+}
+
+test "a provider compaction request whose effort updates a fallback refuses goes again once without them, with the same reasoning (D106)" {
+    const testing = std.testing;
+    const refusal =
+        \\{"error":{"message":"Configuration updates are only supported by GPT-6 and later models","type":"AI_UnsupportedFunctionalityError","param":{"functionality":"Message-level reasoningEffortUpdate"}}}
+    ;
+    const Fake = struct {
+        refuses_all: bool,
+        sends: usize = 0,
+        with_updates: [3]bool = @splat(false),
+        reasoning: [3]?types.ReasoningEffort = @splat(null),
+
+        fn stream(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) !runtime_gateway_step.StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            self.with_updates[self.sends] = request.provider_options.effort_updates != null;
+            self.reasoning[self.sends] = request.provider_options.reasoning;
+            self.sends += 1;
+            if (self.refuses_all or request.provider_options.effort_updates != null) return .{ .failed = .{
+                .kind = .invalid_request,
+                .http_status = .bad_request,
+                .detail = try alloc.dupe(u8, refusal),
+                .ownership = .owned,
+            } };
+            return .{ .completed = .{
+                .completion = .{
+                    .content = try alloc.dupe(u8, "block summary"),
+                    .finish_reason = .stop,
+                    .provider_state_json = try alloc.dupe(u8, "[{\"type\":\"text\"}]"),
+                },
+                .ownership = .owned,
+            } };
+        }
+
+        fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+
+        fn providerCompaction(_: []const u8) ?model_capabilities.ProviderCompaction {
+            return .openai;
+        }
+
+        fn holdsBlock(_: Allocator, _: []const u8) bool {
+            return true;
+        }
+    };
+    const effort = types.ReasoningEffort.literal;
+    const listed = [_]types.ReasoningEffort{ effort("low"), effort("high") };
+    const anchored: model_capabilities.ResolvedProviderOptions = .{ .reasoning = effort("high"), .effort_updates = .{ .listed = .fromSlice(&listed) } };
+    const Case = struct { options: model_capabilities.ResolvedProviderOptions, refuses_all: bool, sends: usize, block: bool };
+    const cases = [_]Case{
+        // The request carried an update: once more without it, and the block.
+        .{ .options = anchored, .refuses_all = false, .sends = 2, .block = true },
+        // The request carried none: no second send, fx writes its own summary.
+        .{ .options = .{ .reasoning = effort("high") }, .refuses_all = true, .sends = 1, .block = false },
+        // The send without updates fails too: no third send.
+        .{ .options = anchored, .refuses_all = true, .sends = 2, .block = false },
+    };
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "the agent's instructions" }};
+    const history = [_]types.ChatMessage{
+        .{ .role = .user, .content = "fix the build" },
+        .{ .role = .assistant, .content = "Fixed." },
+        .{ .role = .user, .content = "now quickly", .effort_update = effort("low") },
+        .{ .role = .assistant, .content = "Done." },
+    };
+    var cancel = std.atomic.Value(bool).init(false);
+    for (cases) |case| {
+        var fake: Fake = .{ .refuses_all = case.refuses_all };
+        var summary_model: CompactorCaller = .{
+            .stream_provider = .{
+                .context = &fake,
+                .stream_fn = Fake.stream,
+                .provider_compaction_fn = Fake.providerCompaction,
+                .holds_compaction_block_fn = Fake.holdsBlock,
+            },
+            .provider = .gateway,
+            .model = "openai/gpt-6.1-sol",
+            .api_key = "key",
+            .retry_count = 0,
+            .capabilities_context = &fake,
+            .capabilities_fn = Fake.capabilities,
+            .conversation = .{ .model = "openai/gpt-6.1-sol", .instructions = &instructions, .messages = &history, .tools = .{ .advertised_names = &.{"shell"} }, .tool_choice = .auto, .provider_options = case.options },
+        };
+        defer summary_model.deinit();
+        const caller = summary_model.caller();
+        const reply = try caller.vtable.compact_with_provider.?(caller.context, testing.allocator, .{ .older = null, .cancel_flag = &cancel, .trace_ctx = .{} });
+        try testing.expectEqual(case.sends, fake.sends);
+        if (case.sends == 2) {
+            // The second send leaves the updates out and names the same
+            // reasoning, the anchor the block then saves.
+            try testing.expect(fake.with_updates[0] and !fake.with_updates[1]);
+            try testing.expect(fake.reasoning[1].?.eql(effort("high")));
+        }
+        switch (reply) {
+            .block => |block| {
+                defer {
+                    testing.allocator.free(block.provider);
+                    testing.allocator.free(block.text);
+                    testing.allocator.free(block.parts_json);
+                }
+                try testing.expect(case.block);
+                try testing.expectEqualStrings("block summary", block.text);
+            },
+            .failed => |failure| {
+                defer testing.allocator.free(failure.detail);
+                try testing.expect(!case.block);
+                try testing.expectEqualStrings("kind=invalid_request", failure.detail);
+            },
+        }
+    }
+}
+
+test "the summary caller asks its route's stream which replies bind their reasoning, even one that writes no compaction block" {
+    const testing = std.testing;
+    const Host = struct {
+        fn stream(_: ?*anyopaque, _: Allocator, _: agent_stream_provider.ModelRequest) anyerror!agent_stream_provider.Result {
+            return error.UnexpectedRequest;
+        }
+        fn binds(model: []const u8) bool {
+            return std.mem.eql(u8, model, "anthropic/claude-opus-5.1");
+        }
+        fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+    };
+    var unused: u8 = 0;
+    var summary_model: CompactorCaller = .{
+        .stream_provider = .{ .stream_fn = Host.stream, .binds_reasoning_fn = Host.binds },
+        .provider = .gateway,
+        .model = "anthropic/claude-opus-5.1",
+        .api_key = "key",
+        .retry_count = 0,
+        .capabilities_context = &unused,
+        .capabilities_fn = Host.capabilities,
+    };
+    defer summary_model.deinit();
+    const caller = summary_model.caller();
+    // The libfx host writes no compaction block, so the conversation's own
+    // model does not bind as a caller, but its replies still bind.
+    try testing.expect(!caller.bindsReasoning());
+    try testing.expect(caller.modelBindsReasoning("anthropic/claude-opus-5.1"));
+    try testing.expect(!caller.modelBindsReasoning("google/gemini-3-pro"));
+    // Another route takes its own stream's answer, and a stream without one
+    // counts no reply as bound.
+    summary_model.provider = .codex;
+    try testing.expect(summary_model.caller().modelBindsReasoning("anthropic/claude-opus-5.1"));
+    summary_model.stream_provider.binds_reasoning_fn = null;
+    try testing.expect(!summary_model.caller().modelBindsReasoning("anthropic/claude-opus-5.1"));
+}
+
+test "a stream provider that sets only its compaction policy counts the replies of the models it compacts as bound" {
+    const testing = std.testing;
+    const Policy = struct {
+        fn stream(_: ?*anyopaque, _: Allocator, _: agent_stream_provider.ModelRequest) anyerror!agent_stream_provider.Result {
+            return error.UnexpectedRequest;
+        }
+        fn compaction(model: []const u8) ?model_capabilities.ProviderCompaction {
+            return if (std.mem.startsWith(u8, model, "anthropic/")) .anthropic else null;
+        }
+        fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+    };
+    var unused: u8 = 0;
+    var summary_model: CompactorCaller = .{
+        .stream_provider = .{ .stream_fn = Policy.stream, .provider_compaction_fn = Policy.compaction },
+        .provider = .gateway,
+        .model = "google/gemini-3-pro",
+        .api_key = "key",
+        .retry_count = 0,
+        .capabilities_context = &unused,
+        .capabilities_fn = Policy.capabilities,
+    };
+    defer summary_model.deinit();
+    const caller = summary_model.caller();
+    try testing.expect(caller.modelBindsReasoning("anthropic/claude-opus-5.1"));
+    try testing.expect(!caller.modelBindsReasoning("google/gemini-3-pro"));
+}
+
+test "a marked 401 in the compactor replays once without loading a stored credential" {
+    const testing = std.testing;
+    const support = @import("tests/support.zig");
+    const Fake = struct {
+        sends: usize = 0,
+        reject_all: bool = false,
+
+        fn stream(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) !runtime_gateway_step.StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            self.sends += 1;
+            if (self.reject_all or self.sends == 1) {
+                return .{ .failed = .{
+                    .kind = .unauthorized,
+                    .http_status = .unauthorized,
+                    .detail = try alloc.dupe(u8, "{\"error\":\"expired\"}"),
+                    .renews_credential_on_replay = true,
+                    .ownership = .owned,
+                } };
+            }
+            return .{ .completed = .{
+                .completion = .{ .content = try alloc.dupe(u8, "notes"), .finish_reason = .stop },
+                .ownership = .owned,
+            } };
+        }
+
+        fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+    };
+
+    var cancel = std.atomic.Value(bool).init(false);
+    const call: compactor.Call = .{
+        .model = "m",
+        .reasoning = types.ReasoningEffort.literal("none"),
+        .system = "s",
+        .user = "u",
+        .max_bytes = 1024,
+        .cancel_flag = &cancel,
+        .trace_ctx = .{},
+    };
+
+    {
+        var fake: Fake = .{};
+        var hooks = support.FakeAgentRuntimeDeps.init(testing.allocator);
+        defer hooks.deinit();
+        const deps = hooks.deps();
+        var summary_model: CompactorCaller = .{
+            .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream },
+            .provider = model_provider.parse("local").?,
+            .model = "m",
+            .api_key = "",
+            .credential_source = .configured,
+            .retry_count = 0,
+            .capabilities_context = &fake,
+            .capabilities_fn = Fake.capabilities,
+            .renewal_deps = &deps,
+        };
+        defer summary_model.deinit();
+        const caller = summary_model.caller();
+        const reply = try caller.vtable.send(caller.context, testing.allocator, call);
+        defer testing.allocator.free(reply.text);
+        try testing.expectEqualStrings("notes", reply.text);
+        try testing.expectEqual(@as(usize, 2), fake.sends);
+        try testing.expectEqual(@as(usize, 0), hooks.credential_refresh_modes.items.len);
+    }
+
+    {
+        var fake: Fake = .{ .reject_all = true };
+        var hooks = support.FakeAgentRuntimeDeps.init(testing.allocator);
+        defer hooks.deinit();
+        const deps = hooks.deps();
+        var summary_model: CompactorCaller = .{
+            .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream },
+            .provider = model_provider.parse("local").?,
+            .model = "m",
+            .api_key = "",
+            .credential_source = .configured,
+            .retry_count = 0,
+            .capabilities_context = &fake,
+            .capabilities_fn = Fake.capabilities,
+            .renewal_deps = &deps,
+        };
+        defer summary_model.deinit();
+        const caller = summary_model.caller();
+        const first = try caller.vtable.send(caller.context, testing.allocator, call);
+        defer testing.allocator.free(first.failed.detail);
+        try testing.expectEqual(compactor.FailureReason.provider, first.failed.reason);
+        try testing.expectEqual(@as(usize, 2), fake.sends);
+        try testing.expectEqual(@as(usize, 0), hooks.credential_refresh_modes.items.len);
+    }
 }

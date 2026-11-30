@@ -1,0 +1,43 @@
+name: Fuzz debug search
+
+# A Debug fuzz search on Linux x86_64 finds no coverage unless the fuzz step
+# builds with LLVM (FXC-1807), because Zig 0.17.1's self-hosted Debug backend
+# emits no coverage tables (`pcs_len was zero`). fuzz.yml runs only ReleaseSafe,
+# so this workflow exercises one short Debug fuzz search when the fuzz build
+# setup or target list changes.
+
+on:
+  pull_request:
+    paths:
+      - build.zig
+      - src/fuzz_targets.zig
+      - tests/fuzz/targets.json
+      - scripts/fuzz_nightly.py
+      - .github/workflows/fuzz-debug-search.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-debug-search-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  fuzz-debug-search:
+    name: Fuzz debug search
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      # Restores main's unit-test cache for the dependencies, compiler_rt, and
+      # libc it keeps. This job never saves a cache.
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-unit-ReleaseSafe
+
+      - name: Run Debug fuzz search
+        run: python3 -m scripts.fuzz_nightly check --target url_policy --iterations 1000

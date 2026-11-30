@@ -114,7 +114,7 @@ tmuxTest("native-clear recovery after a tool call keeps fx running and the tool 
     await session.waitForComposer(10_000);
     await session.sendLiteral("run the check");
     await session.sendKeys("Enter");
-    await session.waitForText("TOOL_TURN_DONE", 10_000);
+    await session.waitForReplyAndTurnEnd("TOOL_TURN_DONE", 10_000);
 
     clearPaneTerminal(session);
     await session.sendLiteral("abc");
@@ -264,7 +264,7 @@ tmuxTest("typing inside the ctrl+o full transcript never starts the native-clear
     // One completed turn so the full transcript has content to open.
     await session.sendLiteral("hello");
     await session.sendKeys("Enter");
-    await session.waitForText("ctrl-o probe target", 10_000);
+    await session.waitForReplyAndTurnEnd("ctrl-o probe target", 10_000);
 
     // Control: a printable byte in the main view starts and settles the probe.
     await session.sendLiteral("a");

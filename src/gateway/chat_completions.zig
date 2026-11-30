@@ -10,6 +10,8 @@ const model_catalog_metadata = @import("../core/gateway/model_catalog_metadata.z
 const classifier = @import("../core/permissions/auto_classifier.zig");
 const gateway_step = @import("../core/agent/runtime/gateway_step.zig");
 const review_messages = @import("vercel_protocol.zig");
+const vercel_model_policy = @import("vercel_model_policy.zig");
+const io = @import("../core/shared/io.zig");
 const types = @import("../core/shared/types.zig");
 const model_provider = @import("../core/config/model_provider.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
@@ -27,9 +29,11 @@ pub fn bundle(definition: *const definitions.Definition) provider_set.Bundle {
     return .{
         // The image fallback asks the connection's own vision model, so it
         // is on only when the settings name one.
-        .capabilities = .{ .vision_fallback = definition.vision_model != null, .vision_model = definition.vision_model },
+        .capabilities = .{ .vision_fallback = definition.vision_model != null, .vision_model = definition.vision_model, .declares_effort_levels = true },
         .title_model = definition.title_model,
-        .agent_stream = .{ .context = context, .stream_fn = stream, .build_request_fn = build, .project_replay_fn = replay_projection(definition.protocol) },
+        // Each protocol sends signed or encrypted reasoning back, so a model
+        // that binds it does here too.
+        .agent_stream = .{ .context = context, .stream_fn = stream, .build_request_fn = build, .project_replay_fn = replay_projection(definition.protocol), .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm },
         .model_catalog = model_catalog_provider(definition),
         .cli_model_catalog = .{ .context = context, .fetch_fn = fetch_cli_catalog },
         .permission_reviewer = .{ .context = context, .review_fn = review },
@@ -41,7 +45,21 @@ pub fn bundle(definition: *const definitions.Definition) provider_set.Bundle {
 /// outlive the provider.
 pub fn model_catalog_provider(definition: *const definitions.Definition) catalog.Provider {
     const context: *anyopaque = @ptrCast(@constCast(definition));
-    return .{ .context = context, .fetch_fn = fetch_catalog, .lookup_capabilities_fn = lookup_capabilities, .provider_id = bound_identity(definition) };
+    return .{
+        .context = context,
+        .fetch_fn = fetch_catalog,
+        .lookup_capabilities_fn = lookup_capabilities,
+        .provider_id = bound_identity(definition),
+        .fetch_starts_helper = definition.auth == .command and definition.fetch_models,
+    };
+}
+
+/// The models the definition declares, with no request of its own: for a
+/// host that owns the network and refuses `fetch_models`. Borrows the
+/// definition, which must outlive the provider.
+pub fn declared_model_catalog_provider(definition: *const definitions.Definition) catalog.Provider {
+    const context: *anyopaque = @ptrCast(@constCast(definition));
+    return .{ .context = context, .fetch_fn = fetch_declared_catalog, .lookup_capabilities_fn = lookup_capabilities, .provider_id = bound_identity(definition) };
 }
 
 fn definition_at(raw: ?*anyopaque) *const definitions.Definition {
@@ -241,6 +259,11 @@ fn fetch_catalog(raw: ?*anyopaque, alloc: Allocator, input: catalog.FetchInput) 
     return .{ .catalog = loaded.entries };
 }
 
+fn fetch_declared_catalog(raw: ?*anyopaque, alloc: Allocator, input: catalog.FetchInput) Allocator.Error!catalog.ProviderResult {
+    if (input.cancel_flag) |flag| if (flag.load(.seq_cst)) return .{ .failure = .{ .category = .cancellation } };
+    return .{ .catalog = try declared_entries(definition_at(raw), alloc) };
+}
+
 const LoadedModels = struct {
     /// Owned entries: the declared models in the settings' order, then
     /// the ones only the server lists, in its order.
@@ -249,16 +272,22 @@ const LoadedModels = struct {
     failure: ?transport.ModelsFailure = null,
 };
 
-/// The declared models, with the server's after them when the settings turn
-/// `fetch_models` on. A model only the server lists takes `model_defaults`.
-/// A failed request leaves the declared models
-/// (`tests/tla/configured_provider/ConfiguredCatalog.tla` FallbackIsDeclared).
-fn load_models(definition: *const definitions.Definition, alloc: Allocator, cancel_flag: ?*std.atomic.Value(bool)) Allocator.Error!LoadedModels {
+fn declared_entries(definition: *const definitions.Definition, alloc: Allocator) Allocator.Error!std.ArrayList(catalog.ModelCatalogEntry) {
     var entries: std.ArrayList(catalog.ModelCatalogEntry) = .empty;
     errdefer catalog.freeModelCatalog(alloc, &entries);
     for (definition.model_metadata) |declared| {
         try append_entry(alloc, &entries, definition.metadata_for(declared.id).?);
     }
+    return entries;
+}
+
+/// The declared models, with the server's after them when the settings turn
+/// `fetch_models` on. A model only the server lists takes `model_defaults`.
+/// A failed request leaves the declared models
+/// (`tests/tla/configured_provider/ConfiguredCatalog.tla` FallbackIsDeclared).
+fn load_models(definition: *const definitions.Definition, alloc: Allocator, cancel_flag: ?*std.atomic.Value(bool)) Allocator.Error!LoadedModels {
+    var entries = try declared_entries(definition, alloc);
+    errdefer catalog.freeModelCatalog(alloc, &entries);
     if (!definition.fetch_models) return .{ .entries = entries };
     var served = try transport.fetchModelIds(alloc, definition, cancel_flag);
     switch (served) {
@@ -289,6 +318,15 @@ fn append_entry(alloc: Allocator, entries: *std.ArrayList(catalog.ModelCatalogEn
     try entries.append(alloc, entry);
 }
 
+test "configured connections never claim an authoritative model catalog" {
+    const alloc = std.testing.allocator;
+    var registry = try definitions.Registry.parse_json(alloc,
+        \\{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:1234/v1","auth":{"type":"none"},"fetch_models":true}}
+    );
+    defer registry.deinit(alloc);
+    try std.testing.expect(!bundle(registry.get("local").?).capabilities.authoritative_model_catalog);
+}
+
 test "configured capability lookup matches catalog projection and preserves unknowns" {
     const alloc = std.testing.allocator;
     var registry = try definitions.Registry.parse_json(alloc,
@@ -313,6 +351,29 @@ test "configured capability lookup matches catalog projection and preserves unkn
     try std.testing.expect(provider.lookupCapabilities("partial").?.context_window == null);
     try std.testing.expect(provider.lookupCapabilities("unknown").?.max_output_tokens == null);
     try model_capabilities.expectCapabilitiesEqualForTest(.{}, provider.lookupCapabilities("missing-fast").?);
+}
+
+test "a declared-only model catalog lists the declared models in order and stops on cancel" {
+    const alloc = std.testing.allocator;
+    var registry = try definitions.Registry.parse_json(alloc,
+        \\{"local":{"protocol":"openai-chat-completions","base_url":"https://models.example/v1","auth":{"type":"none"},"model_metadata":{"first":{"context_window":8192},"second":{"context_window":32768}}}}
+    );
+    defer registry.deinit(alloc);
+    const provider = declared_model_catalog_provider(registry.get("local").?);
+    var listed = try provider.fetch(alloc, .{ .endpoint = "unused" });
+    defer catalog.freeModelCatalog(alloc, &listed.catalog);
+    try std.testing.expectEqual(@as(usize, 2), listed.catalog.items.len);
+    try std.testing.expectEqualStrings("first", listed.catalog.items[0].id);
+    try std.testing.expectEqualStrings("second", listed.catalog.items[1].id);
+
+    var cancel_flag = std.atomic.Value(bool).init(true);
+    var cancelled = try provider.fetch(alloc, .{ .endpoint = "unused", .cancel_flag = &cancel_flag });
+    defer switch (cancelled) {
+        .catalog => |*entries| catalog.freeModelCatalog(alloc, entries),
+        .failure => {},
+    };
+    try std.testing.expect(cancelled == .failure);
+    try std.testing.expectEqual(catalog.FailureCategory.cancellation, cancelled.failure.category);
 }
 
 fn fetch_cli_catalog(raw: ?*anyopaque, alloc: Allocator, input: gateway_provider.CliModelCatalogInput) gateway_provider.CliModelCatalogResult {
@@ -340,13 +401,53 @@ fn review(raw: ?*anyopaque, alloc: Allocator, input: classifier.ProviderInput, r
     var state = Review{ .definition = definition_at(raw), .input = input };
     return classifier.Reviewer.withTransportModel(.{ .context = &state, .build_fn = build_review, .send_fn = send_review }, input.cancel_flag, classifier.Reviewer.default_timeout_ms, state.definition.reviewer_model orelse request.review_turn.model).review(alloc, request);
 }
-fn build_review(raw: *anyopaque, alloc: Allocator, model: []const u8, _: []const u8, instructions: []const types.ChatMessage, messages: []const types.ChatMessage, target_id: []const u8, deadline: std.Io.Clock.Timestamp, cancel: *std.atomic.Value(bool)) ![]u8 {
+fn build_review(raw: *anyopaque, alloc: Allocator, model: []const u8, _: []const u8, instructions: []const types.ChatMessage, messages: []const types.ChatMessage, follow_up: []const types.ChatMessage, target_id: []const u8, deadline: std.Io.Clock.Timestamp, cancel: *std.atomic.Value(bool)) ![]u8 {
+    // This reviewer does not read stored answers, so it never gets read turns.
+    if (follow_up.len > 0) return error.ReadTurnsUnsupported;
     const state: *Review = @ptrCast(@alignCast(raw));
-    const expanded = try review_messages.expandPendingToolReviewMessages(alloc, messages, target_id, deadline, cancel);
-    defer alloc.free(expanded);
+    // A thinking endpoint such as DeepSeek's refuses an earlier assistant tool
+    // call without its reasoning_content, or restores the reasoning from the
+    // call ID, and the reviewer must never see that reasoning. So the pending
+    // call stays out of the request; the instruction carries the exact action
+    // and its call ID as text (`tests/tla/auto_classifier/ReviewPacket.tla`
+    // ReviewNeverRejected, NoReasoningToReviewer).
+    const context = try review_messages.pendingToolReviewContext(alloc, messages, target_id, deadline, cancel);
+    debug_trace.logf("permission", "event=auto_review_pending_call_omitted reason=chat_completions_text_only target_call_id={s}", .{target_id});
     const output_limit = if (state.definition.metadata_for(model)) |metadata| @min(metadata.max_output_tokens orelse 2048, 2048) else 2048;
-    return build(@ptrCast(@constCast(state.definition)), alloc, .{ .model = model, .instructions = instructions, .messages = expanded, .tools = .{ .additional_functions = &.{classifier.function_schema} }, .tool_choice = .required, .provider_options = .{}, .max_output_tokens = output_limit });
+    return build(@ptrCast(@constCast(state.definition)), alloc, .{ .model = model, .instructions = instructions, .messages = context, .tools = .{ .additional_functions = &.{classifier.function_schema} }, .tool_choice = .required, .provider_options = .{}, .max_output_tokens = output_limit });
 }
+
+test "chat completions review request sends only the instruction and the user context" {
+    const alloc = std.testing.allocator;
+    var registry = try definitions.Registry.parse_json(alloc,
+        \\{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:1234/v1","auth":{"type":"none"}}}
+    );
+    defer registry.deinit(alloc);
+    var state = Review{ .definition = registry.get("local").?, .input = .{} };
+    var cancel = std.atomic.Value(bool).init(false);
+    const deadline = std.Io.Clock.Timestamp.fromNow(io.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(1000) });
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "Review the pending action.\ntarget_tool_call_id: \"call_ds_1\"" }};
+    const messages = [_]types.ChatMessage{
+        .{ .role = .user, .content = "review_context_kind: normal\n" },
+        .{ .role = .assistant, .tool_calls = &.{.{ .id = "call_ds_1", .name = "shell", .arguments_json = "{\"request\":{\"action\":\"run\",\"command\":\"rm victim.txt\"}}" }} },
+    };
+    const body = try build_review(&state, alloc, "model", "", &instructions, &messages, &.{}, "call_ds_1", deadline, &cancel);
+    defer alloc.free(body);
+    try std.testing.expect(std.mem.find(u8, body, "\"role\":\"system\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"role\":\"user\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"permission_decision\"") != null);
+    // A thinking endpoint such as DeepSeek's refuses an assistant tool call
+    // without its reasoning, or restores that reasoning from the call ID, so
+    // neither the call nor its ID goes out natively. The ID stays only as text
+    // in the instruction, and the call's arguments not at all.
+    try std.testing.expect(std.mem.find(u8, body, "\"role\":\"assistant\"") == null);
+    try std.testing.expect(std.mem.find(u8, body, "\"role\":\"tool\"") == null);
+    try std.testing.expect(std.mem.find(u8, body, "\"tool_calls\"") == null);
+    try std.testing.expect(std.mem.find(u8, body, "\"tool_call_id\"") == null);
+    try std.testing.expect(std.mem.find(u8, body, "rm victim.txt") == null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "call_ds_1"));
+}
+
 fn ignore_event(_: *anyopaque, _: streams.Event) void {}
 fn free_result(raw: *anyopaque, alloc: Allocator) void {
     const result: *streams.Result = @ptrCast(@alignCast(raw));
@@ -392,4 +493,49 @@ fn send_review(raw: *anyopaque, alloc: Allocator, model: []const u8, payload: []
     const owned = try alloc.create(streams.Result);
     owned.* = result;
     return .{ .completion = .{ .completion = owned.completed.completion, .context = owned, .deinit_fn = free_result } };
+}
+
+test "eb03: ChatMessage.input_id leaves configured protocol request bodies byte-identical" {
+    const alloc = std.testing.allocator;
+    var registry = try definitions.Registry.parse_json(alloc,
+        \\{
+        \\  "chat": {"protocol":"openai-chat-completions","base_url":"http://localhost:1234/v1","auth":{"type":"none"}},
+        \\  "resp": {"protocol":"openai-responses","base_url":"http://localhost:1234/v1","auth":{"type":"none"}},
+        \\  "anth": {"protocol":"anthropic-messages","base_url":"http://localhost:1234/v1","auth":{"type":"none"}}
+        \\}
+    );
+    defer registry.deinit(alloc);
+
+    const tool_call = types.ToolCall{ .id = "call_1", .name = "read_file", .arguments_json = "{}" };
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "Be concise." }};
+    const without_id = [_]types.ChatMessage{
+        .{ .role = .user, .content = "initial prompt" },
+        .{ .role = .assistant, .tool_calls = &.{tool_call} },
+        .{ .role = .tool, .tool_call_id = "call_1", .tool_name = "read_file", .content = "ok", .tool_result_status = .success },
+        .{ .role = .user, .content = "follow up steer", .restored_steering = true },
+    };
+    var with_id = without_id;
+    with_id[0].input_id = 42;
+    with_id[3].input_id = 43;
+
+    for ([_][]const u8{ "chat", "resp", "anth" }) |name| {
+        const definition = registry.get(name).?;
+        const body_without = try build_for(definition, alloc, .{
+            .model = "model",
+            .instructions = &instructions,
+            .messages = &without_id,
+            .tool_choice = .auto,
+            .provider_options = .{},
+        });
+        defer alloc.free(body_without);
+        const body_with = try build_for(definition, alloc, .{
+            .model = "model",
+            .instructions = &instructions,
+            .messages = &with_id,
+            .tool_choice = .auto,
+            .provider_options = .{},
+        });
+        defer alloc.free(body_with);
+        try std.testing.expectEqualStrings(body_without, body_with);
+    }
 }
