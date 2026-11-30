@@ -3677,6 +3677,7 @@ test "a GPT-6 compaction during the lower-effort resend after a cut reply names 
     };
     var gateway = FakeGateway.init(alloc, &completions);
     defer gateway.deinit();
+    gateway.allow_compaction_reply_tail = true;
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
     hooks.available_capability_overrides = &overrides;
@@ -3713,6 +3714,7 @@ test "a GPT-6 compaction while a request goes again without its refused updates 
     };
     var gateway = FakeGateway.init(alloc, &completions);
     defer gateway.deinit();
+    gateway.allow_compaction_reply_tail = true;
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
     hooks.available_capability_overrides = &overrides;
