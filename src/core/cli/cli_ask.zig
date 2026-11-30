@@ -1364,6 +1364,7 @@ const AskContext = struct {
             return;
         };
         defer self.alloc.free(safe);
+        // A failed write to stderr has nowhere else to go.
         self.writeLine(safe) catch {};
     }
 
