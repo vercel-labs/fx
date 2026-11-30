@@ -3184,6 +3184,64 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "Cmd+R refuses session switching while history browsing holds a draft behind the empty composer",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-session-picker-browsed-draft-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    const saved = "CMD_R_BROWSED_SAVED";
+    const prior = "CMD_R_BROWSED_PRIOR_PROMPT";
+    const draft = "keep this browsed draft";
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace);
+    writeFileSync(stderrPath, "");
+
+    const gateway = startFakeGateway([fakeGatewayFinalText(saved)]);
+    let active: TmuxSession | null = null;
+    try {
+      active = await TmuxSession.create({
+        cmd: FX_BIN,
+        cwd: realpathSync(workspace),
+        env: gatewayEnv(home, gateway),
+        stderrPath,
+        width: 100,
+        height: 30,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText(prior);
+      await active.waitForReplyAndTurnEnd(saved, TIMEOUT);
+      await active.waitForPane((pane) => isEmptyComposerLine(liveComposerLine(pane)), TIMEOUT);
+
+      // Up recalls the last prompt over a typed draft, and Ctrl+U clears it,
+      // so history browsing holds the draft behind an empty composer.
+      await active.sendLiteralText(draft);
+      await active.waitForPane((pane) => liveComposerLine(pane).includes(draft), TIMEOUT);
+      await active.sendKeys("C-a");
+      await active.sendKeys("Up");
+      await active.waitForPane((pane) => liveComposerLine(pane).includes(prior), TIMEOUT);
+      await active.sendKeys("C-u");
+      await active.waitForPane((pane) => isEmptyComposerLine(liveComposerLine(pane)), TIMEOUT);
+
+      await active.sendHexBytes(["1b", "5b", "31", "31", "34", "3b", "39", "75"]);
+      await active.waitForText("submit or clear the draft before switching sessions", TIMEOUT);
+      expect(stripAnsi(await active.capturePane())).not.toContain("Sessions");
+
+      // Down brings the draft back.
+      await active.sendKeys("Down");
+      await active.waitForPane((pane) => liveComposerLine(pane).includes(draft), TIMEOUT);
+      expect(gateway.requests).toHaveLength(1);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      if (active) await active.kill();
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
   "Ctrl-O viewer preserves hidden composer input while Ctrl-X stays inert",
   async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-full-transcript-input-")));

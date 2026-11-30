@@ -5610,6 +5610,43 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
   );
 
   test(
+    "custom shortcut to a preview command refuses while history browsing holds a draft behind the empty composer",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      writeProfile(fixture.settingsPath, { shortcuts: { "ctrl+f": "/credits" } });
+      const fake = startFakeGateway([fakeGatewayFinalText("PRIOR_REPLY_DONE")], { models: CURRENT_CATALOG });
+      session = await openShell(fixture, fake, CURRENT_FAST);
+      const liveComposer = (pane: string) => {
+        const grid = pane.split("\n");
+        return grid[composerRow(grid) - 1] ?? "";
+      };
+      await session.sendText("prior prompt");
+      await session.waitForPane(replySettled("PRIOR_REPLY_DONE"), TIMEOUT);
+
+      // Up recalls the last prompt over a typed draft, and Ctrl+U clears it,
+      // so history browsing holds the draft behind an empty composer.
+      await session.sendLiteralText("keep my browsed draft");
+      await session.waitForPane((pane) => liveComposer(pane).includes("keep my browsed draft"), TIMEOUT);
+      await session.sendKeys("C-a");
+      await session.sendKeys("Up");
+      await session.waitForPane((pane) => liveComposer(pane).includes("prior prompt"), TIMEOUT);
+      await session.sendKeys("C-u");
+      await session.waitForPane((pane) => liveComposer(pane).trim().length === 1, TIMEOUT);
+
+      await session.sendHexBytes(["06"]);
+      const refused = await session.waitForText("clear the draft to use this shortcut's command", TIMEOUT);
+      expect(liveComposer(refused)).not.toContain("/credits");
+
+      // Down brings the draft back.
+      await session.sendKeys("Down");
+      await session.waitForPane((pane) => liveComposer(pane).includes("keep my browsed draft"), TIMEOUT);
+      expect(fake.requests).toHaveLength(1);
+      expect(session.isAlive()).toBe(true);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "custom shortcut ctrl+f during a running turn ends the double-Esc interrupt, so the turn keeps running",
     async () => {
       const fixture = createModelsMenuFixture();
