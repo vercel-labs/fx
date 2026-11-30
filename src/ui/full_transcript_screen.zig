@@ -1238,6 +1238,39 @@ test "full projection shows a call's arguments once it starts, not while it stre
     try std.testing.expect(std.mem.find(u8, once_started, "query: STREAMED_QUERY") != null);
 }
 
+test "full projection shows a web search's whole query once, though core's status cuts it" {
+    const alloc = std.testing.allocator;
+    const query = "github free open source tool fetch web pages behind Cloudflare JavaScript challenge for AI agents (crawl4ai, firecrawl, camoufox)";
+    // Core cuts a query at 120 characters (`tool_presentation.formatWebSearchActionDetail`).
+    const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
+        .id = 1,
+        .bytes = @constCast("● Searched " ++ query[0..117] ++ "...\n"),
+        .class = .tool_status,
+    } }};
+    var details = [_]ToolDetailRecord{.{
+        .entry_id = 1,
+        .tool_name = try alloc.dupe(u8, "exa_search"),
+        .activity_kind = .read,
+        .arguments_json = try alloc.dupe(u8, "{\"query\":\"" ++ query ++ "\",\"num_results\":8,\"include_domains\":[\"github.com\"]}"),
+        .outcome = .completed,
+    }};
+    defer details[0].deinit(alloc);
+    const styles: transcript_blocks.Styles = .{ .system_notice_label_style = "", .system_notice_text_style = "", .reset_style = "", .dim_style = "", .red_style = "" };
+    var projection = try buildProjection(alloc, &entries, &details, &.{}, styles, 120, null);
+    defer projection.deinit(alloc);
+    const painted = try paintProjectionRowsForTest(alloc, &projection, 120);
+    defer alloc.free(painted);
+    errdefer std.debug.print("painted:\n{s}\n", .{painted});
+
+    try std.testing.expect(std.mem.find(u8, painted, "Searched github.com for “github free open source tool") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, painted, "camoufox)"));
+    try std.testing.expect(std.mem.find(u8, painted, "query: ") == null);
+    try std.testing.expect(std.mem.find(u8, painted, "...") == null);
+    // The other arguments keep their rows.
+    try std.testing.expect(std.mem.find(u8, painted, "num_results: 8") != null);
+    try std.testing.expect(std.mem.find(u8, painted, "include_domains: [\"github.com\"]") != null);
+}
+
 test "stored result projection streams terminal-safe head middle and tail pages" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -7033,6 +7066,7 @@ fn appendFullSemanticArguments(
             value == .string and
             std.mem.eql(u8, value.string, "exec")) continue;
         if (value == .string and argumentVisibleInToolHeading(entries, detail, value.string)) continue;
+        if (try tool_group_projection.expandedLineShowsArgument(alloc, detail, entry.key_ptr.*)) continue;
 
         var line: std.Io.Writer.Allocating = .init(alloc);
         defer line.deinit();

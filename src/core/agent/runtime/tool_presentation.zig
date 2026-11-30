@@ -868,7 +868,6 @@ pub fn activityKindForCall(
     registry: tool_dispatch.Registry,
     call: ToolCall,
 ) types.ToolActivityKind {
-    if (tooling_presentation.isProviderSearchAlias(call.name)) return .read;
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
     defer scratch_state.deinit();
     const shown = toolbox.shownBuiltinRun(scratch_state.allocator(), registry, call) catch |err| blk: {

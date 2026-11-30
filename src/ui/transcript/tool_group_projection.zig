@@ -1503,6 +1503,9 @@ const StoryTally = struct {
     /// not search.
     output_reads: usize = 0,
     web_searches: usize = 0,
+    /// Web searches that have not finished, so the header says "searching".
+    web_searches_running: usize = 0,
+    web_search_site: WebSearchSite = .none_yet,
     web_reads: usize = 0,
     commands: usize = 0,
     commands_local: usize = 0,
@@ -1663,9 +1666,9 @@ const StoryTally = struct {
                         self.tool_opens += 1;
                     }
                 } else if (tooling_presentation.isWebSearchName(name)) {
-                    // A provider's search under its own name, such as
-                    // `exa_search`, counts among the other searches.
                     self.web_searches += 1;
+                    if (record.outcome == null) self.web_searches_running += 1;
+                    self.web_search_site = self.web_search_site.add(try webSearchSites(scratch, record));
                 } else if (std.mem.eql(u8, name, "web_fetch")) {
                     self.web_reads += 1;
                 } else if (try moreOutputHandle(scratch, record) != null) {
@@ -2213,8 +2216,9 @@ fn workAmount(tally: StoryTally, kind: WorkKind) usize {
 }
 
 /// What the group did of `kind`, such as "read files" or "ran a command":
-/// "a" for one, the plural for more, and no number.
-fn workPhrase(tally: StoryTally, kind: WorkKind) []const u8 {
+/// "a" for one, the plural for more, and no number, except for web searches
+/// (`webSearchWorkPhrase`). The text lives in `scratch`.
+fn workPhrase(scratch: std.mem.Allocator, tally: StoryTally, kind: WorkKind) ![]const u8 {
     const one = workAmount(tally, kind) == 1;
     return switch (kind) {
         .edits => blk: {
@@ -2245,7 +2249,7 @@ fn workPhrase(tally: StoryTally, kind: WorkKind) []const u8 {
         .sessions => if (one) "checked a shell session" else "checked shell sessions",
         .mcp => if (one) "used an MCP tool" else "used MCP tools",
         .web_pages => if (one) "read a web page" else "read web pages",
-        .web_searches => "searched the web",
+        .web_searches => try webSearchWorkPhrase(scratch, tally),
         .tool_opens => if (one) "opened a tool" else "opened tools",
         .skill_opens => if (one) "opened a skill" else "opened skills",
         .toolbox_searches => "searched the toolbox",
@@ -2277,6 +2281,147 @@ fn subagentWorkPhrase(tally: StoryTally, one: bool) []const u8 {
         return if (rows.waitedForOne()) "waited for a subagent" else "waited for subagents";
     }
     return if (one) "used a subagent" else "used subagents";
+}
+
+/// Where a web search looked when it kept to no sites.
+const whole_web_label = "the web";
+
+/// The argument a web search names what it looks for in.
+const web_search_query_argument = "query";
+
+/// The sites a group's web searches kept to: none counted yet, the same
+/// sites for every search, which the header names, or the web, once a search
+/// kept to none or to other sites.
+const WebSearchSite = union(enum) {
+    none_yet,
+    shared: []const u8,
+    the_web,
+
+    /// The sites once one more search, which kept to `sites`, counts.
+    fn add(self: WebSearchSite, sites: ?[]const u8) WebSearchSite {
+        const named = sites orelse return .the_web;
+        return switch (self) {
+            .none_yet => .{ .shared = named },
+            .shared => |shared| if (std.mem.eql(u8, shared, named)) self else .the_web,
+            .the_web => .the_web,
+        };
+    }
+};
+
+/// What a group did with web searches, such as "searched github.com · 4
+/// queries": "searching" while one runs, the sites every search kept to or
+/// the web, and how many searches it made, when more than one. The text
+/// lives in `scratch`.
+fn webSearchWorkPhrase(scratch: std.mem.Allocator, tally: StoryTally) ![]const u8 {
+    const verb = if (tally.web_searches_running > 0) "searching " else "searched ";
+    const sites = switch (tally.web_search_site) {
+        .shared => |shared| shared,
+        .none_yet, .the_web => whole_web_label,
+    };
+    const count = if (tally.web_searches > 1) try countNote(scratch, " · ", tally.web_searches, " queries") else "";
+    return std.mem.concat(scratch, u8, &.{ verb, sites, count });
+}
+
+/// The sites a web search kept to, as its rows name them, such as
+/// "github.com, gitlab.com", terminal-safe, in `scratch`. Null for a search
+/// that kept to none, or whose sites fx cannot name
+/// (`tool_presentation.webSearchSiteArgument`).
+fn webSearchSites(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?[]const u8 {
+    const argument = tooling_presentation.webSearchSiteArgument(record.tool_name) orelse return null;
+    const json = record.arguments_json orelse return null;
+    const raw = switch (jsonField(scratch, json, argument) orelse return null) {
+        .array => |raw| raw,
+        else => return null,
+    };
+    if (json_depth.exceeds(raw)) return null;
+    const sites = json_decode.parseFromSliceLeaky([]const []const u8, scratch, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    var out: std.Io.Writer.Allocating = .init(scratch);
+    for (sites) |site| {
+        if (site.len == 0) continue;
+        if (out.written().len > 0) out.writer.writeAll(", ") catch return error.OutOfMemory;
+        writeTerminalSafe(&out.writer, site) catch return error.OutOfMemory;
+    }
+    return if (out.written().len == 0) null else out.written();
+}
+
+/// A web search as its rows name it: its query, terminal-safe, the sites it
+/// kept to, and whether it still runs.
+const WebSearchCall = struct {
+    query: []const u8,
+    sites: ?[]const u8,
+    running: bool,
+};
+
+/// The web search a call made, in `scratch`. Null for a call that is not a
+/// web search, or one that failed, was denied, or names no query, whose row
+/// keeps core's words.
+fn webSearchCall(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?WebSearchCall {
+    if (!tooling_presentation.isWebSearchName(record.tool_name)) return null;
+    if (storyCallFailed(record)) return null;
+    const running = if (record.outcome) |outcome| switch (outcome) {
+        .completed => false,
+        else => return null,
+    } else true;
+    const query = storyArgString(scratch, record, web_search_query_argument) orelse return null;
+    return .{ .query = try terminalSafeText(scratch, query), .sites = try webSearchSites(scratch, record), .running = running };
+}
+
+/// How a web search's row names it.
+const WebSearchRowForm = union(enum) {
+    /// A row with no header above it: "Searched github.com for “zig”".
+    lone,
+    /// A row under the group's header.
+    child: struct {
+        /// The row says its verb, as under a header that names other work
+        /// too: "Searched “zig”". Under a header that names only web
+        /// searches, the row is the query alone.
+        verb: bool,
+        /// The header names the sites every search kept to, so the row
+        /// does not; otherwise the row names its own: "“zig” · github.com".
+        sites_in_header: bool,
+    },
+};
+
+/// A web search row's words, and its sites, which stay when the row clips.
+const WebSearchRowText = struct { phrase: []const u8, sites: []const u8 };
+
+/// The words of a row for the web search `call` in `form`, in `scratch`.
+fn webSearchRowText(scratch: std.mem.Allocator, call: WebSearchCall, form: WebSearchRowForm) !WebSearchRowText {
+    const verb = if (call.running) "Searching " else "Searched ";
+    const quoted = try std.mem.concat(scratch, u8, &.{ "“", call.query, "”" });
+    switch (form) {
+        .lone => return .{ .phrase = try std.mem.concat(scratch, u8, &.{ verb, call.sites orelse whole_web_label, " for ", quoted }), .sites = "" },
+        .child => |child| {
+            const phrase = if (child.verb) try std.mem.concat(scratch, u8, &.{ verb, quoted }) else quoted;
+            const named_sites = if (child.sites_in_header) null else call.sites;
+            return .{ .phrase = phrase, .sites = if (named_sites) |sites| try std.mem.concat(scratch, u8, &.{ " · ", sites }) else "" };
+        },
+    }
+}
+
+/// How the web searches among a group's `rows` name themselves under its
+/// header: with no verb when the group holds only web searches, and with no
+/// sites when the header names the ones every search kept to.
+fn webSearchChildForm(rows: []const StoryRow, tally: StoryTally) WebSearchRowForm {
+    const only_searches = for (rows) |row| {
+        const record = row.detail orelse break false;
+        if (!tooling_presentation.isWebSearchName(record.tool_name)) break false;
+    } else true;
+    return .{ .child = .{ .verb = !only_searches, .sites_in_header = tally.web_search_site == .shared } };
+}
+
+/// Whether a call's Ctrl+O line names its argument `name` whole, so the
+/// argument needs no row of its own: a web search's line names its query
+/// from the call's arguments (`formatExpandedChild`), whatever core's status
+/// cut.
+pub fn expandedLineShowsArgument(alloc: std.mem.Allocator, record: *const ToolDetailRecord, name: []const u8) !bool {
+    if (!std.mem.eql(u8, name, web_search_query_argument)) return false;
+    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_state.deinit();
+    return try webSearchCall(scratch_state.allocator(), record) != null;
 }
 
 /// "● Edited a file, ran commands ✓": what the group did, like a short
@@ -2312,14 +2457,14 @@ fn formatStoryHeader(scratch: std.mem.Allocator, tally: StoryTally, summary: Sum
     var mark_shown = true;
     var mark_part: ?usize = null;
     if (kinds.items.len > 0) {
-        const first = workPhrase(tally, kinds.items[0]);
+        const first = try workPhrase(scratch, tally, kinds.items[0]);
         try lead.writer.writeByte(std.ascii.toUpper(first[0]));
         try lead.writer.writeAll(first[1..]);
         if (collapsed and kinds.items[0] == .edits) try writeDiffTotals(&lead.writer, tally.diff, style);
         const named = @min(kinds.items.len, header_max_parts);
         for (kinds.items[1..named]) |kind| {
             if (kind == .commands) mark_part = parts.items.len;
-            try parts.append(scratch, try std.mem.concat(scratch, u8, &.{ ", ", workPhrase(tally, kind) }));
+            try parts.append(scratch, try std.mem.concat(scratch, u8, &.{ ", ", try workPhrase(scratch, tally, kind) }));
         }
         if (kinds.items.len > named) try parts.append(scratch, ", and more");
         for (kinds.items[named..]) |kind| if (kind == .commands) {
@@ -2540,6 +2685,9 @@ const StoryRow = struct {
     /// How many calls later rows that said the same stood for, which
     /// joinRepeatedRows folded into this one.
     joined_calls: usize = 0,
+    /// How the row names a web search, once the group's header is known
+    /// (`webSearchChildForm`).
+    web_search_form: WebSearchRowForm = .lone,
 };
 
 /// The name a call adds to a `.read`, `.search`, `.more_output`,
@@ -3365,7 +3513,7 @@ fn searchedOutputName(
 ) !OutputSourceName {
     if (output_sources.get(handle)) |index| {
         const tool = details[index].tool_name;
-        if (tooling_presentation.isWebSearchName(tool) or tooling_presentation.isProviderSearchAlias(tool)) return .{ .full = handle, .short = web_results_label };
+        if (tooling_presentation.isWebSearchName(tool)) return .{ .full = handle, .short = web_results_label };
     }
     const name = try savedOutputName(scratch, handle, phrase_source, details, output_sources) orelse
         OutputSourceName{ .full = handle, .short = read_tool_result_presentation.savedOutputNoun(handle) };
@@ -3654,8 +3802,9 @@ test "a group that searches the web, fetches two pages, and searches the saved r
     };
     const search = ToolDetailRecord{ .entry_id = 4, .tool_name = @constCast("read_tool_result"), .activity_kind = .read, .arguments_json = @constCast("{\"handle\":\"" ++ handle ++ "\",\"query\":\"\\\"url\\\":\\\"https://agentclientprotocol.com\"}"), .outcome = .completed };
     const Case = struct { tool: []const u8, header: []const u8 };
+    // A provider's search under its own name is a web search too.
     const cases = [_]Case{
-        .{ .tool = "exa_search", .header = "● Searched · 1 denied" },
+        .{ .tool = "exa_search", .header = "● Searched the web, searched · 1 denied" },
         .{ .tool = "web_search", .header = "● Searched the web, searched · 1 denied" },
     };
     for (cases) |case| {
@@ -3679,8 +3828,8 @@ test "a row and its Ctrl+O line show a control byte in core's status as its esca
     const labelled = TranscriptEntry{ .raw_bytes = .{ .id = 3, .bytes = "● Ran\xc2\x9b31m printf ok\n", .class = .tool_status } };
     const Case = struct { entry: TranscriptEntry, detail: ToolDetailRecord, row: ?[]const u8, shown: []const u8 };
     const cases = [_]Case{
-        .{ .entry = searched, .detail = .{ .entry_id = 1, .tool_name = @constCast("exa_search"), .activity_kind = .read, .arguments_json = @constCast("{\"query\":\"a\\u009b31mred\"}"), .outcome = .completed }, .row = "● Searched a\\u{009b}31mred", .shown = "a\\u{009b}31mred" },
-        .{ .entry = searched, .detail = .{ .entry_id = 1, .tool_name = @constCast("web_search"), .activity_kind = .read, .arguments_json = @constCast("{\"query\":\"a\\u009b31mred\"}"), .outcome = .completed }, .row = "● Searched a\\u{009b}31mred", .shown = "a\\u{009b}31mred" },
+        .{ .entry = searched, .detail = .{ .entry_id = 1, .tool_name = @constCast("exa_search"), .activity_kind = .read, .arguments_json = @constCast("{\"query\":\"a\\u009b31mred\"}"), .outcome = .completed }, .row = "● Searched the web for “a\\u{009b}31mred”", .shown = "a\\u{009b}31mred" },
+        .{ .entry = searched, .detail = .{ .entry_id = 1, .tool_name = @constCast("web_search"), .activity_kind = .read, .arguments_json = @constCast("{\"query\":\"a\\u009b31mred\"}"), .outcome = .completed }, .row = "● Searched the web for “a\\u{009b}31mred”", .shown = "a\\u{009b}31mred" },
         // A command's line colors its syntax.
         .{ .entry = ran, .detail = storyCommandDetail(2, "{\"action\":\"run\",\"command\":\"printf a\\u009b31mred\"}", 0, null), .row = null, .shown = "a\\u{009b}31mred" },
         // A command's row words it from the command the model sent, so only
@@ -3700,6 +3849,222 @@ test "a row and its Ctrl+O line show a control byte in core's status as its esca
         // The words the terminal shows, without the syntax colors.
         const visible = (try normalizeStatusPhrase(scratch_state.allocator(), std.mem.trim(u8, line, "\n"))).?;
         try std.testing.expect(std.mem.find(u8, visible, case.shown) != null);
+    }
+}
+
+/// A web search call as the transcript holds it: core's status, which cuts
+/// the query at 120 characters (`tool_presentation.formatWebSearchActionDetail`)
+/// and adds `core_filter` after it, and the record with the call's
+/// arguments. A null `outcome` is a call that still runs.
+const SearchCallForTest = struct { entry: TranscriptEntry, detail: ToolDetailRecord };
+
+fn webSearchCallForTest(
+    comptime id: u32,
+    comptime tool: []const u8,
+    comptime query: []const u8,
+    comptime other_arguments: []const u8,
+    comptime core_filter: []const u8,
+    comptime outcome: ?types.ToolOutcomeKind,
+) SearchCallForTest {
+    const core_query = if (query.len <= 120) query else query[0..117] ++ "...";
+    const verb = if (outcome == null) "Searching" else "Searched";
+    return .{
+        .entry = .{ .raw_bytes = .{ .id = id, .bytes = "● " ++ verb ++ " " ++ core_query ++ core_filter ++ "\n", .class = .tool_status } },
+        .detail = .{
+            .entry_id = id,
+            .tool_name = @constCast(tool),
+            .activity_kind = .read,
+            .arguments_json = @constCast("{\"query\":\"" ++ query ++ "\"" ++ other_arguments ++ "}"),
+            .outcome = outcome,
+        },
+    };
+}
+
+/// Checks that `calls` show as `want` at `cols`, live, where they share one
+/// presentation group, and after a resume, where none has one.
+fn expectSearchRowsForTest(alloc: std.mem.Allocator, calls: []const SearchCallForTest, cols: u16, want: []const u8) !void {
+    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    const entries = try scratch.alloc(TranscriptEntry, calls.len);
+    const resumed = try scratch.alloc(ToolDetailRecord, calls.len);
+    const live = try scratch.alloc(ToolDetailRecord, calls.len);
+    for (calls, entries, resumed, live) |call, *entry, *resumed_detail, *live_detail| {
+        entry.* = call.entry;
+        resumed_detail.* = call.detail;
+        live_detail.* = call.detail;
+        live_detail.presentation_group_id = .{ .turn_id = 1, .anchor_step_id = 1 };
+    }
+    var expected: std.Io.Writer.Allocating = .init(scratch);
+    var actual: std.Io.Writer.Allocating = .init(scratch);
+    for ([_]struct { name: []const u8, details: []const ToolDetailRecord }{ .{ .name = "live", .details = live }, .{ .name = "resumed", .details = resumed } }) |view| {
+        const painted = try paintedGroupForTest(scratch, entries, view.details, cols);
+        const text = try visibleLinesForTest(scratch, painted, cols);
+        try expected.writer.print("{d} {s}:\n{s}\n", .{ cols, view.name, want });
+        try actual.writer.print("{d} {s}:\n{s}\n", .{ cols, view.name, std.mem.trim(u8, text, "\n") });
+    }
+    try std.testing.expectEqualStrings(expected.written(), actual.written());
+}
+
+/// Four searches a model kept to github.com, with "github" in each query too.
+const github_queries_for_test = [_][]const u8{
+    "github zaubacorp scraper python Indian company registry MCA data CIN directors",
+    "github scraper import export shipment records bill of lading buyer supplier free open source India customs data",
+    "github open source Indian company data API MCA21 company master data free dataset OpenCorporates alternative",
+    "github free open source tool fetch web pages behind Cloudflare JavaScript challenge for AI agents (crawl4ai, firecrawl, camoufox)",
+};
+const github_filter_for_test = ",\"num_results\":8,\"include_domains\":[\"github.com\"]";
+
+fn githubSearchesForTest(comptime outcome: ?types.ToolOutcomeKind) [github_queries_for_test.len]SearchCallForTest {
+    var calls: [github_queries_for_test.len]SearchCallForTest = undefined;
+    inline for (github_queries_for_test, 0..) |query, index| {
+        calls[index] = webSearchCallForTest(index + 1, "exa_search", query, github_filter_for_test, "", outcome);
+    }
+    return calls;
+}
+
+test "a group of web searches kept to one site names the site and counts the searches, and each row shows only its query" {
+    const alloc = std.testing.allocator;
+    const done = githubSearchesForTest(.completed);
+    const running = githubSearchesForTest(null);
+    // The site is the header's to name; the query stays as the model sent it.
+    try expectSearchRowsForTest(alloc, &done, 120,
+        \\● Searched github.com · 4 queries
+        \\├ “github zaubacorp scraper python Indian company registry MCA data CIN directors”
+        \\├ “github scraper import export shipment records bill of lading buyer supplier free open source India customs data”
+        \\├ “github open source Indian company data API MCA21 company master data free dataset OpenCorporates alternative”
+        \\└ “github free open source tool fetch web pages behind Cloudflare JavaScript challenge for AI agents (crawl4ai, firecra…
+    );
+    try expectSearchRowsForTest(alloc, &done, 40,
+        \\● Searched github.com · 4 queries
+        \\├ “github zaubacorp scraper python Indi…
+        \\├ “github scraper import export shipmen…
+        \\├ “github open source Indian company da…
+        \\└ “github free open source tool fetch w…
+    );
+    // While a search runs, the header says so, since the rows have no verb.
+    try expectSearchRowsForTest(alloc, &running, 120,
+        \\● Searching github.com · 4 queries
+        \\├ “github zaubacorp scraper python Indian company registry MCA data CIN directors”
+        \\├ “github scraper import export shipment records bill of lading buyer supplier free open source India customs data”
+        \\├ “github open source Indian company data API MCA21 company master data free dataset OpenCorporates alternative”
+        \\└ “github free open source tool fetch web pages behind Cloudflare JavaScript challenge for AI agents (crawl4ai, firecra…
+    );
+    const half_done = [_]SearchCallForTest{ done[0], done[1], running[2], running[3] };
+    try expectSearchRowsForTest(alloc, &half_done, 40,
+        \\● Searching github.com · 4 queries
+        \\├ “github zaubacorp scraper python Indi…
+        \\├ “github scraper import export shipmen…
+        \\├ “github open source Indian company da…
+        \\└ “github free open source tool fetch w…
+    );
+}
+
+test "a single web search names the site it was kept to, or the web, and its query" {
+    const alloc = std.testing.allocator;
+    const Case = struct { call: SearchCallForTest, cols: u16, row: []const u8 };
+    const cases = [_]Case{
+        .{ .call = webSearchCallForTest(1, "exa_search", github_queries_for_test[1], github_filter_for_test, "", .completed), .cols = 120, .row = "● Searched github.com for “github scraper import export shipment records bill of lading buyer supplier free open source…" },
+        .{ .call = webSearchCallForTest(1, "exa_search", github_queries_for_test[1], github_filter_for_test, "", .completed), .cols = 40, .row = "● Searched github.com for “github scrap…" },
+        .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", "", "", .completed), .cols = 120, .row = "● Searched the web for “zig 0.17 release notes”" },
+        .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", "", "", null), .cols = 120, .row = "● Searching the web for “zig 0.17 release notes”" },
+        .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", ",\"include_domains\":[\"github.com\",\"gitlab.com\"]", "", .completed), .cols = 120, .row = "● Searched github.com, gitlab.com for “zig 0.17 release notes”" },
+        // fx's own web search keeps to sites in `allowed_domains`, which core
+        // writes after the query.
+        .{ .call = webSearchCallForTest(1, "web_search", "zig 0.17 release notes", ",\"allowed_domains\":[\"github.com\"]", " | allowed: github.com", .completed), .cols = 120, .row = "● Searched github.com for “zig 0.17 release notes”" },
+        // A blocked site is not where the search looked; Ctrl+O lists it.
+        .{ .call = webSearchCallForTest(1, "web_search", "zig 0.17 release notes", ",\"blocked_domains\":[\"spam.example\"]", " | blocked: spam.example", .completed), .cols = 120, .row = "● Searched the web for “zig 0.17 release notes”" },
+        // fx does not know the words Perplexity and Parallel take a site in,
+        // so their searches read as searches of the web.
+        .{ .call = webSearchCallForTest(1, "perplexity_search", "zig 0.17 release notes", ",\"include_domains\":[\"github.com\"]", "", .completed), .cols = 120, .row = "● Searched the web for “zig 0.17 release notes”" },
+        .{ .call = webSearchCallForTest(1, "parallel_search", "zig 0.17 release notes", ",\"include_domains\":[\"github.com\"]", "", .completed), .cols = 120, .row = "● Searched the web for “zig 0.17 release notes”" },
+    };
+    for (cases) |case| try expectSearchRowsForTest(alloc, &.{case.call}, case.cols, case.row);
+}
+
+test "web searches kept to different sites name the web, and each row names its own site" {
+    const alloc = std.testing.allocator;
+    const calls = [_]SearchCallForTest{
+        webSearchCallForTest(1, "exa_search", github_queries_for_test[1], github_filter_for_test, "", .completed),
+        webSearchCallForTest(2, "exa_search", "mca21 company master data client", ",\"include_domains\":[\"pypi.org\"]", "", .completed),
+        webSearchCallForTest(3, "exa_search", "indian company registry data", "", "", .completed),
+    };
+    // A long query gives way before its site does.
+    try expectSearchRowsForTest(alloc, &calls, 120,
+        \\● Searched the web · 3 queries
+        \\├ “github scraper import export shipment records bill of lading buyer supplier free open source India cust… · github.com
+        \\├ “mca21 company master data client” · pypi.org
+        \\└ “indian company registry data”
+    );
+    try expectSearchRowsForTest(alloc, &calls, 40,
+        \\● Searched the web · 3 queries
+        \\├ “github scraper import e… · github.com
+        \\├ “mca21 company master data… · pypi.org
+        \\└ “indian company registry data”
+    );
+}
+
+test "web searches in a group with other work keep their verb, and the header counts only the searches" {
+    const alloc = std.testing.allocator;
+    const readme = "https://github.com/example/scraper/blob/main/README.md";
+    const fetch = SearchCallForTest{ .entry = fetchEntryForTest(9, "● Fetched " ++ readme ++ "\n"), .detail = fetchDetailForTest(9, readme, .completed) };
+    const first = webSearchCallForTest(1, "exa_search", github_queries_for_test[0], github_filter_for_test, "", .completed);
+    const second = webSearchCallForTest(2, "exa_search", github_queries_for_test[2], github_filter_for_test, "", .completed);
+    try expectSearchRowsForTest(alloc, &.{ first, second, fetch }, 120,
+        \\● Searched github.com · 2 queries, read a web page
+        \\├ Searched “github zaubacorp scraper python Indian company registry MCA data CIN directors”
+        \\├ Searched “github open source Indian company data API MCA21 company master data free dataset OpenCorporates alternativ…
+        \\└ Fetched README.md · github.com
+    );
+    try expectSearchRowsForTest(alloc, &.{ first, second, fetch }, 40,
+        \\● Searched github.com · 2 queries …
+        \\├ Searched “github zaubacorp scraper py…
+        \\├ Searched “github open source Indian c…
+        \\└ Fetched README.md · github.com
+    );
+    // One search has no count, and a search kept to another site names it.
+    const pypi = webSearchCallForTest(2, "exa_search", "mca21 client", ",\"include_domains\":[\"pypi.org\"]", "", .completed);
+    try expectSearchRowsForTest(alloc, &.{ first, fetch }, 120,
+        \\● Read a web page, searched github.com
+        \\├ Searched “github zaubacorp scraper python Indian company registry MCA data CIN directors”
+        \\└ Fetched README.md · github.com
+    );
+    try expectSearchRowsForTest(alloc, &.{ first, pypi, fetch }, 120,
+        \\● Searched the web · 2 queries, read a web page
+        \\├ Searched “github zaubacorp scraper python Indian company registry MCA data CIN directors” · github.com
+        \\├ Searched “mca21 client” · pypi.org
+        \\└ Fetched README.md · github.com
+    );
+}
+
+test "a web search the model made again shows once with its calls counted, and the header counts every search" {
+    const alloc = std.testing.allocator;
+    const notes = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", github_filter_for_test, "", .completed);
+    var again = notes;
+    again.entry.raw_bytes.id = 2;
+    again.detail.entry_id = 2;
+    try expectSearchRowsForTest(alloc, &.{ notes, again }, 120, "● Searched github.com for “zig 0.17 release notes” · 2 calls");
+    const changelog = webSearchCallForTest(3, "exa_search", "zig 0.17 changelog", github_filter_for_test, "", .completed);
+    try expectSearchRowsForTest(alloc, &.{ notes, again, changelog }, 120,
+        \\● Searched github.com · 3 queries
+        \\├ “zig 0.17 release notes” · 2 calls
+        \\└ “zig 0.17 changelog”
+    );
+}
+
+test "a web search's Ctrl+O line shows its site and its whole query, which core's status cuts" {
+    const alloc = std.testing.allocator;
+    const Case = struct { call: SearchCallForTest, line: []const u8 };
+    const cases = [_]Case{
+        .{ .call = webSearchCallForTest(1, "exa_search", github_queries_for_test[3], github_filter_for_test, "", .completed), .line = "● Searched github.com for “" ++ github_queries_for_test[3] ++ "”" },
+        .{ .call = webSearchCallForTest(1, "exa_search", github_queries_for_test[3], github_filter_for_test, "", null), .line = "● Searching github.com for “" ++ github_queries_for_test[3] ++ "”" },
+        .{ .call = webSearchCallForTest(1, "web_search", "zig 0.17 release notes", ",\"allowed_domains\":[\"github.com\"]", " | allowed: github.com", .completed), .line = "● Searched github.com for “zig 0.17 release notes”" },
+        .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", "", "", .completed), .line = "● Searched the web for “zig 0.17 release notes”" },
+    };
+    for (cases) |case| {
+        const line = try formatExpandedChild(alloc, case.call.entry, &case.call.detail);
+        defer alloc.free(line);
+        try std.testing.expectEqualStrings(case.line, line);
     }
 }
 
@@ -5945,7 +6310,9 @@ const StoryRowText = struct {
     display: []const u8,
     /// The phrase alone, which clips first when the row is too wide.
     body: []const u8,
-    /// How many calls share the row, such as " ×3" or " · 2 calls".
+    /// What stays when the row clips: a web search's sites, such as
+    /// " · github.com", and how many calls share the row, such as " ×3" or
+    /// " · 2 calls".
     suffix: []const u8,
     /// Why the row's latest call failed, in one short line, or "".
     reason: []const u8 = "",
@@ -6000,7 +6367,15 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
     const reprojected_phrase = try reprojectTruncatedCommandPhrase(scratch, raw_phrase, row.detail) orelse raw_phrase;
     const full_phrase = try checkRowPhrase(scratch, row, reprojected_phrase) orelse reprojected_phrase;
     const agent_phrase = if (row.detail) |record| try subagentRowPhrase(scratch, full_phrase, record, row.starts) else null;
-    const named_phrase = if (try savedReadRowPhrase(scratch, row)) |saved|
+    // A web search's row takes its words from the call's arguments, since
+    // core's status cuts a long query and names no site (`webSearchRowText`).
+    const search_text: ?WebSearchRowText = if (row.detail) |record|
+        if (try webSearchCall(scratch, record)) |call| try webSearchRowText(scratch, call, row.web_search_form) else null
+    else
+        null;
+    const named_phrase = if (search_text) |search|
+        search.phrase
+    else if (try savedReadRowPhrase(scratch, row)) |saved|
         saved
     else if (try fetchRowPhrase(scratch, full_phrase, row)) |fetch|
         fetch
@@ -6069,10 +6444,11 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
         // A row of reopened records says how many it holds in its phrase.
         .single, .subagent, .subagent_wait, .commands, .reopened => "",
     };
+    const tail = if (search_text) |search| try std.mem.concat(scratch, u8, &.{ search.sites, suffix }) else suffix;
     return .{
-        .display = if (suffix.len == 0) display else try std.mem.concat(scratch, u8, &.{ display, suffix }),
+        .display = if (tail.len == 0) display else try std.mem.concat(scratch, u8, &.{ display, tail }),
         .body = display,
-        .suffix = suffix,
+        .suffix = tail,
         .reason = reason,
         .fewer_steps = fewer_steps,
     };
@@ -6913,9 +7289,11 @@ fn writeGroupBlock(
     if (collapse_tool_calls) return header;
     try out.writeAll(header);
 
+    const search_form = webSearchChildForm(rows.items, tally);
     if (single_row) |row| {
         try writeRowDetails(alloc, scratch, out, lines, row, "  ", cols, style);
     } else for (rows.items, 0..) |*row, row_index| {
+        row.web_search_form = search_form;
         const text = try storyRowText(scratch, row, style, cols);
         const last_static_row = !focused_in_group and row_index + 1 == rows.items.len;
         const clipped = try clipStoryRow(scratch, if (last_static_row) "└ " else "├ ", row, &text, "", cols, style);
@@ -8548,8 +8926,11 @@ fn formatExpandedChild(
     const reopened = if (detail) |record| try reopenedCall(scratch, record) else null;
     // Expanded rows carry no ambient text style, so tokens highlight over the
     // terminal default foreground.
+    const search = if (detail) |record| try webSearchCall(scratch, record) else null;
     const display_phrase = if (reopened) |call|
         try std.mem.concat(scratch, u8, &.{ call.phrase, " (", call.id, ")" })
+    else if (search) |call|
+        (try webSearchRowText(scratch, call, .lone)).phrase
     else
         try shownStatusPhrase(scratch, phrase, detail, "");
     const marker = statusMarker(entry);
