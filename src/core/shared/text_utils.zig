@@ -1372,10 +1372,11 @@ const secret_prefix_room_bytes = 64;
 /// Whether the last secret that masking finds near the end of `line` ends at
 /// its end. It reads the last `secret_line_end_window_bytes` of the line. When
 /// none ends there and the run of secret bytes that ends the line starts
-/// before that window, as a long OIDC token after `Bearer ` can, it also looks
-/// for the secret that holds the run where the run starts, up to
-/// `max_secret_lookback` bytes back: once, from `secret_prefix_room_bytes`
-/// before the run's start. So a long run costs one walk over it, not a search
+/// before that window, as a long OIDC token after `Bearer ` or a long
+/// `?access_token=` value in a URL can, it also looks for the secret that
+/// holds the run, up to `max_secret_lookback` bytes back: once, from
+/// `secret_prefix_room_bytes` before the run's start, and inside the run only
+/// where a key can start. So a long run costs one walk over it, not a search
 /// at each of its bytes.
 fn secretEndsLine(line: []const u8) bool {
     const window_start = line.len -| secret_line_end_window_bytes;
@@ -1388,10 +1389,22 @@ fn secretEndsLine(line: []const u8) bool {
     if (window_start == 0) return false;
     var run_start = line.len;
     const lowest = line.len -| max_secret_lookback;
-    while (run_start > lowest and inSecretRun(line[run_start - 1])) run_start -= 1;
+    // Whether the run holds a byte that ends a key's name, after which a key
+    // can start inside the run.
+    var key_break_in_run = false;
+    while (run_start > lowest and inSecretRun(line[run_start - 1])) {
+        run_start -= 1;
+        if (!isAssignmentKeyChar(line[run_start])) key_break_in_run = true;
+    }
     if (run_start >= window_start + secret_prefix_room_bytes) return false;
+    // From room for a prefix such as `Bearer ` before the run, through the
+    // run up to the window. Inside the run a secret can start only after a
+    // byte that cannot be part of a key's name, such as `?`, `&`, `/`, or `.`:
+    // every match rejects a start right after one that can.
+    const walk_end = @min(line.len, if (key_break_in_run) window_start + secret_prefix_room_bytes else run_start + 1);
     var at = run_start -| secret_prefix_room_bytes;
-    while (at <= run_start and at < line.len) : (at += 1) {
+    while (at < walk_end) : (at += 1) {
+        if (at > run_start and isAssignmentKeyChar(line[at - 1])) continue;
         const span = findSecretSpan(line, at) orelse continue;
         if (span.prefix_end + span.value_len == line.len) return true;
     }
@@ -1612,6 +1625,18 @@ test "split secret joins keep a secret that starts the next line and reach past 
     const long = "Bearer " ++ repeat("J", 1100);
     try std.testing.expectEqualStrings(long ++ "TAIL3 ok", try joinLinesInsideSecrets(arena, long ++ "\nTAIL3 ok"));
     try std.testing.expectEqualStrings(long ++ "\n[redacted] ok", try maskSecretTailsAfterBreaks(arena, long ++ "\nTAIL3 ok"));
+    // A long value whose key starts inside the run, after `?`, `&`, or `.`.
+    for ([_][]const u8{
+        "https://example.com/cb?access_token=" ++ repeat("V", 1500),
+        "https://example.com/cb?a=1&access_token=" ++ repeat("V", 1500),
+        "export CFG.API_KEY=" ++ repeat("V", 1500),
+    }) |head_line| {
+        const text = try std.mem.concat(arena, u8, &.{ head_line, "\nTAIL4 ok" });
+        const joined = try std.mem.concat(arena, u8, &.{ head_line, "TAIL4 ok" });
+        const masked = try std.mem.concat(arena, u8, &.{ head_line, "\n[redacted] ok" });
+        try std.testing.expectEqualStrings(joined, try joinLinesInsideSecrets(arena, text));
+        try std.testing.expectEqualStrings(masked, try maskSecretTailsAfterBreaks(arena, text));
+    }
 }
 
 /// How far back from a cut marker `maskSecretsCutShort` looks for the start
