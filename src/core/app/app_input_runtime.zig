@@ -1083,6 +1083,13 @@ pub fn Runtime(comptime App: type) type {
                 .remapped_byte, .paste_start, .paste_end, .ignore, .escape => {},
                 else => _ = disarmEscapeInterrupt(app, "semantic_action"),
             }
+            // A key such as an arrow, Home, or Ctrl+T ends an armed double-Esc
+            // clear too, as a typed key does, so Esc, Left, Esc keeps the
+            // draft. Mouse reports are not keys.
+            switch (resolved) {
+                .remapped_byte, .paste_start, .paste_end, .ignore, .escape, .mouse_wheel, .mouse_pointer => {},
+                else => if (disarmEscapeClear(app)) app.shell.render_requests.request(.footer),
+            }
 
             if (resolved == .escape) {
                 if (try full_transcript_rt.routeAction(app, agents.screenAgentOf(app), resolved)) {
@@ -1100,10 +1107,11 @@ pub fn Runtime(comptime App: type) type {
             }
 
             if (try full_transcript_rt.routeAction(app, agents.screenAgentOf(app), resolved)) {
-                // A Kitty Ctrl+C arrives as its byte, which the transcript
-                // takes as its own key.
+                // A Kitty Ctrl+C or Ctrl+L arrives as its byte, which the
+                // transcript takes as its own key. Either ends an armed exit,
+                // as the raw byte does.
                 switch (resolved) {
-                    .remapped_byte => |byte| endArmedExitOnCtrlC(app, byte),
+                    .remapped_byte => |byte| if (byte == 3) endArmedExitOnCtrlC(app, byte) else disarmCtrlCExit(app, "raw_input"),
                     else => {},
                 }
                 return .done;
@@ -9523,7 +9531,7 @@ test "Ctrl+C that a question or approval prompt takes ends an exit armed before 
     }
 }
 
-const ArmedExitSurface = enum { sign_in_code, transcript_raw, transcript_kitty };
+const ArmedExitSurface = enum { sign_in_code, transcript_raw, transcript_kitty, transcript_kitty_redraw };
 
 /// Opens `surface`, arms the Ctrl+C exit as if the hint showed when the surface
 /// opened, and sends Ctrl+C. The surface takes the key, so the exit must end.
@@ -9543,12 +9551,14 @@ fn expectSurfaceCtrlCEndsArmedExit(surface: ArmedExitSurface) !void {
             try enterPendingDecodedTestSignIn(&app, alloc);
             try std.testing.expect(app.auth.toggleSignInCodeEntry());
         },
-        .transcript_raw, .transcript_kitty => activateFullTranscriptForRoutingTest(&app),
+        .transcript_raw, .transcript_kitty, .transcript_kitty_redraw => activateFullTranscriptForRoutingTest(&app),
     }
     armCtrlCExitForTest(&app.input_runtime, io_mod.milliTimestamp());
 
     switch (surface) {
         .transcript_kitty => try feedRoutingBytes(&app, "\x1b[99;5u"),
+        // A Kitty Ctrl+L, which the transcript takes to redraw.
+        .transcript_kitty_redraw => try feedRoutingBytes(&app, "\x1b[108;5u"),
         else => try feedRoutingBytes(&app, "\x03"),
     }
     try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
@@ -9565,6 +9575,27 @@ test "Ctrl+C that the full transcript takes ends an armed exit" {
 
 test "a Kitty Ctrl+C that the full transcript takes ends an armed exit" {
     try expectSurfaceCtrlCEndsArmedExit(.transcript_kitty);
+}
+
+test "a Kitty Ctrl+L that the full transcript takes ends an armed exit" {
+    try expectSurfaceCtrlCEndsArmedExit(.transcript_kitty_redraw);
+}
+
+test "an arrow, Home, or End between two Esc presses ends the double-Esc clear, so the draft stays" {
+    const alloc = std.testing.allocator;
+    const esc = "\x1b[27u";
+    for ([_][]const u8{ "\x1b[D", "\x1b[C", "\x1b[H", "\x1b[F" }) |key| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try app.input_runtime.edit_state.input.appendSlice(alloc, "draft");
+
+        try feedRoutingBytes(&app, esc);
+        try std.testing.expect(app.input_runtime.gestures.escapeClearArmed());
+        try feedRoutingBytes(&app, key);
+        try std.testing.expect(!app.input_runtime.gestures.escapeClearArmed());
+        try feedRoutingBytes(&app, esc);
+        try std.testing.expectEqualStrings("draft", app.input_runtime.edit_state.input.items);
+    }
 }
 
 test "an Alt chord that fx ignores ends an armed double-Esc clear or interrupt" {
@@ -9598,6 +9629,42 @@ test "an Alt chord that fx ignores ends an armed double-Esc clear or interrupt" 
         try feedRoutingBytes(&app, esc);
         try std.testing.expect(!app.agent().worker.cancel_requested);
         try std.testing.expect(app.agent().stream.active);
+    }
+
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+        try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
+        try feedRoutingBytes(&app, alt_j);
+        try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 150);
+        try std.testing.expect(!app.should_exit);
+    }
+}
+
+test "a Kitty Esc release names no key, so it keeps an armed double-Esc clear or interrupt" {
+    const alloc = std.testing.allocator;
+    const esc = "\x1b[27u";
+    const esc_release = "\x1b[27;1:3u";
+
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try app.input_runtime.edit_state.input.appendSlice(alloc, "draft");
+        try feedRoutingBytes(&app, esc);
+        try feedRoutingBytes(&app, esc_release);
+        try std.testing.expect(app.input_runtime.gestures.escapeClearArmed());
+    }
+
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.agent().stream.active = true;
+        try feedRoutingBytes(&app, esc);
+        try feedRoutingBytes(&app, esc_release);
+        try std.testing.expect(app.input_runtime.gestures.escapeInterruptArmed());
     }
 }
 
@@ -11394,7 +11461,8 @@ test "app_input_runtime decoded history recall disarms pending Ctrl-C exit" {
 
     try std.testing.expectEqualStrings("history sentinel", app.input_runtime.edit_state.input.items);
     try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
-    try std.testing.expect(app.input_runtime.gestures.escapeClearArmed());
+    // Up is a key like any other, so it ends the armed double-Esc clear too.
+    try std.testing.expect(!app.input_runtime.gestures.escapeClearArmed());
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
     try std.testing.expect(!app.should_exit);
 

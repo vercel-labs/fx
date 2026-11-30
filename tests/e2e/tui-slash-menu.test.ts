@@ -5472,6 +5472,36 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
     TEST_TIMEOUT,
   );
 
+  test.each([
+    { name: "Alt+J, which fx ignores", keys: ["1b", "6a"] },
+    { name: "Left", keys: ["1b", "5b", "44"] },
+  ])(
+    "$name between two Esc presses ends the double-Esc clear, so the draft stays",
+    async ({ keys }) => {
+      const fixture = createModelsMenuFixture();
+      writeProfile(fixture.settingsPath, { effort: "high", fast_mode: false });
+      const fake = startFakeGateway([fakeGatewayFinalText("ANSWER_KEPT")], { models: CURRENT_CATALOG });
+      session = await openShell(fixture, fake, CURRENT_FAST);
+
+      await session.sendLiteralText("keep-me");
+      await session.waitForPane((pane) => composerContains(pane, "keep-me"), 5_000);
+
+      // Esc arms the clear for 500 ms.
+      await session.sendHexBytes(["1b"]);
+      await session.waitForText("esc again to clear", 2_000);
+      // The key ends the armed clear at once. Left armed, the hint would stay
+      // until its window runs out, after this wait gives up.
+      await session.sendHexBytes(keys);
+      await session.waitForPane((pane) => !pane.includes("esc again to clear"), 300);
+      // So the next Esc arms the clear again and the draft stays.
+      await session.sendHexBytes(["1b"]);
+      const pane = await session.waitForText("esc again to clear", 2_000);
+      expect(composerContains(pane, "keep-me")).toBe(true);
+      expect(fake.requests).toHaveLength(0);
+    },
+    TEST_TIMEOUT,
+  );
+
   test(
     "custom shortcut ctrl+f during a running turn ends the double-Esc interrupt, so the turn keeps running",
     async () => {
