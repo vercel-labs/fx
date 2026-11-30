@@ -77,44 +77,148 @@ fn requestedLibfxSessionId(alloc: Allocator, params_raw: ?[]const u8) error{ Inv
 }
 
 test "hook configuration OOM is not converted to an ACP parameter error" {
-    const Fixture = struct {
-        fail_index: usize = 0,
-        alloc_index: usize = 0,
-        writes: usize = 0,
-        fn allocate(raw: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            const index = self.alloc_index;
-            self.alloc_index += 1;
-            if (index == self.fail_index) return null;
-            return std.testing.allocator.rawAlloc(len, alignment, ret);
-        }
-        fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
-            std.testing.allocator.rawFree(memory, alignment, ret);
-        }
+    const Writes = struct {
+        count: usize = 0,
         fn write(raw: ?*anyopaque, _: []const u8) !void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
-            self.writes += 1;
+            self.count += 1;
         }
     };
     const Handler = *const fn (*server.ServerState, Allocator, *jsonrpc.Message) anyerror!void;
     const handlers = if (comptime host_target.is_wasm) [_]Handler{ handleNewLibfxSession, handleNewWasmSession, handleLoadWasmSession } else [_]Handler{ handleNewLibfxSession, handleNewSession, handleLoadSession, handleResumeSession };
     for (handlers) |handler| {
-        var fixture: Fixture = .{};
-        const alloc: Allocator = .{ .ptr = &fixture, .vtable = &.{ .alloc = Fixture.allocate, .resize = Allocator.noResize, .remap = Allocator.noRemap, .free = Fixture.free } };
+        var fail_once: testing_allocator.FailOnce = .{};
+        const alloc = fail_once.allocator();
         if (handler == handleNewLibfxSession) {
             // That handler parses the optional session ID first, even for {}.
-            // Fail the first hooks allocation, not an allocation in that parse.
-            fixture.fail_index = std.math.maxInt(usize);
-            try std.testing.expect(try requestedLibfxSessionId(alloc, "{}") == null);
-            fixture.fail_index = fixture.alloc_index;
-            fixture.alloc_index = 0;
+            // Fail the first hooks allocation, which comes after that parse's.
+            var session_id_parse: testing_allocator.FailOnce = .{};
+            try std.testing.expect(try requestedLibfxSessionId(session_id_parse.allocator(), "{}") == null);
+            fail_once.failAfter(session_id_parse.count);
+        } else {
+            fail_once.failNext();
         }
+        var writes: Writes = .{};
         var state: server.ServerState = undefined;
-        state.writer = jsonrpc.Writer.initCallback(&fixture, Fixture.write);
+        state.writer = jsonrpc.Writer.initCallback(&writes, Writes.write);
         var message: jsonrpc.Message = .{ .params_raw = "{}" };
         try std.testing.expectError(error.OutOfMemory, handler(&state, alloc, &message));
-        try std.testing.expectEqual(@as(usize, 0), fixture.writes);
+        try std.testing.expectEqual(@as(usize, 0), writes.count);
     }
+}
+
+test "session/list reports error.OutOfMemory from every allocation on its success path, and writes no answer" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "workspace");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    const test_home = try AcpSessionTestHome.install(alloc, home_path);
+    defer test_home.deinit();
+    var capture = try tmp.dir.createFile(io, "acp-output.jsonl", .{ .read = true });
+    defer capture.close(io);
+    var state = try initAcpSessionTestState(arena, workspace_path, capture);
+    defer state.deinit();
+    state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+    // 101 titled v2 sessions: one more than a page holds, so the first page
+    // has titled sessions and a nextCursor, and its writes are on the path.
+    // Each title is long, so most of the page is title text and the page
+    // buffer grows while a title is written: a failed growth there is swept.
+    const v2_session_count: u64 = 101;
+    const long_title = "\"" ++ text_utils.repeat("t", 2048) ++ "\"";
+    var id_buf: [32]u8 = undefined;
+    var i: u64 = 0;
+    while (i < v2_session_count) : (i += 1) {
+        const id = try std.mem.print(&id_buf, "list-{d:0>3}", .{i});
+        const s = try state.sessions_v2.?.manager.openImport(.{ .id = id, .workspace = workspace_path, .host = .ask, .created_ms = 1000 });
+        defer s.release();
+        _ = try s.appendAt(&.{ .{ .set = .{ .key = .title, .value = long_title } }, .turn_started, .turn_committed }, 5000 + i);
+        try s.publishImport();
+    }
+
+    // Every allocation of the success path fails in turn: the params, the v1
+    // and v2 reads (which allocate with state.alloc), the title and cursor
+    // writes, and the page write. Each failure must either reach the client
+    // as error.OutOfMemory with no answer, or answer exactly as the unfailed
+    // run does.
+    const Probe = struct {
+        frames: usize = 0,
+        last: std.ArrayList(u8) = .empty,
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.frames += 1;
+            self.last.clearRetainingCapacity();
+            try self.last.appendSlice(std.testing.allocator, frame);
+        }
+    };
+    var probe: Probe = .{};
+    defer probe.last.deinit(std.testing.allocator);
+    state.writer = jsonrpc.Writer.initCallback(&probe, Probe.write);
+    const state_alloc = state.alloc;
+    var msg: jsonrpc.Message = .{ .id = .{ .integer = 1 } };
+
+    // The unfailed run's answer. Every answered failure run must match it.
+    var unfailed: testing_allocator.FailOnce = .{};
+    state.alloc = unfailed.allocator();
+    try handleListSessions(&state, unfailed.allocator(), &msg);
+    state.alloc = state_alloc;
+    try std.testing.expectEqual(@as(usize, 1), probe.frames);
+    const expected = try std.testing.allocator.dupe(u8, probe.last.items);
+    defer std.testing.allocator.free(expected);
+    // The answer has a titled session and a nextCursor, so the sweep reaches both writes.
+    try std.testing.expect(std.mem.find(u8, expected, "\"title\":") != null);
+    try std.testing.expect(std.mem.find(u8, expected, "\"nextCursor\":") != null);
+
+    var fail_once: testing_allocator.FailOnce = .{};
+    var wrong: usize = 0;
+    var answered: usize = 0;
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        fail_once = .{};
+        fail_once.failAfter(index);
+        state.alloc = fail_once.allocator();
+        const frames = probe.frames;
+        const result = handleListSessions(&state, fail_once.allocator(), &msg);
+        state.alloc = state_alloc;
+        if (fail_once.count <= index) {
+            // No failure was injected, so this run is the whole success path.
+            if (result) |_| {} else |err| {
+                std.debug.print("handleListSessions: error.{s} with no failure injected\n", .{@errorName(err)});
+                wrong += 1;
+            }
+            break;
+        }
+        if (result) |_| {
+            if (probe.frames == frames + 1 and std.mem.eql(u8, probe.last.items, expected)) {
+                answered += 1;
+            } else {
+                std.debug.print("handleListSessions: answer differs from the unfailed answer\n", .{});
+                wrong += 1;
+            }
+        } else |_| {
+            if (testing_allocator.notOutOfMemory("handleListSessions", result)) wrong += 1;
+            if (probe.frames != frames) {
+                std.debug.print("handleListSessions: wrote an answer while out of memory\n", .{});
+                wrong += 1;
+            }
+        }
+    }
+    try std.testing.expect(index > 0);
+    // Zig's array hash map returns an existing entry when its growth fails, so a load can succeed under an injected failure.
+    try std.testing.expect(answered < index);
+    if (state.session_listing) |*listing| {
+        listing.deinit(std.testing.allocator);
+        state.session_listing = null;
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
 }
 
 test "session requests whose params run out of memory report it, not invalid params" {
@@ -746,28 +850,31 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
 }
 
 pub fn handleListWasmSessions(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
-    const entries = js_host_session_store.list(alloc) catch
+    const entries = js_host_session_store.list(alloc) catch |err| {
+        if (err == error.OutOfMemory) return err;
         return state.writer.writeResponse(alloc, msg.id, "{\"sessions\":[]}");
+    };
     defer {
         for (entries) |*entry| entry.deinit(alloc);
         alloc.free(entries);
     }
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try out.writer.writeAll("{\"sessions\":[");
+    // An allocating writer fails only when it runs out of memory.
+    out.writer.writeAll("{\"sessions\":[") catch return error.OutOfMemory;
     for (entries, 0..) |entry, index| {
-        if (index > 0) try out.writer.writeByte(',');
-        try out.writer.writeAll("{\"sessionId\":");
-        try writeJsonStr(entry.id, &out.writer);
-        try out.writer.writeAll(",\"cwd\":");
-        try writeJsonStr(state.workspace_root, &out.writer);
-        try out.writer.writeAll(",\"updatedAt\":");
+        if (index > 0) out.writer.writeByte(',') catch return error.OutOfMemory;
+        out.writer.writeAll("{\"sessionId\":") catch return error.OutOfMemory;
+        writeJsonStr(entry.id, &out.writer) catch return error.OutOfMemory;
+        out.writer.writeAll(",\"cwd\":") catch return error.OutOfMemory;
+        writeJsonStr(state.workspace_root, &out.writer) catch return error.OutOfMemory;
+        out.writer.writeAll(",\"updatedAt\":") catch return error.OutOfMemory;
         const iso = try formatIso8601(alloc, entry.updated_at_ms);
         defer alloc.free(iso);
-        try writeJsonStr(iso, &out.writer);
-        try out.writer.writeByte('}');
+        writeJsonStr(iso, &out.writer) catch return error.OutOfMemory;
+        out.writer.writeByte('}') catch return error.OutOfMemory;
     }
-    try out.writer.writeAll("]}");
+    out.writer.writeAll("]}") catch return error.OutOfMemory;
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
 }
 
@@ -1620,6 +1727,7 @@ fn listV2Sessions(
     // Matched as v1 matches it: exactly, after trailing slashes.
     const cwd = if (params.cwd) |value| session_store_paths.normalizeWorkspaceRoot(value) else null;
     var v1_roots = takeV1Roots(state, v2_store, params.continuation) catch |err| {
+        if (err == error.OutOfMemory) return err;
         debug_trace.logf("acp", "session operation=list outcome=failed backend=v2 error={s}", .{@errorName(err)});
         try state.writer.writeResponse(alloc, msg.id, "{\"sessions\":[]}");
         return;
@@ -1627,6 +1735,7 @@ fn listV2Sessions(
     var kept = false;
     defer if (!kept) v1_roots.deinit(state.alloc);
     var page = session_adapter.listPageWithV1Roots(v2_store, alloc, &v1_roots, cwd, params.continuation, session_store.session_list_default_limit) catch |err| {
+        if (err == error.OutOfMemory) return err;
         debug_trace.logf("acp", "session operation=list outcome=failed backend=v2 error={s}", .{@errorName(err)});
         try state.writer.writeResponse(alloc, msg.id, "{\"sessions\":[]}");
         return;
@@ -1660,7 +1769,8 @@ fn writeSessionPage(
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
 
-    try out.writer.writeAll("{\"sessions\":[");
+    // An allocating writer fails only when it runs out of memory.
+    out.writer.writeAll("{\"sessions\":[") catch return error.OutOfMemory;
     var wrote_session = false;
     for (summaries) |summary| {
         const workspace_root = summary.workspace_root orelse {
@@ -1679,28 +1789,28 @@ fn writeSessionPage(
             );
             continue;
         }
-        if (wrote_session) try out.writer.writeAll(",");
+        if (wrote_session) out.writer.writeAll(",") catch return error.OutOfMemory;
         wrote_session = true;
-        try out.writer.writeAll("{\"sessionId\":");
-        try writeJsonStr(summary.id, &out.writer);
-        try out.writer.writeAll(",\"cwd\":");
-        try writeJsonStr(workspace_root, &out.writer);
+        out.writer.writeAll("{\"sessionId\":") catch return error.OutOfMemory;
+        writeJsonStr(summary.id, &out.writer) catch return error.OutOfMemory;
+        out.writer.writeAll(",\"cwd\":") catch return error.OutOfMemory;
+        writeJsonStr(workspace_root, &out.writer) catch return error.OutOfMemory;
         if (summary.title) |title| {
-            try out.writer.writeAll(",\"title\":");
-            try writeJsonStr(title, &out.writer);
+            out.writer.writeAll(",\"title\":") catch return error.OutOfMemory;
+            writeJsonStr(title, &out.writer) catch return error.OutOfMemory;
         }
-        try out.writer.writeAll(",\"updatedAt\":");
+        out.writer.writeAll(",\"updatedAt\":") catch return error.OutOfMemory;
         const iso = try formatIso8601(alloc, summary.updated_at_ms);
         defer alloc.free(iso);
-        try writeJsonStr(iso, &out.writer);
-        try out.writer.writeAll("}");
+        writeJsonStr(iso, &out.writer) catch return error.OutOfMemory;
+        out.writer.writeAll("}") catch return error.OutOfMemory;
     }
-    try out.writer.writeAll("]");
+    out.writer.writeAll("]") catch return error.OutOfMemory;
     if (next_cursor) |cursor| {
-        try out.writer.writeAll(",\"nextCursor\":");
-        try writeJsonStr(cursor, &out.writer);
+        out.writer.writeAll(",\"nextCursor\":") catch return error.OutOfMemory;
+        writeJsonStr(cursor, &out.writer) catch return error.OutOfMemory;
     }
-    try out.writer.writeAll("}");
+    out.writer.writeAll("}") catch return error.OutOfMemory;
 
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
 }

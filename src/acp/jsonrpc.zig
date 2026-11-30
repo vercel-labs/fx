@@ -291,7 +291,8 @@ pub const Writer = struct {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
 
-        try frame.write(&out.writer);
+        // An allocating writer fails only when it runs out of memory.
+        frame.write(&out.writer) catch return error.OutOfMemory;
 
         const slice = try out.toOwnedSlice();
         defer alloc.free(slice);
@@ -984,4 +985,23 @@ fn expectFuzzLines(alloc: Allocator, smith: *std.testing.Smith) !void {
         }
         try std.testing.expect((try reader.readLineWithLimit(alloc, limit)) == null);
     }
+}
+
+test "a frame that runs out of memory while it is written reports it, not a write failure" {
+    const Sink = struct {
+        frames: usize = 0,
+        fn write(raw: ?*anyopaque, _: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.frames += 1;
+        }
+    };
+    var sink: Sink = .{};
+    var writer = Writer.initCallback(&sink, Sink.write);
+    var fail_once: testing_allocator.FailOnce = .{};
+    fail_once.failNext();
+    try std.testing.expectError(
+        error.OutOfMemory,
+        writer.writeNotification(fail_once.allocator(), "session/update", "{}"),
+    );
+    try std.testing.expectEqual(@as(usize, 0), sink.frames);
 }

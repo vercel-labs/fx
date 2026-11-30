@@ -1244,7 +1244,12 @@ pub fn runWithTransport(
     var reader = reader_value;
     while (!state.terminate_connection) {
         reapActivePrompt(&state, false);
-        const line_result = reader.readLine(alloc) catch break;
+        const line_result = reader.readLine(alloc) catch |err| {
+            // The reader holds part of a frame, so the loop ends here either
+            // way. A failed answer changes nothing, so it is not reported.
+            if (err == error.OutOfMemory) answerUnreadMessage(&state, alloc, null) catch {};
+            break;
+        };
         if (line_result == null) break;
         const line = switch (line_result.?) {
             .overflow => {
@@ -1284,6 +1289,18 @@ pub fn runWithTransport(
     endOfInput(&state);
 }
 
+/// Answers a message that ran out of memory before it was read or parsed, with
+/// id null, and traces that it was lost (R3.8). `bytes` is null when no whole
+/// message was read.
+fn answerUnreadMessage(state: *ServerState, alloc: Allocator, bytes: ?usize) !void {
+    if (bytes) |count| {
+        debug_trace.logf("acp", "event=message_unread bytes={d} err=OutOfMemory", .{count});
+    } else {
+        debug_trace.logf("acp", "event=message_unread err=OutOfMemory", .{});
+    }
+    try state.writer.writeError(alloc, null, .{ .code = ErrorCode.internal_error, .message = "OutOfMemory" });
+}
+
 /// Reads one line as a JSON-RPC message, or answers the client why it cannot
 /// and returns null. Fails only when that answer cannot be written.
 fn readMessage(state: *ServerState, alloc: Allocator, line: []const u8) !?jsonrpc.Message {
@@ -1293,9 +1310,9 @@ fn readMessage(state: *ServerState, alloc: Allocator, line: []const u8) !?jsonrp
             error.InvalidRequest => .{ .code = ErrorCode.invalid_request, .message = "Parse error" },
             // The message is lost, so the trace says so (R3.8), and the
             // client gets the answer of a request that ran out of memory.
-            error.OutOfMemory => answer: {
-                debug_trace.logf("acp", "event=message_unread bytes={d} err=OutOfMemory", .{line.len});
-                break :answer .{ .code = ErrorCode.internal_error, .message = "OutOfMemory" };
+            error.OutOfMemory => {
+                try answerUnreadMessage(state, alloc, line.len);
+                return null;
             },
         };
         try state.writer.writeError(alloc, null, answer);
@@ -1700,18 +1717,25 @@ fn publishLegacyUrlCompletionFromSink(raw_context: *anyopaque, id: []u8) void {
     publishLegacyUrlCompletion(state, id);
 }
 
+/// Traces an elicitation/complete that is not sent, so it is lost. It names the
+/// error and never the elicitation id (R3.8).
+pub fn traceDroppedElicitationComplete(err: anyerror) void {
+    debug_trace.logf("acp", "event=elicitation_complete_dropped err={s}", .{@errorName(err)});
+}
+
 fn publishLegacyUrlCompletion(state: *ServerState, id: []u8) void {
     defer state.alloc.free(id);
     var params: std.Io.Writer.Allocating = .init(state.alloc);
     defer params.deinit();
-    params.writer.writeAll("{\"elicitationId\":") catch return;
-    std.json.Stringify.value(id, .{}, &params.writer) catch return;
-    params.writer.writeByte('}') catch return;
+    // An allocating writer fails only when it runs out of memory.
+    params.writer.writeAll("{\"elicitationId\":") catch return traceDroppedElicitationComplete(error.OutOfMemory);
+    std.json.Stringify.value(id, .{}, &params.writer) catch return traceDroppedElicitationComplete(error.OutOfMemory);
+    params.writer.writeByte('}') catch return traceDroppedElicitationComplete(error.OutOfMemory);
     state.writer.writeNotification(
         state.alloc,
         "elicitation/complete",
         params.writer.buffered(),
-    ) catch {};
+    ) catch |err| traceDroppedElicitationComplete(err);
 }
 
 fn serverAwakeMillis() i64 {
@@ -6772,6 +6796,22 @@ const trace_sentinel = "do-not-trace";
 
 /// Ends the trace at `path`, then checks that it has each of `lines` and no
 /// payload text.
+/// How many times `line` appears in the trace at `path`. Call it after
+/// expectTraceLines, which ends the trace, so every line is in the file.
+fn countTraceLines(alloc: Allocator, path: []const u8, line: []const u8) !usize {
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+    var count: usize = 0;
+    var rest = trace;
+    while (std.mem.find(u8, rest, line)) |at| {
+        count += 1;
+        rest = rest[at + line.len ..];
+    }
+    return count;
+}
+
 fn expectTraceLines(alloc: Allocator, path: []const u8, lines: []const []const u8) !void {
     debug_trace.shutdown();
     var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
@@ -6925,4 +6965,96 @@ test "the read loop answers a message it runs out of memory reading, and traces 
         client.out.items,
     );
     try expectTraceLines(alloc, trace_path, &.{"event=message_unread bytes=88 err=OutOfMemory"});
+}
+
+test "a line the read loop runs out of memory reading is answered with id null, traced, and ends the loop" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "line-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "acp");
+
+    // The first read runs out of memory in the allocation that stores its
+    // line, so the second line must never be read.
+    const Client = struct {
+        const lines = [_][]const u8{
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/list\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"session/list\"}\n",
+        };
+        fail_once: testing_allocator.FailOnce = .{},
+        next: usize = 0,
+        out: std.ArrayList(u8) = .empty,
+
+        fn read(raw: ?*anyopaque, destination: []u8) usize {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.next == lines.len) return 0;
+            const line = lines[self.next];
+            @memcpy(destination[0..line.len], line);
+            if (self.next == 0) self.fail_once.failNext();
+            self.next += 1;
+            return line.len;
+        }
+
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try self.out.appendSlice(std.testing.allocator, frame);
+        }
+    };
+    var client: Client = .{};
+    defer client.out.deinit(std.testing.allocator);
+    try runWithTransport(
+        client.fail_once.allocator(),
+        readLoopTestConfig(root),
+        jsonrpc.Reader.initCallback(&client, Client.read),
+        jsonrpc.Writer.initCallback(&client, Client.write),
+    );
+    try std.testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"OutOfMemory\"}}\n",
+        client.out.items,
+    );
+    try expectTraceLines(alloc, trace_path, &.{"event=message_unread err=OutOfMemory"});
+}
+
+test "an elicitation/complete that runs out of memory is traced without its id" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "completion-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "acp");
+
+    const Probe = struct {
+        frames: usize = 0,
+        fn write(raw: ?*anyopaque, _: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.frames += 1;
+        }
+    };
+    var probe: Probe = .{};
+    var fail_once: testing_allocator.FailOnce = .{};
+    var state: ServerState = undefined;
+    state.alloc = fail_once.allocator();
+    state.writer = jsonrpc.Writer.initCallback(&probe, Probe.write);
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        fail_once = .{};
+        fail_once.failAfter(index);
+        const id = try alloc.dupe(u8, "elicit-" ++ trace_sentinel);
+        publishLegacyUrlCompletion(&state, id);
+        if (fail_once.count <= index) break;
+    }
+    // Only the last run, which ran out of memory in no allocation, wrote the notification.
+    try std.testing.expectEqual(@as(usize, 1), probe.frames);
+    try expectTraceLines(alloc, trace_path, &.{"event=elicitation_complete_dropped err=OutOfMemory"});
+    // Every other run dropped its notification, at whichever step ran out of memory, so each wrote its own line.
+    try std.testing.expectEqual(index, try countTraceLines(alloc, trace_path, "event=elicitation_complete_dropped err=OutOfMemory"));
 }
