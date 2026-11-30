@@ -641,7 +641,7 @@ pub const Engine = struct {
         errdefer e.gpa.destroy(s);
         try s.init(e.io, e.gpa, .{
             .link = switch (slot.config.transport) {
-                .http => |h| .{ .http = .{ .url = h.url, .headers = h.headers, .bell = &e.bell, .prepare_tls = e.host.prepare_tls } },
+                .http => |h| .{ .http = .{ .url = h.url, .headers = h.headers, .bell = &e.bell, .prepare_tls = e.host.prepare_tls, .proxy = e.host.proxy } },
                 .stdio => |p| .{ .stdio = .{
                     .argv = p.argv,
                     .environ_map = p.environ_map,

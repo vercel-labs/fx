@@ -587,13 +587,15 @@ const Tool = struct {
 };
 
 /// Single-owner, request-local state machine. No I/O, callbacks, tool execution,
-/// or hidden cancellation reads. Owns all retained input until deinit. Any
-/// accept/finish failure poisons the reducer; deinit remains mandatory. A
-/// successful finish transfers independent owned results.
+/// or hidden cancellation reads. Owns all retained input until deinit, and
+/// borrows the request's model. Any accept/finish failure poisons the reducer;
+/// deinit remains mandatory. A successful finish transfers independent owned
+/// results.
 pub const Reducer = struct {
     alloc: Allocator,
     limits: Limits,
     choice: types.ToolChoice,
+    requested_model: []const u8,
     call_ids: tool_call_ids.ReplyIds,
     tools: std.ArrayList(Tool) = .empty,
     content: std.ArrayList(u8) = .empty,
@@ -619,7 +621,7 @@ pub const Reducer = struct {
         // The reply answers a request `build_request` already let through, so
         // an effort it carries was declared.
         try validate_request(request, true);
-        return .{ .alloc = alloc, .limits = limits, .choice = request.tool_choice, .call_ids = try tool_call_ids.ReplyIds.init(alloc, .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages }) };
+        return .{ .alloc = alloc, .limits = limits, .choice = request.tool_choice, .requested_model = request.model, .call_ids = try tool_call_ids.ReplyIds.init(alloc, .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages }) };
     }
 
     pub fn deinit(self: *Reducer) void {
@@ -968,7 +970,7 @@ pub const Reducer = struct {
         const generation_id = self.generation_id;
         self.generation_id = null;
         errdefer if (generation_id) |id| self.alloc.free(id);
-        const served = try served_model.fromReply(self.alloc, self.response_model);
+        const served = try served_model.fromReply(self.alloc, self.requested_model, self.response_model);
         errdefer if (served) |model| self.alloc.free(model);
         const owned_calls = try calls.toOwnedSlice(self.alloc);
         self.phase = .closed;
@@ -2866,6 +2868,21 @@ test "chat completions accepts echoed models up to the request model limit" {
     var result = try reducer.finish(false);
     defer result.deinit(alloc);
     try std.testing.expectEqualStrings("ok", result.completed.completion.content.?);
+}
+
+test "chat completions keeps no served model when the reply echoes a requested model longer than the bound" {
+    const alloc = std.testing.allocator;
+    const long_model = text_utils.repeat("m", 300);
+    var request = test_request();
+    request.model = long_model;
+    var reducer = try Reducer.init(alloc, request, .{});
+    defer reducer.deinit();
+    try test_accept(&reducer, "{\"model\":\"" ++ long_model ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}");
+    try test_accept(&reducer, "[DONE]");
+    var result = try reducer.finish(false);
+    defer result.deinit(alloc);
+    try std.testing.expectEqualStrings("ok", result.completed.completion.content.?);
+    try std.testing.expect(result.completed.completion.served_model == null);
 }
 
 test "chat completions model bounds and serializer ignore external cancellation state" {

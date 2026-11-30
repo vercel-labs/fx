@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 
 const protocolVersion = "2026-07-28";
 const wireLogPath = process.env.FX_MCP_WIRE_LOG;
@@ -99,7 +99,11 @@ let subscriptionRequestId;
 const stalledRequestIds = new Set();
 let buffer = Buffer.alloc(0);
 
-if (pidPath) writeFileSync(pidPath, String(process.pid));
+// Written whole: the test polls for the file and reads it at once.
+if (pidPath) {
+  writeFileSync(`${pidPath}.tmp`, String(process.pid));
+  renameSync(`${pidPath}.tmp`, pidPath);
+}
 // Some servers keep running after their input closes, or ignore SIGTERM.
 if (process.env.FX_MCP_IGNORE_EOF === "1") setInterval(() => {}, 1 << 30);
 if (process.env.FX_MCP_IGNORE_TERM === "1") process.on("SIGTERM", () => {});

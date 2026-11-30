@@ -521,7 +521,7 @@ pub fn Runtime(comptime App: type) type {
         /// saved, so its commit gate stops waiting for it
         /// (`WorkerRuntime.acknowledgeFinishDropped`).
         pub fn acknowledgeDroppedFinish(agent: *AppAgent, reason: []const u8) void {
-            if (comptime @hasField(AppAgent, "worker") and
+            if (comptime agents.hasAgentField(App, "worker") and
                 @hasDecl(@TypeOf(agent.worker), "acknowledgeFinishDropped"))
             {
                 agent.worker.acknowledgeFinishDropped(reason);

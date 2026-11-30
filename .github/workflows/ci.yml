@@ -154,6 +154,9 @@ jobs:
       - name: Check recovery boundary
         run: ./scripts/check-recovery-boundary.sh
 
+      - name: Check continuation boundary
+        run: ./scripts/check-continuation-boundary.sh
+
       - name: Check hooks boundary
         run: ./scripts/check-hooks-boundary.sh
 
@@ -218,7 +221,7 @@ jobs:
         run: python3 -m unittest scripts.tests.test_merge_group scripts.tests.test_merge_group_base
 
       - name: Test CI and release scripts
-        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_ci_job_limits
+        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_ci_job_limits scripts.tests.test_shellcheck_list scripts.tests.test_workflow_text
 
       - name: Test benchmark scripts
         run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test
@@ -554,6 +557,7 @@ jobs:
           node --experimental-wasm-jspi sdk/tests/test-host-tool-cancel.mjs wasm
           node --experimental-wasm-jspi sdk/tests/test-mcp-adapter.mjs http wasm
           node --experimental-wasm-jspi sdk/tests/test-skills-adapter.mjs host wasm
+          node --experimental-wasm-jspi sdk/tests/test-wasm-stderr.mjs
 
       - name: Test durable sessions on Wasm
         run: |
@@ -814,6 +818,13 @@ jobs:
         with:
           node-version: "24"
 
+      # test-package-size.mjs reads Zig's standard library for the TLS marker.
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-sdk-package-guards
+
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
@@ -864,6 +875,11 @@ jobs:
           pattern: size-report-*
           path: size-report
           merge-multiple: true
+
+      # The report below is information only, but this test is not: it
+      # checks that the script still reads small valid and malformed files.
+      - name: Test the code size report
+        run: node sdk/tests/test-report-namespace-sizes.mjs
 
       - name: Report code size per area
         continue-on-error: true
@@ -1467,13 +1483,18 @@ jobs:
             benchmarks/startup.sh
             scripts/check-agents-boundary.sh
             scripts/check-compactor-boundary.sh
+            scripts/check-continuation-boundary.sh
             scripts/check-hooks-boundary.sh
             scripts/check-indexer-boundary.sh
+            scripts/check-provider-versions.sh
             scripts/check-public-surface.sh
             scripts/check-recovery-boundary.sh
+            scripts/ci-diff-base.sh
             scripts/detect-ci-need.sh
             scripts/detect-macos-need.sh
             scripts/dev-channel-forward.sh
+            scripts/pgso/collect-crash-reports.sh
+            scripts/sign-and-notarize-macos.sh
             scripts/smoke-binary.sh
             tests/e2e/ci-run-files.sh
             tests/tla/acp/check.sh
@@ -1498,7 +1519,9 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-unit-ReleaseSafe
+          # The build job saves this cache for its ReleaseSafe fx build, the
+          # closest saved build to this one.
+          cache-key: ci-build-ReleaseSafe
 
       - name: Build
         run: zig build -Doptimize=ReleaseSafe
