@@ -1851,6 +1851,25 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     expect(list.stdout).not.toContain("res ");
   }, 120_000);
 
+  // Each holds one kind of byte the URL rules refuse. The first is the config the review of #3079 ran: a CR and an LF,
+  // then a header of the URL's own.
+  const refusedMetadataUrls: [string, string][] = [
+    ["a CR and an LF", "https://fx.example.com/client.json\r\nX-Injected:1"],
+    ["a space", "https://fx.example.com/my client.json"],
+    ["a CR", "https://fx.example.com/client.json\rX-Injected:1"],
+    ["an LF", "https://fx.example.com/client.json\nX-Injected:1"],
+    ["a DEL", "https://fx.example.com/client\x7f.json"],
+  ];
+
+  test.each(refusedMetadataUrls)("the reader skips a server whose client metadata URL has %s, says its \"oauth\" isn't valid, and loads the one beside it", async (_kind, url) => {
+    const server = (client_metadata_url: string) => ({ type: "http", url: "https://api.example.com/mcp", oauth: { client_metadata_url } });
+    const root = fresh({ mcpServers: { web: server(url), fine: server("https://fx.example.com/client.json") } });
+    const list = await mcp(root, "list");
+    expect(list.stderr).toBe("note: ~/.fx/mcp.json server 'web' was skipped: its \"oauth\" isn't valid.\n");
+    expect(list.code).toBe(0);
+    expect(await loaded(root)).toEqual(["fine"]);
+  }, 60_000);
+
   test("add takes plain http to localhost, 127.0.0.1 and [::1] without a port, as port 80, and lists each", async () => {
     const root = fresh({ mcpServers: { old: { command: "true" } } });
     const adds: [string, string][] = [

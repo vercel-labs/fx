@@ -85,8 +85,9 @@ fn fuzzElicitationUrl(_: void, smith: *testing.Smith) !void {
         url_bracket_afters[smith.valueRangeAtMost(u8, 0, url_bracket_afters.len - 1)],
         url_tails[smith.valueRangeAtMost(u8, 0, url_tails.len - 1)],
     });
-    // The engine's rule for a bracketed authority and core's are one rule.
+    // The engine's rules for a bracketed authority and for a space or control character are core's.
     try testing.expectEqual(mcp.elicitation_url.bracketedAuthorityIsBad(url), url_authority.bracketedAuthorityIsBad(url));
+    try testing.expectEqual(mcp.elicitation_url.hasSpaceOrControl(url), url_authority.hasSpaceOrControl(url));
     if (mcp.elicitation_url.classify(url) != .ok) return;
     try testing.expect(mcp.auth.discovery.parseUrl(url) != null);
     try testing.expect(mcp.auth.discovery.secureOrLoopback(url));
@@ -109,6 +110,23 @@ test "the engine's bracketed-authority rule and the one core and the gateway sha
         var built: [128]u8 = undefined;
         const url = try std.mem.print(&built, "{s}://[{s}]{s}{s}", .{ scheme, inside, after, tail });
         try testing.expectEqual(mcp.elicitation_url.bracketedAuthorityIsBad(url), url_authority.bracketedAuthorityIsBad(url));
+    };
+}
+
+test "the engine's space and control rule and the one core shares answer alike on every byte and every built form" {
+    for (0..0x100) |b| {
+        const byte: u8 = @intCast(b);
+        var built: [64]u8 = undefined;
+        const url = try std.mem.print(&built, "http://[::1]:4321/mcp{c}X-Injected:1", .{byte});
+        testing.expectEqual(mcp.elicitation_url.hasSpaceOrControl(url), url_authority.hasSpaceOrControl(url)) catch |err| {
+            std.debug.print("byte 0x{x:0>2}\n", .{byte});
+            return err;
+        };
+    }
+    for (url_schemes) |scheme| for (url_hosts) |host| for (url_tails) |tail| {
+        var built: [128]u8 = undefined;
+        const url = try std.mem.print(&built, "{s}://{s}{s}", .{ scheme, host, tail });
+        try testing.expectEqual(mcp.elicitation_url.hasSpaceOrControl(url), url_authority.hasSpaceOrControl(url));
     };
 }
 
