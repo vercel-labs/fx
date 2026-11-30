@@ -3264,7 +3264,7 @@ pub fn Runtime(comptime App: type) type {
                 try app.writeDomainNotice(.{
                     .topic = "help",
                     .tone = .warning,
-                    .body = "clear the draft to run a command from help; nothing ran",
+                    .body = "nothing ran: help keeps your draft; run a command from help with an empty composer",
                 }, true);
                 app.shell.render_requests.request(.footer);
                 return true;

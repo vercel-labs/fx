@@ -122,7 +122,7 @@ pub const Runtime = struct {
         if (!self.help_menu.active) return false;
         self.help_menu.close();
         if (!clear_query and self.help_menu_draft == null) return true;
-        debug_trace.logf("input", "help menu closed and its query cleared reason={s} query_bytes={d} pasted_blocks={d} image_tokens={d} draft_restored={}", .{
+        debug_trace.logf("input", "menu closed and its query cleared reason={s} menu=help query_bytes={d} pasted_blocks={d} image_tokens={d} draft_restored={}", .{
             reason,
             self.edit_state.input.items.len,
             self.entities.pasted_blocks.items.len,
