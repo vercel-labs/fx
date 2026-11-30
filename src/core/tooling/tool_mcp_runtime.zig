@@ -386,8 +386,15 @@ pub fn isAvailableDynamicTool(input: AvailabilityInput, name: []const u8) bool {
 /// The result of a direct call of an MCP tool the request didn't send. The
 /// name is the model's, so it is written as visible text.
 pub fn notSelectedOutput(arena: Allocator, name: []const u8) ![]const u8 {
+    const texts = try notSelectedOutputTexts(arena, name);
+    if (texts.display) |d| arena.free(d);
+    return texts.model;
+}
+
+pub fn notSelectedOutputTexts(arena: Allocator, name: []const u8) !model_context_encoding.ModelAndDisplay {
     const shown = model_context_encoding.scalar(name);
-    return arena.print(
+    return model_context_encoding.formatModelAndDisplay(
+        arena,
         "{f} is not one of the tools in this request. Open it with toolbox to see its arguments, then call toolbox with run: \"{f}\" and those arguments.",
         .{ shown, shown },
     );

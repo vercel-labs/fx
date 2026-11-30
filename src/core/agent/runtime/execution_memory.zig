@@ -1027,17 +1027,29 @@ pub fn prepareToolExecutionOutput(
     execution: runtime_tool_contracts.ToolExecutionResult,
     capture: ?*command_replay_store.Capture,
 ) !result_store.PreparedResult {
-    if (execution.model_content_kind != .complete_skill or execution.status != .success) {
-        return prepareCapturedToolModelOutput(arena, config, tool_call, execution.model_output, capture);
+    var prepared = if (execution.model_content_kind != .complete_skill or execution.status != .success)
+        try prepareCapturedToolModelOutput(arena, config, tool_call, execution.model_output, capture)
+    else blk: {
+        if (capture != null) return error.InvalidSkillContentResult;
+        const full = try tool_result_limits.prepareSanitizedOutput(arena, execution.model_output);
+        errdefer arena.free(full);
+        if (full.len > config.max_tool_result_bytes) return error.SkillContentLimitExceeded;
+        var skill_prepared = try prepareCapturedToolModelOutput(arena, config, tool_call, full, null);
+        arena.free(skill_prepared.model_output);
+        skill_prepared.model_output = full;
+        skill_prepared.memory.truncated = false;
+        break :blk skill_prepared;
+    };
+    if (execution.status == .failure and !prepared.memory.truncated) {
+        if (execution.display_output) |display| {
+            const clean = try tool_result_limits.prepareSanitizedOutput(arena, display);
+            if (clean.len > 0 and !std.mem.eql(u8, clean, prepared.model_output)) {
+                prepared.memory.display_output = clean;
+            } else {
+                arena.free(clean);
+            }
+        }
     }
-    if (capture != null) return error.InvalidSkillContentResult;
-    const full = try tool_result_limits.prepareSanitizedOutput(arena, execution.model_output);
-    errdefer arena.free(full);
-    if (full.len > config.max_tool_result_bytes) return error.SkillContentLimitExceeded;
-    var prepared = try prepareCapturedToolModelOutput(arena, config, tool_call, full, null);
-    arena.free(prepared.model_output);
-    prepared.model_output = full;
-    prepared.memory.truncated = false;
     return prepared;
 }
 
@@ -1375,6 +1387,9 @@ pub fn applyToolResultMemory(
     prepared.subagent_started = source_memory.subagent_started;
     prepared.opened_record = source_memory.opened_record;
     prepared.command_placement = source_memory.command_placement;
+    if (source_memory.display_output) |display| {
+        if (prepared.display_output == null) prepared.display_output = display;
+    }
     const source_covers_full_file =
         source_memory.model_view_covers_full_file orelse return;
     prepared.model_view_covers_full_file =

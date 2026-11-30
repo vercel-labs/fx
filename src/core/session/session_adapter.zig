@@ -3766,6 +3766,9 @@ pub const Session = struct {
             if (try encodeOpenedRecord(a, event)) |data| {
                 try batch.append(a, .{ .item = try self.itemAs(a, opened_record_type, data) });
             }
+            if (try encodeToolDisplayOutput(a, event)) |data| {
+                try batch.append(a, .{ .item = try self.itemAs(a, tool_display_output_type, data) });
+            }
             if (event == .user and author != .user) {
                 try batch.append(a, .{ .item = try self.itemAs(a, author_type, try encodeAuthor(a, author)) });
             }
@@ -6926,6 +6929,10 @@ noinline fn replay(
                         try noteOpenedRecord(src, pa, &builder, piece);
                         continue;
                     }
+                    if (std.mem.eql(u8, piece.type, tool_display_output_type)) {
+                        try noteToolDisplayOutput(src, pa, &builder, piece);
+                        continue;
+                    }
                     if (std.mem.eql(u8, piece.type, author_type)) {
                         try builder.setUserAuthor(decodeAuthor(pa, try src.pieceData(pa, piece)));
                         continue;
@@ -7861,6 +7868,58 @@ fn decodeOpenedRecord(a: Allocator, data: []const u8) error{OutOfMemory}!?struct
     const kind = std.meta.stringToEnum(types.OpenedRecord.Kind, value.kind) orelse return null;
     if (!types.OpenedRecord.validTarget(value.target)) return null;
     return .{ .call_id = value.call_id, .record = .{ .kind = kind, .target = value.target } };
+}
+
+/// The plain human-facing output of a failed tool call when it differs from
+/// the scalar-encoded model `output`, saved right after its `tool_result` item
+/// rather than inside it. Older fx versions reject unknown fields in a piece
+/// but skip unknown item types.
+const tool_display_output_type = "tool_display_output";
+
+const ToolDisplayOutputData = struct { call_id: []const u8, display_output: []const u8 };
+
+fn encodeToolDisplayOutput(a: Allocator, event: Event) !?[]u8 {
+    const result = switch (event) {
+        .tool_result => |value| value,
+        else => return null,
+    };
+    const display = result.display_output orelse return null;
+    if (result.status != .failure or display.len == 0) return null;
+    if (display.len > session_event.max_conversation_text_bytes or !std.unicode.utf8ValidateSlice(display)) return null;
+    if (result.preview) |preview| if (std.mem.eql(u8, display, preview)) return null;
+    if (result.call_id.len == 0 or result.call_id.len > session_event.max_conversation_identity_bytes) return error.InvalidConversationFrame;
+    var out: std.Io.Writer.Allocating = .init(a);
+    errdefer out.deinit();
+    try std.json.Stringify.value(ToolDisplayOutputData{ .call_id = result.call_id, .display_output = display }, .{}, &out.writer);
+    return try out.toOwnedSlice();
+}
+
+fn noteToolDisplayOutput(src: Source, a: Allocator, builder: *session_log.ConversationTurnBuilder, piece: sm.Body.Piece) !void {
+    const data = src.pieceData(a, piece) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            debug_trace.logf("session", "event=sessions_v2_tool_display_output_unreadable session={s} err={s} dropped=tool_display_output", .{ src.id, @errorName(err) });
+            return;
+        },
+    };
+    const value = try decodeToolDisplayOutput(a, data) orelse {
+        debug_trace.logf("session", "event=sessions_v2_tool_display_output_invalid session={s} dropped=tool_display_output", .{src.id});
+        return;
+    };
+    if (!try builder.attachDisplayOutput(value.call_id, value.display_output)) {
+        debug_trace.logf("session", "event=sessions_v2_tool_display_output_unmatched session={s} dropped=tool_display_output", .{src.id});
+    }
+}
+
+fn decodeToolDisplayOutput(a: Allocator, data: []const u8) error{OutOfMemory}!?ToolDisplayOutputData {
+    const value = json_decode.parseFromSliceLeaky(ToolDisplayOutputData, a, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (value.call_id.len == 0 or value.call_id.len > session_event.max_conversation_identity_bytes) return null;
+    if (value.display_output.len == 0 or value.display_output.len > session_event.max_conversation_text_bytes) return null;
+    if (!std.unicode.utf8ValidateSlice(value.display_output)) return null;
+    return value;
 }
 
 /// An edit's full-diff rows, saved right after its `tool_result` item rather
@@ -18303,5 +18362,141 @@ test "eb03: fork copies lines 2..S byte-for-byte and appends input_withdrawn for
         } else {
             try testing.expectEqualSlices(u64, &.{ pending1, pending2 }, tail_withdrawn.items);
         }
+    }
+}
+
+test "FXC-2245: tool_display_output item persists plain text beside unchanged tool_result bytes, survives fork, and skips invalid or unknown items" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    const io = io_mod.getIo();
+    const model_err = "Path not found: nowhere&quot;dir";
+    const plain_err = "Path not found: nowhere\"dir";
+    const plain_same = "Path not found: plain";
+
+    // Session 1: failure with display_output != output, plus failure with display_output == null.
+    var model1 = "m".*;
+    const s1 = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model1));
+    const user: types.UserTurn = .{ .text = @constCast("find missing files") };
+    var calls1 = [_]types.ToolCall{
+        .{ .id = "call-quoted", .name = "read_file", .arguments_json = "{\"path\":\"nowhere\\\"dir\"}" },
+        .{ .id = "call-plain", .name = "read_file", .arguments_json = "{\"path\":\"plain\"}" },
+    };
+    var results1 = [_]types.PersistedToolResult{
+        .{ .tool_call_id = @constCast("call-quoted"), .tool_name = @constCast("read_file"), .status = .failure, .output = @constCast(model_err), .output_bytes = model_err.len, .stored_output_bytes = model_err.len, .display_output = @constCast(plain_err) },
+        .{ .tool_call_id = @constCast("call-plain"), .tool_name = @constCast("read_file"), .status = .failure, .output = @constCast(plain_same), .output_bytes = plain_same.len, .stored_output_bytes = plain_same.len },
+    };
+    var steps1 = [_]types.ToolExecutionStep{.{ .tool_calls = &calls1, .tool_results = &results1 }};
+    var turn1: types.HistoryTurn = .{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = &steps1 } } };
+    try s1.prepareTurn(&turn1);
+    defer for (&results1) |result| {
+        if (result.output_handle) |handle| testing.allocator.free(handle);
+        if (result.preview) |preview| testing.allocator.free(preview);
+    };
+    try s1.commitTurn(turn1, types.ConversationLanguage.default());
+    const id1 = try testing.allocator.dupe(u8, s1.id());
+    defer testing.allocator.free(id1);
+    s1.close();
+
+    // Session 2 (baseline): same call-quoted without display_output, for byte-for-byte tool_result piece compare (c).
+    var model2 = "m".*;
+    const s2 = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model2));
+    var calls2 = [_]types.ToolCall{.{ .id = "call-quoted", .name = "read_file", .arguments_json = "{\"path\":\"nowhere\\\"dir\"}" }};
+    var results2 = [_]types.PersistedToolResult{
+        .{ .tool_call_id = @constCast("call-quoted"), .tool_name = @constCast("read_file"), .status = .failure, .output = @constCast(model_err), .output_bytes = model_err.len, .stored_output_bytes = model_err.len },
+    };
+    var steps2 = [_]types.ToolExecutionStep{.{ .tool_calls = &calls2, .tool_results = &results2 }};
+    var turn2: types.HistoryTurn = .{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = &steps2 } } };
+    try s2.prepareTurn(&turn2);
+    defer for (&results2) |result| {
+        if (result.output_handle) |handle| testing.allocator.free(handle);
+        if (result.preview) |preview| testing.allocator.free(preview);
+    };
+    try s2.commitTurn(turn2, types.ConversationLanguage.default());
+    const id2 = try testing.allocator.dupe(u8, s2.id());
+    defer testing.allocator.free(id2);
+    s2.close();
+
+    // (c) Only one tool_display_output item written, no "display_output": in tool_result piece,
+    // and the tool_result piece data is byte-identical to baseline session 2.
+    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id1, tool_display_output_type));
+    try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, id2, tool_display_output_type));
+    const log1_path = try std.Io.Dir.path.join(testing.allocator, &.{ ".fx", "sessions", "v2", id1, "log.jsonl" });
+    defer testing.allocator.free(log1_path);
+    const log2_path = try std.Io.Dir.path.join(testing.allocator, &.{ ".fx", "sessions", "v2", id2, "log.jsonl" });
+    defer testing.allocator.free(log2_path);
+    const bytes1 = try t.tmp.dir.readFileAlloc(io, log1_path, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(bytes1);
+    const bytes2 = try t.tmp.dir.readFileAlloc(io, log2_path, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(bytes2);
+
+    const tr1_start = std.mem.find(u8, bytes1, "\"type\":\"tool_result\",\"data\":{\"call_id\":\"call-quoted\"") orelse return error.TestExpectedResult;
+    const tr1_end = std.mem.findPos(u8, bytes1, tr1_start, ",\"crc\":") orelse return error.TestExpectedChecksum;
+    const tr2_start = std.mem.find(u8, bytes2, "\"type\":\"tool_result\",\"data\":{\"call_id\":\"call-quoted\"") orelse return error.TestExpectedResult;
+    const tr2_end = std.mem.findPos(u8, bytes2, tr2_start, ",\"crc\":") orelse return error.TestExpectedChecksum;
+    try testing.expectEqualStrings(bytes2[tr2_start..tr2_end], bytes1[tr1_start..tr1_end]);
+    try testing.expect(std.mem.find(u8, bytes1[tr1_start..tr1_end], "\"display_output\":") == null);
+
+    // (a) & (b) Resume restores display_output for call-quoted and null for call-plain / old file.
+    {
+        const history1 = try detailHistory(.{ .store = &t.store, .id = id1 }, testing.allocator);
+        defer types.freeHistoryTurnSlice(testing.allocator, history1);
+        const restored1 = history1[0].assistant.execution.tool_steps[0].tool_results;
+        try testing.expectEqualStrings(model_err, restored1[0].output);
+        try testing.expectEqualStrings(plain_err, restored1[0].display_output.?);
+        try testing.expectEqualStrings(plain_same, restored1[1].output);
+        try testing.expect(restored1[1].display_output == null);
+
+        const history2 = try detailHistory(.{ .store = &t.store, .id = id2 }, testing.allocator);
+        defer types.freeHistoryTurnSlice(testing.allocator, history2);
+        const restored2 = history2[0].assistant.execution.tool_steps[0].tool_results;
+        try testing.expectEqualStrings(model_err, restored2[0].output);
+        try testing.expect(restored2[0].display_output == null);
+    }
+
+    // Fork preserves tool_display_output items.
+    var forked = try forkSession(&t.store, testing.allocator, id1);
+    defer forked.deinit(testing.allocator);
+    {
+        const fork_history = try detailHistory(.{ .store = &t.store, .id = forked.id }, testing.allocator);
+        defer types.freeHistoryTurnSlice(testing.allocator, fork_history);
+        try testing.expectEqualStrings(plain_err, fork_history[0].assistant.execution.tool_steps[0].tool_results[0].display_output.?);
+    }
+
+    // (d) Skip-unknown-item path & corrupt/invalid tool_display_output handling.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try testing.expect(try decodeToolDisplayOutput(a, "{\"call_id\":\"\",\"display_output\":\"x\"}") == null);
+    try testing.expect(try decodeToolDisplayOutput(a, "{\"call_id\":\"c\",\"display_output\":\"\"}") == null);
+    try testing.expect(try decodeToolDisplayOutput(a, "not json") == null);
+    const decoded = (try decodeToolDisplayOutput(a, "{\"call_id\":\"c\",\"display_output\":\"plain\",\"future\":1}")).?;
+    try testing.expectEqualStrings("plain", decoded.display_output);
+
+    const log_with_unknown = try std.mem.replaceOwned(u8, testing.allocator, bytes1, "\"type\":\"" ++ tool_display_output_type ++ "\"", "\"type\":\"future_display_item\"");
+    defer testing.allocator.free(log_with_unknown);
+    // Recompute CRC on the modified line so the log stays valid while exercising skip-unknown-item.
+    var patched: std.ArrayList(u8) = .empty;
+    defer patched.deinit(testing.allocator);
+    var pos: usize = 0;
+    while (std.mem.findScalarPos(u8, log_with_unknown, pos, '\n')) |nl| : (pos = nl + 1) {
+        const line = log_with_unknown[pos..nl];
+        if (std.mem.find(u8, line, "\"type\":\"future_display_item\"") != null) {
+            const crc_at = std.mem.findLast(u8, line, ",\"crc\":\"") orelse return error.TestExpectedChecksum;
+            const crc = std.hash.crc.@"CRC-32/ISCSI".hash(line[0..crc_at]);
+            try patched.appendSlice(testing.allocator, line[0..crc_at]);
+            try patched.print(testing.allocator, ",\"crc\":\"{x:0>8}\"}}\n", .{crc});
+        } else {
+            try patched.appendSlice(testing.allocator, line);
+            try patched.append(testing.allocator, '\n');
+        }
+    }
+    try t.tmp.dir.writeFile(io, .{ .sub_path = log1_path, .data = patched.items });
+    {
+        const skipped_history = try detailHistory(.{ .store = &t.store, .id = id1 }, testing.allocator);
+        defer types.freeHistoryTurnSlice(testing.allocator, skipped_history);
+        const restored = skipped_history[0].assistant.execution.tool_steps[0].tool_results;
+        try testing.expectEqualStrings(model_err, restored[0].output);
+        try testing.expect(restored[0].display_output == null);
     }
 }

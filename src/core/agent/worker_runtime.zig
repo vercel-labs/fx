@@ -6011,6 +6011,9 @@ fn dupeToolResultMemory(
         null;
     errdefer if (quiet_crossing) |crossing| alloc.free(crossing.command);
     const opened_record = try types.dupeOpenedRecord(alloc, memory.opened_record);
+    errdefer types.freeOpenedRecord(alloc, opened_record);
+    const display_output = if (memory.display_output) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (display_output) |value| alloc.free(value);
     return .{
         .output_handle = output_handle,
         .preview = preview,
@@ -6026,6 +6029,7 @@ fn dupeToolResultMemory(
         .subagent_started = memory.subagent_started,
         .opened_record = opened_record,
         .command_placement = memory.command_placement,
+        .display_output = display_output,
     };
 }
 
@@ -6042,6 +6046,7 @@ fn freeToolResultMemory(
     }
     if (value.quiet_crossing) |crossing| alloc.free(@constCast(crossing.command));
     types.freeOpenedRecord(alloc, value.opened_record);
+    if (value.display_output) |display| alloc.free(@constCast(display));
 }
 
 fn makePrompt(alloc: std.mem.Allocator, text: []const u8, model: []const u8) !QueuedPrompt {
