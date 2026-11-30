@@ -52,7 +52,9 @@ pub fn profile_non_latin_prose(text: []const u8) Profile {
     return profile_with_filter(text, true, false);
 }
 
-pub fn profile_prose_pair(text: []const u8) struct { all: Profile, non_latin: Profile } {
+pub const ProsePair = struct { all: Profile, non_latin: Profile };
+
+pub fn profile_prose_pair(text: []const u8) ProsePair {
     var counts = count_text(text, true);
     const all = summarize(counts);
     counts.latin = 0;
@@ -66,6 +68,77 @@ const Quote = enum {
     curly_double,
 };
 
+/// Where a character sits for the prose profiles: in prose, in a code span,
+/// inside a quotation or brackets, or on the quote mark or bracket that opens
+/// or closes one.
+pub const Place = enum { prose, code, quoted, mark };
+
+/// Follows the code spans, quotations, and brackets of a text, one character
+/// at a time, for every scan that reads only prose. A run of backticks opens
+/// a code span that only a run of the same length closes, so a lone backtick
+/// inside a fenced block does not end the block. Inside a quotation or
+/// brackets a backtick is quoted text, so a lone backtick in a quoted error
+/// message does not turn the rest of the text into code. A code span,
+/// quotation, or bracket that is not closed runs to the end of the text.
+pub const ProseFilter = struct {
+    /// The length of the backtick run that opened the current code span, or
+    /// 0 outside one.
+    fence_len: usize = 0,
+    quote: Quote = .none,
+    delimiter_depth: usize = 0,
+
+    /// Reads a run of `len` backticks and returns where it sits: quoted text
+    /// inside a quotation or brackets, or code, as the run that opens a code
+    /// span, closes the one it has the length of, or sits inside one of
+    /// another length.
+    pub fn backticks(self: *ProseFilter, len: usize) Place {
+        if (self.fence_len == 0 and (self.quote != .none or self.delimiter_depth > 0)) return .quoted;
+        if (self.fence_len == 0) {
+            self.fence_len = len;
+        } else if (self.fence_len == len) {
+            self.fence_len = 0;
+        }
+        return .code;
+    }
+
+    /// Reads one character that is not a backtick and returns where it sits.
+    pub fn place(self: *ProseFilter, codepoint: u21) Place {
+        if (self.fence_len > 0) return .code;
+        if (self.quote != .none) {
+            const closes_quote = switch (self.quote) {
+                .none => false,
+                .double => codepoint == '"',
+                .curly_single => codepoint == 0x2019,
+                .curly_double => codepoint == 0x201D,
+            };
+            if (!closes_quote) return .quoted;
+            self.quote = .none;
+            return .mark;
+        }
+        if (self.delimiter_depth > 0) {
+            if (is_open_delimiter(codepoint)) {
+                self.delimiter_depth +|= 1;
+            } else if (is_close_delimiter(codepoint)) {
+                self.delimiter_depth -= 1;
+                if (self.delimiter_depth == 0) return .mark;
+            }
+            return .quoted;
+        }
+        self.quote = switch (codepoint) {
+            '"' => .double,
+            0x2018 => .curly_single,
+            0x201C => .curly_double,
+            else => .none,
+        };
+        if (self.quote != .none) return .mark;
+        if (is_open_delimiter(codepoint)) {
+            self.delimiter_depth = 1;
+            return .mark;
+        }
+        return .prose;
+    }
+};
+
 fn profile_with_filter(text: []const u8, prose_only: bool, include_latin: bool) Profile {
     var counts = count_text(text, prose_only);
     if (!include_latin) counts.latin = 0;
@@ -75,9 +148,7 @@ fn profile_with_filter(text: []const u8, prose_only: bool, include_latin: bool) 
 fn count_text(text: []const u8, prose_only: bool) Counts {
     var counts: Counts = .{};
     var index: usize = 0;
-    var in_code = false;
-    var quote: Quote = .none;
-    var delimiter_depth: usize = 0;
+    var filter: ProseFilter = .{};
     while (index < text.len) {
         const width = std.unicode.utf8ByteSequenceLength(text[index]) catch {
             index += 1;
@@ -92,46 +163,11 @@ fn count_text(text: []const u8, prose_only: bool) Counts {
             if (codepoint == '`') {
                 var run_end = index + width;
                 while (run_end < text.len and text[run_end] == '`') : (run_end += 1) {}
-                in_code = !in_code;
+                _ = filter.backticks(run_end - index);
                 index = run_end;
                 continue;
             }
-            if (in_code) {
-                index += width;
-                continue;
-            }
-            if (quote != .none) {
-                const closes_quote = switch (quote) {
-                    .none => false,
-                    .double => codepoint == '"',
-                    .curly_single => codepoint == 0x2019,
-                    .curly_double => codepoint == 0x201D,
-                };
-                if (closes_quote) quote = .none;
-                index += width;
-                continue;
-            }
-            if (delimiter_depth > 0) {
-                if (is_open_delimiter(codepoint)) {
-                    delimiter_depth = delimiter_depth +| 1;
-                } else if (is_close_delimiter(codepoint)) {
-                    delimiter_depth -= 1;
-                }
-                index += width;
-                continue;
-            }
-            quote = switch (codepoint) {
-                '"' => .double,
-                0x2018 => .curly_single,
-                0x201C => .curly_double,
-                else => .none,
-            };
-            if (quote != .none) {
-                index += width;
-                continue;
-            }
-            if (is_open_delimiter(codepoint)) {
-                delimiter_depth = 1;
+            if (filter.place(codepoint) != .prose) {
                 index += width;
                 continue;
             }
@@ -190,7 +226,9 @@ fn is_open_delimiter(codepoint: u21) bool {
         codepoint == 0xFF08 or codepoint == 0x3010 or codepoint == 0x300C;
 }
 
-fn is_close_delimiter(codepoint: u21) bool {
+/// The closing brackets that end a span the prose profiles skip:
+/// ) ] } and the full-width, lenticular, and corner brackets ） 】 」.
+pub fn is_close_delimiter(codepoint: u21) bool {
     return codepoint == ')' or codepoint == ']' or codepoint == '}' or
         codepoint == 0xFF09 or codepoint == 0x3011 or codepoint == 0x300D;
 }
@@ -327,4 +365,16 @@ test "language script prose profile excludes code identifiers and quoted data" {
     const non_latin = profile_non_latin_prose(chinese_with_identifiers);
     try std.testing.expectEqual(Script.han, non_latin.script.?);
     try std.testing.expect(non_latin.dominant_letters >= 8);
+}
+
+test "language script prose profile closes a code span only at a backtick run of the same length" {
+    // A lone backtick inside a fenced block neither ends the block nor
+    // hides the prose after it.
+    const lone_backtick = "```\nunexpected ` here\n```\n我会先检查锁文件。";
+    try std.testing.expectEqual(Profile{ .script = .han, .letters = 8, .dominant_letters = 8 }, profile_prose(lone_backtick));
+    // "Run" and "and I will inspect it": 20 letters.
+    const inline_span = "Run `` a`b `` and I will inspect it.";
+    try std.testing.expectEqual(@as(usize, 20), profile_prose(inline_span).letters);
+    // A span that is not closed runs to the end.
+    try std.testing.expectEqual(@as(usize, 3), profile_prose("Run ``zig build").letters);
 }

@@ -11,7 +11,7 @@ import tempfile
 import textwrap
 import unittest
 
-from scripts.tests.workflow_text import step_end, workflow_job
+from scripts.tests.workflow_text import has_line, step_end, workflow_job
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -178,8 +178,15 @@ class PublishQueueTests(unittest.TestCase):
         workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
         block = re.search(r"^concurrency:\n((?:  .*\n)+)", workflow, re.MULTILINE)
         self.assertIsNotNone(block)
-        self.assertIn("cancel-in-progress: false", block.group(1))
-        self.assertRegex(block.group(1), r"(?m)^  queue: max$")
+        self.assertTrue(has_line(block.group(1), "cancel-in-progress: false", indent="  "))
+        self.assertTrue(has_line(block.group(1), "queue: max", indent="  "))
+
+    def test_a_deeper_queue_line_does_not_count(self) -> None:
+        workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+        block = re.search(r"^concurrency:\n((?:  .*\n)+)", workflow, re.MULTILINE).group(1)
+        deeper = block.replace("  queue: max", "    queue: max", 1)
+        self.assertNotEqual(deeper, block)
+        self.assertFalse(has_line(deeper, "queue: max", indent="  "))
 
 
 class WaitForPublishedPackagesTests(unittest.TestCase):
@@ -354,6 +361,7 @@ class WaitForPublishedPackagesTests(unittest.TestCase):
         after_the_job = {
             "a job header": "  later-job:\n    env:\n      " + setting,
             "a job header with a trailing space": "  later-job: \n    env:\n      " + setting,
+            "a job header with a comment": "  later-job:  # note\n    env:\n      " + setting,
             "a top-level key": "concurrency:\n  group: npm_config_prefer_offline\n",
         }
         for kind, text in after_the_job.items():

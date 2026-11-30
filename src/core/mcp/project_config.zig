@@ -102,6 +102,7 @@ pub const EntryProblem = enum {
     url_insecure,
     url_credentials,
     url_fragment,
+    url_space_or_control,
     url_no_host,
     /// A scheme that is neither https nor http.
     url_scheme,
@@ -147,6 +148,7 @@ fn urlProblem(value: std.json.Value) ?EntryProblem {
         error.InsecureEndpoint => .url_insecure,
         error.EndpointHasCredentials => .url_credentials,
         error.EndpointHasFragment => .url_fragment,
+        error.EndpointHasSpaceOrControl => .url_space_or_control,
         error.EndpointNoHost => .url_no_host,
         error.EndpointScheme => .url_scheme,
         error.InvalidEndpoint => null,
@@ -273,6 +275,7 @@ pub fn entryProblemWords(problem: EntryProblem) []const u8 {
         .url_insecure => "fx uses plain http only for localhost, 127.0.0.1 and [::1]; use https",
         .url_credentials => "its \"url\" has a user name or password in it; remove it",
         .url_fragment => "its \"url\" has a #fragment; remove it",
+        .url_space_or_control => "its \"url\" has a space or control character in it; remove it, or write a space as %20",
         .url_no_host => "its \"url\" has no host name",
         .url_scheme => "its \"url\" must start with https:// (or http:// for localhost)",
         .other => "fx can't read it",
@@ -1296,6 +1299,9 @@ test "the skip note for an entry whose URL fx won't use says why, and the strict
         .{ .url = "http://example.com/mcp", .problem = .url_insecure },
         .{ .url = "https://u:p@x.example/mcp", .problem = .url_credentials },
         .{ .url = "https://x.example/mcp#part", .problem = .url_fragment },
+        // JSON escapes, so the entry's URL holds a CR and an LF, and no space; the next one holds a space only.
+        .{ .url = "http://[::1]:4321/mcp\\r\\nX-Injected:1", .problem = .url_space_or_control },
+        .{ .url = "https://x.example/my mcp", .problem = .url_space_or_control },
         .{ .url = "https:///mcp", .problem = .url_no_host },
         .{ .url = "ftp://x.example/mcp", .problem = .url_scheme },
         .{ .url = "https://", .problem = .url },

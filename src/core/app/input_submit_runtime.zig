@@ -73,11 +73,6 @@ fn buildPendingPromptDraft(
     };
 }
 
-/// What a prompt sent in the moment after the held turns were let go for an
-/// update's restart gets: they stopped for the relaunch, which comes once the
-/// composer is empty (`app_upgrade_runtime.zig` `finishWaitingRestart`).
-const restart_held_submit_notice = "fx restarts for the update once the prompt is empty; clear it, or send it after the restart";
-
 pub fn SubmitRuntime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
@@ -389,7 +384,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                     finishPendingSubmissionFailure(app, agent, err);
                     return;
                 };
-                if (readiness == .pending) return;
+                if (readiness == .pending and skillRefreshStillHolds(app, pending)) return;
             }
 
             // A setting change waits for its hooks (R2.1). The prompt waits with it, and nothing starts. The turn-start hold
@@ -597,6 +592,33 @@ pub fn SubmitRuntime(comptime App: type) type {
             pending.deinit(app.alloc);
         }
 
+        /// Whether a prompt whose skill refresh has not finished keeps
+        /// waiting for it. Past the limit, the prompt goes with the catalog
+        /// fx already has, and the refresh goes on in the background.
+        fn skillRefreshStillHolds(app: *App, pending: *PendingSubmission) bool {
+            const now_ms = awakeNowMs(app);
+            const started_ms = pending.skill_refresh_wait_started_ms orelse {
+                pending.skill_refresh_wait_started_ms = now_ms;
+                return true;
+            };
+            if (submission_state.waitsForSkillRefresh(started_ms, now_ms)) return true;
+            debug_trace.eventf(
+                "input",
+                "pending_prompt_skill_refresh_skipped",
+                .{ .turn_id = pending.draft.turn_id },
+                "generation={d} waited_ms={d} limit_ms={d} reason=refresh_not_finished sent_with=current_catalog",
+                .{ pending.skill_refresh_generation orelse 0, now_ms - started_ms, submission_state.skill_refresh_wait_ms },
+            );
+            return false;
+        }
+
+        /// The awake clock the skill refresh limit reads. A test app that
+        /// declares `awakeNowMs` steps it to the limit exactly.
+        fn awakeNowMs(app: *App) i64 {
+            if (comptime @hasDecl(App, "awakeNowMs")) return app.awakeNowMs();
+            return io_mod.awakeMilliTimestamp();
+        }
+
         fn adoptPendingSubmission(app: *App, agent: *AppAgent) !void {
             const pending = &agent.submission.pending.?;
             if (pending.phase != .awaiting_adoption) return error.InvalidPendingPhase;
@@ -674,11 +696,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             if (comptime runtime_profile.allows(App, .auto_upgrade) and @hasField(App, "upgrader") and @hasField(@FieldType(App, "upgrader"), "restart")) {
                 if (!submitsQuit(app) and !submitsNothing(app) and !app_upgrade_runtime.Runtime(App).restartWhenIdleForPrompt(app)) {
                     debug_trace.logf("input", "submit held reason=upgrade_restart_releasing input_bytes={d}", .{app.input_runtime.edit_state.input.items.len});
-                    try app.writeDomainNotice(.{
-                        .topic = "update",
-                        .tone = .neutral,
-                        .body = restart_held_submit_notice,
-                    }, true);
+                    try app_upgrade_runtime.Runtime(App).writeHeldPromptNotice(app);
                     return;
                 }
             }
@@ -1467,7 +1485,9 @@ pub fn SubmitRuntime(comptime App: type) type {
                     "warning output failed err={s}",
                     .{@errorName(notice_err)},
                 );
+                return;
             };
+            app.prompt_history.noteAppendWarningShown();
         }
 
         fn recordAcceptedPromptComposerHistory(
@@ -2477,6 +2497,9 @@ const PendingLifecycleFake = struct {
     credential_checks: usize = 0,
     skill_refresh: enum { pending, current, failed } = .current,
     skill_refresh_checks: usize = 0,
+    /// The awake clock `SubmitRuntime` reads for the skill refresh limit;
+    /// null reads the real one.
+    awake_now_ms: ?i64 = null,
 
     fn deinit(self: *PendingLifecycleFake) void {
         SubmitRuntime(PendingLifecycleFake).clearPendingSubmission(self, self.agent(), "test_deinit");
@@ -2525,6 +2548,10 @@ const PendingLifecycleFake = struct {
             .current => .current,
             .failed => error.InjectedSkillRefreshFailure,
         };
+    }
+
+    pub fn awakeNowMs(self: *PendingLifecycleFake) i64 {
+        return self.awake_now_ms orelse io_mod.awakeMilliTimestamp();
     }
 
     pub fn writeDomainNotice(
@@ -2641,6 +2668,58 @@ test "pending submission waits for its skill catalog generation before queueing"
     try std.testing.expect(!app.agent().worker.held);
     try std.testing.expectEqual(@as(usize, 1), app.credential_checks);
     try std.testing.expectEqual(@as(usize, 1), app.finalization_count);
+}
+
+test "pending submission goes with the current skill catalog when its refresh passes the limit" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_path);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try pendingLifecycleFake(alloc, 503);
+    defer app.deinit();
+    app.skill_refresh = .pending;
+    const started_ms: i64 = 1_000;
+    app.awake_now_ms = started_ms;
+
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(@as(?i64, started_ms), app.agent().submission.pending.?.skill_refresh_wait_started_ms);
+    try std.testing.expect(app.agent().worker.held);
+
+    // One millisecond before the limit, the prompt still waits.
+    app.awake_now_ms = started_ms + submission_state.skill_refresh_wait_ms - 1;
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
+    try std.testing.expect(app.agent().worker.held);
+    try std.testing.expectEqual(@as(usize, 0), app.finalization_count);
+
+    // At the limit, the refresh still has not finished: the prompt goes.
+    app.awake_now_ms = started_ms + submission_state.skill_refresh_wait_ms;
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expect(!app.agent().worker.held);
+    try std.testing.expectEqual(@as(usize, 1), app.finalization_count);
+    try std.testing.expectEqual(@as(usize, 0), app.notice_count);
+
+    debug_trace.shutdown();
+    var trace_file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
+    defer trace_file.close(std.testing.io);
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(
+        u8,
+        trace,
+        "[input] event=pending_prompt_skill_refresh_skipped turn_id=503 generation=1 waited_ms=5000 limit_ms=5000 reason=refresh_not_finished sent_with=current_catalog\n",
+    ) != null);
 }
 
 test "post-ack finalization failure leaves notice and consumes pending owner" {

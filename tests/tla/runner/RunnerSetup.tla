@@ -28,6 +28,11 @@
 (* call at once, except that a write which has started completes; the call *)
 (* then ends canceled and does not run.                                    *)
 (*                                                                         *)
+(* A hang-up (the terminal closes) while a copy question is open ends the     *)
+(* turn: nothing is written, no decline mark is set, and every call that has  *)
+(* not ended ends hung_up without running. No question, write, mark or launch *)
+(* follows it (HangUp, HangUpStop, and the guard on System).                  *)
+(*                                                                         *)
 (* Channel rules. A sub-agent call never asks (E10). A call with no prompt *)
 (* channel never waits on a prompt. One question is open at a time (U3),   *)
 (* and the other calls wait for it. The decline mark (U4) is per turn.     *)
@@ -73,15 +78,17 @@ Targets  == {"local", "remote", "isolated"}
 \* or "other" (for another destination).
 Records  == {"none", "dest", "other"}
 Statuses == {"new", "local", "check", "discover", "ask", "waiting",
-             "create", "writing", "launch", "ran", "refused"}
-Terminal == {"ran", "refused"}
+             "create", "writing", "launch", "ran", "refused", "hung_up"}
+Terminal == {"ran", "refused", "hung_up"}
 \* The one setup in flight: its discovery, its copy question, its create or
 \* lookup step, and its write.
 SetupPhases == {"discover", "ask", "create", "writing"}
 BadKinds == {"launch_unready", "launch_without_consent", "create_before_yes",
              "consent_without_yes", "prompt_after_decline",
              "prompt_after_cancel", "prompt_without_channel",
-             "write_after_cancel"}
+             "write_after_cancel", "prompt_after_hangup",
+             "write_after_hangup", "mark_after_hangup",
+             "launch_after_hangup"}
 
 VARIABLES
     req,            \* call -> the model's `runner` field
@@ -160,11 +167,16 @@ SetSt(c, s) == st' = [st EXCEPT ![c] = s]
 \* Another call holds the one setup in flight.
 Busy == \E d \in Calls : st[d] \in SetupPhases
 
+\* The terminal hung up in this turn. A call that hung up stays hung_up: Retry
+\* and NewTurn never leave it (the process that asked is gone).
+TurnHungUp == \E d \in Calls : st[d] = "hung_up"
+
 \* The rule breaks a copy question opened now would cause: a question after a
 \* decline in this turn, or for a call the user already canceled.
 Violations(c) ==
     (IF userDeclined THEN {"prompt_after_decline"} ELSE {})
         \cup (IF c \in canceled THEN {"prompt_after_cancel"} ELSE {})
+        \cup (IF TurnHungUp THEN {"prompt_after_hangup"} ELSE {})
 
 \* A question for a call with no prompt channel.
 PromptChannelBad(c) == IF Channel(c) THEN {} ELSE {"prompt_without_channel"}
@@ -320,6 +332,7 @@ FormDecline(c) ==
               ELSE rec
     /\ bad' = bad \cup (IF rec[repo[c]] # "dest" /\ rec'[repo[c]] = "dest"
                         THEN ConsentBad(c) ELSE {})
+                        \cup (IF TurnHungUp THEN {"mark_after_hangup"} ELSE {})
     /\ SetSt(c, "refused")
     /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists,
                    attempts, turn, accepts, writes, ran, canceled,
@@ -359,6 +372,7 @@ WriteDone(c) ==
     /\ writes' = writes + 1
     /\ bad' = bad \cup (IF c \in canceled THEN {"write_after_cancel"} ELSE {})
                   \cup ConsentBad(c)
+                  \cup (IF TurnHungUp THEN {"write_after_hangup"} ELSE {})
     /\ SetSt(c, IF c \in stopAfterWrite THEN "refused" ELSE "launch")
     /\ UNCHANGED <<inputs, loginChanged, sandboxExists, attempts, prompts,
                    declined, turn, accepts, ran, canceled, stopAfterWrite,
@@ -392,6 +406,7 @@ Launch(c) ==
           THEN /\ SetSt(c, "refused")
                /\ UNCHANGED <<ran, bad, priorDeclined>>
           ELSE /\ bad' = bad \cup LaunchBad(c)
+                              \cup (IF TurnHungUp THEN {"launch_after_hangup"} ELSE {})
                /\ \/ /\ SetSt(c, "ran")
                      /\ ran' = [ran EXCEPT ![c] = Decide(c)]
                   \/ /\ SetSt(c, "refused")
@@ -423,6 +438,30 @@ CancelDuringWrite(c) ==
                    st, attempts, prompts, declined, turn, accepts, writes, ran,
                    bad, canceled, consented, userDeclined, priorDeclined>>
 
+\* The terminal hangs up while the copy question of this call is open. The call
+\* ends hung_up, as a cancel at that point would end it: nothing is written, no
+\* decline mark is set, and the call does not run. No other call opens a
+\* question in this turn after it (System).
+HangUp(c) ==
+    /\ st[c] = "ask"
+    /\ c \in prompts
+    /\ ~TurnHungUp
+    /\ prompts' = prompts \ {c}
+    /\ SetSt(c, "hung_up")
+    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
+                   attempts, declined, turn, accepts, writes, ran, bad, canceled,
+                   stopAfterWrite, consented, userDeclined, priorDeclined>>
+
+\* After a hang-up the turn is over. Every call that has not ended ends hung_up:
+\* it does not run, and nothing is written.
+HangUpStop(c) ==
+    /\ TurnHungUp
+    /\ st[c] \in {"new", "local", "check", "discover", "waiting", "launch"}
+    /\ SetSt(c, "hung_up")
+    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
+                   attempts, prompts, declined, turn, accepts, writes, ran, bad,
+                   canceled, stopAfterWrite, consented, userDeclined, priorDeclined>>
+
 \* The user logs in again, or out, once, at any time.
 ChangeLogin ==
     /\ ~loginChanged
@@ -436,6 +475,7 @@ ChangeLogin ==
 \* of the old attempt does not carry over.
 Retry(c) ==
     /\ st[c] = "refused"
+    /\ ~TurnHungUp
     /\ attempts[c] < MaxAttempts
     /\ SetSt(c, "new")
     /\ attempts' = [attempts EXCEPT ![c] = @ + 1]
@@ -450,6 +490,7 @@ Retry(c) ==
 \* The consent records carry over.
 NewTurn ==
     /\ turn < MaxTurns
+    /\ ~TurnHungUp
     /\ \A c \in Calls : st[c] \in Terminal
     /\ turn' = turn + 1
     /\ st' = [c \in Calls |-> "new"]
@@ -464,10 +505,15 @@ NewTurn ==
                    attempts, prompts, accepts, writes, bad>>
 
 \* The steps fx takes on its own.
-System(c) == Admit(c) \/ RunLocal(c) \/ Check(c) \/ Wake(c) \/ Launch(c)
+SystemStep(c) == Admit(c) \/ RunLocal(c) \/ Check(c) \/ Wake(c) \/ Launch(c)
              \/ DiscoverDone(c) \/ DiscoverFail(c)
              \/ CreateDone(c) \/ CreateFail(c)
              \/ WriteDone(c) \/ WriteFail(c)
+
+\* After a hang-up fx takes no step of its own: the turn is over (HangUpStop).
+\* The planted defect hangup_prompts_again keeps the steps, so the next call
+\* opens its question on the dead terminal.
+System(c) == (~TurnHungUp \/ Bug = "hangup_prompts_again") /\ SystemStep(c)
 
 \* Every call has ended; nothing more happens. Keeps TLC from reporting the
 \* end as a deadlock.
@@ -477,7 +523,8 @@ Done ==
 
 Next ==
     \/ \E c \in Calls : System(c) \/ Answer(c) \/ Cancel(c)
-                       \/ CancelDuringWrite(c) \/ Retry(c)
+                       \/ CancelDuringWrite(c) \/ Retry(c) \/ HangUp(c)
+    \/ \E c \in Calls : HangUpStop(c)
     \/ ChangeLogin
     \/ NewTurn
     \/ Done
@@ -487,6 +534,7 @@ Next ==
 Fairness ==
     /\ \A c \in Calls : WF_vars(System(c))
     /\ \A c \in Calls : WF_vars(Answer(c))
+    /\ \A c \in Calls : WF_vars(HangUpStop(c))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -566,6 +614,12 @@ NoWriteAfterEarlyCancel == "write_after_cancel" \notin bad
 \* A call the user cancels never opens a question after the cancel.
 NoPromptAfterCancel == "prompt_after_cancel" \notin bad
 
+\* After a hang-up nothing is asked, written, marked, or launched in the turn.
+NoPromptAfterHangUp == "prompt_after_hangup" \notin bad
+NoWriteAfterHangUp == "write_after_hangup" \notin bad
+NoMarkAfterHangUp == "mark_after_hangup" \notin bad
+NoLaunchAfterHangUp == "launch_after_hangup" \notin bad
+
 \* Every call ends: it runs or is refused.
 EventuallyEnds == <>[](\A c \in Calls : st[c] \in Terminal)
 
@@ -582,4 +636,7 @@ NoConsentReuse == \A c \in Calls : ran[c] = "remote" => c \in consented
 
 \* A question opens in a later turn after a decline in an earlier turn.
 NoQuestionAfterEarlierDecline == ~(priorDeclined /\ \E c \in Calls : st[c] = "ask")
+
+\* A call ends hung_up after the terminal hangs up at its question.
+NoHangUpOutcome == \A c \in Calls : st[c] # "hung_up"
 =============================================================================

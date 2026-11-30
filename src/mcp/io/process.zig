@@ -141,12 +141,18 @@ const SystemWaiter = struct {
 /// stays a zombie the helper no longer lists (`tests/tla/mcp/ExitReaper.tla`
 /// Reap). `waiter.block(pid)` makes each blocking waitpid call.
 fn reapKilledAndTell(io: std.Io, pid: std.posix.pid_t, waiter: anytype) void {
+    reapKilled(pid, waiter);
+    helper.tell(io, '-', pid);
+}
+
+/// Reaps `pid`, already sent SIGKILL, and asks again while the wait is
+/// interrupted. `waiter.block(pid)` makes each blocking waitpid call.
+fn reapKilled(pid: std.posix.pid_t, waiter: anytype) void {
     while (true) {
         const reply = waiter.block(pid);
         if (reply.result == -1 and reply.err == .INTR) continue;
-        break;
+        return;
     }
-    helper.tell(io, '-', pid);
 }
 
 pub const Options = struct {
@@ -1312,13 +1318,18 @@ test "the helper kills the groups it still lists 2 s after its stdin closes, and
     defer listed.stderr.?.close(testing.io);
     var gone = try stubbornGroup();
     defer gone.stderr.?.close(testing.io);
-    defer if (!endsWithin(gone.id.?, 10)) {
+    // A group the test already reaped is not signalled again: its id may be reused.
+    var listed_reaped = false;
+    var gone_reaped = false;
+    defer if (!gone_reaped and !endsWithin(gone.id.?, 10)) {
         std.posix.kill(-gone.id.?, .KILL) catch {};
-        _ = std.c.waitpid(gone.id.?, null, 0);
+        var system: SystemWaiter = .{};
+        reapKilled(gone.id.?, &system);
     };
-    defer if (!endsWithin(listed.id.?, 10)) {
+    defer if (!listed_reaped and !endsWithin(listed.id.?, 10)) {
         std.posix.kill(-listed.id.?, .KILL) catch {};
-        _ = std.c.waitpid(listed.id.?, null, 0);
+        var system: SystemWaiter = .{};
+        reapKilled(listed.id.?, &system);
     };
     var reaper = try std.process.spawn(testing.io, .{ .argv = &.{ "/bin/sh", "-c", helper.script }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore, .pgid = 0 });
     var said: [64]u8 = undefined;
@@ -1329,8 +1340,10 @@ test "the helper kills the groups it still lists 2 s after its stdin closes, and
     try testing.expect(endsWithin(reaper.id.?, 6_000));
     const waited = std.Io.Clock.awake.now(testing.io).toMilliseconds() - closed;
     try testing.expect(waited >= 1_900);
-    try testing.expect(endsWithin(listed.id.?, 1_000));
-    try testing.expect(!endsWithin(gone.id.?, 100));
+    listed_reaped = endsWithin(listed.id.?, 1_000);
+    try testing.expect(listed_reaped);
+    gone_reaped = endsWithin(gone.id.?, 100);
+    try testing.expect(!gone_reaped);
 }
 
 /// How many descriptors are open in this process.

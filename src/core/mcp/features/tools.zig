@@ -1,5 +1,6 @@
 const std = @import("std");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
+const json_depth = @import("../../shared/json_depth.zig");
 const json_number = @import("../json_number.zig");
 const mcp_contract = @import("../mcp_contract.zig");
 const server_json_depth = @import("../server_json_depth.zig");
@@ -164,6 +165,8 @@ pub fn parseCallOutcome(
 /// Check the wire boundary only. The server owns its tool's semantic assertions.
 pub fn validateArguments(alloc: Allocator, arguments_json: []const u8, limits: Limits) Error!void {
     if (arguments_json.len > limits.max_argument_bytes) return error.InstanceLimitExceeded;
+    // A deep parse costs many times its bytes, and `checkValueBounds` refuses past 64 levels anyway.
+    if (json_depth.exceedsDepth(arguments_json, server_json_depth.max_server_json_depth)) return error.InstanceLimitExceeded;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{ .parse_numbers = false }) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return error.InvalidJson;
@@ -247,8 +250,10 @@ pub fn repairArgumentTypes(arena: Allocator, input_schema_json: []const u8, argu
 }
 
 /// Parses JSON with every number kept as its text. Null for text that isn't
-/// JSON.
+/// JSON, and for text nested deeper than a server's JSON may be, whose parse
+/// would cost many times its bytes. No arguments that deep pass `checkValueBounds`.
 fn parseRepairInput(arena: Allocator, text: []const u8) Allocator.Error!?std.json.Value {
+    if (json_depth.exceedsDepth(text, server_json_depth.max_server_json_depth)) return null;
     return std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{
         .parse_numbers = false,
         .allocate = .alloc_always,
@@ -653,6 +658,53 @@ test "tool argument boundary leaves semantic validation to the server" {
     try std.testing.expectError(error.InstanceLimitExceeded, validateArguments(std.testing.allocator, "{}", .{ .max_argument_bytes = 1 }));
 }
 
+/// `{"a":` and `levels` nested arrays, closed when `closed`: arguments `levels + 1` deep.
+fn nestedArguments(alloc: Allocator, levels: usize, closed: bool) ![]u8 {
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(alloc);
+    try text.appendSlice(alloc, "{\"a\":");
+    try text.appendNTimes(alloc, '[', levels);
+    if (closed) {
+        try text.appendNTimes(alloc, ']', levels);
+        try text.append(alloc, '}');
+    }
+    return text.toOwnedSlice(alloc);
+}
+
+test "tool arguments validate as before up to a server's depth limit, and past it are too deep whether or not they parse" {
+    const alloc = std.testing.allocator;
+    for ([_]struct { usize, bool, ?Error }{
+        // The object is one level and `checkValueBounds` takes 64 more.
+        .{ 64, true, null },
+        .{ 65, true, error.InstanceLimitExceeded },
+        .{ server_json_depth.max_server_json_depth - 1, true, error.InstanceLimitExceeded },
+        .{ server_json_depth.max_server_json_depth, true, error.InstanceLimitExceeded },
+        .{ 10, false, error.InvalidJson },
+        .{ server_json_depth.max_server_json_depth - 1, false, error.InvalidJson },
+        .{ server_json_depth.max_server_json_depth, false, error.InstanceLimitExceeded },
+    }) |case| {
+        const levels, const closed, const expected = case;
+        const arguments = try nestedArguments(alloc, levels, closed);
+        defer alloc.free(arguments);
+        if (expected) |err| {
+            try std.testing.expectError(err, validateArguments(alloc, arguments, .{}));
+        } else try validateArguments(alloc, arguments, .{});
+    }
+}
+
+test "tool arguments nested past a server's depth limit cost their check less memory than their own bytes" {
+    const alloc = std.testing.allocator;
+    // Within the 1 MiB the arguments may take; parsed, each level takes many times its two bytes.
+    const arguments = try nestedArguments(alloc, 500_000, true);
+    defer alloc.free(arguments);
+    var live: testing_allocator.LiveBytes = .{ .child = testing_allocator.no_resize };
+    try std.testing.expectError(error.InstanceLimitExceeded, validateArguments(live.allocator(), arguments, .{}));
+    if (live.peak > arguments.len) {
+        std.debug.print("the check held {d} bytes at most, over the arguments' {d}\n", .{ live.peak, arguments.len });
+        return error.TestPeakOverLimit;
+    }
+}
+
 test "tool call content rejects malformed payloads and enforces item limits" {
     const alloc = std.testing.allocator;
     const malformed = [_][]const u8{
@@ -880,6 +932,51 @@ test "MCP argument repair keeps a decoded value past the argument bounds" {
         try text.append(arena, ']');
         const repaired = try repairArgumentTypes(arena, repair_test_schema, try oneStringArgument(arena, "queries", text.items));
         try std.testing.expectEqual(fits, repaired != null);
+    }
+}
+
+test "MCP argument repair reads text as deep as a server may send, and no deeper" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]struct { usize, bool }{
+        .{ server_json_depth.max_server_json_depth, true },
+        .{ server_json_depth.max_server_json_depth + 1, false },
+    }) |case| {
+        const depth, const read = case;
+        var text: std.ArrayList(u8) = .empty;
+        try text.appendNTimes(arena, '[', depth);
+        try text.appendNTimes(arena, ']', depth);
+        try std.testing.expectEqual(read, (try parseRepairInput(arena, text.items)) != null);
+    }
+}
+
+/// The most bytes `repairArgumentTypes` holds at once for `arguments`, which it must send as the model wrote them.
+fn unrepairedPeakBytes(arguments: []const u8) !usize {
+    var live: testing_allocator.LiveBytes = .{ .child = testing_allocator.no_resize };
+    var arena_state: std.heap.ArenaAllocator = .init(live.allocator());
+    defer arena_state.deinit();
+    try std.testing.expect((try repairArgumentTypes(arena_state.allocator(), repair_test_schema, arguments)) == null);
+    return live.peak;
+}
+
+test "MCP argument repair holds no more memory for text nested past a server's depth limit than for text that is not JSON" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Within the 1 MiB the arguments may take; parsed, each level takes many times its two bytes.
+    const levels = 250_000;
+    var deep: std.ArrayList(u8) = .empty;
+    try deep.appendNTimes(arena, '[', levels);
+    try deep.appendNTimes(arena, ']', levels);
+    const not_json = try arena.dupe(u8, deep.items);
+    @memset(not_json, 'x');
+
+    const deep_peak = try unrepairedPeakBytes(try oneStringArgument(arena, "queries", deep.items));
+    const not_json_peak = try unrepairedPeakBytes(try oneStringArgument(arena, "queries", not_json));
+    if (deep_peak > not_json_peak) {
+        std.debug.print("a deep text held {d} bytes at most, over the {d} of a text that is not JSON\n", .{ deep_peak, not_json_peak });
+        return error.TestPeakOverLimit;
     }
 }
 

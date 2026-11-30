@@ -5,6 +5,7 @@ const secret = @import("../core/auth/secret.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const provider_set = @import("../core/gateway/provider_set.zig");
 const io_mod = @import("../core/shared/io.zig");
+const testing_event = @import("../core/shared/testing_event.zig");
 const testing_listener = @import("../core/shared/testing_listener.zig");
 const types = @import("../core/shared/types.zig");
 const gateway_client = @import("client.zig");
@@ -18,18 +19,18 @@ const vercel_model_policy = @import("vercel_model_policy.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const default_base_url = "https://generativelanguage.googleapis.com";
-pub const api_key_path = "/v1beta/interactions";
-pub const plan_path = "/v1beta/interactions:createPerUserQuota";
-pub const models_path = "/v1beta/models";
+const default_base_url = "https://generativelanguage.googleapis.com";
+const api_key_path = "/v1beta/interactions";
+const plan_path = "/v1beta/interactions:createPerUserQuota";
+const models_path = "/v1beta/models";
 /// Google returns at most 1000 models a page; one page holds the whole list.
 const models_page_size: u32 = 1000;
 pub const base_url_env = "FX_TEST_GEMINI_BASE_URL";
 
 pub const max_error_body_bytes: usize = 256 * 1024;
-pub const connect_timeout_ms: i64 = 30_000;
-pub const stream_stall_timeout_seconds: i64 = 3_600;
-pub const stream_stall_timeout_ms: i64 = stream_stall_timeout_seconds * std.time.ms_per_s;
+const connect_timeout_ms: i64 = 30_000;
+const stream_stall_timeout_seconds: i64 = 3_600;
+const stream_stall_timeout_ms: i64 = stream_stall_timeout_seconds * std.time.ms_per_s;
 
 const send_buffer_bytes: usize = 8 * 1024;
 const error_transfer_buffer_bytes: usize = 16 * 1024;
@@ -59,10 +60,6 @@ test "Gemini replies bind no reasoning, but the kept replies of Claude 4.6 and G
         try std.testing.expect(agent_stream_provider.bindsReasoning(model));
     }
     try std.testing.expect(agent_stream_provider.providerCompaction("anthropic/claude-opus-4.6") == null);
-}
-
-pub fn acceptsCredential(lease: stream_provider.CredentialLease) bool {
-    return routeForCredential(lease.credentialSource()) != null;
 }
 
 pub fn validApiKey(key: []const u8) bool {
@@ -209,7 +206,7 @@ fn selectInteractionsEndpoint(alloc: Allocator, override_url: ?[]const u8) ![]u8
 }
 
 /// Caller owns the returned endpoint URL.
-pub fn endpointForRoute(alloc: Allocator, route: Route) ![]u8 {
+fn endpointForRoute(alloc: Allocator, route: Route) ![]u8 {
     return selectEndpointForRoute(alloc, route, io_mod.getenv(base_url_env));
 }
 
@@ -233,7 +230,7 @@ pub fn extraHeaders(buf: *[max_extra_headers]std.http.Header, api_key: ?[]const 
     return buf[0..count];
 }
 
-pub fn bodyStallTimeoutMs(deadline: ?std.Io.Clock.Timestamp) i64 {
+fn bodyStallTimeoutMs(deadline: ?std.Io.Clock.Timestamp) i64 {
     if (deadline != null) return std.math.maxInt(i64);
     if (comptime builtin.is_test) {
         if (gateway_client.test_body_stall_timeout_ms) |ms| return ms;
@@ -282,7 +279,7 @@ fn validatedRoute(lease: stream_provider.CredentialLease) !Route {
 }
 
 /// Formats a reset duration in whole hours and minutes. Caller owns the slice.
-pub fn formatResetDuration(alloc: Allocator, seconds: u64) Allocator.Error![]u8 {
+fn formatResetDuration(alloc: Allocator, seconds: u64) Allocator.Error![]u8 {
     if (seconds < 60) return alloc.dupe(u8, "under a minute");
     const hours = seconds / 3_600;
     const minutes = (seconds % 3_600) / 60;
@@ -443,12 +440,12 @@ fn planRouteNotEntitledFailure(
     retry_after_seconds: ?u64,
 ) Allocator.Error!HttpFailurePlan {
     const message = try alloc.print(
-        "Your Google account needs an active Google AI Pro or Google AI Ultra subscription to use your plan in fx. Upgrade: {s}. Or use a Gemini API key: fx login google --api-key.",
+        "Your Google account needs an active Google AI Ultra subscription to use your plan in fx. Upgrade to Google AI Ultra: {s}. Or use a Gemini API key: fx login google --api-key.",
         .{upgrade_url},
     );
     errdefer alloc.free(message);
     const interactive_message = try alloc.print(
-        "Your Google account needs an active Google AI Pro or Google AI Ultra subscription to use your plan in fx. Upgrade: {s} \u{00b7} Use a Gemini API key: /provider google api-key",
+        "Your Google account needs an active Google AI Ultra subscription to use your plan in fx. Upgrade to Google AI Ultra: {s} \u{00b7} Use a Gemini API key: /provider google api-key",
         .{upgrade_url},
     );
     return .{
@@ -817,6 +814,8 @@ const TestResponseFixture = struct {
     server_open: bool = true,
     stopping: std.atomic.Value(bool) = .init(false),
     reached_stage: std.atomic.Value(bool) = .init(false),
+    stage_reached_event: std.Io.Event = .unset,
+    stop_event: std.Io.Event = .unset,
     failure: ?anyerror = null,
     captured: CapturedRequest = .{},
 
@@ -837,6 +836,7 @@ const TestResponseFixture = struct {
     fn stop(self: *@This()) void {
         if (!self.server_open) return;
         self.stopping.store(true, .seq_cst);
+        self.stop_event.set(io_mod.getIo());
         if (self.thread) |thread| {
             thread.join();
             self.thread = null;
@@ -885,6 +885,7 @@ const TestResponseFixture = struct {
                 try writer.interface.writeAll(sse_payload);
                 try writer.interface.flush();
                 self.reached_stage.store(true, .seq_cst);
+                self.stage_reached_event.set(io_mod.getIo());
                 return;
             },
             .stalled_sse => {
@@ -905,6 +906,7 @@ const TestResponseFixture = struct {
                 try writer.interface.writeAll(resp.body);
                 try writer.interface.flush();
                 self.reached_stage.store(true, .seq_cst);
+                self.stage_reached_event.set(io_mod.getIo());
                 return;
             },
             .error_body_splat => |body_bytes| {
@@ -915,14 +917,20 @@ const TestResponseFixture = struct {
                 try writer.interface.splatByteAll('e', body_bytes);
                 try writer.interface.flush();
                 self.reached_stage.store(true, .seq_cst);
+                self.stage_reached_event.set(io_mod.getIo());
                 return;
             },
         }
         self.reached_stage.store(true, .seq_cst);
+        self.stage_reached_event.set(io_mod.getIo());
         while (!self.stopping.load(.seq_cst)) {
-            var sleep_io: std.Io.Threaded = .init_single_threaded;
-            // A failed sleep only polls once more (FXC-1302).
-            sleep_io.io().sleep(.fromMilliseconds(5), .real) catch {};
+            self.stop_event.waitTimeout(io_mod.getIo(), .{ .duration = .{
+                .clock = .awake,
+                .raw = .fromSeconds(5),
+            } }) catch |err| switch (err) {
+                error.Timeout => break,
+                error.Canceled => break,
+            };
         }
     }
 };
@@ -971,11 +979,13 @@ fn readCapturedRequest(alloc: Allocator, zio: std.Io, stream: std.Io.net.Stream)
     return error.TestRequestTooLarge;
 }
 
+const raw_answer_testing = @import("raw_answer_testing.zig");
+
 const TestServerRun = struct {
     alloc: Allocator,
     fixture: TestResponseFixture,
     base_url: []u8,
-    env_map: std.process.Environ.Map,
+    env: *raw_answer_testing.Env,
     state: TestRequestState = .{},
 
     fn start(alloc: Allocator, mode: TestResponseMode) !*@This() {
@@ -985,15 +995,13 @@ const TestServerRun = struct {
             .alloc = alloc,
             .fixture = try TestResponseFixture.init(mode),
             .base_url = undefined,
-            .env_map = std.process.Environ.Map.init(alloc),
+            .env = undefined,
         };
         errdefer self.fixture.deinit(std.heap.c_allocator);
-        errdefer self.env_map.deinit();
         try self.fixture.start();
         self.base_url = try alloc.print("http://127.0.0.1:{d}", .{self.fixture.port()});
         errdefer alloc.free(self.base_url);
-        try self.env_map.put(base_url_env, self.base_url);
-        io_mod.setEnvironMap(&self.env_map);
+        self.env = try raw_answer_testing.Env.install(alloc, &.{.{ base_url_env, self.base_url }});
         return self;
     }
 
@@ -1006,8 +1014,7 @@ const TestServerRun = struct {
     }
 
     fn deinit(self: *@This()) void {
-        io_mod.resetEnvironForTest();
-        self.env_map.deinit();
+        self.env.deinit();
         self.alloc.free(self.base_url);
         self.fixture.deinit(std.heap.c_allocator);
         const alloc = self.alloc;
@@ -1300,7 +1307,7 @@ test "Google Gemini 429 daily-limit and 403 plan errors map to quota_exhausted a
         try std.testing.expectEqual(stream_provider.FailureKind.forbidden, result.failed.kind);
         try std.testing.expectEqual(std.http.Status.forbidden, result.failed.http_status.?);
         try std.testing.expect(std.mem.startsWith(u8, result.failed.detail.?, "Google refused this Gemini API key (HTTP 403)."));
-        try std.testing.expect(std.mem.find(u8, result.failed.detail.?, "Google AI Pro or Ultra plan") == null);
+        try std.testing.expect(std.mem.find(u8, result.failed.detail.?, "Google AI Ultra plan") == null);
         try std.testing.expect(std.mem.find(u8, result.failed.detail.?, "test-gemini-secret-key") == null);
         try std.testing.expect(std.mem.find(u8, result.failed.detail.?, "***") != null);
     }
@@ -1383,7 +1390,7 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
             .status = .payment_required,
             .body = "{\"error\":{\"message\":\"Plan required.\"}}",
             .kind = .forbidden,
-            .needle = "Your Google account needs an active Google AI Pro or Google AI Ultra subscription to use your plan in fx. Upgrade: https://one.google.com/",
+            .needle = "Your Google account needs an active Google AI Ultra subscription to use your plan in fx. Upgrade to Google AI Ultra: https://one.google.com/",
             .interactive_needle = "Use a Gemini API key: /provider google api-key",
             .needs_account_change = true,
         },
@@ -1490,7 +1497,7 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
             .status = .bad_request,
             .body = "{\"error\":{\"code\":400,\"message\":\"API key not valid. Please pass a valid API key.\",\"status\":\"INVALID_ARGUMENT\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":\"API_KEY_INVALID\",\"domain\":\"googleapis.com\"}]}}",
             .kind = .forbidden,
-            .needle = "Your Google account needs an active Google AI Pro or Google AI Ultra subscription to use your plan in fx. Upgrade: https://one.google.com/",
+            .needle = "Your Google account needs an active Google AI Ultra subscription to use your plan in fx. Upgrade to Google AI Ultra: https://one.google.com/",
             .interactive_needle = "Use a Gemini API key: /provider google api-key",
             .needs_account_change = true,
         },
@@ -1521,8 +1528,8 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
     defer alloc.free(plan_not_entitled.message);
     defer if (plan_not_entitled.interactive_message) |msg| alloc.free(msg);
     try std.testing.expect(std.mem.endsWith(u8, plan_not_entitled.message, "Or use a Gemini API key: fx login google --api-key."));
-    try std.testing.expect(std.mem.find(u8, plan_not_entitled.interactive_message.?, "Upgrade: https://one.google.com/") != null);
-    try std.testing.expect(std.mem.find(u8, plan_not_entitled.interactive_message.?, "Google AI Pro or Google AI Ultra") != null);
+    try std.testing.expect(std.mem.find(u8, plan_not_entitled.interactive_message.?, "Upgrade to Google AI Ultra: https://one.google.com/") != null);
+    try std.testing.expect(std.mem.find(u8, plan_not_entitled.interactive_message.?, "Google AI Ultra subscription") != null);
 }
 
 test "Google Gemini refused API key 400 tells the person which key to paste" {
@@ -1574,25 +1581,26 @@ test "Google Gemini cancel stops an open stream fast" {
 
     const Canceller = struct {
         flag: *std.atomic.Value(bool),
-        reached: *std.atomic.Value(bool),
+        event: *std.Io.Event,
+        reached: bool = false,
         fn run(self: *@This()) void {
-            while (!self.reached.load(.seq_cst)) {
-                var sleep_io: std.Io.Threaded = .init_single_threaded;
-                // A failed sleep only polls once more (FXC-1302).
-                sleep_io.io().sleep(.fromMilliseconds(2), .real) catch {};
-            }
+            self.reached = testing_event.setInTime(self.event);
             self.flag.store(true, .seq_cst);
         }
     };
-    var canceller: Canceller = .{ .flag = &server.state.cancelled, .reached = &server.fixture.reached_stage };
+    var canceller: Canceller = .{ .flag = &server.state.cancelled, .event = &server.fixture.stage_reached_event };
     const cancel_thread = try std.Thread.spawn(.{}, Canceller.run, .{&canceller});
-    defer cancel_thread.join();
+    var cancel_joined = false;
+    defer if (!cancel_joined) cancel_thread.join();
 
     const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
     const result = agent_stream_provider.stream(alloc, request);
     const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake)).raw.toMilliseconds();
     server.fixture.stop();
+    cancel_thread.join();
+    cancel_joined = true;
 
+    try std.testing.expect(canceller.reached);
     try std.testing.expectError(error.Cancelled, result);
     if (server.fixture.failure) |err| return err;
     try std.testing.expect(elapsed_ms < 2_000);

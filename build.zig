@@ -469,7 +469,7 @@ fn addWasmArtifact(
     // `FX_TRACE*`; only the term surface runs the full app, and the SDK tests
     // turn tracing on there through `env:`.
     wasm_options.addOption(bool, "trace_log", surface == .term);
-    wasm_options.addOption(bool, "builtin_tools", true);
+    wasm_options.addOption(bool, "builtin_tools", surface == .term);
     wasm_options.addOption(bool, "libfx_kernel", surface == .core);
     // libfx has no Google plan sign-in, so it never carries the secret.
     wasm_options.addOption([]const u8, "google_oauth_client_secret", "");
@@ -686,7 +686,7 @@ fn readGoogleOAuthClientSecret(b: *std.Build) []const u8 {
     const value = b.option(
         []const u8,
         "google-oauth-client-secret",
-        "fx's Google Desktop OAuth client secret, for Google AI Pro or Ultra plan sign-in",
+        "fx's Google Desktop OAuth client secret, for Google AI Ultra plan sign-in",
     ) orelse b.graph.environ_map.get("FX_GOOGLE_OAUTH_CLIENT_SECRET") orelse readGoogleOAuthClientSecretFile(b);
     return std.mem.trim(u8, value, " \t\r\n");
 }

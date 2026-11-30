@@ -270,6 +270,7 @@ fn jsonResult(
         if (name == .pre_tool_use) {
             if (inner.get("updatedInput")) |field| {
                 if (field != .object) return invalidOutput("updatedInput must be an object");
+                if (nestsBeyond(field, stringify_max_depth)) return invalidOutput("updatedInput nests too deeply");
                 a.updated_input = try writeJson(arena, field);
             }
             if (inner.get("additionalContext")) |field| {
@@ -314,6 +315,7 @@ fn jsonResult(
                 if (output == .string) {
                     a.updated_output = output.string;
                 } else {
+                    if (nestsBeyond(output, stringify_max_depth)) return invalidOutput("updatedToolOutput nests too deeply");
                     a.updated_output = try writeJson(arena, output);
                 }
             }
@@ -349,6 +351,35 @@ fn jsonResult(
     }
 
     return .{ .answer = a };
+}
+
+/// The most arrays and objects one value may nest and still be stringified:
+/// std.json.Stringify asserts this depth in safe builds (its private
+/// `checked_to_fixed_depth` is 256). src/core/shared/json_depth.zig keeps the
+/// same number for the rest of fx, but the hooks engine may not import it, so
+/// it keeps its own copy here.
+const stringify_max_depth: usize = 256;
+
+/// Whether `value` nests more than `levels` further arrays or objects. The walk
+/// stops at the limit, so a deeper value is never followed past it.
+fn nestsBeyond(value: std.json.Value, levels: usize) bool {
+    switch (value) {
+        .array => |array| {
+            if (levels == 0) return true;
+            for (array.items) |item| {
+                if (nestsBeyond(item, levels - 1)) return true;
+            }
+            return false;
+        },
+        .object => |object| {
+            if (levels == 0) return true;
+            for (object.values()) |item| {
+                if (nestsBeyond(item, levels - 1)) return true;
+            }
+            return false;
+        },
+        else => return false,
+    }
 }
 
 /// Writes a JSON value back as text in the arena.
@@ -856,6 +887,61 @@ test "a post tool use hook may replace the tool output" {
         .stderr = "",
     }));
     try std.testing.expectEqualStrings("plain", text.updated_output.?);
+}
+
+fn nestedArraysText(arena: std.mem.Allocator, levels: usize) ![]u8 {
+    const text = try arena.alloc(u8, 2 * levels);
+    @memset(text[0..levels], '[');
+    @memset(text[levels..], ']');
+    return text;
+}
+
+test "a pre tool use hook's updated input nested past the stringify limit is an invalid output" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const nested = try nestedArraysText(arena, 300);
+    const stdout = try arena.print("{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"a\":{s}}}}}}}", .{nested});
+    const failure = try failureOf(try readOutput(arena, .pre_tool_use, .proceed, .{
+        .code = 0,
+        .stdout = stdout,
+        .stderr = "",
+    }));
+
+    try std.testing.expectEqual(answer.FailureKind.invalid_output, failure.kind);
+    try std.testing.expectEqualStrings("updatedInput nests too deeply", failure.detail);
+
+    // The object adds one level: 255 arrays in it nest 256 levels, the most
+    // Stringify takes, and 256 arrays nest one more.
+    const at_limit = try arena.print("{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, 255)});
+    const kept = try answerOf(try readOutput(arena, .pre_tool_use, .proceed, .{ .code = 0, .stdout = at_limit, .stderr = "" }));
+    try std.testing.expect(kept.updated_input != null);
+    const past_limit = try arena.print("{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, 256)});
+    const refused = try failureOf(try readOutput(arena, .pre_tool_use, .proceed, .{ .code = 0, .stdout = past_limit, .stderr = "" }));
+    try std.testing.expectEqualStrings("updatedInput nests too deeply", refused.detail);
+}
+
+test "a post tool use hook's updated output nested past the stringify limit is an invalid output" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const nested = try nestedArraysText(arena, 300);
+    const stdout = try arena.print("{{\"hookSpecificOutput\":{{\"updatedToolOutput\":{{\"a\":{s}}}}}}}", .{nested});
+    const failure = try failureOf(try readOutput(arena, .post_tool_use, .proceed, .{
+        .code = 0,
+        .stdout = stdout,
+        .stderr = "",
+    }));
+
+    try std.testing.expectEqual(answer.FailureKind.invalid_output, failure.kind);
+    try std.testing.expectEqualStrings("updatedToolOutput nests too deeply", failure.detail);
+
+    const at_limit = try arena.print("{{\"hookSpecificOutput\":{{\"updatedToolOutput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, 255)});
+    const kept = try answerOf(try readOutput(arena, .post_tool_use, .proceed, .{ .code = 0, .stdout = at_limit, .stderr = "" }));
+    try std.testing.expect(kept.updated_output != null);
+    const past_limit = try arena.print("{{\"hookSpecificOutput\":{{\"updatedToolOutput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, 256)});
+    const refused = try failureOf(try readOutput(arena, .post_tool_use, .proceed, .{ .code = 0, .stdout = past_limit, .stderr = "" }));
+    try std.testing.expectEqualStrings("updatedToolOutput nests too deeply", refused.detail);
 }
 
 test "a prompt submit hook may replace the prompt" {

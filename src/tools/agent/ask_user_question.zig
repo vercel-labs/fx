@@ -86,7 +86,7 @@ pub fn validate(
     erased: tool_dispatch.ToolInput,
 ) tool_dispatch.DispatchError!?[]u8 {
     const input = erased.as(Input);
-    if (try hasLegacyPermissionRequestId(ctx.allocator, input.args_json)) {
+    if (try hasLegacyPermissionRequestId(ctx.scratch_allocator, input.args_json)) {
         return try ctx.allocator.dupe(u8, legacy_permission_request_sentinel);
     }
     return null;
@@ -110,7 +110,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
         return .{ .success = try ctx.allocator.dupe(u8, not_available_sentinel) };
     };
     const input = erased.as(Input);
-    const output = executeWithRequester(ctx.allocator, input.args_json, .{
+    const output = executeWithRequester(ctx.allocator, ctx.scratch_allocator, input.args_json, .{
         .observer = ctx.observer,
         .call_id = ctx.tool_call_id,
         .ctx = ctx.ask_question_ctx,
@@ -123,8 +123,11 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
     return .{ .success = output };
 }
 
-pub fn executeWithRequester(result_alloc: Allocator, args_json: []const u8, requester: Requester) ![]u8 {
-    var parse_arena_state = std.heap.ArenaAllocator.init(result_alloc);
+/// The caller owns the returned text, allocated in `result_alloc`. The parsed
+/// batch lives in `scratch_alloc` until this returns; the requester and the
+/// observer only borrow it.
+pub fn executeWithRequester(result_alloc: Allocator, scratch_alloc: Allocator, args_json: []const u8, requester: Requester) ![]u8 {
+    var parse_arena_state = std.heap.ArenaAllocator.init(scratch_alloc);
     defer parse_arena_state.deinit();
     const parse_arena = parse_arena_state.allocator();
 
@@ -162,7 +165,7 @@ test "question observer records answers cancellation and failure at the real req
     var observer = capture.observer();
     for ([_]bool{ false, true }) |cancelled| {
         fixture.cancelled = cancelled;
-        const output = try executeWithRequester(std.testing.allocator, "{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}", .{
+        const output = try executeWithRequester(std.testing.allocator, std.testing.allocator, "{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}", .{
             .ctx = &fixture,
             .response_alloc = std.testing.allocator,
             .request = Fixture.request,
@@ -173,7 +176,7 @@ test "question observer records answers cancellation and failure at the real req
         try std.testing.expect(if (cancelled) std.mem.eql(u8, output, cancel_sentinel) else std.mem.find(u8, output, "Yes") != null);
     }
     fixture.failure = true;
-    try std.testing.expectError(error.OutOfMemory, executeWithRequester(std.testing.allocator, "{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}", .{
+    try std.testing.expectError(error.OutOfMemory, executeWithRequester(std.testing.allocator, std.testing.allocator, "{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}", .{
         .ctx = &fixture,
         .response_alloc = std.testing.allocator,
         .request = Fixture.request,
@@ -183,6 +186,59 @@ test "question observer records answers cancellation and failure at the real req
     try std.testing.expectEqual(@as(usize, 3), capture.count(.wait_start));
     try std.testing.expectEqual(capture.count(.wait_start), capture.count(.wait_end));
     try std.testing.expect(!capture.invalid);
+}
+
+test "a question batch is parsed in the scratch allocator and leaves only the answer in the turn" {
+    const Fixture = struct {
+        fn request(_: ?*anyopaque, alloc: Allocator, entries: []const core_types.QuestionBatchEntry) anyerror!?[][]u8 {
+            const answers = try alloc.alloc([]u8, entries.len);
+            for (answers) |*answer| answer.* = try alloc.dupe(u8, "Yes");
+            return answers;
+        }
+    };
+    const description_line = "a long note\n";
+    const description_line_count = 32 * 1024 / description_line.len;
+    var args: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer args.deinit();
+    try args.writer.writeAll("{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\",\"description\":\"");
+    for (0..description_line_count) |_| try args.writer.writeAll("a long note\\n");
+    try args.writer.writeAll("\"},{\"label\":\"No\"}]}]}");
+    const decoded = try decode(.{ .allocator = std.testing.allocator }, args.written());
+    const input = decoded.input;
+    defer input.deinit(std.testing.allocator);
+
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const result = try call(.{
+        .allocator = turn.allocator(),
+        .scratch_allocator = std.testing.allocator,
+        .ask_question_batch = Fixture.request,
+    }, input);
+    try std.testing.expectEqualStrings("[{\"question\":\"Continue?\",\"answer\":\"Yes\"}]", result.success);
+    // The turn keeps the answer. The parsed batch, with its 32 KiB
+    // description, went back when the call returned.
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
+test "validate looks for a legacy permission request in the scratch allocator, not in the turn" {
+    const note = text_utils.repeat("a long note\\n", 2730);
+    const batch = "{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\",\"description\":\"" ++ note ++ "\"},{\"label\":\"No\"}]}]";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const ctx: tool_dispatch.DispatchContext = .{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator };
+    for ([_]struct { args: []const u8, refused: bool }{
+        .{ .args = batch ++ "}", .refused = false },
+        .{ .args = batch ++ ",\"permission_request_id\":\"p1\"}", .refused = true },
+    }) |case| {
+        const input = (try decode(.{ .allocator = std.testing.allocator }, case.args)).input;
+        defer input.deinit(std.testing.allocator);
+        const reason = try validate(ctx, input);
+        try std.testing.expectEqual(case.refused, reason != null);
+        if (reason) |text| try std.testing.expectEqualStrings(legacy_permission_request_sentinel, text);
+    }
+    // The turn keeps only the refusal. Each parse of the 32 KiB batch went
+    // back when validate returned.
+    try std.testing.expect(turn.requested_bytes < legacy_permission_request_sentinel.len + 1024);
 }
 
 /// Parses the batch into `arena`. On a question or option error, `position`
@@ -473,7 +529,7 @@ const TerminalSafeRequester = struct {
 fn expectRequesterOutput(args_json: []const u8, expected: []const u8) !void {
     const alloc = std.testing.allocator;
     var fake = FakeRequester{};
-    const output = try executeWithRequester(alloc, args_json, .{
+    const output = try executeWithRequester(alloc, alloc, args_json, .{
         .ctx = &fake,
         .response_alloc = alloc,
         .request = FakeRequester.request,
@@ -540,6 +596,7 @@ test "ask_user_question leaves the Other row to the prompt" {
     var requester = OtherLabelRequester{};
     const output = try executeWithRequester(
         alloc,
+        alloc,
         "{\"questions\":[" ++
             "{\"question\":\"First?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"},{\"label\":\" other \",\"description\":\"Something else\"}]}," ++
             "{\"question\":\"Second?\",\"options\":[{\"label\":\"Other\"},{\"label\":\"Keep\"}]}]}",
@@ -563,6 +620,7 @@ test "ask_user_question normalizes descriptions and encodes ordered answers" {
     var fake = FakeRequester{};
     const output = try executeWithRequester(
         alloc,
+        alloc,
         "{\"questions\":[{\"question\":\" Choose? \",\"options\":[{\"label\":\" Yes \",\"description\":\" Go ahead \"},{\"label\":\"No\",\"description\":3}]}]}",
         .{
             .ctx = &fake,
@@ -581,6 +639,7 @@ test "ask_user_question accepts the questions array sent as JSON text" {
     const alloc = std.testing.allocator;
     var fake = FakeRequester{};
     const output = try executeWithRequester(
+        alloc,
         alloc,
         "{\"questions\":\"[{\\\"question\\\":\\\" Choose? \\\",\\\"options\\\":[{\\\"label\\\":\\\" Yes \\\"},{\\\"label\\\":\\\"No\\\"}]}]\"}",
         .{
@@ -609,7 +668,7 @@ test "ask_user_question accepts each question's options sent as JSON text" {
     const options_text = "[{\"label\":\" Yes \"},{\"label\":\"No\"}]";
 
     var fake = FakeRequester{};
-    const output = try executeWithRequester(alloc, try questionWithOptionsText(arena, options_text), .{
+    const output = try executeWithRequester(alloc, alloc, try questionWithOptionsText(arena, options_text), .{
         .ctx = &fake,
         .response_alloc = alloc,
         .request = FakeRequester.request,
@@ -621,7 +680,7 @@ test "ask_user_question accepts each question's options sent as JSON text" {
     // Both levels can be text.
     const batch_text = try std.json.Stringify.valueAlloc(arena, .{.{ .question = "Choose?", .options = options_text }}, .{});
     var nested_fake = FakeRequester{};
-    const nested = try executeWithRequester(alloc, try std.json.Stringify.valueAlloc(arena, .{ .questions = batch_text }, .{}), .{
+    const nested = try executeWithRequester(alloc, alloc, try std.json.Stringify.valueAlloc(arena, .{ .questions = batch_text }, .{}), .{
         .ctx = &nested_fake,
         .response_alloc = alloc,
         .request = FakeRequester.request,
@@ -696,6 +755,7 @@ test "ask_user_question makes model-controlled prompt text safe for terminal dis
     var requester = TerminalSafeRequester{};
     const output = try executeWithRequester(
         alloc,
+        alloc,
         "{\"questions\":[{\"question\":\"Q\\n\\u001b[31m?\",\"options\":[{\"label\":\"Alpha\\nFake\",\"description\":\"Desc\\tGap\"},{\"label\":\"\\u001b[31mRed\\u001b[0m\"}]}]}",
         .{
             .ctx = &requester,
@@ -749,7 +809,7 @@ test "ask_user_question keeps the lines of a question and a description" {
             .{ .label = "Later", .description = "One line." },
         },
     }} }, .{});
-    const output = try executeWithRequester(alloc, args, .{
+    const output = try executeWithRequester(alloc, alloc, args, .{
         .ctx = &requester,
         .response_alloc = alloc,
         .request = MultilineRequester.request,
@@ -787,7 +847,7 @@ test "ask_user_question shows control bytes on every line of a question and a de
             .{ .label = "No" },
         },
     }} }, .{});
-    const output = try executeWithRequester(alloc, args, .{
+    const output = try executeWithRequester(alloc, alloc, args, .{
         .ctx = &requester,
         .response_alloc = alloc,
         .request = MultilineRequester.request,
@@ -824,7 +884,7 @@ test "ask_user_question shows bidi overrides and zero-width characters as text" 
             .{ .label = "No" },
         },
     }} }, .{});
-    const output = try executeWithRequester(alloc, args, .{
+    const output = try executeWithRequester(alloc, alloc, args, .{
         .ctx = &requester,
         .response_alloc = alloc,
         .request = MultilineRequester.request,
@@ -868,7 +928,7 @@ test "ask_user_question writes each tab as the spaces up to its tab stop" {
             .{ .label = "No" },
         },
     }} }, .{});
-    const output = try executeWithRequester(alloc, args, .{
+    const output = try executeWithRequester(alloc, alloc, args, .{
         .ctx = &requester,
         .response_alloc = alloc,
         .request = MultilineRequester.request,
@@ -948,7 +1008,7 @@ test "ask_user_question accepts a full batch and rejects one more question" {
     defer alloc.free(full_args);
 
     var requester = FullBatchRequester{};
-    const output = try executeWithRequester(alloc, full_args, .{
+    const output = try executeWithRequester(alloc, alloc, full_args, .{
         .ctx = &requester,
         .response_alloc = alloc,
         .request = FullBatchRequester.request,
@@ -979,7 +1039,7 @@ test "ask_user_question accepts a full batch and rejects one more question" {
     const oversized_args = try questionBatchArgs(alloc, question_answer.max_questions + 1);
     defer alloc.free(oversized_args);
     var oversized_requester = FullBatchRequester{};
-    const rejected = try executeWithRequester(alloc, oversized_args, .{
+    const rejected = try executeWithRequester(alloc, alloc, oversized_args, .{
         .ctx = &oversized_requester,
         .response_alloc = alloc,
         .request = FullBatchRequester.request,
@@ -1000,7 +1060,7 @@ test "ask_user_question full batch frees every allocation when any allocation fa
         var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
         const alloc = failing.allocator();
         var requester = FullBatchRequester{};
-        const completed = if (executeWithRequester(alloc, args, .{
+        const completed = if (executeWithRequester(alloc, alloc, args, .{
             .ctx = &requester,
             .response_alloc = alloc,
             .request = FullBatchRequester.request,
@@ -1008,8 +1068,7 @@ test "ask_user_question full batch frees every allocation when any allocation fa
             alloc.free(output);
             break :blk !failing.has_induced_failure;
         } else |err| switch (err) {
-            // The answer encoder reports allocation failure as a write failure.
-            error.OutOfMemory, error.WriteFailed => blk: {
+            error.OutOfMemory => blk: {
                 try std.testing.expect(failing.has_induced_failure);
                 break :blk false;
             },
@@ -1022,9 +1081,102 @@ test "ask_user_question full batch frees every allocation when any allocation fa
     try std.testing.expect(fail_index > question_answer.max_questions);
 }
 
+test "FXC-2231: ask_user_question.call allocation sweep returns OutOfMemory instead of invalid-arguments text" {
+    const valid_args = "{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}";
+    const decoded = try decode(.{ .allocator = std.testing.allocator }, valid_args);
+    const input = switch (decoded) {
+        .failure => |body| {
+            defer std.testing.allocator.free(body);
+            return error.TestExpectedEqual;
+        },
+        .input => |owned| owned,
+    };
+    defer input.deinit(std.testing.allocator);
+
+    const CallSweep = struct {
+        fn run(alloc: Allocator, in: tool_dispatch.ToolInput) !void {
+            var fake = FakeRequester{};
+            const result = try call(.{
+                .allocator = alloc,
+                .ask_question_ctx = &fake,
+                .ask_question_batch = FakeRequester.request,
+            }, in);
+            defer result.deinit(alloc);
+            switch (result) {
+                .success => |body| {
+                    try std.testing.expect(!std.mem.eql(u8, body, invalid_args_sentinel));
+                    try std.testing.expectEqualStrings("[{\"question\":\"Continue?\",\"answer\":\"Yes\"}]", body);
+                },
+                .failure, .rich => return error.TestUnexpectedResult,
+            }
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, CallSweep.run, .{input});
+
+    // Also test a single-allocation failure (e.g. parse buffer fails while a small
+    // invalid-arguments reply would succeed if OOM were turned into InvalidArguments).
+    const SingleFail = struct {
+        backing: Allocator,
+        alloc_index: usize = 0,
+        fail_index: usize,
+        failed: bool = false,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.alloc_index;
+            self.alloc_index += 1;
+            if (idx == self.fail_index) {
+                self.failed = true;
+                return null;
+            }
+            return self.backing.rawAlloc(len, alignment, ra);
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(memory, alignment, new_len, ra);
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawRemap(memory, alignment, new_len, ra);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ra);
+        }
+    };
+
+    var count_probe = SingleFail{ .backing = testing_allocator.no_resize, .fail_index = std.math.maxInt(usize) };
+    try CallSweep.run(count_probe.allocator(), input);
+    for (0..count_probe.alloc_index) |fail_idx| {
+        var single = SingleFail{ .backing = testing_allocator.no_resize, .fail_index = fail_idx };
+        if (CallSweep.run(single.allocator(), input)) |_| {
+            return error.SwallowedOutOfMemoryError;
+        } else |err| switch (err) {
+            error.OutOfMemory => try std.testing.expect(single.failed),
+            else => return err,
+        }
+    }
+}
+
 test "ask_user_question cancellation returns sentinel" {
     const alloc = std.testing.allocator;
     const output = try executeWithRequester(
+        alloc,
         alloc,
         "{\"questions\":[{\"question\":\"Q?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}",
         .{
@@ -1096,7 +1248,7 @@ test "parseQuestionBatch returns OutOfMemory on parse OOM and InvalidArguments o
 
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
     var fake = FakeRequester{};
-    try std.testing.expectError(error.OutOfMemory, executeWithRequester(failing.allocator(), valid_args, .{
+    try std.testing.expectError(error.OutOfMemory, executeWithRequester(failing.allocator(), failing.allocator(), valid_args, .{
         .ctx = &fake,
         .response_alloc = failing.allocator(),
         .request = FakeRequester.request,

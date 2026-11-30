@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { processAlive as isRunning } from "./process-alive";
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { type AddressInfo, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
@@ -1013,7 +1014,8 @@ describe("/mcp in the shell", () => {
     const pids = new Set<number>();
     const killServers = () => {
       for (const path of [pidPath, projPid]) if (existsSync(path)) pids.add(Number(readFileSync(path, "utf8")));
-      for (const pid of pids) if (isRunning(pid)) process.kill(pid, "SIGKILL");
+      // pid 0 would name the test runner's own process group, so only a real pid is killed.
+      for (const pid of pids) if (Number.isSafeInteger(pid) && pid > 0 && isRunning(pid)) process.kill(pid, "SIGKILL");
     };
     const pidIn = (path: string) => (existsSync(path) ? Number(readFileSync(path, "utf8").trim() || "0") : 0);
     try {
@@ -1090,6 +1092,8 @@ describe("/mcp in the shell", () => {
       const startBy = Date.now() + 10_000;
       while (!existsSync(pidPath) && Date.now() < startBy) await Bun.sleep(5);
       const oldPid = Number(readFileSync(pidPath, "utf8"));
+      // pid 0 would name the test runner's own process group.
+      expect(Number.isSafeInteger(oldPid) && oldPid > 0).toBe(true);
       pids.add(oldPid);
 
       await tui.sendText("/mcp show s");
@@ -1106,7 +1110,7 @@ describe("/mcp in the shell", () => {
     } finally {
       await tui?.kill();
       tui = null;
-      for (const pid of pids) if (isRunning(pid)) process.kill(pid, "SIGKILL");
+      for (const pid of pids) if (Number.isSafeInteger(pid) && pid > 0 && isRunning(pid)) process.kill(pid, "SIGKILL");
     }
   }, 90_000);
 
@@ -1238,7 +1242,7 @@ describe("/mcp in the shell", () => {
   test.skipIf(!tmuxAvailable())("a prompt sent while a turn runs keeps the current servers, and the next prompt after the turn loads the change", async () => {
     // Only SIGTERM ends it: it never reads stdin, and never answers.
     const root = createRoot({
-      mcpServers: { slow: { command: "/bin/sh", args: ["-c", "echo $$ > slow.pid; trap 'exit 0' TERM; while :; do sleep 0.05; done"] } },
+      mcpServers: { slow: { command: "/bin/sh", args: ["-c", "echo $$ > slow.pid.tmp && mv slow.pid.tmp slow.pid; trap 'exit 0' TERM; while :; do sleep 0.05; done"] } },
     });
     const held = heldFakeGatewayFinalText();
     gateway = startFakeGateway([held.response, fakeGatewayFinalText("second done"), fakeGatewayFinalText("third done")], {
@@ -1255,6 +1259,8 @@ describe("/mcp in the shell", () => {
     const pidPath = join(root.home, "slow.pid");
     for (let i = 0; i < 200 && !existsSync(pidPath); i++) await Bun.sleep(25);
     const pid = Number(readFileSync(pidPath, "utf8").trim());
+    // pid 0 would name the test runner's own process group.
+    expect(Number.isSafeInteger(pid) && pid > 0).toBe(true);
     try {
       expect(isRunning(pid)).toBe(true);
       await tui.sendText("first prompt");
@@ -1278,7 +1284,7 @@ describe("/mcp in the shell", () => {
       expect(isRunning(pid)).toBe(false);
     } finally {
       held.dispose();
-      if (isRunning(pid)) process.kill(pid, "SIGKILL");
+      if (pid > 0 && isRunning(pid)) process.kill(pid, "SIGKILL");
     }
   }, 90_000);
 
@@ -1342,7 +1348,7 @@ describe("/mcp in the shell", () => {
   test.skipIf(!tmuxAvailable())("quitting waits for no server: each gets SIGTERM", async () => {
     // Only SIGTERM ends it: it never reads stdin, and never answers.
     const root = createRoot({
-      mcpServers: { slow: { command: "/bin/sh", args: ["-c", "echo $$ > slow.pid; trap 'exit 0' TERM; while :; do sleep 0.05; done"] } },
+      mcpServers: { slow: { command: "/bin/sh", args: ["-c", "echo $$ > slow.pid.tmp && mv slow.pid.tmp slow.pid; trap 'exit 0' TERM; while :; do sleep 0.05; done"] } },
     });
     gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
     tui = await TmuxSession.create({
@@ -1357,6 +1363,8 @@ describe("/mcp in the shell", () => {
     const pidPath = join(root.home, "slow.pid");
     for (let i = 0; i < 200 && !existsSync(pidPath); i++) await Bun.sleep(25);
     const pid = Number(readFileSync(pidPath, "utf8").trim());
+    // pid 0 would name the test runner's own process group.
+    expect(Number.isSafeInteger(pid) && pid > 0).toBe(true);
     try {
       expect(isRunning(pid)).toBe(true);
       await tui.sendKeys("C-c");
@@ -1372,7 +1380,7 @@ describe("/mcp in the shell", () => {
       for (let i = 0; i < 250 && isRunning(pid); i++) await Bun.sleep(20);
       expect(isRunning(pid)).toBe(false);
     } finally {
-      if (isRunning(pid)) process.kill(pid, "SIGKILL");
+      if (pid > 0 && isRunning(pid)) process.kill(pid, "SIGKILL");
     }
   }, 60_000);
 
@@ -1846,6 +1854,25 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     expect(list.stdout).not.toContain("res ");
   }, 120_000);
 
+  // Each holds one kind of byte the URL rules refuse. The first is the config the review of #3079 ran: a CR and an LF,
+  // then a header of the URL's own.
+  const refusedMetadataUrls: [string, string][] = [
+    ["a CR and an LF", "https://fx.example.com/client.json\r\nX-Injected:1"],
+    ["a space", "https://fx.example.com/my client.json"],
+    ["a CR", "https://fx.example.com/client.json\rX-Injected:1"],
+    ["an LF", "https://fx.example.com/client.json\nX-Injected:1"],
+    ["a DEL", "https://fx.example.com/client\x7f.json"],
+  ];
+
+  test.each(refusedMetadataUrls)("the reader skips a server whose client metadata URL has %s, says its \"oauth\" isn't valid, and loads the one beside it", async (_kind, url) => {
+    const server = (client_metadata_url: string) => ({ type: "http", url: "https://api.example.com/mcp", oauth: { client_metadata_url } });
+    const root = fresh({ mcpServers: { web: server(url), fine: server("https://fx.example.com/client.json") } });
+    const list = await mcp(root, "list");
+    expect(list.stderr).toBe("note: ~/.fx/mcp.json server 'web' was skipped: its \"oauth\" isn't valid.\n");
+    expect(list.code).toBe(0);
+    expect(await loaded(root)).toEqual(["fine"]);
+  }, 60_000);
+
   test("add takes plain http to localhost, 127.0.0.1 and [::1] without a port, as port 80, and lists each", async () => {
     const root = fresh({ mcpServers: { old: { command: "true" } } });
     const adds: [string, string][] = [
@@ -1869,6 +1896,65 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     // The same entries in .mcp.json get the same reasons.
     const project = fresh(undefined, { mcpServers: { old: { command: "true" } } });
     await refused(project, ["--no-login", "--project", "web", "http://example.com/mcp"], PLAIN_HTTP, ".mcp.json", "add", "web", project.projectPath);
+  }, 120_000);
+
+  /**
+   * A TCP listener on `host` that keeps the bytes each connection sent and answers 400 once their headers end, so fx
+   * never waits on it. Null when the host has no such address, such as `::1` without IPv6.
+   */
+  async function rawListener(host: string) {
+    const received: string[] = [];
+    const server = createServer((socket) => {
+      const index = received.push("") - 1;
+      socket.on("data", (chunk) => {
+        received[index] += chunk.toString("latin1");
+        if (received[index].includes("\r\n\r\n")) socket.end("HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+      });
+      socket.on("error", () => {});
+    });
+    const listening = await new Promise<boolean>((resolve) => {
+      server.once("error", () => resolve(false));
+      server.listen(0, host, () => resolve(true));
+    });
+    if (!listening) return null;
+    return { received, port: (server.address() as AddressInfo).port, close: () => server.close() };
+  }
+
+  // Each case holds one kind of byte the rule refuses and none of the other, so each fails on its own when fx lets
+  // that kind through: a CR and an LF with no space (the header the review of the IPv6 loopback change put in the
+  // request line), and a space with no control character.
+  const refusedUrlBytes: [string, string, number[], number[]][] = [
+    ["a CR and an LF and no space", "/mcp\r\nX-Injected:1", [0x0d, 0x0a], [0x20]],
+    ["a space and no control character", "/my mcp", [0x20], [0x0d, 0x0a]],
+  ];
+
+  test.each(refusedUrlBytes)("add refuses a URL with %s, the reader skips one, and its server gets no request", async (_kind, path, held, absent) => {
+    const why = 'its "url" has a space or control character in it; remove it, or write a space as %20';
+    for (const [bind, written] of [["127.0.0.1", "127.0.0.1"], ["::1", "[::1]"]]) {
+      const listener = await rawListener(bind);
+      // A host with no IPv6 loopback skips that one.
+      if (!listener) continue;
+      try {
+        const url = `http://${written}:${listener.port}${path}`;
+        // The bytes reach fx as bytes, never as escapes such as a backslash and an "r".
+        const bytes = [...Buffer.from(url, "latin1")];
+        for (const byte of held) expect(bytes).toContain(byte);
+        for (const byte of absent) expect(bytes).not.toContain(byte);
+        expect(bytes).not.toContain(0x5c);
+        // show connects to a server it loaded.
+        const saved = fresh({ mcpServers: { web: { type: "http", url, startup_timeout_ms: 5_000 } } });
+        const shown = await mcp(saved, "show", "web");
+        expect(listener.received).toEqual([]);
+        expect(shown.stderr).toContain(`note: ~/.fx/mcp.json server 'web' was skipped: ${why}.\n`);
+        expect(shown.code).toBe(1);
+        // Without --no-login, add connects to a server it took, to see whether it needs a login.
+        const root = fresh({ mcpServers: { old: { command: "true" } } });
+        await refused(root, ["web", url], why);
+        expect(listener.received).toEqual([]);
+      } finally {
+        listener.close();
+      }
+    }
   }, 120_000);
 
   test("add refuses an Authorization header for the profile, in any spelling, with the reader's words", async () => {

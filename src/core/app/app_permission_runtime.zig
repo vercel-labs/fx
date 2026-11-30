@@ -91,12 +91,12 @@ pub fn Runtime(comptime App: type) type {
         /// approvals on the instance. Test apps without instances keep
         /// them on the engine.
         const per_instance = own_mode_supported and
-            @hasField(AppAgent, "session_grants") and @hasField(AppAgent, "role");
+            agents.hasAgentField(App, "session_grants") and agents.hasAgentField(App, "role");
 
         /// Whether `agent` is a subagent, whose permission mode is its own.
         fn isSubagent(app: anytype, agent: anytype) bool {
             if (comptime !own_mode_supported) return false;
-            if (comptime @hasField(AppAgent, "role")) return agent.role == .subagent;
+            if (comptime agents.hasAgentField(App, "role")) return agent.role == .subagent;
             return agent != &app.main_agent;
         }
 
