@@ -2,10 +2,10 @@
 //! session store.
 //!
 //! Hosts call this file; it is the only fx file that imports
-//! `session_manager`, and the boundary test at the bottom keeps it so. v1
-//! code is never called from here except for its encoders and its turn
-//! builder, so a session converted from v1 holds the same bytes for the same
-//! history as one fx started here.
+//! `session_manager`, and `scripts/check-session-manager-boundary.sh` keeps
+//! it so. v1 code is never called from here except for its encoders and its
+//! turn builder, so a session converted from v1 holds the same bytes for the
+//! same history as one fx started here.
 //!
 //! What goes where:
 //! - each completed piece of a turn is one `item` whose `type` is the v1
