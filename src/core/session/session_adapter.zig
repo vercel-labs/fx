@@ -6571,10 +6571,7 @@ const KeptTurns = struct {
 /// Whether a call saved running has neither a finished call nor a result
 /// among the open turn's pieces yet.
 fn hasUnfinishedRunning(running: []const session_event.ConversationToolCall, represented: []const []const u8) bool {
-    outer: for (running) |call| {
-        for (represented) |id| if (std.mem.eql(u8, id, call.call_id)) continue :outer;
-        return true;
-    }
+    for (running) |call| if (!containsId(represented, call.call_id)) return true;
     return false;
 }
 
