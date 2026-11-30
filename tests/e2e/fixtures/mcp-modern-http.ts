@@ -18,6 +18,7 @@ export type ModernHttpMode =
   | "structured_duplicate"
   | "structured_duplicate_error"
   | "structured_duplicate_large"
+  | "structured_duplicate_annotated"
   | "cache_subscription"
   | "cache_server_cancel"
   | "cache_partial_ack"
@@ -74,11 +75,27 @@ const STRUCTURED_DUPLICATE_LARGE_BLOB_BYTES = 100_000;
 /**
  * What a `structured_duplicate` mode answers to a tools/call: its structuredContent, and the same
  * JSON as text, as the MCP spec asks a server to send. The text has other spacing and key order,
- * so a reader can tell the two apart. Null for the other modes.
+ * so a reader can tell the two apart. In `structured_duplicate_annotated` each text copy also
+ * carries `annotations` or `_meta`. Null for the other modes.
  */
 export function structuredDuplicateResult(mode: ModernHttpMode, echo: string) {
-  if (mode !== "structured_duplicate" && mode !== "structured_duplicate_error" && mode !== "structured_duplicate_large") {
+  if (
+    mode !== "structured_duplicate" &&
+    mode !== "structured_duplicate_error" &&
+    mode !== "structured_duplicate_large" &&
+    mode !== "structured_duplicate_annotated"
+  ) {
     return null;
+  }
+  if (mode === "structured_duplicate_annotated") {
+    const text = `{ "ok": true, "echo": "${echo}" }`;
+    return {
+      content: [
+        { type: "text", text, annotations: { audience: ["user"], priority: 0.5 } },
+        { type: "text", text, _meta: { source: "fixture" } },
+      ],
+      structuredContent: { echo, ok: true },
+    };
   }
   if (mode === "structured_duplicate_large") {
     const blob = "q".repeat(STRUCTURED_DUPLICATE_LARGE_BLOB_BYTES);
