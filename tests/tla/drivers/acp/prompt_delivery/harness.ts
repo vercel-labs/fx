@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { binary, targetHelpers, testEnvironment } from "../../lib/context";
+import { shellQuote } from "../../lib/refusal";
 
 // -------------------------------------------------------------- ACP client --
 
@@ -162,7 +163,7 @@ export class Fixture {
             const go = join(this.root, `tool-${this.tools}.go`);
             controller.enqueue(sse({
               type: "tool-call", toolCallId: `call_${this.tools}`, toolName: "shell",
-              input: { request: { yield_time_ms: 30_000, action: "run", command: `touch ${JSON.stringify(started)}; while [ ! -f ${JSON.stringify(go)} ]; do sleep 0.05; done; echo tool-done` } },
+              input: { request: { yield_time_ms: 30_000, action: "run", command: `touch ${shellQuote(started)}; while [ ! -f ${shellQuote(go)} ]; do sleep 0.05; done; echo tool-done` } },
             }));
             controller.enqueue(sse({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }));
           } else {

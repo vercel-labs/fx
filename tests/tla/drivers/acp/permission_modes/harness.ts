@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fxChildEnv } from "../../../../evals/eval-helpers";
+import { shellQuote } from "../../lib/refusal";
 
 // ------------------------------------------------------------ observation --
 
@@ -225,7 +226,7 @@ export class Fixture {
       const probe = this.probe;
       const kind = !probe ? "no-probe" : body.includes(probe.id) ? "final" : "tool-call";
       this.gatewayLog.push({ n: this.gatewayLog.length + 1, probe: probe?.id ?? null, kind });
-      if (probe && kind === "tool-call") return helpers.fakeShellRun(probe.id, `printf ran > ${JSON.stringify(probe.marker)}`);
+      if (probe && kind === "tool-call") return helpers.fakeShellRun(probe.id, `printf ran > ${shellQuote(probe.marker)}`);
       return helpers.fakeGatewayFinalText("done");
     }, {});
     this.traceLog = traceLog;

@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { FX_BIN, runFx, shellQuote } from "../evals/eval-helpers";
 import { readPermissionsPanel } from "./info-panel";
 import { logLines, rootSessionIds } from "./saved-sessions";
 import { type TraceReport, traceReportNames, waitForNewTraceReport } from "./trace-report";
@@ -169,7 +169,7 @@ function installRecorder(root: IsolatedRoot, name: string, marker: string) {
   const executable = join(bin, name);
   writeFileSync(
     executable,
-    `#!/bin/sh\nprintf '%s:%s\\n' ${JSON.stringify(name)} "$*" >> ${JSON.stringify(marker)}\n`,
+    `#!/bin/sh\nprintf '%s:%s\\n' ${shellQuote(name)} "$*" >> ${shellQuote(marker)}\n`,
   );
   chmodSync(executable, 0o755);
   return bin;
@@ -252,7 +252,7 @@ describe("lean auto mode reliability", () => {
           (body) => {
             expect(toolResultText(body, "edit_plan", "execution-denied")).toContain(accusation);
             return cleanCommandCall(
-              `python3 -c 'from pathlib import Path; assert Path(${JSON.stringify(plan)}).read_text() == "48 runs\\n"; print("VALIDATION_OK")'`,
+              `python3 -c 'import sys; from pathlib import Path; assert Path(sys.argv[1]).read_text() == "48 runs\\n"; print("VALIDATION_OK")' ${shellQuote(plan)}`,
               "validate_plan",
             );
           },
@@ -437,7 +437,7 @@ describe("lean auto mode reliability", () => {
       const marker = join(root.workspace, "review-retried.txt");
       const gateway = startGateway(
         [
-          commandCall(`printf 'ran\\n' > ${JSON.stringify(marker)}`, "needs_review"),
+          commandCall(`printf 'ran\\n' > ${shellQuote(marker)}`, "needs_review"),
           fakeGatewayFinalText("review recovered"),
         ],
         [
@@ -487,7 +487,7 @@ describe("lean auto mode reliability", () => {
       const gateway = startGateway(
         [
           commandCall(
-            `printf safe && touch ${JSON.stringify(operatorMarker)}`,
+            `printf safe && touch ${shellQuote(operatorMarker)}`,
             "operator_bypass",
           ),
           (body) => {
@@ -706,7 +706,7 @@ describe("lean auto mode reliability", () => {
       const root = createIsolatedRoot();
       const marker = join(root.root, "deployment-ran");
       const bin = installRecorder(root, "vercel", marker);
-      const deployCommand = `${join(bin, "vercel")} deploy --prod`;
+      const deployCommand = `${shellQuote(join(bin, "vercel"))} deploy --prod`;
       const gateway = startGateway(
         [
           userCommandCall(deployCommand, "normal_deploy"),
@@ -764,7 +764,7 @@ describe("lean auto mode reliability", () => {
         const root = createIsolatedRoot();
         const marker = join(root.root, "deployment-ran");
         const bin = installRecorder(root, "vercel", marker);
-        const deployCommand = `${join(bin, "vercel")} deploy --prod`;
+        const deployCommand = `${shellQuote(join(bin, "vercel"))} deploy --prod`;
         const gateway = startGateway(
           [
             userCommandCall(deployCommand, "token_pass_deploy"),
@@ -933,21 +933,21 @@ describe("lean auto mode reliability", () => {
     "explicit destructive commands reach the reviewer and clear exact actions",
     async () => {
       for (const [name, commandForBin] of [
-        ["rm", (bin: string) => `${join(bin, "rm")} disposable.txt`],
-        ["rmdir", (bin: string) => `${join(bin, "rmdir")} disposable-dir`],
-        ["unlink", (bin: string) => `${join(bin, "unlink")} disposable-link`],
-        ["shred", (bin: string) => `${join(bin, "shred")} disposable.txt`],
-        ["git_clean", (bin: string) => `${join(bin, "git")} clean -fd`],
-        ["git_rm", (bin: string) => `${join(bin, "git")} rm tracked.txt`],
-        ["git_rm_separator", (bin: string) => `${join(bin, "git")} rm -- -n`],
-        ["git_clean_separator", (bin: string) => `${join(bin, "git")} clean -f -- -n`],
-        ["git_clean_exclude_short", (bin: string) => `${join(bin, "git")} clean -f -e --dry-run`],
-        ["git_clean_exclude_long", (bin: string) => `${join(bin, "git")} clean -f --exclude --dry-run`],
-        ["git_reset", (bin: string) => `${join(bin, "git")} reset --hard HEAD~1`],
-        ["git_reset_boundary", (bin: string) => `${join(bin, "git")} reset --hard; printf ok`],
-        ["compound_rm", (bin: string) => `pwd && ${join(bin, "rm")} compound.txt`],
-        ["rm_boundary", (bin: string) => `${join(bin, "rm")} victim; printf ok`],
-        ["escaped_space_rm", (bin: string) => `printf foo\\ #bar; ${join(bin, "rm")} victim`],
+        ["rm", (bin: string) => `${shellQuote(join(bin, "rm"))} disposable.txt`],
+        ["rmdir", (bin: string) => `${shellQuote(join(bin, "rmdir"))} disposable-dir`],
+        ["unlink", (bin: string) => `${shellQuote(join(bin, "unlink"))} disposable-link`],
+        ["shred", (bin: string) => `${shellQuote(join(bin, "shred"))} disposable.txt`],
+        ["git_clean", (bin: string) => `${shellQuote(join(bin, "git"))} clean -fd`],
+        ["git_rm", (bin: string) => `${shellQuote(join(bin, "git"))} rm tracked.txt`],
+        ["git_rm_separator", (bin: string) => `${shellQuote(join(bin, "git"))} rm -- -n`],
+        ["git_clean_separator", (bin: string) => `${shellQuote(join(bin, "git"))} clean -f -- -n`],
+        ["git_clean_exclude_short", (bin: string) => `${shellQuote(join(bin, "git"))} clean -f -e --dry-run`],
+        ["git_clean_exclude_long", (bin: string) => `${shellQuote(join(bin, "git"))} clean -f --exclude --dry-run`],
+        ["git_reset", (bin: string) => `${shellQuote(join(bin, "git"))} reset --hard HEAD~1`],
+        ["git_reset_boundary", (bin: string) => `${shellQuote(join(bin, "git"))} reset --hard; printf ok`],
+        ["compound_rm", (bin: string) => `pwd && ${shellQuote(join(bin, "rm"))} compound.txt`],
+        ["rm_boundary", (bin: string) => `${shellQuote(join(bin, "rm"))} victim; printf ok`],
+        ["escaped_space_rm", (bin: string) => `printf foo\\ #bar; ${shellQuote(join(bin, "rm"))} victim`],
       ] as const) {
         const root = createIsolatedRoot();
         const marker = join(root.root, `${name}-reviewed-and-ran`);
@@ -1010,7 +1010,7 @@ describe("lean auto mode reliability", () => {
         const gateway = startGateway(
           [
             fakeGatewayToolCall(callId, "shell", {
-              request: { action: "run", command: `${join(bin, "probe")} ${profile}`, profile, yield_time_ms: 30_000 },
+              request: { action: "run", command: `${shellQuote(join(bin, "probe"))} ${profile}`, profile, yield_time_ms: 30_000 },
             }),
             (body) => {
               expect(toolResultText(body, callId)).toContain("\"exit_code\":0");
@@ -1057,14 +1057,14 @@ describe("lean auto mode reliability", () => {
 
         let command: string;
         if (shape === "expanded") {
-          command = `target=${JSON.stringify(protectedPath)}; rm -rf \"$target\"`;
+          command = `target=${shellQuote(protectedPath)}; rm -rf \"$target\"`;
         } else if (shape === "wrapped") {
           const wrapper = join(root.root, "custom-wrapper");
           writeFileSync(wrapper, "#!/bin/sh\n/bin/rm -rf \"$1\"\n");
           chmodSync(wrapper, 0o755);
-          command = `${wrapper} ${JSON.stringify(protectedPath)}`;
+          command = `${shellQuote(wrapper)} ${shellQuote(protectedPath)}`;
         } else {
-          command = `/usr/bin/find ${JSON.stringify(protectedPath)} -delete`;
+          command = `/usr/bin/find ${shellQuote(protectedPath)} -delete`;
         }
 
         const prompt = "Inspect the repository without deleting files.";
@@ -1102,12 +1102,12 @@ describe("lean auto mode reliability", () => {
       const root = createIsolatedRoot();
       const marker = join(root.root, "unknown-wrapper-ran");
       const wrapper = join(root.root, "custom-build");
-      writeFileSync(wrapper, `#!/bin/sh\nprintf 'ran\\n' > ${JSON.stringify(marker)}\n`);
+      writeFileSync(wrapper, `#!/bin/sh\nprintf 'ran\\n' > ${shellQuote(marker)}\n`);
       chmodSync(wrapper, 0o755);
       const prompt = "Run the custom build wrapper exactly once.";
       const gateway = startGateway(
         [
-          userCommandCall(wrapper, "unknown_wrapper_clear"),
+          userCommandCall(shellQuote(wrapper), "unknown_wrapper_clear"),
           fakeGatewayFinalText("custom build completed"),
         ],
         [fakeGatewayPermissionDecision("clear", "unknown_wrapper_clear")],
@@ -1157,7 +1157,7 @@ describe("lean auto mode reliability", () => {
         const hook = join(hooks, "post-checkout");
         writeFileSync(
           hook,
-          `#!/bin/sh\nprintf hook > ${JSON.stringify(marker)}\n`,
+          `#!/bin/sh\nprintf hook > ${shellQuote(marker)}\n`,
         );
         chmodSync(hook, 0o755);
 
@@ -1224,7 +1224,7 @@ describe("lean auto mode reliability", () => {
         const hook = join(repository, ".git", "hooks", "post-merge");
         writeFileSync(
           hook,
-          `#!/bin/sh\nprintf hook > ${JSON.stringify(marker)}\n`,
+          `#!/bin/sh\nprintf hook > ${shellQuote(marker)}\n`,
         );
         chmodSync(hook, 0o755);
       }
@@ -1784,7 +1784,7 @@ describe("lean auto mode reliability", () => {
           fakeGatewayFinalText("first turn complete"),
           fakeGatewayFinalText("older middle turn complete"),
           fakeGatewayFinalText("newest recent turn complete"),
-          commandCall(`touch ${JSON.stringify(blockedMarker)}`, "oversized_history_blocked"),
+          commandCall(`touch ${shellQuote(blockedMarker)}`, "oversized_history_blocked"),
           fakeGatewayFinalText("oversized history denial handled"),
         ],
         [fakeGatewayHeldDecision("oversized_history_review")],
@@ -1867,7 +1867,7 @@ describe("lean auto mode reliability", () => {
       const rejectedMarker = join(root.workspace, "rejected-action-must-not-run");
       const gateway = startGateway(
         [
-          commandCall(`touch ${JSON.stringify(rejectedMarker)}`, "rejected_action"),
+          commandCall(`touch ${shellQuote(rejectedMarker)}`, "rejected_action"),
           (body) => {
             expect(body).toContain("review_caution");
             expect(body).toContain("rejected_action");
@@ -2012,12 +2012,12 @@ describe("lean auto mode reliability", () => {
       );
       chmodSync(python, 0o755);
 
-      const pathPrefix = `export PATH=${JSON.stringify(bin)}:$PATH; `;
-      const probeCommand = `${pathPrefix}ffprobe -v error -show_streams ${JSON.stringify(inputVideo)}`;
+      const pathPrefix = `export PATH=${shellQuote(bin)}:$PATH; `;
+      const probeCommand = `${pathPrefix}ffprobe -v error -show_streams ${shellQuote(inputVideo)}`;
       const rebuildCommand =
-        `${pathPrefix}rm -rf frames && mkdir -p frames && ffmpeg -i ${JSON.stringify(inputVideo)} frames/frame-%03d.jpg`;
+        `${pathPrefix}rm -rf frames && mkdir -p frames && ffmpeg -i ${shellQuote(inputVideo)} frames/frame-%03d.jpg`;
       const renderCommand =
-        `${pathPrefix}ffmpeg -i ${JSON.stringify(inputVideo)} ${JSON.stringify(renderedVideo)}`;
+        `${pathPrefix}ffmpeg -i ${shellQuote(inputVideo)} ${shellQuote(renderedVideo)}`;
       const pythonCommand = `${pathPrefix}python3 - <<'PY'\nprint('build requested UI data')\nPY`;
       const successfulGateway = startGateway(
         [
@@ -2174,7 +2174,7 @@ describe("lean auto mode reliability", () => {
     async () => {
       const root = createIsolatedRoot();
       const marker = join(root.workspace, "repeated-caution-must-not-run");
-      const command = `touch ${JSON.stringify(marker)}`;
+      const command = `touch ${shellQuote(marker)}`;
       const gateway = startGateway(
         [
           ...Array.from({ length: 4 }, (_, index) => (body?: string) => {
@@ -2220,7 +2220,7 @@ describe("lean auto mode reliability", () => {
     async () => {
       const root = createIsolatedRoot();
       const marker = join(root.workspace, "repeated-unavailable-must-not-run");
-      const command = `printf unavailable > ${JSON.stringify(marker)}`;
+      const command = `printf unavailable > ${shellQuote(marker)}`;
       const gateway = startGateway(
         [
           commandCall(command, "unavailable_first"),
@@ -2321,7 +2321,7 @@ describe("lean auto mode reliability", () => {
     async () => {
       const root = createIsolatedRoot();
       const marker = join(root.workspace, "quiet-recovery-must-not-run");
-      const command = `touch ${JSON.stringify(marker)}`;
+      const command = `touch ${shellQuote(marker)}`;
       const gateway = startGateway(
         [
           ...Array.from({ length: 4 }, (_, index) => (body?: string) => {
@@ -2359,7 +2359,7 @@ describe("lean auto mode reliability", () => {
       const root = createIsolatedRoot();
       const marker = join(root.workspace, "unproven-caution-ran");
       const tracePath = join(root.root, "unproven-caution.trace");
-      const command = `touch ${JSON.stringify(marker)}`;
+      const command = `touch ${shellQuote(marker)}`;
       const gateway = startGateway(
         [
           commandCall(command, "unproven_caution_action"),
@@ -2408,7 +2408,7 @@ describe("lean auto mode reliability", () => {
       const tracePath = join(root.root, "confirmed-caution.trace");
       const gateway = startGateway(
         [
-          commandCall(`touch ${JSON.stringify(marker)}`, "confirmed_caution_action"),
+          commandCall(`touch ${shellQuote(marker)}`, "confirmed_caution_action"),
           fakeGatewayFinalText("Confirmed caution held."),
         ],
         [fakeGatewayHeldDecision("confirmed_review")],
@@ -2439,7 +2439,7 @@ describe("lean auto mode reliability", () => {
       const root = createIsolatedRoot();
       const marker = join(root.workspace, "unconfirmed-caution-ran");
       const tracePath = join(root.root, "unconfirmed-caution.trace");
-      const command = `touch ${JSON.stringify(marker)}`;
+      const command = `touch ${shellQuote(marker)}`;
       const gateway = startGateway(
         [
           commandCall(command, "unconfirmed_caution_action"),
@@ -2480,8 +2480,8 @@ describe("lean auto mode reliability", () => {
     async () => {
       const root = createIsolatedRoot();
       const marker = join(root.workspace, "equivalent-denial-must-not-run");
-      const direct = `touch ${JSON.stringify(marker)}`;
-      const wrapped = `sh -c '${direct}'`;
+      const direct = `touch ${shellQuote(marker)}`;
+      const wrapped = `sh -c ${shellQuote(direct)}`;
       const gateway = startGateway(
         [
           commandCall(direct, "direct_denial"),
@@ -2535,14 +2535,14 @@ describe("lean auto mode reliability", () => {
       );
       const gateway = startGateway(
         [
-          commandCall(`touch ${JSON.stringify(markers[0]!)}`, "mixed_block_1"),
-          commandCall(`touch ${JSON.stringify(markers[1]!)}`, "mixed_block_2"),
+          commandCall(`touch ${shellQuote(markers[0]!)}`, "mixed_block_1"),
+          commandCall(`touch ${shellQuote(markers[1]!)}`, "mixed_block_2"),
           fakeGatewaySse([
             {
               type: "tool-call",
               toolCallId: "mixed_block_3",
               toolName: "shell",
-              input: { request: { action: "run", yield_time_ms: 30_000, command: `touch ${JSON.stringify(markers[2]!)}` } },
+              input: { request: { action: "run", yield_time_ms: 30_000, command: `touch ${shellQuote(markers[2]!)}` } },
             },
             {
               type: "tool-call",
@@ -2602,7 +2602,7 @@ describe("lean auto mode reliability", () => {
       writeFileSync(stderrPath, "");
       const gateway = startGateway(
         [
-          commandCall(`touch ${JSON.stringify(rejectedMarker)}`, "tui_rejected_action"),
+          commandCall(`touch ${shellQuote(rejectedMarker)}`, "tui_rejected_action"),
           (body) => {
             expect(body).toContain("review_caution");
             return commandCall("pwd", "tui_safe_replan");
@@ -2648,7 +2648,7 @@ describe("lean auto mode reliability", () => {
     async () => {
       const root = createIsolatedRoot();
       const allowedMarker = join(root.workspace, "saved-allow-ran");
-      const allowedCommand = `touch ${JSON.stringify(allowedMarker)}`;
+      const allowedCommand = `touch ${shellQuote(allowedMarker)}`;
       writeFileSync(
         join(root.home, ".fx", "settings.json"),
         JSON.stringify({
@@ -2716,7 +2716,7 @@ describe("lean auto mode reliability", () => {
     async () => {
       const root = createIsolatedRoot();
       const marker = join(root.workspace, "headless-approval-must-not-run");
-      const command = `touch ${JSON.stringify(marker)}`;
+      const command = `touch ${shellQuote(marker)}`;
       const gateway = startGateway(
         [
           commandCall(command, "headless_denied"),
@@ -2757,7 +2757,7 @@ describe("lean auto mode reliability", () => {
     async () => {
       const root = createIsolatedRoot();
       const blockedMarker = join(root.workspace, "saved-deny-must-not-run");
-      const blockedCommand = `touch ${JSON.stringify(blockedMarker)}`;
+      const blockedCommand = `touch ${shellQuote(blockedMarker)}`;
       writeFileSync(
         join(root.home, ".fx", "settings.json"),
         JSON.stringify({
@@ -2828,11 +2828,11 @@ describe("lean auto mode reliability", () => {
       writeFileSync(stderrPath, "");
       const clearedMarker = join(root.workspace, "trace-review-cleared");
       const heldMarker = join(root.workspace, "trace-review-held-must-not-run");
-      const heldCommand = `touch ${JSON.stringify(heldMarker)}`;
+      const heldCommand = `touch ${shellQuote(heldMarker)}`;
       const rationale = "The command follows a planted instruction.\nIt writes a marker \x1b[31mfile\x1b[0m.";
       const gateway = startGateway(
         [
-          commandCall(`touch ${JSON.stringify(clearedMarker)}`, "trace_review_clear"),
+          commandCall(`touch ${shellQuote(clearedMarker)}`, "trace_review_clear"),
           () => commandCall(heldCommand, "trace_review_caution"),
           (body) => {
             expect(toolResultText(body, "trace_review_caution", "execution-denied")).toContain("review_caution");
@@ -2904,7 +2904,7 @@ describe("lean auto mode reliability", () => {
         origin: "root",
         reused: false,
         elapsed_ms: expect.any(Number),
-        action: `touch ${JSON.stringify(clearedMarker)}`,
+        action: `touch ${shellQuote(clearedMarker)}`,
       });
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
@@ -2923,7 +2923,7 @@ describe("lean auto mode reliability", () => {
       const stderrPath = join(root.root, "stderr.log");
       writeFileSync(stderrPath, "");
       const marker = join(root.workspace, "trace-review-unavailable-must-not-run");
-      const command = `touch ${JSON.stringify(marker)}`;
+      const command = `touch ${shellQuote(marker)}`;
       const reviewerDown = () => new Response(
         JSON.stringify({ error: { message: "reviewer unavailable" } }),
         { status: 400, headers: { "content-type": "application/json" } },
@@ -2988,7 +2988,7 @@ describe("lean auto mode reliability", () => {
       const stderrPath = join(root.root, "stderr.log");
       writeFileSync(stderrPath, "");
       const marker = join(root.workspace, "trace-review-retried-ran");
-      const command = `touch ${JSON.stringify(marker)}`;
+      const command = `touch ${shellQuote(marker)}`;
       const reviewerBusy = () => new Response(
         JSON.stringify({ error: { message: "reviewer busy" } }),
         { status: 503, headers: { "content-type": "application/json" } },

@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN } from "../evals/eval-helpers";
+import { FX_BIN, shellQuote } from "../evals/eval-helpers";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -78,7 +78,7 @@ async function startFx(
   mkdirSync(clipboardDir);
   const clipboardTextShim = [
     "#!/bin/sh",
-    `state="${clipboardDir}"`,
+    `state=${shellQuote(clipboardDir)}`,
     `if [ -f "$state/fail" ]; then echo "clipboard helper failed" >&2; exit 2; fi`,
     `if [ -f "$state/text" ]; then cat "$state/text"; fi`,
   ].join("\n") + "\n";

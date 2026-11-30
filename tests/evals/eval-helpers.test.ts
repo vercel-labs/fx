@@ -6,6 +6,7 @@ import {
   buildEvalProcessEnv,
   FX_BIN,
   runEval,
+  shellQuote,
   shouldLoadDotEnv,
 } from "./eval-helpers";
 
@@ -141,5 +142,13 @@ describe("eval helpers", () => {
   test("does not load repository dotenv files in a hermetic run", () => {
     expect(shouldLoadDotEnv({ FX_E2E_DISABLE_DOTENV: "1" })).toBe(false);
     expect(shouldLoadDotEnv({})).toBe(true);
+  });
+
+  test("shellQuote keeps a path with $, a backquote, and a quote as one sh word", () => {
+    const path = "/tmp/q dir $HOME `x` 'y'";
+    const printed = Bun.spawnSync(["/bin/sh", "-c", `printf %s ${shellQuote(path)}`]);
+
+    expect(printed.exitCode).toBe(0);
+    expect(printed.stdout.toString()).toBe(path);
   });
 });
