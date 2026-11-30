@@ -11844,11 +11844,15 @@ fn fetchZstdLoopbackAnswer(alloc: std.mem.Allocator, answer: []const u8, out: *s
         .redirect_behavior = .unhandled,
         .response_writer = &out.writer,
     };
-    var opened = try openRequestOnJob(fetchMethod(options), try fetchUri(options), fetchRequestOptions(options));
-    defer opened.deinit();
-    // std refuses a zstd answer unless the request itself accepts zstd; the Accept-Encoding header alone does not.
-    opened.request.accept_encoding[@backingInt(std.http.ContentEncoding.zstd)] = true;
-    const result = fetchOnRequest(&opened.request, options, false);
+    // The connection closes before `server.finish`: a client that stopped reading early
+    // must not leave the server blocked in its write.
+    const result = blk: {
+        var opened = try openRequestOnJob(fetchMethod(options), try fetchUri(options), fetchRequestOptions(options));
+        defer opened.deinit();
+        // std refuses a zstd answer unless the request itself accepts zstd; the Accept-Encoding header alone does not.
+        opened.request.accept_encoding[@backingInt(std.http.ContentEncoding.zstd)] = true;
+        break :blk fetchOnRequest(&opened.request, options, false);
+    };
     finished = true;
     try server.finish();
     return result;
@@ -11903,6 +11907,18 @@ test "fetchOnRequest decodes a multi-block zstd answer with FSE tables" {
     try std.testing.expect(expected.written().len > std.compress.zstd.block_size_max);
     try std.testing.expectEqual(expected.written().len, out.written().len);
     try std.testing.expect(std.mem.eql(u8, expected.written(), out.written()));
+}
+
+test "fetchOnRequest reports a corrupt zstd answer larger than the loopback buffers without hanging" {
+    const alloc = std.testing.allocator;
+    const body = try alloc.alloc(u8, 8 * 1024 * 1024);
+    defer alloc.free(body);
+    @memset(body, 'x');
+    const answer = try alloc.print("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: zstd\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body });
+    defer alloc.free(answer);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try std.testing.expectError(error.BadMagic, fetchZstdLoopbackAnswer(alloc, answer, &out));
 }
 
 test "usage GET reports a 200 body cut inside its Content-Length as cut off" {
