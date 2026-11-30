@@ -55,3 +55,21 @@ def workflow_job(workflow: str, name: str) -> str:
     header or top-level key."""
     start, end = workflow_job_span(workflow, name)
     return workflow[start:end]
+
+
+def has_line(text: str, line: str, indent: str | None = None) -> bool:
+    """Whether `line` is a whole YAML line of `text`, maybe with a comment
+    after it. A commented-out line, a line with more text, and a `#` glued to
+    the value, which YAML reads as part of the value, do not count. With
+    `indent`, the line must have exactly that indent."""
+    start = "[ \t]*" if indent is None else re.escape(indent)
+    return re.search(rf"(?m)^{start}{re.escape(line)}(?:[ \t]+(?:#.*)?)?$", text) is not None
+
+
+def comment_out(text: str, line: str) -> str:
+    """`text` with the first whole-line copy of `line` commented out, keeping
+    its indent and any trailing comment, as a test's broken workflow."""
+    found = re.search(rf"(?m)^([ \t]*){re.escape(line)}((?:[ \t]+(?:#.*)?)?)$", text)
+    if found is None:
+        raise AssertionError(f"no whole line {line!r} to comment out")
+    return f"{text[: found.start()]}{found.group(1)}# {line}{found.group(2)}{text[found.end() :]}"
