@@ -3952,6 +3952,11 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !agents.hasAgentField(App, "session_persistence")) return;
             if (!agent.session_persistence.session_picker.active) return;
             app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, agent);
+            const query_bytes = app.input_runtime.edit_state.input.items.len;
+            const pastes = app.input_runtime.entities.pasted_blocks.items.len;
+            if (query_bytes > 0 or pastes > 0) {
+                debug_trace.logf("input", "menu closed and its query cleared reason=picker_closed menu=sessions query_bytes={d} pastes={d}", .{ query_bytes, pastes });
+            }
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
             paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
         }

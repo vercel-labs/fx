@@ -2083,6 +2083,38 @@ test("a v1 file name's escape bytes show as text in fx ask and fx sessions conve
   }
 }, TIMEOUT);
 
+test("fx session shows a damaged v1 session's file name escape bytes as text, and its JSON keeps the name", async () => {
+  // A name a v1 folder can hold: CSI, OSC with BEL, and a joined emoji.
+  const leaf = "bad\x1b[31m\x1b]999;owned\x07img \u{1f469}\u{200d}\u{1f4bb}.png";
+  const shown = "images/bad\\x1b[31m\\x1b]999;owned\\x07img \u{1f469}\u{200d}\u{1f4bb}.png can't be read";
+  const fixture = createFixture("fx-v2-session-detail-escapes-");
+  const gateway = replyToLatest([]);
+  try {
+    const [id] = copyV1Fixture(fixture.home, "image", 1, fixture.workspace);
+    // The log names an image at that name, which is a folder, and a broken
+    // line after it keeps the session from converting.
+    const folder = join(fixture.home, ".fx", "sessions", id!);
+    const events = join(folder, "events.jsonl");
+    const named = readFileSync(events, "utf8").replace(/images\/image-1-[0-9a-f]+\.bin/g, `images/${JSON.stringify(leaf).slice(1, -1)}`);
+    writeFileSync(events, `${named}{broken-json\n`);
+    mkdirSync(join(folder, "images", leaf), { recursive: true, mode: 0o700 });
+
+    const text = await command(fixture, gateway, ["session", id!]);
+    expect(text.code).toBe(1);
+    expect(text.stderr).toContain(`fx session: session ${id} can't be read: ${shown}`);
+    expect(text.stderr).not.toContain("\x1b");
+    expect(text.stderr).not.toContain("\x07");
+
+    const json = await command(fixture, gateway, ["session", id!, "--json"]);
+    expect(json.code).toBe(1);
+    expect(json.stdout).not.toContain("\x1b");
+    expect(JSON.parse(json.stdout).error).toContain(`images/${leaf} can't be read`);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT);
+
 test.skipIf(!tmuxAvailable())("opening a session from the picker and quitting without a turn keeps its age and place (D104)", async () => {
   const fixture = createFixture("fx-v2-picker-activity-");
   const gateway = replyToLatest([]);

@@ -1624,6 +1624,10 @@ pub fn Runtime(comptime App: type) type {
                 .retry => try visit(app, child, {}, continueInContext),
                 .cancel => try visit(app, child, {}, cancelInContext),
                 .sign_in => {
+                    // The sign-in picker takes the footer and Enter, as the
+                    // model picker below does, so the session picker the card
+                    // was lent over closes and drops its open first.
+                    if (comptime @hasDecl(App, "closeSessionMenu")) app.closeSessionMenu(rootInstance(app, child));
                     if (comptime @hasDecl(App, "beginRecoverySignIn")) try app.beginRecoverySignIn(&child.agent);
                 },
                 .change_model => {
@@ -3165,6 +3169,11 @@ pub fn Runtime(comptime App: type) type {
         pub fn show(app: *App, target: ?*ChildAgent) !void {
             const from = app.agent_on_screen;
             if (from == target) return;
+            // A hidden instance is never polled, so its picker closes and its
+            // open is dropped before it leaves the screen, or that open would
+            // hold theme updates for good (`tests/tla/session_picker/SessionOpen.tla`
+            // SwitchAway, OpenFromCard, ThemeNotWedged).
+            if (comptime @hasDecl(App, "closeSessionMenu")) app.closeSessionMenu(if (from) |child| &child.agent else &app.main_agent);
             attach(app, target);
             if (target) |child| {
                 // Attach the child's own saved session before rebuilding its

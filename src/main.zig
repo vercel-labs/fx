@@ -3949,6 +3949,12 @@ const App = struct {
         try AgentsAppRuntime.openMenu(self);
     }
 
+    /// Closes `agent`'s session picker and drops its open, as two Esc
+    /// presses do.
+    pub fn closeSessionMenu(self: *App, agent: *agents.Agent) void {
+        InputAppRuntime.closeSessionMenu(self, agent);
+    }
+
     pub fn closeAgentsMenu(self: *App) void {
         _ = AgentsAppRuntime.closeMenu(self);
     }
