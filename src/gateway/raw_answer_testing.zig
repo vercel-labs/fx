@@ -62,6 +62,20 @@ pub const AnswerServer = struct {
         self.alloc.destroy(self.state);
         if (failure) |err| return err;
     }
+
+    /// Releases a server whose client never connected, so its thread does not wait in `accept` forever.
+    pub fn abandon(self: AnswerServer) void {
+        const zio = io_mod.getIo();
+        const wake = std.Io.net.IpAddress.connect(&self.state.server.socket.address, zio, .{ .mode = .stream }) catch {
+            // Nothing can wake `accept` now, so a join would wait forever. Leave the thread and its State alive: the test's leak check then fails.
+            self.thread.detach();
+            return;
+        };
+        wake.close(zio);
+        self.thread.join();
+        self.state.server.deinit(zio);
+        self.alloc.destroy(self.state);
+    }
 };
 
 fn readRequestHead(zio: std.Io, stream: std.Io.net.Stream) !void {
@@ -99,3 +113,8 @@ pub const Env = struct {
         self.alloc.destroy(self);
     }
 };
+
+test "an answer server that no client reaches is released by abandon" {
+    const server = try AnswerServer.start(std.testing.allocator, "HTTP/1.1 200 OK\r\n\r\n");
+    server.abandon();
+}

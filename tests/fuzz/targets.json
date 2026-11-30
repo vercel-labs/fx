@@ -151,6 +151,7 @@
     {"name": "mod_json", "module": "fx", "test": "mod.json decodes or is refused on fuzzed bytes", "iterations": 1000000},
     {"name": "mod_source_record", "module": "fx", "test": "a source record decodes or is refused on fuzzed bytes, and its fields obey their limits", "iterations": 1000000},
     {"name": "terminal_clipboard_reply", "module": "fx", "test": "the clipboard reader stays bounded and gives one outcome per request on fuzzed terminal input", "iterations": 700000},
+    {"name": "response_language_expectation", "module": "fx", "test": "response language expectation stays conservative on fuzzed prompts", "iterations": 100000},
     {"name": "subscription_expiry", "module": "fx", "test": "a stored subscription expiry reads as expired or live on fuzzed values", "iterations": 30000},
     {"name": "grok_refresh_reply", "module": "fx", "test": "a Grok refresh frees each token once on fuzzed replies", "iterations": 30000},
     {"name": "codex_refresh_reply", "module": "fx", "test": "a Codex refresh frees each token once on fuzzed replies", "iterations": 30000}

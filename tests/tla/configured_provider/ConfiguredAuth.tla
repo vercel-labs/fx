@@ -35,7 +35,10 @@ EXTENDS Naturals, FiniteSets
 
 \* Exits turns on the one-way shutdown step. It multiplies the state space, so a
 \* config that checks token generations and not shutdown turns it off.
-CONSTANTS Requests, MaxGen, Design, Bug, Nonideal, Exits
+\* Awaits turns on the window in which a new run waits for the task a stopped run
+\* left, and the shutdown that waits for that task. It turns the state space up
+\* too, so only the configs that check those steps turn it on.
+CONSTANTS Requests, MaxGen, Design, Bug, Nonideal, Exits, Awaits
 
 Conns == {"c1", "c2"}
 ConnOf(r) == IF r = "r3" THEN "c2" ELSE "c1"
@@ -47,7 +50,7 @@ ConnOfOwner(o) == IF o \in Conns THEN o ELSE ConnOf(o)
 
 Tokens == [conn: Conns, gen: 1..MaxGen]
 NoToken == [conn |-> "none", gen |-> 0]
-Phases == {"idle", "waiting", "woken", "sending", "replay", "done", "failed", "cancelled"}
+Phases == {"idle", "waiting", "woken", "starting", "sending", "replay", "done", "failed", "cancelled"}
 Reasons == {"none", "helper", "rejected", "cancelled", "lost"}
 \* Two runs at once can only happen under the no_single_flight defect.
 MaxRuns == 2
@@ -58,9 +61,12 @@ ASSUME Design \in {"a", "b"}
 ASSUME Bug \in {"none", "today", "no_single_flight", "refresh_loop",
                 "resend_same", "send_expired", "no_deadline", "orphan_helper",
                 "shared_cache", "silent_failure", "stale_collect",
-                "rejoin_no_run", "shutdown_race", "shutdown_keeps_run"}
+                "rejoin_no_run", "shutdown_race", "shutdown_keeps_run",
+                "collect_expired", "today_await", "commit_no_recheck",
+                "shutdown_no_wait"}
 ASSUME Nonideal \in BOOLEAN
 ASSUME Exits \in BOOLEAN
+ASSUME Awaits \in BOOLEAN
 
 VARIABLES
     phase,        \* each request: idle, waiting for a token, sending, or ended
@@ -74,10 +80,12 @@ VARIABLES
     issued,       \* the newest token generation each connection's helper printed
     valid_from,   \* the oldest generation each connection's server still takes
     sent_expired, \* whether a request ever sent a token fx knew had expired
-    closing       \* fx is exiting: no helper run may start from now on
+    closing,      \* fx is exiting: no helper run may start from now on
+    winding,      \* per connection: a stopped run's task is still running (Awaits)
+    done          \* shutdown has returned (Awaits)
 
 vars == <<phase, reason, used, rejected, refreshes, cache, expired, runs,
-          issued, valid_from, sent_expired, closing>>
+          issued, valid_from, sent_expired, closing, winding, done>>
 
 TypeOK ==
     /\ phase \in [Requests -> Phases]
@@ -92,6 +100,8 @@ TypeOK ==
     /\ valid_from \in [Conns -> 1..(MaxGen + 1)]
     /\ sent_expired \in BOOLEAN
     /\ closing \in BOOLEAN
+    /\ winding \in [Conns -> BOOLEAN]
+    /\ done \in BOOLEAN
 
 Init ==
     /\ phase = [r \in Requests |-> "idle"]
@@ -106,12 +116,23 @@ Init ==
     /\ valid_from = [c \in Conns |-> 1]
     /\ sent_expired = FALSE
     /\ closing = FALSE
+    /\ winding = [c \in Conns |-> FALSE]
+    /\ done = FALSE
 
 Waiters(o) == {r \in Requests : phase[r] = "waiting" /\ Owner(r) = o}
+
+\* The request that started a run and now awaits the task a stopped run left.
+\* It counts for the run, but no helper runs for it yet, so the run cannot print.
+Pending(o) == {r \in Requests : phase[r] = "starting" /\ Owner(r) = o}
 
 \* The token fx holds for a request's connection.
 Cached(r) == IF Bug = "shared_cache" THEN cache["c1"] ELSE cache[ConnOf(r)]
 Usable(t) == t # NoToken /\ (t \notin expired \/ Bug = "send_expired")
+
+\* A woken request may take the token its connection holds only while that
+\* token has not expired. The planted defect collect_expired takes it anyway,
+\* as waitLocked did before it re-planned on an expired token.
+CollectUsable(r) == Usable(Cached(r)) \/ (Bug = "collect_expired" /\ Cached(r) # NoToken)
 
 \* The runs after asking owner o for a token: a new run unless one runs.
 WithRun(o) ==
@@ -135,10 +156,14 @@ Acquire(r) ==
                /\ used' = [used EXCEPT ![r] = Cached(r)]
                /\ sent_expired' = (sent_expired \/ Cached(r) \in expired)
                /\ UNCHANGED <<runs, reason>>
+       ELSE IF Awaits /\ Design = "b" /\ runs[Owner(r)] = 0 /\ winding[ConnOf(r)]
+          THEN /\ phase' = [phase EXCEPT ![r] = "starting"]
+               /\ runs' = WithRun(Owner(r))
+               /\ UNCHANGED <<used, reason, sent_expired>>
        ELSE /\ phase' = [phase EXCEPT ![r] = "waiting"]
             /\ runs' = WithRun(Owner(r))
             /\ UNCHANGED <<used, reason, sent_expired>>
-    /\ UNCHANGED <<rejected, refreshes, cache, expired, issued, valid_from, closing>>
+    /\ UNCHANGED <<rejected, refreshes, cache, expired, issued, valid_from, closing, winding, done>>
 
 \* A request needs a token.
 Begin(r) == phase[r] = "idle" /\ Acquire(r)
@@ -153,7 +178,7 @@ Replay(r) == phase[r] = "replay" /\ Acquire(r)
 \* waits with no run to answer it) are the two ways to get this wrong.
 Collect(r) ==
     /\ phase[r] = "woken"
-    /\ IF Usable(Cached(r))
+    /\ IF CollectUsable(r)
           THEN /\ phase' = [phase EXCEPT ![r] = "sending"]
                /\ used' = [used EXCEPT ![r] = Cached(r)]
                /\ sent_expired' = (sent_expired \/ Cached(r) \in expired)
@@ -165,21 +190,59 @@ Collect(r) ==
           ELSE /\ phase' = [phase EXCEPT ![r] = "waiting"]
                /\ runs' = IF Bug = "rejoin_no_run" THEN runs ELSE WithRun(Owner(r))
                /\ UNCHANGED <<used, reason, sent_expired>>
-    /\ UNCHANGED <<rejected, refreshes, cache, expired, issued, valid_from, closing>>
+    /\ UNCHANGED <<rejected, refreshes, cache, expired, issued, valid_from, closing, winding, done>>
 
 \* fx begins to exit. Every helper run stops and every request that waits on a
-\* run ends with "helper". Acquire starts nothing from now on. The process then
-\* ends with _exit, which runs no hook that could stop a run, so a run left
-\* going (shutdown_keeps_run) outlives fx.
+\* run ends with "helper". A stopped run's task may still be running afterwards,
+\* which winding records (Awaits). Acquire starts nothing from now on. The
+\* process then ends with _exit, which runs no hook that could stop a run, so a
+\* run left going (shutdown_keeps_run) outlives fx.
 Shutdown ==
     /\ Nonideal
     /\ Exits
     /\ ~closing
     /\ closing' = TRUE
     /\ runs' = IF Bug = "shutdown_keeps_run" THEN runs ELSE [o \in Owners |-> 0]
+    /\ winding' = [c \in Conns |-> winding[c] \/ (Awaits /\ Design = "b" /\ Waiters(c) # {})]
     /\ phase' = [r \in Requests |-> IF phase[r] \in {"waiting", "woken"} THEN "failed" ELSE phase[r]]
     /\ reason' = [r \in Requests |-> IF phase[r] \in {"waiting", "woken"} THEN "helper" ELSE reason[r]]
-    /\ UNCHANGED <<used, rejected, refreshes, cache, expired, issued, valid_from, sent_expired>>
+    /\ UNCHANGED <<used, rejected, refreshes, cache, expired, issued, valid_from, sent_expired, done>>
+
+\* The request that started a run awaits the task a stopped run left. Once that
+\* task has ended, the request takes the lock again. Unless fx has begun to
+\* exit, it then waits for the run to answer. The planted defects commit_no_recheck
+\* and today_await skip that check, so they start the run after shutdown, and
+\* the run goes on with nothing to stop it (NoRunAfterShutdown).
+Commit(r) ==
+    /\ phase[r] = "starting"
+    /\ ~winding[ConnOf(r)]
+    /\ IF closing
+          THEN /\ phase' = [phase EXCEPT ![r] = "failed"]
+               /\ reason' = [reason EXCEPT ![r] = "helper"]
+               /\ runs' = IF Bug \in {"commit_no_recheck", "today_await"}
+                             THEN [runs EXCEPT ![Owner(r)] = @ + 1]
+                             ELSE runs
+          ELSE /\ phase' = [phase EXCEPT ![r] = "waiting"]
+               /\ UNCHANGED <<runs, reason>>
+    /\ UNCHANGED <<used, rejected, refreshes, cache, expired, issued, valid_from, sent_expired, closing, winding, done>>
+
+\* The task of a stopped run ends: its helper has exited.
+WindDown(c) ==
+    /\ winding[c]
+    /\ winding' = [winding EXCEPT ![c] = FALSE]
+    /\ UNCHANGED <<phase, reason, used, rejected, refreshes, cache, expired, runs, issued, valid_from, sent_expired, closing, done>>
+
+\* Shutdown returns, and then the process may end. The fix returns only once
+\* every task a stopped run left has ended and no request is still starting a
+\* run. The planted defects today_await and shutdown_no_wait return at once.
+FinishShutdown ==
+    /\ Awaits
+    /\ closing
+    /\ ~done
+    /\ (Bug \in {"today_await", "shutdown_no_wait"}
+        \/ ((\A c \in Conns : ~winding[c]) /\ (\A r \in Requests : phase[r] # "starting")))
+    /\ done' = TRUE
+    /\ UNCHANGED <<phase, reason, used, rejected, refreshes, cache, expired, runs, issued, valid_from, sent_expired, closing, winding>>
 
 \* A helper run exits 0 and prints a new token for its connection. In design
 \* "a" the one request that waits on the run gets the token. In design "b"
@@ -189,6 +252,7 @@ HelperPrints(o) ==
     LET c == ConnOfOwner(o)
         t == [conn |-> c, gen |-> issued[c] + 1]
     IN /\ runs[o] > 0
+       /\ Pending(o) = {}
        /\ issued[c] < MaxGen
        /\ issued' = [issued EXCEPT ![c] = @ + 1]
        /\ runs' = [runs EXCEPT ![o] = @ - 1]
@@ -197,7 +261,7 @@ HelperPrints(o) ==
                                          THEN IF Design = "b" THEN "woken" ELSE "sending"
                                          ELSE phase[r]]
        /\ used' = [r \in Requests |-> IF r \in Waiters(o) /\ Design = "a" THEN t ELSE used[r]]
-       /\ UNCHANGED <<reason, rejected, refreshes, expired, valid_from, sent_expired, closing>>
+       /\ UNCHANGED <<reason, rejected, refreshes, expired, valid_from, sent_expired, closing, winding, done>>
 
 \* A helper run ends without a token, and every request waiting on it fails.
 EndRunFailed(o) ==
@@ -207,14 +271,14 @@ EndRunFailed(o) ==
                      IF r \in Waiters(o)
                          THEN IF Bug = "silent_failure" THEN "none" ELSE "helper"
                          ELSE reason[r]]
-    /\ UNCHANGED <<used, rejected, refreshes, cache, expired, issued, valid_from, sent_expired, closing>>
+    /\ UNCHANGED <<used, rejected, refreshes, cache, expired, issued, valid_from, sent_expired, closing, winding, done>>
 
 \* The helper exits non-zero, prints something that is not a token, or
 \* prints more than fx reads.
-HelperFails(o) == Nonideal /\ runs[o] > 0 /\ EndRunFailed(o)
+HelperFails(o) == Nonideal /\ runs[o] > 0 /\ Pending(o) = {} /\ EndRunFailed(o)
 
 \* fx's deadline stops a helper that has not finished.
-Deadline(o) == Bug # "no_deadline" /\ runs[o] > 0 /\ EndRunFailed(o)
+Deadline(o) == Bug # "no_deadline" /\ runs[o] > 0 /\ Pending(o) = {} /\ EndRunFailed(o)
 
 \* The server takes a token printed for its own connection since it last
 \* revoked its tokens.
@@ -225,7 +289,7 @@ Accept(r) ==
     /\ Valid(r)
     /\ phase' = [phase EXCEPT ![r] = "done"]
     /\ UNCHANGED <<reason, used, rejected, refreshes, cache, expired, runs,
-                   issued, valid_from, sent_expired, closing>>
+                   issued, valid_from, sent_expired, closing, winding, done>>
 
 \* The server answers 401. The transport drops the refused token when the
 \* connection still holds it, on every 401; another request may already hold
@@ -246,7 +310,7 @@ Reject(r) ==
                /\ reason' = [reason EXCEPT ![r] =
                                 IF Bug = "silent_failure" THEN "none" ELSE "rejected"]
                /\ UNCHANGED <<refreshes, rejected>>
-    /\ UNCHANGED <<used, runs, expired, issued, valid_from, sent_expired, closing>>
+    /\ UNCHANGED <<used, runs, expired, issued, valid_from, sent_expired, closing, winding, done>>
 
 \* The newest token a connection may have sent: under "today", the one token
 \* from its environment variable.
@@ -259,7 +323,7 @@ Revoke(c) ==
     /\ valid_from[c] <= Newest(c)
     /\ valid_from' = [valid_from EXCEPT ![c] = Newest(c) + 1]
     /\ UNCHANGED <<phase, reason, used, rejected, refreshes, cache, expired,
-                   runs, issued, sent_expired, closing>>
+                   runs, issued, sent_expired, closing, winding, done>>
 
 \* The token fx holds for a connection passes the expiry its helper printed.
 Expire(c) ==
@@ -268,26 +332,28 @@ Expire(c) ==
     /\ cache[c] \notin expired
     /\ expired' = expired \cup {cache[c]}
     /\ UNCHANGED <<phase, reason, used, rejected, refreshes, cache, runs,
-                   issued, valid_from, sent_expired, closing>>
+                   issued, valid_from, sent_expired, closing, winding, done>>
 
 \* The person cancels a request. Cancelling the last request that waits on
 \* a run stops the helper.
 Cancel(r) ==
-    LET o == Owner(r) IN
-    /\ Nonideal
-    /\ phase[r] \in {"waiting", "woken", "sending", "replay"}
-    /\ phase' = [phase EXCEPT ![r] = "cancelled"]
-    /\ reason' = [reason EXCEPT ![r] = "cancelled"]
-    /\ runs' = IF phase[r] = "waiting" /\ Waiters(o) = {r} /\ Bug # "orphan_helper"
-                  THEN [runs EXCEPT ![o] = 0]
-                  ELSE runs
-    /\ UNCHANGED <<used, rejected, refreshes, cache, expired, issued, valid_from, sent_expired, closing>>
+    LET o == Owner(r)
+        stops == phase[r] = "waiting" /\ Waiters(o) = {r} /\ Pending(o) = {} /\ Bug # "orphan_helper"
+    IN /\ Nonideal
+       /\ phase[r] \in {"waiting", "woken", "sending", "replay"}
+       /\ phase' = [phase EXCEPT ![r] = "cancelled"]
+       /\ reason' = [reason EXCEPT ![r] = "cancelled"]
+       /\ runs' = IF stops THEN [runs EXCEPT ![o] = 0] ELSE runs
+       \* A stopped run's helper dies, but its task winds down after this (Awaits).
+       /\ winding' = IF stops /\ Awaits /\ Design = "b" THEN [winding EXCEPT ![ConnOf(r)] = TRUE] ELSE winding
+       /\ UNCHANGED <<used, rejected, refreshes, cache, expired, issued, valid_from, sent_expired, closing, done>>
 
 Next ==
-    \/ \E r \in Requests : Begin(r) \/ Replay(r) \/ Collect(r) \/ Accept(r) \/ Reject(r) \/ Cancel(r)
+    \/ \E r \in Requests : Begin(r) \/ Replay(r) \/ Collect(r) \/ Commit(r) \/ Accept(r) \/ Reject(r) \/ Cancel(r)
     \/ \E o \in Owners : HelperPrints(o) \/ HelperFails(o) \/ Deadline(o)
-    \/ \E c \in Conns : Revoke(c) \/ Expire(c)
+    \/ \E c \in Conns : Revoke(c) \/ Expire(c) \/ WindDown(c)
     \/ Shutdown
+    \/ FinishShutdown
 
 \* The helper itself may hang, so only fx's deadline, the server's answer and
 \* the agent's replay are fair.
@@ -297,6 +363,8 @@ Spec ==
     /\ \A r \in Requests : WF_vars(Accept(r) \/ Reject(r))
     /\ \A r \in Requests : WF_vars(Replay(r))
     /\ \A r \in Requests : WF_vars(Collect(r))
+    /\ \A r \in Requests : WF_vars(Commit(r))
+    /\ \A c \in Conns : WF_vars(WindDown(c))
 
 \* Every token a request sends was printed by its connection's helper.
 TokenFromHelper ==
@@ -321,7 +389,7 @@ ResendHasNewToken ==
 NoExpiredTokenSent == ~sent_expired
 
 \* A helper runs only while a request waits on it, so cancelling stops it.
-NoOrphanRun == \A o \in Owners : runs[o] > 0 => Waiters(o) # {}
+NoOrphanRun == \A o \in Owners : runs[o] > 0 => (Waiters(o) \cup Pending(o)) # {}
 
 \* A request that waits always has a run that will answer it.
 WaitingHasRun == \A r \in Requests : phase[r] = "waiting" => runs[Owner(r)] > 0
@@ -329,6 +397,11 @@ WaitingHasRun == \A r \in Requests : phase[r] = "waiting" => runs[Owner(r)] > 0
 \* Once fx is exiting, no helper run is in flight. The process ends with _exit,
 \* so a run that outlives shutdown outlives fx.
 NoRunAfterShutdown == closing => \A o \in Owners : runs[o] = 0
+
+\* Shutdown returns only when no task a stopped run left is still running and
+\* no request is still starting a run (its await has to finish first).
+ShutdownWaits ==
+    done => ((\A c \in Conns : ~winding[c]) /\ (\A r \in Requests : phase[r] # "starting"))
 
 \* A failed request says why.
 FailureSaysSo ==
@@ -348,5 +421,5 @@ RejectedOnlyAfterRefresh ==
 \* reason, or cancelled.
 RequestSettles ==
     \A r \in Requests :
-        phase[r] \in {"waiting", "woken", "sending", "replay"} ~> phase[r] \in {"done", "failed", "cancelled"}
+        phase[r] \in {"waiting", "woken", "starting", "sending", "replay"} ~> phase[r] \in {"done", "failed", "cancelled"}
 =============================================================================
