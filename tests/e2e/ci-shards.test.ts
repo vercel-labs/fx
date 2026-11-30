@@ -359,6 +359,19 @@ describe("macOS platform E2E list", () => {
       expect(lines[0]).toContain(flag);
     }
 
+    for (const [token, args] of [
+      ["--shard-index", ["--shard-count", "2", "--shard-index", ""]],
+      ["--shard-index", ["--shard-count", "2", "--shard-index", "   "]],
+      ["--shard-count", ["--shard-count", "", "--shard-index", "0"]],
+      ["extra", ["--shard-count", "2", "--shard-index", "0", "extra"]],
+    ] as const) {
+      const invalid = runCli([...args]);
+      expect(invalid.exitCode).not.toBe(0);
+      const lines = invalid.stderr.toString("utf8").trim().split("\n").filter(Boolean);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain(token);
+    }
+
     const valid = runCli(["--shard-count", "8", "--shard-index", "0"]);
     expect(valid.exitCode).toBe(0);
     expect(valid.stdout.toString("utf8").trim().length).toBeGreaterThan(0);
