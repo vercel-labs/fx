@@ -134,6 +134,21 @@ function isFxSummary(message: Message): boolean {
   return message.role === "user" && JSON.stringify(message.content).includes("<compacted_conversation>");
 }
 
+/**
+ * The kinds of the items after fx's summary that are not the user's input:
+ * the turns the summary kept raw. Every route's request shape names its
+ * user items and kinds its own way.
+ */
+function keptAfterSummary<T>(items: T[], isUser: (item: T) => boolean, kindOf: (item: T) => string | undefined): (string | undefined)[] {
+  const summary = items.findIndex((item) => JSON.stringify(item).includes("<compacted_conversation>"));
+  return items.slice(summary + 1).filter((item) => !isUser(item)).map(kindOf);
+}
+
+/** `keptAfterSummary` for the conversation of a Gateway agent request. */
+function gatewayKeptAfterSummary(body: Body): (string | undefined)[] {
+  return keptAfterSummary(conversationOf(body), (message) => message.role === "user", (message) => message.role);
+}
+
 function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`;
 }
@@ -279,9 +294,8 @@ function startDirectRoute(route: "google" | "grok") {
       const raw = requests.find((one) => one.includes("<compacted_conversation>"));
       if (raw === undefined) return undefined;
       const items = (JSON.parse(raw) as { input: { type?: string; role?: string }[] }).input;
-      const summary = items.findIndex((item) => JSON.stringify(item).includes("<compacted_conversation>"));
       const user = (item: { type?: string; role?: string }) => (route === "google" ? item.type === "user_input" : item.role === "user");
-      return items.slice(summary + 1).filter((item) => !user(item)).map((item) => item.role ?? item.type);
+      return keptAfterSummary(items, user, (item) => item.role ?? item.type);
     },
     stop: () => server.stop(true),
   };
@@ -519,6 +533,50 @@ describe("provider compaction", () => {
       const next = agentRequestFor(observed, before, 8)! as Body & { reasoning?: string };
       expect(next.reasoning).toBe("high");
       expect(effortUpdates(next)).toEqual(["low before TURN 2"]);
+      expect(edits).toEqual([]);
+    }, (turn) => ["--effort", turn === 1 ? "high" : "low"]);
+  }, 240_000);
+
+  test("a GPT-6 compaction during the lower-effort resend after a cut reply names the session's first effort it saves (D106)", async () => {
+    // Turn 7 asks for medium. Its first reply spends its output limit
+    // reasoning and reports a nearly full window, so fx sends the step again
+    // at low (FXC-1415) and compacts first. The compaction request names the
+    // session's first effort, high, which the block saves; the resend keeps
+    // its own low.
+    const model = FAMILIES.openai.model;
+    let cut = false;
+    await withSession(model, {
+      models: effortModels(() => 400_000),
+      step: (request) => {
+        if (!cut && lastUserText(request.body).includes("TURN 7")) {
+          cut = true;
+          return { kind: "length", inputTokens: 390_000 };
+        }
+        return step(request);
+      },
+    }, async (session, { observed, counts, edits }) => {
+      const { root, home, cwd, env, sessionId, sixthTurns, before } = session;
+      const seventh = await ask(env, cwd, root, "t7", ["--resume", sessionId, "--effort", "medium"], "TURN 7 What did the first turns cover?");
+      expect(seventh.code).toBe(0);
+      expect({ provider: counts.provider, blocks: counts.blocks, fx: counts.fx }).toEqual({ provider: 1, blocks: 1, fx: 0 });
+
+      const requests = observed.slice(before).map((request) => ({ kind: request.kind, body: request.body as Body & { reasoning?: string } }));
+      expect(requests.map((request) => request.kind)).toEqual(["agent", "compaction", "agent"]);
+      const [cutRequest, compaction, resend] = requests.map((request) => request.body);
+      expect(cutRequest!.reasoning).toBe("high");
+      expect(effortUpdates(cutRequest!)).toEqual(["low before TURN 2", "medium before TURN 7"]);
+      // The running turn stays after the block, so its update is not compacted.
+      expect(compaction!.reasoning).toBe("high");
+      expect(effortUpdates(compaction!)).toEqual(["low before TURN 2"]);
+      expect(savedText(home, sessionId)).toMatch(/reasoning_anchor\\*":\\*"high/);
+
+      // The resend runs at its own lowered effort after the block and the
+      // kept turns, unchanged.
+      expect(resend!.reasoning).toBe("low");
+      expect(effortUpdates(resend!)).toEqual([]);
+      const conversation = conversationOf(resend!);
+      expect(blockKeyOf(conversation[0]!)).not.toBeNull();
+      expect(conversation.slice(1, 1 + sixthTurns.length).map(withoutCacheMarkers)).toEqual(sixthTurns.map(withoutCacheMarkers));
       expect(edits).toEqual([]);
     }, (turn) => ["--effort", turn === 1 ? "high" : "low"]);
   }, 240_000);
@@ -902,10 +960,18 @@ describe("provider compaction", () => {
       const seventh = await ask({ ...env, FX_MODEL: gemini, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId, "--model", gemini], "TURN 7 Continue.");
       expect(seventh.code).toBe(0);
       expect(counts.provider).toBe(0);
-      expect(isFxSummary(conversationOf(agentRequestFor(observed, before, 7)!)[0]!)).toBe(true);
+      const seventhRequest = agentRequestFor(observed, before, 7)!;
+      expect(isFxSummary(conversationOf(seventhRequest)[0]!)).toBe(true);
+      // The summary keeps none of the Claude turns raw. Without this, turn 8
+      // hides the fault: it summarizes the kept turns again before Claude
+      // gets them, and Claude accepts that.
+      expect(gatewayKeptAfterSummary(seventhRequest)).toEqual([]);
+      const fxSummaries = counts.fx;
       const eighth = await ask({ ...env, FX_MODEL: claude }, cwd, root, "t8", ["--resume", sessionId, "--model", claude], "TURN 8 Continue.");
       expect(edits).toEqual([]);
       expect(eighth.code).toBe(0);
+      // No new fx summary: nothing kept needs one.
+      expect(counts.fx).toBe(fxSummaries);
     });
   }, 240_000);
 
@@ -1305,11 +1371,19 @@ describe("provider compaction", () => {
       await terminal.sendText("/compact");
       await terminal.waitForText("Context compacted", 30_000);
       await terminal.waitForStableComposer(15_000);
+      // The /compact summary is written: turn 7 must need no other.
+      const fxSummaries = counts.fx;
       await switchModel(terminal, claude);
       await terminal.sendText("TURN 7 Continue.");
       const pane = await terminal.waitForPane((text) => text.includes("Turn 7 done.") || /HTTP 400|invalid_request_error|Request failed|Invalid `signature`|rejected this request/.test(text), 30_000);
       expect(counts.provider).toBe(0);
-      expect(isFxSummary(conversationOf(agentRequestFor(observed, before, 7)!)[0]!)).toBe(true);
+      const seventhRequest = agentRequestFor(observed, before, 7)!;
+      expect(isFxSummary(conversationOf(seventhRequest)[0]!)).toBe(true);
+      expect(gatewayKeptAfterSummary(seventhRequest)).toEqual([]);
+      // The /compact summary kept none of the Claude turns raw. Without
+      // this, turn 7 hides the fault: it summarizes the kept turns again
+      // before Claude gets them, and Claude accepts that.
+      expect(counts.fx).toBe(fxSummaries);
       expect(edits).toEqual([]);
       expect(pane).toContain("Turn 7 done.");
     });

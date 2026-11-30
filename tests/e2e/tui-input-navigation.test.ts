@@ -20,6 +20,7 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  turnSettled,
 } from "./tmux-helpers";
 import {
   assertPaneContains,
@@ -246,11 +247,14 @@ async function setupMultilinePromptHistory(active: TmuxSession): Promise<void> {
   await active.sendKeys("M-Enter");
   await typeLiteral(active, "newer bottom");
   await active.sendKeys("Enter");
+  // Both replies say "history prompt complete", so the second reply is the one
+  // drawn after the newer prompt.
   await active.waitForPane(
     (pane) =>
       gateway?.requests.length === 2 &&
+      pane.lastIndexOf("history prompt complete") > pane.lastIndexOf("newer bottom") &&
       pane.includes("┃") &&
-      !pane.includes("Thinking"),
+      turnSettled(pane),
     READY_TIMEOUT,
   );
 }

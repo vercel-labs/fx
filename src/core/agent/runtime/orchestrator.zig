@@ -5444,7 +5444,7 @@ fn discardCompletionProse(
 /// opposed to a turn that continues a yielded one. A resume's prompt is the
 /// resume prompt, so the prompt tells a yielded resume apart.
 fn isResumedRequest(job: QueuedPrompt) bool {
-    return job.recovery_resume != null and (!job.continues_yielded_turn or session_runtime.isResumePrompt(job.prompt));
+    return job.recovery_resume != null and (job.continuation == null or session_runtime.isResumePrompt(job.prompt));
 }
 
 /// The history this turn's requests send: a resumed request leaves out the
@@ -5452,6 +5452,43 @@ fn isResumedRequest(job: QueuedPrompt) bool {
 /// and the request's effort anchor all read this one (D106).
 fn sentHistory(job: QueuedPrompt) []const HistoryTurn {
     return if (isResumedRequest(job)) session_runtime.withoutSupersededResumes(job.history) else job.history;
+}
+
+/// The options of the compaction request made from a step's own `options`.
+/// On a model that takes effort changes as messages, it names the session's
+/// first effort, the one a provider block saves as `reasoning_anchor`, even
+/// when the step names another: a lower-effort resend after a cut reply
+/// (FXC-1415), or a resend without the updates a fallback refused (D106).
+/// After such a refusal it sends no updates, as the compaction's own resend
+/// does (`text_completion.zig` compactWithProvider).
+fn compactionRequestOptions(
+    capabilities: model_capabilities.Capabilities,
+    options: model_capabilities.ResolvedProviderOptions,
+    effort_anchor: ?types.ReasoningEffort,
+    takes_effort_updates: bool,
+    updates_refused: bool,
+) model_capabilities.ResolvedProviderOptions {
+    const anchor = effort_anchor orelse return options;
+    if (!takes_effort_updates) return options;
+    var anchored = model_capabilities.withEffortUpdates(capabilities, options, anchor);
+    if (updates_refused) anchored.effort_updates = null;
+    return anchored;
+}
+
+test "a compaction request names the session's first effort, and sends no updates after a refusal" {
+    const effort = types.ReasoningEffort.literal;
+    const listed = [_]types.ReasoningEffort{ effort("low"), effort("medium"), effort("high") };
+    const capabilities: model_capabilities.Capabilities = .{ .reasoning_efforts = .fromSlice(&listed) };
+    const step: model_capabilities.ResolvedProviderOptions = .{ .reasoning = effort("low") };
+    const anchored = compactionRequestOptions(capabilities, step, effort("high"), true, false);
+    try std.testing.expectEqualStrings("high", anchored.reasoning.?.label());
+    try std.testing.expect(anchored.effort_updates != null);
+    const refused = compactionRequestOptions(capabilities, step, effort("high"), true, true);
+    try std.testing.expectEqualStrings("high", refused.reasoning.?.label());
+    try std.testing.expect(refused.effort_updates == null);
+    // No anchor, or a model that takes no updates, keeps the step's own options.
+    try std.testing.expectEqualStrings("low", compactionRequestOptions(capabilities, step, null, true, false).reasoning.?.label());
+    try std.testing.expectEqualStrings("low", compactionRequestOptions(capabilities, step, effort("high"), false, false).reasoning.?.label());
 }
 
 /// Whether `messages`, the part of the running turn a compaction kept, hold
@@ -7547,9 +7584,9 @@ fn processQueuedPromptInner(
     );
     // A resumed request continues the turn fx stopped, so the stopped turn is
     // projected without its abort note, as a steering continuation is, and
-    // superseded resumes are dropped. A turn that continues a yielded one
+    // superseded resumes are dropped. A turn that continues a stopped one
     // projects its history as that turn did, so it is a resumed request when
-    // the yielded turn was one. A resume's prompt is the resume prompt, so the
+    // the stopped turn was one. A resume's prompt is the resume prompt, so the
     // prompt tells us which.
     const resumed_request = isResumedRequest(job);
     const resumed_history = sentHistory(job);
@@ -9099,7 +9136,7 @@ fn processQueuedPromptLoop(
     // A turn that continues a yielded one sends the request the yield
     // stopped, so the recovery module shows no retry for it.
     var recovery_resume: ?types.RecoveryResume = if (job.recovery_resume) |resumed|
-        .{ .record = resumed.record, .stale = resumed.stale, .continues = job.continues_yielded_turn }
+        .{ .record = resumed.record, .stale = resumed.stale, .continues = job.continuation == .yielded }
     else
         null;
     // Whether this prompt has sent a request yet, for a host that stops the
@@ -9845,7 +9882,11 @@ fn processQueuedPromptLoop(
                         // before it, so the provider has most of it cached.
                         // After an overflow it no longer fits, and before a
                         // refold it holds the reasoning the provider refuses.
-                        .conversation = if (overflow_pending or refold_kept != null) null else request_data,
+                        .conversation = if (overflow_pending or refold_kept != null) null else compaction_request: {
+                            var anchored = request_data;
+                            anchored.provider_options = compactionRequestOptions(request_capabilities, request_data.provider_options, effort_anchor, takes_effort_updates, request_recovery.send.no_effort_updates);
+                            break :compaction_request anchored;
+                        },
                         .renewal_deps = deps,
                     };
                     defer summary_model.deinit();
@@ -11113,6 +11154,7 @@ fn processQueuedPromptLoop(
                                 &finish_trace,
                                 malformed_tool_call_failed_notice,
                                 "malformed_tool_call",
+                                null,
                             );
                             return;
                         }
@@ -11493,6 +11535,8 @@ fn processQueuedPromptLoop(
                 finish_trace.finish("invalid_tool_finish");
                 return error.ModelError;
             },
+            // Only a finish passes these; a completion never has them.
+            .step_limited, .kept_failure => unreachable,
         }
         if (successful_vision_mode == .required and completion.tool_calls.len == 0) {
             try pushTerminalAutoRetryStatusIfNeeded(
@@ -11969,6 +12013,7 @@ fn processQueuedPromptLoop(
                     &finish_trace,
                     try emptyReplyNotice(arena, provider_reason, empty_reply_follow_up),
                     "empty_reply",
+                    null,
                 );
                 return;
             }
@@ -14293,6 +14338,7 @@ fn processQueuedPromptLoop(
                 .presentation_group_id = stream_ctx.provisional_statuses.presentation_group_id,
             }) catch |err| blk: {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
+                if (err == error.TerminalHungUp) return error.TerminalHungUp;
                 if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) {
                     break :blk ToolExecutionResult{
                         .status = .failure,
@@ -14783,6 +14829,7 @@ fn processQueuedPromptLoop(
                 &finish_trace,
                 repeated_malformed_arguments_notice,
                 "repeated_malformed_tool_arguments",
+                null,
             );
             return;
         }
@@ -14807,6 +14854,7 @@ fn processQueuedPromptLoop(
                 &finish_trace,
                 repeated_terminal_validation_notice,
                 "terminal_validation_retry",
+                null,
             );
             return;
         }
@@ -14836,6 +14884,7 @@ fn processQueuedPromptLoop(
                 &finish_trace,
                 repeated_shell_execution_failure_notice,
                 "repeated_shell_execution_failure",
+                null,
             );
             return;
         }
@@ -15036,6 +15085,7 @@ fn processQueuedPromptLoop(
         &finish_trace,
         config.step_limit_notice,
         "step_limit",
+        .step_limited,
     );
 }
 
@@ -15050,6 +15100,7 @@ fn finishFailedTurnWithNotice(
     finish_trace: *PromptFinishTrace,
     notice: []const u8,
     trace_outcome: []const u8,
+    disposition: ?types.ProviderCompletionDisposition,
 ) !void {
     try deps.push_text(deps.ctx, .{ .turn_failure = notice });
     try deps.push_text(deps.ctx, .{ .turn_failure = "\n" });
@@ -15069,7 +15120,7 @@ fn finishFailedTurnWithNotice(
             summary_accumulator,
             assistant_text,
             .failed,
-            null,
+            disposition,
             finish_trace,
             trace_outcome,
             null,
@@ -15089,7 +15140,7 @@ fn finishFailedTurnWithNotice(
     } };
     types.setHistoryTurnSummary(&turn, completed_summary);
     try deps.propagate_history_turn(deps.ctx, turn);
-    try finalization.finish(.failed, null, .{
+    try finalization.finish(.failed, disposition, .{
         .turn = try types.dupeHistoryTurn(std.heap.c_allocator, turn),
         .summary = completed_summary,
     });
@@ -15395,6 +15446,7 @@ test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and
         &trace,
         "notice text",
         "failed_notice",
+        null,
     );
     try std.testing.expectEqual(@as(usize, 1), notice_fake.history_turns.items.len);
     try std.testing.expectEqual(@as(?u64, 64), notice_fake.history_turns.items[0].assistant.user.input_id);
@@ -15516,4 +15568,82 @@ test "file mutation execution freshness gives true reasons for host tools and de
         types.target_unavailable_tool_result_output,
         missing_reason.model_output,
     );
+}
+
+test "FXC-2262: resolveLiveToolAuthority resolves toolbox_lookup calls with target_kind none" {
+    const builtin_tools = @import("../../../builtins/tools.zig");
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Probe = struct {
+        hooks: support.FakeAgentRuntimeDeps,
+        seen_kinds: std.ArrayList(tool_dispatch.PermissionTargetKind) = .empty,
+
+        fn resolve(
+            raw: *anyopaque,
+            _: Allocator,
+            _: ToolCall,
+            _: []const u8,
+            _: []const u8,
+            target_kind: tool_dispatch.PermissionTargetKind,
+        ) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.seen_kinds.append(self.hooks.alloc, target_kind);
+            return .{
+                .authority = .{
+                    .generation = 1,
+                    .root_id = "root",
+                    .tools = &.{"shell"},
+                    .integrations = &.{},
+                    .rules = .{},
+                    .grants = &.{},
+                    .permission_mode = .ask,
+                },
+                .decision = .allow,
+            };
+        }
+    };
+
+    var probe = Probe{ .hooks = support.FakeAgentRuntimeDeps.init(alloc) };
+    defer probe.hooks.deinit();
+    defer probe.seen_kinds.deinit(alloc);
+    var deps = probe.hooks.deps();
+    deps.tool_registry = .{ .tools = &.{builtin_tools.shell} };
+    deps.live_tool_authority = .{ .context = &probe, .resolve_fn = Probe.resolve };
+
+    const plain_res = try resolveLiveToolAuthority(
+        &deps,
+        arena,
+        .{
+            .id = "call-run",
+            .name = "shell",
+            .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\"}",
+        },
+        "/tmp/workspace",
+        &.{},
+        "/tmp/workspace::echo hi",
+    );
+    try std.testing.expect(plain_res == .resolved);
+
+    const lookup_res = try resolveLiveToolAuthority(
+        &deps,
+        arena,
+        .{
+            .id = "call-lookup",
+            .name = "shell",
+            .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\"}",
+            .toolbox_lookup = .{ .permission = "terminal", .target = "*" },
+        },
+        "/tmp/workspace",
+        &.{},
+        "*",
+    );
+    try std.testing.expect(lookup_res == .resolved);
+
+    try std.testing.expectEqual(@as(usize, 2), probe.seen_kinds.items.len);
+    try std.testing.expectEqual(tool_dispatch.PermissionTargetKind.command_cwd, probe.seen_kinds.items[0]);
+    try std.testing.expectEqual(tool_dispatch.PermissionTargetKind.none, probe.seen_kinds.items[1]);
 }

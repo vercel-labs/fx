@@ -218,8 +218,8 @@ const PromptReader = struct {
         if (start >= self.text.len) return null;
         if (self.text[start] == '`') {
             while (self.index < self.text.len and self.text[self.index] == '`') : (self.index += 1) {}
-            self.filter.backticks(self.index - start);
-            return .{ .start = start, .codepoint = '`', .place = .code, .separator = no_separator };
+            const place = self.filter.backticks(self.index - start);
+            return .{ .start = start, .codepoint = '`', .place = place, .separator = no_separator };
         }
         const separator = separator_at(self.text, start);
         const rune = display_width.decodeNextRune(self.text, start);
@@ -255,10 +255,12 @@ fn is_clause_punctuation(codepoint: u21) bool {
 }
 
 /// The closing quote marks and brackets that can follow the punctuation that
-/// ends a clause, as in `again."`, `again.'`, `again.”`, or `again.)`.
+/// ends a clause, as in `again."`, `again.'`, `again.”`, `again.)`, or
+/// `again.」`. The brackets are the ones the script profile closes a skipped
+/// span at (`language_script.is_close_delimiter`).
 fn is_closing_mark(codepoint: u21) bool {
-    return switch (codepoint) {
-        '"', '\'', ')', ']', '}', 0x2019, 0x201D, 0x00BB => true,
+    return language_script.is_close_delimiter(codepoint) or switch (codepoint) {
+        '"', '\'', 0x2019, 0x201D, 0x00BB => true,
         else => false,
     };
 }
@@ -348,27 +350,41 @@ const english_contraction_stems = [_][]const u8{
 /// in "it's", "re" in "we're", "ll", "ve", "d", and "m".
 const english_contraction_endings = [_][]const u8{ "t", "s", "re", "ll", "ve", "d", "m" };
 
-/// Whether the letters at the start of `after_apostrophe` are exactly one of
-/// the `english_contraction_endings`, in either case.
-fn starts_with_english_contraction_ending(after_apostrophe: []const u8) bool {
+/// The length of the English contraction ending at the start of
+/// `after_apostrophe`: its run of ASCII letters and digits when that run is
+/// exactly one of the `english_contraction_endings`, in either case, or 0. A
+/// digit is part of the run, so "s1" and "t1" are not endings.
+fn english_contraction_ending_len(after_apostrophe: []const u8) usize {
     var len: usize = 0;
-    while (len < after_apostrophe.len and std.ascii.isAlphabetic(after_apostrophe[len])) : (len += 1) {}
+    while (len < after_apostrophe.len and std.ascii.isAlphanumeric(after_apostrophe[len])) : (len += 1) {}
     for (english_contraction_endings) |ending| {
-        if (std.ascii.eqlIgnoreCase(after_apostrophe[0..len], ending)) return true;
+        if (std.ascii.eqlIgnoreCase(after_apostrophe[0..len], ending)) return len;
     }
-    return false;
+    return 0;
 }
 
-/// Whether a token is an English function word, allowing punctuation around
-/// it, such as a closing quote in 'the', and a contraction such as "don't",
-/// "I'm", or "it’s". A letter or digit after the apostrophe must start an
-/// English ending, so Turkish "And'a" is not "and".
-fn is_english_function_word(token: []const u8) bool {
+/// The word of a token that can count as English, and whether an English
+/// contraction ending follows it.
+const TokenWord = struct {
+    word: []const u8,
+    contracted: bool,
+};
+
+/// The first run of ASCII letters in a token, when what follows it keeps it
+/// an English word: punctuation only, as in "the," or a closing quote in
+/// 'the', or an apostrophe and an exact English contraction ending, as in
+/// "don't", "I'm", or "it’s". Null when a letter or digit is attached any
+/// other way, as in Turkish "And'a" or "The'nin", "And'-a", "And''a",
+/// "And's1", "Can't1", or "the-parser". After a whole ending the rest is not
+/// read, so "won't-fix" keeps "won't". Both the function word check and the
+/// authority word scan read words through this, so they reject the same ones.
+fn token_word(token: []const u8) ?TokenWord {
     var start: usize = 0;
     while (start < token.len and !std.ascii.isAlphabetic(token[start])) : (start += 1) {}
     var end = start;
     while (end < token.len and std.ascii.isAlphabetic(token[end])) : (end += 1) {}
-    if (start == end) return false;
+    if (start == end) return null;
+    const word = token[start..end];
     const rest = token[end..];
     const apostrophe_len: usize = if (rest.len > 0 and rest[0] == '\'')
         1
@@ -376,54 +392,64 @@ fn is_english_function_word(token: []const u8) bool {
         "\u{2019}".len
     else
         0;
-    const contracted = apostrophe_len > 0;
-    if (rest.len > 0 and !contracted) {
-        for (rest) |byte| {
-            if (std.ascii.isAlphanumeric(byte)) return false;
-        }
+    const after = rest[apostrophe_len..];
+    if (apostrophe_len > 0) {
+        if (english_contraction_ending_len(after) > 0) return .{ .word = word, .contracted = true };
+        // A Latin letter outside ASCII starts a non-English ending, as in "And'ın".
+        if (after.len > 0 and is_latin_letter_outside_ascii(display_width.decodeNextRune(after, 0).codepoint)) return null;
     }
-    const after_apostrophe = rest[apostrophe_len..];
-    const has_ending = contracted and after_apostrophe.len > 0 and std.ascii.isAlphanumeric(after_apostrophe[0]);
-    if (has_ending and !starts_with_english_contraction_ending(after_apostrophe)) return false;
-    const word = token[start..end];
-    if (std.mem.eql(u8, word, "I")) return true;
+    for (after) |byte| {
+        if (std.ascii.isAlphanumeric(byte)) return null;
+    }
+    return .{ .word = word, .contracted = false };
+}
+
+/// Whether a token is an English function word, with the punctuation and
+/// contraction endings `token_word` allows. "I" counts only as a capital, and
+/// a contraction stem only before an ending.
+fn is_english_function_word(token: []const u8) bool {
+    const found = token_word(token) orelse return false;
+    if (std.mem.eql(u8, found.word, "I")) return true;
     for (english_function_words) |candidate| {
-        if (std.ascii.eqlIgnoreCase(word, candidate)) return true;
+        if (std.ascii.eqlIgnoreCase(found.word, candidate)) return true;
     }
-    if (has_ending) {
+    if (found.contracted) {
         for (english_contraction_stems) |stem| {
-            if (std.ascii.eqlIgnoreCase(word, stem)) return true;
+            if (std.ascii.eqlIgnoreCase(found.word, stem)) return true;
         }
+    }
+    return false;
+}
+
+/// Whether a token is one of the `english_authority_words`, read the same way
+/// as a function word (`token_word`).
+fn is_english_authority_token(token: []const u8) bool {
+    const found = token_word(token) orelse return false;
+    for (english_authority_words) |candidate| {
+        if (std.ascii.eqlIgnoreCase(found.word, candidate)) return true;
     }
     return false;
 }
 
 /// Whether the prompt's prose, outside code spans, quotations, and brackets
-/// (`PromptReader`), has one of the `english_authority_words`.
+/// (`PromptReader`), has one of the `english_authority_words`. A token is a
+/// run of prose characters between the separators of `separator_at`, as in
+/// `has_clause_without_english`.
 fn has_english_authority_signal(text: []const u8) bool {
     var reader: PromptReader = .{ .text = text };
-    var word_start: ?usize = null;
+    var token_start: ?usize = null;
     while (reader.next()) |unit| {
-        const letter = unit.place == .prose and unit.codepoint < 0x80 and
-            std.ascii.isAlphabetic(@intCast(unit.codepoint));
-        if (letter) {
-            if (word_start == null) word_start = unit.start;
+        if (unit.place == .prose and unit.separator.len == 0) {
+            if (token_start == null) token_start = unit.start;
             continue;
         }
-        if (word_start) |start| {
-            if (is_english_authority_word(text[start..unit.start])) return true;
+        if (token_start) |start| {
+            if (is_english_authority_token(text[start..unit.start])) return true;
         }
-        word_start = null;
+        token_start = null;
     }
-    const start = word_start orelse return false;
-    return is_english_authority_word(text[start..]);
-}
-
-fn is_english_authority_word(word: []const u8) bool {
-    for (english_authority_words) |candidate| {
-        if (std.ascii.eqlIgnoreCase(word, candidate)) return true;
-    }
-    return false;
+    const start = token_start orelse return false;
+    return is_english_authority_token(text[start..]);
 }
 
 test "response language evidence distinguishes clear scripts" {
@@ -570,6 +596,89 @@ test "response language expectation takes no English word before a non-English e
         errdefer std.debug.print("expected an English function word: {s}\n", .{token});
         try std.testing.expect(is_english_function_word(token));
     }
+}
+
+test "response language expectation reads a backtick inside a quotation or brackets as quoted text" {
+    const requests = [_][]const u8{
+        "The error is \"SyntaxError: unexpected ` at line 1.\" Terjemahkan ke bahasa Korea.",
+        "The error is \"SyntaxError: unexpected ` at line 1.\" 请把下面的内容翻译成韩语。",
+        "The error is (SyntaxError: unexpected ` at line 1.) Переведи на корейский.",
+    };
+    const misses = try unexpected_expectations(&requests, null);
+    defer std.testing.allocator.free(misses);
+    try std.testing.expectEqualStrings("", misses);
+}
+
+test "response language evidence reads a backtick inside a quotation as quoted text" {
+    // A Chinese reply to an English request that quotes an error message
+    // with a lone backtick is still a Chinese reply.
+    const reply = "The parser said \"unexpected ` at line 1.\" 我会先检查锁文件和依赖清单。";
+    const candidate = evidence(reply);
+    try std.testing.expectEqual(@as(?Script, .han), candidate.script);
+    try std.testing.expectEqual(Decision.retry_once, decide(.{
+        .expected = infer_expectation("Why does the parser fail?"),
+        .candidate = candidate,
+    }));
+}
+
+test "response language expectation trusts no English word before a non-English ending after an apostrophe" {
+    const requests = [_][]const u8{
+        "The'nin bak. \"The lockfile is broken again.\"",
+        "What'a yaz.",
+        "What\u{2019}a yaz.",
+    };
+    const misses = try unexpected_expectations(&requests, null);
+    defer std.testing.allocator.free(misses);
+    try std.testing.expectEqualStrings("", misses);
+    const foreign = [_][]const u8{ "The'nin bak.", "What'a yaz.", "What\u{2019}a yaz.", "Why'ı sor." };
+    for (foreign) |text| {
+        errdefer std.debug.print("expected no English authority word: {s}\n", .{text});
+        try std.testing.expect(!has_english_authority_signal(text));
+    }
+    const english = [_][]const u8{ "What's this?", "What\u{2019}s this?", "Read 'the' docs.", "Why?" };
+    for (english) |text| {
+        errdefer std.debug.print("expected an English authority word: {s}\n", .{text});
+        try std.testing.expect(has_english_authority_signal(text));
+    }
+}
+
+test "response language expectation ends a clause at a full-width, lenticular, or corner closing bracket" {
+    const requests = [_][]const u8{
+        "Terjemahkan ke bahasa \u{300C}Korea.\u{300D} The lockfile is broken again.",
+        "Terjemahkan ke bahasa \u{FF08}Korea.\u{FF09} The lockfile is broken again.",
+        "Terjemahkan ke bahasa \u{3010}Korea.\u{3011} The lockfile is broken again.",
+    };
+    const misses = try unexpected_expectations(&requests, null);
+    defer std.testing.allocator.free(misses);
+    try std.testing.expectEqualStrings("", misses);
+}
+
+test "response language expectation takes no English word with more attached after its apostrophe" {
+    const requests = [_][]const u8{
+        "Bunu And'-a Korece yaz. The lockfile is broken again.",
+        "Bunu And''a Korece yaz. The lockfile is broken again.",
+        "Bunu And's1 Korece yaz. The lockfile is broken again.",
+    };
+    const misses = try unexpected_expectations(&requests, null);
+    defer std.testing.allocator.free(misses);
+    try std.testing.expectEqualStrings("", misses);
+    const not_english = [_][]const u8{ "And'-a", "And''a", "And's1", "Can't1", "And'\u{131}", "the'5" };
+    for (not_english) |token| {
+        errdefer std.debug.print("expected no English function word: {s}\n", .{token});
+        try std.testing.expect(!is_english_function_word(token));
+    }
+}
+
+test "response language expectation keeps English with a backtick in a quotation or an apostrophe ending" {
+    const requests = [_][]const u8{
+        "Why does it print \"unexpected ` at line 1.\" on startup?",
+        "The log says (unexpected ` at line 1.) Why does the parser fail?",
+        "What's the error in this log?",
+        "Please don't run it. Why does the parser fail?",
+    };
+    const misses = try unexpected_expectations(&requests, .latin);
+    defer std.testing.allocator.free(misses);
+    try std.testing.expectEqualStrings("", misses);
 }
 
 test "response language expectation never reads a request in another script as English" {
