@@ -5,6 +5,7 @@ const skill_contract = @import("../skills/skill_contract.zig");
 const recovery = @import("../recovery/recovery.zig");
 const quiet_notice = @import("../execution/quiet_notice.zig");
 const json_decode = @import("json_decode.zig");
+const tls_roots = @import("tls_roots.zig");
 
 pub const Layout = struct {
     rows: u16,
@@ -514,7 +515,8 @@ pub fn plainErrorText(raw: []const u8, buf: []u8) []const u8 {
         .{ "ConnectionTimedOut", "connection timed out" },
         .{ "ConnectionSetupTimedOut", "connection took too long to open" },
         .{ "TlsInitializationFailed", "couldn't make a secure connection" },
-        .{ "CertificateBundleLoadFailure", "couldn't load trusted certificates" },
+        .{ "CertificateBundleLoadFailure", tls_roots.load_failed_text },
+        .{ "SslCertFileUnusable", tls_roots.unusable_file_text },
         .{ "Timeout", "timed out" },
         .{ "StreamStalled", "stream stalled" },
         .{ "UnknownHostName", "cannot resolve host" },

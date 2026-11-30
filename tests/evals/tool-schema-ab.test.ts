@@ -201,6 +201,81 @@ describe("tool schema A/B helpers", () => {
     await proxy.stop();
   });
 
+  test("the proxy stop returns within its bound and aborts stalled upstream streams", async () => {
+    let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let resolveAborted!: () => void;
+    const aborted = new Promise<void>((resolve) => {
+      resolveAborted = resolve;
+    });
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      idleTimeout: 0,
+      fetch(req) {
+        req.signal.addEventListener("abort", () => resolveAborted(), { once: true });
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              streamController = controller;
+              controller.enqueue(new TextEncoder().encode('data: {"type":"stream-start"}\n\n'));
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
+    const proxy = startProxy({}, "key", undefined, {
+      upstream: `http://127.0.0.1:${upstream.port}`,
+      stopTimeoutMs: 100,
+    });
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    try {
+      const response = await fetch(`${proxy.url}/v4/ai/language-model`, {
+        method: "POST",
+        headers: { authorization: "Bearer key" },
+        body: JSON.stringify({ tools: [], prompt: [] }),
+      });
+      reader = response.body!.getReader();
+      const first = await reader.read();
+      expect(first.done).toBe(false);
+
+      const started = Date.now();
+      let stopTimer: ReturnType<typeof setTimeout> | undefined;
+      const stoppedWithinBound = await Promise.race([
+        proxy.stop().then(() => true),
+        new Promise<false>((resolve) => {
+          stopTimer = setTimeout(() => resolve(false), 1_000);
+        }),
+      ]);
+      if (stopTimer !== undefined) clearTimeout(stopTimer);
+      const elapsed = Date.now() - started;
+      expect(stoppedWithinBound).toBe(true);
+      expect(elapsed).toBeGreaterThanOrEqual(80);
+      expect(elapsed).toBeLessThan(1_000);
+
+      let abortTimer: ReturnType<typeof setTimeout> | undefined;
+      const abortedWithinBound = await Promise.race([
+        aborted.then(() => true),
+        new Promise<false>((resolve) => {
+          abortTimer = setTimeout(() => resolve(false), 1_000);
+        }),
+      ]);
+      if (abortTimer !== undefined) clearTimeout(abortTimer);
+      expect(abortedWithinBound).toBe(true);
+    } finally {
+      try {
+        streamController?.close();
+      } catch {
+        // Stream may already be closed when stop() aborts the upstream request.
+      }
+      await reader?.cancel().catch(() => {
+        // Client reader may already be closed during cleanup.
+      });
+      await proxy.stop();
+      upstream.stop(true);
+    }
+  });
+
   test("an arm key changes when the binary, the variant, or its transform changes", () => {
     const dir = mkdtempSync(join(tmpdir(), "fx-arm-key-"));
     try {

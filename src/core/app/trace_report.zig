@@ -260,7 +260,9 @@
 //!   `args_omitted_bytes` or `result_omitted_bytes`. A `web_fetch` call has no
 //!   arguments or result.
 //! - `permissions`: `grants`; then a `permission_grant` per grant: `tool`,
-//!   `target`.
+//!   `target`. A crash report whose authority lock was busy writes `status`
+//!   (`unavailable`) and `reason` (`lock_busy`) in place of `grants`, and no
+//!   `permission_grant`.
 //! - `auto_reviews`: the auto-mode safety reviews this session. `reviews`
 //!   counts the reviews fx made or tried, `outcomes` {`clear`, `caution`,
 //!   `unavailable`, `held`, `error`} splits them, and `reused` counts the
@@ -644,8 +646,7 @@ fn buildReport(app: anytype, fatal: ?anyerror) !BuiltTrace {
     // Only the UI loop thread writes the history; workers read copies, so this read needs no lock.
     const history = agent.session.agent.history.items;
     const permission_view = app_permission_runtime.Runtime(App).viewOf(app, agent);
-    // A copy: a subagent's worker can add approvals while the report is built.
-    const permission_grants = try app_permission_runtime.Runtime(App).copyGrants(app, agent, arena);
+    const permission_grants = try grantsForReport(app, agent, arena, fatal != null);
     // Taken once, so the failed calls and the shell record agree.
     const shell_view = try arena.create(shell_snapshot.TraceView);
     shell_view.* = shell_snapshot.processOwner().traceView();
@@ -1147,10 +1148,11 @@ fn writeCompactionProblems(p: *Records) !void {
 /// The MCP servers' statuses for the report, or null with no MCP host. A
 /// crash report does not wait for the saved logins to be read, which can wait
 /// on the Keychain, so until they are read every server reads as not signed
-/// in (`RULES.md` R2.3).
+/// in (`RULES.md` R2.3). It reads none from an app without that read.
 fn mcpStatusesForReport(app: anytype, alloc: std.mem.Allocator, crash_report: bool) @TypeOf(app.mcpHostStatuses(alloc)) {
-    if (crash_report) return app.mcpHostStatusesNow(alloc);
-    return app.mcpHostStatuses(alloc);
+    if (!crash_report) return app.mcpHostStatuses(alloc);
+    if (comptime !@hasDecl(@TypeOf(app.*), "mcpHostStatusesNow")) return null;
+    return app.mcpHostStatusesNow(alloc);
 }
 
 /// The MCP servers that need someone to act: down, retrying, missing a
@@ -2356,11 +2358,29 @@ fn firstUsefulPreviewLine(text: []const u8) []const u8 {
     return text;
 }
 
-fn writePermissions(r: *Records, grants: []const types.PermissionGrant) !void {
+/// A copy of `agent`'s session approvals for the report, since a subagent's
+/// worker can add one while the report is built. A crash report copies them
+/// only while the authority lock is free, so the save never waits on it
+/// (`RULES.md` R2.3). Null means they are unavailable.
+fn grantsForReport(app: anytype, agent: anytype, arena: std.mem.Allocator, crash_report: bool) !?[]types.PermissionGrant {
+    const Permission = app_permission_runtime.Runtime(@TypeOf(app.*));
+    if (crash_report) return Permission.tryCopyGrants(app, agent, arena);
+    return try Permission.copyGrants(app, agent, arena);
+}
+
+/// Writes the `permissions` record and a `permission_grant` per grant. Null
+/// grants, from a crash report whose authority lock was busy, are written as
+/// unavailable.
+fn writePermissions(r: *Records, grants: ?[]const types.PermissionGrant) !void {
     try r.begin("permissions");
-    try r.number("grants", grants.len);
+    const listed = grants orelse {
+        try r.text("status", "unavailable");
+        try r.text("reason", "lock_busy");
+        return r.end();
+    };
+    try r.number("grants", listed.len);
     try r.end();
-    for (grants) |grant| {
+    for (listed) |grant| {
         try r.begin("permission_grant");
         try r.text("tool", traceToolDisplayName(grant.tool_name));
         try r.text("target", grant.target_path);
@@ -6321,6 +6341,7 @@ test "trace network calls keep web search counts, stop reasons, and schema diagn
     // A call whose reply reported no cache use and streamed nothing leaves
     // the three fields out.
     try expectAbsent(first, "cache_read_tokens");
+    try expectAbsent(first, "cache_write_tokens");
     try expectAbsent(first, "first_output_ms");
     const third = try trace.nth("network_call", 2);
     try std.testing.expectEqual(@as(i64, 400), try testInt(third, "status"));
@@ -8187,6 +8208,54 @@ test "crash-mode MCP records do not wait for saved logins to be read, and /trace
     try writeRuntimeContext(&traced.records, &app, false);
     try std.testing.expectEqual(@as(u32, 2), app.waiting_reads.load(.monotonic));
     try std.testing.expectEqual(@as(u32, 2), app.immediate_reads.load(.monotonic));
+}
+
+test "MCP records build for an app with only the status read that waits, and a crash report reads none" {
+    const Status = struct {
+        name: []const u8,
+        state: enum { ready, failed, retrying, missing_env, invalid_env, idle },
+        transport: enum { http, stdio },
+        tools: usize,
+        signed_in: bool,
+        needs_login: bool,
+        last_error: ?[]const u8 = null,
+        missing: ?[]const u8 = null,
+    };
+    // A `/trace`-only stub: it has no `mcpHostStatusesNow`.
+    const StubApp = struct {
+        statuses: []const Status,
+        reads: usize = 0,
+
+        pub fn mcpHostStatuses(self: *@This(), _: std.mem.Allocator) !?[]const Status {
+            self.reads += 1;
+            return self.statuses;
+        }
+    };
+    var stub: StubApp = .{ .statuses = &.{
+        .{ .name = "down", .state = .failed, .transport = .stdio, .tools = 0, .signed_in = false, .needs_login = false, .last_error = "it fell over" },
+    } };
+    const traced = try TestWriter.create();
+    defer traced.destroy();
+    try writeRuntimeContext(&traced.records, &stub, false);
+    try writeMcpHostProblems(&traced.records, &stub, false);
+    var trace = try traced.trace();
+    defer trace.deinit();
+    try std.testing.expectEqual(@as(i64, 1), try testInt(try trace.one("runtime_context"), "mcp_servers"));
+    try std.testing.expectEqualStrings("down", try testString(try trace.one("mcp_server"), "name"));
+    try std.testing.expectEqualStrings("failed", try testString(try trace.one("problem"), "issue"));
+    try std.testing.expectEqual(@as(usize, 2), stub.reads);
+
+    // A crash report never calls the read that waits, so it lists no server.
+    const crashed = try TestWriter.create();
+    defer crashed.destroy();
+    try writeRuntimeContext(&crashed.records, &stub, true);
+    try writeMcpHostProblems(&crashed.records, &stub, true);
+    var crash_trace = try crashed.trace();
+    defer crash_trace.deinit();
+    try std.testing.expectEqual(@as(i64, 0), try testInt(try crash_trace.one("runtime_context"), "mcp_servers"));
+    try std.testing.expectEqual(@as(usize, 0), crash_trace.count("mcp_server"));
+    try std.testing.expectEqual(@as(usize, 0), crash_trace.count("problem"));
+    try std.testing.expectEqual(@as(usize, 2), stub.reads);
 }
 
 test "crash-mode git record is skipped and runs no git" {

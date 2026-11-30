@@ -1438,8 +1438,10 @@ test("ACP shell output after a yielded call keeps the run card completed", async
     testFailed = true;
     throw error;
   } finally {
+    const wasReleased = released;
+    released = true;
     try {
-      if (gateCreated && !released) {
+      if (gateCreated && !wasReleased) {
         try {
           closeSync(openSync(gate, constants.O_WRONLY | constants.O_NONBLOCK));
         } catch (error) {
@@ -2583,6 +2585,211 @@ describe("acp: model-independent", () => {
         expect(reply.error.message).toBe(`Reasoning effort "xhigh" is not available for model "${FAKE_GATEWAY_MODEL}" (available: low, high)`);
         expect(gateway.modelRequests.length).toBe(1);
         expect(client.stderr).toBe("");
+      } finally {
+        releaseCatalog();
+        await client?.close();
+        client = undefined;
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP checks --effort, --fast and ultrafast_mode against the Token Pass model the catalog starts the team on",
+    async () => {
+      // The start model takes low and high effort and fast mode; the Token
+      // Pass model takes low and medium effort and no fast mode. The credits
+      // check never answers, so the catalog's marks choose the model.
+      let releaseCredits = () => {};
+      const creditsReleased = new Promise<void>((resolve) => { releaseCredits = resolve; });
+      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_TOKEN_PASS_CHECKS_OK"), {
+        models: [
+          {
+            id: "spacexai/grok-4.7",
+            type: "language",
+            tags: ["tool-use"],
+            pricing: { fast: { input: "0.1", output: "0.2" } },
+            reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+          },
+          {
+            id: "deepseek/deepseek-v4.1-flash",
+            type: "language",
+            tags: ["tool-use"],
+            token_pass: true,
+            reasoning_options: [{ type: "effort", values: ["low", "medium"] }],
+          },
+        ],
+        usage: (url) => url.pathname === "/coding-agent/v1/credits"
+          ? creditsReleased.then(() => Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } }))
+          : null,
+      });
+      const cases: Array<{ args: string[]; settings?: object; error?: string; effort?: string }> = [
+        { args: ["acp", "--effort", "medium"], effort: "medium" },
+        { args: ["acp", "--effort", "high"], error: 'Reasoning effort "high" is not available for model "deepseek/deepseek-v4.1-flash" (available: low, medium)' },
+        { args: ["acp", "--fast"], error: 'Fast mode is not available for model "deepseek/deepseek-v4.1-flash"' },
+        // Token Pass turns ultrafast mode off, so the setting doesn't fail
+        // `initialize` on the start model.
+        { args: ["acp"], settings: { ultrafast_mode: true } },
+      ];
+      const roots: string[] = [];
+      // Every case runs before the check, so a failure shows all of them.
+      const outcomes: Array<Record<string, unknown>> = [];
+      try {
+        for (const testCase of cases) {
+          const root = createIsolatedRoot("fx-acp-token-pass-checks-");
+          roots.push(root.root);
+          if (testCase.settings) writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify(testCase.settings), { mode: 0o600 });
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined },
+            args: testCase.args,
+          });
+          const initialized = await client.request("initialize", { protocolVersion: 1 }, 1) as any;
+          const outcome: Record<string, unknown> = { args: testCase.args.join(" "), settings: testCase.settings ?? null };
+          if (initialized.error) {
+            outcome.error = initialized.error.message;
+          } else {
+            const created = await client.request("session/new", { mcpServers: [] }, 2) as any;
+            const option = (id: string) => created.result.configOptions.find((value: any) => value.id === id);
+            outcome.model = option("model").currentValue;
+            if (testCase.effort) outcome.effort = option("effort").currentValue;
+          }
+          outcome.stderr = client.stderr;
+          outcomes.push(outcome);
+          await client.close();
+          client = undefined;
+        }
+        expect(outcomes).toEqual(cases.map((testCase) => ({
+          args: testCase.args.join(" "),
+          settings: testCase.settings ?? null,
+          ...(testCase.error
+            ? { error: testCase.error }
+            : { model: "deepseek/deepseek-v4.1-flash", ...(testCase.effort ? { effort: testCase.effort } : {}) }),
+          stderr: "",
+        })));
+      } finally {
+        releaseCredits();
+        await client?.close();
+        client = undefined;
+        gateway.stop();
+        for (const root of roots) rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP session/new after opening another provider's saved chat takes AI Gateway's catalog and its Token Pass marks",
+    async () => {
+      const fixture = createConfiguredProviderFixture();
+      let releaseCatalog = () => {};
+      const catalogReleased = new Promise<void>((resolve) => { releaseCatalog = resolve; });
+      let releaseCredits = () => {};
+      const creditsReleased = new Promise<void>((resolve) => { releaseCredits = resolve; });
+      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_GATEWAY_AFTER_SAVED_CHAT_OK"), {
+        models: () => catalogReleased.then(() => tokenPassCatalog(true)),
+        usage: (url) => url.pathname === "/coding-agent/v1/credits"
+          ? creditsReleased.then(() => Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } }))
+          : null,
+      });
+      const env = {
+        ...fixture.env,
+        AI_GATEWAY_API_KEY: "fake-acp-file-key",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      };
+      try {
+        // A chat saved on the configured provider.
+        client = await AcpClient.create({ cwd: fixture.workspace, env });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const saved = await client.request("session/new", { mcpServers: [] }, 2) as any;
+        const sessionId = saved.result.sessionId as string;
+        sendPrompt(client, 3, "Save this chat.");
+        expect((await readResponse(client, 3)).result.stopReason).toBe("end_turn");
+        await client.close();
+        client = undefined;
+
+        // fx now starts on AI Gateway, whose catalog is held, and the client
+        // opens the saved chat first.
+        fixture.settings.provider = "gateway";
+        fixture.save();
+        client = await AcpClient.create({ cwd: fixture.workspace, env });
+        await client.request("initialize", { protocolVersion: 1 }, 1, 1_000);
+        const loaded = await client.request("session/load", { sessionId, cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+        expect(loaded.error).toBeUndefined();
+        releaseCatalog();
+        const sentAt = Date.now();
+        const created = await client.request("session/new", { mcpServers: [] }, 3) as any;
+        const model = created.result.configOptions.find((option: any) => option.id === "model");
+        // AI Gateway's catalog answers for the team, so the credits check,
+        // still held, holds nothing; waiting for it would take 2 s.
+        expect(Date.now() - sentAt).toBeLessThan(1_000);
+        expect(model.currentValue).toBe("deepseek/deepseek-v4.1-flash");
+        expect(client.stderr).toBe("");
+      } finally {
+        releaseCatalog();
+        releaseCredits();
+        await client?.close();
+        client = undefined;
+        gateway.stop();
+        fixture.close();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP session/load and session/resume of a saved chat wait for the catalog's first load",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-catalog-saved-chat-wait-");
+      const tracePath = join(root.root, "trace.log");
+      const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      let held = false;
+      let releaseCatalog = () => {};
+      let catalogRequests = 0;
+      const catalog = [{
+        id: FAKE_GATEWAY_MODEL,
+        type: "language",
+        tags: ["tool-use"],
+        reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+      }];
+      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_SAVED_CHAT_WAIT_OK"), {
+        models: () => {
+          catalogRequests += 1;
+          if (!held) return catalog;
+          return new Promise<void>((resolve) => { releaseCatalog = resolve; }).then(() => catalog);
+        },
+      });
+      const env = { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway" };
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const saved = await client.request("session/new", { mcpServers: [] }, 2) as any;
+        const sessionId = saved.result.sessionId as string;
+        sendPrompt(client, 3, "Save this chat.");
+        expect((await readResponse(client, 3)).result.stopReason).toBe("end_turn");
+        await client.close();
+        client = undefined;
+
+        for (const method of ["session/load", "session/resume"]) {
+          held = true;
+          catalogRequests = 0;
+          rmSync(tracePath, { force: true });
+          client = await AcpClient.create({ cwd: root.workspace, env });
+          await client.request("initialize", { protocolVersion: 1 }, 1, 1_000);
+          const opened = client.request(method, { sessionId, cwd: root.workspace, mcpServers: [] }, 2) as Promise<any>;
+          await waitForCondition(`${method} to wait for the catalog`, () => trace().includes("model catalog first load wait started"));
+          releaseCatalog();
+          const reply = await opened;
+          const effort = reply.result.configOptions.find((option: any) => option.id === "effort");
+          expect([method, effort.options.map((option: any) => option.value)]).toEqual([method, ["auto", "low", "high"]]);
+          expect([method, catalogRequests]).toEqual([method, 1]);
+          expect(client.stderr).toBe("");
+          await client.close();
+          client = undefined;
+        }
       } finally {
         releaseCatalog();
         await client?.close();
