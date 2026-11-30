@@ -114,7 +114,8 @@ pub const Summary = struct {
             error.OutOfMemory => return err,
             else => return error.UnreadableSummary,
         };
-        if (probe.version > version) return error.SummaryFormatNewer;
+        const named = probe.version orelse return error.UnreadableSummary;
+        if (try isNewer(named)) return error.SummaryFormatNewer;
         const json = std.json.parseFromSliceLeaky(Json, arena.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.UnreadableSummary,
@@ -182,12 +183,13 @@ pub const Summary = struct {
         defer gpa.free(bytes);
         if (bytes.len > reserve_bytes) return error.SummaryTooLarge;
 
-        var file = try dir.createFile(io, tmp_file_name, .{
-            .read = false,
-            .truncate = true,
-            .exclusive = false,
-            .permissions = .fromMode(0o600),
-        });
+        // Unlink removes whatever sits at the temporary name, a link or a FIFO included, without following it or waiting
+        // for a reader. A directory is refused, so the write fails here and nothing outside the entry is touched.
+        dir.deleteFile(io, tmp_file_name) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => |e| return e,
+        };
+        var file = try segment.createNewFile(dir, tmp_file_name, 0o600);
         var renamed = false;
         // A temporary file left behind is never read as the summary, and the next write replaces it, so a failed delete is harmless.
         defer if (!renamed) dir.deleteFile(io, tmp_file_name) catch {};
@@ -195,17 +197,62 @@ pub const Summary = struct {
 
         try file.writeStreamingAll(io, bytes);
         try file.sync(io);
-        try dir.rename(tmp_file_name, dir, file_name, io);
+        const removed_dir = try removeEmptyDir(dir, io);
+        dir.rename(tmp_file_name, dir, file_name, io) catch |err| {
+            // The rename failed after an empty directory was removed. Recreating it keeps the unreadable entry, so the next
+            // pass still counts it. If this recreate fails too, the entry is gone and the next pass counts none.
+            if (removed_dir) dir.createDir(io, file_name, .default_dir) catch {};
+            return err;
+        };
         renamed = true;
-        try syncDir(dir, io);
+        try segment.syncDir(dir, io);
     }
 };
 
-/// A summary without a version has no format to read it by, so the field has no default: a missing one is unreadable.
-/// `Probe` reads the version as a wide number, so a newer format's version is refused, not replaced.
+/// A rename cannot replace a directory, so an empty directory named like the summary is removed just before the rename,
+/// once the new bytes are synced. rmdir removes only an empty directory: a file, a link, or a FIFO there is refused with
+/// NotDir, and the rename replaces it. A directory with entries is refused too, so the write fails and the entries stay.
+/// Returns true when a directory was removed.
+fn removeEmptyDir(dir: std.Io.Dir, io: std.Io) !bool {
+    dir.deleteDir(io, file_name) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return false,
+        else => |e| return e,
+    };
+    return true;
+}
+
+/// A summary without a version has no format to read it by, so a missing version is unreadable. The version is read as
+/// a JSON value, so a whole positive number of any width is seen as a number: one above this build's version is newer,
+/// however large, and `Summary.load` refuses it without a rewrite (RULES.md R3.5). A negative number, a fraction, or a
+/// string is unreadable.
 const Probe = struct {
-    version: u64,
+    version: ?std.json.Value = null,
 };
+
+/// True when `named` is a whole number above this build's version. A positive integer too wide for i64 is a
+/// `number_string` of digits only, and it is above the version too. Anything else that is not a whole positive number
+/// is unreadable.
+fn isNewer(named: std.json.Value) !bool {
+    switch (named) {
+        .integer => |n| {
+            if (n < 0) return error.UnreadableSummary;
+            return n > version;
+        },
+        .number_string => |digits| {
+            if (!isDigits(digits)) return error.UnreadableSummary;
+            return true;
+        },
+        else => return error.UnreadableSummary,
+    }
+}
+
+fn isDigits(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for (text) |c| {
+        if (!std.ascii.isDigit(c)) return false;
+    }
+    return true;
+}
 
 const Json = struct {
     version: u16,
@@ -224,12 +271,6 @@ const InstanceJson = struct {
     instance: u64,
     evicted_through: u64,
 };
-
-fn syncDir(dir: std.Io.Dir, io: std.Io) !void {
-    var handle = try dir.openFile(io, ".", .{});
-    defer handle.close(io);
-    try handle.sync(io);
-}
 
 /// Counts a segment file the way a reader would. Null means the counts are unknown. An `.open` file whose header
 /// was never written holds no events, so it counts as zero rather than unknown.
@@ -326,6 +367,17 @@ test "a summary without a version is unreadable, and a newer one is refused" {
     try testing.expectError(error.SummaryFormatNewer, Summary.parse(testing.allocator, "{\"version\":70000}"));
 }
 
+test "a version above u64 max is newer, and a version that is not a whole positive number is unreadable" {
+    try testing.expectError(error.SummaryFormatNewer, Summary.parse(testing.allocator, "{\"version\":18446744073709551616}"));
+    try testing.expectError(error.SummaryFormatNewer, Summary.parse(testing.allocator, "{\"version\":99999999999999999999999999}"));
+    try testing.expectError(error.UnreadableSummary, Summary.parse(testing.allocator, "{\"version\":-1}"));
+    try testing.expectError(error.UnreadableSummary, Summary.parse(testing.allocator, "{\"version\":-18446744073709551616}"));
+    try testing.expectError(error.UnreadableSummary, Summary.parse(testing.allocator, "{\"version\":1.5}"));
+    try testing.expectError(error.UnreadableSummary, Summary.parse(testing.allocator, "{\"version\":1e400}"));
+    try testing.expectError(error.UnreadableSummary, Summary.parse(testing.allocator, "{\"version\":\"2\"}"));
+    try testing.expectError(error.UnreadableSummary, Summary.parse(testing.allocator, "{\"version\":null}"));
+}
+
 test "counters loaded at their maximum saturate instead of overflowing" {
     const max = std.math.maxInt(u64);
     var summary = try Summary.parse(testing.allocator, "{\"version\":1,\"segments\":18446744073709551615,\"unreadable\":18446744073709551615}");
@@ -358,7 +410,22 @@ test "more instances than one batch names is unreadable" {
     try testing.expectError(error.UnreadableSummary, Summary.parse(testing.allocator, out.written()));
 }
 
-var fifo_load_outcome: test_support.Outcome = .{};
+test "a summary the folder cannot open for a permission reason fails with that error, and the file is kept" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written: Summary = .{ .unreadable_summaries = 1 };
+    defer written.deinit(testing.allocator);
+    try written.write(testing.allocator, tmp.dir, testing.io);
+    var file = try tmp.dir.openFile(testing.io, file_name, .{});
+    defer file.close(testing.io);
+    try file.setPermissions(testing.io, .fromMode(0));
+    // Root and CAP_DAC_OVERRIDE ignore mode bits, so the refused case cannot be built there.
+    const refused = try test_support.fileModeRefuses(tmp.dir, testing.io, file_name);
+    if (!refused) return error.SkipZigTest;
+    try testing.expectError(error.AccessDenied, Summary.load(testing.allocator, tmp.dir, testing.io));
+}
+
+var fifo_load_outcome: test_support.Outcome(u8) = .{};
 
 fn loadIntoState(dir: std.Io.Dir, io: std.Io) void {
     var summary = Summary.load(testing.allocator, dir, io) catch |err| {
@@ -379,11 +446,120 @@ test "a gaps.json that is a FIFO is unreadable, and loading it never waits for a
     try testing.expectEqual(@as(u8, 1), try fifo_load_outcome.wait(testing.io, 5000));
 }
 
-test "a failed rename leaves no temporary file behind and reports the error" {
+test "a gaps.json that links outside the folder is unreadable, and the file it names is never read" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "folder", .default_dir);
+    var folder = try tmp.dir.openDir(testing.io, "folder", .{});
+    defer folder.close(testing.io);
+    try test_support.writeFile(tmp.dir, testing.io, "victim.json", "{\"version\":1,\"segments\":9}");
+    try folder.symLink(testing.io, "../victim.json", file_name, .{});
+
+    try testing.expectError(error.UnreadableSummary, Summary.load(testing.allocator, folder, testing.io));
+}
+
+test "a looping gaps.json is unreadable" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "folder", .default_dir);
+    var folder = try tmp.dir.openDir(testing.io, "folder", .{});
+    defer folder.close(testing.io);
+    try folder.symLink(testing.io, file_name, file_name, .{});
+
+    try testing.expectError(error.UnreadableSummary, Summary.load(testing.allocator, folder, testing.io));
+}
+
+test "a dangling gaps.json link is unreadable, not an absent summary" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "folder", .default_dir);
+    var folder = try tmp.dir.openDir(testing.io, "folder", .{});
+    defer folder.close(testing.io);
+    try folder.symLink(testing.io, "../missing.json", file_name, .{});
+
+    try testing.expectError(error.UnreadableSummary, Summary.load(testing.allocator, folder, testing.io));
+}
+
+test "a socket named gaps.json is unreadable" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "folder", .default_dir);
+    var folder = try tmp.dir.openDir(testing.io, "folder", .{});
+    defer folder.close(testing.io);
+    try test_support.makeSocket(folder, testing.io, file_name);
+
+    try testing.expectError(error.UnreadableSummary, Summary.load(testing.allocator, folder, testing.io));
+}
+
+var fifo_write_outcome: test_support.Outcome(u8) = .{};
+
+fn writeEmptyIntoOutcome(folder: std.Io.Dir, io: std.Io) void {
+    var summary: Summary = .{};
+    defer summary.deinit(testing.allocator);
+    summary.write(testing.allocator, folder, io) catch {
+        fifo_write_outcome.finish(io, 2);
+        return;
+    };
+    fifo_write_outcome.finish(io, 1);
+}
+
+test "a FIFO named gaps.json.tmp is removed, and the summary is written without waiting for a reader" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try test_support.makeFifo(tmp.dir, tmp_file_name);
+
+    const worker = try std.Thread.spawn(.{}, writeEmptyIntoOutcome, .{ tmp.dir, testing.io });
+    worker.detach();
+    try testing.expectEqual(@as(u8, 1), try fifo_write_outcome.wait(testing.io, 5000));
+
+    var summary = try Summary.load(testing.allocator, tmp.dir, testing.io);
+    defer summary.deinit(testing.allocator);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, tmp_file_name, .{ .follow_symlinks = false }));
+}
+
+test "a symlink named gaps.json.tmp never receives the summary, and the file it names is never changed" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "folder", .default_dir);
+    var folder = try tmp.dir.openDir(testing.io, "folder", .{});
+    defer folder.close(testing.io);
+    try test_support.writeFile(tmp.dir, testing.io, "victim.txt", "SECRET_VICTIM_DATA");
+    try folder.symLink(testing.io, "../victim.txt", tmp_file_name, .{});
+
+    var summary: Summary = .{};
+    defer summary.deinit(testing.allocator);
+    try summary.write(testing.allocator, folder, testing.io);
+
+    try test_support.expectFileBytes(tmp.dir, testing.io, "victim.txt", "SECRET_VICTIM_DATA");
+    try testing.expectEqual(std.Io.File.Kind.file, (try folder.statFile(testing.io, file_name, .{ .follow_symlinks = false })).kind);
+    try testing.expectError(error.FileNotFound, folder.statFile(testing.io, tmp_file_name, .{ .follow_symlinks = false }));
+}
+
+test "a directory named gaps.json.tmp fails the write, and the directory and the file outside stay as they were" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "folder", .default_dir);
+    var folder = try tmp.dir.openDir(testing.io, "folder", .{});
+    defer folder.close(testing.io);
+    try test_support.writeFile(tmp.dir, testing.io, "victim.txt", "SECRET_VICTIM_DATA");
+    try folder.createDir(testing.io, tmp_file_name, .default_dir);
+
+    var summary: Summary = .{};
+    defer summary.deinit(testing.allocator);
+    try testing.expect(std.meta.isError(summary.write(testing.allocator, folder, testing.io)));
+
+    try test_support.expectFileBytes(tmp.dir, testing.io, "victim.txt", "SECRET_VICTIM_DATA");
+    try testing.expectEqual(std.Io.File.Kind.directory, (try folder.statFile(testing.io, tmp_file_name, .{ .follow_symlinks = false })).kind);
+    try testing.expectError(error.FileNotFound, folder.statFile(testing.io, file_name, .{ .follow_symlinks = false }));
+}
+
+test "a write that cannot replace the summary leaves no temporary file behind and reports the error" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    // A directory where the summary goes makes the rename fail after the temporary file is written.
+    // A directory with an entry in it where the summary goes: it is not removed, so the write fails after the temporary
+    // file is written.
     try tmp.dir.createDir(testing.io, file_name, .default_dir);
+    try test_support.writeFile(tmp.dir, testing.io, file_name ++ "/inside.txt", "keep");
 
     var summary: Summary = .{};
     defer summary.deinit(testing.allocator);

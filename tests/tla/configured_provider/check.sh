@@ -60,7 +60,10 @@
 # connection's token. configured-auth-design-a.cfg
 # runs the helper for every request; configured-auth-design-b.cfg and its
 # deep variant keep one token per connection and run at most one helper per
-# connection. Both must pass. The two today configs are fx before the change:
+# connection. Both must pass. The deep variant runs three token generations
+# with Exits = FALSE: shutdown is checked by design-b and the shutdown
+# mutants; turning it on in the deep variant makes TLC generate 1.7 times the
+# states (33.6 million against 20.1 million) and take 1.6 times as long. The two today configs are fx before the change:
 # the token comes from an environment variable (TokenFromHelper), and the
 # first 401 ends the request (RejectedOnlyAfterRefresh). The simulate configs
 # are random runs of design b with and without bad events.
@@ -73,6 +76,20 @@
 #   orphan-helper     a cancel leaves the helper running            NoOrphanRun
 #   shared-cache      a request sends another connection's token    TokenStaysWithItsConnection
 #   silent-failure    a failed request does not say why             FailureSaysSo
+#   rejoin-no-run     a woken request whose token is gone waits      WaitingHasRun
+#                     with no run to answer it
+#   collect-expired   a woken request takes a token marked expired   NoExpiredTokenSent
+#   today-shutdown    a token request after shutdown starts a run   NoRunAfterShutdown
+#   shutdown-keeps-run  shutdown leaves a run going                 NoRunAfterShutdown
+#   commit-no-recheck a request that awaited a task starts a run    NoRunAfterShutdown
+#                     after shutdown (no closing check on re-lock)
+#   shutdown-no-wait  shutdown returns while a stopped task or an   ShutdownWaits
+#                     await is still going
+#   today-await       fx before the fix: commit-no-recheck and      NoRunAfterShutdown
+#                     shutdown-no-wait together
+#
+# configured-auth-today-waiter is fx before the fix: a request a run woke fails
+# with "lost" when another request's 401 dropped the token first (NoLostDelivery).
 #
 # tests/tla/drivers/configured_provider/driver.ts runs the built fx along
 # these models.
@@ -128,6 +145,14 @@ ConfiguredAuth configured-auth-design-b -
 ConfiguredAuth configured-auth-design-b-deep -
 ConfiguredAuth configured-auth-today TokenFromHelper
 ConfiguredAuth configured-auth-today-revoked RejectedOnlyAfterRefresh
+ConfiguredAuth configured-auth-today-waiter NoLostDelivery
+ConfiguredAuth configured-auth-today-collect-expired NoExpiredTokenSent
+ConfiguredAuth configured-auth-today-shutdown NoRunAfterShutdown
+ConfiguredAuth configured-auth-mutation-shutdown-keeps-run NoRunAfterShutdown
+ConfiguredAuth configured-auth-design-b-await -
+ConfiguredAuth configured-auth-today-await NoRunAfterShutdown
+ConfiguredAuth configured-auth-mutation-commit-no-recheck NoRunAfterShutdown
+ConfiguredAuth configured-auth-mutation-shutdown-no-wait ShutdownWaits
 ConfiguredAuth configured-auth-mutation-no-single-flight OneRunPerConnection
 ConfiguredAuth configured-auth-mutation-refresh-loop RefreshCapped
 ConfiguredAuth configured-auth-mutation-resend-same ResendHasNewToken
@@ -136,6 +161,7 @@ ConfiguredAuth configured-auth-mutation-no-deadline temporal
 ConfiguredAuth configured-auth-mutation-orphan-helper NoOrphanRun
 ConfiguredAuth configured-auth-mutation-shared-cache TokenStaysWithItsConnection
 ConfiguredAuth configured-auth-mutation-silent-failure FailureSaysSo
+ConfiguredAuth configured-auth-mutation-rejoin-no-run WaitingHasRun
 ConfiguredAuth configured-auth-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
 ConfiguredAuth configured-auth-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 VERDICTS

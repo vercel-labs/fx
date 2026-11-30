@@ -756,15 +756,24 @@ fn refreshForegroundTargetTree(
     descendants: *process_tree.Tracker,
     target_pid: std.posix.pid_t,
 ) !void {
+    return refreshForegroundTargetTreeWithAdditionalRoot(descendants, target_pid, std.c.getpid());
+}
+
+fn refreshForegroundTargetTreeWithAdditionalRoot(
+    descendants: *process_tree.Tracker,
+    target_pid: std.posix.pid_t,
+    additional_root_pid: std.posix.pid_t,
+) !void {
     try descendants.refresh(target_pid);
     if (comptime builtin.target.os.tag == .linux) {
-        try descendants.refreshAdditionalRoot(std.c.getpid());
+        try descendants.refreshAdditionalRoot(additional_root_pid);
     }
     if (comptime builtin.target.os.tag == .macos) {
         if (foregroundSessionTerminationRequest() != .none) {
             try descendants.refreshLineageProcesses();
         }
     }
+    descendants.pruneExited();
 }
 
 fn advanceForegroundTargetTermination(
@@ -3592,6 +3601,9 @@ const ProcessObserver = struct {
             return;
         }
         if (self.waiter.isReady()) {
+            if (process_group_id) |pid| {
+                terminateRemainingProcessGroup(pid);
+            }
             self.waiter.awaitDiscard();
             return;
         }
@@ -4006,17 +4018,18 @@ fn collectSpawnedProcess(
         };
     };
 
+    var process_notified = false;
+    defer if (process_notified) if (cfg.on_process_exited) |cb| cb(cfg.process_observer_ctx);
+
     var wait_pending = true;
     defer if (wait_pending) observer.abort(process_group_id);
 
-    var process_notified = false;
     if (comptime builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) {
         if (cfg.on_process_started) |cb| {
             cb(cfg.process_observer_ctx, observer.process_id, termination_protocol != .foreground_supervisor);
             process_notified = true;
         }
     }
-    defer if (process_notified) if (cfg.on_process_exited) |cb| cb(cfg.process_observer_ctx);
 
     var leader_status: ?command_contract.CommandStatus = null;
     const collected_output = try collectOutputForProcess(
@@ -4035,12 +4048,14 @@ fn collectSpawnedProcess(
             "command output drain failed before process status; aborting command",
             .{},
         );
+        if (wait_pending) {
+            observer.abort(process_group_id);
+            wait_pending = false;
+        }
         if (process_notified) {
             if (cfg.on_process_exited) |cb| cb(cfg.process_observer_ctx);
             process_notified = false;
         }
-        observer.abort(process_group_id);
-        wait_pending = false;
         return .{
             .source = collected_output.source,
             .status = .indeterminate,
@@ -4053,11 +4068,11 @@ fn collectSpawnedProcess(
         process_group_id,
         leader_status,
     );
+    wait_pending = false;
     if (process_notified) {
         if (cfg.on_process_exited) |cb| cb(cfg.process_observer_ctx);
         process_notified = false;
     }
-    wait_pending = false;
     var output_incomplete = collected_output.output_incomplete;
     if (outputIncompleteAfterExitForced(io_mod.getenv("FX_TEST_COMMAND_OUTPUT_INCOMPLETE_AFTER_EXIT"))) {
         recordOutputDrainFailure(
@@ -4221,14 +4236,40 @@ fn terminateRemainingProcessGroup(pid: std.posix.pid_t) void {
     };
 }
 
+const GroupProbeResult = enum {
+    alive,
+    not_found,
+    permission_denied,
+    other_error,
+};
+
+fn processGroupAliveFromProbe(probe: GroupProbeResult, live_members: ?usize) bool {
+    return switch (probe) {
+        .alive => true,
+        .not_found => false,
+        .permission_denied => if (live_members) |count| count > 0 else true,
+        .other_error => true,
+    };
+}
+
 fn remainingProcessGroupAlive(process_group_id: ?std.posix.pid_t) bool {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return false;
     const pid = process_group_id orelse return false;
-    std.posix.kill(-pid, @fromBackingInt(@intCast(0))) catch |err| return switch (err) {
-        error.ProcessNotFound => false,
-        else => true,
+    const probe: GroupProbeResult = blk: {
+        std.posix.kill(-pid, @fromBackingInt(@intCast(0))) catch |err| break :blk switch (err) {
+            error.ProcessNotFound => .not_found,
+            error.PermissionDenied => .permission_denied,
+            else => .other_error,
+        };
+        break :blk .alive;
     };
-    return true;
+    // On macOS, kill(-pgid, 0) briefly returns EPERM right after wait4 reaps
+    // the group leader; settle it by counting live members in the group.
+    const live_members: ?usize = if (comptime builtin.target.os.tag == .macos)
+        if (probe == .permission_denied) process_tree.darwinProcessGroupLiveMemberCount(pid) else null
+    else
+        null;
+    return processGroupAliveFromProbe(probe, live_members);
 }
 
 fn cleanupChild(child: *std.process.Child) void {
@@ -7432,4 +7473,268 @@ test "only an on value makes a finished command's output incomplete" {
     try std.testing.expect(!outputIncompleteAfterExitForced(""));
     try std.testing.expect(!outputIncompleteAfterExitForced("false"));
     try std.testing.expect(outputIncompleteAfterExitForced("1"));
+}
+
+test "collectSpawnedProcess aborts process group before reporting exit on drain failure" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    const Recorder = struct {
+        started_count: usize = 0,
+        exited_count: usize = 0,
+        pgid: ?std.posix.pid_t = null,
+        exited_while_alive: bool = false,
+        started_before_exit: bool = false,
+
+        fn onStarted(raw: ?*anyopaque, pid: std.posix.pid_t, _: bool) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.started_count += 1;
+            self.pgid = pid;
+        }
+
+        fn onExited(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.started_count > 0) self.started_before_exit = true;
+            self.exited_count += 1;
+            if (remainingProcessGroupAlive(self.pgid)) {
+                self.exited_while_alive = true;
+            }
+        }
+    };
+
+    var recorder: Recorder = .{};
+    const cfg = Config{
+        .max_command_output_bytes = 1024,
+        .process_observer_ctx = @ptrCast(&recorder),
+        .on_process_started = Recorder.onStarted,
+        .on_process_exited = Recorder.onExited,
+    };
+
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "exec sleep 30" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .pgid = 0,
+    });
+    const pgid = child.id;
+    defer cleanupChild(&child);
+    if (child.stdout) |out| {
+        out.close(io);
+        child.stdout = null;
+    }
+    child.stdout = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .write_only });
+
+    var output = OutputCollector.init(alloc, cfg);
+    defer output.deinit();
+    const collected = try collectSpawnedProcess(
+        alloc,
+        &child,
+        &output,
+        cfg,
+        null,
+        pgid,
+        .process_group,
+    );
+
+    try std.testing.expectEqual(command_contract.CommandStatus.indeterminate, collected.status);
+    try std.testing.expect(collected.output_incomplete);
+    try std.testing.expectEqual(@as(usize, 1), recorder.started_count);
+    try std.testing.expectEqual(@as(usize, 1), recorder.exited_count);
+    try std.testing.expect(recorder.started_before_exit);
+    try std.testing.expect(!recorder.exited_while_alive);
+
+    // Normal completion keeps the same 1:1 callback order and post-wait guarantee.
+    var normal: Recorder = .{};
+    const normal_result = try executeCommand(.{
+        .max_command_output_bytes = 1024,
+        .process_observer_ctx = @ptrCast(&normal),
+        .on_process_started = Recorder.onStarted,
+        .on_process_exited = Recorder.onExited,
+    }, alloc, "printf ok", "/tmp");
+    defer alloc.free(normal_result.output);
+    try std.testing.expectEqual(@as(usize, 1), normal.started_count);
+    try std.testing.expectEqual(@as(usize, 1), normal.exited_count);
+    try std.testing.expect(normal.started_before_exit);
+    try std.testing.expect(!normal.exited_while_alive);
+
+    // Error unwind from on_accepted_output_chunk still aborts the group before
+    // reporting process exit.
+    const FailingAcceptedChunk = struct {
+        fn onChunk(_: *anyopaque, _: ?types.ToolLifecycleId, _: CommandOutputStream, _: []const u8) !void {
+            return error.TestInjectedFailure;
+        }
+    };
+    var unwind: Recorder = .{};
+    const unwind_cfg = Config{
+        .max_command_output_bytes = 1024,
+        .accepted_output_chunk_ctx = @ptrCast(&unwind),
+        .on_accepted_output_chunk = FailingAcceptedChunk.onChunk,
+        .process_observer_ctx = @ptrCast(&unwind),
+        .on_process_started = Recorder.onStarted,
+        .on_process_exited = Recorder.onExited,
+    };
+    var unwind_child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "printf hello; exec sleep 30" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .pgid = 0,
+    });
+    const unwind_pgid = unwind_child.id;
+    defer cleanupChild(&unwind_child);
+
+    var unwind_output = OutputCollector.init(alloc, unwind_cfg);
+    defer unwind_output.deinit();
+    try std.testing.expectError(
+        error.TestInjectedFailure,
+        collectSpawnedProcess(
+            alloc,
+            &unwind_child,
+            &unwind_output,
+            unwind_cfg,
+            null,
+            unwind_pgid,
+            .process_group,
+        ),
+    );
+    try std.testing.expectEqual(@as(usize, 1), unwind.started_count);
+    try std.testing.expectEqual(@as(usize, 1), unwind.exited_count);
+    try std.testing.expectEqual(true, unwind.started_before_exit);
+    try std.testing.expectEqual(false, unwind.exited_while_alive);
+}
+
+test "processGroupAliveFromProbe settles PermissionDenied only when zero live group members remain" {
+    try std.testing.expectEqual(false, processGroupAliveFromProbe(.not_found, null));
+    try std.testing.expectEqual(false, processGroupAliveFromProbe(.not_found, 1));
+    try std.testing.expectEqual(false, processGroupAliveFromProbe(.permission_denied, 0));
+    try std.testing.expectEqual(true, processGroupAliveFromProbe(.permission_denied, 1));
+    try std.testing.expectEqual(true, processGroupAliveFromProbe(.permission_denied, null));
+    try std.testing.expectEqual(true, processGroupAliveFromProbe(.alive, null));
+    try std.testing.expectEqual(true, processGroupAliveFromProbe(.alive, 0));
+    try std.testing.expectEqual(true, processGroupAliveFromProbe(.other_error, 0));
+}
+
+test "ProcessObserver.abort terminates remaining process group even when waiter is already ready" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    // Keep stderr inherited by the background child so its EOF signals exit.
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 30 >/dev/null & echo $!; exit 0" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .pgid = 0,
+    });
+    const pgid = child.id.?;
+    defer cleanupChild(&child);
+    // Best-effort test cleanup: the process group may already be gone.
+    errdefer _ = std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
+
+    var observer = try ProcessObserver.init(&child);
+    defer observer.deinit();
+    try observer.start();
+
+    const raw_pid = try io_mod.readFileToEnd(alloc, &observer.stdout, 64);
+    defer alloc.free(raw_pid);
+    const trimmed_pid = std.mem.trim(u8, raw_pid, " \t\r\n");
+    const bg_pid = try std.fmt.parseInt(std.posix.pid_t, trimmed_pid, 10);
+    // Best-effort test cleanup: the background child may already have exited.
+    defer _ = std.posix.kill(bg_pid, std.posix.SIG.KILL) catch {};
+
+    try observer.waiter.done.waitTimeout(io, .{ .duration = .{
+        .raw = .fromNanoseconds(5 * std.time.ns_per_s),
+        .clock = .awake,
+    } });
+    try std.testing.expectEqual(true, observer.waiter.isReady());
+    try std.testing.expectEqual(true, remainingProcessGroupAlive(pgid));
+    var pre_fds = [_]std.posix.pollfd{.{
+        .fd = observer.stderr.handle,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&pre_fds, 0));
+
+    observer.abort(pgid);
+
+    const bg_exit_eof_timeout_ms: i64 = 2_000;
+    const eof_deadline_ms = io_mod.milliTimestamp() + bg_exit_eof_timeout_ms;
+    var eof_reached = false;
+    while (true) {
+        const remaining_ms = eof_deadline_ms - io_mod.milliTimestamp();
+        if (remaining_ms <= 0) break;
+        var poll_fds = [_]std.posix.pollfd{.{
+            .fd = observer.stderr.handle,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        if (try std.posix.poll(&poll_fds, @intCast(remaining_ms)) == 0) break;
+        const revents = poll_fds[0].revents;
+        if ((revents & std.posix.POLL.IN) != 0) {
+            var buf: [64]u8 = undefined;
+            if (try std.posix.read(observer.stderr.handle, &buf) == 0) {
+                eof_reached = true;
+                break;
+            }
+            continue;
+        }
+        if ((revents & (std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+            eof_reached = true;
+            break;
+        }
+    }
+    try std.testing.expectEqual(true, eof_reached);
+}
+
+test "refreshForegroundTargetTree prunes exited short-lived children while keeping root" {
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+    var parent = try std.process.spawn(io, .{
+        .argv = &.{
+            "sh",
+            "-c",
+            "i=0; while [ \"$i\" -lt 30 ]; do sh -c 'printf C; exec sleep 30' </dev/null & cpid=$!; read ack; kill \"$cpid\" 2>/dev/null || true; wait \"$cpid\" 2>/dev/null || true; printf D; i=$((i+1)); done",
+        },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer {
+        if (parent.stdin) |in_pipe| {
+            in_pipe.close(io);
+            parent.stdin = null;
+        }
+        _ = parent.kill(io);
+    }
+
+    var own_root = try std.process.spawn(io, .{
+        .argv = &.{ "sh", "-c", "exec sleep 30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer _ = own_root.kill(io);
+
+    var descendants = try process_tree.Tracker.init(std.testing.allocator);
+    defer descendants.deinit();
+
+    var byte: [1]u8 = undefined;
+    for (0..30) |_| {
+        try std.testing.expectEqual(@as(usize, 1), try parent.stdout.?.readStreaming(io, &.{&byte}));
+        try std.testing.expectEqual(@as(u8, 'C'), byte[0]);
+        // Pass a dedicated idle root instead of the test runner PID, which holds
+        // process-wide test helper children (e.g. mcp/io/process.zig's reaper).
+        try refreshForegroundTargetTreeWithAdditionalRoot(&descendants, parent.id.?, own_root.id.?);
+        try std.testing.expect(descendants.processes.items.len >= 1);
+        try parent.stdin.?.writeStreamingAll(io, "\n");
+        try std.testing.expectEqual(@as(usize, 1), try parent.stdout.?.readStreaming(io, &.{&byte}));
+        try std.testing.expectEqual(@as(u8, 'D'), byte[0]);
+    }
+    try refreshForegroundTargetTreeWithAdditionalRoot(&descendants, parent.id.?, own_root.id.?);
+    try std.testing.expect(descendants.root != null);
+    try std.testing.expectEqual(parent.id.?, descendants.root.?.pid);
+    try std.testing.expectEqual(@as(usize, 0), descendants.processes.items.len);
 }

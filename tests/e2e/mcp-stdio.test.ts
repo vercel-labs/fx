@@ -117,6 +117,7 @@ type RootOptions = {
     | "startup_garbage"
     | "exit_after_result"
     | "typed_arguments"
+    | "structured_copy_line"
     | "refused_reply";
   startupTimeoutMs?: number;
   protocolErrorMessage?: string;
@@ -144,7 +145,7 @@ type RootOptions = {
   mrtrRaw?: Array<{ requests: string; state?: string }>;
   /** For mode "mrtr_raw": the first server process exits on its first tools/call; the next one answers the rounds. */
   mrtrCrashFirstCall?: boolean;
-  legacyVersion?: "2025-06-18" | "2025-11-25";
+  legacyVersion?: "2025-03-26" | "2025-06-18" | "2025-11-25";
   legacyDiscoveryVersions?: readonly ["2024-11-05", "2025-06-18", "2025-11-25"];
   legacyDiscoveryMethodNotFound?: boolean;
   legacyDiscoveryInvalidParams?: boolean;
@@ -3535,6 +3536,57 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     );
   }
 
+  // `std.Uri` alone read a bracketed host that is no IPv6 literal as a good URL, and fx sent it to the server as the
+  // answer. A typed answer in a `format: "uri"` field is held to the same rule as an MCP server's URL.
+  for (const row of [
+    { name: "takes a URL", input: "https://example.test/x", refused: false },
+    { name: "takes an IPv6 literal with a port", input: "http://[::1]:8080/x", refused: false },
+    { name: "refuses an empty bracketed host", input: "https://[]/x", refused: true },
+    { name: "refuses a host after an IPv6 literal", input: "http://[::1]evil.test:8080/x", refused: true },
+  ]) {
+    test.skipIf(!tmuxAvailable())(
+      `the TUI ${row.name} in a uri field`,
+      async () => {
+        const root = createRoot(`tui-uri-field-${row.refused ? "refused" : "taken"}`, MODERN_FIXTURE, {
+          mode: "mrtr_input_required",
+          expectedElicitation: "both",
+          compactField: { type: "string", format: "uri" },
+        });
+        const activeGateway = startToolGateway("Uri field answered.");
+        gateway = activeGateway;
+        const stderrPath = join(root.root, "stderr.log");
+        tui = await TmuxSession.create({
+          isolated: true, cwd: root.workspace, width: 110, height: 34,
+          stderrPath, env: fixtureEnv(root, activeGateway),
+        });
+        await tui.waitForComposer(15_000);
+        await tui.sendText("Call the uri MCP fixture.");
+        await tui.waitForText("MCP server fixture requests answer", 20_000);
+        await tui.sendText(row.input);
+        if (row.refused) {
+          // The answer never reaches the review: the form asks to edit it or cancel, and Cancel is the second choice.
+          await tui.waitForText("did not satisfy the requested form constraints", 20_000);
+          await tui.sendKeys("2");
+        } else {
+          await tui.waitForText("Current values:", 20_000);
+          await tui.sendKeys("1");
+        }
+        await tui.waitForText("Uri field answered.", 20_000);
+        const wire = readWire(root.wireLogPath);
+        const calls = wire.filter((entry) => entry.message.method === "tools/call");
+        expect(calls).toHaveLength(2);
+        expect(calls[1]?.message.params?.inputResponses).toEqual({
+          confirm: row.refused ? { action: "cancel" } : { action: "accept", content: { answer: row.input } },
+        });
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+        await tui.kill();
+        tui = null;
+        await expectFixtureProcessesExited(wire);
+      },
+      40_000,
+    );
+  }
+
   for (const surface of ["TUI", "Ask"] as const) {
     test.skipIf(!tmuxAvailable())(
       `${surface} terminal-safes untrusted MCP elicitation display strings`,
@@ -4026,7 +4078,9 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
             expectRawRetry(lines[1], [RAW_KEYS[0]], [RAW_ANSWER.accept("f1")], RAW_STATE);
             return;
           }
-          await session.waitForText(`${surface} raw limit complete.`, 30_000);
+          // The tool row shows the error when the turn ends, which can be after the reply's words show.
+          if (surface === "TUI") await session.waitForReplyAndTurnEnd(`${surface} raw limit complete.`, 30_000);
+          else await session.waitForText(`${surface} raw limit complete.`, 30_000);
           const screen = await session.captureFullScrollback();
           // The longer answer wraps on the screen, so the words are compared with the line breaks taken out.
           expect(screen.replace(/\s+/g, " ").split(limit.answer).length - 1, screen).toBe(1);
@@ -4345,6 +4399,46 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         await expectFixtureProcessesExited(wire);
       },
       50_000,
+    );
+  }
+
+  // A server older than 2025-11-25 has no URL questions, so one in its -32042 error is a mode fx cannot take: the user hears
+  // that, and not the words for a form fx cannot show. The call ends with the -32042 error and the server is sent no answer.
+  for (const legacyVersion of ["2025-03-26", "2025-06-18"] as const) {
+    test.skipIf(!tmuxAvailable())(
+      `interactive fx ask declines a -32042 URL question from a ${legacyVersion} server as input fx can't take here`,
+      async () => {
+        const root = createRoot(`ask-legacy-url-old-${legacyVersion}`, LEGACY_FIXTURE, {
+          mode: "url_required_error",
+          legacyVersion,
+          legacyDiscoveryMethodNotFound: true,
+          elicitationUrl: "https://example.test/authorize",
+          operationTimeoutMs: 5_000,
+        });
+        const activeGateway = startToolGateway(`Legacy ${legacyVersion} URL question checked.`);
+        gateway = activeGateway;
+        const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
+        tui = await TmuxSession.create({
+          isolated: true,
+          cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the legacy URL-required fixture.")}`,
+          cwd: root.workspace,
+          width: 140,
+          height: 36,
+          remainOnExit: true,
+          env: fixtureEnv(root, activeGateway),
+        });
+        const screen = await tui.waitForText(`Legacy ${legacyVersion} URL question checked.`, 25_000);
+        expect(screen).toContain("MCP server 'fixture' asked for input, and fx declined it: it asks for input that fx can't take here.");
+        expect(screen).not.toContain("fx can't show the form");
+        expect(screen).not.toContain("Complete URL");
+        const wire = readWire(root.wireLogPath);
+        expect(wire.filter((entry) => entry.message.method === "tools/call")).toHaveLength(1);
+        expect(toolResultText(activeGateway.requests[2]!.body, "call_mcp")).toContain("MCP protocol error -32042");
+        await tui.kill();
+        tui = null;
+        await expectFixtureProcessesExited(wire);
+      },
+      40_000,
     );
   }
 
@@ -6169,6 +6263,30 @@ describe("fx mcp call", () => {
     expect(saved).toBe("# Page: Overview\n\nwrapped docs\n");
     expect(seen).toContain(`fx mcp call: wrote ${Buffer.byteLength(saved)} bytes of text`);
   }, 90_000);
+
+  // A reply line 4 bytes under the 16 MiB stdout line limit (`src/mcp/io/limits.zig`). fx's envelope
+  // around that result is about 13 bytes longer, which is over the bridge's 16 MiB result cap
+  // (`src/core/tooling/mcp_call_capability.zig`), so fx cuts the result to its text.
+  const structuredCopyLineBytes = 16 * 1024 * 1024 - 4;
+
+  test("a structured result over the bridge's cap saves as the text copy the server sent", async () => {
+    const root = bridgeRoot("bridge-structured-copy", {}, { mode: "structured_copy_line" });
+    const profilePath = join(root.home, ".fx", "mcp.json");
+    const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+    profile.mcp.fixture.environment.FX_MCP_LINE_BYTES = String(structuredCopyLineBytes);
+    writeFileSync(profilePath, JSON.stringify(profile));
+
+    const seen = await runBridgeCommand(root, callTo("copy.json"));
+    expect(seen).toContain("exit=0");
+    const saved = readFileSync(join(root.workspace, "copy.json"), "utf8");
+    // The command gets the server's own text, with its spacing, as before the model's view
+    // dropped text copies, and not the structured copy written out again.
+    expect(saved.slice(0, 12)).toBe(`{ "blob": "q`);
+    const blobBytes = saved.length - `{ "blob": "" }\n`.length;
+    expect(blobBytes).toBeGreaterThan(structuredCopyLineBytes / 2 - 100);
+    expect(saved === `{ "blob": "${"q".repeat(blobBytes)}" }\n`).toBe(true);
+    expect(seen).toContain(`fx mcp call: wrote ${saved.length} bytes of JSON: {blob: string}`);
+  }, 120_000);
 
   test("list, search, and help describe the agent's tools to a command, and call none", async () => {
     const root = bridgeRoot("bridge-lookups");

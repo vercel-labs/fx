@@ -29,13 +29,14 @@ const Op = struct {
     budgeted: bool = false,
     name: []const u8 = "",
     kind: []const u8 = "",
+    updates_refused: bool = false,
 };
 
 /// Budget for budgeted hosts in the lab: one wait (<= 1 s) fits, the second
 /// failure passes it (`Recovery.tla` Budget == 2).
 const lab_budget_ms: u64 = 1_500;
 
-const SendOut = struct { compact: bool, no_fast: bool };
+const SendOut = struct { compact: bool, no_fast: bool, no_effort_updates: bool };
 const StatusOut = struct { kind: []const u8, need: ?[]const u8 };
 
 const PlanOut = struct {
@@ -54,6 +55,7 @@ const StateOut = struct {
     flowing: bool,
     streak: u8,
     streak_kind: ?[]const u8,
+    no_effort_updates: bool,
 };
 
 const DiskOut = struct {
@@ -135,6 +137,7 @@ fn stateOut(state: *const recovery.State) StateOut {
         .flowing = state.flowing,
         .streak = state.streak,
         .streak_kind = if (state.streak_kind) |kind| @tagName(kind) else null,
+        .no_effort_updates = state.no_effort_updates,
     };
 }
 
@@ -164,7 +167,7 @@ fn diskOut(record: recovery.Record) DiskOut {
 fn planOut(plan: recovery.Plan) PlanOut {
     return .{
         .save = plan.save != null,
-        .send = if (plan.send) |send| .{ .compact = send.compact_first, .no_fast = send.no_fast } else null,
+        .send = if (plan.send) |send| .{ .compact = send.compact_first, .no_fast = send.no_fast, .no_effort_updates = send.no_effort_updates } else null,
         .status = if (plan.status) |status| .{
             .kind = @tagName(status.kind),
             .need = if (status.need) |need| @tagName(need) else null,
@@ -206,7 +209,7 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
             result.@"error" = "unknown failure kind";
             return;
         };
-        result.plan = planOut(lab.step(.{ .failed = .{ .kind = kind } }));
+        result.plan = planOut(lab.step(.{ .failed = .{ .kind = kind, .updates_refused = op.updates_refused } }));
     } else if (is(op.op, "wait")) {
         result.plan = planOut(lab.wait());
     } else if (is(op.op, "poll")) {

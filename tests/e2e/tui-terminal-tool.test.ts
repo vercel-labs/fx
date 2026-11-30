@@ -185,7 +185,7 @@ function askEnv(
 
 /** Pids of processes whose command line contains `fragment`. */
 function processesMatching(fragment: string, options: { exact?: boolean } = {}): number[] {
-  const listing = execFileSync("ps", ["-axo", "pid=,command="], { encoding: "utf8" });
+  const listing = execFileSync("ps", ["-ww", "-axo", "pid=,command="], { encoding: "utf8" });
   return listing.split("\n").flatMap((line) => {
     const match = line.trim().match(/^(\d+)\s+(.*)$/);
     if (!match) return [];
@@ -558,12 +558,15 @@ test.skipIf(!tmuxAvailable())(
   async () => {
     const fixture = createFixture("fx-shell-force-stop-");
     const pidPath = join(fixture.workspace, "stubborn.pid");
+    // The redirect creates the file empty before printf writes, so the pid
+    // goes to a temporary file that a rename puts in place whole.
+    const pidTempPath = `${pidPath}.tmp`;
     let sessionId = "";
     const gateway = startFakeGateway([
       fakeGatewayToolCall("shell_stubborn_run", "shell", {
         request: {
           action: "run",
-          command: `trap '' TERM; printf '%s' "$$" > ${JSON.stringify(pidPath)}; while :; do sleep 1; done`,
+          command: `trap '' TERM; printf '%s' "$$" > ${JSON.stringify(pidTempPath)} && mv ${JSON.stringify(pidTempPath)} ${JSON.stringify(pidPath)}; while :; do sleep 1; done`,
           profile: "clean",
           yield_time_ms: 0,
         },
@@ -631,7 +634,7 @@ test.skipIf(!tmuxAvailable())(
       fakeGatewayToolCall("reused_shell_call", "shell", {
         request: {
           action: "run",
-          command: `printf first > ${JSON.stringify(firstMarker)}; sleep 30`,
+          command: `printf first > ${JSON.stringify(`${firstMarker}.tmp`)} && mv ${JSON.stringify(`${firstMarker}.tmp`)} ${JSON.stringify(firstMarker)}; sleep 30`,
           profile: "clean",
           yield_time_ms: 0,
         },
@@ -640,7 +643,7 @@ test.skipIf(!tmuxAvailable())(
       fakeGatewayToolCall("reused_shell_call", "shell", {
         request: {
           action: "run",
-          command: `printf second > ${JSON.stringify(secondMarker)}; sleep 30`,
+          command: `printf second > ${JSON.stringify(`${secondMarker}.tmp`)} && mv ${JSON.stringify(`${secondMarker}.tmp`)} ${JSON.stringify(secondMarker)}; sleep 30`,
           profile: "clean",
           yield_time_ms: 0,
         },
@@ -1464,7 +1467,7 @@ test("TTY stop reaches a background job the terminal started", async () => {
   const gateway = startFakeGateway([
     ttyRun(
       "shell_tty_signal_run",
-      `sleep 43.5 & printf '%s' "$!" > ${JSON.stringify(pidFile)}; printf 'BG_READY\\n'; wait`,
+      `sleep 43.5 & printf '%s' "$!" > ${JSON.stringify(`${pidFile}.tmp`)} && mv ${JSON.stringify(`${pidFile}.tmp`)} ${JSON.stringify(pidFile)}; printf 'BG_READY\\n'; wait`,
       { yield_time_ms: 0 },
     ),
     async (body) => {

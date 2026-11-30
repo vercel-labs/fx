@@ -5,6 +5,7 @@ const skill_contract = @import("../skills/skill_contract.zig");
 const recovery = @import("../recovery/recovery.zig");
 const quiet_notice = @import("../execution/quiet_notice.zig");
 const json_decode = @import("json_decode.zig");
+const tls_roots = @import("tls_roots.zig");
 
 pub const Layout = struct {
     rows: u16,
@@ -514,7 +515,8 @@ pub fn plainErrorText(raw: []const u8, buf: []u8) []const u8 {
         .{ "ConnectionTimedOut", "connection timed out" },
         .{ "ConnectionSetupTimedOut", "connection took too long to open" },
         .{ "TlsInitializationFailed", "couldn't make a secure connection" },
-        .{ "CertificateBundleLoadFailure", "couldn't load trusted certificates" },
+        .{ "CertificateBundleLoadFailure", tls_roots.load_failed_text },
+        .{ "SslCertFileUnusable", tls_roots.unusable_file_text },
         .{ "Timeout", "timed out" },
         .{ "StreamStalled", "stream stalled" },
         .{ "UnknownHostName", "cannot resolve host" },
@@ -1661,6 +1663,16 @@ pub const ModelCallPurpose = enum { turn, compaction };
 /// How a model call ended.
 pub const ModelCallOutcome = enum { completed, failed, cancelled };
 
+/// What fx estimated for one request before the provider answered: its
+/// serialized size, its uncalibrated text tokens, its estimated input tokens,
+/// and the identity of its images (null when it has none).
+pub const RequestEstimate = struct {
+    serialized_bytes: u64,
+    text_tokens: u64,
+    estimated_input_tokens: u64,
+    image_identity: ?[32]u8 = null,
+};
+
 /// One settled model call, shown in Ctrl+O where it happened and never sent
 /// to the model. A turn's records sit at a tool step boundary, as context
 /// notes do: the calls made for step `after_tool_step_count`, which a
@@ -1677,6 +1689,9 @@ pub const ModelCallRecord = struct {
     provider: []const u8,
     model: []const u8,
     served_by: ?[]const u8 = null,
+    /// The model that answered in place of the requested one, when a custom
+    /// connection's reply named a different model. Null otherwise.
+    served_model: ?[]const u8 = null,
     /// The gateway's generation id, or the provider's response id.
     generation_id: ?[]const u8 = null,
     /// The finish reason's name for a completed call.
@@ -1691,6 +1706,10 @@ pub const ModelCallRecord = struct {
     /// its boundary, so a message delivered after it, at the same boundary,
     /// is saved after it.
     after_steering_count: usize = 0,
+    /// The estimate of the turn request this call measured, saved beside its
+    /// usage so a resumed process calibrates its first request the way the
+    /// process that made the call did. Absent in records an older fx wrote.
+    request_estimate: ?RequestEstimate = null,
 };
 
 pub const model_call_text_max_bytes = 256;
@@ -1729,6 +1748,8 @@ pub fn dupeModelCallRecord(alloc: std.mem.Allocator, record: ModelCallRecord) !M
     errdefer alloc.free(copy.model);
     copy.served_by = try dupeOptionalText(alloc, record.served_by);
     errdefer if (copy.served_by) |text| alloc.free(text);
+    copy.served_model = try dupeOptionalText(alloc, record.served_model);
+    errdefer if (copy.served_model) |text| alloc.free(text);
     copy.generation_id = try dupeOptionalText(alloc, record.generation_id);
     errdefer if (copy.generation_id) |text| alloc.free(text);
     copy.finish = try dupeOptionalText(alloc, record.finish);
@@ -1744,7 +1765,7 @@ fn dupeOptionalText(alloc: std.mem.Allocator, text: ?[]const u8) !?[]const u8 {
 pub fn freeModelCallRecordStrings(alloc: std.mem.Allocator, record: ModelCallRecord) void {
     alloc.free(record.provider);
     alloc.free(record.model);
-    inline for (.{ record.served_by, record.generation_id, record.finish, record.failure }) |text| {
+    inline for (.{ record.served_by, record.served_model, record.generation_id, record.finish, record.failure }) |text| {
         if (text) |value| alloc.free(value);
     }
 }
@@ -1875,6 +1896,16 @@ pub const ExecutionMemory = struct {
     toolbox_menu: ?SavedToolboxMenu = null,
     /// What this turn's toolbox change note told the conversation (D103).
     toolbox_noted: ?ToolboxNoted = null,
+    /// The reasoning effort this turn asked for, saved only for a model that
+    /// takes effort changes as messages (`vercel_model_policy.effortUpdates`).
+    /// Every save of the turn carries it. Every request names the session's
+    /// first saved effort as its own (D106).
+    turn_effort: ?ReasoningEffort = null,
+    /// The update this turn sent right before its message, decided once from
+    /// saved data, or null for none. Every later request sends it the same
+    /// way, so the turn's bytes never change (D106). Set only with
+    /// `turn_effort`.
+    effort_update: ?ReasoningEffort = null,
     turn_summary: ?TurnSummary = null,
     /// The turn's settled model calls, in order, for Ctrl+O. Display data:
     /// never part of what the model is sent.
@@ -2232,6 +2263,10 @@ pub const ChatMessage = struct {
     /// provider's compaction block stands for, which only the model that
     /// wrote it can read (`tests/tla/compaction/ProviderCompaction.tla` Wire).
     replay_fallback: ?[]const u8 = null,
+    /// On a turn's first user message, for a model that takes effort changes
+    /// as messages: the update the turn sent, which the Gateway request
+    /// writer prints right before this message (D106).
+    effort_update: ?ReasoningEffort = null,
     /// The user's own answer to a question fx asked, which the security
     /// review and compaction take as the user's words. Set from the call
     /// that ran and its result (`isUserAnswer`), where the result is made and
@@ -2621,6 +2656,10 @@ pub const ModelCompletion = struct {
     /// gateway's routing finalProvider/resolvedProvider). Null when the
     /// provider did not report routing metadata.
     resolved_provider: ?[]const u8 = null,
+    /// Owned name of the model the reply said answered, from a custom
+    /// connection's reply (`config/served_model.zig` `fromReply`). Null when
+    /// the reply named none.
+    served_model: ?[]const u8 = null,
     /// Gateway-applied service tier. Null when the provider did not confirm it.
     service_tier: ?ProviderServiceTier = null,
     /// Gateway generation or resolved-model metadata was malformed or conflicting.
@@ -3189,6 +3228,10 @@ pub const CompactedSummaryHistoryTurn = struct {
     permission_feedback: [][]u8 = &.{},
     /// Legacy completeness marker retained for storage compatibility.
     permission_feedback_complete: bool = true,
+    /// The raw turns right after this summary that its compaction kept: the
+    /// log held them before it. Set when a session is restored from its log,
+    /// and never saved.
+    kept_turns: usize = 0,
 };
 
 pub const HistoryTurn = union(enum) {
@@ -3598,6 +3641,7 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
                 .root_user_messages_complete = entry.root_user_messages_complete,
                 .permission_feedback = permission_feedback,
                 .permission_feedback_complete = entry.permission_feedback_complete,
+                .kept_turns = entry.kept_turns,
             } };
         },
         .assistant => |entry| blk: {
@@ -3778,6 +3822,8 @@ pub fn dupeExecutionMemory(alloc: std.mem.Allocator, memory: ExecutionMemory) !E
         .runtime_context = runtime_context,
         .toolbox_menu = toolbox_menu,
         .toolbox_noted = memory.toolbox_noted,
+        .turn_effort = memory.turn_effort,
+        .effort_update = memory.effort_update,
         .turn_summary = memory.turn_summary,
         .model_calls = model_calls,
         .bridge_calls = bridge_calls,

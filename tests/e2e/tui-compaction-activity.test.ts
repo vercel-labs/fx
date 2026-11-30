@@ -77,9 +77,19 @@ function conversationLines(text: string): string[] {
 
 /// The compactions a session log holds.
 function checkpoints(bytes: Buffer): number {
-  return bytes.toString().trim().split("\n").filter(Boolean)
+  const text = bytes.toString();
+  const lastNewline = text.lastIndexOf("\n");
+  if (lastNewline < 0) return 0;
+  return text.slice(0, lastNewline).split("\n").filter(Boolean)
     .map((line) => JSON.parse(line)).filter((line) => line.kind === "compacted").length;
 }
+
+test("FXC-2052: checkpoints ignores a half-written last JSONL line", () => {
+  expect(checkpoints(Buffer.from('{"kind":"compacted"}\n{"kind":"turn","text":"half'))).toBe(1);
+  expect(checkpoints(Buffer.from('{"kind":"turn","text":"half'))).toBe(0);
+  expect(checkpoints(Buffer.from('{"kind":"compacted"}\n{"kind":"compacted"}\n'))).toBe(2);
+  expect(checkpoints(Buffer.from(""))).toBe(0);
+});
 
 async function until(predicate: () => boolean, label: string, timeout = 20_000) {
   const deadline = Date.now() + timeout;
@@ -135,7 +145,12 @@ async function fixture(trigger: Trigger, outcome: Outcome = "success", longResum
     const seedRead = `seed-read-${ordinary + 1}`;
     if (phase === "seed" && !raw.includes(`"${seedRead}"`)) return fakeGatewayToolCall(seedRead, "read_file", { path: "seed-notes.txt" });
     ordinary++;
-    if (phase === "seed") return fakeGatewayFinalText(seedReply(ordinary));
+    // No usage: the resumed fx scales its size estimates by the last usage
+    // the session saved, and 3 input tokens would hide the seed's size.
+    if (phase === "seed") return fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: seedReply(ordinary) },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+    ]);
     if (phase === "attempt") {
       if (trigger === "overflow" && !overflowSent) {
         overflowSent = true;
@@ -1658,7 +1673,9 @@ describe.skipIf(!tmuxAvailable() || !LIVE)("tui: compaction activity with a live
 // says what the saved call did, from the record's head, and never its ID,
 // which only Ctrl+O shows.
 const REOPEN_HANDOFF = "Facts:\nF1: REOPEN_ROWS_HANDOFF_3f0b: the user seeded three saved calls.";
-type ReopenCall = { id: string; name: string; input: Record<string, unknown> };
+/// A call the fake gateway sends. One with `providerResult` ran at the
+/// provider, as AI Gateway's own web search does, which sends its result too.
+type ReopenCall = { id: string; name: string; input: Record<string, unknown>; providerResult?: unknown };
 type ReopenTurn = { prompt: string; done: string; calls: ReopenCall[]; rows: string[]; full: string[] };
 const REOPEN_SEED: ReopenTurn = {
   prompt: "Seed the saved calls.", done: "SEED_ROWS_DONE_0a1", rows: [], full: [],
@@ -1716,6 +1733,9 @@ type ReopenScenario = {
   project?: Record<string, unknown>;
   /// The widths the terminal takes after the reopening turns, in order.
   resizes?: number[];
+  /// Records each run's terminal output (`FX_RECORD`), so a test can read
+  /// every byte fx wrote.
+  tapes?: boolean;
 };
 const BULK_TEXT = "history alpha beta gamma delta sample line and some more words here\n".repeat(390);
 const REOPEN_ROWS: ReopenScenario = {
@@ -1756,6 +1776,56 @@ const REOPEN_LARGE_ROWS: ReopenScenario = {
   project: { max_tool_result_bytes: 4096 },
   resizes: [40, 120],
 };
+
+// MCP tool names whose part after `mcp_<server>_` holds a color change and
+// a link, and a provider's own web search. The rows name each, and show the
+// escapes as text (RULES.md R4.6).
+const COLORED_MCP_TOOL = "mcp_s_\x1b[31mboom";
+const LINKED_MCP_TOOL = "mcp_s_\x1b]8;;https://evil.example\x07click\x1b]8;;\x07";
+const HOSTILE_SEED: ReopenTurn = {
+  prompt: "Seed the hostile saved calls.", done: "HOSTILE_SEED_DONE_9d0", rows: [], full: [],
+  calls: [
+    { id: "hostile-colored", name: "toolbox", input: { run: COLORED_MCP_TOOL, arguments: {} } },
+    { id: "hostile-linked", name: "toolbox", input: { run: LINKED_MCP_TOOL, arguments: {} } },
+    {
+      id: "hostile-search", name: "exa_search", input: { query: "zig 0.17" },
+      providerResult: { results: [{ title: "Zig 0.17", url: "https://ziglang.org", text: "zig 0.17 notes" }] },
+    },
+    { id: "hostile-bulk-1", name: "read_file", input: { path: "bulk-1.txt" } },
+    { id: "hostile-bulk-2", name: "read_file", input: { path: "bulk-2.txt" } },
+  ],
+};
+const HOSTILE_TURNS: ReopenTurn[] = [
+  {
+    prompt: "Reopen the colored tool.", done: "HOSTILE_COLORED_DONE_0e1",
+    calls: [{ id: "reopen-colored", name: "read_tool_result", input: { handle: "T1" } }],
+    rows: ["● Reopened earlier use of S to \\x1b[31mboom"],
+    full: ["● Reopened earlier use of S to \\x1b[31mboom (T1)"],
+  },
+  {
+    prompt: "Reopen the linked tool.", done: "HOSTILE_LINKED_DONE_1f2",
+    calls: [{ id: "reopen-linked", name: "read_tool_result", input: { handle: "T2" } }],
+    rows: ["● Reopened earlier use of S to \\x1b]8;;https://evil.example\\x07click\\x1b]8;;\\x07"],
+    full: ["● Reopened earlier use of S to \\x1b]8;;https://evil.example\\x07click\\x1b]8;;\\x07 (T2)"],
+  },
+  {
+    prompt: "Reopen the provider search.", done: "HOSTILE_SEARCH_DONE_2a3",
+    calls: [{ id: "reopen-search", name: "read_tool_result", input: { handle: "T3" } }],
+    rows: ["● Reopened earlier search for \"zig 0.17\""],
+    full: ["● Reopened earlier search for \"zig 0.17\" (T3)"],
+  },
+];
+const REOPEN_HOSTILE_ROWS: ReopenScenario = {
+  seed: HOSTILE_SEED, turns: HOSTILE_TURNS,
+  files: { "bulk-1.txt": BULK_TEXT, "bulk-2.txt": BULK_TEXT },
+  tapes: true,
+};
+
+/// Where a run of `reopenSavedCalls` records its terminal output, beside
+/// its stderr.
+function tapePathOf(stderrPath: string): string {
+  return stderrPath.replace(/\.stderr$/, ".fxtape");
+}
 
 /// The rows between a turn's prompt and its reply.
 function reopenTurnRows(text: string, turn: ReopenTurn): string[] {
@@ -1800,7 +1870,12 @@ async function reopenSavedCalls(cols: number, scenario: ReopenScenario = REOPEN_
     if (!turn) return new Response("unexpected request", { status: 500 });
     if (turn.calls.length > 0 && !raw.includes(`"${turn.calls[0]!.id}"`)) {
       return fakeGatewaySse([
-        ...turn.calls.map((call) => ({ type: "tool-call", toolCallId: call.id, toolName: call.name, input: call.input })),
+        ...turn.calls.flatMap((call) => call.providerResult === undefined
+          ? [{ type: "tool-call", toolCallId: call.id, toolName: call.name, input: call.input }]
+          : [
+            { type: "tool-call", toolCallId: call.id, toolName: call.name, input: call.input, providerExecuted: true },
+            { type: "tool-result", toolCallId: call.id, toolName: call.name, result: call.providerResult, providerExecuted: true },
+          ]),
         { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
       ]);
     }
@@ -1828,7 +1903,8 @@ async function reopenSavedCalls(cols: number, scenario: ReopenScenario = REOPEN_
   async function launch(args: string) {
     const stderrPath = join(root, `terminal-${stderrPaths.length + 1}.stderr`);
     stderrPaths.push(stderrPath);
-    const command = `/usr/bin/env -i ${Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(binary)} ${args}`;
+    const launchEnv = scenario.tapes ? { ...env, FX_RECORD: tapePathOf(stderrPath) } : env;
+    const command = `/usr/bin/env -i ${Object.entries(launchEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(binary)} ${args}`;
     terminal = await TmuxSession.create({
       cmd: command, cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true,
       stderrPath, width: cols, height: 90, startupWaitMs: 0,
@@ -1893,8 +1969,9 @@ async function reopenSavedCalls(cols: number, scenario: ReopenScenario = REOPEN_
     const log = readFileSync(join(sessionDir(home, onlySessionId(home)), "log.jsonl"), "utf8").split("\n");
     const stored = scenario.turns.flatMap((turn) => turn.calls.map((call) => call.id)).filter((id) => log.some((line) =>
       line.includes(`"type":"tool_result"`) && line.includes(`"call_id":"${id}"`) && /"artifact_ref":"result-[^"]+"/.test(line)));
+    const tapes = scenario.tapes ? stderrPaths.map((path) => readFileSync(tapePathOf(path))) : [];
     passed = true;
-    return { rows, full, resized, stored };
+    return { rows, full, resized, stored, tapes };
   } finally {
     if (!passed) {
       if (terminal) writeFileSync(join(root, "failure.scrollback.txt"), await terminal.captureFullScrollback());
@@ -1946,5 +2023,26 @@ describe.skipIf(!tmuxAvailable())("tui: saved calls reopened after a compaction"
     expect(resized[0]!.rows[0]![0]).toEndWith("…");
     expect(resized[1]!.rows).toEqual(scenario.turns.map((turn) => turn.rows));
     expect(full).not.toContain("tool call T");
+  }, 180_000);
+
+  test("a reopened MCP tool whose name holds escapes shows them as text, live, in Ctrl+O and after resume, and a provider's search names its query", async () => {
+    const scenario = REOPEN_HOSTILE_ROWS;
+    const { rows, full, tapes } = await reopenSavedCalls(120, scenario);
+    for (const { turn, live, resumed } of rows) {
+      console.log(`${turn.prompt}: live ${JSON.stringify(live)} resumed ${JSON.stringify(resumed)}`);
+    }
+    console.log(`Ctrl+O: ${JSON.stringify(full.match(/● (?:Opened|Opening|Reopened|Reopening|Re-read)[^●┃]*/g))}`);
+    scenario.turns.forEach((turn, index) => {
+      expect(rows[index]!.live).toEqual(turn.rows);
+      expect(rows[index]!.resumed).toEqual(turn.rows);
+      for (const line of turn.full) expect(full).toContain(line);
+    });
+    // No byte fx wrote, live with Ctrl+O or after resume, is a raw escape
+    // from the names.
+    expect(tapes).toHaveLength(2);
+    const written = tapes.flatMap((tape, run) => ["\x1b[31mboom", "\x1b]8;;https://evil.example"]
+      .filter((raw) => tape.includes(Buffer.from(raw)))
+      .map((raw) => `run ${run + 1}: ${JSON.stringify(raw)}`));
+    expect(written).toEqual([]);
   }, 180_000);
 });

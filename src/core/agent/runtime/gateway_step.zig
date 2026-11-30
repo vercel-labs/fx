@@ -68,7 +68,10 @@ pub fn streamModelCompletion(
         .observed = if (observed) |*call| call else null,
     };
     var request = request_value;
-    if (observed != null) request.events = .{ .context = &observed_events, .emit_fn = ObservedEvents.emit };
+    // Every call goes through the wrapper, so the trace knows when its first
+    // output arrived. A bounded call's stream task ends before `stream`
+    // returns, so the wrapper outlives every event.
+    request.events = .{ .context = &observed_events, .emit_fn = ObservedEvents.emit };
     request.admission = .{ .context = &admission, .admit_fn = InvocationAdmission.admit };
     // Only the owned result escapes. HTTP and parser scratch is released after
     // every attempt, including transport failure and cancellation.
@@ -77,7 +80,11 @@ pub fn streamModelCompletion(
     const request_alloc = scratch.allocator();
     var result = provider.stream(request_alloc, request) catch |err| {
         if (observed) |call| call.emit(.{ .model_end = .{ .id = call.id, .error_name = @errorName(err), .cancelled = err == error.Cancelled or request.cancel_flag.load(.seq_cst) } });
-        runtime_telemetry.recordGatewayCallMetric(request.model, started_at_ms, 0, 0, 0, 0, request.trace_ctx.turn_id, request.trace_ctx.step_id, request.trace_ctx.subagent_id, @errorName(err), "");
+        // A call cancelled or timed out after it streamed output keeps when
+        // that output arrived.
+        runtime_telemetry.recordGatewayCallMetricWithDiagnostics(request.model, started_at_ms, 0, 0, 0, 0, request.trace_ctx.turn_id, request.trace_ctx.step_id, request.trace_ctx.subagent_id, @errorName(err), "", .{}, .{
+            .first_output_ms = firstOutputMs(started_at_ms, observed_events.first_output_at_ms),
+        });
         return err;
     };
     defer result.deinit(request_alloc);
@@ -90,7 +97,7 @@ pub fn streamModelCompletion(
         .failed => |value| .{ .id = call.id, .error_name = @tagName(value.kind), .cancelled = request.cancel_flag.load(.seq_cst) },
     } });
 
-    recordProviderResultMetric(request.model, started_at_ms, result, request.trace_ctx, request.credential.secret(), request.provider_options.reasoning);
+    recordProviderResultMetric(request.model, started_at_ms, result, request.trace_ctx, request.credential.secret(), request.provider_options.reasoning, observed_events.first_output_at_ms);
     return switch (result) {
         .completed => |value| if (value.ownership == .borrowed) result else try result.dupe(alloc),
         .failed => |value| if (value.ownership == .borrowed) result else try result.dupe(alloc),
@@ -100,16 +107,23 @@ pub fn streamModelCompletion(
 const ObservedEvents = struct {
     upstream: agent_stream_provider.EventSink,
     observed: ?*observation.ModelCall,
+    /// When the call's first reasoning, text, or tool call arrived.
+    first_output_at_ms: ?i64 = null,
     fn emit(raw: *anyopaque, event: agent_stream_provider.Event) void {
         const self: *@This() = @ptrCast(@alignCast(raw));
-        if (self.observed) |call| switch (event) {
-            .content_delta, .reasoning_delta => |chunk| if (chunk.len > 0) {
-                call.output();
-            },
-            .tool_started => call.output(),
-            .tool_input_delta, .tool_input_progress => {},
-        };
+        if (isOutput(event)) {
+            if (self.first_output_at_ms == null) self.first_output_at_ms = io_mod.milliTimestamp();
+            if (self.observed) |call| call.output();
+        }
         self.upstream.emit(event);
+    }
+
+    fn isOutput(event: agent_stream_provider.Event) bool {
+        return switch (event) {
+            .content_delta, .reasoning_delta => |chunk| chunk.len > 0,
+            .tool_started => true,
+            .tool_input_delta, .tool_input_progress => false,
+        };
     }
 };
 
@@ -121,6 +135,8 @@ fn gatewayCallFacts(completion: types.ModelCompletion, sent_effort: *const ?type
         .generation_id = checkedText(completion.generation_id),
         .served_by = checkedText(completion.resolved_provider),
         .effort = if (sent_effort.*) |*effort| effort.label() else "",
+        .cache_read_tokens = if (completion.usage.cache_read_tokens) |tokens| clampTokenCount(tokens) else null,
+        .cache_write_tokens = if (completion.usage.cache_write_tokens) |tokens| clampTokenCount(tokens) else null,
     };
 }
 
@@ -136,6 +152,7 @@ fn recordProviderResultMetric(
     trace_ctx: TraceContext,
     credential: ?[]const u8,
     sent_effort: ?types.ReasoningEffort,
+    first_output_at_ms: ?i64,
 ) void {
     const completion: types.ModelCompletion = switch (result) {
         .completed => |value| value.completion,
@@ -183,8 +200,103 @@ fn recordProviderResultMetric(
             .provider_stop_reason = completion.finish_reason_raw.slice(),
             .error_message = error_message orelse "",
         },
-        gatewayCallFacts(completion, &sent_effort),
+        facts: {
+            var facts = gatewayCallFacts(completion, &sent_effort);
+            facts.first_output_ms = firstOutputMs(started_at_ms, first_output_at_ms);
+            break :facts facts;
+        },
     );
+}
+
+/// Milliseconds from a call's start to its first output, or null when none
+/// arrived.
+fn firstOutputMs(started_at_ms: i64, first_output_at_ms: ?i64) ?u32 {
+    const at_ms = first_output_at_ms orelse return null;
+    return @intCast(std.math.clamp(at_ms - started_at_ms, 0, std.math.maxInt(u32)));
+}
+
+test "only reasoning, text, or a tool start counts as a call's first output" {
+    const tool: agent_stream_provider.Event = .{ .tool_started = .{ .id = "call_1", .name = "read" } };
+    try std.testing.expect(ObservedEvents.isOutput(tool));
+    try std.testing.expect(ObservedEvents.isOutput(.{ .content_delta = "a" }));
+    try std.testing.expect(ObservedEvents.isOutput(.{ .reasoning_delta = "a" }));
+    try std.testing.expect(!ObservedEvents.isOutput(.{ .content_delta = "" }));
+    try std.testing.expect(!ObservedEvents.isOutput(.{ .reasoning_delta = "" }));
+    try std.testing.expect(!ObservedEvents.isOutput(.{ .tool_input_delta = "{" }));
+    try std.testing.expect(!ObservedEvents.isOutput(.{ .tool_input_progress = .{ .id = "call_1", .arguments = "{" } }));
+}
+
+test "the first output time keeps the first output and passes every event on" {
+    const Upstream = struct {
+        count: usize = 0,
+        fn emit(raw: *anyopaque, _: agent_stream_provider.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.count += 1;
+        }
+    };
+    var upstream: Upstream = .{};
+    var events: ObservedEvents = .{ .upstream = .{ .context = &upstream, .emit_fn = Upstream.emit }, .observed = null };
+    ObservedEvents.emit(&events, .{ .content_delta = "" });
+    ObservedEvents.emit(&events, .{ .tool_input_delta = "{" });
+    try std.testing.expectEqual(@as(?i64, null), events.first_output_at_ms);
+    ObservedEvents.emit(&events, .{ .reasoning_delta = "think" });
+    try std.testing.expect(events.first_output_at_ms != null);
+    // A known value shows whether a later output writes the time again; the
+    // clock alone can read the same millisecond twice.
+    events.first_output_at_ms = 1;
+    ObservedEvents.emit(&events, .{ .content_delta = "text" });
+    ObservedEvents.emit(&events, .{ .tool_started = .{ .id = "call_1", .name = "read" } });
+    try std.testing.expectEqual(@as(?i64, 1), events.first_output_at_ms);
+    try std.testing.expectEqual(@as(usize, 5), upstream.count);
+}
+
+test "a model call's output starts at its first output, once" {
+    const Capture = struct {
+        output_starts: usize = 0,
+        fn emit(raw: *anyopaque, _: usize, event: observation.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (event == .model_output_start) self.output_starts += 1;
+        }
+    };
+    const Upstream = struct {
+        fn emit(_: *anyopaque, _: agent_stream_provider.Event) void {}
+    };
+    var capture: Capture = .{};
+    var observer: observation.Observer = .{ .sink = .{ .context = &capture, .emit_fn = Capture.emit } };
+    const data: agent_stream_provider.RequestData = .{ .model = "fixture", .messages = &.{}, .tool_choice = .none, .provider_options = .{} };
+    var call = observer.beginModel(data, .agent);
+    var upstream: u8 = 0;
+    var events: ObservedEvents = .{ .upstream = .{ .context = &upstream, .emit_fn = Upstream.emit }, .observed = &call };
+    ObservedEvents.emit(&events, .{ .content_delta = "" });
+    ObservedEvents.emit(&events, .{ .reasoning_delta = "" });
+    ObservedEvents.emit(&events, .{ .tool_input_delta = "{" });
+    ObservedEvents.emit(&events, .{ .tool_input_progress = .{ .id = "call_1", .arguments = "{" } });
+    try std.testing.expectEqual(@as(usize, 0), capture.output_starts);
+    ObservedEvents.emit(&events, .{ .content_delta = "text" });
+    try std.testing.expectEqual(@as(usize, 1), capture.output_starts);
+    ObservedEvents.emit(&events, .{ .content_delta = "more" });
+    try std.testing.expectEqual(@as(usize, 1), capture.output_starts);
+}
+
+test "the time to first output is clamped to the trace's range" {
+    try std.testing.expectEqual(@as(?u32, null), firstOutputMs(1_000, null));
+    try std.testing.expectEqual(@as(?u32, 250), firstOutputMs(1_000, 1_250));
+    // A clock that stepped back gives zero, not a wrapped count.
+    try std.testing.expectEqual(@as(?u32, 0), firstOutputMs(1_000, 900));
+    try std.testing.expectEqual(@as(?u32, std.math.maxInt(u32)), firstOutputMs(0, std.math.maxInt(i64)));
+}
+
+test "cache counts reach the trace as reported: zero stays zero, unreported stays out, and huge ones clamp" {
+    const no_effort: ?types.ReasoningEffort = null;
+    const unreported = gatewayCallFacts(.{}, &no_effort);
+    try std.testing.expectEqual(@as(?u32, null), unreported.cache_read_tokens);
+    try std.testing.expectEqual(@as(?u32, null), unreported.cache_write_tokens);
+    const zero = gatewayCallFacts(.{ .usage = .{ .cache_read_tokens = 0, .cache_write_tokens = 0 } }, &no_effort);
+    try std.testing.expectEqual(@as(?u32, 0), zero.cache_read_tokens);
+    try std.testing.expectEqual(@as(?u32, 0), zero.cache_write_tokens);
+    const huge = gatewayCallFacts(.{ .usage = .{ .cache_read_tokens = 1 << 40, .cache_write_tokens = 7 } }, &no_effort);
+    try std.testing.expectEqual(@as(?u32, std.math.maxInt(u32)), huge.cache_read_tokens);
+    try std.testing.expectEqual(@as(?u32, 7), huge.cache_write_tokens);
 }
 
 test "a reply's generation ID and served-by reach the trace only as valid text" {
@@ -199,8 +311,8 @@ test "a reply's generation ID and served-by reach the trace only as valid text" 
         .generation_id = "gen_01JC7P5XQ2M8VZ000000000001",
         .resolved_provider = "bedrock",
     } } };
-    recordProviderResultMetric("test/model", 0, forged, .{}, null, null);
-    recordProviderResultMetric("test/model", 0, valid, .{}, null, null);
+    recordProviderResultMetric("test/model", 0, forged, .{}, null, null, null);
+    recordProviderResultMetric("test/model", 0, valid, .{}, null, null, null);
 
     var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
     const count = diagnostics.snapshotNetworkCalls(&calls);

@@ -70,7 +70,7 @@ Bugs == {"none", "no_closing", "no_clear", "send_before_save",
          "reset_on_resume", "resume_answered", "resume_cancelled",
          "ignore_age", "no_lock", "yield_unclean", "yield_first",
          "yield_unsaved", "cancel_strands", "cancel_keeps_relaunch",
-         "cancel_unsaved"}
+         "cancel_unsaved", "fail_open"}
 
 Procs == {1, 2}
 Reqs  == 1..MaxReq
@@ -98,7 +98,7 @@ Records   == [ph: RecPhases, clean: BOOLEAN, deaths: 0..CrashLoopAfter,
 NoRec == [ph |-> "none", clean |-> FALSE, deaths |-> 0, need |-> "none"]
 
 \* How the newest turn ended. "open" has no end yet.
-TurnEnds == {"open", "done", "cancel", "crash"}
+TurnEnds == {"open", "done", "cancel", "crash", "failed"}
 \* What the turn's other pieces show after its newest finished request:
 \* nothing yet, tool calls or results the model has not seen, or the final
 \* answer.
@@ -407,6 +407,22 @@ NeedFail(p) ==
     /\ faults' = faults + 1
     /\ UNCHANGED <<lock, wall, fate, answered, seen, stranded, up>>
 
+\* A failure no resend can fix, such as a Google account without the plan:
+\* the turn ends at once, with no wait (orchestrator.zig needsUserFailureKind),
+\* and the request is given up. Its turn ends in the log as failed, with the
+\* user's message, and its record goes with it (interruption.zig
+\* persistFailedTurnOnce). Planted defect fail_open: the turn stays open, as
+\* fx before this did, so a later launch reads it as interrupted.
+EndFail(p) ==
+    /\ ps[p].pc = "flight" /\ CanFault
+    /\ turn' = IF Bug = "fail_open" THEN turn
+               ELSE [turn EXCEPT !.st = "failed", !.rec = NoRec]
+    /\ fate' = [fate EXCEPT ![ps[p].req] = "cancel"]
+    /\ ps' = [ps EXCEPT ![p] = Idle(ps[p].req)]
+    /\ faults' = faults + 1
+    /\ seen' = 0
+    /\ UNCHANGED <<lock, wall, answered, stranded, up>>
+
 -----------------------------------------------------------------------------
 (* The world.                                                              *)
 
@@ -539,7 +555,7 @@ Next ==
     \/ \E p \in Procs :
           \/ Launch(p) \/ Prompt(p) \/ UserContinue(p) \/ Enter(p) \/ Esc(p)
           \/ Quit(p) \/ Save(p) \/ LateSave(p) \/ Respond(p) \/ Finish(p)
-          \/ ToolsDone(p) \/ Fail(p) \/ Retry(p) \/ NeedFail(p)
+          \/ ToolsDone(p) \/ Fail(p) \/ Retry(p) \/ NeedFail(p) \/ EndFail(p)
           \/ Kill(p) \/ Close(p) \/ Upgrade(p) \/ Hold(p) \/ Relaunch(p)
           \/ CancelRestart(p) \/ YieldSaveFails(p)
     \/ Day
@@ -567,7 +583,8 @@ CrashLoopAsks == \A p \in Procs : AutoSend(p) => seen < CrashLoopAfter
 \* A request whose final answer was saved is never sent again on its own.
 DoneNeverResent == \A p \in Procs : AutoSend(p) => ~answered[ps[p].req]
 
-\* A request the user cancelled or gave up is never sent again on its own.
+\* A request the user cancelled or gave up, or one that failed for good, is
+\* never sent again on its own.
 CancelNeverResumes == \A p \in Procs : AutoSend(p) => fate[ps[p].req] # "cancel"
 
 \* A request interrupted on an earlier day is sent again only after asking.

@@ -16,6 +16,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const process_group = @import("../shared/process_group.zig");
 const request_recovery = @import("../agent/runtime/request_recovery.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
+const hooks_host = @import("../hooks_host/hooks_host.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const shared_theme = @import("../shared/theme.zig");
 const record_tape = @import("../workspace/record_tape.zig");
@@ -46,10 +47,10 @@ pub const default_permission_mode = config_runtime.default_permission_mode;
 /// Resets terminal modes, clears fx's program status, and ends with a newline
 /// before the next shell prompt.
 const abnormal_exit_restore_prefix = "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[?1049l\x1b[?7h\x1b[4l\x1b[?6l\x1b[0m\x1b[?25h\x1b[?2031l\x1b[?2004l" ++ program_status.clear_sequence;
-const abnormal_exit_restore = abnormal_exit_restore_prefix ++ "\x1b[<u\x1b[>4;0m\n";
+const abnormal_exit_restore = abnormal_exit_restore_prefix ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m\n";
 const tmux_abnormal_exit_restore = abnormal_exit_restore_prefix ++ "\x1b[>4;0m\n";
 const normal_exit_restore_prefix = ui_terminal.theme_notification_disable_sequence ++ "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[4l\x1b[?6l\x1b[?2004l" ++ program_status.clear_sequence;
-const normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[<u\x1b[>4;0m";
+const normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m";
 const tmux_normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[>4;0m";
 const alternate_screen_enter = "\x1b[?1049h";
 const alternate_mouse_tracking_enter = "\x1b[?1000h\x1b[?1006h";
@@ -73,9 +74,11 @@ fn restoreFoundTty(fd: std.posix.fd_t) void {
 }
 
 /// Kills the process groups of fx's runs in flight, restores terminal state,
-/// installs the default disposition, and re-raises. Must remain
-/// async-signal-safe: only `kill(2)`, `tcsetattr(3)`, `write(2)`,
-/// `sigaction(2)`, and `raise(3)`.
+/// stops the hook groups, installs the default disposition, and re-raises.
+/// `closerMain` reaches this too, so the TUI's close path stops hook groups
+/// as well (R3.9). Must remain async-signal-safe: only `kill(2)` (directly
+/// and through `killLiveGroups`), `tcsetattr(3)`, `write(2)`, `sigaction(2)`,
+/// and `raise(3)`.
 fn abnormalExitHandlerWithRestore(comptime restore: []const u8, sig: std.posix.SIG) void {
     // A sign-in helper or git runs in a group of its own, so the terminal's
     // signal never reached it (`tests/tla/process_group/ProcessGroup.tla`
@@ -94,6 +97,7 @@ fn abnormalExitHandlerWithRestore(comptime restore: []const u8, sig: std.posix.S
         .mask = std.posix.sigemptyset(),
         .flags = 0,
     };
+    hooks_host.killLiveGroups();
     std.posix.sigaction(sig, &default_action, null);
     _ = std.c.raise(sig);
 }
@@ -313,14 +317,21 @@ pub const StartupState = struct {
     /// `experimental.sandbox_execution`: run the shell commands that the
     /// sandbox config places in a sandbox.
     sandbox_execution: bool = false,
+    /// Resolved `sandbox_team` slug from the profile; empty when unset or rejected.
+    sandbox_team: []u8 = &.{},
+    /// Resolved `sandbox_project` name from the profile; empty when unset or rejected.
+    sandbox_project: []u8 = &.{},
     notification_attention_required: bool = false,
     notification_max: bool = false,
+    experimental_hooks: bool = false,
     theme_monitor_enabled: bool = false,
     theme: ?[]const u8 = null,
     /// `shortcuts` from the profile, read by the same settings load as the rest.
     personal_shortcuts: shortcut_rules.Map = .{},
+    theme_source: shared_theme.PinnedSource = .{},
 
     pub fn deinit(self: *StartupState, alloc: Allocator) void {
+        self.theme_source.deinit(alloc);
         self.workspace_access.deinit(alloc);
         self.configured_providers.deinit(alloc);
         if (self.workspace_root.len > 0) alloc.free(self.workspace_root);
@@ -328,6 +339,8 @@ pub const StartupState = struct {
         if (self.selected_model.len > 0) alloc.free(self.selected_model);
         if (self.configured_model.len > 0) alloc.free(self.configured_model);
         if (self.review_model.len > 0) alloc.free(self.review_model);
+        if (self.sandbox_team.len > 0) alloc.free(self.sandbox_team);
+        if (self.sandbox_project.len > 0) alloc.free(self.sandbox_project);
         if (self.provider_order.len > 0) {
             for (self.provider_order) |slug| alloc.free(@constCast(slug));
             alloc.free(self.provider_order);
@@ -453,6 +466,13 @@ pub const StartupState = struct {
         self.review_model = &.{};
         return value;
     }
+
+    /// Moves the held custom-theme source (and any mod pin) out.
+    pub fn takeThemeSource(self: *StartupState) shared_theme.PinnedSource {
+        const value = self.theme_source;
+        self.theme_source = .{};
+        return value;
+    }
 };
 
 /// Where `fx status` found the selected model.
@@ -490,6 +510,8 @@ pub const StartupStatus = struct {
     agent_step_limit: usize,
     update_channel: update_target.Channel = .stable,
     config_diagnostics: []config_runtime.ConfigDiagnostic = &.{},
+    /// Resolved `experimental.hooks`; `fx status` and `fx doctor` report the hooks state with it.
+    experimental_hooks: bool = false,
 
     pub fn deinit(self: *StartupStatus, alloc: Allocator) void {
         alloc.free(self.workspace_root);
@@ -746,6 +768,7 @@ pub fn loadStartupStatusWithAuthMode(
         .agent_step_limit = loadAgentStepLimit(default_agent_step_limit, settings.max_agent_steps),
         .update_channel = settings.update_channel orelse .stable,
         .config_diagnostics = detailed.diagnostics,
+        .experimental_hooks = settings.experimental_hooks orelse false,
     };
     auth_status.owned_team = null;
     detailed.diagnostics = &.{};
@@ -1003,8 +1026,11 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.notification_turn_end = sound_on_override orelse settings.notification_turn_end orelse notification_sound.default_enabled;
     state.workspace_capture = settings.experimental_workspace_capture orelse false;
     state.sandbox_execution = settings.experimental_sandbox_execution orelse false;
+    state.sandbox_team = try alloc.dupe(u8, settings.sandbox_team orelse "");
+    state.sandbox_project = try alloc.dupe(u8, settings.sandbox_project orelse "");
     state.notification_attention_required = sound_on_override orelse settings.notification_attention_required orelse notification_sound.default_enabled;
     state.notification_max = max_override orelse settings.notification_max orelse false;
+    state.experimental_hooks = settings.experimental_hooks orelse false;
 }
 
 /// `FX_THEME`, which beats the `theme` setting. An empty value counts as unset.
@@ -1108,7 +1134,7 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !StartupState {
             .custom => |name| {
                 shared_theme.setSource(name, false);
                 const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal);
-                const custom_theme = shared_theme.resolveNamed(cfg.alloc, name, detected.light, .{ .truecolor = truecolor }) catch |err| blk: {
+                const custom_theme = state.theme_source.resolveNamed(cfg.alloc, name, detected.light, .{ .truecolor = truecolor }) catch |err| blk: {
                     debug_trace.logf("theme", "custom_theme_resolve_failed name={s} err={s}", .{ name, @errorName(err) });
                     break :blk null;
                 };
@@ -1157,7 +1183,7 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !StartupState {
     );
     // Enable keyboard/paste protocol modes and disable autowrap for the
     // interactive session. Shutdown restores each mode.
-    try enableInteractiveTerminalModes(cfg.shell, cfg.metrics);
+    try enableInteractiveTerminalModes(cfg.shell, cfg.metrics, true);
     try cfg.shell.initViewportWithReservedRows(cfg.metrics, launch_start_row, effective_startup_min_body_rows);
 
     return state;
@@ -1468,12 +1494,13 @@ pub fn suspendToJobControl(
     shell: *TranscriptRuntime,
     metrics: *Metrics,
     footer_rows: u16,
+    paste_events_enabled: bool,
 ) !void {
     if (!shell_runtime.supports_resize_signal) return;
 
     suspendTerminalForJobControl(terminal, shell, metrics);
     _ = std.c.raise(std.posix.SIG.TSTP);
-    try resumeTerminalAfterJobControl(terminal, shell, metrics, footer_rows);
+    try resumeTerminalAfterJobControl(terminal, shell, metrics, footer_rows, paste_events_enabled);
 }
 
 fn leaveAlternateScreens(terminal: *TerminalState, shell: *TranscriptRuntime, metrics: *Metrics) void {
@@ -1498,21 +1525,22 @@ fn resumeTerminalAfterJobControl(
     shell: *TranscriptRuntime,
     metrics: *Metrics,
     footer_rows: u16,
+    paste_events_enabled: bool,
 ) !void {
     shell.layout = terminal.queryLayout(footer_rows) catch shell.layout;
     try terminal.captureOriginalTermios();
     try terminal.enableRawMode();
-    try enableInteractiveTerminalModes(shell, metrics);
+    try enableInteractiveTerminalModes(shell, metrics, paste_events_enabled);
     debug_trace.logf("app", "event=job_control_resume_redraw dropped=terminal_screen_and_scrollback reason=resumed_after_suspend", .{});
     try shell.requestTerminalReset(metrics);
     shell.render_requests.request(.first_frame);
 }
 
-fn enableInteractiveTerminalModes(shell: *TranscriptRuntime, metrics: *Metrics) !void {
+fn enableInteractiveTerminalModes(shell: *TranscriptRuntime, metrics: *Metrics, paste_events_enabled: bool) !void {
     try writeLifecycleTerminalBytes(
         shell,
         metrics,
-        ui_terminal.interactiveModeEnableSequence(io_mod.getenv("TMUX")),
+        ui_terminal.interactiveModeEnableSequenceWithPasteEvents(io_mod.getenv("TMUX"), paste_events_enabled),
     );
 }
 
@@ -2836,10 +2864,14 @@ test "exit and suspend restoration clear the program status record" {
 test "terminal keyboard stack restore stays paired with enable policy" {
     try std.testing.expect(std.mem.find(u8, normalExitRestoreSequence(null), "\x1b[<u") != null);
     try std.testing.expect(std.mem.find(u8, abnormal_exit_restore, "\x1b[<u") != null);
+    try std.testing.expect(std.mem.find(u8, normalExitRestoreSequence(null), "\x1b[?5522l") != null);
+    try std.testing.expect(std.mem.find(u8, abnormal_exit_restore, "\x1b[?5522l") != null);
 
     const tmux_restore = normalExitRestoreSequence("");
     try std.testing.expect(std.mem.find(u8, tmux_restore, "\x1b[<u") == null);
     try std.testing.expect(std.mem.find(u8, tmux_abnormal_exit_restore, "\x1b[<u") == null);
+    try std.testing.expect(std.mem.find(u8, tmux_restore, "\x1b[?5522l") == null);
+    try std.testing.expect(std.mem.find(u8, tmux_abnormal_exit_restore, "\x1b[?5522l") == null);
     try std.testing.expect(std.mem.find(u8, tmux_restore, "\x1b[?2004l") != null);
     try std.testing.expect(std.mem.find(u8, tmux_restore, "\x1b[>4;0m") != null);
 }

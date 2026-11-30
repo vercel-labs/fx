@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -237,42 +238,212 @@ class BinarySizeCliTests(unittest.TestCase):
                 parse_macho_sections(report)
 
 
-class BinarySizeWorkflowTests(unittest.TestCase):
-    def test_pr_workflow_compares_all_supported_release_safe_targets(self) -> None:
-        self.assertTrue(WORKFLOW_PATH.is_file(), "binary-size workflow is missing")
-        workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+# The indent of each compare job key the tests read.
+JOB_KEY_INDENT = {
+    "name": 4,
+    "runs-on": 4,
+    "os": 8,
+    "arch": 8,
+    "BASE_SHA": 6,
+    "HEAD_SHA": 6,
+    "TARGET": 6,
+    "SECTION_FORMAT": 6,
+    "EXPECTED_FILE": 6,
+}
 
-        self.assertIn("pull_request:", workflow)
+
+def workflow_value(workflow: str, key: str) -> str:
+    """Returns the one value the compare job gives `key`, such as `runs-on`."""
+    indent = " " * JOB_KEY_INDENT[key]
+    values = re.findall(rf"^{indent}{re.escape(key)}: (.+)$", workflow, re.MULTILINE)
+    if len(values) != 1:
+        raise AssertionError(f"{key} appears {len(values)} times in the workflow")
+    return values[0]
+
+
+def evaluate_expression(expression: str, context: dict[str, str]) -> object:
+    """Evaluates the subset of GitHub expression syntax the workflow uses.
+
+    `&&` and `||` return an operand, as Python's `and` and `or` do, so a
+    straight translation keeps their meaning.
+    """
+    python = re.sub(
+        r"\b(?:github|matrix)\.[a-z_]+\b",
+        lambda match: repr(context[match.group(0)]),
+        expression,
+    )
+    python = python.replace("&&", " and ").replace("||", " or ")
+    functions = {"fromJSON": json.loads, "format": lambda template, *args: template.format(*args)}
+    return eval(python, {"__builtins__": {}}, functions)  # noqa: S307 - the workflow text is trusted
+
+
+def expand_template(template: str, context: dict[str, str]) -> str:
+    return re.sub(
+        r"\$\{\{(.+?)\}\}",
+        lambda match: str(evaluate_expression(match.group(1), context)),
+        template,
+    )
+
+
+def size_jobs(workflow: str, event_name: str) -> list[dict[str, str]]:
+    """Expands the compare job's matrix for one event, as GitHub would."""
+    event = {"github.event_name": event_name}
+    os_values = evaluate_expression(workflow_value(workflow, "os").removeprefix("${{").removesuffix("}}"), event)
+    arch_values = workflow_value(workflow, "arch").strip("[]").split(", ")
+    jobs = []
+    for os_value in os_values:
+        for arch in arch_values:
+            context = {**event, "matrix.os": os_value, "matrix.arch": arch}
+            jobs.append(
+                {
+                    key: expand_template(workflow_value(workflow, key), context)
+                    for key in ("name", "runs-on", "TARGET", "SECTION_FORMAT", "EXPECTED_FILE")
+                }
+            )
+    return jobs
+
+
+LINUX_SIZE_JOBS = [
+    {
+        "name": "ReleaseSafe delta (linux-x86_64)",
+        "runs-on": "ubuntu-24.04",
+        "TARGET": "x86_64-linux",
+        "SECTION_FORMAT": "elf",
+        "EXPECTED_FILE": "ELF 64-bit LSB.*x86-64",
+    },
+    {
+        "name": "ReleaseSafe delta (linux-aarch64)",
+        "runs-on": "ubuntu-24.04-arm",
+        "TARGET": "aarch64-linux",
+        "SECTION_FORMAT": "elf",
+        "EXPECTED_FILE": "ELF 64-bit LSB.*ARM aarch64",
+    },
+]
+
+MACOS_SIZE_JOBS = [
+    {
+        "name": "ReleaseSafe delta (macos-x86_64)",
+        "runs-on": "macos-15-intel",
+        "TARGET": "x86_64-macos",
+        "SECTION_FORMAT": "macho",
+        "EXPECTED_FILE": "Mach-O 64-bit executable x86_64",
+    },
+    {
+        "name": "ReleaseSafe delta (macos-aarch64)",
+        "runs-on": "macos-15",
+        "TARGET": "aarch64-macos",
+        "SECTION_FORMAT": "macho",
+        "EXPECTED_FILE": "Mach-O 64-bit executable arm64",
+    },
+]
+
+
+def checkout_fetches_full_history(workflow: str) -> bool:
+    """The compare job checks out every commit, so the base commit is there."""
+    return re.search(r"^          fetch-depth: 0(?:[ \t]+(?:#.*)?)?$", workflow, re.MULTILINE) is not None
+
+
+def reads_contents(workflow: str) -> bool:
+    """The workflow token gets read access to the repository contents."""
+    return re.search(r"^permissions:\n  contents: read(?:[ \t]+(?:#.*)?)?$", workflow, re.MULTILINE) is not None
+
+
+class BinarySizeWorkflowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.assertTrue(WORKFLOW_PATH.is_file(), "binary-size workflow is missing")
+        self.workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+
+    def test_pull_request_measures_only_the_linux_targets(self) -> None:
+        self.assertEqual(LINUX_SIZE_JOBS, size_jobs(self.workflow, "pull_request"))
+
+    def test_push_to_main_measures_every_release_target(self) -> None:
+        self.assertEqual(LINUX_SIZE_JOBS + MACOS_SIZE_JOBS, size_jobs(self.workflow, "push"))
+
+    def test_expected_file_patterns_match_real_file_output(self) -> None:
+        samples = {
+            "x86_64-linux": "fx: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, stripped",
+            "aarch64-linux": "fx: ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, stripped",
+            "x86_64-macos": "fx: Mach-O 64-bit executable x86_64",
+            "aarch64-macos": "fx: Mach-O 64-bit executable arm64",
+        }
+        for job in LINUX_SIZE_JOBS + MACOS_SIZE_JOBS:
+            for target, sample in samples.items():
+                matches = re.search(job["EXPECTED_FILE"], sample) is not None
+                self.assertEqual(target == job["TARGET"], matches, (job["TARGET"], target))
+
+    def test_base_is_the_pull_request_base_or_the_previous_main_commit(self) -> None:
+        self.assertEqual(
+            "${{ github.event.pull_request.base.sha || github.event.before }}",
+            workflow_value(self.workflow, "BASE_SHA"),
+        )
+        self.assertEqual("${{ github.sha }}", workflow_value(self.workflow, "HEAD_SHA"))
+
+    def test_main_saves_its_binary_under_the_key_pull_requests_restore(self) -> None:
+        keys = re.findall(r"^ *key: (.+)$", self.workflow, re.MULTILINE)
+        self.assertEqual(
+            [
+                "binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.head }}-${{ env.HEAD_SHA }}",
+                "binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.base }}-${{ env.BASE_SHA }}",
+            ],
+            keys,
+        )
+        save = self.workflow.index("uses: actions/cache/save@v4")
+        self.assertIn("if: github.event_name == 'push'", self.workflow[save - 200 : save])
+
+    def test_main_saves_from_the_path_pull_requests_restore(self) -> None:
+        # actions/cache folds the path list into the cache version, so a save
+        # and a restore with different paths never meet.
+        cache_steps = re.findall(
+            r"uses: actions/cache/(save|restore)@v4\n\s+(?:id: [\w-]+\n\s+)?with:\n\s+path: (.+)\n",
+            self.workflow,
+        )
+        self.assertEqual(
+            [
+                ("save", "${{ runner.temp }}/fx-binary-size-base-bin"),
+                ("restore", "${{ runner.temp }}/fx-binary-size-base-bin"),
+            ],
+            cache_steps,
+        )
+        keep = self.workflow.index("- name: Keep head binary for later pull requests")
+        save = self.workflow.index("uses: actions/cache/save@v4")
+        self.assertIn('"$RUNNER_TEMP/fx-binary-size-base-bin/fx"', self.workflow[keep:save])
+
+    def test_a_base_that_does_not_build_warns_and_skips_the_comparison(self) -> None:
+        self.assertIn("::warning title=Base commit does not build::", self.workflow)
+        self.assertIn('echo "built=false" >> "$GITHUB_OUTPUT"', self.workflow)
+        self.assertIn(
+            "if: steps.base-cache.outputs.cache-hit == 'true' || steps.base-build.outputs.built == 'true'",
+            self.workflow,
+        )
+        self.assertIn("if: steps.base.outcome == 'success'", self.workflow)
+
+    def test_the_full_history_check_sees_a_commented_out_depth(self) -> None:
+        self.assertFalse(checkout_fetches_full_history(self.workflow.replace("fetch-depth: 0", "# fetch-depth: 0")))
+
+    def test_the_permissions_check_sees_a_commented_out_read_scope(self) -> None:
+        self.assertTrue(reads_contents(self.workflow))
+        self.assertFalse(reads_contents(self.workflow.replace("  contents: read", "  # contents: read")))
+        self.assertFalse(reads_contents(self.workflow.replace("  contents: read", "  contents: write")))
+
+    def test_workflow_builds_measures_and_reports_both_commits(self) -> None:
+        workflow = self.workflow
         self.assertNotIn("pull_request_target", workflow)
-        self.assertIn("contents: read", workflow)
-        self.assertIn("runs-on: ${{ matrix.runner }}", workflow)
-        for name, target, runner in (
-            ("linux-x86_64", "x86_64-linux", "ubuntu-24.04"),
-            ("linux-aarch64", "aarch64-linux", "ubuntu-24.04-arm"),
-            ("macos-x86_64", "x86_64-macos", "macos-15-intel"),
-            ("macos-aarch64", "aarch64-macos", "macos-15"),
-        ):
-            self.assertIn(f"name: {name}", workflow)
-            self.assertIn(f"target: {target}", workflow)
-            self.assertIn(f"runner: {runner}", workflow)
-        self.assertIn("fetch-depth: 0", workflow)
-        self.assertIn("github.event.pull_request.base.sha", workflow)
+        self.assertTrue(reads_contents(workflow))
+        self.assertTrue(checkout_fetches_full_history(workflow))
         self.assertIn('test "$(git rev-parse HEAD)" = "$HEAD_SHA"', workflow)
         self.assertIn(
             'test "$(git -C "$base_worktree" rev-parse HEAD)" = "$BASE_SHA"',
             workflow,
         )
-        self.assertIn("-Dtarget=${{ matrix.target }}", workflow)
-        self.assertIn("-Doptimize=ReleaseSafe", workflow)
-        self.assertGreaterEqual(workflow.count("zig build"), 2)
+        self.assertEqual(2, workflow.count('-Dtarget="$TARGET"'))
+        self.assertEqual(2, workflow.count("-Doptimize=ReleaseSafe"))
         self.assertGreaterEqual(workflow.count("size -m"), 2)
         self.assertGreaterEqual(workflow.count("size -A -d"), 2)
         self.assertIn("python3 -m scripts.binary_size", workflow)
         self.assertIn("$GITHUB_STEP_SUMMARY", workflow)
         self.assertIn("::warning title=Binary size increase::", workflow)
-        self.assertIn("actions/upload-artifact@v4", workflow)
-        self.assertIn("binary-size-evidence-${{ matrix.name }}", workflow)
-        self.assertIn("binary-size-binaries-${{ matrix.name }}", workflow)
+        self.assertIn("binary-size-evidence-${{ env.EVIDENCE_NAME }}", workflow)
+        self.assertIn("binary-size-binaries-${{ env.EVIDENCE_NAME }}", workflow)
 
 
 if __name__ == "__main__":

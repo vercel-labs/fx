@@ -24,12 +24,13 @@ export class Shell {
   panes: { at: number; label: string; pane: string }[] = [];
   gateway: { stop(): void; baseUrl: string; chatUrl: string } | null = null;
   tui: any = null;
-  constructor(readonly f: Fixture) {}
+  /** `script` is what the fake gateway answers the model's requests with, in order: tool calls and a final text. */
+  constructor(readonly f: Fixture, readonly script: unknown[] = []) {}
 
   /** `width` wide enough keeps a printed sign-in address on one line. */
   async start(extra: Record<string, string> = {}, width = 160) {
     const { TmuxSession, startFakeGateway } = await targetHelpers();
-    this.gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    this.gateway = startFakeGateway(this.script as never, { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
     this.tui = await TmuxSession.create({
       cmd: shellQuote(binary), cwd: this.f.workspace, isolated: true, width, height: 40, remainOnExit: true,
       stderrPath: join(this.f.base, "stderr.txt"),
