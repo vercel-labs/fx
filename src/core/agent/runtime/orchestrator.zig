@@ -6,6 +6,9 @@ const skill_runtime = @import("../../skills/skill_runtime.zig");
 const skill_contract = @import("../../skills/skill_contract.zig");
 const skill_invocation = @import("../../skills/skill_invocation.zig");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
+// libfx's kernel loads no skills; its hosts send skills as instructions and host tools.
+const skills_built = !build_options.libfx_kernel;
 const agent_steps = @import("../../config/agent_steps.zig");
 const context_limits = @import("../../config/context_limits.zig");
 const model_capabilities = @import("../../config/model_capabilities.zig");
@@ -6947,18 +6950,23 @@ fn appendPermissionFeedbackAfterToolResult(
     }
 }
 
+/// A model that takes effort changes as messages needs its listed efforts at
+/// every turn, at the default effort too: the request's anchor and the turn's
+/// update are checked against them (D106).
 fn requiresResolvedRequestCapabilities(
     has_images: bool,
     vision_policy_needs_capabilities: bool,
     effort: types.ReasoningEffort,
     fast_mode: bool,
+    takes_effort_updates: bool,
     available: model_capabilities.Capabilities,
 ) bool {
     return has_images or
         available.context_window == null or
         (vision_policy_needs_capabilities and available.image_input_support == .unknown) or
         (!effort.isDefault() and !model_capabilities.reasoningEffortSupported(available, effort)) or
-        (fast_mode and !available.supports_fast_mode);
+        (fast_mode and !available.supports_fast_mode) or
+        (takes_effort_updates and available.reasoning_efforts.len == 0);
 }
 
 test "request capabilities resolve before capacity planning and Vision routing" {
@@ -6967,6 +6975,7 @@ test "request capabilities resolve before capacity planning and Vision routing" 
         true,
         .auto,
         false,
+        false,
         .{},
     ));
     try std.testing.expect(requiresResolvedRequestCapabilities(
@@ -6974,12 +6983,14 @@ test "request capabilities resolve before capacity planning and Vision routing" 
         false,
         .auto,
         false,
+        false,
         .{},
     ));
     try std.testing.expect(!requiresResolvedRequestCapabilities(
         false,
         true,
         .auto,
+        false,
         false,
         .{ .context_window = 128_000, .image_input_support = .non_native },
     ));
@@ -6988,6 +6999,7 @@ test "request capabilities resolve before capacity planning and Vision routing" 
         true,
         .auto,
         false,
+        false,
         .{ .context_window = 128_000, .image_input_support = .native },
     ));
     try std.testing.expect(!requiresResolvedRequestCapabilities(
@@ -6995,8 +7007,30 @@ test "request capabilities resolve before capacity planning and Vision routing" 
         false,
         .auto,
         false,
+        false,
         .{ .context_window = 128_000 },
     ));
+}
+
+/// A model that takes effort updates but still lists no efforts after the
+/// lookup, because the catalog failed or does not list it, gets no anchor and
+/// no update, so its requests leave out what the session saved (R3.8).
+fn traceUnsentEffortState(arena: Allocator, model: []const u8, history: []const types.HistoryTurn) Allocator.Error!void {
+    const state = (try effort_anchor_state.savedState(arena, history)) orelse return;
+    const anchor = if (state.anchor) |*named| named.label() else "none";
+    debug_trace.logf("agent", "effort state left out model={s} anchor={s} saved_updates={d} reason=the model lists no efforts after the capability lookup, so the request names no reasoning and sends no update", .{ model, anchor, state.updates });
+}
+
+test "request capabilities resolve at any effort for a model that takes effort updates but lists no efforts yet (D106)" {
+    const listed = [_]types.ReasoningEffort{ types.ReasoningEffort.literal("low"), types.ReasoningEffort.literal("high") };
+    const known_window: model_capabilities.Capabilities = .{ .context_window = 400_000 };
+    const known_efforts: model_capabilities.Capabilities = .{ .context_window = 400_000, .reasoning_efforts = .fromSlice(&listed) };
+    for ([_]types.ReasoningEffort{ .auto, types.ReasoningEffort.literal("low") }) |effort| {
+        try std.testing.expect(requiresResolvedRequestCapabilities(false, false, effort, false, true, known_window));
+        try std.testing.expect(!requiresResolvedRequestCapabilities(false, false, effort, false, true, known_efforts));
+    }
+    // Another model's default effort needs no efforts, as before.
+    try std.testing.expect(!requiresResolvedRequestCapabilities(false, false, .auto, false, false, known_window));
 }
 
 const PreparedSkills = struct {
@@ -7465,6 +7499,7 @@ fn processQueuedPromptInner(
         vision_fallback_available,
         config.effort,
         config.fast_mode,
+        deps.agent_stream_provider.effortUpdates(job.model),
         request_capabilities,
     )) {
         resolve_capabilities: while (true) {
@@ -7525,11 +7560,11 @@ fn processQueuedPromptInner(
             return;
         }
     }
-    var skill_section = try prepareSkillCatalog(arena, deps, config, request_capabilities.context_window);
-    defer if (skill_section) |*section| section.deinit(arena);
+    var skill_section: ?skill_runtime.BoundedPromptSection = if (skills_built) try prepareSkillCatalog(arena, deps, config, request_capabilities.context_window) else null;
+    defer if (skills_built) if (skill_section) |*section| section.deinit(arena);
     var explicit_section: ?skill_invocation.ExplicitPromptSection = null;
-    defer if (explicit_section) |*section| section.deinit(arena);
-    if (skill_section != null or config.skill_bindings.len > 0) {
+    defer if (skills_built) if (explicit_section) |*section| section.deinit(arena);
+    if (skills_built and (skill_section != null or config.skill_bindings.len > 0)) {
         explicit_section = load_explicit: while (true) {
             const prepared = skill_invocation.buildExplicitPromptSection(arena, config.skill_catalog, job.prompt, config.skill_bindings, config.context_limits, config.cancel_flag) catch |err| {
                 if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
@@ -7652,6 +7687,7 @@ fn processQueuedPromptInner(
     // with the same listed efforts the request writer checks. A recovered
     // turn keeps what its first attempt saved.
     if (deps.agent_stream_provider.effortUpdates(job.model)) {
+        if (request_capabilities.reasoning_efforts.len == 0) try traceUnsentEffortState(arena, job.model, resumed_history);
         const saved = if (job.recovery_checkpoint) |checkpoint| checkpoint.execution else null;
         if (saved != null and saved.?.turn_effort != null) {
             finalization.turn_effort = saved.?.turn_effort;
@@ -9423,6 +9459,7 @@ fn processQueuedPromptLoop(
         }
 
         while (true) {
+            google_sign_in_required = false;
             if (reset_stream_for_next_attempt) {
                 try stream_ctx.beginRecoveryAttempt();
                 reset_stream_for_next_attempt = false;
@@ -10858,6 +10895,7 @@ fn processQueuedPromptLoop(
                             stream_result.deinit(arena);
                             stream_result_set = false;
                             http_failure_notice_shown = false;
+                            google_sign_in_required = false;
                             // The resend uses the credential the sign-in stored.
                             if (kind == .sign_in) credential_reload_pending = true;
                             // A subagent's request continues on the model the
@@ -10886,6 +10924,7 @@ fn processQueuedPromptLoop(
                                 stream_result.deinit(arena);
                                 stream_result_set = false;
                                 http_failure_notice_shown = false;
+                                google_sign_in_required = false;
                                 recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
                                 reset_stream_for_next_attempt = true;
                                 continue;

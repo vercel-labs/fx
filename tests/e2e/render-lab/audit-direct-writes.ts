@@ -93,6 +93,7 @@ const allowlist: AllowRule[] = [
   rule("src/core/workspace/turn_capture.zig", "runGit", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/app/trace_report.zig", "(?:parse|nth|fieldProblem|expectStartsWith|expectEndsWith|expectNotIn)", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/shared/self_exe.zig", "requireInstalledForTest", /debug_print/, "tests", "test diagnostics: the build message runs only in test builds"),
+  rule("src/core/auth/google_oauth.zig", "waitSignInTransition", /debug_print/, "tests", "test diagnostics: a test helper names its timeout, called only from test blocks"),
   rule("src/core/runner/vercel/stream.zig", "(?:checkConnect|expectOpenJobsDone|setupStep)", /debug_print/, "tests", "test diagnostics: a V11 line prints only when a check or setup step fails"),
   rule("src/tools/shell/shell.zig", "traceLineWith", /debug_print/, "tests", "test diagnostics: a test helper that finds a trace line, called only from test blocks"),
   rule("src/core/subagent/tool_host.zig", "(?:waitForRuns|startBlocked|finish|waitInSettleGap|expectEndedWithoutReport)", /debug_print/, "tests", "test diagnostics"),

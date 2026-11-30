@@ -7008,8 +7008,10 @@ pub fn Runtime(comptime App: type) type {
                 );
                 return;
             }
-            agent.session_persistence.degraded_warning_emitted = true;
             try warnNonDurable(app, "session persistence degraded", err);
+            // Marked only once written: the callers drop a failed write, so
+            // marking it first would hide the warning for the rest of the run.
+            agent.session_persistence.degraded_warning_emitted = true;
         }
 
         fn warnNonDurable(
@@ -15460,4 +15462,32 @@ test "eb03: failed restore notice still withdraws accepted inputs" {
     var remaining = try app.agent().session_persistence.v2.?.pendingAcceptedInputs(alloc);
     defer remaining.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), remaining.ids.len);
+}
+
+test "app_session_runtime says again that persistence is degraded when the warning could not be written" {
+    const FakeApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        main_agent: struct {
+            session_persistence: struct { degraded_warning_emitted: bool = false } = .{},
+        } = .{},
+        fail_notice: bool = true,
+        notices: usize = 0,
+
+        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+            if (self.fail_notice) return error.InjectedNoticeFailure;
+            try std.testing.expectEqualStrings("session", notice.topic);
+            try std.testing.expectEqualStrings("session persistence degraded: DiskQuota; continuing non-durably", notice.body);
+            self.notices += 1;
+        }
+    };
+    var app: FakeApp = .{};
+
+    try std.testing.expectError(error.InjectedNoticeFailure, Runtime(FakeApp).warnDegraded(&app, &app.main_agent, error.DiskQuota));
+    try std.testing.expect(!app.main_agent.session_persistence.degraded_warning_emitted);
+
+    app.fail_notice = false;
+    try Runtime(FakeApp).warnDegraded(&app, &app.main_agent, error.DiskQuota);
+    try Runtime(FakeApp).warnDegraded(&app, &app.main_agent, error.DiskQuota);
+    try std.testing.expectEqual(@as(usize, 1), app.notices);
+    try std.testing.expect(app.main_agent.session_persistence.degraded_warning_emitted);
 }

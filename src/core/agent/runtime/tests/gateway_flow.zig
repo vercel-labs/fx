@@ -3472,6 +3472,124 @@ test "a GPT-6 turn keeps the session's first effort on the request, adds an upda
     try expectSavedEffort(&hooks, "low", "low");
 }
 
+/// A GPT-6 session that asked for high, then for low and sent that update.
+fn highThenLowHistory() [2]HistoryTurn {
+    var lowered = turnThatAsked(types.ReasoningEffort.literal("low"));
+    lowered.assistant.execution.effort_update = types.ReasoningEffort.literal("low");
+    return .{ turnThatAsked(types.ReasoningEffort.literal("high")), lowered };
+}
+
+test "a GPT-6 turn at the default effort looks up the efforts the model lists, so it keeps the anchor and the saved update and sends medium (D106)" {
+    const alloc = std.testing.allocator;
+    const model = "openai/gpt-6.1-sol";
+    // What a host that loaded no catalog knows: the context window, no efforts.
+    const available = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 400_000 } }};
+    const resolved = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 400_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) } }};
+    const completions = [_]FakeCompletion{.{ .content = "Done" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &available;
+    hooks.capability_overrides = &resolved;
+    var history = highThenLowHistory();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.effort = .auto;
+    var job = fixture.job();
+    job.model = @constCast(model);
+    job.history = &history;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 1), hooks.capability_queries.items.len);
+    try expectBodyContains(&gateway, 0, "\"reasoning\":\"high\"");
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, gateway.request_bodies.items[0], "reasoningEffortUpdate"));
+    const effort_update_medium = "{\"role\":\"system\",\"content\":\"\",\"providerOptions\":{\"openai\":{\"reasoningEffortUpdate\":\"medium\"}}}";
+    const order = [_][]const u8{ effort_update_low, "earlier answer", effort_update_medium, "user prompt" };
+    try expectBodyContainsInOrder(&gateway, 0, &order);
+    try expectSavedEffort(&hooks, "auto", "medium");
+}
+
+test "a GPT-6 turn whose model still lists no efforts after the lookup traces the saved effort state its request leaves out (D106, R3.8)" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "effort-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "agent");
+
+    const model = "openai/gpt-6.1-sol";
+    // The catalog failed or does not list the model: no efforts either way.
+    const unlisted = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 400_000 } }};
+    const completions = [_]FakeCompletion{.{ .content = "Done" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &unlisted;
+    hooks.capability_overrides = &unlisted;
+    var history = highThenLowHistory();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.effort = .auto;
+    var job = fixture.job();
+    job.model = @constCast(model);
+    job.history = &history;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+    debug_trace.shutdown();
+
+    // The request goes as before: no anchor, no update.
+    try std.testing.expectEqual(@as(usize, 1), hooks.capability_queries.items.len);
+    try expectBodyNotContains(&gateway, 0, "\"reasoning\"");
+    try expectBodyNotContains(&gateway, 0, "reasoningEffortUpdate");
+    try expectSavedEffort(&hooks, "auto", null);
+    const trace = try readTraceFile(alloc, trace_path, 65536);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "effort state left out model=openai/gpt-6.1-sol anchor=high saved_updates=1 reason=") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "effort state left out"));
+}
+
+test "a GPT-6 turn with no saved effort state traces nothing when the model lists no efforts" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "effort-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "agent");
+
+    const model = "openai/gpt-6.1-sol";
+    const unlisted = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 400_000 } }};
+    const completions = [_]FakeCompletion{.{ .content = "Done" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &unlisted;
+    hooks.capability_overrides = &unlisted;
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.effort = .auto;
+    var job = fixture.job();
+    job.model = @constCast(model);
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+    debug_trace.shutdown();
+
+    const trace = try readTraceFile(alloc, trace_path, 65536);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "effort state left out") == null);
+}
+
 /// The 400 the AI Gateway returns when it sends a GPT-6 request on to a
 /// fallback provider that takes no effort update messages, as it did live.
 const effort_update_refusal =
@@ -13313,4 +13431,40 @@ test "google_subscription 401 refreshes once with account id and replays; a seco
         try std.testing.expectEqualStrings("Sign in with Google again: run fx login google.", hooks.http_detail.?);
         try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
     }
+}
+
+test "processQueuedPrompt clears google_sign_in_required across resend retry so subsequent HTTP error keeps its detail" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .status = .unauthorized, .err_body = "{\"error\":{\"message\":\"Invalid token\"}}" },
+        .{ .status = .internal_server_error, .retry_after_seconds = 1, .err_body = "{\"error\":{\"message\":\"Backend exploded\"}}" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.credential_refresh_error = error.GoogleSignInRequired;
+
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    hooks.continue_on_need_user = &continue_flag;
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_retry_budget_ms = 100;
+
+    var job = fixture.job();
+    job.provider = .google;
+    job.model = @constCast("gemini-4-hydrogen");
+    job.api_key = @constCast("ya29.initial");
+    job.credential_source = .google_subscription;
+    job.account_id = @constCast("sub-google-1");
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
+    try std.testing.expectEqual(std.http.Status.internal_server_error, hooks.http_status.?);
+    try std.testing.expect(hooks.http_detail != null);
+    try std.testing.expect(std.mem.find(u8, hooks.http_detail.?, "Backend exploded") != null);
+    try std.testing.expect(std.mem.find(u8, hooks.http_detail.?, "Sign in with Google again") == null);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
 }

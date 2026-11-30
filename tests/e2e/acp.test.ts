@@ -12697,6 +12697,51 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  for (const [name, traceEnv] of [
+    ["FX_TRACE_LOG", (root: string) => ({ FX_TRACE_LOG: join(root, "env-trace.log") })],
+    ["FX_TRACE_STDERR", (_root: string) => ({ FX_TRACE_STDERR: "1" })],
+  ] as const) {
+    test(
+      `--log-file gets the trace when ${name} is set too`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-log-file-wins-");
+        const flagPath = join(root.root, "flag-trace.log");
+        const envPath = join(root.root, "env-trace.log");
+        try {
+          client = await AcpClient.create({
+            args: ["acp", "--log-file", flagPath],
+            env: {
+              AI_GATEWAY_API_KEY: "",
+              VERCEL_OIDC_TOKEN: "",
+              HOME: root.home,
+              FX_TRACE_SCOPES: "acp",
+              ...traceEnv(root.root),
+            },
+          });
+          const deep = `${"[".repeat(600)}${"]".repeat(600)}`;
+          (client as any).proc.stdin!.write(`{"jsonrpc":"2.0","method":"session/cancel","params":${deep}}\n`);
+          client.send({
+            jsonrpc: "2.0",
+            id: 9999,
+            method: "initialize",
+            params: { protocolVersion: 1, clientCapabilities: {} },
+          });
+          const first = await client.readLine() as any;
+          expect(first.id).toBe(9999);
+          // The command-line flag wins over the environment, so the trace goes only to --log-file.
+          expect(existsSync(flagPath)).toBe(true);
+          expect(readFileSync(flagPath, "utf8")).toContain("too-deep notification dropped method=session/cancel");
+          expect(existsSync(envPath)).toBe(false);
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
   test(
     "invalid JSON returns parse error without stderr",
     async () => {

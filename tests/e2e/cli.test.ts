@@ -10774,6 +10774,113 @@ describe.skipIf(process.platform !== "linux")("fx ask on a revoked terminal, Lin
       cleanupIsolatedTestHome(home);
     }
   }, 60_000);
+
+  test("a revoked terminal at a 2025 elicitation ends the ask at once, cancels the tool, and asks nothing more", async () => {
+    const elicitTool = "mcp_elicit2025_ask_twice";
+    const home = realpathSync(createIsolatedTestHome());
+    const dir = join(home, "pty");
+    mkdirSync(dir);
+    const library = join(dir, "stdin-eio-linux.so");
+    const built = Bun.spawnSync(["cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", join(import.meta.dirname, "fixtures", "stdin-eio-linux.c"), "-o", library, "-ldl"]);
+    expect(built.stderr.toString()).toBe("");
+    expect(built.exitCode).toBe(0);
+    const arm = join(dir, "stdin-eio.arm");
+    const record = join(dir, "stdin-eio.record");
+    const trace = join(home, "trace.log");
+    const serverLog = join(home, "elicit-2025.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    writeFileSync(
+      join(home, ".fx", "mcp.json"),
+      JSON.stringify({
+        mcp: {
+          elicit2025: {
+            type: "local",
+            command: [process.execPath, join(import.meta.dirname, "fixtures", "mcp-elicit-2025-stdio.mjs")],
+            enabled: true,
+            environment: {
+              FX_MCP_ELICIT_LOG: serverLog,
+              FX_MCP_ELICIT_SLOW_MS: "30000",
+              FX_STDIN_EIO_ARM: "/nonexistent-fx-mcp-eio",
+              LD_PRELOAD: "",
+            },
+          },
+        },
+      }),
+    );
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("select_mcp", "toolbox", { open: elicitTool }),
+      () => {
+        // The terminal fails from here on, when fx reads the first question's answer.
+        writeFileSync(arm, "");
+        return fakeGatewayToolCall("call_mcp", "toolbox", { run: elicitTool, arguments: {} });
+      },
+      fakeGatewayFinalText("Done.\n"),
+    ]);
+    mkdirSync(join(dir, "holder"));
+    mkdirSync(join(dir, "holder-err"));
+    const holder = await PtySession.launch({ bin: "/bin/sleep", args: ["600"], env: {}, cwd: home, dir: join(dir, "holder") });
+    const holderErr = await PtySession.launch({ bin: "/bin/sleep", args: ["600"], env: {}, cwd: home, dir: join(dir, "holder-err") });
+    try {
+      const ttyPath = readFileSync(join(dir, "holder", "tty"), "utf8").trim();
+      const errTtyPath = readFileSync(join(dir, "holder-err", "tty"), "utf8").trim();
+      const started = Date.now();
+      const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" ask --auto --no-save "Run ask_twice." 0<"$2" 1>"$3" 2>"$3"', "sh", FX_BIN, ttyPath, errTtyPath], {
+        cwd: home,
+        env: fxChildEnv({
+          HOME: home,
+          FX_HOME: join(home, ".fx"),
+          AI_GATEWAY_API_KEY: "mcp-elicit2025-key",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_PERMISSION_MODE: "auto",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_NO_OPEN_BROWSER: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          LD_PRELOAD: library,
+          FX_STDIN_EIO_ARM: arm,
+          FX_STDIN_EIO_RECORD: record,
+          FX_TRACE_LOG: trace,
+          FX_TRACE_SCOPES: "mcp",
+        }),
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        fx.kill("SIGKILL");
+      }, 45_000);
+      try {
+        const exitCode = await fx.exited;
+        const elapsed = Date.now() - started;
+        expect(timedOut).toBe(false);
+        expect(exitCode).toBe(129);
+        // The tool would run for 30 s; fx must not wait for it.
+        expect(elapsed).toBeLessThan(15_000);
+        expect((readFileSync(record, "utf8").match(/readv-eio/g) || []).length).toBe(1);
+        expect((readFileSync(trace, "utf8").match(/MCP question not answered server=elicit2025 err=TerminalHungUp/g) || []).length).toBe(1);
+        // The server learns that the call was cancelled. The cancel can arrive after fx has exited.
+        const deadline = Date.now() + 10_000;
+        while (!(existsSync(serverLog) && readFileSync(serverLog, "utf8").includes("GOT_CANCEL")) && Date.now() < deadline) {
+          await Bun.sleep(50);
+        }
+        const serverLines = existsSync(serverLog) ? readFileSync(serverLog, "utf8") : "";
+        expect(serverLines).toContain("GOT_CANCEL");
+        expect(serverLines).not.toContain("RETURNING_SLOW_RESULT");
+      } finally {
+        clearTimeout(timer);
+      }
+    } finally {
+      await holder.dispose();
+      await holderErr.dispose();
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
 });
 
 describe.skipIf(process.platform !== "linux")("fx mcp call on a revoked terminal, Linux", () => {

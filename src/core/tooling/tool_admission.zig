@@ -1,6 +1,8 @@
 const std = @import("std");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
+const builtin_tools_built = build_options.builtin_tools;
 const host_target = @import("../hosts/target.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const vision_contracts = @import("../agent/runtime/vision_contracts.zig");
@@ -190,6 +192,7 @@ pub fn callUsesCommandAuthority(
     arena: Allocator,
     call: ToolCall,
 ) !bool {
+    if (!builtin_tools_built) return false;
     const tool = registry.lookup(call.name) orelse return false;
     if (tool.executor_kind == .run_command) return true;
     const expected_action = tool.captured_command_action orelse return false;
@@ -560,6 +563,7 @@ fn preflightPreparedFileMutation(
     request: FileMutationPreflightRequest,
 ) !FileMutationPreflight {
     defer prepared.deinit(arena);
+    if (!builtin_tools_built) return .{ .tool_failure = "file mutation preflight is unavailable for host tools" };
 
     const expected_kind: file_mutation_contract.Kind =
         if (std.mem.eql(u8, call.name, "write_file"))
@@ -884,7 +888,7 @@ fn reviewRequestForCall(
                 .deletions = prepared.review.deletions,
                 .review = prepared.review,
             } };
-        } else if (try isRunCommandCall(input, arena, call)) blk: {
+        } else if (builtin_tools_built and try isRunCommandCall(input, arena, call)) blk: {
             const command = try runCommandContext(input, arena, call);
             break :blk .{ .command = .{
                 .command = command.command,
@@ -893,7 +897,7 @@ fn reviewRequestForCall(
                 .target_os = command.target_os,
                 .environment = command.environment,
             } };
-        } else if (try isShellInputCall(input, arena, call)) blk: {
+        } else if (builtin_tools_built and try isShellInputCall(input, arena, call)) blk: {
             break :blk .{ .shell_input = .{
                 .arguments_json = call.arguments_json,
                 .receiver = try shellInputReceiver(input, arena, call),
@@ -977,7 +981,7 @@ fn provenBindingsForAction(
     action: permission_auto_classifier.Action,
 ) !permission_auto_classifier.ProvenBindings {
     const command = switch (action) {
-        .command => |value| value,
+        .command => |value| if (builtin_tools_built) value else return .{},
         .file_mutation, .tool, .shell_input => return .{},
     };
     const expected = try directGitPushBranch(arena, command.command) orelse
@@ -1275,11 +1279,11 @@ fn automaticReviewOutcome(
         targets,
         is_dynamic_tool,
         file_authorization,
-    ) catch |err| switch (err) {
+    ) catch |err| {
         // Input cannot reach a session that has ended, so nothing would run
-        // and there is nothing to review.
-        error.ShellInputSessionEnded => return .{ .tool_failure = try shellInputSessionEndedText(arena, call) },
-        else => return err,
+        // and there is nothing to review. Only fx's own shell input tool ends that way.
+        if (builtin_tools_built and err == error.ShellInputSessionEnded) return .{ .tool_failure = try shellInputSessionEndedText(arena, call) };
+        return err;
     };
     var attempt_log: permission_auto_classifier.AttemptLog = .{};
     request.attempt_log = &attempt_log;
@@ -1375,7 +1379,7 @@ fn resolveOrdinaryPermissionOutcome(
     is_dynamic_tool: bool,
     permission_mode: PermissionMode,
 ) !command_admission.PermissionOutcome {
-    const command_call = try isRunCommandCall(input, arena, call);
+    const command_call = if (builtin_tools_built) try isRunCommandCall(input, arena, call) else false;
     if (command_call) {
         const default_outcome = defaultRunCommandPermissionOutcome(
             input,
@@ -1637,6 +1641,8 @@ fn requestPermissionOutcomeResolved(
         (input.tool_registry.lookup(call.name) == null or
             input.tool_registry.lookup(call.name).?.executor_kind != .host))
     {
+        // libfx builds leave fx's file edits out, so the call fails as an unregistered one does.
+        if (!builtin_tools_built) return .{ .tool_failure = "file mutation tool is not registered" };
         return requestFileMutationPermissionOutcome(
             input,
             arena,
@@ -1646,7 +1652,7 @@ fn requestPermissionOutcomeResolved(
         );
     }
     const is_mcp_tool = isAvailableDynamicTool(input, call.name);
-    const command_call = try isRunCommandCall(input, arena, call);
+    const command_call = if (builtin_tools_built) try isRunCommandCall(input, arena, call) else false;
     // A refusal comes before any permission step, so nothing is asked and nothing runs.
     if (command_call) {
         if (try commandCallRefusal(input, arena, call)) |text| return .{ .tool_failure = text };
@@ -1698,7 +1704,7 @@ fn requestPermissionOutcomeResolved(
     }
     // Detect startup-file edits before matching remembered shell approvals,
     // so a refresh asks again instead of reusing an approval from before it.
-    const shell_grant_call = std.mem.eql(u8, permissions.permissionNameForTool(permission_name), "bash");
+    const shell_grant_call = builtin_tools_built and std.mem.eql(u8, permissions.permissionNameForTool(permission_name), "bash");
     if (shell_grant_call) shell_snapshot.processOwner().checkStartupFiles();
     // A reload changes what the command means, so earlier approvals do not
     // cover it.
@@ -1793,7 +1799,7 @@ fn requestPermissionOutcomeResolved(
             vision_path_authority,
         );
     }
-    if (input.host_sandbox_default == .allow_sandboxed and
+    if (builtin_tools_built and input.host_sandbox_default == .allow_sandboxed and
         try isRunCommandCall(input, arena, call))
     {
         return shellPermissionOutcome(
@@ -1824,7 +1830,7 @@ fn requestPermissionOutcomeResolved(
     if (input.permission_prompter == null) {
         _ = noninteractivePermissionRequired(
             call,
-            if (try isRunCommandCall(input, arena, call))
+            if (builtin_tools_built and try isRunCommandCall(input, arena, call))
                 "command_requires_approval"
             else
                 "tool_requires_approval",
@@ -2524,7 +2530,7 @@ fn permissionOutcomeForDecision(
     source: command_admission.ShellAuthorizationSource,
 ) !command_admission.PermissionOutcome {
     if (decision.isDenied()) return .{ .decision = decision };
-    if (!try isRunCommandCall(input, arena, call)) {
+    if (!builtin_tools_built or !try isRunCommandCall(input, arena, call)) {
         return ordinaryPermissionOutcome(decision);
     }
     const command_ctx = runCommandContext(input, arena, call) catch {
@@ -2658,7 +2664,7 @@ fn promptPermissionOutcome(
     // and the answer's provenance both keep it, so a refresh while the question
     // is open makes the next call ask again.
     const shell_epoch = shell_snapshot.processOwner().approvalEpoch();
-    const grant_offer = if (try isRunCommandCall(input, arena, call))
+    const grant_offer = if (builtin_tools_built and try isRunCommandCall(input, arena, call))
         try exactApprovalLocalGrants(input, arena, call, &.{}, .ordinary, .{ .kind = .none, .shell_epoch = shell_epoch })
     else
         null;
@@ -2792,7 +2798,7 @@ pub fn runCommandContext(
     arena: Allocator,
     call: ToolCall,
 ) !command_admission.CommandContext {
-    if (!try isRunCommandCall(input, arena, call)) return error.NotRunCommand;
+    if (!builtin_tools_built or !try isRunCommandCall(input, arena, call)) return error.NotRunCommand;
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
     const command = try tool_args.requiredStringArg(args, "command");
     const execution_mode: command_admission.CommandExecutionMode =
@@ -3124,7 +3130,7 @@ pub fn permissionStateKeyForCall(
     if (file_mutation_contract.isToolName(call.name)) {
         return error.PreparedFileMutationRequired;
     }
-    if (try isRunCommandCall(input, arena, call)) {
+    if (builtin_tools_built and try isRunCommandCall(input, arena, call)) {
         const command = try runCommandContext(input, arena, call);
         const command_identity = try commandStateIdentity(arena, command);
         return session_permission_state.commandKeyV2(
@@ -3320,7 +3326,7 @@ fn interactivePermissionRequest(
     call: ToolCall,
     label_override: ?[]const u8,
 ) !permission_request.PermissionRequest {
-    if (try isRunCommandCall(input, arena, call)) {
+    if (builtin_tools_built and try isRunCommandCall(input, arena, call)) {
         const context = try runCommandContext(input, arena, call);
         if (label_override) |label| {
             return .{
@@ -3523,7 +3529,7 @@ fn permissionTargetsForCall(input: Input, arena: Allocator, call: ToolCall) !per
         return .{ .items = items };
     }
     const tool = registeredTool(input, call.name) orelse return error.UnsupportedTool;
-    if (try isRunCommandCall(input, arena, call)) {
+    if (builtin_tools_built and try isRunCommandCall(input, arena, call)) {
         const items = try arena.alloc(permissions.PermissionCallTarget, 1);
         errdefer arena.free(items);
         items[0] = .{
@@ -3583,7 +3589,7 @@ pub fn permissionTargetForCall(input: Input, arena: Allocator, call: ToolCall) !
     if (isAvailableDynamicTool(input, call.name)) return arena.dupe(u8, call.name);
     if (registeredWebSearchTarget(input, call.name)) |target_name| return arena.dupe(u8, target_name);
     const tool = registeredTool(input, call.name) orelse return error.UnsupportedTool;
-    if (try isRunCommandCall(input, arena, call)) {
+    if (builtin_tools_built and try isRunCommandCall(input, arena, call)) {
         return commandPermissionTarget(input, arena, call);
     }
     // A host tool that reuses a reserved file-mutation name has no typed

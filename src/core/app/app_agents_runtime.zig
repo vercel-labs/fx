@@ -478,10 +478,27 @@ fn parentMayResend(need: @FieldType(types.RouteRecoveryStatus, "need")) bool {
 const message_dropped_for_restart_notice = "a message from {s} came while fx waits to restart and was not delivered";
 
 test "the notice for a message dropped while fx waits to restart never says fx restarts" {
-    var buf: [128]u8 = undefined;
-    const text = try std.mem.print(&buf, message_dropped_for_restart_notice, .{"app"});
-    try std.testing.expectEqualStrings("a message from app came while fx waits to restart and was not delivered", text);
-    try std.testing.expect(std.mem.find(u8, text, "restarts without") == null);
+    const NoticeApp = struct {
+        alloc: std.mem.Allocator,
+        topic: std.ArrayList(u8) = .empty,
+        body: std.ArrayList(u8) = .empty,
+        count: usize = 0,
+
+        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+            self.count += 1;
+            try self.topic.appendSlice(self.alloc, notice.topic);
+            try self.body.appendSlice(self.alloc, notice.body);
+        }
+    };
+    var app = NoticeApp{ .alloc = std.testing.allocator };
+    defer app.topic.deinit(std.testing.allocator);
+    defer app.body.deinit(std.testing.allocator);
+
+    try Runtime(NoticeApp).noteMessageDroppedForRestart(&app, "app", 12);
+    try std.testing.expectEqual(@as(usize, 1), app.count);
+    try std.testing.expectEqualStrings("update", app.topic.items);
+    try std.testing.expectEqualStrings("a message from app came while fx waits to restart and was not delivered", app.body.items);
+    try std.testing.expect(std.mem.find(u8, app.body.items, "restarts without") == null);
 }
 
 test "a subagent's parent may send again only a refused or a day-old request" {
