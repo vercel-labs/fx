@@ -15,6 +15,7 @@ import { createConfiguredProviderFixture as configuredProvider } from "./fixture
 import {
   fakeGatewayFinalText,
   heldFakeGatewayFinalText,
+  lastComposerLine,
   startDynamicFakeGateway,
   TmuxSession,
   tmuxAvailable,
@@ -68,6 +69,7 @@ afterEach(async () => {
 /// the catalog has been served, so `/effort` sees the levels.
 async function launch(options: {
   model?: string;
+  catalog?: typeof catalog;
   width?: number;
   height?: number;
   respond?: (body: string) => Response | Promise<Response>;
@@ -87,7 +89,7 @@ async function launch(options: {
   const gateway = startDynamicFakeGateway(options.respond ?? (() => fakeGatewayFinalText("ANSWER")), {
     models: () => {
       catalogServed += 1;
-      return catalog;
+      return options.catalog ?? catalog;
     },
   });
   const tape = join(root, "session.fxtape");
@@ -349,6 +351,40 @@ test.skipIf(!tmuxAvailable())("/effort <level> applies the level directly, and t
   expect(menuViews(current, "direct")).toEqual([]);
 }, TIMEOUT);
 
+test.skipIf(!tmuxAvailable())("/effort on GPT-6 keeps the session's first effort and sends the change as an update before the next message", async () => {
+  // GPT-6 drops its whole prompt cache when the request's own effort changes
+  // (D106).
+  const gpt6 = "openai/gpt-6.1-sol";
+  const current = await launch({ model: gpt6, catalog: [{ ...catalog[0]!, id: gpt6 }, catalog[1]!] });
+  const { session, gateway } = current;
+  await session.sendText("/effort low");
+  await session.waitForText(`Reasoning effort set to low for ${gpt6}`, 5_000);
+  await session.sendText("first question");
+  await session.waitForReplyAndTurnEnd("ANSWER", 10_000);
+  await session.waitForComposer(10_000);
+
+  await session.sendText("/effort high");
+  await session.waitForText(`Reasoning effort set to high for ${gpt6}`, 5_000);
+  await session.sendText("second question");
+  await session.waitForPane(() => gateway.requests.some((request) => request.body.includes("second question")), 10_000);
+  await session.waitForComposer(10_000);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+
+  const turn = (prompt: string) => gateway.requests
+    .filter((request) => request.body.includes(prompt))
+    .map((request) => JSON.parse(request.body) as { prompt: unknown[]; reasoning?: string })[0]!;
+  const first = turn("first question"), second = turn("second question");
+  expect(first.reasoning).toBe("low");
+  expect(second.reasoning).toBe("low");
+  expect(second.prompt.slice(0, first.prompt.length)).toEqual(first.prompt);
+  const update = { role: "system", content: "", providerOptions: { openai: { reasoningEffortUpdate: "high" } } };
+  const at = second.prompt.findIndex((message) => JSON.stringify(message).includes("reasoningEffortUpdate"));
+  expect(second.prompt[at]).toEqual(update);
+  expect(JSON.stringify(second.prompt[at + 1])).toContain("second question");
+  expect(second.prompt.filter((message) => JSON.stringify(message).includes("reasoningEffortUpdate"))).toHaveLength(1);
+}, TIMEOUT);
+
 test.skipIf(!tmuxAvailable())("typing over the open /effort menu filters its levels, as typing over the /model menu filters its models", async () => {
   const current = await launch();
   const { session, gateway } = current;
@@ -498,7 +534,8 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   await session.sendLiteral("h");
   await session.waitForPane((pane) => pane.includes("Effort 2") && /^┃ h$/m.test(pane), 5_000);
   release();
-  await session.waitForPane((pane) => /^┃ first question$/m.test(pane) && !pane.includes("Effort "), 20_000);
+  const restored = await session.waitForPane((pane) => lastComposerLine(pane) === "┃ first question" && !pane.includes("Effort "), 20_000);
+  expect(lastComposerLine(restored)).toBe("┃ first question");
   expect(attempts).toBe(2);
   expect(savedEffort(current)).toBeUndefined();
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
@@ -531,7 +568,8 @@ test.skipIf(!tmuxAvailable())("switching models from the out-of-credits card clo
   await session.sendKeys("Enter");
   await session.waitForPane((pane) => /^┃ \/model *$/m.test(pane) && !pane.includes("Effort "), 5_000);
   await session.sendKeys("Escape");
-  await session.waitForPane((pane) => /^┃ first question$/m.test(pane), 5_000);
+  const restored = await session.waitForPane((pane) => lastComposerLine(pane) === "┃ first question", 5_000);
+  expect(lastComposerLine(restored)).toBe("┃ first question");
   expect(savedEffort(current)).toBeUndefined();
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await session.sendKeys("C-u");
@@ -1065,7 +1103,38 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   await session.sendLiteral("pla");
   await session.waitForPane((pane) => pane.includes("Models 1") && /^┃ pla$/m.test(pane), 5_000);
   release();
-  await session.waitForPane((pane) => /^┃ first question$/m.test(pane) && !pane.includes("Models "), 20_000);
+  const restored = await session.waitForPane((pane) => lastComposerLine(pane) === "┃ first question" && !pane.includes("Models "), 20_000);
+  expect(lastComposerLine(restored)).toBe("┃ first question");
+  expect(attempts).toBe(2);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await session.sendKeys("C-u");
+  await quit(current);
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("B1881 E1: a failed prompt that fx gives back closes the open agents menu and stays in the composer", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let attempts = 0;
+  const current = await launch({
+    args: "--instances 2",
+    respond: (body) => {
+      if (!body.includes("first question")) return fakeGatewayFinalText("ANSWER");
+      attempts += 1;
+      // A dropped stream, which fx resends, then a reply no retry can fix.
+      if (attempts === 1) return held.then(() => new Response("", { headers: { "content-type": "text/event-stream" } }));
+      return new Response(`data: ${"[".repeat(300)}${"]".repeat(300)}\n\n`, { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  const { session } = current;
+  await session.sendText("first question");
+  await session.waitForText("Thinking", 10_000);
+  await session.sendHexBytes(["18"]);
+  await session.waitForText("Agents 2", 5_000);
+  await session.sendLiteral("pro");
+  await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ pro$/m.test(pane), 5_000);
+  release();
+  const restored = await session.waitForPane((pane) => lastComposerLine(pane) === "┃ first question" && !pane.includes("Agents "), 20_000);
+  expect(lastComposerLine(restored)).toBe("┃ first question");
   expect(attempts).toBe(2);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await session.sendKeys("C-u");
@@ -1091,7 +1160,8 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   await session.sendText("/help");
   await session.waitForPane((pane) => pane.includes("Commands ") && /^┃ *$/m.test(pane), 5_000);
   release();
-  await session.waitForPane((pane) => /^┃ first question$/m.test(pane) && !pane.includes("Commands "), 20_000);
+  const restored = await session.waitForPane((pane) => lastComposerLine(pane) === "┃ first question" && !pane.includes("Commands "), 20_000);
+  expect(lastComposerLine(restored)).toBe("┃ first question");
   expect(attempts).toBe(2);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await session.sendKeys("C-u");
@@ -1161,7 +1231,8 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   await session.sendText("/agents");
   await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
   release();
-  await session.waitForPane((pane) => /^┃ first question$/m.test(pane) && !pane.includes("Agents "), 20_000);
+  const restored = await session.waitForPane((pane) => lastComposerLine(pane) === "┃ first question" && !pane.includes("Agents "), 20_000);
+  expect(lastComposerLine(restored)).toBe("┃ first question");
   expect(attempts).toBe(2);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await session.sendKeys("C-u");
@@ -1313,4 +1384,139 @@ test.skipIf(!tmuxAvailable())("Ctrl+D on an empty query closes each menu that bo
   for (const { menu } of COMPOSER_MENUS) {
     expect(trace).toContain(`menu closed and its query cleared reason=ctrl_d menu=${menu} query_bytes=0`);
   }
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("Right on /provider codex opens no picker under /effort, /help, and the Ctrl+X agent list", async () => {
+  {
+    const current = await launch();
+    const { session } = current;
+    for (const { open, shown } of [
+      { open: "/effort", shown: (pane: string) => pane.includes("↑↓ navigate") },
+      { open: "/help", shown: (pane: string) => pane.includes("Commands ") },
+    ]) {
+      await session.sendText(open);
+      await session.waitForPane(shown, 5_000);
+      await session.sendLiteral("/provider codex");
+      await session.waitForPane((pane) => shown(pane) && /^┃ \/provider codex$/m.test(pane), 5_000);
+      await session.sendKeys("Right");
+      await session.sendLiteral("!");
+      const kept = await session.waitForPane(
+        (pane) => shown(pane) && /^┃ \/provider codex!$/m.test(pane),
+        5_000,
+      );
+      expect(kept).not.toContain("Switched");
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !shown(pane) && /^┃ *$/m.test(pane), 5_000);
+    }
+    expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+    await quit(current);
+  }
+  {
+    const current = await launch({ args: "--instances 2" });
+    const { session } = current;
+    await session.sendHexBytes(["18"]);
+    await session.waitForText("Agents 2", 5_000);
+    await session.sendLiteral("/provider codex");
+    await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ \/provider codex$/m.test(pane), 5_000);
+    await session.sendKeys("Right");
+    await session.sendLiteral("!");
+    const kept = await session.waitForPane(
+      (pane) => pane.includes("Agents ") && /^┃ \/provider codex!$/m.test(pane),
+      5_000,
+    );
+    expect(kept).not.toContain("Switched");
+    await session.sendKeys("Escape");
+    await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
+    await session.sendKeys("Escape");
+    await session.waitForPane((pane) => !pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
+    expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+    await quit(current);
+  }
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("/mcp filter stays literal on inline slash text, Tab, and @file queries", async () => {
+  const current = await launch({
+    prepare: (workspace) => {
+      prepareComposerMenus(workspace);
+      writeFileSync(join(workspace, "mcp-filter-note.txt"), "hello\n");
+    },
+  });
+  const { session } = current;
+  const composerLine = (pane: string) => pane.split("\n").find((line) => line.startsWith("┃")) ?? "";
+  await session.sendText("/mcp");
+  await session.waitForPane((pane) => pane.includes("MCP servers"), 10_000);
+  await session.sendLiteral("explain /he");
+  const typed = await session.waitForPane(
+    (pane) => pane.includes("MCP servers") && /^┃ explain \/he$/m.test(pane),
+    5_000,
+  );
+  expect(composerLine(typed)).toBe("┃ explain /he");
+
+  await session.sendKeys("Tab");
+  await session.sendLiteral("!");
+  const afterExplainTab = await session.waitForPane(
+    (pane) => pane.includes("MCP servers") && /^┃ explain \/he!$/m.test(pane),
+    5_000,
+  );
+  expect(composerLine(afterExplainTab)).toBe("┃ explain /he!");
+
+  await session.sendKeys("C-u");
+  await session.waitForPane((pane) => pane.includes("MCP servers") && /^┃ *$/m.test(pane), 5_000);
+  await session.sendLiteral("/he");
+  await session.waitForPane((pane) => pane.includes("MCP servers") && /^┃ \/he$/m.test(pane), 5_000);
+  await session.sendKeys("Tab");
+  await session.sendLiteral("!");
+  const afterSlashTab = await session.waitForPane(
+    (pane) => pane.includes("MCP servers") && /^┃ \/he!$/m.test(pane),
+    5_000,
+  );
+  expect(composerLine(afterSlashTab)).toBe("┃ /he!");
+
+  await session.sendKeys("C-u");
+  await session.waitForPane((pane) => pane.includes("MCP servers") && /^┃ *$/m.test(pane), 5_000);
+  await session.sendLiteral("@mcp-filter");
+  const afterAt = await session.waitForPane(
+    (pane) => pane.includes("MCP servers") && /^┃ @mcp-filter$/m.test(pane),
+    5_000,
+  );
+  expect(afterAt).not.toContain("mcp-filter-note.txt");
+  await session.sendKeys("Escape");
+  await session.waitForPane((pane) => !pane.includes("MCP servers") && /^┃ *$/m.test(pane), 5_000);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("/help and /settings ignore Shift+Enter and Alt+Enter instead of adding newlines to the filter", async () => {
+  const current = await launch();
+  const { session } = current;
+  const toHex = (seq: string) => Array.from(Buffer.from(seq), (b) => b.toString(16).padStart(2, "0"));
+  const shiftEnter = toHex("\x1b[13;2u");
+  const altEnter = toHex("\x1b\r");
+  const composerLines = (pane: string) => pane.split("\n").filter((line) => line.startsWith("┃"));
+
+  for (const { menu, open, shown } of [
+    { menu: "help", open: "/help", shown: (pane: string) => pane.includes("Commands ") },
+    { menu: "settings", open: "/settings", shown: (pane: string) => pane.includes("←→ change") },
+  ]) {
+    await session.sendText(open);
+    await session.waitForPane(shown, 5_000);
+    await session.sendLiteral("abc");
+    await session.waitForPane((pane) => shown(pane) && /^┃ abc$/m.test(pane), 5_000);
+    await session.sendHexBytes(shiftEnter);
+    await session.sendHexBytes(altEnter);
+    await session.sendLiteral("d");
+    const after = await session.waitForPane(
+      (pane) => shown(pane) && /^┃ .*d$/m.test(pane),
+      5_000,
+    );
+    expect(composerLines(after), `menu=${menu}\n${after}`).toEqual(["┃ abcd"]);
+    await session.sendKeys("Escape");
+    await session.waitForPane((pane) => !shown(pane) && /^┃ *$/m.test(pane), 5_000);
+  }
+
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+  const trace = readFileSync(current.trace, "utf8");
+  expect(trace).toContain("insert_newline ignored reason=help_menu_active");
+  expect(trace).toContain("insert_newline ignored reason=settings_menu_active");
 }, TIMEOUT);

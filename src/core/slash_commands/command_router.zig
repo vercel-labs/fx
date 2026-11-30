@@ -30,6 +30,7 @@ pub const ParsedCommand = union(enum) {
     usage,
     undo,
     mcp: []const u8,
+    hook: []const u8,
     trust,
     mods: []const u8,
     skills: []const u8,
@@ -139,6 +140,7 @@ pub const CommandHandlers = struct {
     show_usage: *const fn (ctx: *anyopaque) anyerror!void,
     undo_last: *const fn (ctx: *anyopaque) anyerror!void,
     handle_mcp: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
+    handle_hook: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     trust: *const fn (ctx: *anyopaque) anyerror!void,
     handle_mods: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_skills: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
@@ -192,6 +194,7 @@ fn parsedCommand(kind: SlashKind, payload: []const u8) ParsedCommand {
         .usage => .usage,
         .undo => .undo,
         .mcp => .{ .mcp = payload },
+        .hook => .{ .hook = payload },
         .trust => .trust,
         .mods => .{ .mods = payload },
         .skills => .{ .skills = payload },
@@ -261,6 +264,7 @@ pub fn route(registry: SlashRegistry, handlers: *const CommandHandlers, cmd: []c
         .usage => try handlers.show_usage(handlers.ctx),
         .undo => try handlers.undo_last(handlers.ctx),
         .mcp => |rest| try handlers.handle_mcp(handlers.ctx, rest),
+        .hook => |rest| try handlers.handle_hook(handlers.ctx, rest),
         .trust => try handlers.trust(handlers.ctx),
         .mods => |rest| try handlers.handle_mods(handlers.ctx, rest),
         .skills => |rest| try handlers.handle_skills(handlers.ctx, rest),
@@ -372,6 +376,17 @@ test "parse extracts image commands" {
     }
     switch (parse(testSlashRegistry(), "/images clear")) {
         .images => |rest| try std.testing.expectEqualStrings("clear", rest),
+        else => return error.TestExpectedEqual,
+    }
+}
+
+test "parse routes hook and its alias to the hook command" {
+    switch (parse(testSlashRegistry(), "/hook")) {
+        .hook => |rest| try std.testing.expectEqualStrings("", rest),
+        else => return error.TestExpectedEqual,
+    }
+    switch (parse(testSlashRegistry(), "/hooks trust lint")) {
+        .hook => |rest| try std.testing.expectEqualStrings("trust lint", rest),
         else => return error.TestExpectedEqual,
     }
 }
@@ -606,6 +621,7 @@ fn testHandlers(ctx: *TestContext) CommandHandlers {
         .show_usage = unexpectedNoPayload,
         .undo_last = unexpectedNoPayload,
         .handle_mcp = unexpectedPayload,
+        .handle_hook = unexpectedPayload,
         .trust = unexpectedNoPayload,
         .handle_mods = unexpectedPayload,
         .handle_skills = unexpectedPayload,

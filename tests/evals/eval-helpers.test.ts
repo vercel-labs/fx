@@ -5,10 +5,10 @@ import {
   buildEvalArgs,
   buildEvalProcessEnv,
   FX_BIN,
+  fxChildEnv,
   runEval,
   shouldLoadDotEnv,
 } from "./eval-helpers";
-import { liveVercelChildEnv } from "./live-vercel-runner";
 
 function evalHomes(): Set<string> {
   return new Set(
@@ -67,6 +67,16 @@ describe("eval helpers", () => {
     }
   });
 
+  test("fxChildEnv strips an inherited FX_DEBUG_REVIEW_RECORD and FX_DEBUG_RECORD", () => {
+    const env = fxChildEnv(
+      {},
+      { inherited: { FX_DEBUG_REVIEW_RECORD: "1", FX_DEBUG_RECORD: "1" } },
+    );
+
+    expect(env).not.toHaveProperty("FX_DEBUG_REVIEW_RECORD");
+    expect(env).not.toHaveProperty("FX_DEBUG_RECORD");
+  });
+
   test("passes the eval budget to fx --timeout in seconds", () => {
     const args = buildEvalArgs("hello", 150);
     const flag = args.indexOf("--timeout");
@@ -84,13 +94,20 @@ describe("eval helpers", () => {
         port: 0,
         idleTimeout: 0,
         fetch(req) {
-          if (new URL(req.url).pathname === "/coding-agent/v1/models") {
+          const { pathname } = new URL(req.url);
+          if (pathname === "/coding-agent/v1/models") {
             return Response.json({
               data: [{ id: "fake/model", type: "language", tags: ["tool-use"] }],
             });
           }
-          if (req.method === "POST") modelRequests += 1;
-          return new Promise<Response>(() => {});
+          if (pathname === "/coding-agent/v1/credits") {
+            return Response.json({ balance: "5.00", token_pass: null });
+          }
+          if (req.method === "POST") {
+            modelRequests += 1;
+            return new Promise<Response>(() => {});
+          }
+          return new Response("not found", { status: 404 });
         },
       });
       const overrides: Record<string, string> = {
@@ -142,41 +159,5 @@ describe("eval helpers", () => {
   test("does not load repository dotenv files in a hermetic run", () => {
     expect(shouldLoadDotEnv({ FX_E2E_DISABLE_DOTENV: "1" })).toBe(false);
     expect(shouldLoadDotEnv({})).toBe(true);
-  });
-
-  test("live-vercel-runner child env strips ambient fx test switches while keeping VERCEL_TOKEN and FX_SOUND=0", () => {
-    const previous = {
-      FX_HOME: process.env.FX_HOME,
-      FX_RECORD: process.env.FX_RECORD,
-      FX_DEBUG_RECORD: process.env.FX_DEBUG_RECORD,
-      FX_TEST_FAIL_ON_DURABLE_MUTATION: process.env.FX_TEST_FAIL_ON_DURABLE_MUTATION,
-      FX_TEST_VERCEL_API_URL: process.env.FX_TEST_VERCEL_API_URL,
-    };
-    process.env.FX_HOME = "/Users/example/profile";
-    process.env.FX_RECORD = "/tmp/ambient.fxtape";
-    process.env.FX_DEBUG_RECORD = "1";
-    process.env.FX_TEST_FAIL_ON_DURABLE_MUTATION = "1";
-    process.env.FX_TEST_VERCEL_API_URL = "http://127.0.0.1:9999";
-
-    try {
-      const childEnv = liveVercelChildEnv("vca_test_token");
-      expect(childEnv).not.toHaveProperty("FX_HOME");
-      expect(childEnv).not.toHaveProperty("FX_RECORD");
-      expect(childEnv).not.toHaveProperty("FX_DEBUG_RECORD");
-      expect(childEnv).not.toHaveProperty("FX_TEST_FAIL_ON_DURABLE_MUTATION");
-      expect(childEnv).not.toHaveProperty("FX_TEST_VERCEL_API_URL");
-      expect(childEnv.VERCEL_TOKEN).toBe("vca_test_token");
-      expect(childEnv.FX_SOUND).toBe("0");
-
-      const probeEnv = { ...childEnv, VERCEL_TOKEN: "vca_probe" };
-      expect(probeEnv.VERCEL_TOKEN).toBe("vca_probe");
-      expect(probeEnv.FX_SOUND).toBe("0");
-      expect(probeEnv).not.toHaveProperty("FX_HOME");
-    } finally {
-      for (const [key, value] of Object.entries(previous)) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
-    }
   });
 });

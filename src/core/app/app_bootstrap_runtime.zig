@@ -22,6 +22,7 @@ const record_tape = @import("../workspace/record_tape.zig");
 const statusline_identity = @import("../workspace/statusline_identity.zig");
 const shared_io = @import("../shared/io.zig");
 const mcp_host = @import("../mcp_host/host.zig");
+const hooks_host = @import("../hooks_host/hooks_host.zig");
 const permissions = @import("../permissions/permissions.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
@@ -618,6 +619,7 @@ pub fn Runtime(comptime App: type) type {
                 if (launch_overrides.effort_from_profile) app.instances.seed.agent_effort = persisted_effort;
             }
             if (comptime @hasField(App, "review_model")) app.review_model = startup.takeReviewModel();
+            if (comptime @hasField(App, "theme_source")) app.theme_source = startup.takeThemeSource();
             app.shell.setCommandOutputRenderPolicy(
                 app_render_runtime.Runtime(App).shellStyles(),
             );
@@ -640,6 +642,16 @@ pub fn Runtime(comptime App: type) type {
                     startup.notification_max,
                 );
             }
+            if (comptime @hasField(App, "user_hooks") and !host_target.is_wasm) {
+                app.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
+                    .enabled = startup.experimental_hooks,
+                    .home = shared_io.homeDir(),
+                    .workspace_root = app.workspace_root,
+                }) catch |err| blk: {
+                    debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
+                    break :blk null;
+                };
+            }
             try deps.initialize_persistence(
                 app,
                 app.requested_resume != null,
@@ -657,7 +669,7 @@ pub fn Runtime(comptime App: type) type {
                 );
                 errdefer loaded.deinit(std.heap.c_allocator);
                 skill_runtime.traceDiagnostics("interactive_startup", loaded.diagnostics);
-                try app.skills.replaceLoaded(std.heap.c_allocator, loaded.dir, loaded.skills, loaded.diagnostics);
+                try app.skills.replaceLoadedWithMods(std.heap.c_allocator, loaded.dir, loaded.skills, loaded.diagnostics, loaded.mod_pins);
                 loaded = .{};
             }
 

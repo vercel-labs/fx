@@ -1645,7 +1645,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       ).toBe(69);
       expect(closedComposerRow).toBe(73);
       await session.sendLiteralText("/");
-      await session.waitForText("Commands 43", 5_000);
+      await session.waitForText("Commands 44", 5_000);
       const afterSlash = await capture("after-slash");
       expect(visibleTranscriptTailRow(afterSlash)).toBe(60);
       expect(composerRow(afterSlash)).toBe(64);
@@ -2170,7 +2170,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(10_000);
 
       await session.sendText("/help");
-      let grid = await waitForHelpMenu(session, 43);
+      let grid = await waitForHelpMenu(session, 44);
       let pane = grid.join("\n");
       expect(pane).toContain("𝒇x");
       expect(pane).toContain("Run /help for commands");
@@ -2186,7 +2186,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       grid = await waitForHelpMenu(session, 5);
       expect(grid.join("\n")).toContain("[General]");
       await session.sendKeys("BTab");
-      grid = await waitForHelpMenu(session, 43);
+      grid = await waitForHelpMenu(session, 44);
       expect(grid.join("\n")).toContain("[All]");
 
       await session.sendLiteralText("clipboard");
@@ -2197,11 +2197,11 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(pane).not.toContain("/clear");
 
       await session.sendKeys("C-u");
-      await waitForHelpMenu(session, 43);
+      await waitForHelpMenu(session, 44);
       await session.sendKeys("Down");
       await session.sendKeys("Enter");
       pane = await session.waitForPane(
-        (current) => hasEmptyComposer(current) && !current.includes("Commands 43"),
+        (current) => hasEmptyComposer(current) && !current.includes("Commands 44"),
         5_000,
       );
       expect(composerContains(pane, "/clear")).toBe(false);
@@ -2210,7 +2210,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("C-u");
       await session.sendText("/help");
-      await waitForHelpMenu(session, 43);
+      await waitForHelpMenu(session, 44);
       await session.sendLiteralText("additional directories");
       await waitForHelpMenu(session, 1);
       await session.sendKeys("Enter");
@@ -2227,7 +2227,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("C-u");
       await session.sendText("/help");
-      await waitForHelpMenu(session, 43);
+      await waitForHelpMenu(session, 44);
       await session.sendLiteralText("no command can match this query");
       await session.waitForText("No commands found.", 5_000);
       await session.sendKeys("Escape");
@@ -2805,7 +2805,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
 
       await session.sendText("/help");
-      grid = await waitForHelpMenu(session, 43);
+      grid = await waitForHelpMenu(session, 44);
       expect(grid.join("\n")).toContain("Run /help for commands");
       expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
       expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
@@ -4041,6 +4041,81 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "with a model chosen by flag or settings, the first TUI prompt does not wait for a slow credits check",
+    async () => {
+      for (const mode of ["flag", "settings", "default"] as const) {
+        const fixture = createModelsMenuFixture();
+        const apiKey = `fake-chosen-model-${mode}-key`;
+        const tracePath = join(fixture.home, "trace.log");
+        const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+        let creditsResponded = false;
+        let creditsRespondedAtFirstRequest: boolean | null = null;
+        if (mode === "settings") {
+          writeFileSync(fixture.settingsPath, JSON.stringify({ model: "provider/fast-model" }));
+        }
+        gateway = startFakeGateway([
+          () => {
+            if (creditsRespondedAtFirstRequest === null) creditsRespondedAtFirstRequest = creditsResponded;
+            return fakeGatewayFinalText(`CHOICE_${mode.toUpperCase()}`);
+          },
+        ], {
+          models: tokenPassPickerModels,
+          usage: (url) => {
+            if (url.pathname !== "/coding-agent/v1/credits") return null;
+            return new Promise<Response>((resolve) => {
+              const timer = setTimeout(() => {
+                pendingTimers.delete(timer);
+                creditsResponded = true;
+                resolve(Response.json({
+                  balance: "12.50",
+                  total_used: "1.25",
+                  token_pass: { remaining: "79.92906", resets_at: "2026-12-05T08:00:00.000Z" },
+                }));
+              }, 1_500);
+              pendingTimers.add(timer);
+            });
+          },
+        });
+        try {
+          const env = tokenPassEnv(fixture, gateway, apiKey, tracePath);
+          if (mode === "flag") (env as Record<string, string | undefined>).FX_MODEL = "provider/plain-model";
+          session = await TmuxSession.create({
+            cwd: fixture.workspace,
+            stderrPath: fixture.stderrPath,
+            env,
+            width: 160,
+            height: 40,
+          });
+          await session.waitForComposer(10_000);
+          await session.sendText("Go now.");
+          await session.waitForReplyAndTurnEnd(`CHOICE_${mode.toUpperCase()}`, 10_000);
+
+          if (mode === "default") {
+            expect(creditsRespondedAtFirstRequest).toBe(true);
+            expect(gateway.requests.map(chatModelOf)).toEqual(["deepseek/deepseek-v4.1-flash"]);
+          } else {
+            expect(creditsRespondedAtFirstRequest).toBe(false);
+            expect(gateway.requests.map(chatModelOf)).toEqual([
+              mode === "flag" ? "provider/plain-model" : "provider/fast-model",
+            ]);
+          }
+          expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+          await session.sendText("/quit");
+          expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+          session = null;
+        } finally {
+          for (const timer of pendingTimers) clearTimeout(timer);
+          await session?.kill();
+          session = null;
+          gateway?.stop();
+          gateway = undefined;
+        }
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "a model picked while the Token Pass check runs keeps its place when the check answers",
     async () => {
       const fixture = createModelsMenuFixture();
@@ -4991,7 +5066,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(10_000);
 
       await session.sendLiteralText("/");
-      await session.waitForText("Commands 43", 5_000);
+      await session.waitForText("Commands 44", 5_000);
 
       for (let i = 0; i < 5; i += 1) {
         await session.sendKeys("Down");
@@ -5440,6 +5515,68 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
       expect(JSON.parse(fake.requests[1]!.body)).toMatchObject({ reasoning: "high" });
       expect(JSON.parse(fake.requests[1]!.body)).not.toHaveProperty("providerOptions.gateway.speed");
       expect(session.isAlive()).toBe(true);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "custom shortcut ctrl+f to /version between two Esc presses ends the double-Esc clear, so the draft stays",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      writeProfile(fixture.settingsPath, { effort: "high", fast_mode: false, shortcuts: { "ctrl+f": "/version" } });
+      const fake = startFakeGateway([fakeGatewayFinalText("ANSWER_KEPT")], { models: CURRENT_CATALOG });
+      session = await openShell(fixture, fake, CURRENT_FAST);
+
+      await session.sendLiteralText("keep-me");
+      await session.waitForPane((pane) => composerContains(pane, "keep-me"), 5_000);
+
+      // Esc arms the clear for 500 ms.
+      await session.sendHexBytes(["1b"]);
+      await session.waitForText("esc again to clear", 2_000);
+      // The shortcut ends the armed clear at once. Left armed, the hint would
+      // stay until its window runs out, after this wait gives up.
+      await session.sendHexBytes(["06"]);
+      await session.waitForPane((pane) => !pane.includes("esc again to clear"), 300);
+      // So the next Esc arms the clear again and the draft stays.
+      await session.sendHexBytes(["1b"]);
+      const pane = await session.waitForText("esc again to clear", 2_000);
+      expect(composerContains(pane, "keep-me")).toBe(true);
+      expect(fake.requests).toHaveLength(0);
+      expect(session.isAlive()).toBe(true);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "custom shortcut ctrl+f during a running turn ends the double-Esc interrupt, so the turn keeps running",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      writeProfile(fixture.settingsPath, { effort: "high", fast_mode: false, shortcuts: { "ctrl+f": "/version" } });
+      const held = heldFakeGatewayFinalText();
+      const fake = startFakeGateway([held.response], { models: CURRENT_CATALOG });
+      try {
+        session = await openShell(fixture, fake, CURRENT_FAST);
+        await session.sendLiteralText("keep running");
+        await session.sendKeys("Enter");
+        await session.waitForPane(() => fake.requests.length === 1, TIMEOUT);
+
+        // Esc arms the interrupt for one second.
+        await session.sendHexBytes(["1b"]);
+        await session.waitForText("esc again to interrupt", TIMEOUT);
+        // The shortcut ends it at once. Left armed, the hint would stay until
+        // its window runs out, after this wait gives up.
+        await session.sendHexBytes(["06"]);
+        await session.waitForPane((pane) => !pane.includes("esc again to interrupt"), 500);
+        // So the next Esc arms the interrupt again instead of stopping the turn.
+        await session.sendHexBytes(["1b"]);
+        await session.waitForText("esc again to interrupt", 2_000);
+
+        held.release("TURN_KEPT_RUNNING");
+        await session.waitForPane(replySettled("TURN_KEPT_RUNNING"), TIMEOUT);
+        expect(session.isAlive()).toBe(true);
+      } finally {
+        held.dispose();
+      }
     },
     TEST_TIMEOUT,
   );

@@ -4,9 +4,10 @@
 //! saves the new answer. A team with Token Pass starts a new session on the
 //! Token Pass default model when nothing else chose the model. Without a
 //! saved answer, what depends on the answer waits up to
-//! `first_prompt_wait_ms` after the check starts: the app's first prompt,
-//! `fx ask`'s prompt, and in ACP a new session that nothing chose a model
-//! for, and a prompt.
+//! `first_prompt_wait_ms` after the check starts: in the app and `fx ask`,
+//! the first prompt only when nothing already chose a model; in ACP, a new
+//! session when nothing chose a model and any prompt (so side calls, such as
+//! the title, know the team).
 const std = @import("std");
 const builtin = @import("builtin");
 const agents = @import("../agents/agents.zig");
@@ -19,6 +20,7 @@ const output_contracts = @import("../output/output_contracts.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_memory = @import("../gateway/token_pass_memory.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
+const model_catalog = @import("../gateway/model_catalog.zig");
 const credits_lookup = @import("credits_lookup.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const session_commands = @import("../session/session_commands.zig");
@@ -101,6 +103,9 @@ pub fn answerOf(snapshot: output_contracts.CreditsSnapshot) ?token_pass.Answer {
     return null;
 }
 
+/// Whether a check may save the answer it gets, or only read the saved one.
+pub const SavedAnswerUse = enum { read_and_save, read_only };
+
 /// For `fx ask` and ACP: the answer saved for the team, refreshed by a
 /// credits check that runs while the session works. Without a saved answer,
 /// what depends on it waits for the check with `awaitAnswer`, as the first
@@ -109,6 +114,9 @@ pub const Check = struct {
     lookup: credits_lookup.Lookup = .{},
     named: Named,
     home: ?[]const u8,
+    /// Whether a fresh answer is saved in `home`. A run that must leave no
+    /// durable state, such as `fx ask --no-save`, reads the saved answer only.
+    use: SavedAnswerUse = .read_and_save,
     has_pass: bool = false,
     /// Whether the credits check answered in this run.
     answered: bool = false,
@@ -235,7 +243,7 @@ pub const Check = struct {
             self.has_pass = fresh == .has_pass;
             self.answered = true;
             token_pass_team.publishAnswer(fresh, true);
-            if (self.home) |dir| if (self.named.saved_as) |id| saveAnswer(alloc, dir, &id, fresh);
+            self.keepAnswer(alloc, fresh);
         }
         // Logged once the answer is saved, so a reader of the trace finds
         // the file current.
@@ -255,9 +263,17 @@ pub const Check = struct {
         if (self.has_pass or !token_pass_team.catalogAnswers()) return false;
         self.has_pass = true;
         token_pass_team.publishAnswer(.has_pass, false);
-        if (self.home) |dir| if (self.named.saved_as) |id| saveAnswer(alloc, dir, &id, .has_pass);
+        self.keepAnswer(alloc, .has_pass);
         debug_trace.logf("token_pass", "check answered answer=has_pass source={s}", .{token_pass_team.catalog_source});
         return true;
+    }
+
+    /// Saves `answer` for the team, unless the run saves nothing.
+    fn keepAnswer(self: *const Check, alloc: Allocator, answer: token_pass.Answer) void {
+        if (self.use == .read_only) return;
+        const dir = self.home orelse return;
+        const id = self.named.saved_as orelse return;
+        saveAnswer(alloc, dir, &id, answer);
     }
 
     /// Takes an answer that has arrived, then stops the check. `reason`
@@ -528,7 +544,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(App, "token_pass_check")) return .current;
             const state = &app.token_pass_check;
             if (state.start_settled) return .current;
-            if (agent != &app.main_agent or agent.session.agent.history.items.len != 0) {
+            if (agent != &app.main_agent or agent.session.agent.history.items.len != 0 or
+                app.instances.seed.model_source != .compiled_default)
+            {
                 state.start_settled = true;
                 return .current;
             }
@@ -692,6 +710,37 @@ test "token pass check: a request waits only while nothing is known of the team,
     try std.testing.expectEqual(@as(i64, 0), check.requestWaitMs(true, 1_000));
 }
 
+test "token pass check: a run that saves nothing takes the catalog's marks as the answer but never saves it" {
+    const alloc = std.testing.allocator;
+    defer token_pass_team.clear();
+    token_pass_team.clear();
+    var entries = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("zai/glm-5.3"), .model_type = @constCast("language"), .token_pass = true },
+    };
+    const named = name(alloc, .ai_gateway_api_key, "vck_example", null, null).?;
+    for ([_]SavedAnswerUse{ .read_only, .read_and_save }) |use| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        token_pass_team.publishCatalog(&entries);
+
+        var check: Check = .{ .named = named, .home = home, .use = use };
+        defer check.finish(alloc, "test_finished");
+        try std.testing.expect(check.observeCatalog(alloc));
+        try std.testing.expect(check.hasPass());
+        const saved = token_pass_memory.load(alloc, home, &named.saved_as.?);
+        switch (use) {
+            .read_only => {
+                try std.testing.expect(saved == null);
+                // Not even the profile folder.
+                try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io_mod.getIo(), ".fx", .{}));
+            },
+            .read_and_save => try std.testing.expectEqual(token_pass.Answer.has_pass, saved.?),
+        }
+    }
+}
+
 test "token pass check: the transcript says Token Pass is active only once it is known in this run" {
     // fx moved the session to the Token Pass default, and this run's answer
     // says the team has a pass.
@@ -720,4 +769,42 @@ test "token pass check: the transcript says Token Pass is active only once it is
     state = .{ .heard = true, .fx_moved_to_default = true, .start_settled = true };
     state.settle("model_choice");
     try std.testing.expect(!state.shouldNoteDefault(false, true, true));
+}
+
+test "token pass check: collectPendingPrompt settles at once when a model was already chosen" {
+    const config_runtime = @import("../config/config_runtime.zig");
+    const FakeApp = struct {
+        token_pass_check: State = .{},
+        main_agent: struct {
+            session: struct {
+                agent: struct {
+                    history: struct {
+                        items: []const u8 = &.{},
+                    } = .{},
+                } = .{},
+            } = .{},
+        } = .{},
+        instances: struct {
+            seed: struct {
+                model_source: config_runtime.ModelSource = .compiled_default,
+            } = .{},
+        } = .{},
+    };
+    const now = io_mod.awakeMilliTimestamp();
+
+    for ([_]config_runtime.ModelSource{ .user_global, .process_override }) |source| {
+        var app: FakeApp = .{
+            .token_pass_check = .{ .started_ms = now },
+            .instances = .{ .seed = .{ .model_source = source } },
+        };
+        try std.testing.expectEqual(Readiness.current, Runtime(FakeApp).collectPendingPrompt(&app, &app.main_agent));
+        try std.testing.expect(app.token_pass_check.start_settled);
+    }
+
+    var default_app: FakeApp = .{
+        .token_pass_check = .{ .started_ms = now },
+        .instances = .{ .seed = .{ .model_source = .compiled_default } },
+    };
+    try std.testing.expectEqual(Readiness.pending, Runtime(FakeApp).collectPendingPrompt(&default_app, &default_app.main_agent));
+    try std.testing.expect(!default_app.token_pass_check.start_settled);
 }

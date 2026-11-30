@@ -22,6 +22,8 @@
 #   filter-answer-keeps-count  the user's answer keeps the blocks' count  AnswerGivesResends
 #   budget-on-unbudgeted  a non-budgeted host ends on the retry budget     BudgetOnlyForBudgeted
 #   budget-never-ends   a budgeted host keeps retrying past its budget     BudgetEnds
+#   updates-return      a send after a wait carries the refused effort
+#                       updates again                                      DropsUpdatesOnce
 #
 # RecoveryTimed.tla adds a discrete clock. recovery-timed.cfg must pass, and
 # each of its mutations plants one defect:
@@ -119,6 +121,7 @@ Recovery recovery-mutation-asking-host-resends AskingHostWaits
 Recovery recovery-mutation-filter-answer-keeps-count AnswerGivesResends
 Recovery recovery-mutation-budget-on-unbudgeted BudgetOnlyForBudgeted
 Recovery recovery-mutation-budget-never-ends temporal
+Recovery recovery-mutation-updates-return DropsUpdatesOnce
 RecoveryTimed recovery-timed -
 RecoveryTimed recovery-mutation-unbounded-wait WaitBounded
 RecoveryTimed recovery-mutation-frozen-countdown StatusFresh
@@ -147,6 +150,9 @@ RestartWait restart-wait-current NoStopWhileCancellable
 RestartWait restart-wait-subagents-not-asked NoTurnPassesBoundaryWhileWaiting
 RestartWait restart-wait-mutation-hold-ignores-flag HeldOnlyWhileRestartWaits
 RestartWait restart-wait-mutation-cancel-while-releasing NoStopWhileCancellable
+RestartWait restart-wait-idle -
+RestartWait restart-wait-mutation-submit-keeps-asks IdleWaitHoldsNothing
+RestartWait restart-wait-mutation-idle-exit-early ExitOnlyWhenStopped
 RestartWait restart-wait-mutation-release-early NoUncancellableWait
 RestartWait restart-wait-mutation-cancel-skips-subagents HeldOnlyWhileRestartWaits
 RestartWait restart-wait-mutation-auto-ignores-draft AutoRestartOnlyWhenIdle

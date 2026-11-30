@@ -13,6 +13,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The merge queue runs the required checks on each pull request on top of
+  # the newest main before it merges.
+  merge_group:
   # Dev Release calls CI as the gate for a dev build. With dev_gate, only the
   # build, the unit tests, the checks and models, the model drivers, the E2E
   # shards, the MCP conformance baseline, and the SDK WASM, N-API, Node, and
@@ -44,7 +47,9 @@ jobs:
       matrix:
         include:
           - optimize: ReleaseSafe
-            test_timeout_seconds: 1500
+            # Passing runs take 950 to 1400 seconds, most of it compiling the
+            # test binary, so this limit catches a hang, not a slow runner.
+            test_timeout_seconds: 2100
     steps:
       - uses: actions/checkout@v4
 
@@ -93,6 +98,7 @@ jobs:
   checks:
     name: Checks and models
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
@@ -123,6 +129,9 @@ jobs:
       - name: Check recovery boundary
         run: ./scripts/check-recovery-boundary.sh
 
+      - name: Check hooks boundary
+        run: ./scripts/check-hooks-boundary.sh
+
       - name: Model-check request recovery
         run: |
           set -euo pipefail
@@ -142,6 +151,8 @@ jobs:
 
       - name: Model-check the compaction row's number
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/compaction_progress/check.sh
+      - name: Model-check one turn with user hooks and its planted bugs
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/hooks/check.sh
 
       - name: Model-check ACP EOF outbound requests
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/acp_eof/check.sh design-a design-b
@@ -175,11 +186,14 @@ jobs:
       - name: Check CLI shape
         run: python3 -m scripts.check_cli_shape
 
+      - name: Check that every required check runs in the merge queue
+        run: python3 -m unittest scripts.tests.test_merge_group
+
       - name: Test CI and release scripts
-        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill
+        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill
 
       - name: Test benchmark scripts
-        run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test
+        run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test
 
       - name: Test the zig skill's scripts and examples
         run: python3 -m unittest discover -s .fx/skills/zig/scripts
@@ -199,7 +213,9 @@ jobs:
   drivers:
     name: Model drivers on the built fx
     needs: build
-    runs-on: ubuntu-latest
+    # The fx it downloads is built on ubuntu-24.04 and links that image's glibc.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     env:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
@@ -234,6 +250,8 @@ jobs:
 
       - name: Walk fx ask turns along the malformed tool call model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/agent_runtime/malformed.ts --self-check
+      - name: Walk fx ask turns along the response language model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/agent_runtime/response_language.ts --self-check
 
       - name: Walk fx ask turns along the output limit model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/agent_runtime/output_limit.ts --self-check
@@ -708,18 +726,18 @@ jobs:
           node sdk/tests/test-term-demo-package.mjs
           node sdk/scripts/package-libfx.mjs sdk/dist native-addons/libfx.linux-x64.node native-addons/libfx.linux-arm64.node native-addons/libfx.darwin-x64.node native-addons/libfx.darwin-arm64.node
           node --experimental-wasm-jspi sdk/tests/test-node-async-assets.mjs sdk/dist/libfx
-          npm pack ./sdk/dist/libfx --ignore-scripts --json > /tmp/libfx-pack.json
-          mv "$(node -p 'require("/tmp/libfx-pack.json")[0].filename')" /tmp/libfx-package.tgz
-          mkdir -p /tmp/libfx-native
-          for package in sdk/dist/libfx-*/; do npm pack "./$package" --ignore-scripts --pack-destination /tmp/libfx-native; done
-          node sdk/tests/test-packed-example.mjs /tmp/libfx-package.tgz native esm --native-dir /tmp/libfx-native
-          node sdk/tests/test-packed-example.mjs /tmp/libfx-package.tgz native cjs --native-dir /tmp/libfx-native
-          node --experimental-wasm-jspi sdk/tests/test-packed-example.mjs /tmp/libfx-package.tgz wasm esm
-          node --experimental-wasm-jspi sdk/tests/test-packed-example.mjs /tmp/libfx-package.tgz wasm cjs
+          npm pack ./sdk/dist/libfx --ignore-scripts --json > "$RUNNER_TEMP/libfx-pack.json"
+          mv "$(node -p 'require(process.env.RUNNER_TEMP + "/libfx-pack.json")[0].filename')" "$RUNNER_TEMP/libfx-package.tgz"
+          mkdir -p "$RUNNER_TEMP/libfx-native"
+          for package in sdk/dist/libfx-*/; do npm pack "./$package" --ignore-scripts --pack-destination "$RUNNER_TEMP/libfx-native"; done
+          node sdk/tests/test-packed-example.mjs "$RUNNER_TEMP/libfx-package.tgz" native esm --native-dir "$RUNNER_TEMP/libfx-native"
+          node sdk/tests/test-packed-example.mjs "$RUNNER_TEMP/libfx-package.tgz" native cjs --native-dir "$RUNNER_TEMP/libfx-native"
+          node --experimental-wasm-jspi sdk/tests/test-packed-example.mjs "$RUNNER_TEMP/libfx-package.tgz" wasm esm
+          node --experimental-wasm-jspi sdk/tests/test-packed-example.mjs "$RUNNER_TEMP/libfx-package.tgz" wasm cjs
 
       - name: Test package recovery and lifecycle boundaries
         run: |
-          node sdk/tests/test-package-resilience.mjs --package /tmp/libfx-package.tgz --native-dir /tmp/libfx-native \
+          node sdk/tests/test-package-resilience.mjs --package "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native" \
             --cheap-cycles 100 --tool-workflows 20 --duration-ms 5000 --concurrency 4 \
             --json-out "${{ runner.temp }}/libfx-package-evidence/resilience.json"
 
@@ -730,9 +748,9 @@ jobs:
         env:
           LIBFX_TEST_ARTIFACT_ROOT: ${{ runner.temp }}/libfx-package-evidence
         run: |
-          node sdk/tests/test-next-package.mjs /tmp/libfx-package.tgz --native-dir /tmp/libfx-native
-          node sdk/tests/test-next-package.mjs /tmp/libfx-package.tgz --native-dir /tmp/libfx-native --webpack
-          node sdk/tests/test-next-package.mjs /tmp/libfx-package.tgz --native-dir /tmp/libfx-native --next15
+          node sdk/tests/test-next-package.mjs "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native"
+          node sdk/tests/test-next-package.mjs "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native" --webpack
+          node sdk/tests/test-next-package.mjs "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native" --next15
 
       - name: Retain package qualification evidence
         if: always()
@@ -786,21 +804,21 @@ jobs:
       - name: Package libfx and its platform packages
         run: |
           node sdk/scripts/package-libfx.mjs sdk/dist native-addons/libfx.linux-x64.node native-addons/libfx.linux-arm64.node native-addons/libfx.darwin-x64.node native-addons/libfx.darwin-arm64.node
-          npm pack ./sdk/dist/libfx --ignore-scripts --json > /tmp/libfx-pack.json
-          mv "$(node -p 'require("/tmp/libfx-pack.json")[0].filename')" /tmp/libfx-package.tgz
-          mkdir -p /tmp/libfx-native
-          for package in sdk/dist/libfx-*/; do npm pack "./$package" --ignore-scripts --pack-destination /tmp/libfx-native; done
+          npm pack ./sdk/dist/libfx --ignore-scripts --json > "$RUNNER_TEMP/libfx-pack.json"
+          mv "$(node -p 'require(process.env.RUNNER_TEMP + "/libfx-pack.json")[0].filename')" "$RUNNER_TEMP/libfx-package.tgz"
+          mkdir -p "$RUNNER_TEMP/libfx-native"
+          for package in sdk/dist/libfx-*/; do npm pack "./$package" --ignore-scripts --pack-destination "$RUNNER_TEMP/libfx-native"; done
 
       # With the platform package, Node.js loads no WebAssembly host code;
       # with only the macOS package, libfx names the Linux one it needs.
       - name: Check what Node.js loads from libfx
-        run: node sdk/tests/test-node-load-graph.mjs /tmp/libfx-package.tgz --native-dir /tmp/libfx-native
+        run: node sdk/tests/test-node-load-graph.mjs "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native"
 
       - name: Check browser bundles
-        run: node sdk/tests/test-browser-bundles.mjs /tmp/libfx-package.tgz
+        run: node sdk/tests/test-browser-bundles.mjs "$RUNNER_TEMP/libfx-package.tgz"
 
       - name: Check package sizes
-        run: node sdk/tests/test-package-size.mjs /tmp/libfx-package.tgz --native-dir /tmp/libfx-native
+        run: node sdk/tests/test-package-size.mjs "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native"
 
       # Information only: which areas the libfx builds ship, as code bytes
       # per Zig namespace, in the job summary.
@@ -820,8 +838,8 @@ jobs:
       # supports.
       - name: Lint the package and its types
         run: |
-          sdk/tests/tools/node_modules/.bin/publint /tmp/libfx-package.tgz
-          sdk/tests/tools/node_modules/.bin/attw /tmp/libfx-package.tgz --profile node16 --ignore-rules cjs-resolves-to-esm
+          sdk/tests/tools/node_modules/.bin/publint "$RUNNER_TEMP/libfx-package.tgz"
+          sdk/tests/tools/node_modules/.bin/attw "$RUNNER_TEMP/libfx-package.tgz" --profile node16 --ignore-rules cjs-resolves-to-esm
 
   sdk-browser-wasm:
     name: SDK (Browser + WASM)
@@ -1301,6 +1319,31 @@ jobs:
           printf '  %s\n' "${selected[@]}"
           ./ci-run-files.sh "${selected[@]}"
 
+      - name: Run deterministic eval helper and A/B harness tests
+        if: matrix.shard.index == 0
+        working-directory: tests/evals
+        env:
+          FX_SOUND: "0"
+          FX_AB_BASELINE_BIN: ""
+          FX_AB_CANDIDATE_BIN: ""
+          FX_AB_MODEL: ""
+          FX_CACHE_AB_BASELINE_BIN: ""
+          FX_CACHE_AB_CANDIDATE_BIN: ""
+          FX_CACHE_AB_MODELS: ""
+          FX_TOOLBOX_AB_BASELINE_BIN: ""
+          FX_TOOLBOX_AB_CANDIDATE_BIN: ""
+          FX_TOOLBOX_AB_MODELS: ""
+        run: |
+          bun test \
+            ./agent-quality-ab.test.ts \
+            ./agent-quality-matrix.test.ts \
+            ./auto-permission-reliability.test.ts \
+            ./eval-helpers.test.ts \
+            ./prompt-cache-ab.test.ts \
+            ./shell-path-ab.test.ts \
+            ./tool-schema-ab.test.ts \
+            ./toolbox-ab.test.ts
+
       - name: Save Zig cache
         if: matrix.shard.index == 0
         uses: ./.github/actions/save-zig-cache
@@ -1384,6 +1427,7 @@ jobs:
             benchmarks/startup.sh
             scripts/check-agents-boundary.sh
             scripts/check-compactor-boundary.sh
+            scripts/check-hooks-boundary.sh
             scripts/check-indexer-boundary.sh
             scripts/check-public-surface.sh
             scripts/check-recovery-boundary.sh

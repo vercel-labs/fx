@@ -4,15 +4,25 @@
 // trace is the fixtures' own log (start, call_start, call_end, eof: one process each, by pid)
 // merged in time order with what the harness did (the `/mcp` verbs). Checked against
 // HostSwap.tla through HostSwapTrace.tla.
-import { expect, test } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { afterAll, expect, test } from "bun:test";
+import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { artifacts, targetHelpers } from "../lib/context";
+import { targetHelpers } from "../lib/context";
+import { outDir } from "../lib/tlc";
 import { BUN, FIXTURE, fixture, merge, save, serverEvents, stdioServer, waitFor, writeProfile, type Fixture, type ServerEvent } from "./driver";
 import { Shell } from "./shell";
 import { checkTrace, type TraceRecord } from "./trace";
 
 const TOOL = "mcp_s_hold";
+
+// This file's own output folder, so that removing it cannot take the folder the other files of a run share
+// (`artifacts`, made once when `lib/context` loads: a file that runs after this one still writes into it). It stays when
+// FX_TLA_OUT names where output goes, and goes without it.
+const swapOut = outDir("host-swap");
+afterAll(() => {
+  if (process.env.FX_TLA_OUT) return;
+  rmSync(swapOut, { recursive: true, force: true });
+});
 const log = (f: Fixture, ev: string, name?: string) => serverEvents(f).filter((e) => e.ev === ev && (name === undefined || e.name === name));
 
 /** The fixtures' log as records of HostSwapTrace.tla: the one call is operation 1. */
@@ -36,7 +46,7 @@ async function finish(shell: Shell) {
 }
 
 async function holdShell(name: string) {
-  const f = fixture(artifacts, name);
+  const f = fixture(swapOut, name);
   writeProfile(f, { s: stdioServer(f, "s", { FIXTURE_HOLD_TOOL: "1" }) });
   const { fakeGatewayToolCall, fakeGatewayFinalText } = await targetHelpers();
   const shell = new Shell(f, [
@@ -87,7 +97,7 @@ test("a call holds the old host through a swap: its server stays until the call 
 }, 180_000);
 
 test("a swap with no lease held stops the old host's server at once (trace ACCEPTED)", async () => {
-  const f = fixture(artifacts, "hs-idle");
+  const f = fixture(swapOut, "hs-idle");
   writeProfile(f, { s: stdioServer(f, "s") });
   const shell = new Shell(f);
   shell.records.push({ event: "swap", data: { to: "host" }, at: Date.now() });

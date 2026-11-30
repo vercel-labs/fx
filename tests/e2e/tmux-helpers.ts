@@ -187,9 +187,14 @@ export function hasEmptyComposer(pane: string): boolean {
   return pane.split("\n").some(isEmptyComposerLine);
 }
 
-/** The pane shows no running turn: its live "Generating (" status row is gone. A reply's last line can show before its turn ends, so a reply marker alone does not mean the turn is over or saved. */
+const LIVE_TURN_STATUS_ROW =
+  /^(?:•\s+|\s*)(?:Thinking|Generating|Running|Compacting \d+%|Stopping compaction)(?: \(|…|[ \t]*$)/m;
+const LIVE_TURN_RETRY_ROW =
+  /^(?:(?:•\s+|\s*).+ · retrying · attempt \d+|⚠ .+ · next try in \d+\w* · attempt \d+)/m;
+
+/** The pane shows no running turn: none of the live turn, compaction, or retry activity rows remain. A reply's last line can show before its turn ends, so a reply marker alone does not mean the turn is over or saved. Post-turn rows such as `• waiting on N subagents ...`, `● Running <command>`, and completed `Ran ...` / `(↑... ↓...)` lines do not block settling. */
 export function turnSettled(pane: string): boolean {
-  return !pane.includes("Generating (");
+  return !LIVE_TURN_STATUS_ROW.test(pane) && !LIVE_TURN_RETRY_ROW.test(pane);
 }
 
 export function fakeGatewaySse(events: object[]) {
@@ -1713,4 +1718,12 @@ export function tmuxAvailable(): boolean {
   } catch {
     return false;
   }
+}
+
+export function lastComposerLine(pane: string): string | undefined {
+  const barLines = pane
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .filter((line) => line.startsWith("┃"));
+  return barLines.at(-1);
 }

@@ -123,11 +123,11 @@ pub const Refusal = union(enum) {
         defer text.deinit();
         // An allocating writer fails only when it cannot grow.
         self.sentence(&text.writer) catch return error.OutOfMemory;
-        return model_contract.encodeResultAlloc(alloc, .{
+        return try model_contract.encodeResultAlloc(alloc, .{
             .ok = false,
             .result = text.written(),
             .error_code = self.code(),
-        }) catch return error.OutOfMemory;
+        });
     }
 };
 
