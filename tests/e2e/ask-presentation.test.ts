@@ -16,7 +16,7 @@ import {
 import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { latestTraceReportPath, readTraceReport } from "./trace-report";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { FX_BIN, runFx, shellQuote } from "../evals/eval-helpers";
 import { EVAL_ERROR_PREFIX } from "./shell-eval-error";
 import {
   FAKE_GATEWAY_MODEL,
@@ -103,10 +103,6 @@ function gatewayEnv(
     FX_GATEWAY_CHAT_URL: gateway.chatUrl,
     FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
   };
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 function terminalCommand(args: string[], stdinFrom?: string): string {

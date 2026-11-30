@@ -8,6 +8,7 @@ import { compactionRecordPath } from "./saved-sessions";
 process.env.FX_E2E_DISABLE_DOTENV = "1";
 const { FAMILIES, isCompactionRequest, isFxSummaryRequest, lastUserText, leadingSystem, startProviderGateway, withoutCacheMarkers, blockKeyOf } = await import("./provider-compaction-gateway");
 const { TmuxSession, tmuxAvailable } = await import("./tmux-helpers");
+const { shellQuote } = await import("../evals/eval-helpers");
 type Gateway = ReturnType<typeof startProviderGateway>;
 const binary = resolve(import.meta.dir, "../../zig-out/bin/fx");
 
@@ -132,10 +133,6 @@ function conversationOf(body: Body): Message[] {
 
 function isFxSummary(message: Message): boolean {
   return message.role === "user" && JSON.stringify(message.content).includes("<compacted_conversation>");
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
 /** The `<fx-turn-context>` system message a request sends. */
