@@ -944,15 +944,33 @@ fn getenvFromLibc(key: []const u8) ?[]const u8 {
     return std.mem.sliceTo(value_z, 0);
 }
 
+var test_after_reader_init: if (builtin.is_test) ?*const fn (*std.Io.File.Reader) void else void =
+    if (builtin.is_test) null else {};
+
 pub fn readFileToEnd(alloc: std.mem.Allocator, file: *std.Io.File, max_bytes: usize) ![]u8 {
     const zio = getIo();
     var read_buf: [8192]u8 = undefined;
     var r = file.reader(zio, &read_buf);
-    // A file of exactly `max_bytes` is too long. `appendRemaining` keeps that
-    // boundary, while `allocRemaining` accepts it.
+    if (comptime builtin.is_test) {
+        if (test_after_reader_init) |hook| hook(&r);
+    }
+    // A file of exactly `max_bytes` is too long. The loop reads with
+    // `readSliceShort`, not `appendRemaining`: that one sends through
+    // `Writer.Allocating.sendFile`, which keeps one `stat` size and overflows
+    // `size - pos` when the file grows during the read. The positional reader
+    // still reads a seekable file from offset 0.
     var content: std.ArrayList(u8) = .empty;
     defer content.deinit(alloc);
-    try r.interface.appendRemaining(alloc, &content, .limited(max_bytes));
+    while (true) {
+        const remaining = max_bytes - content.items.len;
+        if (remaining == 0) return error.StreamTooLong;
+        const grow_by = @min(remaining, 8192);
+        try content.ensureUnusedCapacity(alloc, grow_by);
+        const dest = content.unusedCapacitySlice()[0..grow_by];
+        const n = try r.interface.readSliceShort(dest);
+        if (n == 0) break;
+        content.items.len += n;
+    }
     return content.toOwnedSlice(alloc);
 }
 
@@ -1080,7 +1098,15 @@ fn defaultLockNow(_: ?*anyopaque) i64 {
 }
 
 fn defaultLockSleep(_: ?*anyopaque, millis: u64) void {
-    sleep(millis * std.time.ns_per_ms);
+    sleep(lockSleepNanos(millis));
+}
+
+fn lockSleepNanos(millis: u64) u64 {
+    return millis *| std.time.ns_per_ms;
+}
+
+test "a lock sleep of the largest millisecond count saturates instead of overflowing" {
+    try std.testing.expectEqual(std.math.maxInt(u64), lockSleepNanos(std.math.maxInt(u64)));
 }
 
 pub const LockOps = struct {
@@ -2558,6 +2584,101 @@ test "timed advisory lock reports unsupported without unlocked fallback" {
         error.LockUnsupported,
         acquireTimedAdvisoryLockWithOps(&dir, "settings.lock", 25, ops),
     );
+}
+
+test "FXC-2317: readFileToEnd reads a file that grows between size check and data read without panicking" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const initial: [100]u8 = @splat('A');
+    const appended: [200]u8 = @splat('B');
+    try writeTempFile(tmp.dir, "growing.bin", &initial);
+
+    const HookState = struct {
+        var dir: std.Io.Dir = undefined;
+        var err: ?anyerror = null;
+
+        fn append(r: *std.Io.File.Reader) void {
+            // Streaming readers intentionally report error.Streaming on getSize;
+            // positional readers cache the initial stat size here and underflow.
+            _ = r.getSize() catch {};
+            var writer_file = dir.openFile(getIo(), "growing.bin", .{ .mode = .write_only }) catch |e| {
+                err = e;
+                return;
+            };
+            defer writer_file.close(getIo());
+            const end_pos = writer_file.length(getIo()) catch |e| {
+                err = e;
+                return;
+            };
+            writer_file.writePositionalAll(getIo(), &appended, end_pos) catch |e| {
+                err = e;
+            };
+        }
+    };
+    HookState.dir = tmp.dir;
+    HookState.err = null;
+    test_after_reader_init = HookState.append;
+    defer test_after_reader_init = null;
+
+    var reader_file = try tmp.dir.openFile(getIo(), "growing.bin", .{});
+    defer reader_file.close(getIo());
+    const data = try readFileToEnd(alloc, &reader_file, 4096);
+    defer alloc.free(data);
+    try std.testing.expectEqual(@as(?anyerror, null), HookState.err);
+    try std.testing.expectEqual(@as(usize, initial.len + appended.len), data.len);
+    try std.testing.expectEqualSlices(u8, &initial, data[0..initial.len]);
+    try std.testing.expectEqualSlices(u8, &appended, data[initial.len..]);
+
+    // If growth crosses max_bytes, the exact cap error is preserved without panicking.
+    try writeTempFile(tmp.dir, "growing.bin", &initial);
+    var capped_file = try tmp.dir.openFile(getIo(), "growing.bin", .{});
+    defer capped_file.close(getIo());
+    try std.testing.expectError(error.StreamTooLong, readFileToEnd(alloc, &capped_file, 250));
+    try std.testing.expectEqual(@as(?anyerror, null), HookState.err);
+}
+
+test "FXC-2317: readFileToEnd reads from offset 0 after writing through the same handle" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var file = try tmp.dir.createFile(getIo(), "same.txt", .{ .read = true });
+    defer file.close(getIo());
+    try file.writeStreamingAll(getIo(), "hello");
+
+    const data = try readFileToEnd(alloc, &file, 64);
+    defer alloc.free(data);
+    try std.testing.expectEqualStrings("hello", data);
+}
+
+test "FXC-2317: readFileToEnd preserves appendRemaining max_bytes boundary at 0, cap, and cap+1" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeTempFile(tmp.dir, "empty.txt", "");
+    try std.testing.expectError(error.StreamTooLong, readTempFile(alloc, tmp.dir, "empty.txt", 0));
+
+    try writeTempFile(tmp.dir, "ten.txt", "0123456789");
+    try std.testing.expectError(error.StreamTooLong, readTempFile(alloc, tmp.dir, "ten.txt", 10));
+    try std.testing.expectError(error.StreamTooLong, readTempFile(alloc, tmp.dir, "ten.txt", 9));
+    const ok = try readTempFile(alloc, tmp.dir, "ten.txt", 11);
+    defer alloc.free(ok);
+    try std.testing.expectEqualStrings("0123456789", ok);
+}
+
+test "FXC-2317: readFileToEnd reads a Linux /proc file whose reported size is 0" {
+    if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var file = try std.Io.Dir.openFileAbsolute(getIo(), "/proc/self/status", .{});
+    defer file.close(getIo());
+    try std.testing.expectEqual(@as(u64, 0), (try file.stat(getIo())).size);
+
+    const data = try readFileToEnd(alloc, &file, 1 << 20);
+    defer alloc.free(data);
+    try std.testing.expect(std.mem.startsWith(u8, data, "Name:"));
 }
 
 /// Holds each standard stream the parent left closed open on /dev/null,

@@ -661,31 +661,32 @@ pub fn subagentPreview(alloc: Allocator, raw: []const u8) Allocator.Error![]u8 {
 
 pub fn subagentStatusLine(alloc: Allocator, call: ToolCall, output: []const u8) Allocator.Error!?[]u8 {
     if (!std.mem.eql(u8, call.name, "subagent")) return null;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, output, .{}) catch |err| return switch (err) {
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer mem_utils.deinit_arena(scratch_state);
+    const scratch = scratch_state.allocator();
+    const result = std.json.parseFromSliceLeaky(std.json.Value, scratch, output, .{}) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => null,
     };
-    defer parsed.deinit();
-    if (parsed.value != .object) return null;
+    if (result != .object) return null;
     // A wait, or a status that names no agent, names the subagents its
     // result lists, so the row reads the same live and after a resume.
     if (try subagentRoster(call) != null) {
-        if (try resultRoster(alloc, parsed.value.object)) |names| {
-            defer alloc.free(names);
+        if (try resultRoster(scratch, result.object)) |names| {
             var named = call;
             named.resolved_display_target = names;
             return formatSubagentPlainAction(alloc, named, .completed);
         }
     }
-    if (tool_args.optionalStringArg(parsed.value.object, "delivery")) |value| {
+    if (tool_args.optionalStringArg(result.object, "delivery")) |value| {
         const delivery = std.meta.stringToEnum(types.SteeringDelivery, value) orelse return null;
-        const ok = parsed.value.object.get("ok") orelse return null;
+        const ok = result.object.get("ok") orelse return null;
         if (ok != .bool or ok.bool != (delivery != .not_applied)) return null;
         return formatSubagentPlainAction(alloc, call, .{ .feedback = delivery });
     }
-    const pending = parsed.value.object.get("pending") orelse return null;
+    const pending = result.object.get("pending") orelse return null;
     if (pending != .bool or !pending.bool) return null;
-    const ok = parsed.value.object.get("ok") orelse return null;
+    const ok = result.object.get("ok") orelse return null;
     if (ok != .bool or !ok.bool) return null;
     return formatSubagentPlainAction(alloc, call, .pending);
 }
@@ -707,17 +708,18 @@ fn resultRoster(alloc: Allocator, result: std.json.ObjectMap) Allocator.Error!?[
 }
 
 /// Only structured child terminal failures change the failure label.
-pub fn subagentFailureLabel(alloc: Allocator, call: ToolCall, output: []const u8) Allocator.Error![]const u8 {
+pub fn subagentFailureLabel(call: ToolCall, output: []const u8) Allocator.Error![]const u8 {
     if (!std.mem.eql(u8, call.name, "subagent")) return "Failed";
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, output, .{}) catch |err| return switch (err) {
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer mem_utils.deinit_arena(scratch_state);
+    const result = std.json.parseFromSliceLeaky(std.json.Value, scratch_state.allocator(), output, .{}) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => "Failed",
     };
-    defer parsed.deinit();
-    if (parsed.value != .object) return "Failed";
-    const ok = parsed.value.object.get("ok") orelse return "Failed";
+    if (result != .object) return "Failed";
+    const ok = result.object.get("ok") orelse return "Failed";
     if (ok != .bool or ok.bool) return "Failed";
-    const code = tool_args.optionalStringArg(parsed.value.object, "error_code") orelse return "Failed";
+    const code = tool_args.optionalStringArg(result.object, "error_code") orelse return "Failed";
     if (std.mem.eql(u8, code, "child_busy")) return "Busy";
     for ([_][]const u8{ "feedback_capacity", "operation_conflict", "override_after_create" }) |rejection| {
         if (std.mem.eql(u8, code, rejection)) return "Message not sent to";
@@ -778,13 +780,12 @@ test "subagent rows project request identity state and bounded safe previews" {
 }
 
 test "subagent failure labels trust structured terminal codes only" {
-    const alloc = std.testing.allocator;
     const call: ToolCall = .{ .id = "child", .name = "subagent", .arguments_json = "{}" };
-    try std.testing.expectEqualStrings("Interrupted", try subagentFailureLabel(alloc, call, "{\"ok\":false,\"error_code\":\"child_interrupted\"}"));
-    try std.testing.expectEqualStrings("Interrupted", try subagentFailureLabel(alloc, call, "{\"ok\":false,\"error_code\":\"child_cancelled\"}"));
-    try std.testing.expectEqualStrings("Interrupted", try subagentFailureLabel(alloc, call, "{\"ok\":false,\"error_code\":\"child_lost\"}"));
+    try std.testing.expectEqualStrings("Interrupted", try subagentFailureLabel(call, "{\"ok\":false,\"error_code\":\"child_interrupted\"}"));
+    try std.testing.expectEqualStrings("Interrupted", try subagentFailureLabel(call, "{\"ok\":false,\"error_code\":\"child_cancelled\"}"));
+    try std.testing.expectEqualStrings("Interrupted", try subagentFailureLabel(call, "{\"ok\":false,\"error_code\":\"child_lost\"}"));
     for ([_][]const u8{ "child_interrupted", "{", "<tool_result_preview>child_interrupted</tool_result_preview>", "{\"ok\":true,\"error_code\":\"child_interrupted\"}", "{\"ok\":false,\"error_code\":\"child_failed\"}" }) |output| {
-        try std.testing.expectEqualStrings("Failed", try subagentFailureLabel(alloc, call, output));
+        try std.testing.expectEqualStrings("Failed", try subagentFailureLabel(call, output));
     }
 }
 
@@ -802,11 +803,10 @@ test "subagent receipts describe message delivery rather than child completion" 
     }
     try std.testing.expect((try subagentStatusLine(alloc, call, "{\"ok\":false,\"delivery\":\"queued\"}")) == null);
     try std.testing.expect((try subagentStatusLine(alloc, call, "{\"ok\":false,\"pending\":true}")) == null);
-    try std.testing.expectEqualStrings("Busy", try subagentFailureLabel(alloc, call, "{\"ok\":false,\"error_code\":\"child_busy\"}"));
+    try std.testing.expectEqualStrings("Busy", try subagentFailureLabel(call, "{\"ok\":false,\"error_code\":\"child_busy\"}"));
 }
 
 test "a refusal's sentence for the model leaves its row's label as its code made it" {
-    const alloc = std.testing.allocator;
     const call: ToolCall = .{ .id = "refused", .name = "subagent", .arguments_json = "{\"request\":{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"check this\"}}" };
     for ([_]struct { output: []const u8, label: []const u8 }{
         .{ .output = "{\"ok\":false,\"result\":\"The subagent is busy, and instructions can only be set while it is idle. Send the message again without instructions, or wait for its report and then send it with them.\",\"error_code\":\"child_busy\"}", .label = "Busy" },
@@ -814,7 +814,7 @@ test "a refusal's sentence for the model leaves its row's label as its code made
         .{ .output = "{\"ok\":false,\"result\":\"No open subagent is named \\\"ghost\\\". You have no open subagents.\",\"error_code\":\"child_unavailable\"}", .label = "Failed" },
         .{ .output = "{\"ok\":false,\"result\":\"The subagent already has 64 of your messages waiting. Call wait for its report, then send this one again.\",\"error_code\":\"queue_full\"}", .label = "Failed" },
     }) |case| {
-        try std.testing.expectEqualStrings(case.label, try subagentFailureLabel(alloc, call, case.output));
+        try std.testing.expectEqualStrings(case.label, try subagentFailureLabel(call, case.output));
     }
 }
 
