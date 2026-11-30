@@ -1257,7 +1257,9 @@ test "the end capture of a turn that ran no tool waits for its start capture" {
     try std.testing.expectEqual(@as(u32, 2), GateRecorder.end_at.load(.seq_cst));
 }
 
-test "the next turn and teardown wait for a start capture a turn never settled" {
+/// Runs the next turn and the host's teardown beside a start capture the turn
+/// never settled; `starter` starts the openers.
+fn nextTurnWaitsForUnsettledStart(starter: *testing_threads.Starter) !void {
     var t: TestSession = undefined;
     try t.init();
     defer t.deinit();
@@ -1270,7 +1272,7 @@ test "the next turn and teardown wait for a start capture a turn never settled" 
         defer GateRecorder.release();
         captures.begin(context, true);
         captures.start(context, &lock);
-        const opener = try std.Thread.spawn(.{}, releaseOnceCalling, .{});
+        const opener = try starter.spawn(releaseOnceCalling, .{});
         defer opener.join();
         // A fresh prompt after a turn that ended without a tool or an end
         // capture: the old start lands before the new turn begins.
@@ -1281,16 +1283,29 @@ test "the next turn and teardown wait for a start capture a turn never settled" 
     {
         GateRecorder.reset();
         var captures: TurnCapture = .{ .recorder = &GateRecorder.record };
+        defer captures.deinit();
         defer GateRecorder.release();
         captures.begin(context, true);
         captures.start(context, &lock);
-        const opener = try std.Thread.spawn(.{}, releaseOnceCalling, .{});
+        const opener = try starter.spawn(releaseOnceCalling, .{});
         defer opener.join();
         // The host tearing down mid-turn leaves no task behind.
         GateRecorder.calling.set(std.testing.io);
         captures.deinit();
         try std.testing.expectEqual(@as(u32, 1), GateRecorder.start_at.load(.seq_cst));
     }
+}
+
+test "the next turn and teardown wait for a start capture a turn never settled" {
+    var starter: testing_threads.Starter = .{};
+    try nextTurnWaitsForUnsettledStart(&starter);
+}
+
+test "a teardown whose opener cannot start still deinits its capture" {
+    // The second block's opener never runs, so the block's own deinit settles
+    // its capture instead of leaving it to the allocator's leak check.
+    var starter: testing_threads.Starter = .{ .fail_at = 1 };
+    try std.testing.expectError(error.SystemResources, nextTurnWaitsForUnsettledStart(&starter));
 }
 
 /// A start capture that takes `SlowCapture`'s 10 s through `runCapture` and
@@ -1457,12 +1472,20 @@ test "a parallel reach of the same repository waits for its one start capture" {
     const a = try t.repository("a");
     defer std.testing.allocator.free(a);
     captures.begin(context, true);
-    const first = try std.Thread.spawn(.{}, reachIn, .{ &captures, context, a, &lock });
-    while (FakeRecorder.starts.load(.seq_cst) == 0) io_mod.sleep(std.time.ns_per_ms);
-    captures.reach(context, a, "write_file", &lock);
+    // The reach thread joins once when this block ends, so a failing assertion
+    // below cannot leave it running.
+    var saved_when_returned = false;
+    {
+        const first = try std.Thread.spawn(.{}, reachIn, .{ &captures, context, a, &lock });
+        defer first.join();
+        while (FakeRecorder.starts.load(.seq_cst) == 0) io_mod.sleep(std.time.ns_per_ms);
+        captures.reach(context, a, "write_file", &lock);
+        // Read before the first thread joins: an early return from the second
+        // call would show here, while the first thread saves later.
+        saved_when_returned = FakeRecorder.saved.load(.seq_cst);
+    }
     // The second call returned only after the start capture was saved.
-    try std.testing.expect(FakeRecorder.saved.load(.seq_cst));
-    first.join();
+    try std.testing.expect(saved_when_returned);
     try std.testing.expectEqual(@as(usize, 1), FakeRecorder.starts.load(.seq_cst));
 }
 

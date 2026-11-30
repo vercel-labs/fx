@@ -5334,15 +5334,19 @@ fn publishHeldModelCall(deps: *const AgentRuntimeDeps, owned: types.ModelCallRec
 }
 
 /// The record of a turn request that returned a result, cancelled when a
-/// stop was asked for while it streamed.
+/// stop was asked for while it streamed. It keeps the estimate of the request
+/// it measured, which a resumed process calibrates from.
 fn settledCallRecord(
     provider: []const u8,
     model: []const u8,
     started_ms: i64,
     result: *const runtime_gateway_step.StreamResult,
     cancel_flag: *const std.atomic.Value(bool),
+    request_cost: ?runtime_prompt_context.RequestCost,
 ) types.ModelCallRecord {
-    return model_call_record.ofResult(provider, model, .turn, started_ms, io_mod.milliTimestamp(), result, cancel_flag.load(.seq_cst));
+    var record = model_call_record.ofResult(provider, model, .turn, started_ms, io_mod.milliTimestamp(), result, cancel_flag.load(.seq_cst));
+    if (request_cost) |cost| record.request_estimate = runtime_prompt_context.estimateOf(cost);
+    return record;
 }
 
 /// The turn's model call sink for requests made outside the step loop, such
@@ -7461,6 +7465,7 @@ fn processQueuedPromptInner(
             debug_trace.logf("skills", "explicit skill note queued index={d} bytes={d}", .{ explicit_note_index.?, section.text.len });
         }
     }
+    agent.restoreRequestTokenCalibration(job.history, job.model);
     const toolbox_menu = try toolboxMenu(arena, deps, config, agent, job, finalization, if (skill_section) |*section| section else null, request_capabilities.context_window, &within_turn_suffix);
     try appendStablePromptContext(arena, deps, config, toolbox_menu orelse if (skill_section) |section| section.text else null, &stable_prefix);
     // The session's start context, from SessionStart or SubagentStart, is the same in every request of the
@@ -8163,9 +8168,11 @@ pub fn compactionSize(agent: *const runtime_agent.Agent, capabilities: model_cap
 /// The one way context gets compacted: manual, automatic and provider-overflow
 /// compaction all come here. fx-compactor turns the raw conversation into a
 /// checkpoint; this saves it and reports progress. Null when there was
-/// nothing to compact. `alloc` owns the result.
+/// nothing to compact. `alloc` owns the result, and may be the turn's arena;
+/// `work` gives back what is freed with it, as `compactor.compact` needs.
 pub fn compactContext(
     alloc: Allocator,
+    work: Allocator,
     deps: *const AgentRuntimeDeps,
     request: ContextCompactionRequest,
 ) !?compactor.Result {
@@ -8180,7 +8187,7 @@ pub fn compactContext(
         .before_summary = request.before_summary,
     };
     if (progress.operation_id) |id| deps.compaction_activity.?.running(deps.ctx, id, .preparation);
-    return compactWithProgress(alloc, deps, request, &progress) catch |err| {
+    return compactWithProgress(alloc, work, deps, request, &progress) catch |err| {
         if (err == error.Cancelled) {
             compactor.traceEvent(trace_ctx, .transaction_failed, "stage={s} origin={s} err={s}", .{ @tagName(progress.stage), @tagName(request.activity_origin), @errorName(err) });
         } else {
@@ -8196,6 +8203,7 @@ pub fn compactContext(
 
 fn compactWithProgress(
     alloc: Allocator,
+    work: Allocator,
     deps: *const AgentRuntimeDeps,
     request: ContextCompactionRequest,
     progress: *CompactionProgress,
@@ -8205,7 +8213,7 @@ fn compactWithProgress(
     var compactor_request = request.compactor;
     compactor_request.progress = progress.interface();
     compactor_request.instructions = request.instructions;
-    var result = try compactor.compact(alloc, compactor_request) orelse {
+    var result = try compactor.compact(alloc, work, compactor_request) orelse {
         compactor.traceEvent(trace_ctx, .decision, "decision=no_op origin={s} reason=nothing_to_compact", .{@tagName(request.activity_origin)});
         if (progress.operation_id) |id| deps.compaction_activity.?.settle(deps.ctx, id, .{ .outcome = .no_op });
         return null;
@@ -8628,7 +8636,20 @@ test "compaction activity transaction settles only after publication and preserv
                 .trace_ctx = .{ .turn_id = 19 },
             },
         };
-        const result = compactContext(alloc, &deps, request);
+        // The first case runs as a turn does: the turn's arena keeps the
+        // result, and the summary works in an allocator that frees, which
+        // holds nothing once `compactContext` returns.
+        var turn_arena: std.heap.ArenaAllocator = .init(alloc);
+        defer turn_arena.deinit();
+        var work: testing_allocator.LiveBytes = .{ .child = alloc };
+        const result = if (case == 0)
+            compactContext(turn_arena.allocator(), work.allocator(), &deps, request)
+        else
+            compactContext(alloc, alloc, &deps, request);
+        if (case == 0) {
+            try std.testing.expect(work.peak > 0);
+            try std.testing.expectEqual(@as(usize, 0), work.live);
+        }
         if (case < 2) {
             var outcome = (try result).?;
             defer outcome.deinit();
@@ -8663,7 +8684,7 @@ test "compaction activity transaction settles only after publication and preserv
         deps.compaction_activity = null;
         provenance = null;
         host.cancel.store(true, .seq_cst);
-        try std.testing.expectError(error.Cancelled, compactContext(alloc, &deps, request));
+        try std.testing.expectError(error.Cancelled, compactContext(alloc, alloc, &deps, request));
         try std.testing.expect(provenance == null);
     }
 }
@@ -9721,7 +9742,11 @@ fn processQueuedPromptLoop(
                     }
                     const compaction_started_ms = io_mod.milliTimestamp();
                     // A blocked compaction takes the path a null result takes: no summary, then the turn goes on, or fails when the overflow needed it.
-                    const compaction_result: anyerror!?compactor.Result = if (pre_compact.blocked_notice != null) @as(?compactor.Result, null) else compactContext(arena, deps, .{
+                    // The turn's arena keeps the result; the summary works in
+                    // the allocator under it, which frees as the summary goes,
+                    // so a compaction does not hold its working memory until
+                    // the turn ends.
+                    const compaction_result: anyerror!?compactor.Result = if (pre_compact.blocked_notice != null) @as(?compactor.Result, null) else compactContext(arena, std.heap.c_allocator, deps, .{
                         .activity_origin = if (overflow_pending) .provider_overflow else .automatic,
                         .failure_provenance = &compaction_failure,
                         .before_summary = source.hook(),
@@ -10210,7 +10235,7 @@ fn processQueuedPromptLoop(
                 return err;
             };
             stream_result_set = true;
-            noteSettledCall(deps, finalization, &held_live_call, stream_ctx.raw_text.items.len > 0, settledCallRecord(job.provider.label(), gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag));
+            noteSettledCall(deps, finalization, &held_live_call, stream_ctx.raw_text.items.len > 0, settledCallRecord(job.provider.label(), gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt));
             const first_failure = streamFailure(stream_result);
             const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
             const auth_replay = auth_transition.decideAuthReplay(.{
@@ -10244,7 +10269,7 @@ fn processQueuedPromptLoop(
                     request_started_ms = replay_wait_started_ms;
                     var replay_hooks = modelRequestHooks(&user_hooks, job.permission_mode, deps);
                     stream_result = try streamMainCompletion(deps, arena, model_request, if (replay_hooks) |*turn_hooks| turn_hooks else null);
-                    noteSettledCall(deps, finalization, &held_live_call, stream_ctx.raw_text.items.len > 0, settledCallRecord(job.provider.label(), gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag));
+                    noteSettledCall(deps, finalization, &held_live_call, stream_ctx.raw_text.items.len > 0, settledCallRecord(job.provider.label(), gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt));
                     debug_trace.eventf(
                         "auth",
                         "authenticated_request_replayed",

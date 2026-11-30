@@ -253,6 +253,7 @@ test {
     _ = @import("core/hosts/runtime_profile.zig");
     _ = @import("core/hosts/url_opener.zig");
     _ = @import("core/hosts/wasm.zig");
+    _ = @import("core/images/clipboard_read.zig");
     _ = @import("core/images/image_attachments.zig");
     _ = @import("core/images/image_commands.zig");
     _ = @import("core/images/image_data.zig");
@@ -321,6 +322,7 @@ test {
     _ = @import("core/mcp_host/config_file.zig");
     _ = @import("core/mcp_host/credentials.zig");
     _ = @import("core/mcp_host/dropped_tools.zig");
+    _ = @import("core/mcp_host/host.zig");
     _ = @import("core/mcp_host/idle_control.zig");
     _ = @import("core/mcp_host/kept_sign_outs.zig");
     _ = @import("core/mcp_host/login.zig");
