@@ -140,6 +140,25 @@ class UnitTestShardTests(unittest.TestCase):
             self.assertIn("tools/two/run.zig", found[0])
         self.assertIn('    _ = @import("core/one/file.zig");\n', shards.imports_text({"core/one/file": 1}))
 
+    def test_the_imports_file_may_only_import_test_files(self) -> None:
+        # The module boundary checks skip this file, so it must not import a
+        # module's inner file unless that file has tests of its own.
+        files = {"core/one/file": 5, "core/two/inner": 0}
+        with tempfile.TemporaryDirectory() as tmp:
+            src = fake_src(pathlib.Path(tmp), files)
+            path = src / shards.IMPORTS_FILE
+            listed = shards.imports_text(shards.test_files(src))
+            path.write_text(listed, encoding="utf-8")
+            self.assertEqual([], shards.imports_problems(src))
+            path.write_text(listed.replace("}\n", '    _ = @import("core/two/inner.zig");\n}\n'), encoding="utf-8")
+            found = shards.imports_problems(src)
+            self.assertEqual(1, len(found), found)
+            self.assertIn("core/two/inner.zig, which has no named tests", found[0])
+            path.write_text(listed + 'const inner = @import("core/two/inner.zig");\n', encoding="utf-8")
+            found = shards.imports_problems(src)
+            self.assertEqual(1, len(found), found)
+            self.assertIn("outside its list", found[0])
+
     def test_each_unit_shard_writes_the_imports_file_before_it_builds(self) -> None:
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         test_step = ci[ci.index("  zig_mode:\n") :]
