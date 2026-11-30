@@ -920,6 +920,7 @@ const TestApp = struct {
         self.workspace_identity.deinit(self.alloc);
         self.selected_model.deinit(self.alloc);
         self.permission_engine.deinit(self.alloc);
+        self.agent().session.deinit(self.alloc);
         self.agent().session_persistence.deinit(self.alloc);
         self.agent().worker.deinit(std.heap.c_allocator);
         self.skills.deinit(std.heap.c_allocator);
@@ -1605,4 +1606,5 @@ test "app_bootstrap_runtime keeps launch profile model for main agent while keep
     try std.testing.expectEqualStrings("profile-model", app.selected_model.items);
     try std.testing.expectEqual(config_runtime.ModelSource.compiled_default, app.instances.seed.model_source);
     try std.testing.expectEqualStrings("model-x", app.instances.seed.selected_model);
+    try std.testing.expectEqual(@as(?[]const u8, null), app.instances.seed.launchDefaults().model_override);
 }
