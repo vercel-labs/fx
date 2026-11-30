@@ -1,7 +1,7 @@
 //! Reads a clipboard image off the input loop, for `/paste` and Ctrl+V.
 //!
 //! osascript can take seconds to export a large image, so `start` returns at
-//! once and a worker thread runs the export. The export stops at `timeout`,
+//! once and an `std.Io` task runs the export. The export stops at `timeout`,
 //! or when shutdown sets the cancel flag, which kills osascript within one
 //! poll (`image_attachments.loadClipboardImageAttachment`). The loop takes
 //! the finished read in its fact collection with `take` and attaches the
@@ -89,8 +89,8 @@ pub const Start = enum { started, busy, unsupported };
 
 const Phase = enum { idle, reading, done };
 
-/// One per app, on the loop thread. The worker writes only `phase` and
-/// `outcome`, under `mutex`, and reads `cancel`.
+/// One per app, on the loop thread. The read's task writes only `phase`
+/// and `outcome`, under `mutex`, and reads `cancel`.
 pub const Runtime = struct {
     loader: Loader = system_loader,
     timeout: std.Io.Clock.Duration = default_timeout,
@@ -98,12 +98,13 @@ pub const Runtime = struct {
     phase: Phase = .idle,
     outcome: ?Outcome = null,
     cancel: std.atomic.Value(bool) = .init(false),
-    /// Loop thread only.
-    thread: ?std.Thread = null,
+    /// The running read's task, which `take` and `deinit` await. Loop
+    /// thread only.
+    task: ?std.Io.Future(void) = null,
     requester: ?*const anyopaque = null,
     /// Loop thread only.
     on_no_image: NoImage = .notice,
-    /// Tests only: the next worker spawn fails with this error.
+    /// Tests only: the next task fails to start with this error.
     test_spawn_error: if (builtin.is_test) ?anyerror else void = if (builtin.is_test) null else {},
 
     /// Starts a read for `requester` and returns at once. `.busy` while a
@@ -131,7 +132,7 @@ pub const Runtime = struct {
 
         var within = budget;
         within.cancel_flag = &self.cancel;
-        self.thread = self.spawnWorker(alloc, within) catch |err| {
+        self.task = self.startTask(alloc, within) catch |err| {
             self.mutex.lockUncancelable(io);
             self.phase = .idle;
             self.mutex.unlock(io);
@@ -144,11 +145,13 @@ pub const Runtime = struct {
         return .started;
     }
 
-    fn spawnWorker(self: *Runtime, alloc: Allocator, budget: CaptureBudget) !std.Thread {
+    /// The export blocks on osascript, so it must run beside the loop, never
+    /// inline: `concurrent`, not `async`.
+    fn startTask(self: *Runtime, alloc: Allocator, budget: CaptureBudget) !std.Io.Future(void) {
         if (comptime builtin.is_test) {
             if (self.test_spawn_error) |err| return err;
         }
-        return std.Thread.spawn(.{}, run, .{ self, alloc, budget });
+        return io_mod.getIo().concurrent(run, .{ self, alloc, budget });
     }
 
     fn run(self: *Runtime, alloc: Allocator, budget: CaptureBudget) void {
@@ -172,9 +175,9 @@ pub const Runtime = struct {
         self.outcome = null;
         self.phase = .idle;
         self.mutex.unlock(io);
-        // The worker stored its outcome last, so it is returning.
-        if (self.thread) |thread| thread.join();
-        self.thread = null;
+        // The task stored its outcome last, so it is returning.
+        if (self.task) |*task| task.await(io);
+        self.task = null;
         const requester = self.requester;
         self.requester = null;
         const on_no_image = self.on_no_image;
@@ -195,12 +198,13 @@ pub const Runtime = struct {
         debug_trace.logf("images", "event=clipboard_read_requester_closed", .{});
     }
 
-    /// Stops a read in flight and waits for its worker, which kills
-    /// osascript at its next poll. A finished read nobody took is freed and
-    /// logged as dropped.
+    /// Stops a read in flight and awaits its task, which kills osascript at
+    /// its next poll, so shutdown never waits out the deadline
+    /// (`ClipboardRead.tla` ShutdownNeverWaitsForDeadline). A finished read
+    /// nobody took is freed and logged as dropped.
     pub fn deinit(self: *Runtime, alloc: Allocator) void {
         self.cancel.store(true, .seq_cst);
-        if (self.thread) |thread| thread.join();
+        if (self.task) |*task| task.await(io_mod.getIo());
         if (self.outcome) |*outcome| {
             debug_trace.logf("images", "event=clipboard_read_dropped reason=shutdown outcome={s}", .{switch (outcome.*) {
                 .failed => |err| @errorName(err),
@@ -297,7 +301,7 @@ test "a clipboard read returns at once while the export blocks, refuses a second
     try std.testing.expectEqual(@as(?*const anyopaque, &agent_a), finished.requester);
     try std.testing.expectEqual(NoImage.notice, finished.on_no_image);
     try std.testing.expect(runtime.take() == null);
-    try std.testing.expect(runtime.thread == null);
+    try std.testing.expect(runtime.task == null);
 
     // Taken, so the next paste reads again, here for Ctrl+V.
     try std.testing.expectEqual(Start.started, try runtime.start(std.testing.allocator, &agent_b, .paste_text));
@@ -325,7 +329,7 @@ test "shutdown cancels a blocked clipboard read and joins its worker" {
 
     runtime.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u32, 1), scripted.cancelled.load(.seq_cst));
-    try std.testing.expect(runtime.thread == null);
+    try std.testing.expect(runtime.task == null);
     try std.testing.expect(runtime.outcome == null);
     try std.testing.expect(!runtime.cancel.load(.seq_cst));
 }
@@ -385,7 +389,7 @@ test "a failed worker spawn leaves no read running and the next paste starts one
 
     try std.testing.expectError(error.SystemResources, runtime.start(std.testing.allocator, &agent_a, .notice));
     try std.testing.expect(runtime.phase == .idle);
-    try std.testing.expect(runtime.thread == null);
+    try std.testing.expect(runtime.task == null);
     try std.testing.expect(runtime.requester == null);
     try std.testing.expect(runtime.take() == null);
 
@@ -401,7 +405,7 @@ test "a clipboard read is silent where clipboard images are unsupported" {
     var runtime: Runtime = .{ .loader = .{ .load = ScriptedLoader.load, .supported = false } };
     defer runtime.deinit(std.testing.allocator);
     try std.testing.expectEqual(Start.unsupported, try runtime.start(std.testing.allocator, &agent_a, .notice));
-    try std.testing.expect(runtime.thread == null);
+    try std.testing.expect(runtime.task == null);
     try std.testing.expect(runtime.take() == null);
 }
 
@@ -509,7 +513,7 @@ fn playSequence(next: anytype) !void {
             },
             else => {
                 runtime.deinit(std.testing.allocator);
-                try std.testing.expect(runtime.thread == null);
+                try std.testing.expect(runtime.task == null);
                 try std.testing.expect(runtime.outcome == null);
                 expect = .idle;
                 requester = null;
@@ -571,7 +575,7 @@ test "clipboard reads keep one read at a time on seeded random step sequences" {
     }
 }
 
-/// Finishes after a random short delay, so the worker stores its outcome at
+/// Finishes after a random short delay, so the task stores its outcome at
 /// different moments relative to the loop's take and shutdown.
 const JitterLoader = struct {
     prng: std.Random.DefaultPrng,
@@ -604,10 +608,10 @@ test "clipboard reads survive the worker finishing at any moment around take and
                 try std.testing.expect(runtime.take() == null);
             }
         }
-        // Whatever the worker has done by now, shutdown joins it and frees
+        // Whatever the task has done by now, shutdown awaits it and frees
         // anything left exactly once.
         runtime.deinit(std.testing.allocator);
-        try std.testing.expect(runtime.thread == null);
+        try std.testing.expect(runtime.task == null);
         try std.testing.expect(runtime.outcome == null);
     }
     try std.testing.expect(taken <= 500);
