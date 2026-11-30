@@ -10401,21 +10401,8 @@ test "B1796 U2: once on ext_a retargeted to existing ext_b file cleared by auto 
 
 test "1795_U1: external no-op write under read ask rule keeps once across recheck with exact read grant only" {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "workspace");
-    try tmp.dir.createDirPath(std.testing.io, "external");
-    {
-        var f = try tmp.dir.createFile(std.testing.io, "external/secret.txt", .{});
-        defer f.close(std.testing.io);
-        try f.writeStreamingAll(std.testing.io, "same\n");
-    }
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    const external = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "external");
-    defer alloc.free(external);
-    const secret_path = try std.Io.Dir.path.join(alloc, &.{ external, "secret.txt" });
-    defer alloc.free(secret_path);
+    var fx = try ExternalNoopFixture.init(alloc);
+    defer fx.deinit(alloc);
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -10423,20 +10410,8 @@ test "1795_U1: external no-op write under read ask rule keeps once across rechec
     var worker: WorkerRuntime = .{};
     defer worker.deinit(alloc);
     var seq = SequencePrompter{ .decisions = &.{ .once, .deny } };
-    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
-    input.workspace_root = workspace;
-    input.permission_prompter = seq.prompter();
-    var rules = [_]types.PermissionRule{.{
-        .permission = @constCast("read_file"),
-        .pattern = @constCast("*"),
-        .action = .ask,
-    }};
-    input.permission_rules = .{ .rules = &rules };
-    const call: ToolCall = .{
-        .id = "1795-u1",
-        .name = "write_file",
-        .arguments_json = try arena.print("{{\"path\":\"{s}\",\"content\":\"same\\n\"}}", .{secret_path}),
-    };
+    const input = fx.input(&worker, &seq);
+    const call = try writeNoopCall(arena, "1795-u1", fx.secret_path);
 
     const initial = try requestPermissionOutcome(input, arena, call, .ask, &.{});
     try std.testing.expectEqual(@as(usize, 1), seq.calls);
@@ -10461,7 +10436,7 @@ test "1795_U1: external no-op write under read ask rule keeps once across rechec
     var read_count: usize = 0;
     for (once_grants) |grant| {
         if (std.mem.eql(u8, grant.tool_name, "read")) {
-            try std.testing.expectEqualStrings(secret_path, grant.target_path);
+            try std.testing.expectEqualStrings(fx.secret_path, grant.target_path);
             read_count += 1;
         }
     }
@@ -10541,43 +10516,40 @@ const ExternalNoopFixture = struct {
     link_path: ?[]u8 = null,
     rules: [1]types.PermissionRule,
 
-    fn init(alloc: Allocator, with_retarget: bool) !ExternalNoopFixture {
+    fn init(alloc: Allocator) !ExternalNoopFixture {
         var tmp = std.testing.tmpDir(.{});
         errdefer tmp.cleanup();
         try tmp.dir.createDirPath(std.testing.io, "workspace");
         try tmp.dir.createDirPath(std.testing.io, "external");
         try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "external/secret.txt", .data = "same\n" });
-        if (with_retarget) {
-            try tmp.dir.createDirPath(std.testing.io, "ext_b");
-            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ext_b/secret.txt", .data = "same\n" });
-        }
         const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
         errdefer alloc.free(workspace);
         const external = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "external");
         errdefer alloc.free(external);
-        const ext_b = if (with_retarget) try io_mod.dirRealpathAlloc(alloc, tmp.dir, "ext_b") else null;
-        errdefer if (ext_b) |path| alloc.free(path);
         const secret_path = try std.Io.Dir.path.join(alloc, &.{ external, "secret.txt" });
         errdefer alloc.free(secret_path);
-        var link_path: ?[]u8 = null;
-        errdefer if (link_path) |path| alloc.free(path);
-        if (with_retarget) {
-            try tmp.dir.symLink(std.testing.io, external, "workspace/link", .{ .is_directory = true });
-            link_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "link", "secret.txt" });
-        }
         return .{
             .tmp = tmp,
             .workspace = workspace,
             .external = external,
-            .ext_b = ext_b,
             .secret_path = secret_path,
-            .link_path = link_path,
             .rules = .{.{
                 .permission = @constCast("read_file"),
                 .pattern = @constCast("*"),
                 .action = .ask,
             }},
         };
+    }
+
+    fn initWithRetarget(alloc: Allocator) !ExternalNoopFixture {
+        var fx = try init(alloc);
+        errdefer fx.deinit(alloc);
+        try fx.tmp.dir.createDirPath(std.testing.io, "ext_b");
+        try fx.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ext_b/secret.txt", .data = "same\n" });
+        fx.ext_b = try io_mod.dirRealpathAlloc(alloc, fx.tmp.dir, "ext_b");
+        try fx.tmp.dir.symLink(std.testing.io, fx.external, "workspace/link", .{ .is_directory = true });
+        fx.link_path = try std.Io.Dir.path.join(alloc, &.{ fx.workspace, "link", "secret.txt" });
+        return fx;
     }
 
     fn deinit(self: *ExternalNoopFixture, alloc: Allocator) void {
@@ -10617,7 +10589,7 @@ fn writeNoopCall(arena: Allocator, id: []const u8, path: []const u8) !ToolCall {
 
 test "1795_U3: external no-op write answered always keeps lasting grant unchanged without read" {
     const alloc = std.testing.allocator;
-    var fx = try ExternalNoopFixture.init(alloc, false);
+    var fx = try ExternalNoopFixture.init(alloc);
     defer fx.deinit(alloc);
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -10656,7 +10628,7 @@ test "1795_U3: external no-op write answered always keeps lasting grant unchange
 
 test "1998_U1: reveal-once on external no-op write keeps no edit grant and reprompts if file changes on disk" {
     const alloc = std.testing.allocator;
-    var fx = try ExternalNoopFixture.init(alloc, false);
+    var fx = try ExternalNoopFixture.init(alloc);
     defer fx.deinit(alloc);
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -10696,7 +10668,7 @@ test "1998_U1: reveal-once on external no-op write keeps no edit grant and repro
 
 test "1998_U2: always on external no-op write survives two rechecks without read in grant_offer and reprompts on retarget" {
     const alloc = std.testing.allocator;
-    var fx = try ExternalNoopFixture.init(alloc, true);
+    var fx = try ExternalNoopFixture.initWithRetarget(alloc);
     defer fx.deinit(alloc);
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -10889,21 +10861,8 @@ test "2090_U1: workspace reveal-once in auto mode fails closed and reviews or pr
 
 test "2090_U5: read_file deny rule is not bypassed on always no-op recheck" {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "workspace");
-    try tmp.dir.createDirPath(std.testing.io, "external");
-    {
-        var f = try tmp.dir.createFile(std.testing.io, "external/secret.txt", .{});
-        defer f.close(std.testing.io);
-        try f.writeStreamingAll(std.testing.io, "same\n");
-    }
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    const external = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "external");
-    defer alloc.free(external);
-    const secret_path = try std.Io.Dir.path.join(alloc, &.{ external, "secret.txt" });
-    defer alloc.free(secret_path);
+    var fx = try ExternalNoopFixture.init(alloc);
+    defer fx.deinit(alloc);
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -10911,31 +10870,14 @@ test "2090_U5: read_file deny rule is not bypassed on always no-op recheck" {
     var worker: WorkerRuntime = .{};
     defer worker.deinit(alloc);
     var seq = SequencePrompter{ .decisions = &.{ .always, .deny } };
-    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
-    input.workspace_root = workspace;
-    input.permission_prompter = seq.prompter();
-    var ask_rules = [_]types.PermissionRule{.{
-        .permission = @constCast("read_file"),
-        .pattern = @constCast("*"),
-        .action = .ask,
-    }};
-    input.permission_rules = .{ .rules = &ask_rules };
-    const call: ToolCall = .{
-        .id = "2090-u5",
-        .name = "write_file",
-        .arguments_json = try arena.print("{{\"path\":\"{s}\",\"content\":\"same\\n\"}}", .{secret_path}),
-    };
+    const input = fx.input(&worker, &seq);
+    const call = try writeNoopCall(arena, "2090-u5", fx.secret_path);
 
     const initial = try requestPermissionOutcome(input, arena, call, .ask, &.{});
     try std.testing.expectEqual(@as(usize, 1), seq.calls);
     try std.testing.expectEqual(ToolPermissionDecision.always, initial.decision);
 
-    var deny_rules = [_]types.PermissionRule{.{
-        .permission = @constCast("read_file"),
-        .pattern = @constCast("*"),
-        .action = .deny,
-    }};
-    input.permission_rules = .{ .rules = &deny_rules };
+    fx.rules[0].action = .deny;
     const recheck = try revalidateLiveActionPermissionOutcome(
         input,
         arena,
