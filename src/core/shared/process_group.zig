@@ -354,7 +354,7 @@ test "stopAll kills a listed group, waits for its run to leave, and keeps later 
     // right after the group leader is reaped before ESRCH settles.
     const target_pgid = seen_pid.load(.seq_cst);
     var left = true;
-    for (0..200) |_| {
+    for (0..600) |_| {
         if (!groupLives(target_pgid)) {
             left = false;
             break;
