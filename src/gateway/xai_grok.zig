@@ -844,30 +844,7 @@ fn writeTestErrorResponse(zio: std.Io, stream: std.Io.net.Stream, body_bytes: us
     try writer.interface.flush();
 }
 
-const XaiTestEnvironment = struct {
-    alloc: Allocator,
-    map: std.process.Environ.Map,
-
-    fn install(alloc: Allocator, responses_url: []const u8) !*@This() {
-        const self = try alloc.create(@This());
-        errdefer alloc.destroy(self);
-        self.* = .{
-            .alloc = alloc,
-            .map = std.process.Environ.Map.init(alloc),
-        };
-        errdefer self.map.deinit();
-        try self.map.put(e2e_endpoint_env, responses_url);
-        io_mod.setEnvironMap(&self.map);
-        return self;
-    }
-
-    fn deinit(self: *@This()) void {
-        io_mod.resetEnvironForTest();
-        self.map.deinit();
-        const alloc = self.alloc;
-        alloc.destroy(self);
-    }
-};
+const raw_answer_testing = @import("raw_answer_testing.zig");
 
 fn runXaiTestStream(deadline: ?std.Io.Clock.Timestamp) !stream_provider.Result {
     var delivery = stream_provider.DeliveryCertainty.init();
@@ -898,7 +875,7 @@ test "xAI Grok request deadline closes slow headers and stalled SSE" {
             .{fixture.port()},
         );
         defer std.testing.allocator.free(url);
-        const environment = try XaiTestEnvironment.install(std.testing.allocator, url);
+        const environment = try raw_answer_testing.Env.install(std.testing.allocator, &.{.{ e2e_endpoint_env, url }});
         defer environment.deinit();
 
         const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
@@ -926,7 +903,7 @@ test "xAI Grok agent stream closes a silent body as stalled so recovery restarts
     try fixture.start();
     const url = try std.testing.allocator.print("http://127.0.0.1:{d}/responses", .{fixture.port()});
     defer std.testing.allocator.free(url);
-    const environment = try XaiTestEnvironment.install(std.testing.allocator, url);
+    const environment = try raw_answer_testing.Env.install(std.testing.allocator, &.{.{ e2e_endpoint_env, url }});
     defer environment.deinit();
 
     var delivery = stream_provider.DeliveryCertainty.init();
@@ -972,7 +949,7 @@ test "xAI Grok error-body reader accepts the exact bound and replaces one beyond
             .{fixture.port()},
         );
         defer std.testing.allocator.free(url);
-        const environment = try XaiTestEnvironment.install(std.testing.allocator, url);
+        const environment = try raw_answer_testing.Env.install(std.testing.allocator, &.{.{ e2e_endpoint_env, url }});
         defer environment.deinit();
 
         var result = try runXaiTestStream(null);

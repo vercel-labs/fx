@@ -3148,20 +3148,6 @@ test "pending prompt on a full screen is visible before adoption and keeps its r
     try std.testing.expectEqualStrings(adopted, quiet);
 }
 
-fn gridRowsText(alloc: std.mem.Allocator, physical: *vt_emulator.Grid) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
-    var row_text: std.ArrayList(u8) = .empty;
-    defer row_text.deinit(alloc);
-    for (1..physical.rows + 1) |row| {
-        row_text.clearRetainingCapacity();
-        try physical.rowTextTrimmed(@intCast(row), &row_text);
-        try out.appendSlice(alloc, row_text.items);
-        try out.append(alloc, '\n');
-    }
-    return out.toOwnedSlice(alloc);
-}
-
 const PendingCardKind = enum { submitted_prompt, steering };
 
 /// Paints `message` as a pending card above the thinking row in a pane `rows`
@@ -3216,7 +3202,7 @@ fn expectPendingCardFrames(
         },
     }
     _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
-    const pending = try gridRowsText(alloc, &physical);
+    const pending = try rewritePublicationText(alloc, &physical, "");
     defer alloc.free(pending);
     try std.testing.expectEqualStrings(expected_pending, pending);
 
@@ -3228,7 +3214,7 @@ fn expectPendingCardFrames(
     defer alloc.free(card_text);
     _ = try app.shell.writeUserPromptCard(alloc, &app.metrics, .{ .text = card_text }, true, &.{});
     _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
-    const written = try gridRowsText(alloc, &physical);
+    const written = try rewritePublicationText(alloc, &physical, "");
     defer alloc.free(written);
     try std.testing.expectEqualStrings(expected_written, written);
     const transcript = try rewritePublicationText(alloc, &physical, history.items);

@@ -9,7 +9,7 @@ import * as messagesFake from "./fixtures/anthropic-messages";
 import * as responsesFake from "./fixtures/responses";
 import { holdChildAnswer, logLines, rootSessionIds, savedText } from "./saved-sessions";
 import { TmuxSession, reviewedActionEvidence, tmuxAvailable } from "./tmux-helpers";
-import { collectFiles, installCommandHelper, waitForCondition } from "./fixtures/shared-helpers";
+import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondition } from "./fixtures/shared-helpers";
 
 async function withReasoning(response: Response, ...deltas: Record<string, unknown>[]) {
   const prefix = deltas.map(delta => `data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}\n\n`).join("");
@@ -81,6 +81,29 @@ describe("configured providers", () => {
       expect(f.requests.every(request => request.authorization === null)).toBe(true);
     } finally { f.close(); }
   }, 45000);
+
+  test.skipIf(!ipv6LoopbackAvailable())("a connection whose base_url is http://[::1]:<port>/v1 answers fx ask over the IPv6 loopback address", async () => {
+    const f = fixture();
+    const hosts: string[] = [];
+    const server = Bun.serve({
+      hostname: "::1", port: 0,
+      async fetch(request) {
+        hosts.push(`${new URL(request.url).pathname} ${request.headers.get("host")}`);
+        return completion((await request.json() as any).model, "answered on [::1]");
+      },
+    });
+    try {
+      f.settings.providers.local.base_url = `http://[::1]:${server.port}/v1`;
+      f.save();
+      const result = await runFx(["ask", "--json", "--no-save", "hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      expect(result.stderr).toBe("");
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.stdout).output).toBe("answered on [::1]");
+      expect(hosts).toEqual([`/v1/chat/completions [::1]:${server.port}`]);
+      // Nothing went to the fixture's own server on 127.0.0.1.
+      expect(f.requests).toEqual([]);
+    } finally { server.stop(true); f.close(); }
+  }, 25000);
 
   test("reasoning-only completion after silent tools reaches the continuation request", async () => {
     let calls = 0;

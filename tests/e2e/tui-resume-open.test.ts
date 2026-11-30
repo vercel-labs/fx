@@ -363,7 +363,7 @@ test.skipIf(!tmuxAvailable())(
         FX_TRACE_SCOPES: "frame_commit,session,theme",
       });
       active = await TmuxSession.create({
-        cmd: `${FX_BIN} --instances 2`,
+        cmd: `"${FX_BIN}" --instances 2`,
         cwd: fixture.workspace,
         env: fixture.env,
         stderrPath: fixture.stderrPath,
