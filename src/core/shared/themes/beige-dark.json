@@ -2,21 +2,21 @@
   "type": "dark",
   "colors": {
     "link": "#88C7EB",
-    "inline_code": "#F6AE82",
+    "inline_code": "#BAB09C",
     "dim": "#ADA490",
     "hint": "#DDD7C9",
     "statusline": "#BAB09C",
-    "divider": "#79715E",
+    "divider": "#8B836F",
     "tag": {
       "fg": "#F3EEE3",
       "bold": true
     },
     "subtitle": {
-      "fg": "#FDAB81",
+      "fg": "#DDD7C9",
       "bold": true
     },
     "selected_completion": {
-      "fg": "#FDAB81",
+      "fg": "#FCA67A",
       "bold": true
     },
     "approval_button_inactive": {
@@ -24,7 +24,7 @@
       "bg": "#614E28"
     },
     "system_notice_label": {
-      "fg": "#C4BFB5",
+      "fg": "#FCA67A",
       "bold": true
     },
     "system_notice_text": "#DDD7C9",
@@ -41,7 +41,7 @@
     "diff_removed_word": {
       "bg": "#5C2622"
     },
-    "permission_auto": "#FDAB81",
+    "permission_auto": "#FCA67A",
     "user_card_marker": "#FCA67A",
     "user_card_accent": "#DDD7C9",
     "task_completed": "#8DF695",
@@ -49,13 +49,13 @@
     "tool_stderr": "#F2CC60",
     "accent": "#FCA67A",
     "heading": {
-      "fg": "#FDAB81",
+      "fg": "#DDD7C9",
       "bold": true
     },
-    "quote": "#786F5C",
-    "list_marker": "#FCA67A",
+    "quote": "#8B836F",
+    "list_marker": "#ADA490",
     "rule": "#8B836F",
-    "agent_1": "#88C7EB",
+    "agent_1": "#A9B8FF",
     "agent_2": "#29D5BD",
     "agent_3": "#83D072",
     "agent_4": "#D4BF36",
@@ -63,18 +63,18 @@
     "agent_6": "#FDC495"
   },
   "syntax": {
-    "keyword": "#FDAB81",
-    "string": "#9ECF80",
-    "number": "#88C7EB",
+    "keyword": "#FCA67A",
+    "string": "#8DF695",
+    "number": "#F2CC60",
     "comment": {
-      "fg": "#ADA48F",
+      "fg": "#ADA490",
       "italic": true
     },
-    "function": "#CFB2FD",
-    "variable": "#F2CC60",
-    "operator": "#C7BDA8",
-    "type": "#88C7EB",
-    "constant": "#CFB2FD",
+    "function": "#88C7EB",
+    "variable": "#DDD7C9",
+    "operator": "#DDD7C9",
+    "type": "#D4BF36",
+    "constant": "#F2CC60",
     "punctuation": "#BAB09C"
   }
 }

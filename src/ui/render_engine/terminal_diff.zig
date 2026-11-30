@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const types = @import("../../core/shared/types.zig");
 const ui_terminal = @import("../terminal/terminal.zig");
+const shared_theme = @import("../../core/shared/theme.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 const frame_cell_match = @import("frame_cell_match.zig");
 const frame_scroll_plan = @import("frame_scroll_plan.zig");
@@ -641,10 +642,50 @@ fn composeWireFrame(
         }
     }
 
+    try writeThemeForeground(&wire_frame.writer, shared_theme.current().foreground, movement.reset == .ris);
     try writeCursorPosition(&wire_frame.writer, target.*);
     if (input.synchronized_update) try wire_frame.writer.writeAll("\x1b[?2026l");
     if (target.cursor_visible) try wire_frame.writer.writeAll("\x1b[?25h");
     return prefix_len;
+}
+
+/// The default text color fx last gave the terminal. Null is the terminal's
+/// own, which it has at startup and again after RIS.
+var terminal_foreground: ?shared_theme.Rgb = null;
+
+/// Gives the terminal the theme's default text color when it differs from
+/// the one the terminal has. A theme without one writes nothing, so its
+/// frames stay byte for byte what they were.
+fn writeThemeForeground(writer: *std.Io.Writer, wanted: ?shared_theme.Rgb, after_ris: bool) std.Io.Writer.Error!void {
+    if (after_ris) terminal_foreground = null;
+    if (std.meta.eql(wanted, terminal_foreground)) return;
+    try ui_terminal.writeForeground(writer, wanted);
+    terminal_foreground = wanted;
+}
+
+test "frames give the terminal a theme's foreground once and again after RIS" {
+    defer terminal_foreground = null;
+    terminal_foreground = null;
+    const moon: shared_theme.Rgb = .{ .r = 0xC8, .g = 0xD3, .b = 0xF5 };
+    var buf: [64]u8 = undefined;
+
+    var writer: std.Io.Writer = .fixed(&buf);
+    try writeThemeForeground(&writer, null, false);
+    try std.testing.expectEqualStrings("", writer.buffered());
+
+    try writeThemeForeground(&writer, moon, false);
+    try std.testing.expectEqualStrings("\x1b]10;#c8d3f5\x1b\\", writer.buffered());
+
+    writer = .fixed(&buf);
+    try writeThemeForeground(&writer, moon, false);
+    try std.testing.expectEqualStrings("", writer.buffered());
+
+    try writeThemeForeground(&writer, moon, true);
+    try std.testing.expectEqualStrings("\x1b]10;#c8d3f5\x1b\\", writer.buffered());
+
+    writer = .fixed(&buf);
+    try writeThemeForeground(&writer, null, false);
+    try std.testing.expectEqualStrings(ui_terminal.foreground_reset_sequence, writer.buffered());
 }
 
 fn recoverPartialFrame(

@@ -887,7 +887,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await s.sendLiteralText("/theme ");
       const menu = await s.waitForText("olive greens, like a handheld game screen", 5_000);
-      for (const name of ["phosphor", "breadbin", "dotmatrix", "beige", "geist"]) expect(menu).toContain(name);
+      for (const name of ["geist", "breadbin", "dotmatrix", "beige"]) expect(menu).toContain(name);
 
       await clearRenameComposer(s);
       await s.sendText("/theme dotmatrix");
@@ -903,7 +903,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(await s.capturePane()).not.toContain("not a dark theme");
 
       await s.sendText("/theme nope");
-      await s.waitForText("no theme named nope; choose phosphor, breadbin, dotmatrix, beige, or geist", 5_000);
+      await s.waitForText("no theme named nope; choose geist, breadbin, dotmatrix, or beige", 5_000);
 
       expect(gateway!.requests).toHaveLength(0);
       expect(readFileSync(stderrPath, "utf8")).toBe("");

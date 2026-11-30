@@ -102,6 +102,10 @@ pub const Theme = struct {
     agent_4_style: []const u8 = "",
     agent_5_style: []const u8 = "",
     agent_6_style: []const u8 = "",
+    /// The terminal's default text color while the theme is active: reply
+    /// text and everything else fx writes without a color. Null leaves the
+    /// terminal's own color.
+    foreground: ?Rgb = null,
     syntax: SyntaxPalette,
 };
 
@@ -767,6 +771,14 @@ fn parseSlotSpec(value: std.json.Value) ParseError!SlotSpec {
 }
 
 fn applySlot(theme: *Theme, alloc: std.mem.Allocator, json_key: []const u8, spec: SlotSpec, options: ParseOptions) ParseError!void {
+    if (std.mem.eql(u8, json_key, "foreground")) {
+        // The terminal's default color, not an escape fx writes before text,
+        // so it takes one color and nothing else.
+        const fg = spec.fg orelse return error.InvalidTheme;
+        if (spec.bg != null or spec.bold or spec.italic) return error.InvalidTheme;
+        theme.foreground = fg;
+        return;
+    }
     if (std.mem.eql(u8, json_key, "diff_added_marker") or std.mem.eql(u8, json_key, "diff_removed_marker")) {
         // Markers resolve both capability forms from one color so the
         // terminal picks at render time, matching the builtin contract.
@@ -1108,11 +1120,10 @@ fn shipped(comptime name: []const u8, comptime description: []const u8) NamedThe
 }
 
 pub const named_themes = [_]NamedTheme{
-    shipped("phosphor", "green phosphor with rainbow accents"),
+    shipped("geist", "grays and teal, only colors from the Geist palette"),
     shipped("breadbin", "light blue and lavender, like an 8-bit home computer"),
     shipped("dotmatrix", "olive greens, like a handheld game screen"),
     shipped("beige", "cream, brown, and olive, like a beige PC"),
-    shipped("geist", "grays and blue, only colors from the Geist palette"),
 };
 
 pub fn namedTheme(name: []const u8) ?NamedTheme {
@@ -1389,6 +1400,24 @@ test "parse resolves a native theme overlay on the matching builtin" {
     // Untouched slots inherit the builtin variant.
     try std.testing.expectEqualStrings(fx_dark.hint_style, theme.hint_style);
     try std.testing.expectEqualStrings(fx_dark.syntax.string_style, theme.syntax.string_style);
+}
+
+test "parse reads foreground as one color for the terminal's default text" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const theme = try parse(alloc, "{ \"colors\": { \"foreground\": \"#C8D3F5\" } }", .{ .truecolor = true });
+    try std.testing.expectEqual(Rgb{ .r = 0xC8, .g = 0xD3, .b = 0xF5 }, theme.foreground.?);
+    try std.testing.expect(fx_dark.foreground == null);
+    try std.testing.expect((try parse(alloc, "{ \"colors\": { \"link\": \"#58A6FF\" } }", .{})).foreground == null);
+    for (named_themes) |named| {
+        try std.testing.expect((try parse(alloc, named.bytes(false), .{})).foreground == null);
+        try std.testing.expect((try parse(alloc, named.bytes(true), .{})).foreground == null);
+    }
+
+    try std.testing.expectError(error.InvalidTheme, parse(alloc, "{ \"colors\": { \"foreground\": { \"fg\": \"#C8D3F5\", \"bold\": true } } }", .{}));
+    try std.testing.expectError(error.InvalidTheme, parse(alloc, "{ \"colors\": { \"foreground\": { \"bg\": \"#000000\" } } }", .{}));
 }
 
 test "parse honors a native syntax boolean switch" {

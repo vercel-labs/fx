@@ -2,17 +2,17 @@
   "type": "dark",
   "colors": {
     "link": "#A9CB2D",
-    "inline_code": "#D8D46A",
+    "inline_code": "#A9AF9B",
     "dim": "#9FA692",
     "hint": "#D6DACC",
     "statusline": "#A9AF9B",
-    "divider": "#667565",
+    "divider": "#748373",
     "tag": {
       "fg": "#E7F2E6",
       "bold": true
     },
     "subtitle": {
-      "fg": "#C9DB8F",
+      "fg": "#D6DACC",
       "bold": true
     },
     "selected_completion": {
@@ -24,7 +24,7 @@
       "bg": "#3D5A3C"
     },
     "system_notice_label": {
-      "fg": "#C9DB8F",
+      "fg": "#A9CB2D",
       "bold": true
     },
     "system_notice_text": "#D6DACC",
@@ -42,18 +42,18 @@
       "bg": "#5C2622"
     },
     "permission_auto": "#A9CB2D",
-    "user_card_marker": "#9BBC0F",
+    "user_card_marker": "#A9CB2D",
     "user_card_accent": "#D6DACC",
     "task_completed": "#8DF695",
     "tool_stdout": "#D6DACC",
     "tool_stderr": "#F2CC60",
-    "accent": "#9BBC0F",
+    "accent": "#A9CB2D",
     "heading": {
-      "fg": "#C9DB8F",
+      "fg": "#D6DACC",
       "bold": true
     },
-    "quote": "#697563",
-    "list_marker": "#9BBC0F",
+    "quote": "#748373",
+    "list_marker": "#9FA692",
     "rule": "#748373",
     "agent_1": "#A9CB2D",
     "agent_2": "#21ECF6",
@@ -64,20 +64,20 @@
   },
   "syntax": {
     "keyword": {
-      "fg": "#D7E6A8",
+      "fg": "#A9CB2D",
       "bold": true
     },
-    "string": "#D8D46A",
-    "number": "#E7B666",
+    "string": "#8DF695",
+    "number": "#F2CC60",
     "comment": {
-      "fg": "#9EA78C",
+      "fg": "#9FA692",
       "italic": true
     },
-    "function": "#A9CB2D",
-    "variable": "#E7B666",
-    "operator": "#A9CB2D",
-    "type": "#8BCCA1",
-    "constant": "#E7B666",
+    "function": "#71C6FF",
+    "variable": "#D6DACC",
+    "operator": "#D6DACC",
+    "type": "#4CD698",
+    "constant": "#F2CC60",
     "punctuation": "#A9AF9B"
   }
 }

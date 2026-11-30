@@ -1926,7 +1926,7 @@ fn handleNotificationsCommand(app: anytype, rest: []const u8) !void {
     }, true);
 }
 
-/// "phosphor, breadbin, dotmatrix, beige, or geist": the named themes `/theme` offers.
+/// "geist, breadbin, dotmatrix, or beige": the named themes `/theme` offers.
 const named_theme_choices = blk: {
     var text: []const u8 = "";
     for (shared_theme.named_themes, 0..) |theme, i| {

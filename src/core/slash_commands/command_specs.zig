@@ -2005,8 +2005,8 @@ test "slash completion categories follow canonical entries" {
 test "/theme completes the named themes fx ships with their descriptions" {
     const registry = testSlashRegistry();
     try std.testing.expectEqual(shared_theme.named_themes.len, slashCompletionCount(registry, "/theme "));
-    try std.testing.expectEqualStrings("/theme phosphor", nthSlashCompletion(registry, "/theme ", 0).?);
-    try std.testing.expectEqualStrings("phosphor", nthSlashCompletionLabel(registry, "/theme ", 0).?);
+    try std.testing.expectEqualStrings("/theme geist", nthSlashCompletion(registry, "/theme ", 0).?);
+    try std.testing.expectEqualStrings("geist", nthSlashCompletionLabel(registry, "/theme ", 0).?);
     try std.testing.expectEqualStrings(shared_theme.named_themes[0].description, nthSlashCompletionDescription(registry, "/theme ", 0).?);
     try std.testing.expectEqual(@as(usize, 1), slashCompletionCount(registry, "/theme do"));
     try std.testing.expectEqualStrings("dotmatrix", nthSlashCompletionLabel(registry, "/theme do", 0).?);
