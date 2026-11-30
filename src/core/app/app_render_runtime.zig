@@ -385,12 +385,14 @@ fn pendingTailReservedRows(
     preview: render_engine.frame_layout.TranscriptFlowPreview,
     card: PendingCardProjection,
     pending_submission_card: bool,
+    activity_visible: bool,
 ) u16 {
-    const trailing_gap: u16 = if (!pending_submission_card and card.leading_advance_rows == 0)
-        @max(preview.trailing_boundary_blank_rows, preview.footer_boundary_gap_rows)
-    else
-        0;
-    return card.row_count +| trailing_gap;
+    if (pending_submission_card or card.leading_advance_rows != 0) return card.row_count;
+    // A card with no leading rows, as after a reset cursor, gets no spare row
+    // from them, so it also reserves the blank row above the activity row
+    // that `PendingCardPaintContext.init` keeps.
+    const trailing_gap = @max(preview.trailing_boundary_blank_rows, preview.footer_boundary_gap_rows);
+    return card.row_count +| trailing_gap +| @intFromBool(activity_visible);
 }
 
 fn previewWithPendingCard(
@@ -1499,6 +1501,7 @@ pub fn Runtime(comptime App: type) type {
                         canonical_transcript_preview,
                         card,
                         pending_submission_card,
+                        frame_activity != .none,
                     )
                 else
                     0;
@@ -2938,13 +2941,23 @@ test "occupiedTranscriptRowsWithPendingTail preserves pending card rows past tra
         .paint_row_count = 3,
         .leading_advance_rows = 0,
     };
-    // The card's rows and its trailing gap, as the transcript writes them; the
-    // activity row below adds none ("a wrapped pending card keeps its rows
-    // when the transcript writes it").
-    const reserved = pendingTailReservedRows(base_preview, stacked_card, false);
+    // The card's rows and its trailing gap, as the transcript writes them ("a
+    // wrapped pending card keeps its rows when the transcript writes it").
+    const reserved = pendingTailReservedRows(base_preview, stacked_card, false, false);
     try std.testing.expectEqual(@as(u16, 4), reserved);
     const preview = previewWithPendingCard(base_preview, stacked_card, reserved);
     try std.testing.expectEqual(@as(u16, 23), preview.natural_visual_rows);
+    // With no leading rows, an activity row below adds the blank row above it
+    // ("a steering card keeps the blank row above the thinking row after a
+    // cursor reset").
+    try std.testing.expectEqual(@as(u16, 5), pendingTailReservedRows(base_preview, stacked_card, false, true));
+    // A card with leading rows gets that blank row from them, and a pending
+    // prompt never reserves it.
+    var leading_card = stacked_card;
+    leading_card.leading_advance_rows = 2;
+    leading_card.row_count = 5;
+    try std.testing.expectEqual(@as(u16, 5), pendingTailReservedRows(base_preview, leading_card, false, true));
+    try std.testing.expectEqual(@as(u16, 3), pendingTailReservedRows(base_preview, stacked_card, true, true));
 }
 
 test "pending prompt at an occupied band bottom preserves the summary through adoption" {
@@ -3160,6 +3173,22 @@ fn expectPendingCardFrames(
     expected_pending: []const u8,
     expected_written: []const u8,
 ) !void {
+    return expectPendingCardFramesFrom(kind, rows, message, .kept, expected_pending, expected_written);
+}
+
+/// Where the shell's cursor is when the card arrives: still at the flow
+/// endpoint, or put back at 1,1 by a terminal reset, as when a switch shows
+/// another agent and the frame reprints a transcript that ends mid-row.
+const PendingCardCursor = enum { kept, reset };
+
+fn expectPendingCardFramesFrom(
+    kind: PendingCardKind,
+    rows: u16,
+    message: []const u8,
+    cursor: PendingCardCursor,
+    expected_pending: []const u8,
+    expected_written: []const u8,
+) !void {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3189,6 +3218,10 @@ fn expectPendingCardFrames(
     try feedRewritePublicationFrame(alloc, &physical, &history, first);
     for (0..3) |_| _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
 
+    if (cursor == .reset) {
+        app.shell.cursor_row = 1;
+        app.shell.cursor_col = 1;
+    }
     switch (kind) {
         .submitted_prompt => app.agent().submission.pending = .{ .draft = .{
             .turn_id = 1,
@@ -3248,6 +3281,26 @@ test "a pending card keeps the blank row above the thinking row" {
             summary ++ "\n" ++ card ++ "\n" ++ activity_and_footer,
         );
     }
+}
+
+test "a steering card keeps the blank row above the thinking row after a cursor reset" {
+    const message = "it's really nice now . were u able to animate favicon?";
+    const rows = text_utils.repeat("previous answer\n", 10) ++
+        "\n" ++
+        "  6m 25s (↑14 ↓30k)\n" ++
+        "\n" ++
+        "┃ it's really nice now . were u able to animate favicon?\n" ++
+        "\n" ++
+        "• Thinking\n" ++
+        "\n" ++
+        "┃\n" ++
+        "\n" ++
+        "run /login · ask · test-model\n" ++
+        "\n\n\n\n";
+    // The card's separator comes from the reset cursor, so the frame reserves
+    // no row for it to start below; the card still needs its own rows and the
+    // blank row above the thinking row.
+    try expectPendingCardFramesFrom(.steering, 24, message, .reset, rows, rows);
 }
 
 test "a wrapped pending card keeps its rows when the transcript writes it" {
