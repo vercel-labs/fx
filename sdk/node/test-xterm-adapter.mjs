@@ -128,4 +128,30 @@ assert.equal(sent, afterClick);
 unsubscribe();
 assert.equal(listeners.size, 0);
 
+function recordingTerminal() {
+  const written = [];
+  return { written, term: { cols: 80, rows: 24, write(text) { written.push(text); } } };
+}
+
+const splitTerm = recordingTerminal();
+const splitAdapter = xtermAdapter(splitTerm.term);
+splitAdapter.write(new Uint8Array([0xc3]));
+splitAdapter.write(new Uint8Array([0xa9]));
+assert.equal(splitTerm.written.join(""), "\u00e9", "a character cut between two writes arrives whole");
+
+const firstTerm = recordingTerminal();
+const secondTerm = recordingTerminal();
+const firstAdapter = xtermAdapter(firstTerm.term);
+const secondAdapter = xtermAdapter(secondTerm.term);
+firstAdapter.write(new Uint8Array([0xe2, 0x82]));
+secondAdapter.write(new Uint8Array([0xac]));
+assert.equal(secondTerm.written.join(""), "\ufffd", "a cut from one terminal never completes a character in another");
+firstAdapter.write(new Uint8Array([0xac]));
+assert.equal(firstTerm.written.join(""), "\u20ac", "the first terminal keeps its own cut bytes");
+
+const threeWayTerm = recordingTerminal();
+const threeWayAdapter = xtermAdapter(threeWayTerm.term);
+for (const part of [[0xe2], [0x82], [0xac]]) threeWayAdapter.write(new Uint8Array(part));
+assert.equal(threeWayTerm.written.join(""), "\u20ac", "a three-byte character cut into three writes arrives whole");
+
 console.log("xterm adapter passed: browser shortcuts, captured cut and newline, terminal selection priority, and click forwarding");
