@@ -703,14 +703,14 @@ fn providerAnnotation(
     is_current: bool,
     active_source: ?credentials.Source,
 ) []const u8 {
+    if (!is_current) return "";
     if (id == .google) {
-        if (!is_current) return "Google (AI Pro or Ultra plan, or Gemini API key)";
         return if (active_source == .google_subscription)
             "Google AI Pro or Ultra plan · current"
         else
             "Gemini API key · current";
     }
-    return if (is_current) "current" else "";
+    return "current";
 }
 
 fn methodAnnotation(
@@ -857,12 +857,8 @@ test "provider column lists every provider and marks the active one" {
     try std.testing.expect(column.count >= 4);
     try std.testing.expectEqualStrings("vercel", column.labels[0]);
     try std.testing.expectEqualStrings("current", column.annotations[0]);
-    for (column.labels[1..column.count], column.annotations[1..column.count]) |label, annotation| {
-        if (std.mem.eql(u8, label, "google")) {
-            try std.testing.expectEqualStrings("Google (AI Pro or Ultra plan, or Gemini API key)", annotation);
-        } else {
-            try std.testing.expectEqualStrings("", annotation);
-        }
+    for (column.annotations[1..column.count]) |annotation| {
+        try std.testing.expectEqualStrings("", annotation);
     }
 }
 
@@ -888,7 +884,7 @@ test "google provider and method columns show approved labels and active state" 
     const inactive = columnFor(&app, .provider, "goo");
     try std.testing.expectEqual(@as(usize, 1), inactive.count);
     try std.testing.expectEqualStrings("google", inactive.labels[0]);
-    try std.testing.expectEqualStrings("Google (AI Pro or Ultra plan, or Gemini API key)", inactive.annotations[0]);
+    try std.testing.expectEqualStrings("", inactive.annotations[0]);
 
     try app.input_runtime.picker.beginProviderPickerFlow(alloc, "google", "", .method);
     const methods_inactive = columnFor(&app, .method, "");

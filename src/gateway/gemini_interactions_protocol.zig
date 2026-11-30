@@ -1323,6 +1323,35 @@ test "gemini interactions adds no thought step to a text-only turn without repla
     for (want, steps) |kind, step| try std.testing.expectEqualStrings(kind, step.object.get("type").?.string);
 }
 
+test "gemini interactions drops another model's replay and puts the skip signature between its prose and calls" {
+    const alloc = std.testing.allocator;
+    var request = test_tool_request();
+    // A turn another model wrote before the session switched to Gemini: its
+    // replay cannot go to Google, so its calls have no signature.
+    const other_model_state = "[{\"type\":\"thought\",\"signature\":\"sig-from-other-model\"}]";
+    request.messages = &.{
+        .{ .role = .user, .content = "read a" },
+        .{
+            .role = .assistant,
+            .content = "Reading a first.",
+            .provider_replay = .{ .source = .{ .provider = .google, .model = "gemini-3.5-flash-lite" }, .parts_json = other_model_state },
+            .tool_calls = &.{.{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"a\"}" }},
+        },
+        .{ .role = .tool, .tool_call_id = "call_1", .tool_name = "read_file", .content = "file text", .tool_result_status = .success },
+    };
+    var body = try build_parsed(alloc, request, .{ .provider = .google });
+    defer body.deinit();
+    try std.testing.expect(std.mem.find(u8, body.bytes, "sig-from-other-model") == null);
+    const steps = body.parsed.value.object.get("input").?.array.items;
+    const want = [_][]const u8{ "user_input", "model_output", "thought", "function_call", "function_result" };
+    try std.testing.expectEqual(want.len, steps.len);
+    for (want, steps) |kind, step| try std.testing.expectEqualStrings(kind, step.object.get("type").?.string);
+    try std.testing.expectEqualStrings("Reading a first.", steps[1].object.get("content").?.array.items[0].object.get("text").?.string);
+    try expect_keys(steps[2].object, &.{ "type", "signature" });
+    try std.testing.expectEqualStrings("skip_thought_signature_validator", steps[2].object.get("signature").?.string);
+    try std.testing.expectEqualStrings("call_1", steps[3].object.get("id").?.string);
+}
+
 test "gemini interactions serializes replay thoughts, model_output, function_call, and function_result in order" {
     const alloc = std.testing.allocator;
     const provider: model_provider.ProviderId = .google;

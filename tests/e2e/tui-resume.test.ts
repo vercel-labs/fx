@@ -1416,7 +1416,14 @@ printf '${trailingMarker}   '
       expect(readFileSync(stderrPath, "utf8")).not.toContain("AnsiBandOverflow");
       expect(readFileSync(tracePath, "utf8")).toContain("route=approved_shell");
 
-      await active.waitForReplyAndTurnEnd(doneMarker, TIMEOUT);
+      await active.waitForPane(
+        (pane) =>
+          pane.includes(doneMarker) &&
+          pane.includes("Ran 1 command · ") &&
+          turnSettled(pane) &&
+          hasEmptyComposer(pane),
+        TIMEOUT,
+      );
       const compactGrid = await active.capturePaneGrid();
       await active.resizeWindow(48, 24);
       const narrow = await active.waitForText(doneMarker, TIMEOUT);
@@ -10389,6 +10396,78 @@ test.skipIf(!tmuxAvailable())(
         } catch {}
         await active.kill();
       }
+      release.stop();
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  UPGRADE_TIMEOUT * 2,
+);
+
+function liveComposerLine(pane: string): string {
+  const lines = pane.split("\n").filter(isComposerLine);
+  return lines[lines.length - 1] ?? "";
+}
+
+test.skipIf(!tmuxAvailable())(
+  "upgrade ctrl-g waits for idle while history browsing holds a draft behind the empty composer",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-upgrade-ctrl-g-browsed-draft-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const installDir = join(root, "install");
+    const stderrPath = join(root, "stderr.log");
+    const argvLogPath = join(root, "upgrade-argv.log");
+    mkdirSync(home);
+    mkdirSync(workspace);
+    mkdirSync(installDir);
+    const workspaceRoot = realpathSync(workspace);
+    const installedFx = join(installDir, "fx");
+    copyFileSync(FX_BIN, installedFx);
+    chmodSync(installedFx, 0o755);
+
+    const gateway = startFakeGateway([fakeGatewayFinalText("BROWSED_PRIOR_DONE")]);
+    const release = startUpgradeServer(root, argvLogPath);
+    const relaunched = () => existsSync(argvLogPath) && readFileSync(argvLogPath, "utf8").includes("\t--upgrade-relaunch");
+    let active: TmuxSession | null = null;
+
+    try {
+      writeFileSync(stderrPath, "");
+      active = await TmuxSession.create({
+        cmd: shellQuote(installedFx),
+        cwd: workspaceRoot,
+        env: manualUpgradeEnv(home, gateway, release),
+        stderrPath,
+        width: 110,
+        height: 32,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.sendText("BROWSED_PRIOR_PROMPT");
+      await active.waitForText("BROWSED_PRIOR_DONE", TIMEOUT);
+      await active.waitForPane((pane) => isEmptyComposerLine(liveComposerLine(pane)), TIMEOUT);
+
+      // Up recalls the last prompt over a typed draft, and Ctrl+U clears it,
+      // so history browsing holds the draft behind an empty composer.
+      await active.sendLiteralText("keep this browsed draft");
+      await active.waitForPane((pane) => liveComposerLine(pane).includes("keep this browsed draft"), TIMEOUT);
+      await active.sendKeys("C-a");
+      await active.sendKeys("Up");
+      await active.waitForPane((pane) => liveComposerLine(pane).includes("BROWSED_PRIOR_PROMPT"), TIMEOUT);
+      await active.sendKeys("C-u");
+      await active.waitForPane((pane) => isEmptyComposerLine(liveComposerLine(pane)), TIMEOUT);
+
+      // Ctrl+G never refuses: the browsed-away draft holds the restart until idle.
+      await active.sendHexBytes(["07"]);
+      await active.waitForText("update ready · restarts when idle · ctrl+g cancel · /quit skip", TIMEOUT);
+      expect(relaunched()).toBe(false);
+
+      // Down brings the draft back, and it still holds the restart.
+      await active.sendKeys("Down");
+      await active.waitForPane((pane) => liveComposerLine(pane).includes("keep this browsed draft"), TIMEOUT);
+      expect(relaunched()).toBe(false);
+    } finally {
+      await active?.kill();
       release.stop();
       gateway.stop();
       rmSync(root, { recursive: true, force: true });

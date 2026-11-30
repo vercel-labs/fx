@@ -211,12 +211,14 @@ function startAuthFixture(
     slackBridgeClientId?: string;
     /** fx's Slack app signs in with `http://localhost:<port>/callback`, as fx does now, not fx.sh's redirect. */
     slackLocalhostRedirect?: boolean;
-    /** Answer every refresh with this status and body, such as Slack's HTTP-200 `ok:false`. */
+    /** Answer every refresh with this status and body, such as Slack's HTTP-200 `ok:false`. A string body is the raw JSON text. */
     refreshAnswer?: { status: number; body: unknown };
     challengeScope?: string;
     rejectCodeExchange?: boolean;
-    /** The token endpoint answers a code with this, in place of tokens. */
+    /** The token endpoint answers a code with this, in place of tokens. A string body is the raw JSON text. */
     codeExchangeAnswer?: { status: number; body: unknown };
+    /** With `registration`, the raw JSON text of the registration answer's `token_endpoint_auth_method`, such as `"n\\u006fne"`. */
+    registrationMethodJson?: string;
     /** The raw JSON text of `token_type` in the answers that carry tokens, such as `"Be\u0061rer"`; `null` leaves it out. */
     tokenTypeJson?: string | null;
     /** The authorization server publishes no metadata, so a sign-in can't find where to go. */
@@ -304,6 +306,12 @@ function startAuthFixture(
     if (options.tokenTypeJson !== null) fields.push(`"token_type":${options.tokenTypeJson}`);
     return new Response(`{${fields.join(",")}}`, { headers: { "content-type": "application/json" } });
   };
+
+  // A configured answer; a string body is written as it is, which JSON.stringify can't for an escape.
+  const configured = (answer: { status: number; body: unknown }) =>
+    typeof answer.body === "string"
+      ? new Response(answer.body, { status: answer.status, headers: { "content-type": "application/json" } })
+      : Response.json(answer.body, { status: answer.status });
 
   const server = Bun.serve({
     port: 0,
@@ -479,7 +487,7 @@ function startAuthFixture(
               { status: 400 },
             );
           }
-          if (options.refreshAnswer) return Response.json(options.refreshAnswer.body, { status: options.refreshAnswer.status });
+          if (options.refreshAnswer) return configured(options.refreshAnswer);
           return tokenAnswer({
             access_token: ACCESS_REFRESHED,
             refresh_token: REFRESH_ROTATED,
@@ -503,7 +511,7 @@ function startAuthFixture(
           expect(form.get("client_secret")).toBeNull();
         }
         if (options.rejectCodeExchange) return Response.json({ error: "invalid_grant" }, { status: 400 });
-        if (options.codeExchangeAnswer) return Response.json(options.codeExchangeAnswer.body, { status: options.codeExchangeAnswer.status });
+        if (options.codeExchangeAnswer) return configured(options.codeExchangeAnswer);
         expect(form.get("grant_type")).toBe("authorization_code");
         expect(form.get("code")).toBe("fixture-code");
         const verifier = form.get("code_verifier") ?? "";
@@ -532,6 +540,13 @@ function startAuthFixture(
         registrations += 1;
         if (options.refuseRegistration) return Response.json({ error: "invalid_client_metadata" }, { status: 400 });
         const asked = JSON.parse(body) as { redirect_uris?: string[] };
+        if (options.registrationMethodJson !== undefined) {
+          const redirects = JSON.stringify(asked.redirect_uris ?? []);
+          return new Response(`{"client_id":"fx-mcp-auth-test","token_endpoint_auth_method":${options.registrationMethodJson},"redirect_uris":${redirects}}`, {
+            status: 201,
+            headers: { "content-type": "application/json" },
+          });
+        }
         return Response.json({ client_id: "fx-mcp-auth-test", token_endpoint_auth_method: "none", redirect_uris: asked.redirect_uris ?? [] }, { status: 201 });
       }
       return new Response("not found", { status: 404 });
@@ -1345,6 +1360,86 @@ describe("MCP login", () => {
     expect(JSON.parse(show.stdout).status).toBe("ready");
     expect(auth.refreshes).toBe(1);
   }, 60_000);
+
+  // An error code, and a registration's method, may be written with a JSON escape too.
+  test("fx mcp login names the error code a token endpoint writes with an escape", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { codeExchangeAnswer: { status: 400, body: '{"error":"invalid_\\u0067rant","error_description":"expired"}' } });
+    const root = createRoot(auth);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.code).toBe(1);
+    expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (invalid_grant: expired).\n");
+    expect(await statusOf(root)).not.toBe("saved_login");
+  }, 60_000);
+
+  test("fx mcp login shows no error code that an escape spells as a control character", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { codeExchangeAnswer: { status: 400, body: '{"error":"bad\\u001b[31mcode"}' } });
+    const root = createRoot(auth);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.code).toBe(1);
+    expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (its token endpoint answered HTTP 400).\n");
+    expect(login.stderr).not.toContain("\u001b");
+  }, 60_000);
+
+  for (const [what, status, body] of [
+    ["invalid_grant at 400", 400, '{"error":"invalid_\\u0067rant"}'],
+    ["Slack's invalid_refresh_token at 200", 200, '{"ok":false,"error":"invalid_refresh_t\\u006fken"}'],
+  ] as const) {
+    test(`a refresh refused with ${what}, with the code written with an escape, needs a new login at once and isn't tried again`, async () => {
+      upstream = startModernMcpHttpFixture("json");
+      auth = startAuthFixture(upstream.url, { refreshAnswer: { status, body } });
+      const root = createRoot(auth);
+      seedV2Credential(root, auth, { expires_at_ms: 0 });
+      const env = v2Env(root);
+      const show = await runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env, timeoutMs: 20_000 });
+      expect(JSON.parse(show.stdout).status).toBe("needs_login");
+      expect(auth.refreshes).toBe(1);
+      // The dead refresh token is dropped, so the next run doesn't send it.
+      const again = await runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env, timeoutMs: 20_000 });
+      expect(JSON.parse(again.stdout).status).toBe("needs_login");
+      expect(auth.refreshes).toBe(1);
+    }, 60_000);
+  }
+
+  test("a refresh whose error code is written with an escape but names nothing fatal keeps the login", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { refreshAnswer: { status: 400, body: '{"error":"temporarily_\\u0075navailable"}' } });
+    const root = createRoot(auth);
+    seedV2Credential(root, auth, { expires_at_ms: 0 });
+    const show = await runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(JSON.parse(show.stdout).status).not.toBe("needs_login");
+    expect(auth.refreshes).toBe(1);
+  }, 60_000);
+
+  test("fx mcp login signs in when the registration names its token_endpoint_auth_method with an escape", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { registration: true, registrationMethodJson: '"n\\u006fne"' });
+    const root = createRoot(auth, false);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.stderr).toBe("");
+    expectExit0(login);
+    expect(login.stdout).toContain("Signed in to fixture.");
+    expect(auth.registrations).toBe(1);
+  }, 60_000);
+
+  // An access_token that is not a string is said not to be one; only a missing one is said to be missing.
+  for (const [what, body, words] of [
+    ["a number", '{"access_token":7,"token_type":"Bearer"}', "its access_token isn't a string"],
+    ["null", '{"access_token":null,"token_type":"Bearer"}', "its access_token isn't a string"],
+    ["an array", '{"access_token":["x"],"token_type":"Bearer"}', "its access_token isn't a string"],
+    ["missing", '{"token_type":"Bearer"}', "its token response has no access_token"],
+  ] as const) {
+    test(`fx mcp login refuses an access_token that is ${what}, and says so`, async () => {
+      upstream = startModernMcpHttpFixture("json");
+      auth = startAuthFixture(upstream.url, { codeExchangeAnswer: { status: 200, body } });
+      const root = createRoot(auth);
+      const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+      expect(login.code).toBe(1);
+      expect(login.stderr).toBe(`Couldn't sign in to fixture: it didn't accept the sign-in (${words}).\n`);
+      expect(await statusOf(root)).not.toBe("saved_login");
+    }, 60_000);
+  }
 
   // A token_type that isn't a usable string still refuses the sign-in, and the words say which way.
   for (const [what, spelling, words] of [
