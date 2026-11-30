@@ -52,6 +52,7 @@ const withFullKernel = [];
 // `zig env` prints ZON, and its lib_dir holds Zig's standard library.
 function zigLibDirectory() {
   const env = spawnSync("zig", ["env"], { encoding: "utf8" });
+  assert.ok(!env.error, `zig env could not run (${env.error?.message}); the TLS marker check reads Zig's standard library, so put zig on PATH`);
   assert.equal(env.status, 0, `zig env failed: ${env.stderr}`);
   const match = /\.lib_dir = "([^"]+)"/.exec(env.stdout);
   assert.ok(match, `zig env printed no lib_dir: ${env.stdout}`);
