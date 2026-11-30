@@ -3,6 +3,7 @@ const build_options = @import("build_options");
 const jsonrpc = @import("jsonrpc.zig");
 const core_types = @import("../core/shared/types.zig");
 const io_mod = @import("../core/shared/io.zig");
+const debug_trace = @import("../core/shared/debug_trace.zig");
 
 const Allocator = std.mem.Allocator;
 const writeJsonStr = jsonrpc.writeJsonStr;
@@ -229,8 +230,12 @@ pub fn writeToolCall(
     try w.writeAll(",\"status\":");
     try writeJsonStr(status.jsonString(), w);
     if (raw_input) |value| {
-        try w.writeAll(",\"rawInput\":");
-        try std.json.Stringify.value(value, .{}, w);
+        if (jsonrpc.exceedsValueDepth(value)) {
+            debug_trace.logf("acp", "tool call rawInput left out call_id={s} reason=nests deeper than {d} levels", .{ tool_call_id, jsonrpc.max_value_depth });
+        } else {
+            try w.writeAll(",\"rawInput\":");
+            try std.json.Stringify.value(value, .{}, w);
+        }
     }
     try writeToolCallMeta(w, meta);
     try w.writeAll("}");

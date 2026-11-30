@@ -1033,6 +1033,7 @@ fn hostToolArguments(
     const tool = for (tools) |tool| {
         if (std.mem.eql(u8, tool.name, name)) break tool;
     } else return arguments_json;
+    if (jsonrpc.exceedsValueDepth(tool.input_schema)) return arguments_json;
     const schema_json = try std.json.Stringify.valueAlloc(arena, tool.input_schema, .{});
     const repaired = (try mcp_tools.repairArgumentTypes(arena, schema_json, arguments_json)) orelse return arguments_json;
     for (repaired.fields) |field| {
@@ -3308,6 +3309,7 @@ fn writeValidatedToolArguments(alloc: Allocator, writer: *std.Io.Writer, argumen
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch
         return error.InvalidToolArgumentsJson;
     defer parsed.deinit();
+    if (jsonrpc.exceedsValueDepth(parsed.value)) return error.InvalidToolArgumentsJson;
     try std.json.Stringify.value(parsed.value, .{}, writer);
 }
 

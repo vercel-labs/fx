@@ -179,6 +179,7 @@ const Content = struct {
             schemas.writeObjectSchema(self.alloc, &out, value) catch break :blk false;
             break :blk true;
         } else blk: {
+            if (jsonrpc.exceedsValueDepth(value)) break :blk false;
             std.json.Stringify.value(value, .{}, &out) catch break :blk false;
             break :blk true;
         };
