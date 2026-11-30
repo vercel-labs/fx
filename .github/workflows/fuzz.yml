@@ -34,6 +34,7 @@ jobs:
   targets:
     name: List fuzz targets
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       targets: ${{ steps.list.outputs.targets }}
     steps:
