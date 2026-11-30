@@ -2222,6 +2222,70 @@ test "compose hint row keeps the subagent count beside the update notice when it
     }
 }
 
+test "compose hint row drops the subagent count before it cuts a long model name" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var ctx = testRenderContext(&input);
+    // Eleven columns, wider than `min_hint_columns`, so a status may cut it.
+    ctx.model = "openai/gpt-6-astra";
+    ctx.agent_label = "main ↓";
+    ctx.working_note = "1 subagent working";
+    ctx.upgrade_status = "update ready: ctrl+g to reload";
+    var left_buf: [256]u8 = undefined;
+    var right_buf: [256]u8 = undefined;
+
+    const both = "update ready: ctrl+g to reload · 1 subagent working · main ↓";
+    const notice_only = "update ready: ctrl+g to reload · main ↓";
+    const cases = [_]struct { width: u16, left: []const u8, right: []const u8 }{
+        .{ .width = 72, .left = "gpt-6-astra", .right = both },
+        // Ten columns beside both would cut the model name, so the count goes.
+        .{ .width = 71, .left = "ask · gpt-6-astra", .right = notice_only },
+        .{ .width = 51, .left = "gpt-6-astra", .right = notice_only },
+        // With no count left to drop, the notice may cut the model name.
+        .{ .width = 50, .left = "gpt-6-ast…", .right = notice_only },
+        .{ .width = 47, .left = "ask · gpt-6-astra", .right = "" },
+    };
+    for (cases) |case| {
+        var row = try composeHintRow(std.testing.allocator, false, ctx, case.width);
+        defer row.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(case.left, hintRowLeftText(row.items, &left_buf));
+        try std.testing.expectEqualStrings(case.right, hintRowRightText(row.items, &right_buf));
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= case.width);
+    }
+}
+
+test "compose hint row joins the subagent count to hook statuses and without an agent label" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var ctx = testRenderContext(&input);
+    ctx.working_note = "1 subagent working";
+    var right_buf: [256]u8 = undefined;
+
+    const statuses = [_]struct { gate: []const u8, hook: []const u8, shown: []const u8 }{
+        .{ .gate = "Checking hooks for the model change… Esc twice stops it", .hook = "", .shown = "Checking hooks for the model change… Esc twice stops it · 1 subagent working" },
+        .{ .gate = "", .hook = "Running /hook test… Esc twice stops it", .shown = "Running /hook test… Esc twice stops it · 1 subagent working" },
+        .{ .gate = "", .hook = "", .shown = "1 subagent working" },
+    };
+    for (statuses) |status| {
+        ctx.gate_status = status.gate;
+        ctx.hook_status = status.hook;
+        var row = try composeHintRow(std.testing.allocator, false, ctx, 200);
+        defer row.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(status.shown, hintRowRightText(row.items, &right_buf));
+    }
+
+    // With no agent label, the count still gives way first on a short row.
+    ctx.gate_status = "";
+    ctx.hook_status = "";
+    ctx.upgrade_status = "update ready: ctrl+g to reload";
+    var wide = try composeHintRow(std.testing.allocator, false, ctx, 120);
+    defer wide.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("update ready: ctrl+g to reload · 1 subagent working", hintRowRightText(wide.items, &right_buf));
+    var short = try composeHintRow(std.testing.allocator, false, ctx, 50);
+    defer short.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("update ready: ctrl+g to reload", hintRowRightText(short.items, &right_buf));
+}
+
 test "compose hint row prioritizes red yolo warning with compact fallback" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
