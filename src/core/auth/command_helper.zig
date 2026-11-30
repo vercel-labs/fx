@@ -39,7 +39,9 @@ pub const DecodeError = error{ OutOfMemory, NotJson, NotAnObject, MissingToken, 
 
 /// Decodes one helper output. The caller owns the result and calls `deinit`.
 pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) DecodeError!Output {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{
+    // The parse's arena holds the token and headers, so every block it gives back is wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{
         .duplicate_field_behavior = .@"error",
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -351,6 +353,22 @@ test "decode refuses malformed helper output" {
 test "decode refuses a token over max_token_bytes" {
     var json: [max_token_bytes + 16]u8 = undefined;
     try expectRefused(tokenJson(&json, max_token_bytes + 1), error.BadToken);
+}
+
+test "decoding or refusing a helper's output gives back no block that still holds its token" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        var output = try decode(alloc, "{\"token\":\"SECRET_MARK_token\",\"headers\":{\"X-Team\":\"SECRET_MARK_header\"}}");
+        output.deinit(alloc);
+        try scan.expectWiped();
+    }
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        try std.testing.expectError(error.BadExpiry, decode(scan.allocator(), "{\"token\":\"SECRET_MARK_token\",\"expires_at\":-1}"));
+        try scan.expectWiped();
+    }
 }
 
 test "run returns the token a helper prints" {

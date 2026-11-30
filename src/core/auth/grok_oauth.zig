@@ -768,7 +768,9 @@ fn teamPrincipalId(alloc: Allocator, access_token: []const u8) !?[]u8 {
     const payload = try alloc.alloc(u8, decoder.calcSizeForSlice(encoded) catch return null);
     defer secret.zeroAndFree(alloc, payload);
     decoder.decode(payload, encoded) catch return null;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, payload, .{}) catch |err| switch (err) {
+    // The parse's arena holds the token's claims, so every block it gives back is wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), payload, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -1095,6 +1097,36 @@ test "a Grok Team refresh names its Team, and a personal one names no principal"
     const unusable = try testAccessToken(alloc, "{\"principal_type\":\"Team\",\"principal_id\":\"team test\"}");
     defer alloc.free(unusable);
     try std.testing.expectError(error.InvalidGrokAccessToken, appendTeamPrincipal(alloc, &form, &body.writer, unusable));
+}
+
+test "reading the Team from a Grok access token gives back no block that still holds its claims" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const team = try testAccessToken(std.testing.allocator, "{\"sub\":\"SECRET_MARK\",\"principal_type\":\"Team\",\"principal_id\":\"team_test\"}");
+    defer std.testing.allocator.free(team);
+    const personal = try testAccessToken(std.testing.allocator, "{\"sub\":\"SECRET_MARK\",\"principal_type\":\"User\"}");
+    defer std.testing.allocator.free(personal);
+    const unusable = try testAccessToken(std.testing.allocator, "{\"sub\":\"SECRET_MARK\",\"principal_type\":\"Team\",\"principal_id\":\"team test\"}");
+    defer std.testing.allocator.free(unusable);
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        {
+            const team_id = (try teamPrincipalId(alloc, team)) orelse return error.TestUnexpectedResult;
+            defer alloc.free(team_id);
+            try std.testing.expectEqualStrings("team_test", team_id);
+        }
+        try scan.expectWiped();
+    }
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        try std.testing.expect((try teamPrincipalId(scan.allocator(), personal)) == null);
+        try scan.expectWiped();
+    }
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        try std.testing.expectError(error.InvalidGrokAccessToken, teamPrincipalId(scan.allocator(), unusable));
+        try scan.expectWiped();
+    }
 }
 
 fn fuzzTeamPrincipal(_: void, smith: *std.testing.Smith) !void {
