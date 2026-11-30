@@ -1594,8 +1594,10 @@ fn isManualCompactPrompt(
 }
 
 fn manualCompactFailureMessage(err: anyerror) []const u8 {
+    if (err == error.SessionPersistenceUncertain or session_adapter.writeMayHaveLanded(err)) {
+        return "Compaction could not confirm saved context. Reopen the session before retrying.";
+    }
     return switch (err) {
-        error.SessionPersistenceUncertain => "Compaction could not confirm saved context. Reopen the session before retrying.",
         error.ContextCapacityExceeded => "Context is too large to compact. Choose a model with a larger context window.",
         error.ContextCompactionUnavailable => "Compaction was not started. Check authentication.",
         error.NothingToCompact => "No context to compact.",
@@ -1610,7 +1612,10 @@ fn handleManualCompact(
     session: *server.ActiveSessionState,
     captured_mode: []const u8,
     captured_permission_mode: PermissionMode,
+    prompt_input: *const ParsedPromptInput,
+    usage_total: *types.Usage,
 ) !TerminalOutcome {
+    if (session.cancel_flag.load(.seq_cst)) return .{ .stop_reason = .cancelled };
     if (session.session_rt.historyLen() == 0) {
         if (session.session_rt.agent.compaction_requested) {
             debug_trace.logf("agent", "dropping the requested compaction: /compact found nothing to compact", .{});
@@ -1635,6 +1640,17 @@ fn handleManualCompact(
     };
     defer ctx.deinitPublishedToolCalls();
 
+    var hook_bridge: libfx_hooks.Bridge = undefined;
+    if (session.observer_hooks) |hook_config| {
+        hook_bridge.init(alloc, &state.writer, session.session_id, prompt_input.turn_id, hook_config);
+        if (hook_bridge.enabled) ctx.observer = &hook_bridge.observer;
+    }
+    var observer_outcome: observation.TurnOutcome = .failed;
+    defer if (ctx.observer) |observer| observer.endTurn(
+        if (session.cancel_flag.load(.seq_cst) and observer_outcome != .completed) .cancelled else observer_outcome,
+        null,
+    );
+
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1651,7 +1667,23 @@ fn handleManualCompact(
     var provider_options = model_capabilities.resolveProviderOptionsForCapabilities(capabilities, session.effort, session.fast_mode);
     provider_options.prompt_caching = provider_capabilities.gateway_prompt_caching;
 
+    var compact_usage: types.Usage = .{};
+    defer {
+        if (compact_usage.input_tokens != null or
+            compact_usage.output_tokens != null or
+            compact_usage.cache_read_tokens != null or
+            compact_usage.cache_write_tokens != null or
+            compact_usage.reasoning_tokens != null)
+        {
+            usage_total.add(compact_usage);
+            recordUsage(@ptrCast(&ctx), compact_usage) catch |err| {
+                debug_trace.logf("session", "event=manual_compact_usage_record_failed surface=acp err={s}", .{@errorName(err)});
+            };
+        }
+    }
+
     var summary_model: agent_runtime.CompactorCaller = .{
+        .observer = ctx.observer,
         .stream_provider = deps.agent_stream_provider,
         .provider = session.provider,
         .model = session.model,
@@ -1665,6 +1697,7 @@ fn handleManualCompact(
         .max_output_tokens = model_capabilities.requestOutputTokens(capabilities),
         .capabilities_context = deps.ctx,
         .capabilities_fn = deps.available_model_capabilities,
+        .usage_total = &compact_usage,
         .renewal_deps = &deps,
     };
     defer summary_model.deinit();
@@ -1680,9 +1713,10 @@ fn handleManualCompact(
         .user_hooks = state.hooksRuntime(),
         .trust_required = true,
         .libfx = state.cfg.minimalKernel(),
-    }, &deps, ctx.user_turn_id, null);
+    }, &deps, ctx.user_turn_id, &session.cancel_flag);
     user_hooks.mode = captured_permission_mode;
     const pre_compact = user_hooks.preCompact(arena, "manual");
+    if (session.cancel_flag.load(.seq_cst)) return .{ .stop_reason = .cancelled };
     if (pre_compact.blocked_notice) |notice| {
         deps.pushHookNotice(.warning, notice) catch |err| {
             debug_trace.logf("hooks", "compaction block notice dropped: {s}", .{@errorName(err)});
@@ -1725,8 +1759,10 @@ fn handleManualCompact(
         defer outcome.deinit();
         user_hooks.postCompact(arena, "manual", outcome.cut.turns, outcome.model_text.len);
         session.context_used.store(0, .release);
+        observer_outcome = .completed;
         return .{ .stop_reason = .end_turn };
     }
+    if (session.cancel_flag.load(.seq_cst)) return .{ .stop_reason = .cancelled };
     if (session.session_rt.agent.compaction_requested) {
         debug_trace.logf("agent", "dropping the requested compaction: /compact found nothing to compact", .{});
         session.session_rt.agent.compaction_requested = false;
@@ -1881,7 +1917,7 @@ pub fn handlePromptWithInputId(
     if (isManualCompactPrompt(state, session, &prompt_input)) {
         withdrawUnusedV2Input(session, unused_v2_input_id);
         unused_v2_input_id = null;
-        return handleManualCompact(state, alloc, msg, session, captured_mode, captured_permission_mode);
+        return handleManualCompact(state, alloc, msg, session, captured_mode, captured_permission_mode, &prompt_input, usage_total);
     }
 
     // The prompt's attached files stay out of the instructions: the runtime

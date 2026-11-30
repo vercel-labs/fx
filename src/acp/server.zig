@@ -2146,12 +2146,6 @@ fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonr
         }),
     };
     defer alloc.free(text);
-    if (std.mem.eql(u8, std.mem.trim(u8, text, " \t\r\n"), "/compact")) {
-        return state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_request,
-            .message = "Compaction cannot steer a running turn",
-        });
-    }
     const session = if (state.active_session) |*active| active else unreachable;
     session.steering.validateEnqueue(text.len) catch |err| switch (err) {
         error.SteeringNotActive => {
@@ -2163,6 +2157,12 @@ fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonr
         },
         else => return writeSteeringEnqueueError(state, alloc, msg.id, err),
     };
+    if (std.mem.eql(u8, std.mem.trim(u8, text, " \t\r\n"), "/compact")) {
+        return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_request,
+            .message = "Compaction cannot steer a running turn",
+        });
+    }
 
     const enqueue_result: struct { err: ?libfx_steering.EnqueueError, accepted_id: ?u64 } = blk: {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());

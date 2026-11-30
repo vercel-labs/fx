@@ -3810,13 +3810,20 @@ describe("acp: model-independent", () => {
         const replayedUserTexts: string[] = [];
         while (true) {
           const message = await client.readLine() as any;
-          if (message.id === 21) break;
+          if (message.id === 21) {
+            expect(message.error).toBeUndefined();
+            break;
+          }
           const update = message.params?.update;
           if (update?.sessionUpdate === "user_message_chunk" && update.content?.type === "text") {
             replayedUserTexts.push(update.content.text);
           }
         }
-        expect(replayedUserTexts).not.toContain("/compact");
+        expect(replayedUserTexts).toEqual([
+          "Write the large reply.",
+          "Short follow-up.",
+          "Continue after compact.",
+        ]);
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -3831,7 +3838,7 @@ describe("acp: model-independent", () => {
     "ACP /compact rejects empty or uncompactable sessions without modifying history",
     async () => {
       const root = createIsolatedRoot("fx-acp-manual-compact-empty-");
-      const gateway = startFakeGateway([finalText("Short reply.")], {
+      const gateway = startFakeGateway([finalText("Short reply."), finalText("Follow-up reply.")], {
         models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
       });
       try {
@@ -3851,6 +3858,13 @@ describe("acp: model-independent", () => {
         expect(tinyCompact.promptResult.error?.code).toBe(-32600);
         expect(tinyCompact.promptResult.error?.message).toBe("No context to compact.");
         expect(gateway.requests).toHaveLength(1);
+
+        // Next turn still sends the untouched first turn without compaction or /compact.
+        expect((await runPrompt(client, "Still here?", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.requests[1]!.body).toContain("Short reply.");
+        expect(gateway.requests[1]!.body).not.toContain("compacted_conversation");
+        expect(gateway.requests[1]!.body).not.toContain("\"/compact\"");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();

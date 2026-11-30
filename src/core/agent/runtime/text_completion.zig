@@ -283,6 +283,8 @@ pub const CompactorCaller = struct {
     conversation: ?agent_stream_provider.RequestData = null,
     /// Takes each request's record once it settles, for Ctrl+O.
     model_calls: ?model_call_record.Sink = null,
+    /// Accumulates reported token usage across compaction model calls when set.
+    usage_total: ?*types.Usage = null,
     /// Renews the credential once after the provider rejects it with 401, as
     /// an agent turn does (`credential_renewal.renewRejected`). Null when the
     /// caller cannot renew it. Must outlive the compaction.
@@ -592,6 +594,7 @@ pub const CompactorCaller = struct {
             call.model,               call.after_conversation, usage.input_tokens, usage.cache_read_tokens,
             usage.cache_write_tokens, usage.output_tokens,
         });
+        if (self.usage_total) |total| total.add(usage);
         return switch (outcome) {
             .text => |text| .{ .text = text },
             .failed => |failure| .{ .failed = .{
