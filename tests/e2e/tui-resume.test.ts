@@ -6744,9 +6744,7 @@ test.skipIf(!tmuxAvailable())(
 
       // Main waits on the subagent while its shell loop runs.
       await active.sendText("UPGRADE_MAIN start app");
-      for (const deadline = Date.now() + TIMEOUT; !existsSync(loopStarted); await Bun.sleep(50)) {
-        if (Date.now() > deadline) throw new Error("the subagent's shell loop never started");
-      }
+      await waitForMarkerFile(loopStarted);
       await active.waitForText("Waiting for app", TIMEOUT);
       await active.sendHexBytes(["07"]);
       await active.waitForText("restart pending · ctrl+g cancel", TIMEOUT);
